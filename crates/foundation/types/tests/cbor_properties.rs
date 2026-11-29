@@ -9,7 +9,9 @@ use proptest::prelude::{Just, Strategy, any, prop, prop_assert_eq, prop_oneof, p
 /// A CBOR value of the subset format 0 allows.
 #[derive(Clone, PartialEq, Debug)]
 enum Value {
-    Int(i64),
+    Unsigned(u64),
+    /// Always below zero, so each integer has one value.
+    Negative(i64),
     Bytes(Vec<u8>),
     Text(String),
     Bool(bool),
@@ -20,7 +22,8 @@ enum Value {
 
 fn value() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![
-        any::<i64>().prop_map(Value::Int),
+        any::<u64>().prop_map(Value::Unsigned),
+        (i64::MIN..0).prop_map(Value::Negative),
         prop::collection::vec(any::<u8>(), 0..40).prop_map(Value::Bytes),
         "[a-zA-Z0-9 äöü€]{0,20}".prop_map(Value::Text),
         any::<bool>().prop_map(Value::Bool),
@@ -36,7 +39,8 @@ fn value() -> impl Strategy<Value = Value> {
 
 fn encode(value: &Value, encoder: &mut Encoder) -> Result<(), FormatError> {
     match value {
-        Value::Int(int) => encoder.int(*int),
+        Value::Unsigned(uint) => encoder.uint(*uint),
+        Value::Negative(int) => encoder.int(*int),
         Value::Bytes(bytes) => encoder.bytes(bytes),
         Value::Text(text) => encoder.text(text)?,
         Value::Bool(flag) => encoder.bool(*flag),
@@ -65,7 +69,8 @@ fn to_bytes(value: &Value) -> Vec<u8> {
 
 fn decode(decoder: Decoder<'_>) -> Result<Value, FormatError> {
     Ok(match decoder.kind()? {
-        ItemKind::Unsigned | ItemKind::Negative => Value::Int(decoder.int()?),
+        ItemKind::Unsigned => Value::Unsigned(decoder.uint()?),
+        ItemKind::Negative => Value::Negative(decoder.int()?),
         ItemKind::Bytes => Value::Bytes(decoder.bytes()?.to_vec()),
         ItemKind::Text => Value::Text(decoder.text()?.to_owned()),
         ItemKind::Bool => Value::Bool(decoder.bool()?),
@@ -112,5 +117,19 @@ proptest! {
             Document::parse(&[0x19, 0x00, value], &Limits::FORMAT_0).map(|_| ()),
             Err(FormatError::NonCanonical)
         );
+    }
+}
+
+#[test]
+fn integers_at_the_ends_of_their_ranges_re_encode_to_themselves() {
+    // FS-09: unsigned integers take all 64 bits, negative ones go down to -2^63.
+    for bytes in [
+        [0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0],
+        [0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        [0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    ] {
+        let document = Document::parse(&bytes, &Limits::FORMAT_0).expect("canonical");
+        let value = decode(document.root()).expect("in range");
+        assert_eq!(to_bytes(&value), bytes);
     }
 }
