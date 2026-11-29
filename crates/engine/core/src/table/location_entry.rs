@@ -4,7 +4,9 @@ use crypthix_types::cbor::{Decoder, Encoder};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::PackId;
 
+use crate::blob::MetaKind;
 use crate::pack::LocKey;
+use crate::tree::TreeEntry;
 
 /// `{-1 loc_key, -2 pack_id}`: which pack holds a blob. The tree is sorted by `loc_key`, which is
 /// `0x01 ‖ object_id ‖ blob_id` (49 bytes) for a data blob and `kind ‖ blob_id` (33 bytes) for a
@@ -48,6 +50,22 @@ impl LocationEntry {
         let pack_id = PackId::try_from_bytes(map.required(-2)?.bytes_exact()?)?;
         map.finish()?;
         Ok(Self { loc_key, pack_id })
+    }
+}
+
+impl TreeEntry for LocationEntry {
+    const KIND: MetaKind = MetaKind::Location;
+
+    fn key(&self) -> Vec<u8> {
+        self.loc_key.as_bytes().to_vec()
+    }
+
+    fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
+        self.write_map(encoder)
+    }
+
+    fn read(item: Decoder<'_>) -> Result<Self, FormatError> {
+        Self::read_map(item)
     }
 }
 

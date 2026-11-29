@@ -1,10 +1,18 @@
 //! Helpers the tests of the tables and trees share: a tiny CBOR writer that can also write
 //! what the real encoder refuses, and sample values.
 
-use crypthix_crypto::hash::Hash32;
+use std::cell::Cell;
+use std::collections::HashMap;
+
+use crypthix_crypto::hash::{self, Hash32};
+use crypthix_crypto::key::KdfKey;
+use crypthix_crypto::label::HashLabel;
 use crypthix_types::id::{BlobId, Epoch, PackId, ShardId};
 
-use crate::pack::PackKind;
+use crate::error::ReadError;
+use crate::pack::{LocKey, PackKeys, PackKind, build_pack};
+use crate::shard::build_shard;
+use crate::table::epoch_keys_tests::{self, vault};
 use crate::table::{BlobRef, LocatedRef, PackRecord};
 
 fn head(major: u8, n: u64) -> Vec<u8> {
@@ -101,7 +109,7 @@ pub(crate) fn record(n: u8, seq: u64) -> PackRecord {
         k: 1,
         m: 0,
         shard_ids: vec![ShardId::try_from_bytes([n; 32]).expect("non-zero")],
-        pack_hash: hash(n.wrapping_add(100)),
+        pack_hash: hash(n | 0x80),
         wrap_epoch: epoch(2),
         wrap: [n; 104],
         pack_kind: PackKind::Meta,
@@ -126,4 +134,98 @@ pub(crate) fn record_entries() -> Vec<(i64, Vec<u8>)> {
         (-9, bstr(&[6; 104])),
         (-10, uint(2)),
     ]
+}
+
+/// A pack built for a test, with the shard that holds it and the record that names it.
+pub(crate) struct PackFix {
+    pub(crate) record: PackRecord,
+    pub(crate) shard: Vec<u8>,
+}
+
+/// Pack `n` (ID `[n; 16]`, pack key `[n; 32]`), sequence `seq`, of `blobs`, one shard, the pack
+/// key wrapped under epoch 2 of the keys the epoch-key tests use.
+pub(crate) fn make_pack(n: u8, seq: u64, kind: PackKind, blobs: &[(LocKey, Vec<u8>)]) -> PackFix {
+    let pack_key = KdfKey::from_bytes([n; 32]).expect("non-zero");
+    let keys = PackKeys::derive(&pack_key, vault(), pack_id(n)).expect("derives");
+    let refs: Vec<(LocKey, &[u8])> = blobs
+        .iter()
+        .map(|(key, blob)| (key.clone(), blob.as_slice()))
+        .collect();
+    let pack = build_pack(&keys, kind, &refs).expect("builds");
+    let shard = build_shard(&keys, &pack).expect("builds");
+    let record = PackRecord {
+        pack_id: pack_id(n),
+        pack_seq: seq,
+        size_class: pack.size_class(),
+        k: 1,
+        m: 0,
+        shard_ids: vec![*shard.shard_id()],
+        pack_hash: hash::hash(HashLabel::Pack, pack.bytes()),
+        wrap_epoch: epoch(2),
+        wrap: epoch_keys_tests::keys(5, 2)
+            .wrap_pack_key(&pack_id(n), &pack_key)
+            .expect("wraps"),
+        pack_kind: kind,
+    };
+    PackFix {
+        record,
+        shard: shard.bytes().to_vec(),
+    }
+}
+
+/// A shard source over some packs; it counts the shards it gives.
+pub(crate) struct Shards {
+    files: HashMap<ShardId, Vec<u8>>,
+    pub(crate) reads: Cell<usize>,
+}
+
+impl Shards {
+    pub(crate) fn new(packs: &[&PackFix]) -> Self {
+        Self {
+            files: packs
+                .iter()
+                .map(|pack| (pack.record.shard_ids[0], pack.shard.clone()))
+                .collect(),
+            reads: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn source(&self) -> impl Fn(&ShardId) -> Result<Vec<u8>, ReadError> + '_ {
+        |id| {
+            self.reads.set(self.reads.get() + 1);
+            self.files.get(id).cloned().ok_or(ReadError::NotFound)
+        }
+    }
+}
+
+/// Writes a tree of `entries` whose every node is sealed under `key` and put in a pack of its
+/// own (a meta pack with ID `[n; 16]` from `first_pack` up, sequence `n`), so the references are
+/// located refs. Returns the packs and the root.
+pub(crate) fn located_tree<E: crate::tree::TreeEntry>(
+    entries: impl IntoIterator<Item = E>,
+    key: &crate::blob::MetaKey,
+    first_pack: u8,
+) -> (Vec<PackFix>, crate::tree::TreeRoot<LocatedRef>) {
+    let mut packs: Vec<PackFix> = Vec::new();
+    let mut writer = crate::tree::TreeWriter::new(|_level: u8, cbor: &[u8]| {
+        let sealed = crate::blob::seal_meta_blob(key, cbor)?;
+        let n = first_pack + u8::try_from(packs.len()).expect("few packs");
+        let loc_key = LocKey::meta(E::KIND.code(), sealed.blob_id()).expect("kind");
+        let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(2)));
+        let length = sealed.sealed().len() as u64;
+        let pack = make_pack(
+            n,
+            u64::from(n),
+            PackKind::Meta,
+            &[(loc_key, sealed.into_sealed())],
+        );
+        let located = LocatedRef::new(reference, pack.record.clone(), 0, length);
+        packs.push(pack);
+        Ok(located)
+    });
+    for entry in entries {
+        writer.push(entry).expect("pushes");
+    }
+    let root = writer.finish().expect("finishes");
+    (packs, root)
 }

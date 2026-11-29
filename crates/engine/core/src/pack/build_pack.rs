@@ -33,6 +33,20 @@ impl fmt::Debug for BuiltPack {
 }
 
 impl BuiltPack {
+    /// A pack made of given bytes, for tests that craft what a writer would not.
+    #[cfg(test)]
+    pub(crate) const fn from_parts(
+        bytes: Vec<u8>,
+        size_class: u8,
+        entries: Vec<PackEntry>,
+    ) -> Self {
+        Self {
+            bytes,
+            size_class,
+            entries,
+        }
+    }
+
     /// The pack file: exactly `2^size_class` bytes.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {

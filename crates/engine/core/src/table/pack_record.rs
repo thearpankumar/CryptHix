@@ -5,8 +5,10 @@ use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{Epoch, PackId, ShardId};
 
+use crate::blob::MetaKind;
 use crate::pack::{MAX_SIZE_CLASS, MIN_SIZE_CLASS, PackKind};
 use crate::table::blob_ref::read_epoch;
+use crate::tree::TreeEntry;
 
 /// Everything the pack table knows about one pack: its ID and insertion order, its size class,
 /// the erasure parameters, the shards that hold it, the hash of the whole pack, and the pack key
@@ -150,11 +152,21 @@ impl PackRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
         Self::read(Document::parse(bytes, &Limits::FORMAT_0)?.root())
     }
+}
 
-    /// The tree key of this record in the pack table: `u64be(pack_seq)`.
-    #[must_use]
-    pub fn key(&self) -> [u8; 8] {
-        self.pack_seq.to_be_bytes()
+impl TreeEntry for PackRecord {
+    const KIND: MetaKind = MetaKind::PackTable;
+
+    fn key(&self) -> Vec<u8> {
+        self.pack_seq.to_be_bytes().to_vec()
+    }
+
+    fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
+        PackRecord::write(self, encoder)
+    }
+
+    fn read(item: Decoder<'_>) -> Result<Self, FormatError> {
+        PackRecord::read(item)
     }
 }
 
@@ -196,7 +208,7 @@ mod tests {
         original.write(&mut encoder).expect("writes");
         let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
         assert_eq!(PackRecord::decode(&bytes), Ok(original.clone()));
-        assert_eq!(original.key(), [0, 0, 0, 0, 0, 0, 1, 44]);
+        assert_eq!(TreeEntry::key(&original), [0, 0, 0, 0, 0, 0, 1, 44]);
         let parsed = decode(&record_entries()).expect("the sample entries are valid");
         assert_eq!((parsed.k, parsed.m, parsed.size_class), (1, 0, 18));
         assert_eq!(parsed.pack_kind, PackKind::Meta);

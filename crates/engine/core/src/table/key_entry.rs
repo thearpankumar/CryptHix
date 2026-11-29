@@ -4,7 +4,9 @@ use crypthix_types::cbor::{Decoder, Encoder};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DekId, Epoch, ObjectId};
 
+use crate::blob::MetaKind;
 use crate::table::blob_ref::read_epoch;
+use crate::tree::TreeEntry;
 
 /// `{-1 object_id, -2 dek_id, -3 dek_salt, -4 wrap_epoch, -5 wrap}`: one object DEK, wrapped
 /// under an epoch's `K_dekwrap_e` with the AAD of section 9.7, which binds the wrap to its
@@ -84,6 +86,22 @@ impl KeyEntry {
             wrap_epoch,
             wrap,
         })
+    }
+}
+
+impl TreeEntry for KeyEntry {
+    const KIND: MetaKind = MetaKind::KeyTable;
+
+    fn key(&self) -> Vec<u8> {
+        Self::key_of(&self.object_id, &self.dek_id)
+    }
+
+    fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
+        self.write_map(encoder)
+    }
+
+    fn read(item: Decoder<'_>) -> Result<Self, FormatError> {
+        Self::read_map(item)
     }
 }
 
