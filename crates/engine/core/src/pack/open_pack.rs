@@ -23,9 +23,11 @@ use crate::pack::{
 /// `pack_hash` was not checked first.
 ///
 /// The checks run in this order and the first failure is the error (FS-93): the pack length and
-/// `hdr_len` (`Layout`), the seal (`Decrypt`, `Truncated`, `ZeroValue`), the zero padding after
-/// the one CBOR item (`Padding`), the CBOR (`NonCanonical`, `Schema`, `Limit` and the like),
-/// that the header names this pack and kind (`Binding`), then every entry's bounds (`Layout`).
+/// `hdr_len` (`Layout`), the seal (`Decrypt`, `Truncated`, `ZeroValue`), the CBOR item's
+/// encoding and limits (`NonCanonical`, `Limit` and the like), the zero padding after it
+/// (`Padding`), the schema (`Schema`, `UnknownCritical`, `ZeroValue`), that the header names this
+/// pack and kind (`Binding`), then each entry in turn: its location key (`Schema`, `ZeroValue`)
+/// and its bounds (`Layout`).
 ///
 /// The header is one CBOR item followed by zero bytes: the item is decoded first, whatever its
 /// last bytes are, and only then is the rest required to be zero.
@@ -95,10 +97,12 @@ pub fn open_pack_header(
         else {
             return Err(FormatError::Schema.into());
         };
-        let loc_key = LocKey::from_bytes(loc_key?.bytes()?)?;
-        if loc_key.as_bytes().len() != kind.loc_key_len() {
+        // The shape for this pack kind comes before the IDs inside (FS-93).
+        let loc_key = loc_key?.bytes()?;
+        if loc_key.len() != kind.loc_key_len() {
             return Err(FormatError::Schema.into());
         }
+        let loc_key = LocKey::from_bytes(loc_key)?;
         let (offset, length) = (offset?.uint()?, length?.uint()?);
         let end = offset.checked_add(length).ok_or(layout)?;
         if length < MIN_BLOB_LEN || offset < next_free || end > body_end {

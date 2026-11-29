@@ -39,18 +39,25 @@ impl LocKey {
     ///
     /// # Errors
     ///
-    /// [`FormatError::Schema`] for any other length or leading byte.
+    /// [`FormatError::Schema`] for any other length or leading byte, then
+    /// [`FormatError::ZeroValue`] if the object ID or blob ID inside is all zero (FS-03).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
         let valid = match (bytes.len(), bytes.first()) {
             (49, Some(0x01)) => true,
             (33, Some(kind)) => (0x02..=0x06).contains(kind),
             _ => false,
         };
-        if valid {
-            Ok(Self(bytes.to_vec()))
-        } else {
-            Err(FormatError::Schema)
+        if !valid {
+            return Err(FormatError::Schema);
         }
+        // The IDs follow the lead byte: a 16-byte object ID (data keys only), then a 32-byte
+        // blob ID.
+        let (object_id, blob_id) = bytes[1..].split_at(bytes.len() - 33);
+        let is_zero = |id: &[u8]| id.iter().all(|byte| *byte == 0);
+        if is_zero(blob_id) || (!object_id.is_empty() && is_zero(object_id)) {
+            return Err(FormatError::ZeroValue);
+        }
+        Ok(Self(bytes.to_vec()))
     }
 
     /// The key's bytes.
@@ -98,5 +105,20 @@ mod tests {
         assert_eq!(LocKey::from_bytes(&[2; 32]), Err(FormatError::Schema));
         assert_eq!(LocKey::from_bytes(&[]), Err(FormatError::Schema));
         assert!(LocKey::from_bytes(&[2; 33]).is_ok());
+    }
+
+    #[test]
+    fn zero_ids_are_zero_values() {
+        let zero = FormatError::ZeroValue;
+        let data = |object: u8, blob: u8| [&[1u8][..], &[object; 16], &[blob; 32]].concat();
+        assert_eq!(LocKey::from_bytes(&data(0, 7)), Err(zero));
+        assert_eq!(LocKey::from_bytes(&data(3, 0)), Err(zero));
+        assert!(LocKey::from_bytes(&data(3, 7)).is_ok());
+        let meta = |kind: u8, blob: u8| [&[kind][..], &[blob; 32]].concat();
+        assert_eq!(LocKey::from_bytes(&meta(2, 0)), Err(zero));
+        assert!(LocKey::from_bytes(&meta(6, 1)).is_ok());
+        // A half-zero blob ID is not a zero ID.
+        let half = [&[1u8][..], &[3; 16], &[0; 16], &[9; 16]].concat();
+        assert!(LocKey::from_bytes(&half).is_ok());
     }
 }

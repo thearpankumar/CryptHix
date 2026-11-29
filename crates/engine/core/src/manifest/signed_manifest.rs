@@ -113,9 +113,9 @@ pub const MAX_MANIFEST_LEN: usize = (1 << 24) - 4096 - 4;
 /// # Errors
 ///
 /// - [`WriteError::Format`] with `Binding` for a vault, object, DEK or author that is not the
-///   signer's; `ZeroValue`, `Schema`, `Rollback` and `ChunkList` as [`Manifest::encode`] says; `Limit` if the
-///   manifest breaks the CBOR limits, has a chunk length the tree cannot commit to or seals to
-///   more than [`MAX_MANIFEST_LEN`] bytes.
+///   signer's; `ZeroValue`, `Schema`, `Rollback` and `ChunkList` as [`Manifest::encode`] says;
+///   `Limit` if the manifest breaks the CBOR limits, has a chunk length the tree cannot commit
+///   to or seals to more than [`MAX_MANIFEST_LEN`] bytes.
 /// - [`WriteError::Memory`] if protected memory cannot be allocated for the signature input.
 /// - [`WriteError::Random`], [`WriteError::Seal`] as for any seal.
 ///
