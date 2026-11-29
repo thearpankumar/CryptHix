@@ -109,13 +109,11 @@ impl Backend for Tampered {
 pub(crate) enum ModeLie {
     /// Every `Cached` read is flipped; `Uncached` reads are right.
     CachedReads,
-    /// The first `Uncached` read of a shard is right and every later one is flipped (a store
-    /// that gave the pack back once while it was written and then lost or damaged it);
-    /// `Cached` reads are right.
-    UncachedAfterFirst,
-    /// Like `UncachedAfterFirst`, for the first shard the commit puts only: the data pack of a
-    /// commit with a file, else the meta pack that holds the new nodes of the index. The
-    /// location tree and pack table, which every reader loads, stay right.
+    /// For the first shard the commit puts only, the first `Uncached` read is right and every
+    /// later one is flipped (a store that gave the pack back once while it was written and then
+    /// lost or damaged it): the data pack of a commit with a file, else the meta pack that
+    /// holds the new nodes of the index. `Cached` reads, and the location tree and pack table,
+    /// which every reader loads, stay right.
     FirstShardAfterFirst,
 }
 
@@ -145,6 +143,13 @@ impl ModeLiar {
     pub(crate) fn inner(&self) -> &MemoryBackend {
         &self.inner
     }
+
+    /// How many uncached reads the first shard that was put has had.
+    pub(crate) fn uncached_reads_of_first_put(&self) -> u32 {
+        let first = *self.first_put.lock().expect("not poisoned");
+        let seen = self.uncached.lock().expect("not poisoned");
+        first.and_then(|key| seen.get(&key).copied()).unwrap_or(0)
+    }
 }
 
 impl Backend for ModeLiar {
@@ -164,9 +169,8 @@ impl Backend for ModeLiar {
         }
         let wrong = match (self.lie, read) {
             (ModeLie::CachedReads, ReadMode::Cached) => true,
-            (ModeLie::UncachedAfterFirst | ModeLie::FirstShardAfterFirst, ReadMode::Uncached)
-                if self.lie == ModeLie::UncachedAfterFirst
-                    || *self.first_put.lock().expect("not poisoned") == Some(*key) =>
+            (ModeLie::FirstShardAfterFirst, ReadMode::Uncached)
+                if *self.first_put.lock().expect("not poisoned") == Some(*key) =>
             {
                 let mut seen = self.uncached.lock().expect("not poisoned");
                 let count = seen.entry(*key).or_insert(0);

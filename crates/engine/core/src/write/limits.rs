@@ -33,9 +33,9 @@ pub struct WriterLimits {
     pub held_plaintext: usize,
     /// Objects whose keys one data pack keeps for its read-back.
     pub objects_per_pack: usize,
-    /// Bytes of sealed manifests and tree nodes a commit may hold before the first meta pack is
-    /// written, which is after every data pack (FS-87): past it the commit fails with `Limit`,
-    /// before it stores more.
+    /// Bytes of sealed manifests a commit may hold until the last data pack is written and read
+    /// back, after which they and the tree nodes are written as meta packs fill (FS-87): past
+    /// it the commit fails with `Limit`, before it stores more.
     pub pending_meta_bytes: usize,
     /// Bytes of chunk list one manifest may reach before the object is refused with `Limit`:
     /// the manifest of one version must fit one blob in one pack (format spec 2.2, F-010), about
@@ -44,8 +44,8 @@ pub struct WriterLimits {
 }
 
 impl WriterLimits {
-    /// The defaults: 4 MiB packs, 4 MiB of plaintext held (one pack's worth, mapped at the first chunk), 64 objects a pack, 128 MiB of
-    /// manifests and nodes.
+    /// The defaults: 4 MiB packs, 4 MiB of plaintext held (one pack's worth, mapped at the first
+    /// chunk), 64 objects a pack, 128 MiB of manifests.
     pub const DEFAULT: Self = Self {
         data_pack_class: 22,
         meta_pack_class: 22,

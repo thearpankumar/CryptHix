@@ -662,8 +662,8 @@ fn apply(
             // A version made in this commit is never continued; the put replaces it. It is
             // dropped (its key, and its check at the end; the blobs it stored stay in their
             // packs, unreferenced) and the new version continues what the path held before the
-            // commit, if that is a file of the same class (FS-96 rule 7), so no put drops the
-            // history of a committed version; a class change is the caller's explicit act.
+            // commit, if that is a file (FS-96 rule 7), so no put drops the history of a committed
+            // version; a class change is refused below (FS-96 rule 8).
             let made_here = current.filter(|file| {
                 written.iter().any(|done| {
                     (done.object_id, done.object_version) == (file.object_id, file.object_version)
@@ -686,8 +686,13 @@ fn apply(
                 }
                 None => current,
             };
-            let existing = predecessor.filter(|file| file.class == class);
-            let (file, key_entry) = put_object(ctx, state, existing.as_ref(), class, &mut source)?;
+            // A class change would end the history of a committed object without a check of its
+            // manifest, so it is refused: the caller removes the path first (FS-96 rule 8).
+            if predecessor.is_some_and(|file| file.class != class) {
+                return Err(FormatError::Path.into());
+            }
+            let (file, key_entry) =
+                put_object(ctx, state, predecessor.as_ref(), class, &mut source)?;
             if let Some(entry) = key_entry {
                 state.key_entries.insert(
                     KeyEntry::key_of(&entry.object_id, &entry.dek_id),

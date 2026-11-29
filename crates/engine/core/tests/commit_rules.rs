@@ -16,6 +16,7 @@ use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::ReadMode;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, DeviceId};
+use crypthix_types::store_key::StoreKey;
 use vault::tampered::{Lie, Tampered};
 use vault::{TestVault, committed, hash, noise, path, put, put_owned, shard_count};
 
@@ -533,6 +534,68 @@ fn a_previous_manifest_that_is_missing_or_damaged_never_starts_a_new_object_sile
 }
 
 #[test]
+fn a_manifest_that_is_damaged_or_gone_gives_its_own_error_and_stores_nothing() {
+    // F-024, exactly: the shards of commit 1 are damaged or deleted one at a time, the manifest
+    // of `f` among them (the trees of the second root do not use the others).
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put_owned("f", ObjectClass::Ordinary, noise(50_000, 3))],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    let first_files = backend.files();
+    let second = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::After(&root1),
+                vec![put_owned("g", ObjectClass::Ordinary, noise(50_000, 4))],
+            )
+            .expect("commits"),
+    );
+    let root2 = vault.open_root(&second, &LastAccepted::Nothing);
+    let mut errors = std::collections::BTreeMap::<String, usize>::new();
+    for key in first_files
+        .keys()
+        .filter(|key| matches!(key, StoreKey::Shard(_)))
+    {
+        for gone in [false, true] {
+            let mut files = backend.files();
+            if gone {
+                files.remove(key);
+            } else if let Some(bytes) = files.get_mut(key) {
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 1;
+            }
+            let damaged = MemoryBackend::from_files(files.clone());
+            let result = vault.commit_to(
+                &damaged,
+                Base::After(&root2),
+                vec![put_owned("f", ObjectClass::Ordinary, noise(50_000, 5))],
+            );
+            if let Err(error) = result {
+                assert_eq!(damaged.files(), files, "no shard is written for it");
+                *errors.entry(format!("{gone} {error:?}")).or_default() += 1;
+            }
+        }
+    }
+    assert_eq!(
+        errors,
+        std::collections::BTreeMap::from([
+            ("false Format(ShardHash)".to_owned(), 1),
+            ("true Backend(NotFound)".to_owned(), 1),
+        ]),
+        "the manifest's shard, damaged and gone, and no other"
+    );
+}
+
+#[test]
 fn a_path_put_twice_continues_the_committed_version_of_a_file_in_the_base() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
@@ -565,9 +628,7 @@ fn a_path_put_twice_continues_the_committed_version_of_a_file_in_the_base() {
                     },
                     put("g2", ObjectClass::Ordinary, &c1),
                     put("g2", ObjectClass::Ordinary, &c3),
-                    // A class change is the caller's explicit act: a new object. The last put
-                    // decides, so one back to the committed class continues the history.
-                    put("h", ObjectClass::Secret, &c1),
+                    put("h", ObjectClass::Ordinary, &c1),
                     put("h", ObjectClass::Ordinary, &c2),
                     put("n", ObjectClass::Ordinary, &c1),
                     put("n", ObjectClass::Ordinary, &c2),
@@ -604,26 +665,62 @@ fn a_path_put_twice_continues_the_committed_version_of_a_file_in_the_base() {
     }
     let n = vault.manifest_of(&backend, &root2, "n");
     assert_eq!((n.object_version, n.prev_manifest_hash), (1, None));
-    // The last put of a file in the base that changes its class starts a new object.
+}
+
+#[test]
+fn a_class_change_needs_a_remove() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let (c1, c3) = (noise(120_000, 4), noise(140_000, 6));
+    let root2 = vault.open_root(
+        &committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![put("f", ObjectClass::Ordinary, &noise(100_000, 1))],
+                )
+                .expect("commits"),
+        ),
+        &LastAccepted::Nothing,
+    );
+    // A class change is refused (FS-96 rule 8): for a file of the base, for one made in the
+    // commit over a base file, after a rename, and whichever put comes last.
+    let before = backend.files();
+    let secret_f = || put("f", ObjectClass::Secret, &c3);
+    for changes in [
+        vec![secret_f()],
+        vec![put("f", ObjectClass::Ordinary, &c1), secret_f()],
+        vec![secret_f(), put("f", ObjectClass::Ordinary, &c1)],
+        vec![
+            Change::Rename {
+                from: path("f"),
+                to: path("f9"),
+            },
+            put("f9", ObjectClass::Secret, &c3),
+        ],
+    ] {
+        let result = vault.commit_to(&backend, Base::After(&root2), changes);
+        assert_eq!(
+            result.map(|_| ()),
+            Err(WriteError::Format(FormatError::Path)),
+            "a class change needs a Remove"
+        );
+        assert_eq!(backend.files(), before, "nothing is stored");
+    }
+    // Explicitly: Remove, then a put of the other class makes a new object.
     let again = committed(
         vault
             .commit_to(
                 &backend,
                 Base::After(&root2),
-                vec![
-                    put("f", ObjectClass::Ordinary, &c1),
-                    put("f", ObjectClass::Secret, &c3),
-                ],
+                vec![Change::Remove(path("f")), secret_f()],
             )
             .expect("commits"),
     );
     let root3 = vault.open_root(&again, &LastAccepted::Nothing);
     let f = vault.manifest_of(&backend, &root3, "f");
-    assert_eq!(
-        (f.object_version, f.class),
-        (1, ObjectClass::Secret),
-        "a class change: a new object"
-    );
+    assert_eq!((f.object_version, f.class), (1, ObjectClass::Secret));
 }
 
 #[test]
@@ -661,8 +758,9 @@ fn a_failing_backend_while_the_previous_version_is_read_fails_the_commit() {
     }
 }
 
-/// The index of this many directory entries is several times the hold limit below.
-const HOLD: usize = 16 * 1024;
+/// The hold limit of the tests below, in bytes: the paths of the live index alone are several
+/// times it.
+const HOLD: usize = 4 * 1024;
 
 fn dirs(range: std::ops::Range<usize>) -> Vec<Change<'static>> {
     range
@@ -686,14 +784,6 @@ fn a_vault_far_past_the_hold_limit_still_commits_changes_that_are_small() {
     );
     let mut next = 150;
     let mut round = 0;
-    let index_bytes = |backend: &MemoryBackend| {
-        backend
-            .files()
-            .iter()
-            .filter(|(key, _)| matches!(key, crypthix_types::store_key::StoreKey::Shard(_)))
-            .map(|(_, bytes)| bytes.len())
-            .sum::<usize>()
-    };
     while next < 2_000 {
         let opened = vault.open_root(&root, &LastAccepted::Nothing);
         let mut changes = dirs(next..next + 150);
@@ -710,7 +800,14 @@ fn a_vault_far_past_the_hold_limit_still_commits_changes_that_are_small() {
         next += 150;
         round += 1;
     }
-    assert!(index_bytes(&backend) > 4 * HOLD);
+    // The live metadata, measured by the paths of the current index (a lower bound: the entries
+    // and nodes take more), is many times the limit.
+    let opened = vault.open_root(&root, &LastAccepted::Nothing);
+    let live: usize = vault.paths(&backend, &opened).iter().map(String::len).sum();
+    assert!(
+        live > 6 * HOLD,
+        "{live} bytes of paths against a hold of {HOLD}"
+    );
     // Adds, removals, renames and content changes still commit and everything reads.
     let opened = vault.open_root(&root, &LastAccepted::Nothing);
     let root = committed(
@@ -924,14 +1021,14 @@ mod modes {
             let opened = vault.open_root(&root, &LastAccepted::Nothing);
             let liar = ModeLiar::new(backend, ModeLie::FirstShardAfterFirst);
             let result = vault.commit_to(&liar, Base::After(&opened), changes);
-            assert!(
-                matches!(
-                    result,
-                    Err(WriteError::Format(_) | WriteError::ReadBack | WriteError::Backend(_))
-                ),
-                "{:?}",
-                result.map(|_| ())
+            assert_eq!(
+                result.map(|_| ()),
+                Err(WriteError::Format(FormatError::ShardHash)),
+                "the check before the root sees the damaged shard"
             );
+            // The pack read-back read the shard once and was answered rightly; the second read
+            // is the final check's, so it, and not the read-back, stopped the commit.
+            assert_eq!(liar.uncached_reads_of_first_put(), 2);
         }
     }
 }
