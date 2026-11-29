@@ -1,4 +1,4 @@
-//! The one deterministic tree of the key table, the location tree, the pack table and (part 4)
+//! The one deterministic tree of the key table, the location tree, the pack table and
 //! the path index (format spec 10.5, 12; FS-72).
 //!
 //! A tree is a sorted list of entries in nodes of at most 4,096 entries. Each level is filled

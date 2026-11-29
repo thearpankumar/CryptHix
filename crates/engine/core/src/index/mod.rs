@@ -1,7 +1,15 @@
 //! The path index (format spec 12).
 //!
-//! The path rules of FS-71 ([`validate_path`], [`IndexPath`]) and the leaf entry of FS-73
-//! ([`IndexEntry`]). The tree is the one of [`tree`](crate::tree).
+//! The path rules of FS-71 ([`validate_path`], [`IndexPath`]), the leaf entry of FS-73
+//! ([`IndexEntry`], [`FileEntry`], [`SymlinkTarget`]), the root the signed vault root holds
+//! ([`IndexRoot`]), building and rebuilding ([`build_index`], [`rebuild_index`],
+//! [`IndexChanges`]), and lookups, listings and walks of an index read through a
+//! [`TreeReader`](crate::tree::TreeReader) of [`IndexEntry`]s ([`Children`], [`Walk`]). The tree
+//! is the one of [`tree`](crate::tree).
+//!
+//! Paths and symlink targets are private (M-39): no type here prints one in `Debug`, and no
+//! error carries one. They are held in ordinary heap memory, like manifest bodies (threat model,
+//! review log of the fourth part).
 
 mod file_entry;
 mod index_builder;
