@@ -299,6 +299,8 @@ impl<'a> Writer<'a> {
             )?;
         }
         state.data.flush(&ctx.store, &mut state.out)?;
+        // Every data pack is written and read back: manifests and nodes may be stored from here.
+        state.meta.release();
         // 2. seal the changed nodes of the index and the key table, then write the meta packs.
         let index_root = self.write_index(&ctx, &mut state, &overlay, epoch)?;
         let key_root = self.write_key_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;

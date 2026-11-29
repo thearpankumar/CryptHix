@@ -36,8 +36,13 @@ struct Pending {
 }
 
 /// The sealed manifests and nodes of a commit, in the order they were sealed. Nothing is stored
-/// until [`flush`](Self::flush), after every data pack (FS-87); the bytes held are counted and
-/// bounded ([`WriterLimits::pending_meta_bytes`]).
+/// before [`release`](Self::release), which the commit calls after the last data pack is written
+/// and read back (FS-87); until then the manifests wait, and the bytes held are counted and
+/// bounded ([`WriterLimits::pending_meta_bytes`]). After it a pack is written whenever one fills,
+/// so the nodes of the trees, which grow with the vault, never count against that bound: only
+/// what the commit itself must hold does (F-022). Blobs are written in the order they were
+/// added, so the manifests come first and a child node before its parent, and the root is
+/// put last.
 pub(crate) struct MetaPacks<'w> {
     limits: WriterLimits,
     pending: Vec<Pending>,
@@ -71,6 +76,12 @@ impl<'w> MetaPacks<'w> {
         }
     }
 
+    /// Ends the wait: from now on a blob that does not fit the pack being filled writes that pack
+    /// first. Called after the last data pack, so every manifest and node is stored after it.
+    pub(crate) fn release(&mut self) {
+        self.deferred = false;
+    }
+
     /// Adds a sealed blob. While data packs may still be written (before
     /// [`release`](Self::release)) it only waits, up to the bound; afterwards a full pack is
     /// written first.
@@ -95,7 +106,9 @@ impl<'w> MetaPacks<'w> {
         ) {
             self.flush_one(store, out)?;
         }
-        self.held_total += sealed.len();
+        if self.deferred {
+            self.held_total += sealed.len();
+        }
         self.pending_bytes += sealed.len();
         self.pending.push(Pending {
             loc_key,
@@ -112,7 +125,7 @@ impl<'w> MetaPacks<'w> {
         store: &PackStore<'_>,
         out: &mut Outputs,
     ) -> Result<(), WriteError> {
-        self.deferred = false;
+        self.release();
         while !self.pending.is_empty() {
             self.flush_one(store, out)?;
         }

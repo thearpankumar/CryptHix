@@ -660,3 +660,114 @@ fn a_failing_backend_while_the_previous_version_is_read_fails_the_commit() {
         );
     }
 }
+
+/// The index of this many directory entries is several times the hold limit below.
+const HOLD: usize = 16 * 1024;
+
+fn dirs(range: std::ops::Range<usize>) -> Vec<Change<'static>> {
+    range
+        .map(|i| Change::MakeDirectory(path(&format!("tree/dir-{i:05}"))))
+        .collect()
+}
+
+#[test]
+fn a_vault_far_past_the_hold_limit_still_commits_changes_that_are_small() {
+    // F-022 (a): only what a commit itself must hold counts against `pending_meta_bytes`, not
+    // the size of the vault's trees, which are written as meta packs as they fill.
+    let vault = TestVault::new().with_limits(WriterLimits {
+        pending_meta_bytes: HOLD,
+        ..WriterLimits::DEFAULT
+    });
+    let backend = MemoryBackend::new();
+    let mut root = committed(
+        vault
+            .commit_to(&backend, Base::Empty, dirs(0..150))
+            .expect("the first commit"),
+    );
+    let mut next = 150;
+    let mut round = 0;
+    let index_bytes = |backend: &MemoryBackend| {
+        backend
+            .files()
+            .iter()
+            .filter(|(key, _)| matches!(key, crypthix_types::store_key::StoreKey::Shard(_)))
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+    };
+    while next < 2_000 {
+        let opened = vault.open_root(&root, &LastAccepted::Nothing);
+        let mut changes = dirs(next..next + 150);
+        changes.push(put_owned(
+            "tree/file",
+            ObjectClass::Ordinary,
+            noise(2_000, round),
+        ));
+        root = committed(
+            vault
+                .commit_to(&backend, Base::After(&opened), changes)
+                .unwrap_or_else(|error| panic!("round {round}, {next} entries: {error:?}")),
+        );
+        next += 150;
+        round += 1;
+    }
+    assert!(index_bytes(&backend) > 4 * HOLD);
+    // Adds, removals, renames and content changes still commit and everything reads.
+    let opened = vault.open_root(&root, &LastAccepted::Nothing);
+    let root = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::After(&opened),
+                vec![
+                    Change::MakeDirectory(path("tree/new")),
+                    Change::Remove(path("tree/dir-00007")),
+                    Change::Rename {
+                        from: path("tree/dir-00008"),
+                        to: path("tree/moved"),
+                    },
+                    put("tree/file", ObjectClass::Ordinary, b"changed"),
+                ],
+            )
+            .expect("small changes in a big vault commit"),
+    );
+    let opened = vault.open_root(&root, &LastAccepted::Nothing);
+    let listed = vault.paths(&backend, &opened);
+    assert!(listed.contains(&"tree/new".to_owned()) && listed.contains(&"tree/moved".to_owned()));
+    assert!(!listed.contains(&"tree/dir-00007".to_owned()));
+    assert_eq!(
+        vault
+            .read_file(&backend, &opened, "tree/file", ReadMode::Uncached, None)
+            .expect("reads"),
+        b"changed"
+    );
+}
+
+#[test]
+fn one_large_commit_is_bounded_by_the_manifests_it_holds_and_not_by_the_trees() {
+    // One commit of 3,000 directories and a few files: the held bytes are the commit's
+    // manifests (a few hundred bytes each) plus one meta pack, whatever the size of the trees.
+    let vault = TestVault::new().with_limits(WriterLimits {
+        pending_meta_bytes: HOLD,
+        ..WriterLimits::DEFAULT
+    });
+    let backend = MemoryBackend::new();
+    let mut changes = dirs(0..3_000);
+    changes.push(put("tree/a", ObjectClass::Ordinary, b"a"));
+    changes.push(put("tree/b", ObjectClass::Ordinary, b"b"));
+    let root =
+        committed(vault.commit_to(&backend, Base::Empty, changes).expect(
+            "the index is several times the hold limit and the commit is not bounded by it",
+        ));
+    let opened = vault.open_root(&root, &LastAccepted::Nothing);
+    assert_eq!(vault.paths(&backend, &opened).len(), 3_000 + 3);
+    // The commit's own manifests are what is bounded: too many for the hold is `Limit`.
+    let many = (0..400)
+        .map(|i| put_owned(&format!("many-{i}"), ObjectClass::Ordinary, noise(100, i)))
+        .collect();
+    assert_eq!(
+        vault
+            .commit_to(&MemoryBackend::new(), Base::Empty, many)
+            .map(|_| ()),
+        Err(WriteError::Format(FormatError::Limit))
+    );
+}
