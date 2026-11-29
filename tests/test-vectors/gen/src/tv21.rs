@@ -1,6 +1,6 @@
 //! TV-21: the path index (format spec 12, FS-70 to FS-73).
 //!
-//! Five groups. `Path` holds the path rules of FS-71: a short path is `path` in hex, a long one
+//! Six groups. `Path` holds the path rules of FS-71: a short path is `path` in hex, a long one
 //! is `pathPattern` repeated to `pathLength` bytes, and the expected result comes from reading
 //! FS-71 once more here, as a rule per component, never from `crypthix-core`. `EntryParse` is
 //! the leaf entry of FS-73 (`cbor`, with the `kind`, `path` and `target` it must read as).
@@ -9,10 +9,13 @@
 //! directory's children (`children`), walk of everything below a directory (`walk`) or
 //! iteration of all (`iterate`); the sealing, the CBOR and the expected listings are this
 //! crate's own, with the model of a sorted map for the listings. `ManifestCheck` is the check
-//! of a file entry against its opened manifest (FS-65, FS-73).
+//! of a file entry against its opened manifest (FS-65, FS-73). `RootParse` is the `index` field of
+//! the signed vault root (14.1): `{-1 ref, -2 level, -3 leaf_count}`.
 
 use crate::test_case::{Input, TestCase};
-use crate::tv21_index::{entry_tests, index_notes, manifest_tests, node_tests, tree_tests};
+use crate::tv21_index::{
+    entry_tests, index_notes, manifest_tests, node_tests, root_tests, tree_tests,
+};
 use crate::vector_set::VectorSet;
 
 fn seed() -> [u8; 32] {
@@ -186,6 +189,7 @@ pub(crate) fn set() -> VectorSet {
             ("NodeParse", node_tests()),
             ("IndexTree", tree_tests(&seed)),
             ("ManifestCheck", manifest_tests()),
+            ("RootParse", root_tests()),
         ],
     }
 }

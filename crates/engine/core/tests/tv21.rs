@@ -1,6 +1,6 @@
 //! Runs TV-21: the path index (format spec 12, FS-70 to FS-73).
 //!
-//! Five groups. `Path` checks the path rules of FS-71 (`path`, or `pathPattern` repeated to
+//! Six groups. `Path` checks the path rules of FS-71 (`path`, or `pathPattern` repeated to
 //! `pathLength` bytes). `EntryParse` reads a leaf entry from its `cbor` and checks the `kind`,
 //! `path` and `target` it reads as. `NodeParse` reads one index node (`level`, `cbor`) and its
 //! entry `count`. `IndexTree` gives a tree of sealed index nodes (`blobs`, cut by `blobLens`,
@@ -8,7 +8,9 @@
 //! `kind`), list the `children` of a `directory` (lines `E path` for an entry and `I path` for
 //! a directory that has none), `walk` everything below a `directory` or `iterate` all (lines
 //! of paths). `ManifestCheck` checks a file entry against a manifest, both given by their
-//! fields.
+//! fields. `RootParse` reads the `index` field of the signed root (`cbor`, with the `level` and
+//! `leafCount` it must read as). An `EntryParse` test with a `rewritten` output also writes the
+//! entry again and compares the bytes (FS-20).
 
 #[allow(dead_code, reason = "each runner uses part of the shared helpers")]
 mod common;
@@ -17,12 +19,15 @@ use std::collections::HashMap;
 
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::error::ReadError;
-use crypthix_core::index::{EntryKind, FileEntry, IndexEntry, ListedChild, validate_path};
+use crypthix_core::index::{
+    EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, ListedChild, validate_path,
+};
 use crypthix_core::manifest::Manifest;
 use crypthix_core::table::{BlobRef, EpochKeyring, EpochKeys, ManifestRef};
 use crypthix_core::tree::{TreeReader, TreeRoot, node_count};
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
+use crypthix_types::cbor::{Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, DekId, DeviceId, Epoch, ObjectId, VaultId};
 use serde_json::Value;
@@ -32,12 +37,13 @@ use common::{VectorSet, comment, expect, usize_of};
 const FILE: &str = "crypthix/v0/tv-21-path-index.json";
 
 /// The groups of TV-21 and their sizes.
-const GROUPS: [(&str, usize); 5] = [
+const GROUPS: [(&str, usize); 6] = [
     ("Path", 37),
-    ("EntryParse", 88),
-    ("NodeParse", 30),
-    ("IndexTree", 80),
+    ("EntryParse", 106),
+    ("NodeParse", 34),
+    ("IndexTree", 82),
     ("ManifestCheck", 9),
+    ("RootParse", 32),
 ];
 
 fn name(error: ReadError) -> &'static str {
@@ -96,14 +102,119 @@ fn entries(test: &Value) {
         );
         let wanted = common::has_output(test, "target").then(|| common::output(test, "target"));
         assert_eq!(target, wanted, "{}", comment(test));
+        if common::has_output(test, "rewritten") {
+            let mut encoder = Encoder::new();
+            entry
+                .write_map(&mut encoder)
+                .expect("an entry can be written");
+            assert_eq!(
+                encoder.finish(&Limits::FORMAT_0).expect("one item"),
+                common::output(test, "rewritten"),
+                "{}",
+                comment(test)
+            );
+        }
     });
+}
+
+fn roots(test: &Value) {
+    assert_eq!(common::text(test, "structure"), "index-root");
+    let result = IndexRoot::decode(&common::input(test, "cbor")).map_err(FormatError::name);
+    check(test, result, |root| {
+        assert_eq!(
+            u64::from(root.level),
+            common::output_int(test, "level"),
+            "{}",
+            comment(test)
+        );
+        assert_eq!(
+            root.leaf_count,
+            common::output_int(test, "leafCount"),
+            "{}",
+            comment(test)
+        );
+        let mut encoder = Encoder::new();
+        root.write(&mut encoder).expect("a root can be written");
+        let written = encoder.finish(&Limits::FORMAT_0).expect("one item");
+        assert_eq!(
+            IndexRoot::decode(&written).as_ref(),
+            Ok(root),
+            "{}",
+            comment(test)
+        );
+    });
+}
+
+/// The CBOR of a node of `count` entries or children of a pattern: entry `i` is the directory
+/// with the path `i` as four lowercase hex digits, and child `i` has that path as its first key,
+/// a reference of 32 bytes 0x01 twice with epoch 2 and a leaf count of 1.
+fn index_pattern(pattern: &str, level: u8, count: usize) -> Vec<u8> {
+    let mut encoder = Encoder::new();
+    encoder
+        .map(|map| {
+            map.entry(-1, |e| {
+                e.uint(u64::from(level));
+                Ok(())
+            })?;
+            map.entry(-2, |e| {
+                e.array(|e| {
+                    for i in 0..count {
+                        let path = format!("{i:04x}");
+                        match pattern {
+                            "index-sequence" => IndexEntry::directory(
+                                IndexPath::try_new(path.as_bytes()).expect("valid"),
+                            )
+                            .write_map(e)?,
+                            "index-children-sequence" => e.map(|child| {
+                                child.entry(-1, |e| {
+                                    e.bytes(path.as_bytes());
+                                    Ok(())
+                                })?;
+                                child.entry(-2, |e| {
+                                    e.map(|reference| {
+                                        reference.entry(-1, |e| {
+                                            e.bytes(&[1; 32]);
+                                            Ok(())
+                                        })?;
+                                        reference.entry(-2, |e| {
+                                            e.bytes(&[1; 32]);
+                                            Ok(())
+                                        })?;
+                                        reference.entry(-3, |e| {
+                                            e.uint(2);
+                                            Ok(())
+                                        })
+                                    })
+                                })?;
+                                child.entry(-3, |e| {
+                                    e.uint(1);
+                                    Ok(())
+                                })
+                            })?,
+                            other => panic!("pattern {other}"),
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .expect("encodes");
+    encoder.finish(&Limits::FORMAT_0).expect("one item")
 }
 
 fn nodes(test: &Value) {
     assert_eq!(common::text(test, "kind"), "index");
     let level = u8::try_from(common::int(test, "level")).expect("small");
-    let result = node_count::<IndexEntry, BlobRef>(&common::input(test, "cbor"), level)
-        .map_err(FormatError::name);
+    let bytes = if common::has_input(test, "pattern") {
+        index_pattern(
+            common::text(test, "pattern"),
+            level,
+            usize_of(common::int(test, "count")),
+        )
+    } else {
+        common::input(test, "cbor")
+    };
+    let result = node_count::<IndexEntry, BlobRef>(&bytes, level).map_err(FormatError::name);
     check(test, result, |count| {
         assert_eq!(
             *count,
@@ -298,6 +409,7 @@ fn index() {
                 "NodeParse" => nodes(test),
                 "IndexTree" => tree(test),
                 "ManifestCheck" => check(test, manifest_check(test), |()| {}),
+                "RootParse" => roots(test),
                 other => panic!("group {other}"),
             }
             seen.insert(expect(test).to_owned());

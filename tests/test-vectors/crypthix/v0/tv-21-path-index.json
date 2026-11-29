@@ -174,6 +174,48 @@
       ],
       "description": "an unknown critical key is refused; any other unknown key is ignored"
     },
+    "UnknownCopy": {
+      "cites": [
+        "FS-20",
+        "FS-22",
+        "M-40",
+        "T-86"
+      ],
+      "description": "an entry that is rewritten keeps the unknown keys 0 to 4,095 as they were and drops the rest, so a writer that does not know a key does not erase authenticated data"
+    },
+    "TreeDepth": {
+      "cites": [
+        "FS-11",
+        "FS-72",
+        "T-39"
+      ],
+      "description": "a tree of 16 levels is read, one that says it has more is refused before a node is fetched"
+    },
+    "RootRule": {
+      "cites": [
+        "FS-72",
+        "FS-11",
+        "M-40",
+        "T-86"
+      ],
+      "description": "the index field of the signed root: a reference to a tree node with its epoch, a level of at most 15 and the number of entries"
+    },
+    "RootLimit": {
+      "cites": [
+        "FS-11",
+        "FS-72",
+        "T-39"
+      ],
+      "description": "a root's level is at most 15: 16 levels of nodes are the most a tree has"
+    },
+    "NodeFanout": {
+      "cites": [
+        "FS-11",
+        "FS-72",
+        "T-39"
+      ],
+      "description": "a node holds at most 4,096 entries or children, decided from the head of its array"
+    },
     "Precedence": {
       "cites": [
         "FS-93",
@@ -1685,6 +1727,282 @@
         },
         {
           "tcId": 114,
+          "comment": "a rewrite keeps key 0",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a70043070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+          },
+          "expect": "Ok",
+          "kind": 1,
+          "path": "646f63732f706c616e2e747874",
+          "rewritten": "a70043070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+        },
+        {
+          "tcId": 115,
+          "comment": "a rewrite keeps key 0",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a300430707072044646f63732102"
+          },
+          "expect": "Ok",
+          "kind": 2,
+          "path": "646f6373",
+          "rewritten": "a300430707072044646f63732102"
+        },
+        {
+          "tcId": 116,
+          "comment": "a rewrite keeps key 0",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a400430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+          },
+          "expect": "Ok",
+          "kind": 3,
+          "path": "646f63732f6c696e6b",
+          "target": "2e2e2f746172676574",
+          "rewritten": "a400430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+        },
+        {
+          "tcId": 117,
+          "comment": "a rewrite keeps key 5",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a70543070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+          },
+          "expect": "Ok",
+          "kind": 1,
+          "path": "646f63732f706c616e2e747874",
+          "rewritten": "a70543070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+        },
+        {
+          "tcId": 118,
+          "comment": "a rewrite keeps key 5",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a305430707072044646f63732102"
+          },
+          "expect": "Ok",
+          "kind": 2,
+          "path": "646f6373",
+          "rewritten": "a305430707072044646f63732102"
+        },
+        {
+          "tcId": 119,
+          "comment": "a rewrite keeps key 5",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a405430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+          },
+          "expect": "Ok",
+          "kind": 3,
+          "path": "646f63732f6c696e6b",
+          "target": "2e2e2f746172676574",
+          "rewritten": "a405430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+        },
+        {
+          "tcId": 120,
+          "comment": "a rewrite keeps key 4,095",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a7190fff43070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+          },
+          "expect": "Ok",
+          "kind": 1,
+          "path": "646f63732f706c616e2e747874",
+          "rewritten": "a7190fff43070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+        },
+        {
+          "tcId": 121,
+          "comment": "a rewrite keeps key 4,095",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a3190fff430707072044646f63732102"
+          },
+          "expect": "Ok",
+          "kind": 2,
+          "path": "646f6373",
+          "rewritten": "a3190fff430707072044646f63732102"
+        },
+        {
+          "tcId": 122,
+          "comment": "a rewrite keeps key 4,095",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a4190fff430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+          },
+          "expect": "Ok",
+          "kind": 3,
+          "path": "646f63732f6c696e6b",
+          "target": "2e2e2f746172676574",
+          "rewritten": "a4190fff430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+        },
+        {
+          "tcId": 123,
+          "comment": "a rewrite keeps the GREASE key 0x0a0a",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a7190a0a43070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+          },
+          "expect": "Ok",
+          "kind": 1,
+          "path": "646f63732f706c616e2e747874",
+          "rewritten": "a7190a0a43070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+        },
+        {
+          "tcId": 124,
+          "comment": "a rewrite keeps the GREASE key 0x0a0a",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a3190a0a430707072044646f63732102"
+          },
+          "expect": "Ok",
+          "kind": 2,
+          "path": "646f6373",
+          "rewritten": "a3190a0a430707072044646f63732102"
+        },
+        {
+          "tcId": 125,
+          "comment": "a rewrite keeps the GREASE key 0x0a0a",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a4190a0a430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+          },
+          "expect": "Ok",
+          "kind": 3,
+          "path": "646f63732f6c696e6b",
+          "target": "2e2e2f746172676574",
+          "rewritten": "a4190a0a430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+        },
+        {
+          "tcId": 126,
+          "comment": "a rewrite drops key 4,096",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a719100043070707204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+          },
+          "expect": "Ok",
+          "kind": 1,
+          "path": "646f63732f706c616e2e747874",
+          "rewritten": "a6204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+        },
+        {
+          "tcId": 127,
+          "comment": "a rewrite drops key 4,096",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a3191000430707072044646f63732102"
+          },
+          "expect": "Ok",
+          "kind": 2,
+          "path": "646f6373",
+          "rewritten": "a22044646f63732102"
+        },
+        {
+          "tcId": 128,
+          "comment": "a rewrite drops key 4,096",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a4191000430707072049646f63732f6c696e6b210326492e2e2f746172676574"
+          },
+          "expect": "Ok",
+          "kind": 3,
+          "path": "646f63732f6c696e6b",
+          "target": "2e2e2f746172676574",
+          "rewritten": "a32049646f63732f6c696e6b210326492e2e2f746172676574"
+        },
+        {
+          "tcId": 129,
+          "comment": "a rewrite drops the negative GREASE key, which is not in 0 to 4,095",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a7204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501390a0943070707"
+          },
+          "expect": "Ok",
+          "kind": 1,
+          "path": "646f63732f706c616e2e747874",
+          "rewritten": "a6204d646f63732f706c616e2e7478742101225003030303030303030303030303030303230324a3205820030303030303030303030303030303030303030303030303030303030303030321582013131313131313131313131313131313131313131313131313131313131313132250030303030303030303030303030303032501"
+        },
+        {
+          "tcId": 130,
+          "comment": "a rewrite drops the negative GREASE key, which is not in 0 to 4,095",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a32044646f63732102390a0943070707"
+          },
+          "expect": "Ok",
+          "kind": 2,
+          "path": "646f6373",
+          "rewritten": "a22044646f63732102"
+        },
+        {
+          "tcId": 131,
+          "comment": "a rewrite drops the negative GREASE key, which is not in 0 to 4,095",
+          "flags": [
+            "UnknownCopy"
+          ],
+          "inputs": {
+            "structure": "index-entry",
+            "cbor": "a42049646f63732f6c696e6b210326492e2e2f746172676574390a0943070707"
+          },
+          "expect": "Ok",
+          "kind": 3,
+          "path": "646f63732f6c696e6b",
+          "target": "2e2e2f746172676574",
+          "rewritten": "a32049646f63732f6c696e6b210326492e2e2f746172676574"
+        },
+        {
+          "tcId": 132,
           "comment": "a bad path and a bad kind",
           "flags": [
             "Precedence"
@@ -1696,7 +2014,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 115,
+          "tcId": 133,
           "comment": "a bad kind and a zero object ID",
           "flags": [
             "Precedence"
@@ -1708,7 +2026,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 116,
+          "tcId": 134,
           "comment": "a zero object ID and a bad class",
           "flags": [
             "Precedence"
@@ -1720,7 +2038,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 117,
+          "tcId": 135,
           "comment": "a zero version and a bad class",
           "flags": [
             "Precedence"
@@ -1732,7 +2050,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 118,
+          "tcId": 136,
           "comment": "a bad manifest reference and a bad class",
           "flags": [
             "Precedence"
@@ -1744,7 +2062,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 119,
+          "tcId": 137,
           "comment": "a bad class and an unknown critical key",
           "flags": [
             "Precedence"
@@ -1756,7 +2074,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 120,
+          "tcId": 138,
           "comment": "a symlink target too long and an unknown critical key",
           "flags": [
             "Precedence"
@@ -1768,7 +2086,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 121,
+          "tcId": 139,
           "comment": "a path length in the long form",
           "flags": [
             "Encoding"
@@ -1780,7 +2098,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 122,
+          "tcId": 140,
           "comment": "keys out of order",
           "flags": [
             "Encoding"
@@ -1792,7 +2110,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 123,
+          "tcId": 141,
           "comment": "a map of a text key",
           "flags": [
             "Encoding"
@@ -1804,7 +2122,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 124,
+          "tcId": 142,
           "comment": "an entry that is not a map",
           "flags": [
             "Encoding"
@@ -1816,7 +2134,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 125,
+          "tcId": 143,
           "comment": "an entry cut short",
           "flags": [
             "Encoding"
@@ -1833,7 +2151,7 @@
       "type": "NodeParse",
       "tests": [
         {
-          "tcId": 126,
+          "tcId": 144,
           "comment": "a leaf of three entries in path order",
           "flags": [
             "NodeOrder"
@@ -1847,7 +2165,7 @@
           "count": 3
         },
         {
-          "tcId": 127,
+          "tcId": 145,
           "comment": "a leaf where - and . sort before / and 0 after it",
           "flags": [
             "NodeOrder"
@@ -1861,7 +2179,7 @@
           "count": 4
         },
         {
-          "tcId": 128,
+          "tcId": 146,
           "comment": "an empty leaf",
           "flags": [
             "NodeOrder"
@@ -1875,7 +2193,7 @@
           "count": 0
         },
         {
-          "tcId": 129,
+          "tcId": 147,
           "comment": "a leaf with the slash name before the dash name",
           "flags": [
             "NodeOrder"
@@ -1888,7 +2206,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 130,
+          "tcId": 148,
           "comment": "a leaf with a path twice",
           "flags": [
             "NodeOrder"
@@ -1901,7 +2219,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 131,
+          "tcId": 149,
           "comment": "a leaf in reverse order",
           "flags": [
             "NodeOrder"
@@ -1914,7 +2232,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 132,
+          "tcId": 150,
           "comment": "a leaf that says level 1",
           "flags": [
             "NodeOrder"
@@ -1927,7 +2245,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 133,
+          "tcId": 151,
           "comment": "a leaf entry with a bad path",
           "flags": [
             "NodePath"
@@ -1940,7 +2258,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 134,
+          "tcId": 152,
           "comment": "a bad path after a good one",
           "flags": [
             "NodePath"
@@ -1953,7 +2271,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 135,
+          "tcId": 153,
           "comment": "an entry out of order, then a bad path",
           "flags": [
             "NodePath"
@@ -1966,7 +2284,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 136,
+          "tcId": 154,
           "comment": "a bad path, then an entry out of order",
           "flags": [
             "NodePath"
@@ -1979,7 +2297,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 137,
+          "tcId": 155,
           "comment": "a directory with an object ID in a leaf",
           "flags": [
             "NodePath"
@@ -1992,7 +2310,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 138,
+          "tcId": 156,
           "comment": "two children with first keys in order",
           "flags": [
             "NodeFirstKey"
@@ -2006,7 +2324,7 @@
           "count": 10
         },
         {
-          "tcId": 139,
+          "tcId": 157,
           "comment": "first keys where the dash name follows the slash name",
           "flags": [
             "NodeFirstKey"
@@ -2019,7 +2337,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 140,
+          "tcId": 158,
           "comment": "first keys that repeat",
           "flags": [
             "NodeFirstKey"
@@ -2032,7 +2350,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 141,
+          "tcId": 159,
           "comment": "a first key of 4,096 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2046,7 +2364,7 @@
           "count": 5
         },
         {
-          "tcId": 142,
+          "tcId": 160,
           "comment": "a first key of 4,097 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2059,7 +2377,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 143,
+          "tcId": 161,
           "comment": "a first key with a component of 255 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2073,7 +2391,7 @@
           "count": 5
         },
         {
-          "tcId": 144,
+          "tcId": 162,
           "comment": "a first key with a component of 256 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2086,7 +2404,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 145,
+          "tcId": 163,
           "comment": "an empty first key",
           "flags": [
             "NodeFirstKey"
@@ -2099,7 +2417,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 146,
+          "tcId": 164,
           "comment": "a first key with a leading slash",
           "flags": [
             "NodeFirstKey"
@@ -2112,7 +2430,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 147,
+          "tcId": 165,
           "comment": "a first key with a trailing slash",
           "flags": [
             "NodeFirstKey"
@@ -2125,7 +2443,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 148,
+          "tcId": 166,
           "comment": "a first key with a doubled slash",
           "flags": [
             "NodeFirstKey"
@@ -2138,7 +2456,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 149,
+          "tcId": 167,
           "comment": "a first key with a dot component",
           "flags": [
             "NodeFirstKey"
@@ -2151,7 +2469,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 150,
+          "tcId": 168,
           "comment": "a first key with a dot-dot component",
           "flags": [
             "NodeFirstKey"
@@ -2164,7 +2482,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 151,
+          "tcId": 169,
           "comment": "a first key with a NUL",
           "flags": [
             "NodeFirstKey"
@@ -2177,7 +2495,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 152,
+          "tcId": 170,
           "comment": "a bad first key in the second child",
           "flags": [
             "NodeFirstKey"
@@ -2190,7 +2508,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 153,
+          "tcId": 171,
           "comment": "a bad first key and a count of 0",
           "flags": [
             "NodeFirstKey"
@@ -2203,7 +2521,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 154,
+          "tcId": 172,
           "comment": "a bad first key and a bad reference",
           "flags": [
             "NodeFirstKey"
@@ -2216,7 +2534,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 155,
+          "tcId": 173,
           "comment": "a good first key and a bad reference",
           "flags": [
             "NodeFirstKey"
@@ -2227,6 +2545,64 @@
             "cbor": "a220012181a320416121582001010101010101010101010101010101010101010101010101010101010101012201"
           },
           "expect": "Schema"
+        },
+        {
+          "tcId": 174,
+          "comment": "a leaf of exactly 4,096 index entries",
+          "flags": [
+            "NodeFanout"
+          ],
+          "inputs": {
+            "kind": "index",
+            "level": 0,
+            "pattern": "index-sequence",
+            "count": 4096
+          },
+          "expect": "Ok",
+          "count": 4096
+        },
+        {
+          "tcId": 175,
+          "comment": "a leaf of 4,097 index entries",
+          "flags": [
+            "NodeFanout"
+          ],
+          "inputs": {
+            "kind": "index",
+            "level": 0,
+            "pattern": "index-sequence",
+            "count": 4097
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 176,
+          "comment": "a node of exactly 4,096 index children",
+          "flags": [
+            "NodeFanout"
+          ],
+          "inputs": {
+            "kind": "index",
+            "level": 1,
+            "pattern": "index-children-sequence",
+            "count": 4096
+          },
+          "expect": "Ok",
+          "count": 4096
+        },
+        {
+          "tcId": 177,
+          "comment": "a node of 4,097 index children",
+          "flags": [
+            "NodeFanout"
+          ],
+          "inputs": {
+            "kind": "index",
+            "level": 1,
+            "pattern": "index-children-sequence",
+            "count": 4097
+          },
+          "expect": "Limit"
         }
       ]
     },
@@ -2234,7 +2610,7 @@
       "type": "IndexTree",
       "tests": [
         {
-          "tcId": 156,
+          "tcId": 178,
           "comment": "a directory",
           "flags": [
             "Lookup"
@@ -2263,7 +2639,7 @@
           "kind": 2
         },
         {
-          "tcId": 157,
+          "tcId": 179,
           "comment": "a file whose name sorts before the slash",
           "flags": [
             "Lookup"
@@ -2292,7 +2668,7 @@
           "kind": 1
         },
         {
-          "tcId": 158,
+          "tcId": 180,
           "comment": "a file whose name sorts before the slash too",
           "flags": [
             "Lookup"
@@ -2321,7 +2697,7 @@
           "kind": 1
         },
         {
-          "tcId": 159,
+          "tcId": 181,
           "comment": "a directory in the second leaf",
           "flags": [
             "Lookup"
@@ -2350,7 +2726,7 @@
           "kind": 2
         },
         {
-          "tcId": 160,
+          "tcId": 182,
           "comment": "a name between a/b and what lies below it",
           "flags": [
             "Lookup"
@@ -2379,7 +2755,7 @@
           "kind": 1
         },
         {
-          "tcId": 161,
+          "tcId": 183,
           "comment": "a file below it",
           "flags": [
             "Lookup"
@@ -2408,7 +2784,7 @@
           "kind": 1
         },
         {
-          "tcId": 162,
+          "tcId": 184,
           "comment": "a file whose name sorts after the slash",
           "flags": [
             "Lookup"
@@ -2437,7 +2813,7 @@
           "kind": 1
         },
         {
-          "tcId": 163,
+          "tcId": 185,
           "comment": "a symlink",
           "flags": [
             "Lookup"
@@ -2466,7 +2842,7 @@
           "kind": 3
         },
         {
-          "tcId": 164,
+          "tcId": 186,
           "comment": "the last entry",
           "flags": [
             "Lookup"
@@ -2495,7 +2871,7 @@
           "kind": 2
         },
         {
-          "tcId": 165,
+          "tcId": 187,
           "comment": "a name between two entries",
           "flags": [
             "NotFound"
@@ -2523,7 +2899,7 @@
           "found": 0
         },
         {
-          "tcId": 166,
+          "tcId": 188,
           "comment": "a name below a file's sibling",
           "flags": [
             "NotFound"
@@ -2551,7 +2927,7 @@
           "found": 0
         },
         {
-          "tcId": 167,
+          "tcId": 189,
           "comment": "a name before every entry",
           "flags": [
             "NotFound"
@@ -2579,7 +2955,7 @@
           "found": 0
         },
         {
-          "tcId": 168,
+          "tcId": 190,
           "comment": "a name after every entry",
           "flags": [
             "NotFound"
@@ -2607,7 +2983,7 @@
           "found": 0
         },
         {
-          "tcId": 169,
+          "tcId": 191,
           "comment": "a prefix of an entry that is not an entry",
           "flags": [
             "NotFound"
@@ -2635,7 +3011,7 @@
           "found": 0
         },
         {
-          "tcId": 170,
+          "tcId": 192,
           "comment": "a name below a leaf entry",
           "flags": [
             "NotFound"
@@ -2663,7 +3039,7 @@
           "found": 0
         },
         {
-          "tcId": 171,
+          "tcId": 193,
           "comment": "a lookup of the empty path",
           "flags": [
             "BadLookup"
@@ -2690,7 +3066,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 172,
+          "tcId": 194,
           "comment": "a lookup of a path with an empty component",
           "flags": [
             "BadLookup"
@@ -2717,7 +3093,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 173,
+          "tcId": 195,
           "comment": "a lookup of an absolute path",
           "flags": [
             "BadLookup"
@@ -2744,7 +3120,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 174,
+          "tcId": 196,
           "comment": "a lookup of a path with a trailing slash",
           "flags": [
             "BadLookup"
@@ -2771,7 +3147,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 175,
+          "tcId": 197,
           "comment": "a lookup of a path with a dot-dot",
           "flags": [
             "BadLookup"
@@ -2798,7 +3174,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 176,
+          "tcId": 198,
           "comment": "a lookup of a path with a NUL",
           "flags": [
             "BadLookup"
@@ -2825,7 +3201,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 177,
+          "tcId": 199,
           "comment": "a lookup of a component of 256 bytes",
           "flags": [
             "BadLookup"
@@ -2852,7 +3228,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 178,
+          "tcId": 200,
           "comment": "a lookup of a path of 4,097 bytes",
           "flags": [
             "BadLookup"
@@ -2879,7 +3255,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 179,
+          "tcId": 201,
           "comment": "a lookup of a path of 4,096 bytes finds nothing",
           "flags": [
             "BadLookup"
@@ -2907,7 +3283,7 @@
           "found": 0
         },
         {
-          "tcId": 180,
+          "tcId": 202,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -2935,7 +3311,7 @@
           "children": "E a\nE a-b\nE a.txt\nE a0\nE b\nE e"
         },
         {
-          "tcId": 181,
+          "tcId": 203,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -2963,7 +3339,7 @@
           "children": "E a/b\nE a/b-x\nE a/c"
         },
         {
-          "tcId": 182,
+          "tcId": 204,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -2991,7 +3367,7 @@
           "children": "E a/b/c"
         },
         {
-          "tcId": 183,
+          "tcId": 205,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -3019,7 +3395,7 @@
           "children": ""
         },
         {
-          "tcId": 184,
+          "tcId": 206,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -3047,7 +3423,7 @@
           "children": ""
         },
         {
-          "tcId": 185,
+          "tcId": 207,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -3075,7 +3451,7 @@
           "children": ""
         },
         {
-          "tcId": 186,
+          "tcId": 208,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -3103,7 +3479,7 @@
           "children": ""
         },
         {
-          "tcId": 187,
+          "tcId": 209,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -3131,7 +3507,7 @@
           "children": ""
         },
         {
-          "tcId": 188,
+          "tcId": 210,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -3159,7 +3535,7 @@
           "paths": "a\na-b\na.txt\na/b\na/b-x\na/b/c\na/c\na0\nb\ne"
         },
         {
-          "tcId": 189,
+          "tcId": 211,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -3187,7 +3563,7 @@
           "paths": "a/b\na/b-x\na/b/c\na/c"
         },
         {
-          "tcId": 190,
+          "tcId": 212,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -3215,7 +3591,7 @@
           "paths": "a/b/c"
         },
         {
-          "tcId": 191,
+          "tcId": 213,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -3243,7 +3619,7 @@
           "paths": ""
         },
         {
-          "tcId": 192,
+          "tcId": 214,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -3271,7 +3647,7 @@
           "paths": ""
         },
         {
-          "tcId": 193,
+          "tcId": 215,
           "comment": "every path in order",
           "flags": [
             "ByteOrder"
@@ -3298,7 +3674,7 @@
           "paths": "a\na-b\na.txt\na/b\na/b-x\na/b/c\na/c\na0\nb\ne"
         },
         {
-          "tcId": 194,
+          "tcId": 216,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -3325,7 +3701,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 195,
+          "tcId": 217,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -3352,7 +3728,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 196,
+          "tcId": 218,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -3379,7 +3755,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 197,
+          "tcId": 219,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -3406,7 +3782,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 198,
+          "tcId": 220,
           "comment": "a tree of one leaf, every path in order",
           "flags": [
             "TreeShape"
@@ -3430,7 +3806,7 @@
           "paths": "a\na-b\na.txt\na/b\na/b-x\na/b/c\na/c\na0\nb\ne"
         },
         {
-          "tcId": 199,
+          "tcId": 221,
           "comment": "an empty index",
           "flags": [
             "TreeShape"
@@ -3454,7 +3830,7 @@
           "paths": ""
         },
         {
-          "tcId": 200,
+          "tcId": 222,
           "comment": "an empty index",
           "flags": [
             "TreeShape"
@@ -3479,7 +3855,7 @@
           "found": 0
         },
         {
-          "tcId": 201,
+          "tcId": 223,
           "comment": "an empty index",
           "flags": [
             "TreeShape"
@@ -3504,7 +3880,7 @@
           "children": ""
         },
         {
-          "tcId": 202,
+          "tcId": 224,
           "comment": "a directory with entries below it and none of its own is listed as implied",
           "flags": [
             "ImpliedParent"
@@ -3529,7 +3905,7 @@
           "children": "E x-1\nI x"
         },
         {
-          "tcId": 203,
+          "tcId": 225,
           "comment": "a directory with entries below it and none of its own is listed as implied",
           "flags": [
             "ImpliedParent"
@@ -3554,7 +3930,7 @@
           "children": "E x/k\nI x/y"
         },
         {
-          "tcId": 204,
+          "tcId": 226,
           "comment": "a directory with entries below it and none of its own is listed as implied",
           "flags": [
             "ImpliedParent"
@@ -3579,7 +3955,7 @@
           "children": "E x/y/w\nE x/y/z"
         },
         {
-          "tcId": 205,
+          "tcId": 227,
           "comment": "a walk below a directory that has no entry",
           "flags": [
             "ImpliedParent"
@@ -3604,7 +3980,7 @@
           "paths": "x/k\nx/y/w\nx/y/z"
         },
         {
-          "tcId": 206,
+          "tcId": 228,
           "comment": "a file with an entry below it is read",
           "flags": [
             "ImpliedParent"
@@ -3629,7 +4005,7 @@
           "paths": "f/g"
         },
         {
-          "tcId": 207,
+          "tcId": 229,
           "comment": "a lookup in a leaf that lost an entry is not a miss",
           "flags": [
             "EntryRemoved"
@@ -3656,7 +4032,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 208,
+          "tcId": 230,
           "comment": "a lookup in a leaf that lost an entry is not a miss",
           "flags": [
             "EntryRemoved"
@@ -3683,7 +4059,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 209,
+          "tcId": 231,
           "comment": "a lookup in a leaf that lost an entry is not a miss",
           "flags": [
             "EntryRemoved"
@@ -3710,7 +4086,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 210,
+          "tcId": 232,
           "comment": "a lookup in a leaf that is intact still answers",
           "flags": [
             "EntryRemoved"
@@ -3739,7 +4115,7 @@
           "kind": 1
         },
         {
-          "tcId": 211,
+          "tcId": 233,
           "comment": "a walk over a leaf that lost an entry",
           "flags": [
             "EntryRemoved"
@@ -3766,7 +4142,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 212,
+          "tcId": 234,
           "comment": "a listing of a directory held in a leaf that lost an entry",
           "flags": [
             "EntryRemoved"
@@ -3793,7 +4169,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 213,
+          "tcId": 235,
           "comment": "every path in order over a leaf that lost an entry",
           "flags": [
             "EntryRemoved"
@@ -3819,7 +4195,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 214,
+          "tcId": 236,
           "comment": "a root leaf that lost an entry the root still counts",
           "flags": [
             "EntryRemoved"
@@ -3843,7 +4219,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 215,
+          "tcId": 237,
           "comment": "a leaf removed from its parent while the root keeps its count",
           "flags": [
             "EntryRemoved"
@@ -3868,7 +4244,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 216,
+          "tcId": 238,
           "comment": "a leaf swapped for one that points a path at another object",
           "flags": [
             "PointedElsewhere"
@@ -3895,7 +4271,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 217,
+          "tcId": 239,
           "comment": "a leaf swapped for one that points a path at another object",
           "flags": [
             "PointedElsewhere"
@@ -3922,7 +4298,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 218,
+          "tcId": 240,
           "comment": "a walk over the swapped leaf",
           "flags": [
             "PointedElsewhere"
@@ -3949,7 +4325,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 219,
+          "tcId": 241,
           "comment": "a root node swapped",
           "flags": [
             "PointedElsewhere"
@@ -3975,7 +4351,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 220,
+          "tcId": 242,
           "comment": "a leaf with one flipped byte",
           "flags": [
             "PointedElsewhere"
@@ -4002,7 +4378,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 221,
+          "tcId": 243,
           "comment": "a child whose first key has an empty component",
           "flags": [
             "BadFirstKey"
@@ -4027,7 +4403,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 222,
+          "tcId": 244,
           "comment": "a child whose first key is empty",
           "flags": [
             "BadFirstKey"
@@ -4052,7 +4428,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 223,
+          "tcId": 245,
           "comment": "a child whose first key is absolute",
           "flags": [
             "BadFirstKey"
@@ -4077,7 +4453,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 224,
+          "tcId": 246,
           "comment": "a child whose first key has a dot-dot",
           "flags": [
             "BadFirstKey"
@@ -4102,7 +4478,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 225,
+          "tcId": 247,
           "comment": "a child whose first key is 4,097 bytes",
           "flags": [
             "BadFirstKey"
@@ -4127,7 +4503,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 226,
+          "tcId": 248,
           "comment": "a child whose first key is 4,096 bytes and a path of that length",
           "flags": [
             "BadFirstKey"
@@ -4154,7 +4530,7 @@
           "kind": 2
         },
         {
-          "tcId": 227,
+          "tcId": 249,
           "comment": "a leaf entry with a bad path is read as one",
           "flags": [
             "BadFirstKey"
@@ -4178,7 +4554,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 228,
+          "tcId": 250,
           "comment": "children whose first keys decrease",
           "flags": [
             "TreeChecks"
@@ -4203,7 +4579,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 229,
+          "tcId": 251,
           "comment": "a first key that is not the child's first path",
           "flags": [
             "TreeChecks"
@@ -4230,7 +4606,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 230,
+          "tcId": 252,
           "comment": "a root that claims a level above its node's",
           "flags": [
             "TreeChecks"
@@ -4256,7 +4632,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 231,
+          "tcId": 253,
           "comment": "a root that counts one more than its tree",
           "flags": [
             "TreeChecks"
@@ -4283,7 +4659,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 232,
+          "tcId": 254,
           "comment": "a root of level 16",
           "flags": [
             "TreeChecks"
@@ -4309,7 +4685,87 @@
           "expect": "Limit"
         },
         {
-          "tcId": 233,
+          "tcId": 255,
+          "comment": "a tree of 16 levels, a root of level 15",
+          "flags": [
+            "TreeDepth"
+          ],
+          "inputs": {
+            "kek": "38faaf691ef2d35bad0bf8f8f5eb0a6cb7288f9c95d708420355bb36f905f6b2",
+            "vaultId": "6e20c4d9f842d7b5e44c55867b531750",
+            "rootBlobId": "718e5720501472f79add3c5799aecfc637899de4308fa9a02e84903192bba6e5",
+            "rootBlobHash": "be6f64de036ea2ec5245311ba6dd2f995b6484a64b55f4282eefbfb8c819edb7",
+            "rootEpoch": 2,
+            "rootLevel": 15,
+            "rootCount": "1",
+            "blobIds": "50cae288ac139269fd15980e0213ca4410eb2f4632b333e2dfb435db55811a02d56e9878484a5c1bb2e5e880b9f10538e1cc3a609f857f6bf60a60d9d69dc5e328aa6864258d550756991b57edb30fa80e6aaa05d3407be545f9e940a8f5b34e08f2fe37e9c3ef7d34843d2d4db8ef7f78d6a7f3b43f032daf82cf65d2aeed33536294435b987b96d5823eb6e53d83f62f1936b5519f6dbb0ff97febfa20fc203a7ae5bd362d775589fc9efc3de55639e20e0e57a14e66ca8cdbc394329f22298e40439f26e4610c134600086587381bfb5ba9ebb84285da233264c54489623ce4dc5a0248e26df2720e6b5c633b347101e69539bff8856072e64e2199561a43d2695bb0ae5ec97750cfedde0066866d6845fa70fd2dab4d7ff61cd6c796b7b218542074c9450817c002a0aad647bc15b4c4939da7833b5056262231896df9f9fedb415717ae63f93649b01ce69adcb514f965f71375b1da0600f8bea4a8e1ef932a3fdee30efe448ee1d1acf5c5cef8a515717c842e67f26efb90f0708b9b883f77c852afa2bcd05a9be46ddd7f4f17372f84793d701156792d46d00c53ee71ecbe1f34b174959f6e852b2e9f2be7d8bce06fc7e54b31c572e7ea3718303116192fa7aace09352dc05066b6c42c1b782f0540d832ecbcbd6109be39e9de8c9b718e5720501472f79add3c5799aecfc637899de4308fa9a02e84903192bba6e5",
+            "blobLens": [
+              195,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157
+            ],
+            "blobs": "6969cab508f7e709d4bf8eb56d2fd4d4d7f729d351abeda82fd3124ca9b9ee28f72ac518c7741e80aaf1872661de6a654412d93ca325301cc9020b63a1b21e1b97936df505995f4c34196e5d8aed529d950cb197c9845d4f74e6cf14974d15b101a4a2f6f486d0ed97b2bf7a6ac491dfa622bd8af93b38072ea0a361f2cb9fe1f620d57096b6175c13295498250b31337595d73231226d692bd3a411837bcc5aac210c63b887e964b419d98b3310c02c92ea3119d10b9700f08fa14cd6c008d025100ce963e5d4c4737bfda6cdd2404925c87d5cc597c684d783b8f775251acb32ff8b0780e744bf880399d2ea692b9610c7e3b4c3ac482039f7b4d47108e955a995c16a00672719a1ef3b5b6f8c97d01cb9f86ba4b163c1d8f5605abfbcb12bad406ec85ab3395e1e521eb48cb68216dcd6f3eed135eca0eb38beeb30410f5a42c11d7fa1d7fe8b0fe1804e882a580b4419284b12dfea9436dd8b75dbf98f5c15c3c13f5d1815859ff9df8b29ad8e1525718a4a20f56b2217713c22f29d3ac94c1dce10484281a83ca5fcf735ffc004944263bb0af33200e998ff18f3a52fcbdd606ebcc83c54e4aa3d46082b17b974e43aada87546065d725e7ebe023d4794abd0551c34e5a2811b03816340ab8c546a553739fb97d57f707a849c27d01c63ed65c61f8700afbd72ff72ad0c80ae14f1fbd716d02e491c6aac05746356eddbc8fdea724e288c3ef38058de1608260807819f893f79997fc8efbc7b12227484c42703d5186b350935e22d39a474fc6840b57779caa01120d129d028026451db4257a8f45770da62f8cd6ce71d9fdc086b128eb8af36909535dad45731d54538d0aacd7a3a96006e0385b1874afcfc6ca798e7a4574d03c908152d5c0559cbe7ca570c68dbc55ab34a6d7f1cbacc0545f0409f623eba7b56f103024f9edd7a1a2dcf540d05cc9de7dfec63da95299ff9012c55c03b1d440a26147ac352dfdfd185506c29080f3244b8ae75a424592e18696ceefebb423794bc32ea49b0c84e851ac2f449827a75c72f1a22d47a10af6e15850b113c0151338e427a336742aa3b1b17155b92e310be74b7c58689b94d5bf5ba8e3d18a6dd1d0bfe3fff8a924033b79718298d93b04ffe11ee0ceef2199468912bea93ac421da5600a5b533a924da958c09025848afaa9788e32b72b449d987c056a6c9e742c044bad7d0d13d17914aa494ba62dd4750ed6fb931cdb41f947d2699938fde0c748a346d23ef8d3887a9c616131adb6d88fd48ac4d5dd3a2144582b8ddbd269b132cf1587522f50aff2927a8f135de00ae9e5b5a2d22939e1d6207cc42910446f2f6a90d9b58ab4977bea6655e462f8be87c685514f85cf1de04c62268cee401d3bd557cfedc5d99b2f93d78510e983d2655091d8b67c79548afa9a8c5ceb02fbbc5846056e9fdbc2b17b5aa664fcea15a74f95a6ee69261fcb24638fa1579133f3697119e26658017e6036966fd0f26a7a37b4e091e7bb854c62e8f03484373cd45312962394e736ae86c3fe50d0f3a5199b6081d5354a4e4910e07c85d6e9819b1cd076ce3e63ecc9a478fe2d8878e83654f7bc2690755051aa6ace62d8daca8751efed95ca30f0fd3c44a1c1398dbfbf494062f41bb3e02826537c8b20aade5089582d543ce467adf027ecbaa9a6a81dd360d39541013a2fa95407f8d161e38040cfa7e62a4195e7a2c706a062e32fd8bea9081ec9f03c84ab656481dff9349f67ec970777670e27bce4d1d379256e7d6b8e52db4683b924ff4b6172a38801ce15f9fc89285c7d40224395bfa055940aa52459a20bc221c4759d821fc9e38f2f8342a9321105f3f55558e22c2ce0c86668e452b2abfbe56d06cd2ecb105d90f9fe925c006a414ba901e43b8eaf6ceb652f37f8d556d087d9d31dd02492833b07e752d5cc78a87b0abd78a5a3db615bac0316fdc1125bf6c7c992cefe1291102703a4c18b7a4252d5fed1da60340bfef5c29dc15f27d3532dc774b3e5b546656609b1e962ace0a3f5c6557b90a6f99e89ad1c8a47e972230efeee654856ca3c937fab12c71b96c3ffc638c82e459e34532131fd128189e06b9a03f07d8dba3fbda9e22fa328181051c64015fad12fdb10b3b54a2b26cc37d477416e70e24852ad1647bc1dae919f46f37dd53f73aadae818ca2b2ec24ae14f358e1e938f917e69e6eb58760ded653ad54840ab0b22b6e5d06e66971ead304a033caaf86329b75ee07e641863659872e80eab6dd16ad9d08935883329973a88871041be417eaba27a701aac4ba9133b55ecac98ddcaa959df8fa84af7a60814f8c72f76d0274c79e7cc7f18dae1beafe8adea227f1ad42d7be8dd9253ac88ae9e7e0fad415c0638e321397986aa813e202b91212280ffb749c020fc19a0853e40fe8a5bfa3f8b18bc3119a00c27adfc48e0fc6733aa86874ef782b3892fe7962cfa288329a5516dc3f122cd4cc9f05cfbe67df7e3167d4d4efb93cae58f53d67bf239c0acb9e61872fb497331f59d6958fdb62ab6dc1ca0338ea4eef69cda2f470022e62578e4547bfaeb41a310df863c4127a14262c71b1e7292271af9908dad8b51701c17158691464a5ea150727ba51bda2e18ced20c1784155d8201f29aee93103a3f81fb47f2de2c33bd2b629cda4a81574c4efdf8ac132c040744214dd70007f88a402f265fb944f9679b9df0041ec358c84ac55ff447aa577a7035a6cfc6a9ab96c0d7d6dbb8a6ba16a97c112b47fe3fff685dc71cff7e683c6abac791af03bc9a7ae26b4a6f52aa61b98866ca1f6aeb5fe2fcf3c686c5635960df9e92813a8612826398b4631e97affc52fb8ac897fef33c379c7601358124ace8d78ee0a8fbdb53cc68bcfd171e050ff5eaf73ffc26a531ad443a11a1ee879b84eba548f7fa39eafd10e3579cd4f90def569166de768cdd80a6781d5c707abc17e21d323ae6590dd2314947ee4aed75c29a63507366b76b89fd01955d04c0f5ae8642cd4d6603ce7b5f622133bd4978ea386f583913a5116b848d68900be3b1a3b633cf93839b30cebddd1679c9b72fe652028e2f9945621fe3509348aeebcd4b4b5d111314c4565d63ac80390e3d8baf3b9360acdcf51de195f9e38ba13b4ad0326aaf00acd2f3adad736310e16107e067a5392295833f5070891b4d58b5adeccb4124c077cebe899ac810ca170de825265830fdd1d59543ee12b8b75156f9325e697a6f793b426cff36c5a458d3e167daed0d7ded4e6e55a36788b01e2deda240eb5ff1590a5fd8e1004a777e5bd643ca23807cf22110184beffda7f34e952af39762977ea0b6c2621e5aa5f73903b2acea72325d01b1d6cfa184696144c8669dd9000a58f4622e277e7d968a5b30b3ee744437d9fd29e0e5a7e816442ec0a504fd923024bfee337ecd48f53a7283f98661f13923c40576e5a5dfda5adc709a30600f3966d241020a6dc14bb32cf8d90f024603b6d059be354a1277244fc818c3e9138b4930a02307e1528ac13724dc6e8929fe18d113d74b970da0d5ed95abb72680f6c26181995433dcc9806c0d2253f4cfae70b5a1dd38a153548b39e78df663afd6f879",
+            "mode": "get",
+            "path": "61"
+          },
+          "expect": "Ok",
+          "found": 1,
+          "kind": 1
+        },
+        {
+          "tcId": 256,
+          "comment": "a tree of 16 levels that says its root is level 16",
+          "flags": [
+            "TreeDepth"
+          ],
+          "inputs": {
+            "kek": "38faaf691ef2d35bad0bf8f8f5eb0a6cb7288f9c95d708420355bb36f905f6b2",
+            "vaultId": "6e20c4d9f842d7b5e44c55867b531750",
+            "rootBlobId": "718e5720501472f79add3c5799aecfc637899de4308fa9a02e84903192bba6e5",
+            "rootBlobHash": "be6f64de036ea2ec5245311ba6dd2f995b6484a64b55f4282eefbfb8c819edb7",
+            "rootEpoch": 2,
+            "rootLevel": 16,
+            "rootCount": "1",
+            "blobIds": "50cae288ac139269fd15980e0213ca4410eb2f4632b333e2dfb435db55811a02d56e9878484a5c1bb2e5e880b9f10538e1cc3a609f857f6bf60a60d9d69dc5e328aa6864258d550756991b57edb30fa80e6aaa05d3407be545f9e940a8f5b34e08f2fe37e9c3ef7d34843d2d4db8ef7f78d6a7f3b43f032daf82cf65d2aeed33536294435b987b96d5823eb6e53d83f62f1936b5519f6dbb0ff97febfa20fc203a7ae5bd362d775589fc9efc3de55639e20e0e57a14e66ca8cdbc394329f22298e40439f26e4610c134600086587381bfb5ba9ebb84285da233264c54489623ce4dc5a0248e26df2720e6b5c633b347101e69539bff8856072e64e2199561a43d2695bb0ae5ec97750cfedde0066866d6845fa70fd2dab4d7ff61cd6c796b7b218542074c9450817c002a0aad647bc15b4c4939da7833b5056262231896df9f9fedb415717ae63f93649b01ce69adcb514f965f71375b1da0600f8bea4a8e1ef932a3fdee30efe448ee1d1acf5c5cef8a515717c842e67f26efb90f0708b9b883f77c852afa2bcd05a9be46ddd7f4f17372f84793d701156792d46d00c53ee71ecbe1f34b174959f6e852b2e9f2be7d8bce06fc7e54b31c572e7ea3718303116192fa7aace09352dc05066b6c42c1b782f0540d832ecbcbd6109be39e9de8c9b718e5720501472f79add3c5799aecfc637899de4308fa9a02e84903192bba6e5",
+            "blobLens": [
+              195,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157,
+              157
+            ],
+            "blobs": "6969cab508f7e709d4bf8eb56d2fd4d4d7f729d351abeda82fd3124ca9b9ee28f72ac518c7741e80aaf1872661de6a654412d93ca325301cc9020b63a1b21e1b97936df505995f4c34196e5d8aed529d950cb197c9845d4f74e6cf14974d15b101a4a2f6f486d0ed97b2bf7a6ac491dfa622bd8af93b38072ea0a361f2cb9fe1f620d57096b6175c13295498250b31337595d73231226d692bd3a411837bcc5aac210c63b887e964b419d98b3310c02c92ea3119d10b9700f08fa14cd6c008d025100ce963e5d4c4737bfda6cdd2404925c87d5cc597c684d783b8f775251acb32ff8b0780e744bf880399d2ea692b9610c7e3b4c3ac482039f7b4d47108e955a995c16a00672719a1ef3b5b6f8c97d01cb9f86ba4b163c1d8f5605abfbcb12bad406ec85ab3395e1e521eb48cb68216dcd6f3eed135eca0eb38beeb30410f5a42c11d7fa1d7fe8b0fe1804e882a580b4419284b12dfea9436dd8b75dbf98f5c15c3c13f5d1815859ff9df8b29ad8e1525718a4a20f56b2217713c22f29d3ac94c1dce10484281a83ca5fcf735ffc004944263bb0af33200e998ff18f3a52fcbdd606ebcc83c54e4aa3d46082b17b974e43aada87546065d725e7ebe023d4794abd0551c34e5a2811b03816340ab8c546a553739fb97d57f707a849c27d01c63ed65c61f8700afbd72ff72ad0c80ae14f1fbd716d02e491c6aac05746356eddbc8fdea724e288c3ef38058de1608260807819f893f79997fc8efbc7b12227484c42703d5186b350935e22d39a474fc6840b57779caa01120d129d028026451db4257a8f45770da62f8cd6ce71d9fdc086b128eb8af36909535dad45731d54538d0aacd7a3a96006e0385b1874afcfc6ca798e7a4574d03c908152d5c0559cbe7ca570c68dbc55ab34a6d7f1cbacc0545f0409f623eba7b56f103024f9edd7a1a2dcf540d05cc9de7dfec63da95299ff9012c55c03b1d440a26147ac352dfdfd185506c29080f3244b8ae75a424592e18696ceefebb423794bc32ea49b0c84e851ac2f449827a75c72f1a22d47a10af6e15850b113c0151338e427a336742aa3b1b17155b92e310be74b7c58689b94d5bf5ba8e3d18a6dd1d0bfe3fff8a924033b79718298d93b04ffe11ee0ceef2199468912bea93ac421da5600a5b533a924da958c09025848afaa9788e32b72b449d987c056a6c9e742c044bad7d0d13d17914aa494ba62dd4750ed6fb931cdb41f947d2699938fde0c748a346d23ef8d3887a9c616131adb6d88fd48ac4d5dd3a2144582b8ddbd269b132cf1587522f50aff2927a8f135de00ae9e5b5a2d22939e1d6207cc42910446f2f6a90d9b58ab4977bea6655e462f8be87c685514f85cf1de04c62268cee401d3bd557cfedc5d99b2f93d78510e983d2655091d8b67c79548afa9a8c5ceb02fbbc5846056e9fdbc2b17b5aa664fcea15a74f95a6ee69261fcb24638fa1579133f3697119e26658017e6036966fd0f26a7a37b4e091e7bb854c62e8f03484373cd45312962394e736ae86c3fe50d0f3a5199b6081d5354a4e4910e07c85d6e9819b1cd076ce3e63ecc9a478fe2d8878e83654f7bc2690755051aa6ace62d8daca8751efed95ca30f0fd3c44a1c1398dbfbf494062f41bb3e02826537c8b20aade5089582d543ce467adf027ecbaa9a6a81dd360d39541013a2fa95407f8d161e38040cfa7e62a4195e7a2c706a062e32fd8bea9081ec9f03c84ab656481dff9349f67ec970777670e27bce4d1d379256e7d6b8e52db4683b924ff4b6172a38801ce15f9fc89285c7d40224395bfa055940aa52459a20bc221c4759d821fc9e38f2f8342a9321105f3f55558e22c2ce0c86668e452b2abfbe56d06cd2ecb105d90f9fe925c006a414ba901e43b8eaf6ceb652f37f8d556d087d9d31dd02492833b07e752d5cc78a87b0abd78a5a3db615bac0316fdc1125bf6c7c992cefe1291102703a4c18b7a4252d5fed1da60340bfef5c29dc15f27d3532dc774b3e5b546656609b1e962ace0a3f5c6557b90a6f99e89ad1c8a47e972230efeee654856ca3c937fab12c71b96c3ffc638c82e459e34532131fd128189e06b9a03f07d8dba3fbda9e22fa328181051c64015fad12fdb10b3b54a2b26cc37d477416e70e24852ad1647bc1dae919f46f37dd53f73aadae818ca2b2ec24ae14f358e1e938f917e69e6eb58760ded653ad54840ab0b22b6e5d06e66971ead304a033caaf86329b75ee07e641863659872e80eab6dd16ad9d08935883329973a88871041be417eaba27a701aac4ba9133b55ecac98ddcaa959df8fa84af7a60814f8c72f76d0274c79e7cc7f18dae1beafe8adea227f1ad42d7be8dd9253ac88ae9e7e0fad415c0638e321397986aa813e202b91212280ffb749c020fc19a0853e40fe8a5bfa3f8b18bc3119a00c27adfc48e0fc6733aa86874ef782b3892fe7962cfa288329a5516dc3f122cd4cc9f05cfbe67df7e3167d4d4efb93cae58f53d67bf239c0acb9e61872fb497331f59d6958fdb62ab6dc1ca0338ea4eef69cda2f470022e62578e4547bfaeb41a310df863c4127a14262c71b1e7292271af9908dad8b51701c17158691464a5ea150727ba51bda2e18ced20c1784155d8201f29aee93103a3f81fb47f2de2c33bd2b629cda4a81574c4efdf8ac132c040744214dd70007f88a402f265fb944f9679b9df0041ec358c84ac55ff447aa577a7035a6cfc6a9ab96c0d7d6dbb8a6ba16a97c112b47fe3fff685dc71cff7e683c6abac791af03bc9a7ae26b4a6f52aa61b98866ca1f6aeb5fe2fcf3c686c5635960df9e92813a8612826398b4631e97affc52fb8ac897fef33c379c7601358124ace8d78ee0a8fbdb53cc68bcfd171e050ff5eaf73ffc26a531ad443a11a1ee879b84eba548f7fa39eafd10e3579cd4f90def569166de768cdd80a6781d5c707abc17e21d323ae6590dd2314947ee4aed75c29a63507366b76b89fd01955d04c0f5ae8642cd4d6603ce7b5f622133bd4978ea386f583913a5116b848d68900be3b1a3b633cf93839b30cebddd1679c9b72fe652028e2f9945621fe3509348aeebcd4b4b5d111314c4565d63ac80390e3d8baf3b9360acdcf51de195f9e38ba13b4ad0326aaf00acd2f3adad736310e16107e067a5392295833f5070891b4d58b5adeccb4124c077cebe899ac810ca170de825265830fdd1d59543ee12b8b75156f9325e697a6f793b426cff36c5a458d3e167daed0d7ded4e6e55a36788b01e2deda240eb5ff1590a5fd8e1004a777e5bd643ca23807cf22110184beffda7f34e952af39762977ea0b6c2621e5aa5f73903b2acea72325d01b1d6cfa184696144c8669dd9000a58f4622e277e7d968a5b30b3ee744437d9fd29e0e5a7e816442ec0a504fd923024bfee337ecd48f53a7283f98661f13923c40576e5a5dfda5adc709a30600f3966d241020a6dc14bb32cf8d90f024603b6d059be354a1277244fc818c3e9138b4930a02307e1528ac13724dc6e8929fe18d113d74b970da0d5ed95abb72680f6c26181995433dcc9806c0d2253f4cfae70b5a1dd38a153548b39e78df663afd6f879",
+            "mode": "get",
+            "path": "61"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 257,
           "comment": "a lookup that does not need the missing leaf",
           "flags": [
             "TreeChecks"
@@ -4337,7 +4793,7 @@
           "kind": 2
         },
         {
-          "tcId": 234,
+          "tcId": 258,
           "comment": "a root of an epoch the reader holds no key for",
           "flags": [
             "TreeChecks"
@@ -4363,7 +4819,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 235,
+          "tcId": 259,
           "comment": "a root reference without an epoch",
           "flags": [
             "TreeChecks"
@@ -4394,7 +4850,7 @@
       "type": "ManifestCheck",
       "tests": [
         {
-          "tcId": 236,
+          "tcId": 260,
           "comment": "an entry that agrees with its manifest",
           "flags": [
             "ManifestCheck"
@@ -4416,7 +4872,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 237,
+          "tcId": 261,
           "comment": "another object",
           "flags": [
             "ManifestCheck"
@@ -4438,7 +4894,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 238,
+          "tcId": 262,
           "comment": "another DEK",
           "flags": [
             "ManifestCheck"
@@ -4460,7 +4916,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 239,
+          "tcId": 263,
           "comment": "the next version",
           "flags": [
             "ManifestCheck"
@@ -4482,7 +4938,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 240,
+          "tcId": 264,
           "comment": "the previous version",
           "flags": [
             "ManifestCheck"
@@ -4504,7 +4960,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 241,
+          "tcId": 265,
           "comment": "another class",
           "flags": [
             "ManifestCheck"
@@ -4526,7 +4982,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 242,
+          "tcId": 266,
           "comment": "a manifest read from another blob",
           "flags": [
             "ManifestCheck"
@@ -4548,7 +5004,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 243,
+          "tcId": 267,
           "comment": "a manifest whose sealed bytes hash to another value",
           "flags": [
             "ManifestCheck"
@@ -4570,7 +5026,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 244,
+          "tcId": 268,
           "comment": "everything differs",
           "flags": [
             "ManifestCheck"
@@ -4592,7 +5048,416 @@
           "expect": "Binding"
         }
       ]
+    },
+    {
+      "type": "RootParse",
+      "tests": [
+        {
+          "tcId": 269,
+          "comment": "a root of one empty leaf",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a320582001010101010101010101010101010101010101010101010101010101010101012158202121212121212121212121212121212121212121212121212121212121212121220221002200"
+          },
+          "expect": "Ok",
+          "level": 0,
+          "leafCount": 0
+        },
+        {
+          "tcId": 270,
+          "comment": "a root of level 3",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e240"
+          },
+          "expect": "Ok",
+          "level": 3,
+          "leafCount": 123456
+        },
+        {
+          "tcId": 271,
+          "comment": "a root of level 14",
+          "flags": [
+            "RootLimit"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202210e2201"
+          },
+          "expect": "Ok",
+          "level": 14,
+          "leafCount": 1
+        },
+        {
+          "tcId": 272,
+          "comment": "a root of level 15, the deepest tree",
+          "flags": [
+            "RootLimit"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202210f2201"
+          },
+          "expect": "Ok",
+          "level": 15,
+          "leafCount": 1
+        },
+        {
+          "tcId": 273,
+          "comment": "a root of level 16",
+          "flags": [
+            "RootLimit"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a320582001010101010101010101010101010101010101010101010101010101010101012158202121212121212121212121212121212121212121212121212121212121212121220221102201"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 274,
+          "comment": "a root of level 17",
+          "flags": [
+            "RootLimit"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a320582001010101010101010101010101010101010101010101010101010101010101012158202121212121212121212121212121212121212121212121212121212121212121220221112201"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 275,
+          "comment": "a root of level 255",
+          "flags": [
+            "RootLimit"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022118ff2201"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 276,
+          "comment": "a root of level 256",
+          "flags": [
+            "RootLimit"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202211901002201"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 277,
+          "comment": "a root of level 2^64 − 1",
+          "flags": [
+            "RootLimit"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202211bffffffffffffffff2201"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 278,
+          "comment": "a leaf count of 2^53",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022102221b0020000000000000"
+          },
+          "expect": "Ok",
+          "level": 2,
+          "leafCount": 9007199254740992
+        },
+        {
+          "tcId": 279,
+          "comment": "a root without one of its fields",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a22103221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 280,
+          "comment": "a root without one of its fields",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a220a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 281,
+          "comment": "a root without one of its fields",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a220a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 282,
+          "comment": "a reference without its epoch: it must name a tree node",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a2205820010101010101010101010101010101010101010101010101010101010101010121582002020202020202020202020202020202020202020202020202020202020202022103221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 283,
+          "comment": "a reference with an all-zero blob ID",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200000000000000000000000000000000000000000000000000000000000000000215820020202020202020202020202020202020202020202020202020202020202020222022103221a0001e240"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 284,
+          "comment": "a reference with an all-zero blob hash",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200101010101010101010101010101010101010101010101010101010101010101215820000000000000000000000000000000000000000000000000000000000000000022022103221a0001e240"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 285,
+          "comment": "a reference with epoch 0",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200101010101010101010101010101010101010101010101010101010101010101215820020202020202020202020202020202020202020202020202020202020202020222002103221a0001e240"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 286,
+          "comment": "a reference with an epoch over 32 bits",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a320582001010101010101010101010101010101010101010101010101010101010101012158200202020202020202020202020202020202020202020202020202020202020202221b00000001000000002103221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 287,
+          "comment": "a reference that is a byte string",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320582001010101010101010101010101010101010101010101010101010101010101012103221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 288,
+          "comment": "a level that is text",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202216133221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 289,
+          "comment": "a leaf count that is null",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202210322f6"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 290,
+          "comment": "a reference without an epoch and a level of 16: the reference comes first",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a2205820010101010101010101010101010101010101010101010101010101010101010121582002020202020202020202020202020202020202020202020202020202020202022110221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 291,
+          "comment": "a level of 16 and no leaf count: the level comes first",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a220a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022110"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 292,
+          "comment": "an unknown critical key",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a420a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e2402301"
+          },
+          "expect": "UnknownCritical"
+        },
+        {
+          "tcId": 293,
+          "comment": "key 0 is ignored",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a4000120a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e240"
+          },
+          "expect": "Ok",
+          "level": 3,
+          "leafCount": 123456
+        },
+        {
+          "tcId": 294,
+          "comment": "key 4,095 is ignored",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a4190fff0120a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e240"
+          },
+          "expect": "Ok",
+          "level": 3,
+          "leafCount": 123456
+        },
+        {
+          "tcId": 295,
+          "comment": "key 4,096 is ignored",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a41910000120a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e240"
+          },
+          "expect": "Ok",
+          "level": 3,
+          "leafCount": 123456
+        },
+        {
+          "tcId": 296,
+          "comment": "a GREASE key is ignored",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a4190a0a0120a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e240"
+          },
+          "expect": "Ok",
+          "level": 3,
+          "leafCount": 123456
+        },
+        {
+          "tcId": 297,
+          "comment": "a negative GREASE key is ignored",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a420a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e240390a0901"
+          },
+          "expect": "Ok",
+          "level": 3,
+          "leafCount": 123456
+        },
+        {
+          "tcId": 298,
+          "comment": "a level 3 written in two bytes",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a3205820010101010101010101010101010101010101010101010101010101010101010121582021212121212121212121212121212121212121212121212121212121212121212202211803221a0001e240"
+          },
+          "expect": "NonCanonical"
+        },
+        {
+          "tcId": 299,
+          "comment": "a root followed by a byte",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e24000"
+          },
+          "expect": "TrailingBytes"
+        },
+        {
+          "tcId": 300,
+          "comment": "a root cut short",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a32058200101010101010101010101010101010101010101010101010101010101010101215820212121212121212121212121212121212121212121212121212121212121212122022103221a0001e2"
+          },
+          "expect": "Truncated"
+        }
+      ]
     }
   ],
-  "numberOfTests": 244
+  "numberOfTests": 300
 }

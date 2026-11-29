@@ -70,6 +70,12 @@ impl TestCase {
         }
     }
 
+    /// Adds one more expected output.
+    pub(crate) fn with_extra_output(mut self, name: &'static str, value: Input) -> Self {
+        self.outputs.push((name, value));
+        self
+    }
+
     /// Adds expected outputs.
     pub(crate) fn with_outputs(mut self, outputs: Vec<(&'static str, Input)>) -> Self {
         self.outputs = outputs;

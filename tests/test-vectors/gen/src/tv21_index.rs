@@ -520,6 +520,39 @@ pub(crate) fn entry_tests() -> Vec<TestCase> {
         &with(&dir, -100, uint(1)),
         "UnknownCritical",
     ));
+    // FS-20: a rewritten entry keeps the unknown keys 0 to 4,095 byte for byte and drops the
+    // others, GREASE included when its key is outside that range.
+    for (k, comment, kept) in [
+        (0, "a rewrite keeps key 0", true),
+        (5, "a rewrite keeps key 5", true),
+        (4095, "a rewrite keeps key 4,095", true),
+        (0x0a0a, "a rewrite keeps the GREASE key 0x0a0a", true),
+        (4096, "a rewrite drops key 4,096", false),
+        (
+            -0x0a0a,
+            "a rewrite drops the negative GREASE key, which is not in 0 to 4,095",
+            false,
+        ),
+    ] {
+        for (kind, base, path, target) in [
+            (1i64, &file, &b"docs/plan.txt"[..], None),
+            (2, &dir, &b"docs"[..], None),
+            (3, &link, &b"docs/link"[..], Some(&b"../target"[..])),
+        ] {
+            let fields = with(base, k, b(7, 3));
+            let written = if kept { map(&fields) } else { map(base) };
+            tests.push(
+                entry(
+                    comment,
+                    "UnknownCopy",
+                    map(&fields),
+                    "Ok",
+                    Some((kind, path, target)),
+                )
+                .with_extra_output("rewritten", Input::Bytes(written)),
+            );
+        }
+    }
     // The first key in key order decides.
     tests.extend([
         bad(
@@ -872,6 +905,309 @@ pub(crate) fn node_tests() -> Vec<TestCase> {
             &[map(&[(-1, bstr(b"a")), (-2, b(1, 32)), (-3, uint(1))])],
         ),
         "Schema",
+        None,
+    ));
+    // Nodes of exactly 4,096 and 4,097 entries or children, too long to write out: entry `i` is
+    // the directory `{-1: path, -2: 2}` with the path `i` as four lowercase hex digits, and
+    // child `i` has that path as its first key, a reference of 32 bytes 0x01 twice with epoch 2
+    // and a leaf count of 1.
+    for (comment, pattern, level, count, expect) in [
+        (
+            "a leaf of exactly 4,096 index entries",
+            "index-sequence",
+            0,
+            4096usize,
+            "Ok",
+        ),
+        (
+            "a leaf of 4,097 index entries",
+            "index-sequence",
+            0,
+            4097,
+            "Limit",
+        ),
+        (
+            "a node of exactly 4,096 index children",
+            "index-children-sequence",
+            1,
+            4096,
+            "Ok",
+        ),
+        (
+            "a node of 4,097 index children",
+            "index-children-sequence",
+            1,
+            4097,
+            "Limit",
+        ),
+    ] {
+        let case = TestCase::new(
+            comment,
+            &["NodeFanout"],
+            expect,
+            vec![
+                ("kind", Input::text("index")),
+                ("level", Input::Int(level)),
+                ("pattern", Input::text(pattern)),
+                ("count", Input::Int(int(count))),
+            ],
+        );
+        tests.push(if expect == "Ok" {
+            case.with_outputs(vec![("count", Input::Int(int(count)))])
+        } else {
+            case
+        });
+    }
+    tests
+}
+
+// ----------------------------------------------------------------------------------------------
+// The index root of the signed vault root
+
+/// A reference to a tree node, `{-1 blob_id, -2 blob_hash, -3 epoch}`.
+fn node_ref(n: u8) -> Vec<u8> {
+    map(&[(-1, b(n, 32)), (-2, b(n ^ 0x20, 32)), (-3, uint(2))])
+}
+
+fn root_fields(level: u64, count: u64) -> Fields {
+    vec![(-1, node_ref(1)), (-2, uint(level)), (-3, uint(count))]
+}
+
+fn root_case(
+    comment: &'static str,
+    flag: &'static str,
+    cbor: Vec<u8>,
+    expect: &'static str,
+    reads: Option<(u64, i64)>,
+) -> TestCase {
+    let case = TestCase::new(
+        comment,
+        &[flag],
+        expect,
+        vec![
+            ("structure", Input::text("index-root")),
+            ("cbor", Input::Bytes(cbor)),
+        ],
+    );
+    match reads {
+        Some((level, count)) => case.with_outputs(vec![
+            (
+                "level",
+                Input::Int(int(usize::try_from(level).expect("small"))),
+            ),
+            ("leafCount", Input::Int(count)),
+        ]),
+        None => case,
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+pub(crate) fn root_tests() -> Vec<TestCase> {
+    let ok = |comment, flag, fields: &Fields, level, count| {
+        root_case(comment, flag, map(fields), "Ok", Some((level, count)))
+    };
+    let bad = |comment, flag, fields: &Fields, expect| {
+        root_case(comment, flag, map(fields), expect, None)
+    };
+    let base = root_fields(3, 123_456);
+    let mut tests = vec![
+        ok(
+            "a root of one empty leaf",
+            "RootRule",
+            &root_fields(0, 0),
+            0,
+            0,
+        ),
+        ok("a root of level 3", "RootRule", &base, 3, 123_456),
+        ok(
+            "a root of level 14",
+            "RootLimit",
+            &root_fields(14, 1),
+            14,
+            1,
+        ),
+        ok(
+            "a root of level 15, the deepest tree",
+            "RootLimit",
+            &root_fields(15, 1),
+            15,
+            1,
+        ),
+        bad(
+            "a root of level 16",
+            "RootLimit",
+            &root_fields(16, 1),
+            "Limit",
+        ),
+        bad(
+            "a root of level 17",
+            "RootLimit",
+            &root_fields(17, 1),
+            "Limit",
+        ),
+        bad(
+            "a root of level 255",
+            "RootLimit",
+            &root_fields(255, 1),
+            "Limit",
+        ),
+        bad(
+            "a root of level 256",
+            "RootLimit",
+            &root_fields(256, 1),
+            "Limit",
+        ),
+        bad(
+            "a root of level 2^64 − 1",
+            "RootLimit",
+            &root_fields(u64::MAX, 1),
+            "Limit",
+        ),
+        ok(
+            "a leaf count of 2^53",
+            "RootRule",
+            &root_fields(2, 1 << 53),
+            2,
+            1 << 53,
+        ),
+    ];
+    for key in [-1, -2, -3] {
+        tests.push(bad(
+            "a root without one of its fields",
+            "RootRule",
+            &without(&base, key),
+            "Schema",
+        ));
+    }
+    tests.extend([
+        bad(
+            "a reference without its epoch: it must name a tree node",
+            "RootRule",
+            &with(&base, -1, map(&[(-1, b(1, 32)), (-2, b(2, 32))])),
+            "Schema",
+        ),
+        bad(
+            "a reference with an all-zero blob ID",
+            "RootRule",
+            &with(
+                &base,
+                -1,
+                map(&[(-1, b(0, 32)), (-2, b(2, 32)), (-3, uint(2))]),
+            ),
+            "ZeroValue",
+        ),
+        bad(
+            "a reference with an all-zero blob hash",
+            "RootRule",
+            &with(
+                &base,
+                -1,
+                map(&[(-1, b(1, 32)), (-2, b(0, 32)), (-3, uint(2))]),
+            ),
+            "ZeroValue",
+        ),
+        bad(
+            "a reference with epoch 0",
+            "RootRule",
+            &with(
+                &base,
+                -1,
+                map(&[(-1, b(1, 32)), (-2, b(2, 32)), (-3, uint(0))]),
+            ),
+            "ZeroValue",
+        ),
+        bad(
+            "a reference with an epoch over 32 bits",
+            "RootRule",
+            &with(
+                &base,
+                -1,
+                map(&[(-1, b(1, 32)), (-2, b(2, 32)), (-3, uint(1 << 32))]),
+            ),
+            "Schema",
+        ),
+        bad(
+            "a reference that is a byte string",
+            "RootRule",
+            &with(&base, -1, b(1, 32)),
+            "Schema",
+        ),
+        bad(
+            "a level that is text",
+            "RootRule",
+            &with(&base, -2, vec![0x61, b'3']),
+            "Schema",
+        ),
+        bad(
+            "a leaf count that is null",
+            "RootRule",
+            &with(&base, -3, null()),
+            "Schema",
+        ),
+        bad(
+            "a reference without an epoch and a level of 16: the reference comes first",
+            "RootRule",
+            &with(
+                &with(&base, -1, map(&[(-1, b(1, 32)), (-2, b(2, 32))])),
+                -2,
+                uint(16),
+            ),
+            "Schema",
+        ),
+        bad(
+            "a level of 16 and no leaf count: the level comes first",
+            "RootRule",
+            &without(&with(&base, -2, uint(16)), -3),
+            "Limit",
+        ),
+        bad(
+            "an unknown critical key",
+            "RootRule",
+            &with(&base, -4, uint(1)),
+            "UnknownCritical",
+        ),
+    ]);
+    for (k, comment) in [
+        (0, "key 0 is ignored"),
+        (4095, "key 4,095 is ignored"),
+        (4096, "key 4,096 is ignored"),
+        (0x0a0a, "a GREASE key is ignored"),
+        (-0x0a0a, "a negative GREASE key is ignored"),
+    ] {
+        tests.push(ok(
+            comment,
+            "RootRule",
+            &with(&base, k, uint(1)),
+            3,
+            123_456,
+        ));
+    }
+    // The encoding of the document is checked before the rules of the root.
+    let mut longer_level = map(&base);
+    let at = longer_level
+        .windows(2)
+        .position(|w| w == [0x21, 0x03])
+        .expect("key -2 and level 3");
+    longer_level.splice(at + 1..at + 2, [0x18, 0x03]);
+    tests.push(root_case(
+        "a level 3 written in two bytes",
+        "RootRule",
+        longer_level,
+        "NonCanonical",
+        None,
+    ));
+    tests.push(root_case(
+        "a root followed by a byte",
+        "RootRule",
+        [map(&base), vec![0]].concat(),
+        "TrailingBytes",
+        None,
+    ));
+    tests.push(root_case(
+        "a root cut short",
+        "RootRule",
+        map(&base)[..map(&base).len() - 1].to_vec(),
+        "Truncated",
         None,
     ));
     tests
@@ -1557,6 +1893,35 @@ pub(crate) fn tree_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "Limit",
         Vec::new(),
     ));
+    // A chain of 16 nodes, one child each, the deepest tree there is: a root of level 15.
+    let only = fe("a", 9);
+    let mut chain = vec![leaf(&mut forest, std::slice::from_ref(&only))];
+    for level in 1..=15u64 {
+        let below = chain.last().expect("a node").clone();
+        chain.push(inner(&mut forest, level, &[below.child()], b"a", 1));
+    }
+    let deepest = Root::of(chain.last().expect("a node"), 15);
+    tests.push(tree_case(
+        &forest,
+        ("a tree of 16 levels, a root of level 15", "TreeDepth"),
+        &deepest,
+        &chain,
+        Query::get(b"a"),
+        "Ok",
+        found(std::slice::from_ref(&only), "a"),
+    ));
+    tests.push(tree_case(
+        &forest,
+        (
+            "a tree of 16 levels that says its root is level 16",
+            "TreeDepth",
+        ),
+        &Root::of(chain.last().expect("a node"), 16),
+        &chain,
+        Query::get(b"a"),
+        "Limit",
+        Vec::new(),
+    ));
     let missing = [l1.clone(), l3.clone(), top.clone()];
     tests.push(tree_case(
         &forest,
@@ -1765,6 +2130,31 @@ pub(crate) fn index_notes() -> Vec<(&'static str, &'static [&'static str], &'sta
             "UnknownKeys",
             &["FS-20", "FS-09", "FS-22", "T-83"],
             "an unknown critical key is refused; any other unknown key is ignored",
+        ),
+        (
+            "UnknownCopy",
+            &["FS-20", "FS-22", "M-40", "T-86"],
+            "an entry that is rewritten keeps the unknown keys 0 to 4,095 as they were and drops the rest, so a writer that does not know a key does not erase authenticated data",
+        ),
+        (
+            "TreeDepth",
+            &["FS-11", "FS-72", "T-39"],
+            "a tree of 16 levels is read, one that says it has more is refused before a node is fetched",
+        ),
+        (
+            "RootRule",
+            &["FS-72", "FS-11", "M-40", "T-86"],
+            "the index field of the signed root: a reference to a tree node with its epoch, a level of at most 15 and the number of entries",
+        ),
+        (
+            "RootLimit",
+            &["FS-11", "FS-72", "T-39"],
+            "a root's level is at most 15: 16 levels of nodes are the most a tree has",
+        ),
+        (
+            "NodeFanout",
+            &["FS-11", "FS-72", "T-39"],
+            "a node holds at most 4,096 entries or children, decided from the head of its array",
         ),
         (
             "Precedence",

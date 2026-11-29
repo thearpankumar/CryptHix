@@ -38,7 +38,7 @@ impl<'keys, S: NodeSource<BlobRef>> TreeReader<'keys, IndexEntry, BlobRef, S> {
     /// tree. The listing reads the tree in order, and for a child with entries below it jumps
     /// past all of them (a seek to the key after `child/`) instead of reading them, so work
     /// is the nodes of the children and of one path to each jump, and memory is at most 16
-    /// nodes of the tree, whatever the number of entries. Children come in the order of their
+    /// nodes of the tree (each up to the 16 MiB of FS-11), whatever the number of entries. Children come in the order of their
     /// entries; a child with no entry of its own ([`ListedChild::Implied`](crate::index::ListedChild))
     /// comes where its first descendant is.
     ///
@@ -51,12 +51,14 @@ impl<'keys, S: NodeSource<BlobRef>> TreeReader<'keys, IndexEntry, BlobRef, S> {
         Ok(Children {
             iter: self.iter_from(&prefix),
             prefix,
+            last: None,
             done: false,
         })
     }
 
     /// Every entry below `directory` (`b""` is the whole index), not the directory's own, in
-    /// path order, read lazily with memory of at most 16 nodes.
+    /// path order, read lazily with memory of at most 16 nodes (one path through the tree; a node is bounded only by the 16 MiB
+    /// of FS-11).
     ///
     /// # Errors
     ///
@@ -436,7 +438,7 @@ mod tests {
 
         const NAMES: [&str; 8] = ["a", "b", "a-b", "a.b", "a0", "-", "0", "b-"];
 
-        /// A set of paths closed under parents: every entry's parent is a directory entry.
+        /// A set of paths in which some parents have no entry of their own (implied directories).
         fn index() -> impl Strategy<Value = BTreeMap<Vec<u8>, IndexEntry>> {
             btree_set(proptest::collection::vec(0..NAMES.len(), 1..4), 0..40).prop_map(|set| {
                 let mut out: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
@@ -446,6 +448,9 @@ mod tests {
                     for end in 1..=names.len() {
                         let text = names[..end].join("/");
                         n = n.wrapping_add(1).max(1);
+                        if end < names.len() && n.is_multiple_of(4) {
+                            continue;
+                        }
                         let entry = if end == names.len() && !n.is_multiple_of(3) {
                             file(&text, n)
                         } else {
@@ -479,8 +484,15 @@ mod tests {
                     );
                 }
                 // Every directory in the model, and the root.
-                let mut directories: BTreeSet<Vec<u8>> = model.keys().cloned().collect();
-                directories.insert(Vec::new());
+                let mut directories: BTreeSet<Vec<u8>> = BTreeSet::from([Vec::new()]);
+                for key in model.keys() {
+                    for (at, byte) in key.iter().enumerate() {
+                        if *byte == b'/' {
+                            directories.insert(key[..at].to_vec());
+                        }
+                    }
+                    directories.insert(key.clone());
+                }
                 for directory in directories {
                     let prefix: Vec<u8> = if directory.is_empty() {
                         Vec::new()
@@ -504,11 +516,18 @@ mod tests {
                         .expect("opens")
                         .map(|c| c.expect("reads").path().as_bytes().to_vec())
                         .collect();
-                    let direct: Vec<Vec<u8>> = want
-                        .iter()
-                        .filter(|key| !key[prefix.len()..].contains(&b'/'))
-                        .cloned()
-                        .collect();
+                    // A child with no entry of its own comes where its first descendant is.
+                    let mut direct: Vec<Vec<u8>> = Vec::new();
+                    for key in &want {
+                        let rest = &key[prefix.len()..];
+                        let child = match rest.iter().position(|byte| *byte == b'/') {
+                            Some(at) => key[..prefix.len() + at].to_vec(),
+                            None => key.clone(),
+                        };
+                        if !direct.contains(&child) {
+                            direct.push(child);
+                        }
+                    }
                     prop_assert_eq!(children, direct);
                 }
             }

@@ -475,6 +475,15 @@ mod tests {
         }
         assert_eq!(read(&[b'a'; 255]), Ok(5));
         assert_eq!(read(&[b'a'; 256]), Err(FormatError::Path));
+        // The whole path at 4,096 bytes and one above: 40 components of 100 bytes, then the rest.
+        let long = |len: usize| {
+            let mut path = vec![vec![b'a'; 100]; 40].join(&b'/');
+            path.push(b'/');
+            path.extend(std::iter::repeat_n(b'a', len - path.len()));
+            path
+        };
+        assert_eq!(read(&long(4096)), Ok(5));
+        assert_eq!(read(&long(4097)), Err(FormatError::Path));
         // Other trees accept any first key.
         assert!(N::decode(&child(b""), 1, 4096).is_ok());
     }

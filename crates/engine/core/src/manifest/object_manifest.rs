@@ -157,11 +157,7 @@ impl Manifest {
             Some(hash) => Some(Hash32::try_from_bytes(hash.bytes_exact()?)?),
             None => None,
         };
-        let class = match map.required(-5)?.uint()? {
-            0 => ObjectClass::Ordinary,
-            1 => ObjectClass::Secret,
-            _ => return Err(FormatError::Schema),
-        };
+        let class = ObjectClass::from_code(map.required(-5)?.uint()?)?;
         let dek_id = DekId::try_from_bytes(map.required(-6)?.bytes_exact()?)?;
         let plaintext_len = map.required(-7)?.uint()?;
         let plaintext_mac = Hash32::try_from_bytes(map.required(-8)?.bytes_exact()?)?;
@@ -303,10 +299,7 @@ impl Manifest {
                 Ok(())
             })?;
             map.entry(-5, |e| {
-                e.uint(match self.class {
-                    ObjectClass::Ordinary => 0,
-                    ObjectClass::Secret => 1,
-                });
+                e.uint(self.class.code());
                 Ok(())
             })?;
             map.entry(-6, |e| {

@@ -1,11 +1,11 @@
 //! Write and read pipeline: chunk, compress, pad, encrypt, hash and sign.
 //!
 //! This crate holds the data path, in the fixed order of FS-51: chunk → compress → pad →
-//! encrypt → pack → shard. Manifests, packs, the storage tables and the path index are here; the signed root and
-//! the whole write and read path come later in the same item. The
-//! crate stays a pure library: keys and verified certificates come in as typed inputs from the
-//! key hierarchy (E6). Nothing here stores anything yet; the write and read path, which will go
-//! through the `Backend` trait of `crypthix-types`, comes later in the same item.
+//! encrypt → pack → shard. Manifests, packs, the storage tables and the path index are here; the
+//! signed root and the whole write and read path come later in the same item. The crate stays a
+//! pure library: keys and verified certificates come in as typed inputs from the key hierarchy
+//! (E6). Nothing here stores anything yet; the write and read path, which will go through the
+//! `Backend` trait of `crypthix-types`, comes later in the same item.
 //!
 //! - [`chunk`]: FastCDC 2020 with a secret per-vault gear table, 64 KiB / 256 KiB / 1 MiB, for
 //!   ordinary objects, and fixed 1 MiB chunks for secret-class objects (FS-52), over memory

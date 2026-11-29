@@ -1,19 +1,41 @@
-//! A leaf entry of the path index on hostile bytes (FS-73, FS-71, FS-20).
+//! A leaf entry of the path index, and the index root of the signed vault root, on hostile bytes
+//! (FS-73, FS-71, FS-72, FS-20).
 
-use crypthix_core::index::{EntryKind, IndexEntry, MAX_TARGET_LEN, validate_path};
+use crypthix_core::index::{EntryKind, IndexEntry, IndexRoot, MAX_TARGET_LEN, validate_path};
 use crypthix_types::cbor::{Encoder, Limits};
 
 use crate::oracle::{OracleLimits, accepts};
 
-/// Reads `data` as one leaf entry and checks what it is.
+/// Reads `data` as one leaf entry and as an index root, and checks what each is.
 ///
 /// # Panics
 ///
 /// If an entry that reads is not a document the minicbor oracle accepts, has a path that
 /// breaks FS-71, a file with version 0 or a symlink target over 4,096 bytes, does not write and
 /// read back as itself, or is longer when written than when read (a writer only drops unknown
-/// keys); or a reader panics.
+/// keys); a root that reads is not a document the oracle accepts, names a node without an epoch,
+/// has a level of 16 or more or does not write and read back as itself; or a reader panics.
 pub fn index_entry(data: &[u8]) {
+    if let Ok(root) = IndexRoot::decode(data) {
+        assert!(
+            accepts(data, &OracleLimits::FS_11),
+            "a root read from a document the oracle refuses"
+        );
+        assert!(root.reference.epoch.is_some(), "a root without an epoch");
+        assert!(root.level < 16, "a root of 16 levels or more");
+        let mut encoder = Encoder::new();
+        root.write(&mut encoder)
+            .expect("a root that was read can be written");
+        let written = encoder
+            .finish(&Limits::FORMAT_0)
+            .expect("one item within the limits");
+        assert!(written.len() <= data.len(), "a written root grew");
+        assert_eq!(
+            IndexRoot::decode(&written),
+            Ok(root),
+            "a root does not survive a write"
+        );
+    }
     let Ok(entry) = IndexEntry::decode(data) else {
         return;
     };

@@ -46,9 +46,9 @@ const MIN_SEEDS: [(&str, usize); 22] = [
     ("shard_open", 54),
     ("manifest_open", 75),
     ("index_path", 37),
-    // TV-21: the leaf entries, and ten edits of a sealed index tree read by lookup, listing and
+    // TV-21: the leaf entries and the index roots, and ten edits of a sealed index tree read by lookup, listing and
     // walk.
-    ("index_entry", 88),
+    ("index_entry", 138),
     ("index_read", 10),
     // TV-10: the structures of 10.5, the nodes of a tree (and TV-21's index nodes) and eight
     // edits of a sealed tree.

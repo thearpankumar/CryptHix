@@ -165,6 +165,42 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuild_copies_the_unknown_keys_of_the_entries_it_carries_over() {
+        // FS-20: a key from 0 to 4,095 is copied, one of 4,096 and above is dropped.
+        use crate::table::test_support::{bstr, map, uint};
+        let kept = IndexEntry::decode(&map(&[
+            (5, bstr(b"later")),
+            (-1, bstr(b"a")),
+            (-2, uint(2)),
+            (4096, uint(1)),
+        ]))
+        .expect("reads");
+        let old = vec![kept.clone(), file("b", 1)];
+        let store = Store::default();
+        let root = build(&store, &old, 4096);
+        let keys = ring();
+        let key = index_key();
+        let mut tree = reader(&store, root, &keys, 4096);
+        let mut changes = IndexChanges::new();
+        changes.put(file("c", 2));
+        let new_root = rebuild_index(&mut tree, changes, |_, cbor| {
+            Ok(store.put(seal_meta_blob(&key, cbor)?))
+        })
+        .expect("rebuilds");
+        let read = read_all(&store, new_root);
+        assert_eq!(read[0], kept, "the entry that was not touched is the same");
+        let mut again = crypthix_types::cbor::Encoder::new();
+        read[0].write_map(&mut again).expect("writes");
+        assert_eq!(
+            again
+                .finish(&crypthix_types::cbor::Limits::FORMAT_0)
+                .expect("one item"),
+            map(&[(5, bstr(b"later")), (-1, bstr(b"a")), (-2, uint(2))]),
+            "key 5 stays, key 4096 went"
+        );
+    }
+
+    #[test]
     fn a_big_changed_index_has_levels_and_a_damaged_old_one_stops_the_rebuild() {
         let old: Vec<IndexEntry> = (0..5000u32).map(|n| file(&format!("f{n:05}"), 1)).collect();
         let store = Store::default();

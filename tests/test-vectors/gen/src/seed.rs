@@ -39,7 +39,8 @@ pub enum SeedTarget {
     Manifest,
     /// The `index_path` target's input: a path.
     Path,
-    /// The `index_entry` target's input: the CBOR of a leaf entry.
+    /// The `index_entry` target's input: the CBOR of a leaf entry, or of the index root of the
+    /// signed vault root, which the target reads as both.
     IndexEntry,
     /// The `index_read` target's input: a mode byte, a two-byte pick and edits of four bytes
     /// (blob, two bytes of position, value to xor).
@@ -236,7 +237,7 @@ fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Opti
             _ => None,
         })
     };
-    if named("structure") == Some("index-entry") {
+    if matches!(named("structure"), Some("index-entry" | "index-root")) {
         return Some(Seed {
             target: SeedTarget::IndexEntry,
             name: format!("{prefix}-{:04}-entry", index + 1),

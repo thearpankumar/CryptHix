@@ -1,8 +1,9 @@
 //! A leaf entry of the path index (FS-73).
 
 use std::borrow::Cow;
+use std::fmt;
 
-use crypthix_types::cbor::{Decoder, Document, Encoder, Limits, MapReader};
+use crypthix_types::cbor::{Decoder, Document, Encoder, Limits, MapReader, OwnedRawItem};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::ObjectId;
 
@@ -27,10 +28,26 @@ pub enum EntryKind {
 /// -7 symlink_target}`: the leaf of the path index, which is sorted by the bytes of `path`.
 /// The fields of the other kinds are absent, never null (FS-10). Its `Debug` leaves the path
 /// and the target out.
-#[derive(Clone, PartialEq, Eq, Debug)]
+///
+/// An unknown non-critical key from 0 to 4,095 (and a GREASE key in that range) is kept as the
+/// bytes it came with and written back, since a writer that rewrites an entry without
+/// understanding such a key must copy it unchanged (FS-20). A key of 4,096 or more is dropped
+/// when the entry is read, as FS-20 says a rewrite does.
+#[derive(Clone, PartialEq, Eq)]
 pub struct IndexEntry {
     path: IndexPath,
     kind: EntryKind,
+    unknown: Vec<(i32, OwnedRawItem)>,
+}
+
+impl fmt::Debug for IndexEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexEntry")
+            .field("path", &self.path)
+            .field("kind", &self.kind)
+            .field("unknown_keys", &self.unknown.len())
+            .finish()
+    }
 }
 
 impl IndexEntry {
@@ -40,6 +57,7 @@ impl IndexEntry {
         Self {
             path,
             kind: EntryKind::File(file),
+            unknown: Vec::new(),
         }
     }
 
@@ -49,6 +67,7 @@ impl IndexEntry {
         Self {
             path,
             kind: EntryKind::Directory,
+            unknown: Vec::new(),
         }
     }
 
@@ -58,6 +77,7 @@ impl IndexEntry {
         Self {
             path,
             kind: EntryKind::Symlink(target),
+            unknown: Vec::new(),
         }
     }
 
@@ -80,6 +100,9 @@ impl IndexEntry {
     /// [`FormatError::Limit`] if it nests deeper than format 0 allows.
     pub fn write_map(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
         encoder.map(|map| {
+            for (key, item) in &self.unknown {
+                map.raw_entry(*key, item.as_raw());
+            }
             map.entry(-1, |e| {
                 e.bytes(self.path.as_bytes());
                 Ok(())
@@ -105,7 +128,7 @@ impl IndexEntry {
                     })?;
                     map.entry(-5, |e| file.manifest_ref.write(e))?;
                     map.entry(-6, |e| {
-                        e.uint(class_code(file.class));
+                        e.uint(file.class.code());
                         Ok(())
                     })
                 }
@@ -146,15 +169,18 @@ impl IndexEntry {
             version => Ok(version),
         })?;
         let manifest_ref = field(&mut map, -5, kind == 1, ManifestRef::read)?;
-        let class = field(&mut map, -6, kind == 1, |d| match d.uint()? {
-            0 => Ok(ObjectClass::Ordinary),
-            1 => Ok(ObjectClass::Secret),
-            _ => Err(FormatError::Schema),
+        let class = field(&mut map, -6, kind == 1, |d| {
+            ObjectClass::from_code(d.uint()?)
         })?;
         let target = field(&mut map, -7, kind == 3, |d| {
             SymlinkTarget::try_new(d.bytes()?)
         })?;
-        map.finish()?;
+        let mut unknown = map.finish()?;
+        unknown.retain_safe_to_copy();
+        let unknown = unknown
+            .iter()
+            .map(|(key, item)| (key, item.to_owned_item()))
+            .collect();
         let kind = match (object_id, object_version, manifest_ref, class, target) {
             (Some(object_id), Some(object_version), Some(manifest_ref), Some(class), None) => {
                 EntryKind::File(FileEntry::new(
@@ -168,7 +194,11 @@ impl IndexEntry {
             (None, None, None, None, None) => EntryKind::Directory,
             _ => return Err(FormatError::Schema),
         };
-        Ok(Self { path, kind })
+        Ok(Self {
+            path,
+            kind,
+            unknown,
+        })
     }
 
     /// The entry in a document of its own.
@@ -178,14 +208,6 @@ impl IndexEntry {
     /// Any error of [`Document::parse`] or [`IndexEntry::read_map`].
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
         Self::read_map(Document::parse(bytes, &Limits::FORMAT_0)?.root())
-    }
-}
-
-/// The code of a class in a manifest and in an entry (FS-65, FS-73).
-const fn class_code(class: ObjectClass) -> u64 {
-    match class {
-        ObjectClass::Secret => 1,
-        _ => 0,
     }
 }
 
@@ -445,6 +467,30 @@ mod tests {
             let result = decode(&with(&file_fields(), key, uint(1))).map(|_| ());
             assert_eq!(result, expected, "key {key}");
         }
+    }
+
+    #[test]
+    fn a_rewrite_copies_the_keys_below_4096_and_drops_the_others() {
+        // FS-20: 0 to 4,095 are copied unchanged, 4,096 and above are dropped.
+        for (key, kept) in [
+            (0, true),
+            (5, true),
+            (4095, true),
+            (0x0a0a, true),
+            (4096, false),
+        ] {
+            let fields = with(&file_fields(), key, bstr(b"unknown"));
+            let entry = decode(&fields).expect("reads");
+            let again = encoded(&entry);
+            if kept {
+                assert_eq!(again, map(&fields), "key {key} is copied");
+            } else {
+                assert_eq!(again, map(&file_fields()), "key {key} is dropped");
+            }
+            assert_eq!(decode(&fields), Ok(entry), "one value");
+        }
+        let entry = decode(&with(&dir_fields(), 5, bstr(b"SECRET"))).expect("reads");
+        assert!(!format!("{entry:?}").contains("SECRET"));
     }
 
     #[test]
