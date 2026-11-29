@@ -6,13 +6,15 @@
 
 use crypthix_core::blob::BlobContext;
 use crypthix_core::error::ReadError;
-use crypthix_core::manifest::{Manifest, ManifestKeys, ManifestSigner, open_manifest};
+use crypthix_core::manifest::{
+    ChunkLeaf, Manifest, ManifestKeys, ManifestSigner, merkle_root, open_manifest,
+};
 use crypthix_crypto::aad::Aad;
 use crypthix_crypto::cx_aead::{self, NonceKind};
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::{AadLabel, SigLabel};
 use crypthix_crypto::sign::SigningKey;
-use crypthix_types::cbor::{Encoder, Limits};
+use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::id::{BlobId, DekId, DeviceId, ObjectId, VaultId};
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::NestedType;
@@ -24,10 +26,54 @@ use crypthix_types::registry::NestedType;
 /// If a decoded body does not re-encode to a body that decodes to itself, a failure is not a
 /// format error, or an opened manifest differs from what decoding the body alone gives.
 pub fn manifest_open(data: &[u8]) {
+    run(data);
+}
+
+/// Whether the manifest that `data` is made into opens, as [`manifest_open`] checks it. The
+/// replay test uses this to see that the inputs it builds reach the accepting path.
+///
+/// # Panics
+///
+/// As [`manifest_open`].
+#[must_use]
+pub fn manifest_open_accepts(data: &[u8]) -> bool {
+    run(data)
+}
+
+/// A second reading of FS-66 to FS-68, over the body's own bytes: the declared count and root
+/// are the list's, the lengths add up and the chain fields agree with the version.
+fn accepted_body_keeps_its_rules(body: &[u8], manifest: &Manifest) {
+    let document = Document::parse(body, &Limits::FORMAT_0).expect("a decoded body parses");
+    let mut map = document.root().map().expect("a map");
+    let count = map.required(-10).expect("count").uint().expect("uint");
+    let root = map.required(-11).expect("root").bytes().expect("bytes");
+    let leaves: Vec<ChunkLeaf> = manifest
+        .chunks
+        .iter()
+        .map(|chunk| ChunkLeaf {
+            blob_id: chunk.blob_id,
+            ct_hash: chunk.ct_hash,
+            plain_len: u32::try_from(chunk.plain_len).expect("a decoded length fits the tree"),
+        })
+        .collect();
+    assert_eq!(count, manifest.chunks.len() as u64, "chunk_count");
+    assert_eq!(root, merkle_root(&leaves).as_bytes(), "merkle_root");
+    let sum: u64 = manifest.chunks.iter().map(|chunk| chunk.plain_len).sum();
+    assert_eq!(sum, manifest.plaintext_len, "plaintext_len");
+    assert!(manifest.object_version >= 1, "version 0");
+    assert_eq!(
+        manifest.prev_manifest_hash.is_some(),
+        manifest.object_version > 1,
+        "chain fields"
+    );
+}
+
+fn run(data: &[u8]) -> bool {
     let decoded = Manifest::decode(data);
     if let Ok(manifest) = &decoded {
         let again = manifest.encode().expect("a decoded manifest encodes");
         assert_eq!(Manifest::decode(&again).as_ref(), Ok(manifest));
+        accepted_body_keeps_its_rules(data, manifest);
     }
 
     let context = BlobContext::new(
@@ -69,17 +115,20 @@ pub fn manifest_open(data: &[u8]) {
     let author = decoded
         .as_ref()
         .map_or([5; 16], |manifest| *manifest.author_device_id.as_bytes());
-    let signer = ManifestSigner {
-        key: &verifier,
-        device_id: DeviceId::try_from_bytes(author).expect("non-zero ID"),
-    };
+    let signer = ManifestSigner::from_verified(
+        &verifier,
+        DeviceId::try_from_bytes(author).expect("non-zero ID"),
+    );
     match open_manifest(&keys, &signer, version, &blob_id, &sealed) {
-        Ok(opened) => assert_eq!(
-            Ok(&opened),
-            decoded.as_ref(),
-            "opening disagrees with decoding"
-        ),
-        Err(ReadError::Format(_)) => {}
+        Ok(opened) => {
+            assert_eq!(
+                Ok(&opened),
+                decoded.as_ref(),
+                "opening disagrees with decoding"
+            );
+            true
+        }
+        Err(ReadError::Format(_)) => false,
         Err(other) => panic!("a manifest gave {other:?}, which is not a format error"),
     }
 }

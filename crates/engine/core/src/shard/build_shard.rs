@@ -1,5 +1,7 @@
 //! Writing a shard (FS-61 to FS-63).
 
+use std::fmt;
+
 use crypthix_crypto::aad::Aad;
 use crypthix_crypto::cx_aead::{self, NonceKind};
 use crypthix_crypto::hash;
@@ -15,10 +17,19 @@ use crate::shard::SEALED_HEADER_LEN;
 use crate::shard::shard_header::ShardHeader;
 
 /// A shard file and its ID.
-#[derive(Debug)]
 pub struct BuiltShard {
     bytes: Vec<u8>,
     shard_id: ShardId,
+}
+
+/// Prints the ID and the length, not the up to 16 MiB of bytes.
+impl fmt::Debug for BuiltShard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuiltShard")
+            .field("shard_id", &self.shard_id)
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl BuiltShard {
@@ -116,17 +127,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn expect_for(shard_bytes: &[u8], pack: &BuiltPack) -> ShardExpect {
-        ShardExpect {
-            shard_id: ShardId::try_from_bytes(
-                *hash::hash(HashLabel::ShardId, shard_bytes).as_bytes(),
-            )
-            .expect("non-zero"),
-            shard_index: 0,
-            k: 1,
-            m: 0,
-            size_class: pack.size_class(),
-            pack_hash: hash::hash(HashLabel::Pack, pack.bytes()),
-        }
+        ShardExpect::new(
+            ShardId::try_from_bytes(*hash::hash(HashLabel::ShardId, shard_bytes).as_bytes())
+                .expect("non-zero"),
+            0,
+            1,
+            0,
+            pack.size_class(),
+            hash::hash(HashLabel::Pack, pack.bytes()),
+        )
     }
 
     #[test]

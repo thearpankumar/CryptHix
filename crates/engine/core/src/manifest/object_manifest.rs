@@ -15,7 +15,9 @@ pub(crate) struct ParsedManifest {
     pub(crate) merkle_root: Hash32,
 }
 
-/// One chunk of a version: `[blob_id, ct_len, plain_len, ct_hash]`.
+/// One chunk of a version: `[blob_id, ct_len, plain_len, ct_hash]`. The four fields are the
+/// chunk-ref of FS-65 and change only with a new struct version, so it is built with a struct
+/// literal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ManifestChunk {
     /// The chunk's blob ID.
@@ -29,7 +31,9 @@ pub struct ManifestChunk {
 }
 
 /// The signed fields of a manifest (FS-65 table). `chunk_count` and `merkle_root` follow from
-/// `chunks` when it is written and are checked against it when it is read.
+/// `chunks` when it is written and are checked against it when it is read. The reserved keys
+/// (`fs_attrs`, `merge_parents`) are not fields yet, and a format 0 reader drops them; a new
+/// field comes with a new struct version, so a struct literal builds a manifest.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Manifest {
     /// The vault.
@@ -59,13 +63,26 @@ pub struct Manifest {
 impl Manifest {
     /// The deterministic CBOR of the body, with `chunk_count` and `merkle_root` from `chunks`.
     ///
+    /// A writer refuses what [`decode`](Self::decode) would: the body is checked as a reader
+    /// checks it, before any bytes are made.
+    ///
     /// # Errors
     ///
-    /// [`FormatError::Limit`] if a chunk length does not fit the tree's `u32`, or the body
-    /// breaks the CBOR limits.
+    /// - [`FormatError::Schema`] for `object_version` 0 or more chunks than `u32::MAX`.
+    /// - [`FormatError::Rollback`] unless `prev_manifest_hash` is null exactly at version 1.
+    /// - [`FormatError::Limit`] if a chunk length does not fit the tree's `u32`, or the body
+    ///   breaks the CBOR limits.
+    /// - [`FormatError::ChunkList`] if `plaintext_len` is not the sum of the chunks'
+    ///   `plain_len`.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        let root = merkle_root(&self.leaves()?);
-        self.encode_with(self.chunks.len() as u64, &root)
+        let count = self.chunks.len() as u64;
+        if count > u64::from(u32::MAX) || self.object_version == 0 {
+            return Err(FormatError::Schema);
+        }
+        self.check_chain_fields()?;
+        let leaves = self.leaves()?;
+        self.check_counts(count)?;
+        self.encode_with(count, &merkle_root(&leaves))
     }
 
     /// Reads a body. The checks run in this order and the first failure is the error
@@ -171,21 +188,35 @@ impl Manifest {
         chunk_count: u64,
         declared_root: &Hash32,
     ) -> Result<(), FormatError> {
-        if self.prev_manifest_hash.is_some() != (self.object_version > 1) {
-            return Err(FormatError::Rollback);
-        }
+        self.check_chain_fields()?;
         let leaves = self.leaves()?;
-        let sum = self
-            .chunks
-            .iter()
-            .try_fold(0u64, |sum, chunk| sum.checked_add(chunk.plain_len));
-        if self.chunks.len() as u64 != chunk_count || sum != Some(self.plaintext_len) {
-            return Err(FormatError::ChunkList);
-        }
+        self.check_counts(chunk_count)?;
         if merkle_root(&leaves) != *declared_root {
             return Err(FormatError::Merkle);
         }
         Ok(())
+    }
+
+    /// FS-68: the previous version's hash is null exactly at version 1 (`Rollback`).
+    fn check_chain_fields(&self) -> Result<(), FormatError> {
+        if self.prev_manifest_hash.is_some() == (self.object_version > 1) {
+            Ok(())
+        } else {
+            Err(FormatError::Rollback)
+        }
+    }
+
+    /// FS-67: `chunk_count` entries, and `plain_len` summing to `plaintext_len` (`ChunkList`).
+    fn check_counts(&self, chunk_count: u64) -> Result<(), FormatError> {
+        let sum = self
+            .chunks
+            .iter()
+            .try_fold(0u64, |sum, chunk| sum.checked_add(chunk.plain_len));
+        if self.chunks.len() as u64 == chunk_count && sum == Some(self.plaintext_len) {
+            Ok(())
+        } else {
+            Err(FormatError::ChunkList)
+        }
     }
 
     /// The tree's leaves, one per chunk.
@@ -287,6 +318,7 @@ impl Manifest {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::manifest::merkle::{leaf_hash, node_hash, root_from};
 
     fn id<const N: usize>(n: u8) -> [u8; N] {
         [n; N]
@@ -318,17 +350,29 @@ pub(crate) mod tests {
         }
     }
 
-    fn root_of(manifest: &Manifest) -> Hash32 {
-        let leaves: Vec<ChunkLeaf> = manifest
+    /// The tree's leaves, with a length the leaf cannot hold cut to `u32::MAX`.
+    fn leaves_of(manifest: &Manifest) -> Vec<ChunkLeaf> {
+        manifest
             .chunks
             .iter()
             .map(|c| ChunkLeaf {
                 blob_id: c.blob_id,
                 ct_hash: c.ct_hash,
-                plain_len: u32::try_from(c.plain_len).expect("fits"),
+                plain_len: u32::try_from(c.plain_len).unwrap_or(u32::MAX),
             })
-            .collect();
-        merkle_root(&leaves)
+            .collect()
+    }
+
+    fn root_of(manifest: &Manifest) -> Hash32 {
+        merkle_root(&leaves_of(manifest))
+    }
+
+    /// The body of `manifest` with the true count and root, whatever rule it breaks: what a
+    /// writer that checked nothing would write.
+    pub(crate) fn broken(manifest: &Manifest) -> Vec<u8> {
+        manifest
+            .encode_with(manifest.chunks.len() as u64, &root_of(manifest))
+            .expect("encodes")
     }
 
     #[test]
@@ -424,22 +468,123 @@ pub(crate) mod tests {
     fn version_and_chain_fields_must_agree() {
         let mut zero = manifest(1);
         zero.object_version = 0;
-        assert_eq!(
-            Manifest::decode(&zero.encode().expect("encodes")),
-            Err(FormatError::Schema)
-        );
+        assert_eq!(Manifest::decode(&broken(&zero)), Err(FormatError::Schema));
+        assert_eq!(zero.encode(), Err(FormatError::Schema));
         let mut first_with_prev = manifest(1);
         first_with_prev.prev_manifest_hash = Some(Hash32::try_from_bytes(id(9)).expect("non-zero"));
         assert_eq!(
-            Manifest::decode(&first_with_prev.encode().expect("encodes")),
+            Manifest::decode(&broken(&first_with_prev)),
             Err(FormatError::Rollback)
         );
+        assert_eq!(first_with_prev.encode(), Err(FormatError::Rollback));
         let mut later_without = manifest(1);
         later_without.object_version = 2;
         assert_eq!(
-            Manifest::decode(&later_without.encode().expect("encodes")),
+            Manifest::decode(&broken(&later_without)),
             Err(FormatError::Rollback)
         );
+        assert_eq!(later_without.encode(), Err(FormatError::Rollback));
+    }
+
+    #[test]
+    fn a_writer_refuses_the_lists_a_reader_rejects() {
+        let mut off_by_one = manifest(3);
+        off_by_one.plaintext_len += 1;
+        assert_eq!(off_by_one.encode(), Err(FormatError::ChunkList));
+        let mut too_long = manifest(1);
+        too_long.chunks[0].plain_len = u64::from(u32::MAX) + 1;
+        too_long.plaintext_len = too_long.chunks[0].plain_len;
+        assert_eq!(too_long.encode(), Err(FormatError::Limit));
+        // The sum of two lengths that wraps u64 is not the stated length.
+        let mut wrap = manifest(2);
+        wrap.chunks[0].plain_len = u64::from(u32::MAX);
+        wrap.chunks[1].plain_len = u64::from(u32::MAX);
+        wrap.plaintext_len = 0;
+        assert_eq!(wrap.encode(), Err(FormatError::ChunkList));
+    }
+
+    /// The root wrapper over a tree root the attacker picked, for a body that lists `base`.
+    fn body_with_tree(base: &Manifest, count: u64, tree_root: &Hash32) -> Vec<u8> {
+        base.encode_with(base.chunks.len() as u64, &root_from(count, tree_root))
+            .expect("encodes")
+    }
+
+    #[test]
+    fn a_leaf_or_a_part_of_the_tree_presented_as_the_tree_is_a_merkle_error() {
+        let base = manifest(4);
+        let leaves = leaves_of(&base);
+        let leaf = |i: usize| leaf_hash(i as u64, &leaves[i]);
+        let count = base.chunks.len() as u64;
+        // A leaf hash, and an inner node of the left or right half, as the whole tree.
+        let planted = [
+            leaf(0),
+            leaf(3),
+            node_hash(&leaf(0), &leaf(1)),
+            node_hash(&leaf(2), &leaf(3)),
+            node_hash(&leaf(1), &leaf(0)),
+        ];
+        for tree in planted {
+            let body = body_with_tree(&base, count, &tree);
+            assert_eq!(Manifest::decode(&body), Err(FormatError::Merkle));
+        }
+        // The true tree under the wrong count (a leaf count the list does not have).
+        let true_tree = node_hash(
+            &node_hash(&leaf(0), &leaf(1)),
+            &node_hash(&leaf(2), &leaf(3)),
+        );
+        assert!(Manifest::decode(&body_with_tree(&base, count, &true_tree)).is_ok());
+        for wrong in [0u64, 3, 5, u64::MAX] {
+            let body = body_with_tree(&base, wrong, &true_tree);
+            assert_eq!(Manifest::decode(&body), Err(FormatError::Merkle), "{wrong}");
+        }
+        // A tree whose last leaf is repeated to fill an odd level (CVE-2012-2459).
+        let three = manifest(3);
+        let l = leaves_of(&three);
+        let dup = node_hash(
+            &node_hash(&leaf_hash(0, &l[0]), &leaf_hash(1, &l[1])),
+            &node_hash(&leaf_hash(2, &l[2]), &leaf_hash(2, &l[2])),
+        );
+        assert_eq!(
+            Manifest::decode(&body_with_tree(&three, 3, &dup)),
+            Err(FormatError::Merkle)
+        );
+    }
+
+    #[test]
+    fn a_dropped_duplicated_or_reordered_last_chunk_with_count_and_sum_fixed_is_a_merkle_error() {
+        for n in [2u8, 3, 4, 5, 8] {
+            let base = manifest(n);
+            let old_root = root_of(&base);
+            let fixed = |chunks: Vec<ManifestChunk>| {
+                let mut changed = base.clone();
+                changed.plaintext_len = chunks.iter().map(|c| c.plain_len).sum();
+                changed.chunks = chunks;
+                // The count follows the list and so does the sum; only the root is the old one.
+                let count = changed.chunks.len() as u64;
+                Manifest::decode(&changed.encode_with(count, &old_root).expect("encodes"))
+            };
+            let mut dropped = base.chunks.clone();
+            dropped.pop();
+            assert_eq!(fixed(dropped), Err(FormatError::Merkle), "{n}: dropped");
+            let mut duplicated = base.chunks.clone();
+            duplicated.push(duplicated[usize::from(n) - 1]);
+            assert_eq!(
+                fixed(duplicated),
+                Err(FormatError::Merkle),
+                "{n}: duplicated"
+            );
+            let mut reordered = base.chunks.clone();
+            let last = reordered.len() - 1;
+            reordered.swap(last - 1, last);
+            assert_eq!(fixed(reordered), Err(FormatError::Merkle), "{n}: reordered");
+            let mut middle = base.chunks.clone();
+            middle.remove(usize::from(n) / 2);
+            assert_eq!(
+                fixed(middle),
+                Err(FormatError::Merkle),
+                "{n}: middle dropped"
+            );
+        }
     }
 
     #[test]

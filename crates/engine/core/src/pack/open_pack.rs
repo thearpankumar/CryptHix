@@ -1,18 +1,26 @@
 //! Reading a pack header (FS-60).
 
+use std::vec;
+
 use crypthix_crypto::aad::Aad;
 use crypthix_crypto::cx_aead;
 use crypthix_crypto::label::AadLabel;
 use crypthix_types::cbor::{Document, Limits};
 use crypthix_types::format_error::FormatError;
+use crypthix_types::id::PackId;
 
 use crate::error::ReadError;
 use crate::pack::{
     LocKey, MAX_SIZE_CLASS, MIN_BLOB_LEN, MIN_HEADER_LEN, MIN_SIZE_CLASS, PackEntry, PackKeys,
-    PackKind,
+    PackKind, VerifiedPack,
 };
 
-/// Opens the header of `pack` and returns its entries, checked against the pack's length.
+/// Opens the header of `pack` and returns its entries, in offset order and checked against the
+/// pack's length.
+///
+/// `pack` is a [`VerifiedPack`], which only a shard that passed its hash checks yields
+/// ([`open_shard`](crate::shard::open_shard), FS-64, T-47), so no header is opened on bytes whose
+/// `pack_hash` was not checked first.
 ///
 /// The checks run in this order and the first failure is the error (FS-93): the pack length and
 /// `hdr_len` (`Layout`), the seal (`Decrypt`, `Truncated`, `ZeroValue`), the zero padding after
@@ -35,10 +43,10 @@ use crate::pack::{
 pub fn open_pack_header(
     keys: &PackKeys,
     kind: PackKind,
-    size_class: u8,
-    pack: &[u8],
-) -> Result<Vec<PackEntry>, ReadError> {
+    pack: &VerifiedPack<'_>,
+) -> Result<vec::IntoIter<PackEntry>, ReadError> {
     let layout = FormatError::Layout;
+    let (size_class, pack) = (pack.size_class(), pack.as_bytes());
     if !(MIN_SIZE_CLASS..=MAX_SIZE_CLASS).contains(&size_class) {
         return Err(layout.into());
     }
@@ -81,11 +89,16 @@ pub fn open_pack_header(
             .ok_or(error)?,
     };
     let mut map = document.root().map()?;
-    let pack_id = map.required(-1)?.bytes_exact::<16>()?;
+    let pack_id = PackId::try_from_bytes(map.required(-1)?.bytes_exact::<16>()?)?;
     let pack_kind = map.required(-2)?.uint()?;
     let list = map.required(-3)?;
     map.finish()?;
-    if pack_id != *keys.pack_id().as_bytes() || pack_kind != u64::from(kind.code()) {
+    // The schema (`pack_kind` is 1 or 2) comes before what the header is bound to (FS-93).
+    let named_kind = u8::try_from(pack_kind)
+        .ok()
+        .and_then(PackKind::from_code)
+        .ok_or(FormatError::Schema)?;
+    if pack_id != *keys.pack_id() || named_kind != kind {
         return Err(FormatError::Binding.into());
     }
     let body_end = pack_len - 4 - hdr_len as u64;
@@ -110,17 +123,18 @@ pub fn open_pack_header(
         next_free = end;
         entries.push(PackEntry::new(loc_key, offset, length));
     }
-    Ok(entries)
+    Ok(entries.into_iter())
 }
 
 #[cfg(test)]
 mod tests {
     use crypthix_crypto::key::KdfKey;
-    use crypthix_types::id::{PackId, VaultId};
+    use crypthix_types::cbor::{Encoder, Limits};
+    use crypthix_types::id::{BlobId, PackId, VaultId};
 
     use super::*;
-    use crate::pack::assemble;
-    use crate::pack::test_support::{data_key, keys};
+    use crate::pack::build_pack::assemble;
+    use crate::pack::test_support::{data_key, keys, seal_pack_header};
     use crate::pack::{BuiltPack, build_pack};
 
     const CLASS: u8 = 18;
@@ -130,11 +144,27 @@ mod tests {
     }
 
     fn open(pack: &[u8]) -> Result<Vec<PackEntry>, ReadError> {
-        open_pack_header(&keys(), PackKind::Data, CLASS, pack)
+        open_as(CLASS, pack)
     }
 
-    fn crafted(entries: &[PackEntry], body: &[u8]) -> Vec<u8> {
-        assemble(&keys(), PackKind::Data, CLASS, entries, body).expect("assembles")
+    fn open_as(size_class: u8, pack: &[u8]) -> Result<Vec<PackEntry>, ReadError> {
+        open_with(
+            &keys(),
+            PackKind::Data,
+            &VerifiedPack::new(pack, size_class),
+        )
+    }
+
+    fn open_with(
+        keys: &PackKeys,
+        kind: PackKind,
+        pack: &VerifiedPack<'_>,
+    ) -> Result<Vec<PackEntry>, ReadError> {
+        open_pack_header(keys, kind, pack).map(Iterator::collect)
+    }
+
+    fn crafted(entries: &[PackEntry], blobs: &[&[u8]]) -> Vec<u8> {
+        assemble(&keys(), PackKind::Data, CLASS, entries, blobs).expect("assembles")
     }
 
     fn entry(n: u8, offset: u64, length: u64) -> PackEntry {
@@ -146,9 +176,29 @@ mod tests {
         build_pack(&keys(), PackKind::Data, &[(data_key(1), &blob)]).expect("builds")
     }
 
+    /// `{-1: pack_id, -2: kind, -3: []}`.
+    fn empty_header(pack_id: [u8; 16], kind: u8) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        encoder
+            .map(|map| {
+                map.entry(-1, |e| {
+                    e.bytes(&pack_id);
+                    Ok(())
+                })?;
+                map.entry(-2, |e| {
+                    e.uint(u64::from(kind));
+                    Ok(())
+                })?;
+                map.entry(-3, |e| e.array(|_| Ok(())))
+            })
+            .expect("encodes");
+        encoder.finish(&Limits::FORMAT_0).expect("one item")
+    }
+
     #[test]
     fn crafted_valid_pack_opens() {
-        let pack = crafted(&[entry(1, 0, 100), entry(2, 100, 72)], &[0; 172]);
+        let blob = [0u8; 172];
+        let pack = crafted(&[entry(1, 0, 100), entry(2, 100, 72)], &[&blob]);
         assert_eq!(open(&pack).expect("opens").len(), 2);
     }
 
@@ -159,8 +209,8 @@ mod tests {
         let mut longer = pack.bytes().to_vec();
         longer.push(0);
         layout(&open(&longer));
-        layout(&open_pack_header(&keys(), PackKind::Data, 17, pack.bytes()));
-        layout(&open_pack_header(&keys(), PackKind::Data, 25, pack.bytes()));
+        layout(&open_as(17, pack.bytes()));
+        layout(&open_as(25, pack.bytes()));
         layout(&open(&[]));
     }
 
@@ -177,6 +227,10 @@ mod tests {
         let mut bytes = pack.bytes().to_vec();
         bytes[n - 4..].copy_from_slice(&(1u32 << 17).to_be_bytes());
         assert_eq!(open(&bytes), Err(ReadError::Format(FormatError::Decrypt)));
+        // The largest header the arithmetic allows, 2^17 in a 2^18 pack, is the edge: one
+        // more power of two does not fit with its 4 bytes.
+        bytes[n - 4..].copy_from_slice(&(1u32 << 18).to_be_bytes());
+        layout(&open(&bytes));
     }
 
     #[test]
@@ -200,6 +254,47 @@ mod tests {
         assert!(open(&ok).is_ok());
         let at_end = crafted(&[entry(1, body_end - 72, 72)], &[]);
         assert!(open(&at_end).is_ok());
+        let minimum = crafted(&[entry(1, 0, 72)], &[]);
+        assert!(open(&minimum).is_ok());
+    }
+
+    #[test]
+    fn a_loc_key_must_fit_the_packs_kind() {
+        // A 33-byte meta key in a data pack, and a 49-byte data key in a meta pack.
+        let meta = PackEntry::new(
+            LocKey::meta(0x03, &BlobId::try_from_bytes([1; 32]).expect("non-zero")).expect("kind"),
+            0,
+            72,
+        );
+        let schema = Err(ReadError::Format(FormatError::Schema));
+        assert_eq!(open(&crafted(std::slice::from_ref(&meta), &[])), schema);
+        let pack = assemble(&keys(), PackKind::Meta, CLASS, &[entry(1, 0, 72)], &[]).expect("ok");
+        let verified = VerifiedPack::new(&pack, CLASS);
+        assert_eq!(open_with(&keys(), PackKind::Meta, &verified), schema);
+        let meta_pack = assemble(&keys(), PackKind::Meta, CLASS, &[meta], &[]).expect("assembles");
+        let verified = VerifiedPack::new(&meta_pack, CLASS);
+        assert!(open_with(&keys(), PackKind::Meta, &verified).is_ok());
+    }
+
+    #[test]
+    fn a_blob_comes_only_from_an_entry_in_the_body() {
+        let pack = good();
+        let verified = VerifiedPack::new(pack.bytes(), pack.size_class());
+        let entries = open_with(&keys(), PackKind::Data, &verified).expect("opens");
+        assert_eq!(
+            verified.blob(&entries[0]).expect("in bounds"),
+            &[5u8; 200][..]
+        );
+        let body_end = (1u64 << CLASS) - 4 - 4096;
+        assert!(verified.blob(&entry(1, body_end - 72, 72)).is_ok());
+        for bad in [
+            entry(1, body_end - 71, 72),
+            entry(1, body_end, 72),
+            entry(1, u64::MAX, 72),
+            entry(1, 0, u64::MAX),
+        ] {
+            assert_eq!(verified.blob(&bad), Err(FormatError::Layout));
+        }
     }
 
     #[test]
@@ -214,16 +309,11 @@ mod tests {
             )
             .expect("derives")
         };
+        let verified = VerifiedPack::new(pack.bytes(), CLASS);
         for keys in [other(1, 2, 8), other(3, 2, 9), other(1, 3, 9)] {
-            assert_eq!(
-                open_pack_header(&keys, PackKind::Data, CLASS, pack.bytes()),
-                decrypt
-            );
+            assert_eq!(open_with(&keys, PackKind::Data, &verified), decrypt);
         }
-        assert_eq!(
-            open_pack_header(&keys(), PackKind::Meta, CLASS, pack.bytes()),
-            decrypt
-        );
+        assert_eq!(open_with(&keys(), PackKind::Meta, &verified), decrypt);
     }
 
     #[test]
@@ -237,70 +327,37 @@ mod tests {
 
     #[test]
     fn a_header_that_names_another_pack_or_kind_is_a_binding_error() {
-        use crypthix_crypto::aad::Aad;
-        use crypthix_crypto::cx_aead::{self, NonceKind};
-        use crypthix_crypto::label::AadLabel;
-        use crypthix_types::cbor::{Encoder, Limits};
-
-        let seal_header = |pack_id: [u8; 16], kind: u8| {
-            let mut encoder = Encoder::new();
-            encoder
-                .map(|map| {
-                    map.entry(-1, |e| {
-                        e.bytes(&pack_id);
-                        Ok(())
-                    })?;
-                    map.entry(-2, |e| {
-                        e.uint(u64::from(kind));
-                        Ok(())
-                    })?;
-                    map.entry(-3, |e| e.array(|_| Ok(())))
-                })
-                .expect("encodes");
-            let mut plaintext = encoder.finish(&Limits::FORMAT_0).expect("one item");
-            plaintext.resize(4096 - 72, 0);
-            let keys = keys();
-            let aad = Aad::new(AadLabel::PackHeader)
-                .field(keys.vault_id().as_bytes())
-                .field(keys.pack_id().as_bytes())
-                .u8(PackKind::Data.code());
-            let sealed = cx_aead::seal(keys.header_key(), &aad, &plaintext, NonceKind::Hedged)
-                .expect("seals");
-            let mut pack = vec![0u8; (1 << CLASS) - 4 - sealed.len()];
-            pack.extend_from_slice(&sealed);
-            pack.extend_from_slice(&u32::try_from(sealed.len()).expect("fits").to_be_bytes());
-            pack
+        let seal = |pack_id: [u8; 16], kind: u8| {
+            seal_pack_header(&keys(), 1, CLASS, empty_header(pack_id, kind))
         };
         let binding = Err(ReadError::Format(FormatError::Binding));
-        assert_eq!(open(&seal_header([3; 16], 1)), binding);
-        assert_eq!(open(&seal_header([2; 16], 2)), binding);
-        assert!(open(&seal_header([2; 16], 1)).is_ok());
+        assert_eq!(open(&seal([3; 16], 1)), binding);
+        assert_eq!(open(&seal([2; 16], 2)), binding);
+        assert!(open(&seal([2; 16], 1)).is_ok());
+    }
+
+    #[test]
+    fn a_header_with_an_unknown_kind_or_a_zero_pack_id_fails_its_schema_first() {
+        let seal = |pack_id: [u8; 16], kind: u8| {
+            seal_pack_header(&keys(), 1, CLASS, empty_header(pack_id, kind))
+        };
+        let schema = Err(ReadError::Format(FormatError::Schema));
+        for kind in [0u8, 3, 255] {
+            assert_eq!(open(&seal([2; 16], kind)), schema, "kind {kind}");
+        }
+        assert_eq!(
+            open(&seal([0; 16], 1)),
+            Err(ReadError::Format(FormatError::ZeroValue))
+        );
     }
 
     #[test]
     fn padding_after_the_header_item_must_be_zero() {
-        use crypthix_crypto::aad::Aad;
-        use crypthix_crypto::cx_aead::{self, NonceKind};
-        use crypthix_crypto::label::AadLabel;
-
-        let keys = keys();
         let seal = |tweak: &dyn Fn(&mut Vec<u8>)| {
-            // map(3) {-1: pack_id, -2: 1, -3: []}
-            let mut plaintext = vec![0xa3, 0x20, 0x50];
-            plaintext.extend_from_slice(&[2; 16]);
-            plaintext.extend_from_slice(&[0x21, 0x01, 0x22, 0x80]);
+            let mut plaintext = empty_header([2; 16], 1);
             plaintext.resize(4096 - 72, 0);
             tweak(&mut plaintext);
-            let aad = Aad::new(AadLabel::PackHeader)
-                .field(keys.vault_id().as_bytes())
-                .field(keys.pack_id().as_bytes())
-                .u8(1);
-            let sealed = cx_aead::seal(keys.header_key(), &aad, &plaintext, NonceKind::Hedged)
-                .expect("seals");
-            let mut pack = vec![0u8; (1 << CLASS) - 4 - sealed.len()];
-            pack.extend_from_slice(&sealed);
-            pack.extend_from_slice(&u32::try_from(sealed.len()).expect("fits").to_be_bytes());
-            pack
+            seal_pack_header(&keys(), 1, CLASS, plaintext)
         };
         assert!(open(&seal(&|_| ())).is_ok());
         let padding = Err(ReadError::Format(FormatError::Padding));

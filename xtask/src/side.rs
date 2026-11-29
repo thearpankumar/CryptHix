@@ -115,7 +115,8 @@ const FUZZ_TARGETS: [FuzzTarget; 17] = [
     FuzzTarget {
         name: "index_path",
         dictionary: None,
-        max_len: DEFAULT_MAX_LEN,
+        // A path is valid up to 4,096 bytes (FS-71); the fuzzer must be able to make 4,097.
+        max_len: 5 * 1024,
     },
 ];
 

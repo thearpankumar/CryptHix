@@ -15,7 +15,4 @@ pub use build_shard::{BuiltShard, build_shard};
 pub use open_shard::open_shard;
 pub use shard_expect::ShardExpect;
 
-/// Bytes of the sealed shard header: the 96-byte plaintext and the 72-byte CX-AEAD overhead.
-pub const SEALED_HEADER_LEN: usize = 168;
-/// Bytes of the shard header plaintext.
-pub const HEADER_LEN: usize = 96;
+pub use crate::limits::{HEADER_LEN, SEALED_HEADER_LEN};

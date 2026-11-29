@@ -25,19 +25,23 @@ fn keys() -> PackKeys {
     .expect("keys")
 }
 
-fn expect_for(file: &[u8], pack: &[u8], size_class: u8) -> ShardExpect {
-    ShardExpect {
-        shard_id: ShardId::try_from_bytes(*hash::hash(HashLabel::ShardId, file).as_bytes())
+/// The pack record of a shard: its ID and index 0, the pack's true hash and the erasure
+/// parameters and size class `params` gives (`k`, `m`, `size_class`).
+fn expect_for(file: &[u8], pack: &[u8], params: [u8; 3]) -> ShardExpect {
+    let [k, m, size_class] = params;
+    ShardExpect::new(
+        ShardId::try_from_bytes(*hash::hash(HashLabel::ShardId, file).as_bytes())
             .expect("a hash is not zero"),
-        shard_index: 0,
-        k: 1,
-        m: 0,
+        0,
+        k,
+        m,
         size_class,
-        pack_hash: hash::hash(HashLabel::Pack, pack),
-    }
+        hash::hash(HashLabel::Pack, pack),
+    )
 }
 
-/// Opens `data` as a shard, then as the sealed header of a shard of an all-zero 256 KiB pack.
+/// Opens `data` as a shard, then as the sealed header of a shard of an all-zero 256 KiB pack,
+/// with a pack record that agrees with the header on `k`, `m` and the size class.
 ///
 /// # Panics
 ///
@@ -45,8 +49,23 @@ fn expect_for(file: &[u8], pack: &[u8], size_class: u8) -> ShardExpect {
 /// hold the pack it was built over or has a header outside k = 1, m = 0 with zero reserved
 /// bytes.
 pub fn shard_open(data: &[u8]) {
+    run(data);
+}
+
+/// Whether the shard that `data` is made into opens, as [`shard_open`] checks it. The replay
+/// test uses this to see that the inputs it builds reach the accepting path.
+///
+/// # Panics
+///
+/// As [`shard_open`].
+#[must_use]
+pub fn shard_open_accepts(data: &[u8]) -> bool {
+    run(data)
+}
+
+fn run(data: &[u8]) -> bool {
     let keys = keys();
-    let raw = open_shard(&keys, &expect_for(data, &[], 18), data);
+    let raw = open_shard(&keys, &expect_for(data, &[], [1, 0, 18]), data);
     assert!(
         matches!(raw, Err(ReadError::Format(_))),
         "arbitrary bytes gave {raw:?}"
@@ -56,11 +75,15 @@ pub fn shard_open(data: &[u8]) {
     let used = data.len().min(96);
     header[..used].copy_from_slice(&data[..used]);
     let pack = vec![0u8; 1 << 18];
-    // The first byte of the input chooses whether the header carries the true hash, so the
-    // pack hash check is reached.
-    if data.first().is_some_and(|byte| byte & 1 == 1) {
-        header[28..60].copy_from_slice(hash::hash(HashLabel::Pack, &pack).as_bytes());
+    // Bit 0 of the first byte chooses whether the header carries the pack's ID, bit 1 whether
+    // it carries the true pack hash, so the checks behind each are reached; otherwise the input's
+    // own bytes stand, a wrong ID or hash.
+    let first = data.first().copied().unwrap_or(0);
+    if first & 1 == 1 {
         header[0..16].copy_from_slice(keys.pack_id().as_bytes());
+    }
+    if first & 2 == 2 {
+        header[28..60].copy_from_slice(hash::hash(HashLabel::Pack, &pack).as_bytes());
     }
     let body_len = u32::try_from(168 + pack.len()).expect("fits");
     let preamble = Preamble::new(FileType::Shard, body_len).expect("within the cap");
@@ -78,13 +101,30 @@ pub fn shard_open(data: &[u8]) {
     let mut file = preamble.to_bytes().to_vec();
     file.extend_from_slice(&sealed);
     file.extend_from_slice(&pack);
-    match open_shard(&keys, &expect_for(&file, &pack, 18), &file) {
+    // The record agrees with the header on k, m and the size class, so the fields are read.
+    let params = [header[17], header[18], header[19]];
+    match open_shard(&keys, &expect_for(&file, &pack, params), &file) {
         Ok(opened) => {
-            assert_eq!(opened, pack, "an accepted shard holds another pack");
+            assert_eq!(
+                opened.as_bytes(),
+                pack,
+                "an accepted shard holds another pack"
+            );
+            // A second reading of FS-62 over the header bytes that were sealed.
+            assert_eq!(&header[0..16], keys.pack_id().as_bytes(), "pack_id");
             assert_eq!((header[16], header[17], header[18]), (0, 1, 0));
+            assert_eq!(header[19], 18, "size_class");
+            assert_eq!(header[20..24], (1u32 << 18).to_be_bytes(), "pack_len");
+            assert_eq!(header[24..28], (1u32 << 18).to_be_bytes(), "stripe_len");
+            assert_eq!(
+                &header[28..60],
+                hash::hash(HashLabel::Pack, &pack).as_bytes(),
+                "pack_hash"
+            );
             assert!(header[60..].iter().all(|byte| *byte == 0), "reserved bytes");
+            true
         }
-        Err(ReadError::Format(_)) => {}
+        Err(ReadError::Format(_)) => false,
         Err(other) => panic!("a shard gave {other:?}, which is not a format error"),
     }
 }

@@ -1,4 +1,4 @@
-//! Why a chunk or meta blob was not written.
+//! Why a blob, pack, shard or manifest was not written.
 
 use std::error::Error;
 use std::fmt;
@@ -12,7 +12,9 @@ use crypthix_types::format_error::FormatError;
 use crate::compress::CompressError;
 
 /// Nothing was written: no protected memory, no randomness, a failed seal or compression, or
-/// input that breaks a format rule.
+/// input that breaks a format rule. It is the error of sealing chunks and meta blobs, of
+/// building packs and shards and of sealing manifests, and a writer refuses what the matching
+/// reader would reject.
 ///
 /// A zstd failure is always reported here, never answered by storing the chunk uncompressed,
 /// so a broken compressor cannot change what is written behind the caller's back.
@@ -24,18 +26,22 @@ use crate::compress::CompressError;
 #[must_use]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum WriteError {
-    /// No protected memory for a plaintext buffer or a key (O1).
+    /// No protected memory for a plaintext buffer, a key or a signature input (O1).
     Memory(MemError),
-    /// The kernel could not supply a random blob ID (FS-01).
+    /// The kernel could not supply randomness for a blob ID, a pack's random fill or a seal's
+    /// nonce (FS-01).
     Random(RandomError),
-    /// The CX-AEAD seal failed.
+    /// The CX-AEAD seal of a blob, a pack header, a shard header or a manifest failed.
     Seal(SealError),
     /// zstd itself failed (FS-53): it could not make a context, refused a parameter, failed
     /// to compress, or is not the libzstd version FS-53 pins. Named like
     /// [`ReadError::Zstd`](crate::error::ReadError::Zstd).
     Zstd(CompressError),
-    /// The input breaks a format rule: `Limit` for a chunk or payload over 1 MiB, `ZeroValue`
-    /// for an all-zero ID.
+    /// The input breaks a format rule, with the error a reader would give: `Limit` for a chunk
+    /// or payload over 1 MiB or a pack, shard or manifest over its size limit, `ZeroValue` for an
+    /// all-zero ID, `Schema` for a `loc_key` or a manifest field that does not fit, `Layout` for a
+    /// blob shorter than a seal, and `Binding`, `Rollback` and `ChunkList` for a manifest that
+    /// names another object, breaks the version chain or has the wrong lengths.
     Format(FormatError),
     /// A key could not be derived for a reason none of `Random`, `Memory` and `Format` names.
     Key(KeyError),
@@ -50,9 +56,9 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            WriteError::Memory(_) => "no protected memory to write the chunk",
-            WriteError::Random(_) => "no randomness for a blob ID",
-            WriteError::Seal(_) => "the blob could not be sealed",
+            WriteError::Memory(_) => "no protected memory to write the data",
+            WriteError::Random(_) => "no randomness for an ID, a nonce or a pack's fill",
+            WriteError::Seal(_) => "the data could not be sealed",
             WriteError::Zstd(_) => "zstd failed",
             WriteError::Format(_) => "the input breaks a format rule",
             WriteError::Key(_) => "a key could not be derived",

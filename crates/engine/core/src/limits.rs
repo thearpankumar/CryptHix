@@ -1,4 +1,4 @@
-//! The fixed sizes and parameters of the data path (format spec 10.1 to 10.3).
+//! The fixed sizes and parameters of the data path (format spec 10.1 to 10.7).
 
 /// The smallest chunk FastCDC cuts, 64 KiB (FS-52). Only an object's last chunk, or the one
 /// chunk of an object smaller than this, may be shorter.
@@ -49,3 +49,21 @@ const _: () = {
     assert!(MIN_CHUNK < AVG_CHUNK && AVG_CHUNK < MAX_CHUNK);
     assert!(1 << WINDOW_LOG == MAX_PLAIN_LEN);
 };
+
+/// The smallest size class, 2^18 = 256 KiB (FS-59).
+pub const MIN_SIZE_CLASS: u8 = 18;
+/// The largest size class, 2^24 = 16 MiB (FS-59).
+pub const MAX_SIZE_CLASS: u8 = 24;
+/// The smallest sealed header, 4 KiB (FS-60).
+pub const MIN_HEADER_LEN: u64 = 4096;
+/// The smallest length of a sealed blob in a pack: the CX-AEAD overhead (FS-60).
+pub const MIN_BLOB_LEN: u64 = 72;
+/// The longest sealed blob a pack can hold: the largest class less the smallest header and the
+/// 4-byte trailer, 2^24 − 4,100 = 16,773,116 bytes (FS-59, FS-60). A blob never spans packs, so
+/// no blob, manifest or tree node can be longer.
+pub const MAX_BLOB_LEN: u64 = (1 << MAX_SIZE_CLASS) - MIN_HEADER_LEN - 4;
+
+/// Bytes of the sealed shard header: the 96-byte plaintext and the 72-byte CX-AEAD overhead.
+pub const SEALED_HEADER_LEN: usize = 168;
+/// Bytes of the shard header plaintext.
+pub const HEADER_LEN: usize = 96;

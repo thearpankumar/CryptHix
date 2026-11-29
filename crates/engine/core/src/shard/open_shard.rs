@@ -1,19 +1,20 @@
 //! Reading a shard (FS-62 to FS-64).
 
 use crypthix_crypto::cx_aead;
-use crypthix_crypto::hash;
+use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::label::HashLabel;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::FileType;
 
 use crate::error::ReadError;
-use crate::pack::{MAX_SIZE_CLASS, MIN_SIZE_CLASS, PackKeys};
+use crate::pack::{MAX_SIZE_CLASS, MIN_SIZE_CLASS, PackKeys, VerifiedPack};
 use crate::shard::build_shard::shard_header_aad;
 use crate::shard::shard_header::ShardHeader;
 use crate::shard::{SEALED_HEADER_LEN, ShardExpect};
 
-/// Checks `file` against `expect` and returns the pack it holds.
+/// Checks `file` against `expect` and returns the pack it holds, as a [`VerifiedPack`]: the only
+/// way to open a pack header or read a blob (FS-64, T-47).
 ///
 /// The checks run in this order and the first failure is the error (FS-93): the file's hash
 /// against its ID, before anything is decoded (`ShardHash`, FS-63); the preamble (its own
@@ -29,14 +30,17 @@ use crate::shard::{SEALED_HEADER_LEN, ShardExpect};
 /// # Panics
 ///
 /// On Linux, in a child forked without `exec` after `keys` was made.
-pub fn open_shard(
+pub fn open_shard<'file>(
     keys: &PackKeys,
     expect: &ShardExpect,
-    file: &[u8],
-) -> Result<Vec<u8>, ReadError> {
+    file: &'file [u8],
+) -> Result<VerifiedPack<'file>, ReadError> {
     let layout = FormatError::Layout;
+    // Hash32 compares in constant time (FS-15); a shard ID is never all zero.
     let id = hash::hash(HashLabel::ShardId, file);
-    if id.as_bytes() != expect.shard_id.as_bytes() {
+    let expected =
+        Hash32::try_from_bytes(*expect.shard_id.as_bytes()).map_err(|_| FormatError::ShardHash)?;
+    if id != expected {
         return Err(FormatError::ShardHash.into());
     }
     let (preamble, body) = Preamble::parse(file)?;
@@ -75,14 +79,14 @@ pub fn open_shard(
     if pack_hash != header.pack_hash || pack_hash != expect.pack_hash {
         return Err(FormatError::ShardHash.into());
     }
-    Ok(pack.to_vec())
+    Ok(VerifiedPack::new(pack, header.size_class))
 }
 
 #[cfg(test)]
 mod tests {
     use crypthix_crypto::hash::{self, Hash32};
     use crypthix_crypto::label::HashLabel;
-    use crypthix_types::id::ShardId;
+    use crypthix_types::id::{PackId, ShardId};
 
     use super::*;
     use crate::pack::test_support::keys;
@@ -91,16 +95,23 @@ mod tests {
     use crate::shard::shard_header::ShardHeader;
     use crate::shard::{SEALED_HEADER_LEN, build_shard};
 
-    fn err(error: FormatError) -> Result<Vec<u8>, ReadError> {
+    fn err(error: FormatError) -> Result<(), ReadError> {
         Err(ReadError::Format(error))
+    }
+
+    /// What `open_shard` says, without the pack.
+    fn run(keys: &PackKeys, expect: &ShardExpect, file: &[u8]) -> Result<(), ReadError> {
+        open_shard(keys, expect, file).map(|_| ())
     }
 
     #[test]
     fn a_built_shard_opens_to_its_pack() {
         let pack = pack();
         let shard = build_shard(&keys(), &pack).expect("builds");
-        let opened = open_shard(&keys(), &expect_for(shard.bytes(), &pack), shard.bytes());
-        assert_eq!(opened.expect("opens"), pack.bytes());
+        let expect = expect_for(shard.bytes(), &pack);
+        let opened = open_shard(&keys(), &expect, shard.bytes()).expect("opens");
+        assert_eq!(opened.as_bytes(), pack.bytes());
+        assert_eq!(opened.size_class(), pack.size_class());
     }
 
     #[test]
@@ -111,19 +122,13 @@ mod tests {
         let mut bytes = shard.bytes().to_vec();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
-        assert_eq!(
-            open_shard(&keys(), &expect, &bytes),
-            err(FormatError::ShardHash)
-        );
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::ShardHash));
         // Even garbage that would fail the preamble is a hash failure first.
-        assert_eq!(
-            open_shard(&keys(), &expect, b"nope"),
-            err(FormatError::ShardHash)
-        );
+        assert_eq!(run(&keys(), &expect, b"nope"), err(FormatError::ShardHash));
         let mut other = expect;
         other.shard_id = ShardId::try_from_bytes([9; 32]).expect("non-zero");
         assert_eq!(
-            open_shard(&keys(), &other, shard.bytes()),
+            run(&keys(), &other, shard.bytes()),
             err(FormatError::ShardHash)
         );
     }
@@ -135,7 +140,7 @@ mod tests {
         let mut expect = expect_for(shard.bytes(), &pack);
         expect.pack_hash = Hash32::try_from_bytes([1; 32]).expect("non-zero");
         assert_eq!(
-            open_shard(&keys(), &expect, shard.bytes()),
+            run(&keys(), &expect, shard.bytes()),
             err(FormatError::ShardHash)
         );
     }
@@ -194,15 +199,14 @@ mod tests {
             (
                 "pack id not the record's",
                 Box::new(|h| {
-                    h.pack_id =
-                        crypthix_types::id::PackId::try_from_bytes([8; 16]).expect("non-zero");
+                    h.pack_id = PackId::try_from_bytes([8; 16]).expect("non-zero");
                 }),
             ),
         ];
         for (name, edit) in cases {
             let (bytes, expect) = crafted(edit, 0);
             assert_eq!(
-                open_shard(&keys(), &expect, &bytes),
+                run(&keys(), &expect, &bytes),
                 err(FormatError::Layout),
                 "{name}"
             );
@@ -227,47 +231,38 @@ mod tests {
         let body_len = u32::try_from(SEALED_HEADER_LEN + pack.bytes().len()).expect("fits");
         let bytes = assemble_shard(&keys(), 0, &header, body_len, pack.bytes()).expect("assembles");
         let expect = expect_for(&bytes, &pack);
-        assert_eq!(
-            open_shard(&keys(), &expect, &bytes),
-            err(FormatError::Layout)
-        );
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::Layout));
     }
 
     #[test]
     fn body_length_must_be_header_plus_stripe() {
         // A stripe one block short: body_len follows the file, stripe_len in the header does not.
         let (bytes, expect) = crafted(|_| (), 64);
-        assert_eq!(
-            open_shard(&keys(), &expect, &bytes),
-            err(FormatError::Layout)
-        );
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::Layout));
     }
 
     #[test]
     fn wrong_keys_or_a_changed_header_do_not_open() {
         use crypthix_crypto::key::KdfKey;
-        use crypthix_types::id::{PackId, VaultId};
+        use crypthix_types::id::VaultId;
         let pack = pack();
         let shard = build_shard(&keys(), &pack).expect("builds");
         let expect = expect_for(shard.bytes(), &pack);
-        let other = crate::pack::PackKeys::derive(
+        let other = PackKeys::derive(
             &KdfKey::from_bytes([7; 32]).expect("non-zero"),
             VaultId::try_from_bytes([1; 16]).expect("non-zero"),
             PackId::try_from_bytes([2; 16]).expect("non-zero"),
         )
         .expect("derives");
         assert_eq!(
-            open_shard(&other, &expect, shard.bytes()),
+            run(&other, &expect, shard.bytes()),
             err(FormatError::Decrypt)
         );
         // A changed header byte also changes the shard's hash, so give it its own ID.
         let mut bytes = shard.bytes().to_vec();
         bytes[30] ^= 1;
         let expect = expect_for(&bytes, &pack);
-        assert_eq!(
-            open_shard(&keys(), &expect, &bytes),
-            err(FormatError::Decrypt)
-        );
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::Decrypt));
     }
 
     #[test]
@@ -277,16 +272,13 @@ mod tests {
         let mut bytes = shard.bytes().to_vec();
         bytes[0] = 0;
         let expect = expect_for(&bytes, &pack);
-        assert_eq!(
-            open_shard(&keys(), &expect, &bytes),
-            err(FormatError::Magic)
-        );
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::Magic));
         // A pack file's type is not a shard's.
         let mut bytes = shard.bytes().to_vec();
-        bytes[12] = crypthix_types::registry::FileType::EpochKey.code();
+        bytes[12] = FileType::EpochKey.code();
         let expect = expect_for(&bytes, &pack);
         assert_eq!(
-            open_shard(&keys(), &expect, &bytes),
+            run(&keys(), &expect, &bytes),
             err(FormatError::NameMismatch)
         );
     }
@@ -301,9 +293,22 @@ mod tests {
             0,
         );
         expect.k = 2;
-        assert_eq!(
-            open_shard(&keys(), &expect, &bytes),
-            err(FormatError::Layout)
-        );
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::Layout));
+        // Parity shards (m > 0) are not read either, though the header and the record agree.
+        let (bytes, mut expect) = crafted(|h| h.m = 1, 0);
+        expect.m = 1;
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::Layout));
+    }
+
+    #[test]
+    fn the_headers_pack_hash_must_be_the_packs_even_when_the_record_agrees() {
+        // The record holds the true hash, the sealed header another: both must match.
+        let other = Hash32::try_from_bytes([1; 32]).expect("non-zero");
+        let (bytes, expect) = crafted(|h| h.pack_hash = other, 0);
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::ShardHash));
+        // And the reverse: the header is right and the record is not.
+        let (bytes, mut expect) = crafted(|_| (), 0);
+        expect.pack_hash = other;
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::ShardHash));
     }
 }

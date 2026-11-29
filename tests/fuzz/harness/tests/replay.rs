@@ -215,16 +215,29 @@ fn small_limit_boundaries() {
     }
 }
 
-/// Inputs for the targets no vector set feeds yet, built to reach the accepting path of each.
-#[test]
-fn storage_targets_on_inputs_that_open() {
-    use crypthix_core::blob::ObjectClass;
-    use crypthix_core::manifest::{Manifest, ManifestChunk};
-    use crypthix_crypto::hash::Hash32;
-    use crypthix_types::cbor::{Encoder, Limits};
-    use crypthix_types::id::{BlobId, DekId, DeviceId, ObjectId, VaultId};
+/// Runs `accepts` on `base`, which must be accepted (so the checks on what an accepted input
+/// holds run), and on `base` with each of the bits `bits` yields flipped; some flip must be
+/// rejected, or the input is not sensitive to its own bytes.
+fn base_and_flips(
+    name: &str,
+    base: &[u8],
+    bits: impl Iterator<Item = usize>,
+    accepts: fn(&[u8]) -> bool,
+) {
+    assert!(accepts(base), "the {name} input must open");
+    let mut rejected = 0;
+    for bit in bits {
+        let mut mutated = base.to_vec();
+        mutated[bit / 8] ^= 1 << (bit % 8);
+        rejected += usize::from(!accepts(&mutated));
+    }
+    assert!(rejected > 0, "no flipped bit changed the {name} result");
+}
 
-    // A pack header with one data entry: class 0 (2^18), kind 0 (data), then the CBOR.
+/// A pack header, as the `pack_header` target's input: the size class byte (minus 18), the kind
+/// byte (0 data, 1 meta), then the CBOR of a header with the given entries.
+fn pack_header_input(kind: u8, entries: &[(&[u8], u64, u64)]) -> Vec<u8> {
+    use crypthix_types::cbor::{Encoder, Limits};
     let mut encoder = Encoder::new();
     encoder
         .map(|map| {
@@ -233,41 +246,117 @@ fn storage_targets_on_inputs_that_open() {
                 Ok(())
             })?;
             map.entry(-2, |e| {
-                e.uint(1);
+                e.uint(u64::from(kind) + 1);
                 Ok(())
             })?;
             map.entry(-3, |e| {
                 e.array(|e| {
-                    e.array(|e| {
-                        e.bytes(&[[1u8].as_slice(), &[4; 16], &[5; 32]].concat());
-                        e.uint(0);
-                        e.uint(100);
-                        Ok(())
-                    })
+                    for (loc_key, offset, length) in entries {
+                        e.array(|e| {
+                            e.bytes(loc_key);
+                            e.uint(*offset);
+                            e.uint(*length);
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
                 })
             })
         })
         .expect("encodes");
     let cbor = encoder.finish(&Limits::FORMAT_0).expect("one item");
-    target("pack_header")(&[&[0u8, 0][..], &cbor].concat());
-    for bit in 0..cbor.len() * 8 {
-        let mut mutated = [&[0u8, 0][..], &cbor].concat();
-        mutated[2 + bit / 8] ^= 1 << (bit % 8);
-        target("pack_header")(&mutated);
-    }
+    [&[0, kind][..], &cbor].concat()
+}
 
-    // A shard header for an all-zero 256 KiB pack: odd first byte, k = 1, size class 18.
-    let mut header = vec![1u8; 1];
+#[test]
+fn pack_header_on_inputs_that_open() {
+    use crypthix_fuzz_harness::pack_header_accepts;
+
+    let data_key = |n: u8| [[1u8].as_slice(), &[4; 16], &[n; 32]].concat();
+    let meta_key = [[2u8].as_slice(), &[5; 32]].concat();
+    // Three data entries, so that a flipped offset or length can overlap, reorder or overrun.
+    let three = pack_header_input(
+        0,
+        &[
+            (&data_key(5), 0, 100),
+            (&data_key(6), 100, 200),
+            (&data_key(7), 300, 72),
+        ],
+    );
+    base_and_flips(
+        "pack header",
+        &three,
+        (2 * 8)..three.len() * 8,
+        pack_header_accepts,
+    );
+
+    // Entries at the edge of the body of a 2^18 pack with a 4 KiB header (it ends at 258,044),
+    // and `loc_key`s of the other kind's length: only some are valid headers.
+    let body_end = (1u64 << 18) - 4 - 4096;
+    let cases = [
+        (
+            "last entry fits",
+            pack_header_input(0, &[(&data_key(5), body_end - 72, 72)]),
+            true,
+        ),
+        (
+            "one byte past the body",
+            pack_header_input(0, &[(&data_key(5), body_end - 71, 72)]),
+            false,
+        ),
+        (
+            "starts at the header",
+            pack_header_input(0, &[(&data_key(5), body_end, 72)]),
+            false,
+        ),
+        (
+            "a meta key in a data pack",
+            pack_header_input(0, &[(&meta_key, 0, 72)]),
+            false,
+        ),
+        (
+            "a data key in a meta pack",
+            pack_header_input(1, &[(&data_key(5), 0, 72)]),
+            false,
+        ),
+        (
+            "a meta key in a meta pack",
+            pack_header_input(1, &[(&meta_key, 0, 72)]),
+            true,
+        ),
+    ];
+    for (name, input, accepted) in cases {
+        assert_eq!(pack_header_accepts(&input), accepted, "{name}");
+    }
+}
+
+#[test]
+fn shard_open_on_inputs_that_open() {
+    use crypthix_fuzz_harness::shard_open_accepts;
+
+    // A shard header for an all-zero 256 KiB pack: first byte 3 (the target fills in the pack ID
+    // and the true hash), k = 1, size class 18, a wrong hash that bit 1 of the first byte
+    // exposes, and the reserved zeros, which a flipped bit must break.
+    let mut header = vec![3u8; 1];
     header.resize(16, 0);
     header.extend_from_slice(&[0, 1, 0, 18]);
     header.extend_from_slice(&(1u32 << 18).to_be_bytes());
     header.extend_from_slice(&(1u32 << 18).to_be_bytes());
-    target("shard_open")(&header);
-    for bit in 0..header.len() * 8 {
-        let mut mutated = header.clone();
-        mutated[bit / 8] ^= 1 << (bit % 8);
-        target("shard_open")(&mutated);
-    }
+    header.extend_from_slice(&[7; 32]);
+    header.resize(96, 0);
+    // Every bit of the fields, then the low and high bit of each hash and reserved byte: each
+    // run hashes a 256 KiB pack, which is slow unoptimised.
+    let flips = (0..28 * 8).chain((28..96).flat_map(|byte| [byte * 8, byte * 8 + 7]));
+    base_and_flips("shard", &header, flips, shard_open_accepts);
+}
+
+#[test]
+fn manifest_open_on_inputs_that_open() {
+    use crypthix_core::blob::ObjectClass;
+    use crypthix_core::manifest::{Manifest, ManifestChunk};
+    use crypthix_crypto::hash::Hash32;
+    use crypthix_fuzz_harness::manifest_open_accepts;
+    use crypthix_types::id::{BlobId, DekId, DeviceId, ObjectId, VaultId};
 
     // A manifest of two chunks, then each of its bits flipped.
     let id = |n: u8| Hash32::try_from_bytes([n; 32]).expect("non-zero");
@@ -291,13 +380,28 @@ fn storage_targets_on_inputs_that_open() {
         created_at: 1,
     };
     let body = manifest.encode().expect("encodes");
-    target("manifest_open")(&body);
-    for bit in 0..body.len() * 8 {
-        let mut mutated = body.clone();
-        mutated[bit / 8] ^= 1 << (bit % 8);
-        target("manifest_open")(&mutated);
-    }
+    base_and_flips("manifest", &body, 0..body.len() * 8, manifest_open_accepts);
+}
 
+#[test]
+fn index_path_at_its_limits() {
+    use crypthix_core::index::validate_path;
+
+    // Paths, among them 4,096 bytes (the longest) and 4,097, which the fuzzer's input length
+    // never reaches by chance; and components of 255 and 256 bytes.
+    let mut longest = Vec::new();
+    for _ in 0..15 {
+        longest.extend_from_slice(&[b'a'; 255]);
+        longest.push(b'/');
+    }
+    longest.extend_from_slice(&[b'b'; 200]);
+    longest.push(b'/');
+    longest.extend_from_slice(&[b'b'; 55]);
+    assert_eq!(longest.len(), 4096);
+    let mut too_long = longest.clone();
+    too_long.push(b'b');
+    assert_eq!(validate_path(&longest), Ok(()));
+    assert_eq!(validate_path(&too_long), Err(FormatError::Path));
     for path in [
         &b"a/b"[..],
         b"",
@@ -307,6 +411,8 @@ fn storage_targets_on_inputs_that_open() {
         b"a\0b",
         &[b'a'; 256],
         &[b'a'; 255],
+        &longest,
+        &too_long,
     ] {
         target("index_path")(path);
     }

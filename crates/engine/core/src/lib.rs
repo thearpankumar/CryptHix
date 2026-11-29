@@ -4,7 +4,8 @@
 //! encrypt → pack → shard. Manifests and packs are here; the storage tables, the path index
 //! tree, the signed root and the whole write and read path come later in the same item. The
 //! crate stays a pure library: keys and verified certificates come in as typed inputs from the
-//! key hierarchy (E6), and storage goes through the `Backend` trait of `crypthix-types`.
+//! key hierarchy (E6). Nothing here stores anything yet; the write and read path, which will go
+//! through the `Backend` trait of `crypthix-types`, comes later in the same item.
 //!
 //! - [`chunk`]: FastCDC 2020 with a secret per-vault gear table, 64 KiB / 256 KiB / 1 MiB, for
 //!   ordinary objects, and fixed 1 MiB chunks for secret-class objects (FS-52), over memory
@@ -23,7 +24,10 @@
 //!
 //! Plaintext, compressed chunks and inner plaintexts live only in fixed-size
 //! [`SecretBuf`](crypthix_crypto::secure_mem::SecretBuf)s, wiped on free; a `Vec` holds only
-//! ciphertext. On Linux a `SecretBuf` is also locked where `RLIMIT_MEMLOCK` allows and kept out
+//! ciphertext and the metadata the CBOR encoder builds before it is sealed (a manifest's body
+//! and envelope, a pack header's plaintext: chunk lists, `loc_key`s, keyed blob IDs and the
+//! keyed plaintext MAC), which no code wipes. That metadata is hidden from backends (M-39), not
+//! from a memory dump of the daemon, which holds file plaintext anyway. On Linux a `SecretBuf` is also locked where `RLIMIT_MEMLOCK` allows and kept out
 //! of core dumps; elsewhere, and under Miri, it is plain heap memory
 //! ([`secure_mem`](crypthix_crypto::secure_mem)). Two residuals remain: zstd's working memory is on the C heap, not wiped,
 //! locked or kept from forked children (see [`compress`], R-26), and the gear table, kept in a

@@ -1,4 +1,4 @@
-//! Why a chunk or meta blob did not open.
+//! Why a blob, pack header, shard or manifest did not open.
 
 use std::error::Error;
 use std::fmt;
@@ -10,12 +10,14 @@ use crypthix_types::format_error::FormatError;
 
 use crate::compress::CompressError;
 
-/// A blob did not open: it breaks a format rule, there was no protected memory for its
-/// plaintext, zstd itself failed, or a key could not be derived.
+/// A blob, pack header, shard or manifest did not open: it breaks a format rule, there was no
+/// protected memory for its plaintext, zstd itself failed, or a key could not be derived.
 ///
-/// A blob that is not what its reference says is always [`ReadError::Format`], with the first
-/// failing check of FS-93: `Decompress`, `Decrypt`, `Truncated` (too short to be a seal),
-/// `ZeroValue` (an all-zero nonce), `Padding`, `Limit` or `Binding`. A frame that does not
+/// Data that is not what its reference says is always [`ReadError::Format`], with the first
+/// failing check of FS-93: for a blob `Decompress`, `Decrypt`, `Truncated` (too short to be a
+/// seal), `ZeroValue` (an all-zero nonce), `Padding`, `Limit` or `Binding`; for a pack header
+/// `Layout`, `Padding` or `Binding`; for a shard `ShardHash`, `NameMismatch` or `Layout`; for a
+/// manifest `Signature`, `Binding`, `Rollback`, `ChunkList` or `Merkle`. A frame that does not
 /// decode is such a check, `FormatError::Decompress`; [`ReadError::Zstd`] is zstd failing for a
 /// reason of its own. The kinds other than `Format` depend only on the reader's own resources,
 /// so they never look like tampering.
@@ -27,7 +29,7 @@ use crate::compress::CompressError;
 #[must_use]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ReadError {
-    /// The blob breaks a format rule (section 19).
+    /// The data breaks a format rule (section 19).
     Format(FormatError),
     /// No protected memory for the plaintext (O1).
     Memory(MemError),
@@ -43,7 +45,7 @@ pub enum ReadError {
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            ReadError::Format(_) => "the blob did not open",
+            ReadError::Format(_) => "the data did not open",
             ReadError::Memory(_) => "no protected memory for the plaintext",
             ReadError::Zstd(_) => "zstd failed",
             ReadError::Key(_) => "a key could not be derived",
