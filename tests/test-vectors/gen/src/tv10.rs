@@ -1,0 +1,2483 @@
+//! TV-10: storage tables and references (FS-58, format spec 10.5).
+//!
+//! Every byte comes from this crate's own reading of the format spec: the CBOR from [`cbor`], the
+//! keys, AADs, nonces and seals from [`cx`], the packs and shards from the TV-11 and TV-12
+//! builders. Six groups: `StructureParse` (the CDDL of `ref`, `manifest-ref`, `pack-record`,
+//! `located-ref` and the leaves of the key table and the location tree), `NodeParse` (one tree
+//! node on its own: level, width, key order, child counts), `TreeRead` (small trees of sealed
+//! nodes from the root reference down), `PackResolve` (a blob out of a real pack through its
+//! record, FS-58), `InlineRecord` (a located ref's pack record against the pack table's) and
+//! `DekWrapOpen` (a key-table entry's DEK wrap, FS-50).
+
+use crypthix_crypto::test_rng::Stream;
+
+use crate::cbor::{array, bstr, map, map_in_order, uint};
+use crate::cx;
+use crate::labels;
+use crate::pre;
+use crate::test_case::{Input, TestCase};
+use crate::tv07;
+use crate::tv11::{self, Entry, PackCtx};
+use crate::tv12;
+use crate::vector_set::VectorSet;
+
+fn seed() -> [u8; 32] {
+    *blake3::hash(b"crypthix-vector-gen TV-10").as_bytes()
+}
+
+type Fields = Vec<(i64, Vec<u8>)>;
+
+fn int(value: usize) -> i64 {
+    i64::try_from(value).expect("small")
+}
+
+fn b(n: u8, len: usize) -> Vec<u8> {
+    bstr(&vec![n; len])
+}
+
+fn with(fields: &Fields, key: i64, value: Vec<u8>) -> Fields {
+    let mut out: Fields = fields.iter().filter(|f| f.0 != key).cloned().collect();
+    out.push((key, value));
+    out
+}
+
+fn without(fields: &Fields, key: i64) -> Fields {
+    fields.iter().filter(|f| f.0 != key).cloned().collect()
+}
+
+// ----------------------------------------------------------------------------------------------
+// The structures of 10.5
+
+fn ref_fields() -> Fields {
+    vec![(-1, b(1, 32)), (-2, b(2, 32)), (-3, uint(2))]
+}
+
+fn manifest_ref_fields() -> Fields {
+    vec![(-1, b(1, 32)), (-2, b(2, 32)), (-3, b(3, 16))]
+}
+
+fn record_fields(n: u8, seq: u64) -> Fields {
+    vec![
+        (-1, b(n, 16)),
+        (-2, uint(seq)),
+        (-3, uint(18)),
+        (-4, uint(1)),
+        (-5, uint(0)),
+        (-6, array(&[b(n, 32)])),
+        (-7, b(n ^ 0x40, 32)),
+        (-8, uint(2)),
+        (-9, b(n ^ 0x20, 104)),
+        (-10, uint(2)),
+    ]
+}
+
+fn located_fields(offset: u64, length: u64) -> Fields {
+    vec![
+        (-1, map(&ref_fields())),
+        (-2, map(&record_fields(7, 1))),
+        (-3, uint(offset)),
+        (-4, uint(length)),
+    ]
+}
+
+fn key_entry_fields() -> Fields {
+    vec![
+        (-1, b(1, 16)),
+        (-2, b(2, 16)),
+        (-3, b(3, 32)),
+        (-4, uint(2)),
+        (-5, b(4, 104)),
+    ]
+}
+
+fn meta_loc_key() -> Vec<u8> {
+    [&[2u8][..], &[7; 32]].concat()
+}
+
+fn location_fields() -> Fields {
+    vec![(-1, bstr(&meta_loc_key())), (-2, b(5, 16))]
+}
+
+/// The most a pack of class 18 holds: 2^18 less the trailer and the smallest header.
+const BODY18: u64 = (1 << 18) - 4 - 4096;
+
+fn parse(
+    structure: &'static str,
+    comment: &'static str,
+    flag: &'static str,
+    cbor: Vec<u8>,
+    expect: &'static str,
+) -> TestCase {
+    TestCase::new(
+        comment,
+        &[flag],
+        expect,
+        vec![
+            ("structure", Input::text(structure)),
+            ("cbor", Input::Bytes(cbor)),
+        ],
+    )
+}
+
+/// The generic cases of a map of fixed-size byte fields and small integers: each key missing,
+/// of another type, one byte short and long, and all zero.
+fn field_cases(
+    structure: &'static str,
+    base: &Fields,
+    sizes: &[(i64, usize, bool)],
+    tests: &mut Vec<TestCase>,
+) {
+    tests.push(parse(
+        structure,
+        "every field present",
+        "Shape",
+        map(base),
+        "Ok",
+    ));
+    for (key, size, zero_is_invalid) in sizes {
+        let name = |what: &str| -> &'static str {
+            Box::leak(format!("{structure}: key {key} {what}").into_boxed_str())
+        };
+        tests.push(parse(
+            structure,
+            name("missing"),
+            "Shape",
+            map(&without(base, *key)),
+            "Schema",
+        ));
+        tests.push(parse(
+            structure,
+            name("a number"),
+            "Shape",
+            map(&with(base, *key, uint(1))),
+            "Schema",
+        ));
+        tests.push(parse(
+            structure,
+            name("one byte short"),
+            "Shape",
+            map(&with(base, *key, b(9, size - 1))),
+            "Schema",
+        ));
+        tests.push(parse(
+            structure,
+            name("one byte long"),
+            "Shape",
+            map(&with(base, *key, b(9, size + 1))),
+            "Schema",
+        ));
+        if *zero_is_invalid {
+            tests.push(parse(
+                structure,
+                name("all zero"),
+                "ZeroValues",
+                map(&with(base, *key, b(0, *size))),
+                "ZeroValue",
+            ));
+        }
+    }
+    tests.push(parse(
+        structure,
+        "an unknown critical key",
+        "UnknownKeys",
+        map(&with(base, -40, uint(1))),
+        "UnknownCritical",
+    ));
+    tests.push(parse(
+        structure,
+        "unknown non-critical keys 1 and 4096 are ignored",
+        "UnknownKeys",
+        map(&with(&with(base, 1, uint(1)), 4096, b(1, 3))),
+        "Ok",
+    ));
+    tests.push(parse(
+        structure,
+        "GREASE keys of both signs are ignored",
+        "UnknownKeys",
+        map(&with(&with(base, 0x0a0a, uint(1)), -0x0a0a, uint(1))),
+        "Ok",
+    ));
+    tests.push(parse(
+        structure,
+        "keys out of order",
+        "Canonical",
+        map_in_order(&{
+            let mut fields = base.clone();
+            fields.swap(0, 1);
+            fields
+        }),
+        "NonCanonical",
+    ));
+    let mut padded = map(base);
+    padded.push(0);
+    tests.push(parse(
+        structure,
+        "a byte after the item",
+        "Canonical",
+        padded,
+        "TrailingBytes",
+    ));
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn structure_tests() -> Vec<TestCase> {
+    let mut tests = Vec::new();
+    // ref
+    field_cases(
+        "blob-ref",
+        &ref_fields(),
+        &[(-1, 32, true), (-2, 32, true)],
+        &mut tests,
+    );
+    tests.push(parse(
+        "blob-ref",
+        "no epoch, as for a manifest",
+        "Shape",
+        map(&without(&ref_fields(), -3)),
+        "Ok",
+    ));
+    tests.push(parse(
+        "blob-ref",
+        "epoch 0",
+        "ZeroValues",
+        map(&with(&ref_fields(), -3, uint(0))),
+        "ZeroValue",
+    ));
+    tests.push(parse(
+        "blob-ref",
+        "epoch 2^32 − 1",
+        "PackRecordRanges",
+        map(&with(&ref_fields(), -3, uint(u64::from(u32::MAX)))),
+        "Ok",
+    ));
+    tests.push(parse(
+        "blob-ref",
+        "epoch 2^32",
+        "PackRecordRanges",
+        map(&with(&ref_fields(), -3, uint(1 << 32))),
+        "Schema",
+    ));
+    tests.push(parse(
+        "blob-ref",
+        "epoch as a byte string",
+        "Shape",
+        map(&with(&ref_fields(), -3, b(2, 1))),
+        "Schema",
+    ));
+    // manifest-ref
+    field_cases(
+        "manifest-ref",
+        &manifest_ref_fields(),
+        &[(-1, 32, true), (-2, 32, true), (-3, 16, true)],
+        &mut tests,
+    );
+    // key-table leaf
+    field_cases(
+        "key-entry",
+        &key_entry_fields(),
+        &[
+            (-1, 16, true),
+            (-2, 16, true),
+            (-3, 32, true),
+            (-5, 104, false),
+        ],
+        &mut tests,
+    );
+    tests.push(parse(
+        "key-entry",
+        "wrap epoch 0",
+        "ZeroValues",
+        map(&with(&key_entry_fields(), -4, uint(0))),
+        "ZeroValue",
+    ));
+    tests.push(parse(
+        "key-entry",
+        "wrap epoch 2^32",
+        "PackRecordRanges",
+        map(&with(&key_entry_fields(), -4, uint(1 << 32))),
+        "Schema",
+    ));
+    tests.push(parse(
+        "key-entry",
+        "wrap epoch missing",
+        "Shape",
+        map(&without(&key_entry_fields(), -4)),
+        "Schema",
+    ));
+    // location leaf
+    let data_key = [&[1u8][..], &[3; 16], &[7; 32]].concat();
+    tests.push(parse(
+        "location-entry",
+        "a meta key",
+        "Shape",
+        map(&location_fields()),
+        "Ok",
+    ));
+    tests.push(parse(
+        "location-entry",
+        "a data key",
+        "Shape",
+        map(&with(&location_fields(), -1, bstr(&data_key))),
+        "Ok",
+    ));
+    for (comment, key, expect) in [
+        ("a 32-byte key", [&[2u8][..], &[7; 31]].concat(), "Schema"),
+        ("a 34-byte key", [&[2u8][..], &[7; 33]].concat(), "Schema"),
+        (
+            "a meta key of kind 1",
+            [&[1u8][..], &[7; 32]].concat(),
+            "Schema",
+        ),
+        (
+            "a meta key of kind 7",
+            [&[7u8][..], &[7; 32]].concat(),
+            "Schema",
+        ),
+        (
+            "a meta key of kind 8, which is not located",
+            [&[8u8][..], &[7; 32]].concat(),
+            "Schema",
+        ),
+        (
+            "a data key marker on a 33-byte key",
+            [&[1u8][..], &[7; 32]].concat(),
+            "Schema",
+        ),
+        (
+            "an all-zero blob ID",
+            [&[2u8][..], &[0; 32]].concat(),
+            "ZeroValue",
+        ),
+        (
+            "an all-zero object ID",
+            [&[1u8][..], &[0; 16], &[7; 32]].concat(),
+            "ZeroValue",
+        ),
+    ] {
+        tests.push(parse(
+            "location-entry",
+            comment,
+            "LocKeyShape",
+            map(&with(&location_fields(), -1, bstr(&key))),
+            expect,
+        ));
+    }
+    tests.push(parse(
+        "location-entry",
+        "pack ID of 15 bytes",
+        "Shape",
+        map(&with(&location_fields(), -2, b(5, 15))),
+        "Schema",
+    ));
+    tests.push(parse(
+        "location-entry",
+        "pack ID all zero",
+        "ZeroValues",
+        map(&with(&location_fields(), -2, b(0, 16))),
+        "ZeroValue",
+    ));
+    tests.push(parse(
+        "location-entry",
+        "key missing",
+        "Shape",
+        map(&without(&location_fields(), -1)),
+        "Schema",
+    ));
+    tests.push(parse(
+        "location-entry",
+        "an unknown critical key",
+        "UnknownKeys",
+        map(&with(&location_fields(), -3, uint(1))),
+        "UnknownCritical",
+    ));
+    tests.push(parse(
+        "location-entry",
+        "an unknown non-critical key",
+        "UnknownKeys",
+        map(&with(&location_fields(), 3, uint(1))),
+        "Ok",
+    ));
+    // pack-record
+    let record = record_fields(7, 1);
+    field_cases(
+        "pack-record",
+        &record,
+        &[(-1, 16, true), (-7, 32, true), (-9, 104, false)],
+        &mut tests,
+    );
+    for key in [-2, -3, -4, -5, -6, -8, -10] {
+        tests.push(parse(
+            "pack-record",
+            "a required key missing",
+            "Shape",
+            map(&without(&record, key)),
+            "Schema",
+        ));
+    }
+    let at = |key: i64, value: u64| map(&with(&record, key, uint(value)));
+    for (comment, key, value, expect) in [
+        ("pack_seq 0", -2, 0, "ZeroValue"),
+        ("pack_seq 2^64 − 1", -2, u64::MAX, "Ok"),
+        ("size class 17", -3, 17, "Schema"),
+        ("size class 18", -3, 18, "Ok"),
+        ("size class 24", -3, 24, "Ok"),
+        ("size class 25", -3, 25, "Schema"),
+        ("k 0", -4, 0, "Schema"),
+        ("k 256", -4, 256, "Schema"),
+        ("m 255", -5, 255, "Schema"),
+        ("wrap epoch 0", -8, 0, "ZeroValue"),
+        ("wrap epoch 2^32", -8, 1 << 32, "Schema"),
+        ("pack kind 0", -10, 0, "Schema"),
+        ("pack kind 1, data", -10, 1, "Ok"),
+        ("pack kind 3", -10, 3, "Schema"),
+    ] {
+        let flag = if value == 0 && expect == "ZeroValue" {
+            "ZeroValues"
+        } else {
+            "PackRecordRanges"
+        };
+        tests.push(parse("pack-record", comment, flag, at(key, value), expect));
+    }
+    let shards = |k: u64, m: u64, listed: usize| {
+        let ids: Vec<Vec<u8>> = (0..listed)
+            .map(|i| b(u8::try_from(i % 250).expect("small") + 1, 32))
+            .collect();
+        map(&with(
+            &with(&with(&record, -4, uint(k)), -5, uint(m)),
+            -6,
+            array(&ids),
+        ))
+    };
+    for (comment, k, m, listed, expect) in [
+        ("k 1, m 0 with one shard", 1, 0, 1, "Ok"),
+        ("k 2, m 1 with three shards", 2, 1, 3, "Ok"),
+        ("k 255, m 0 with 255 shards", 255, 0, 255, "Ok"),
+        ("k 1, m 254 with 255 shards", 1, 254, 255, "Ok"),
+        ("k 255, m 1: 256 shards", 255, 1, 256, "Layout"),
+        ("k 2, m 254: 256 shards", 2, 254, 256, "Layout"),
+        ("no shard listed", 1, 0, 0, "Layout"),
+        ("two shards listed for k 1, m 0", 1, 0, 2, "Layout"),
+        ("two shards listed for k 2, m 1", 2, 1, 2, "Layout"),
+        ("1,000 shards listed", 1, 0, 1000, "Layout"),
+    ] {
+        tests.push(parse(
+            "pack-record",
+            comment,
+            "ShardList",
+            shards(k, m, listed),
+            expect,
+        ));
+    }
+    tests.push(parse(
+        "pack-record",
+        "a shard ID of all zeros",
+        "ZeroValues",
+        map(&with(&record, -6, array(&[b(0, 32)]))),
+        "ZeroValue",
+    ));
+    tests.push(parse(
+        "pack-record",
+        "a shard ID of 31 bytes",
+        "Shape",
+        map(&with(&record, -6, array(&[b(1, 31)]))),
+        "Schema",
+    ));
+    tests.push(parse(
+        "pack-record",
+        "shard IDs as a byte string",
+        "Shape",
+        map(&with(&record, -6, b(1, 32))),
+        "Schema",
+    ));
+    // A list that claims 2^20 shards in an input that holds none: refused from its head.
+    let claims = map(&with(&record, -6, vec![0x9a, 0x00, 0x10, 0x00, 0x00]));
+    tests.push(parse(
+        "pack-record",
+        "a shard list that claims 2^20 items in a few bytes",
+        "ShardList",
+        claims,
+        "Limit",
+    ));
+    tests.push(parse(
+        "pack-record",
+        "the first failing key decides: key -2 before key -3",
+        "Order",
+        map(&with(&with(&record, -3, uint(99)), -2, uint(0))),
+        "ZeroValue",
+    ));
+    // located-ref
+    let located = located_fields(0, 200);
+    for key in [-1, -2, -3, -4] {
+        tests.push(parse(
+            "located-ref",
+            "a required key missing",
+            "Shape",
+            map(&without(&located, key)),
+            "Schema",
+        ));
+    }
+    tests.push(parse(
+        "located-ref",
+        "ref and record of a located blob",
+        "Shape",
+        map(&located),
+        "Ok",
+    ));
+    tests.push(parse(
+        "located-ref",
+        "the ref has an unknown critical key",
+        "UnknownKeys",
+        map(&with(&located, -1, map(&with(&ref_fields(), -9, uint(1))))),
+        "UnknownCritical",
+    ));
+    tests.push(parse(
+        "located-ref",
+        "the record is not a pack record",
+        "Shape",
+        map(&with(&located, -2, map(&without(&record, -7)))),
+        "Schema",
+    ));
+    tests.push(parse(
+        "located-ref",
+        "the ref has a zero hash",
+        "ZeroValues",
+        map(&with(&located, -1, map(&with(&ref_fields(), -2, b(0, 32))))),
+        "ZeroValue",
+    ));
+    tests.push(parse(
+        "located-ref",
+        "an unknown non-critical key",
+        "UnknownKeys",
+        map(&with(&located, 9, uint(1))),
+        "Ok",
+    ));
+    for (comment, offset, length, expect) in [
+        ("length 71", 0, 71, "Layout"),
+        ("length 72", 0, 72, "Ok"),
+        ("length 0", 0, 0, "Layout"),
+        ("the whole body of a class-18 pack", 0, BODY18, "Ok"),
+        ("one byte past the body", 0, BODY18 + 1, "Layout"),
+        ("the last 72 bytes of the body", BODY18 - 72, 72, "Ok"),
+        ("one byte into the header", BODY18 - 71, 72, "Layout"),
+        ("an offset of 2^64 − 1", u64::MAX, 72, "Layout"),
+        ("a length of 2^64 − 1 at offset 1", 1, u64::MAX, "Layout"),
+    ] {
+        tests.push(parse(
+            "located-ref",
+            comment,
+            "LocatedBounds",
+            map(&located_fields(offset, length)),
+            expect,
+        ));
+    }
+    // Encodings.
+    tests.push(parse(
+        "blob-ref",
+        "an empty input",
+        "Canonical",
+        Vec::new(),
+        "Truncated",
+    ));
+    tests.push(parse(
+        "blob-ref",
+        "an array in place of the map",
+        "Shape",
+        array(&[]),
+        "Schema",
+    ));
+    tests.push(parse(
+        "blob-ref",
+        "a key written in two bytes",
+        "Canonical",
+        vec![0xa1, 0x38, 0x00, 0x00],
+        "NonCanonical",
+    ));
+    tests
+}
+
+// ----------------------------------------------------------------------------------------------
+// Nodes
+
+fn node(
+    kind: &'static str,
+    comment: &'static str,
+    flag: &'static str,
+    level: u64,
+    cbor: Vec<u8>,
+    expect: &'static str,
+    count: Option<usize>,
+) -> TestCase {
+    let case = TestCase::new(
+        comment,
+        &[flag],
+        expect,
+        vec![
+            ("kind", Input::text(kind)),
+            ("level", Input::Int(i64::try_from(level).expect("small"))),
+            ("cbor", Input::Bytes(cbor)),
+        ],
+    );
+    match count {
+        Some(count) => case.with_outputs(vec![("count", Input::Int(int(count)))]),
+        None => case,
+    }
+}
+
+/// The key of entry `n`, and its CBOR, of the key table: object `[n; 16]`, DEK `[n; 16]`.
+fn kt_entry(n: u8) -> (Vec<u8>, Vec<u8>) {
+    let fields: Fields = vec![
+        (-1, b(n, 16)),
+        (-2, b(n, 16)),
+        (-3, b(3, 32)),
+        (-4, uint(2)),
+        (-5, b(4, 104)),
+    ];
+    ([vec![n; 16], vec![n; 16]].concat(), map(&fields))
+}
+
+fn leaf_of(entries: &[Vec<u8>]) -> Vec<u8> {
+    map(&[(-1, uint(0)), (-2, array(entries))])
+}
+
+fn child(first: &[u8], blob: u8, count: u64) -> Vec<u8> {
+    map(&[
+        (-1, bstr(first)),
+        (
+            -2,
+            map(&[(-1, b(blob, 32)), (-2, b(blob, 32)), (-3, uint(2))]),
+        ),
+        (-3, uint(count)),
+    ])
+}
+
+fn inner_of(level: u64, children: &[Vec<u8>]) -> Vec<u8> {
+    map(&[(-1, uint(level)), (-2, array(children))])
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn node_tests() -> Vec<TestCase> {
+    let e: Vec<Vec<u8>> = (1..=3).map(|n| kt_entry(n).1).collect();
+    let kt = "key-table";
+    let mut tests = vec![
+        node(
+            kt,
+            "a leaf of three entries",
+            "NodeShape",
+            0,
+            leaf_of(&e),
+            "Ok",
+            Some(3),
+        ),
+        node(
+            kt,
+            "an empty leaf",
+            "NodeShape",
+            0,
+            leaf_of(&[]),
+            "Ok",
+            Some(0),
+        ),
+        node(
+            kt,
+            "unknown non-critical keys in a node",
+            "UnknownKeys",
+            0,
+            map(&[
+                (-1, uint(0)),
+                (-2, array(&[])),
+                (1, uint(1)),
+                (4096, uint(1)),
+            ]),
+            "Ok",
+            Some(0),
+        ),
+        node(
+            kt,
+            "an unknown critical key",
+            "UnknownKeys",
+            0,
+            map(&[(-1, uint(0)), (-2, array(&[])), (-3, uint(1))]),
+            "UnknownCritical",
+            None,
+        ),
+        node(
+            kt,
+            "no items",
+            "NodeShape",
+            0,
+            map(&[(-1, uint(0))]),
+            "Schema",
+            None,
+        ),
+        node(
+            kt,
+            "no level",
+            "NodeShape",
+            0,
+            map(&[(-2, array(&[]))]),
+            "Schema",
+            None,
+        ),
+        node(
+            kt,
+            "items that are not an array",
+            "NodeShape",
+            0,
+            map(&[(-1, uint(0)), (-2, uint(1))]),
+            "Schema",
+            None,
+        ),
+        node(
+            kt,
+            "a leaf entry that breaks its schema",
+            "NodeShape",
+            0,
+            leaf_of(&[map(&without(&key_entry_fields(), -5))]),
+            "Schema",
+            None,
+        ),
+        node(
+            kt,
+            "a leaf entry with a zero salt",
+            "ZeroValues",
+            0,
+            leaf_of(&[map(&with(&key_entry_fields(), -3, b(0, 32)))]),
+            "ZeroValue",
+            None,
+        ),
+        node(
+            kt,
+            "the level is 0 and 1 is expected",
+            "NodeLevel",
+            1,
+            leaf_of(&e),
+            "Merkle",
+            None,
+        ),
+        node(
+            kt,
+            "the level is 1 and 0 is expected",
+            "NodeLevel",
+            0,
+            inner_of(1, &[child(&[1], 1, 1)]),
+            "Merkle",
+            None,
+        ),
+        node(
+            kt,
+            "the level is 2 and 1 is expected",
+            "NodeLevel",
+            1,
+            inner_of(2, &[child(&[1], 1, 1)]),
+            "Merkle",
+            None,
+        ),
+        node(
+            kt,
+            "a level of 2^64 − 1",
+            "NodeLevel",
+            1,
+            inner_of(u64::MAX, &[child(&[1], 1, 1)]),
+            "Merkle",
+            None,
+        ),
+        node(
+            kt,
+            "entries 2 then 1",
+            "KeyOrder",
+            0,
+            leaf_of(&[kt_entry(2).1, kt_entry(1).1]),
+            "Merkle",
+            None,
+        ),
+        node(
+            kt,
+            "entry 1 twice",
+            "KeyOrder",
+            0,
+            leaf_of(&[kt_entry(1).1, kt_entry(1).1]),
+            "Merkle",
+            None,
+        ),
+        node(
+            kt,
+            "the same key with another wrap",
+            "KeyOrder",
+            0,
+            leaf_of(&[
+                kt_entry(1).1,
+                map(&with(&kt_entry_fields_n(1), -5, b(9, 104))),
+            ]),
+            "Merkle",
+            None,
+        ),
+        node(
+            kt,
+            "three entries with a repeat in the last pair",
+            "KeyOrder",
+            0,
+            leaf_of(&[kt_entry(1).1, kt_entry(2).1, kt_entry(2).1]),
+            "Merkle",
+            None,
+        ),
+    ];
+    // Inner nodes.
+    let three = [child(&[10], 1, 5), child(&[20], 2, 5), child(&[30], 3, 5)];
+    tests.push(node(
+        kt,
+        "an inner node of three children",
+        "NodeShape",
+        1,
+        inner_of(1, &three),
+        "Ok",
+        Some(15),
+    ));
+    tests.push(node(
+        kt,
+        "an inner node with no children",
+        "ChildCounts",
+        1,
+        inner_of(1, &[]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "first keys 10, 10",
+        "KeyOrder",
+        1,
+        inner_of(1, &[child(&[10], 1, 1), child(&[10], 2, 1)]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "first keys 20, 10",
+        "KeyOrder",
+        1,
+        inner_of(1, &[child(&[20], 1, 1), child(&[10], 2, 1)]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "a child that holds no entry",
+        "ChildCounts",
+        1,
+        inner_of(1, &[child(&[10], 1, 0)]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "a leaf child of 4,096 entries",
+        "ChildCounts",
+        1,
+        inner_of(1, &[child(&[10], 1, 4096)]),
+        "Ok",
+        Some(4096),
+    ));
+    tests.push(node(
+        kt,
+        "a leaf child of 4,097 entries",
+        "ChildCounts",
+        1,
+        inner_of(1, &[child(&[10], 1, 4097)]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "a level 1 child of 4,096 × 4,096 entries",
+        "ChildCounts",
+        2,
+        inner_of(2, &[child(&[10], 1, 4096 * 4096)]),
+        "Ok",
+        Some(4096 * 4096),
+    ));
+    tests.push(node(
+        kt,
+        "a level 1 child of 4,096 × 4,096 + 1 entries",
+        "ChildCounts",
+        2,
+        inner_of(2, &[child(&[10], 1, 4096 * 4096 + 1)]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "a child count of 2^64 − 1",
+        "ChildCounts",
+        1,
+        inner_of(1, &[child(&[10], 1, u64::MAX)]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "two counts that sum past 2^64 at level 6",
+        "ChildCounts",
+        6,
+        inner_of(6, &[child(&[10], 1, u64::MAX), child(&[20], 2, u64::MAX)]),
+        "Merkle",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "two counts that sum to exactly 2^64 − 1 at level 6",
+        "ChildCounts",
+        6,
+        inner_of(6, &[child(&[10], 1, u64::MAX - 1), child(&[20], 2, 1)]),
+        "Ok",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "a child that is not a map",
+        "NodeShape",
+        1,
+        inner_of(1, &[uint(1)]),
+        "Schema",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "a child without its leaf count",
+        "NodeShape",
+        1,
+        inner_of(1, &[map(&[(-1, bstr(&[1])), (-2, map(&ref_fields()))])]),
+        "Schema",
+        None,
+    ));
+    // Width.
+    let junk = |n: usize| map(&[(-1, uint(0)), (-2, array(&vec![uint(0); n]))]);
+    tests.push(node(
+        kt,
+        "4,096 items that are not entries: refused for what they are",
+        "NodeWidth",
+        0,
+        junk(4096),
+        "Schema",
+        None,
+    ));
+    tests.push(node(
+        kt,
+        "4,097 items that are not entries: refused for their number first",
+        "NodeWidth",
+        0,
+        junk(4097),
+        "Limit",
+        None,
+    ));
+    let inner_junk = |n: usize| inner_of(1, &vec![uint(0); n]);
+    tests.push(node(
+        kt,
+        "4,097 children that are not children",
+        "NodeWidth",
+        1,
+        inner_junk(4097),
+        "Limit",
+        None,
+    ));
+    // Pattern leaves of exactly 4,096 and 4,097 entries, too long to write out.
+    for (comment, count, expect) in [
+        ("a leaf of exactly 4,096 location entries", 4096usize, "Ok"),
+        ("a leaf of 4,097 location entries", 4097, "Limit"),
+    ] {
+        tests.push(
+            TestCase::new(
+                comment,
+                &["NodeWidth"],
+                expect,
+                vec![
+                    ("kind", Input::text("location")),
+                    ("level", Input::Int(0)),
+                    ("pattern", Input::text("location-sequence")),
+                    ("count", Input::Int(int(count))),
+                ],
+            )
+            .with_outputs(if expect == "Ok" {
+                vec![("count", Input::Int(int(count)))]
+            } else {
+                Vec::new()
+            }),
+        );
+    }
+    tests
+}
+
+fn kt_entry_fields_n(n: u8) -> Fields {
+    vec![
+        (-1, b(n, 16)),
+        (-2, b(n, 16)),
+        (-3, b(3, 32)),
+        (-4, uint(2)),
+        (-5, b(4, 104)),
+    ]
+}
+
+// ----------------------------------------------------------------------------------------------
+// Trees of sealed nodes
+
+/// A key-table node that was sealed: its blob ID, the sealed bytes and what a parent says of it.
+#[derive(Clone)]
+struct Sealed {
+    id: [u8; 32],
+    bytes: Vec<u8>,
+    first_key: Vec<u8>,
+    count: u64,
+}
+
+impl Sealed {
+    fn hash(&self) -> [u8; 32] {
+        cx::h(labels::full("hash", "blob"), &self.bytes)
+    }
+
+    fn child(&self) -> Vec<u8> {
+        self.child_with(&self.first_key, self.count)
+    }
+
+    fn child_with(&self, first_key: &[u8], count: u64) -> Vec<u8> {
+        map(&[
+            (-1, bstr(first_key)),
+            (-2, self.reference(Some(2))),
+            (-3, uint(count)),
+        ])
+    }
+
+    fn reference(&self, epoch: Option<u64>) -> Vec<u8> {
+        let mut fields: Fields = vec![(-1, bstr(&self.id)), (-2, bstr(&self.hash()))];
+        if let Some(epoch) = epoch {
+            fields.push((-3, uint(epoch)));
+        }
+        map(&fields)
+    }
+}
+
+struct Forest {
+    kek: [u8; 32],
+    vault: [u8; 16],
+    stream: Stream,
+    blobs: Vec<Sealed>,
+}
+
+impl Forest {
+    fn new(seed: &[u8; 32]) -> Self {
+        let mut stream = Stream::new(seed, "tree-read");
+        Self {
+            kek: stream.bytes(),
+            vault: stream.bytes(),
+            stream,
+            blobs: Vec::new(),
+        }
+    }
+
+    /// Seals `cbor` as a node of `kind` under `epoch` and keeps it.
+    fn seal_as(
+        &mut self,
+        cbor: &[u8],
+        kind: u8,
+        epoch: u32,
+        first_key: &[u8],
+        count: u64,
+    ) -> Sealed {
+        let id: [u8; 32] = self.stream.bytes();
+        let rand: [u8; 32] = self.stream.bytes();
+        let key = tv07::meta_key(&self.kek, &self.vault, kind, epoch);
+        let aad = tv07::meta_aad(&self.vault, kind, epoch, &id);
+        let nonce = cx::hedged_nonce(&key, &aad, cbor, &rand);
+        let sealed = Sealed {
+            id,
+            bytes: cx::seal(&key, &aad, cbor, &nonce),
+            first_key: first_key.to_vec(),
+            count,
+        };
+        self.blobs.push(sealed.clone());
+        sealed
+    }
+
+    fn leaf(&mut self, ns: &[u8]) -> Sealed {
+        let entries: Vec<Vec<u8>> = ns.iter().map(|n| kt_entry(*n).1).collect();
+        self.seal_as(
+            &leaf_of(&entries),
+            4,
+            2,
+            &kt_entry(ns[0]).0,
+            ns.len() as u64,
+        )
+    }
+
+    fn inner(&mut self, level: u64, children: &[Vec<u8>], first_key: &[u8], count: u64) -> Sealed {
+        self.seal_as(&inner_of(level, children), 4, 2, first_key, count)
+    }
+}
+
+/// The root reference of a test, as the vault root would carry it.
+struct Root {
+    id: [u8; 32],
+    hash: [u8; 32],
+    epoch: u32,
+    level: u64,
+    count: String,
+}
+
+impl Root {
+    fn of(node: &Sealed, level: u64) -> Self {
+        Self {
+            id: node.id,
+            hash: node.hash(),
+            epoch: 2,
+            level,
+            count: node.count.to_string(),
+        }
+    }
+}
+
+fn tree_case(
+    forest: &Forest,
+    (comment, flag): (&'static str, &'static str),
+    root: &Root,
+    blobs: &[Sealed],
+    mode: &str,
+    expect: &'static str,
+    keys: Option<Vec<u8>>,
+) -> TestCase {
+    let mut inputs = vec![
+        ("kek", Input::bytes(&forest.kek)),
+        ("vaultId", Input::bytes(&forest.vault)),
+        ("kind", Input::text("key-table")),
+        ("rootBlobId", Input::bytes(&root.id)),
+        ("rootBlobHash", Input::bytes(&root.hash)),
+        ("rootEpoch", Input::Int(i64::from(root.epoch))),
+        (
+            "rootLevel",
+            Input::Int(i64::try_from(root.level).expect("small")),
+        ),
+        ("rootCount", Input::text(&root.count)),
+        (
+            "blobIds",
+            Input::Bytes(blobs.iter().flat_map(|s| s.id).collect()),
+        ),
+        (
+            "blobLens",
+            Input::Ints(blobs.iter().map(|s| int(s.bytes.len())).collect()),
+        ),
+        (
+            "blobs",
+            Input::Bytes(blobs.iter().flat_map(|s| s.bytes.clone()).collect()),
+        ),
+        ("mode", Input::text(mode)),
+    ];
+    if let Some(wanted) = &keys
+        && mode == "get"
+    {
+        inputs.push(("key", Input::Bytes(wanted.clone())));
+    }
+    let case = TestCase::new(comment, &[flag], expect, inputs);
+    match (expect, keys) {
+        ("Ok", Some(keys)) if mode == "iterate" => {
+            case.with_outputs(vec![("keys", Input::Bytes(keys))])
+        }
+        ("Ok", Some(_)) => case.with_outputs(vec![("found", Input::Int(1))]),
+        ("Ok", None) => case.with_outputs(vec![("found", Input::Int(0))]),
+        _ => case,
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn tree_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut forest = Forest::new(seed);
+    let mut tests = Vec::new();
+    let k = |ns: &[u8]| -> Vec<u8> { ns.iter().flat_map(|n| kt_entry(*n).0).collect() };
+
+    let one = forest.leaf(&[1, 2, 3]);
+    let root = Root::of(&one, 0);
+    tests.push(tree_case(
+        &forest,
+        ("a tree of one leaf", "TreeShape"),
+        &root,
+        std::slice::from_ref(&one),
+        "iterate",
+        "Ok",
+        Some(k(&[1, 2, 3])),
+    ));
+    tests.push(tree_case(
+        &forest,
+        ("a lookup that finds its entry", "TreeShape"),
+        &root,
+        std::slice::from_ref(&one),
+        "get",
+        "Ok",
+        Some(kt_entry(2).0),
+    ));
+    tests.push(
+        tree_case(
+            &forest,
+            ("a lookup that finds nothing", "TreeShape"),
+            &root,
+            std::slice::from_ref(&one),
+            "get",
+            "Ok",
+            None,
+        )
+        .with_key(kt_entry(9).0),
+    );
+    let empty = forest.seal_as(&leaf_of(&[]), 4, 2, &[], 0);
+    tests.push(tree_case(
+        &forest,
+        ("an empty tree", "TreeShape"),
+        &Root::of(&empty, 0),
+        std::slice::from_ref(&empty),
+        "iterate",
+        "Ok",
+        Some(Vec::new()),
+    ));
+
+    // Two levels.
+    let left = forest.leaf(&[1, 2]);
+    let right = forest.leaf(&[5, 6, 7]);
+    let top = forest.inner(1, &[left.child(), right.child()], &left.first_key, 5);
+    let two = [left.clone(), right.clone(), top.clone()];
+    let top_root = Root::of(&top, 1);
+    tests.push(tree_case(
+        &forest,
+        ("two leaves under a root of level 1", "TreeShape"),
+        &top_root,
+        &two,
+        "iterate",
+        "Ok",
+        Some(k(&[1, 2, 5, 6, 7])),
+    ));
+    tests.push(tree_case(
+        &forest,
+        ("a lookup in the right leaf", "TreeShape"),
+        &top_root,
+        &two,
+        "get",
+        "Ok",
+        Some(kt_entry(6).0),
+    ));
+    tests.push(
+        tree_case(
+            &forest,
+            ("a lookup before the first key", "TreeShape"),
+            &top_root,
+            &two,
+            "get",
+            "Ok",
+            None,
+        )
+        .with_key(vec![0; 32]),
+    );
+    let root_with = |count: &str| Root {
+        count: count.to_owned(),
+        ..Root::of(&top, 1)
+    };
+    for (comment, count) in [
+        ("the root count is one over", "6"),
+        ("the root count is one short", "4"),
+        ("the root count is 2^64 − 1", "18446744073709551615"),
+        ("the root count is 0", "0"),
+    ] {
+        tests.push(tree_case(
+            &forest,
+            (comment, "TreeCounts"),
+            &root_with(count),
+            &two,
+            "iterate",
+            "Merkle",
+            None,
+        ));
+    }
+    tests.push(tree_case(
+        &forest,
+        ("the root's level is 2 where the node says 1", "NodeLevel"),
+        &Root::of(&top, 2),
+        &two,
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    tests.push(tree_case(
+        &forest,
+        ("the root's level is 0 where the node says 1", "NodeLevel"),
+        &Root::of(&top, 0),
+        &two,
+        "iterate",
+        "Merkle",
+        None,
+    ));
+
+    // A parent that lies about a child.
+    let lying = |forest: &mut Forest, first: &[u8], count: u64, second: &Sealed| {
+        let lie = forest.inner(
+            1,
+            &[left.child_with(first, count), second.child()],
+            first,
+            5,
+        );
+        (Root::of(&lie, 1), [left.clone(), right.clone(), lie])
+    };
+    let (r, bl) = lying(&mut forest, &left.first_key, 1, &right);
+    tests.push(tree_case(
+        &forest,
+        ("a child count one short", "ChildCounts"),
+        &r,
+        &bl,
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    let (r, bl) = lying(&mut forest, &left.first_key, 3, &right);
+    tests.push(tree_case(
+        &forest,
+        ("a child count one over", "ChildCounts"),
+        &r,
+        &bl,
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    let (r, bl) = lying(&mut forest, &kt_entry(0).0, 2, &right);
+    tests.push(tree_case(
+        &forest,
+        ("a first key that is not the child's", "FirstKey"),
+        &r,
+        &bl,
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    let lie = forest.inner(
+        1,
+        &[left.child(), right.child_with(&kt_entry(6).0, 3)],
+        &left.first_key,
+        5,
+    );
+    tests.push(tree_case(
+        &forest,
+        ("a first key that is the child's second", "FirstKey"),
+        &Root::of(&lie, 1),
+        &[left.clone(), right.clone(), lie.clone()],
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    let wide = forest.leaf(&[1, 2, 6]);
+    let near = forest.leaf(&[6, 7]);
+    let overlap = forest.inner(1, &[wide.child(), near.child()], &wide.first_key, 5);
+    tests.push(tree_case(
+        &forest,
+        ("a child that holds a key of its sibling", "KeyRange"),
+        &Root::of(&overlap, 1),
+        &[wide, near, overlap.clone()],
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    let again = forest.inner(
+        1,
+        &[left.child(), left.child_with(&kt_entry(5).0, 2)],
+        &left.first_key,
+        4,
+    );
+    tests.push(tree_case(
+        &forest,
+        ("one node listed under two parents' keys", "KeyRange"),
+        &Root::of(&again, 1),
+        &[left.clone(), again.clone()],
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    let backwards = forest.inner(1, &[right.child(), left.child()], &right.first_key, 5);
+    tests.push(tree_case(
+        &forest,
+        ("children in the wrong order", "KeyOrder"),
+        &Root::of(&backwards, 1),
+        &[left.clone(), right.clone(), backwards.clone()],
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    // A child at the wrong level.
+    let skip = forest.inner(
+        2,
+        &[left.child_with(&left.first_key, 2)],
+        &left.first_key,
+        2,
+    );
+    tests.push(tree_case(
+        &forest,
+        ("a leaf where a node of level 1 is claimed", "NodeLevel"),
+        &Root::of(&skip, 2),
+        &[left.clone(), skip.clone()],
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    // A loop: a node of level 1 listed as the child of a node of level 1. A node cannot list
+    // itself, since it would have to hold its own hash.
+    let first = forest.inner(1, &[left.child()], &left.first_key, 2);
+    let second = forest.inner(
+        1,
+        &[first.child_with(&left.first_key, 2)],
+        &left.first_key,
+        2,
+    );
+    tests.push(tree_case(
+        &forest,
+        (
+            "a node of level 1 listed as the child of a node of level 1",
+            "Loop",
+        ),
+        &Root::of(&second, 1),
+        &[left.clone(), first.clone(), second.clone()],
+        "iterate",
+        "Merkle",
+        None,
+    ));
+
+    // Depth.
+    let mut chain = forest.leaf(&[1]);
+    let mut chain_blobs = vec![chain.clone()];
+    for level in 1..=15u64 {
+        chain = forest.inner(level, &[chain.child()], &kt_entry(1).0, 1);
+        chain_blobs.push(chain.clone());
+    }
+    tests.push(tree_case(
+        &forest,
+        ("a tree 16 levels deep: a root of level 15", "Depth"),
+        &Root::of(&chain, 15),
+        &chain_blobs,
+        "iterate",
+        "Ok",
+        Some(k(&[1])),
+    ));
+    tests.push(tree_case(
+        &forest,
+        ("a lookup in a tree 16 levels deep", "Depth"),
+        &Root::of(&chain, 15),
+        &chain_blobs,
+        "get",
+        "Ok",
+        Some(kt_entry(1).0),
+    ));
+    let over = forest.inner(16, &[chain.child()], &kt_entry(1).0, 1);
+    chain_blobs.push(over.clone());
+    tests.push(tree_case(
+        &forest,
+        ("a root of level 16: 17 levels deep", "Depth"),
+        &Root::of(&over, 16),
+        &chain_blobs,
+        "iterate",
+        "Limit",
+        None,
+    ));
+    tests.push(tree_case(
+        &forest,
+        ("a root of level 255", "Depth"),
+        &Root {
+            level: 255,
+            ..Root::of(&over, 16)
+        },
+        &chain_blobs,
+        "iterate",
+        "Limit",
+        None,
+    ));
+
+    // Leaves that break the order.
+    let unsorted = forest.seal_as(
+        &leaf_of(&[kt_entry(2).1, kt_entry(1).1]),
+        4,
+        2,
+        &kt_entry(2).0,
+        2,
+    );
+    tests.push(tree_case(
+        &forest,
+        ("a leaf with keys 2, 1", "KeyOrder"),
+        &Root::of(&unsorted, 0),
+        std::slice::from_ref(&unsorted),
+        "iterate",
+        "Merkle",
+        None,
+    ));
+    let repeated = forest.seal_as(
+        &leaf_of(&[kt_entry(1).1, kt_entry(1).1]),
+        4,
+        2,
+        &kt_entry(1).0,
+        2,
+    );
+    tests.push(tree_case(
+        &forest,
+        ("a leaf with key 1 twice", "KeyOrder"),
+        &Root::of(&repeated, 0),
+        std::slice::from_ref(&repeated),
+        "iterate",
+        "Merkle",
+        None,
+    ));
+
+    // The blob, its hash, its epoch and its kind.
+    let mut flipped = one.clone();
+    flipped.bytes[30] ^= 1;
+    let mut flipped_root = Root::of(&one, 0);
+    flipped_root.hash = one.hash();
+    tests.push(tree_case(
+        &forest,
+        (
+            "the sealed bytes changed: the hash fails before the seal is tried",
+            "BlobHash",
+        ),
+        &flipped_root,
+        &[flipped],
+        "iterate",
+        "Binding",
+        None,
+    ));
+    let mut wrong_hash = Root::of(&one, 0);
+    wrong_hash.hash[0] ^= 1;
+    tests.push(tree_case(
+        &forest,
+        ("the reference holds another hash", "BlobHash"),
+        &wrong_hash,
+        std::slice::from_ref(&one),
+        "iterate",
+        "Binding",
+        None,
+    ));
+    let mut no_epoch = Root::of(&one, 0);
+    no_epoch.epoch = 0;
+    tests.push(tree_case(
+        &forest,
+        (
+            "a node reference without an epoch (rootEpoch 0 stands for absent)",
+            "NodeEpoch",
+        ),
+        &no_epoch,
+        std::slice::from_ref(&one),
+        "iterate",
+        "Schema",
+        None,
+    ));
+    let mut other_epoch = Root::of(&one, 0);
+    other_epoch.epoch = 9;
+    tests.push(tree_case(
+        &forest,
+        ("an epoch the reader holds no key for", "NodeEpoch"),
+        &other_epoch,
+        std::slice::from_ref(&one),
+        "iterate",
+        "MissingKey",
+        None,
+    ));
+    let entries: Vec<Vec<u8>> = [1u8, 2, 3].iter().map(|n| kt_entry(*n).1).collect();
+    let as_location = forest.seal_as(&leaf_of(&entries), 5, 2, &kt_entry(1).0, 3);
+    tests.push(tree_case(
+        &forest,
+        (
+            "a node sealed as a location node, read as a key-table node",
+            "NodeKind",
+        ),
+        &Root::of(&as_location, 0),
+        std::slice::from_ref(&as_location),
+        "iterate",
+        "Decrypt",
+        None,
+    ));
+    let other_epoch_sealed = forest.seal_as(&leaf_of(&entries), 4, 3, &kt_entry(1).0, 3);
+    tests.push(tree_case(
+        &forest,
+        (
+            "a node sealed under epoch 3 and referenced as epoch 2",
+            "NodeEpoch",
+        ),
+        &Root::of(&other_epoch_sealed, 0),
+        std::slice::from_ref(&other_epoch_sealed),
+        "iterate",
+        "Decrypt",
+        None,
+    ));
+    tests
+}
+
+impl TestCase {
+    /// A lookup key for a `get` test.
+    fn with_key(mut self, key: Vec<u8>) -> Self {
+        self.inputs.retain(|(name, _)| *name != "key");
+        self.inputs.push(("key", Input::Bytes(key)));
+        self
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// A blob out of a pack, through its record
+
+/// A meta pack of class 18 with three blobs, and what a record says of it.
+#[derive(Clone)]
+struct Pack {
+    ctx: PackCtx,
+    body: Vec<u8>,
+    locs: Vec<Vec<u8>>,
+    lens: Vec<u64>,
+}
+
+impl Pack {
+    fn new(stream: &mut Stream) -> Self {
+        let ctx = PackCtx::draw(stream);
+        let lens = vec![100u64, 300, 72];
+        let locs: Vec<Vec<u8>> = (0..3)
+            .map(|_| [&[5u8][..], &stream.bytes::<32>()].concat())
+            .collect();
+        let body: Vec<u8> = lens
+            .iter()
+            .zip(1u8..)
+            .flat_map(|(len, n)| vec![0xa0 + n; usize::try_from(*len).expect("small")])
+            .collect();
+        Self {
+            ctx,
+            body,
+            locs,
+            lens,
+        }
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        let mut offset = 0;
+        self.locs
+            .iter()
+            .zip(&self.lens)
+            .map(|(loc, length)| {
+                let entry = Entry {
+                    loc: loc.clone(),
+                    offset,
+                    length: *length,
+                };
+                offset += length;
+                entry
+            })
+            .collect()
+    }
+
+    /// The sealed header with `pack_id` and `kind` written inside it and the given entries,
+    /// sealed under this pack's keys for a meta pack.
+    fn header(
+        &self,
+        inside_id: &[u8; 16],
+        inside_kind: u64,
+        entries: &[Entry],
+        rand: &[u8; 32],
+    ) -> Vec<u8> {
+        let cbor = tv11::header_cbor(inside_id, inside_kind, entries);
+        let plain = tv11::plaintext(&cbor, None, tv11::hdr_len_for(cbor.len()));
+        tv11::seal_header(&self.ctx, 2, &plain, rand)
+    }
+
+    fn bytes(&self, header: &[u8]) -> Vec<u8> {
+        let mut pack = self.body.clone();
+        pack.resize((1 << 18) - 4 - header.len(), 0);
+        pack.extend_from_slice(header);
+        pack.extend_from_slice(&u32::try_from(header.len()).expect("small").to_be_bytes());
+        pack
+    }
+}
+
+struct Resolve {
+    pack: Pack,
+    header: Vec<u8>,
+    record: Fields,
+    loc: Vec<u8>,
+    at: Option<(u64, u64)>,
+    flip: Option<(usize, u8)>,
+    held: Vec<i64>,
+    kek: [u8; 32],
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn resolve_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut stream = Stream::new(seed, "pack-resolve");
+    let kek: [u8; 32] = stream.bytes();
+    let pack = Pack::new(&mut stream);
+    let rand: [u8; 32] = stream.bytes();
+    let wrap_rand: [u8; 32] = stream.bytes();
+    let ctx = pack.ctx.clone();
+    let epoch = 2u32;
+
+    // The pack-key wrap of section 9.7.
+    let wrap_key = cx::kdf(
+        &kek,
+        None,
+        labels::full("kdf", "pack-key-wrap"),
+        &[&ctx.vault_id[..], &epoch.to_be_bytes()].concat(),
+    );
+    let wrap_aad = cx::aad(
+        labels::full("aad", "pack-key-wrap"),
+        &[&ctx.vault_id, &ctx.pack_id, &epoch.to_be_bytes()],
+    );
+    let wrap_nonce = cx::hedged_nonce(&wrap_key, &wrap_aad, &ctx.pack_key, &wrap_rand);
+    let wrap = cx::seal(&wrap_key, &wrap_aad, &ctx.pack_key, &wrap_nonce);
+    assert_eq!(wrap.len(), 104);
+
+    let entries = pack.entries();
+    let good_header = pack.header(&ctx.pack_id, 2, &entries, &rand);
+    let shard_file = |pack: &Pack, header: &[u8]| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let bytes = pack.bytes(header);
+        let preamble = pre::pre(0x08, u32::try_from(168 + bytes.len()).expect("fits"));
+        let shard_header = tv12::Header {
+            pack_id: ctx.pack_id,
+            index: 0,
+            k: 1,
+            m: 0,
+            size_class: 18,
+            pack_len: 1 << 18,
+            stripe_len: 1 << 18,
+            pack_hash: tv12::pack_hash(&bytes),
+            reserved: [0; 36],
+        };
+        let sealed = tv12::Shard::seal(&ctx, &preamble[..16], 0, &shard_header.bytes());
+        let file = [preamble.clone(), sealed.clone(), bytes.clone()].concat();
+        (preamble, sealed, file)
+    };
+    let record_for = |header: &[u8], pack: &Pack| -> Fields {
+        let (_, _, file) = shard_file(pack, header);
+        let bytes = pack.bytes(header);
+        vec![
+            (-1, bstr(&ctx.pack_id)),
+            (-2, uint(1)),
+            (-3, uint(18)),
+            (-4, uint(1)),
+            (-5, uint(0)),
+            (-6, array(&[bstr(&tv12::shard_id(&file))])),
+            (-7, bstr(&tv12::pack_hash(&bytes))),
+            (-8, uint(u64::from(epoch))),
+            (-9, bstr(&wrap)),
+            (-10, uint(2)),
+        ]
+    };
+    let good_record = record_for(&good_header, &pack);
+
+    let case = |comment: &'static str,
+                flag: &'static str,
+                r: &Resolve,
+                expect: &'static str,
+                blob: Option<&[u8]>|
+     -> TestCase {
+        let (preamble, sealed, _) = shard_file(&r.pack, &r.header);
+        let mut inputs = vec![
+            ("kek", Input::bytes(&r.kek)),
+            ("vaultId", Input::bytes(&ctx.vault_id)),
+            ("heldEpochs", Input::Ints(r.held.clone())),
+            ("record", Input::Bytes(map(&r.record))),
+            ("preamble", Input::Bytes(preamble)),
+            ("sealedShardHeader", Input::Bytes(sealed)),
+            ("body", Input::Bytes(r.pack.body.clone())),
+            ("header", Input::Bytes(r.header.clone())),
+            ("locKey", Input::Bytes(r.loc.clone())),
+        ];
+        if let Some((offset, length)) = r.at {
+            inputs.push(("offset", Input::Int(i64::try_from(offset).expect("small"))));
+            inputs.push(("length", Input::Int(i64::try_from(length).expect("small"))));
+        }
+        if let Some((at, by)) = r.flip {
+            inputs.push(("flipAt", Input::Int(int(at))));
+            inputs.push(("flipBy", Input::Int(i64::from(by))));
+        }
+        let test = TestCase::new(comment, &[flag], expect, inputs);
+        match blob {
+            Some(blob) => test.with_outputs(vec![("blob", Input::bytes(blob))]),
+            None => test,
+        }
+    };
+    let base = || Resolve {
+        pack: pack.clone(),
+        header: good_header.clone(),
+        record: good_record.clone(),
+        loc: pack.locs[1].clone(),
+        at: None,
+        flip: None,
+        held: vec![2],
+        kek,
+    };
+
+    let second = vec![0xa2u8; 300];
+    let mut tests = vec![case(
+        "a blob found by its location key",
+        "PackResolve",
+        &base(),
+        "Ok",
+        Some(&second),
+    )];
+    let mut r = base();
+    r.at = Some((100, 300));
+    tests.push(case(
+        "a located ref's offset and length equal the header's entry",
+        "PackResolve",
+        &r,
+        "Ok",
+        Some(&second),
+    ));
+    for (comment, at) in [
+        (
+            "the located ref's offset is one over the header's",
+            (101, 300),
+        ),
+        (
+            "the located ref's offset is one under the header's",
+            (99, 300),
+        ),
+        (
+            "the located ref's length is one short of the header's",
+            (100, 299),
+        ),
+        (
+            "the located ref's length is one over the header's",
+            (100, 301),
+        ),
+    ] {
+        let mut r = base();
+        r.at = Some(at);
+        tests.push(case(comment, "EntryAgrees", &r, "Binding", None));
+    }
+    // The location tree names a pack whose header does not list the blob.
+    let mut r = base();
+    r.loc = [&[5u8][..], &[0x99; 32]].concat();
+    tests.push(case(
+        "the location tree names this pack for a blob its header does not list",
+        "PackResolve",
+        &r,
+        "Binding",
+        None,
+    ));
+    // A header that names another pack or kind, sealed under this pack's keys.
+    let mut other_id = ctx.pack_id;
+    other_id[0] ^= 1;
+    for (comment, id, kind) in [
+        ("a header that names another pack", other_id, 2u64),
+        (
+            "a header that names the data kind in a meta pack",
+            ctx.pack_id,
+            1,
+        ),
+    ] {
+        let header = pack.header(&id, kind, &entries, &rand);
+        let mut r = base();
+        r.header.clone_from(&header);
+        r.record = record_for(&header, &pack);
+        tests.push(case(comment, "HeaderAgrees", &r, "Binding", None));
+    }
+    // A header that lists a key twice.
+    let twice = vec![
+        entries[0].clone(),
+        Entry {
+            loc: entries[0].loc.clone(),
+            offset: 100,
+            length: 300,
+        },
+    ];
+    let header = pack.header(&ctx.pack_id, 2, &twice, &rand);
+    let mut r = base();
+    r.header.clone_from(&header);
+    r.record = record_for(&header, &pack);
+    r.loc.clone_from(&entries[0].loc);
+    tests.push(case(
+        "a header that lists the key twice",
+        "HeaderAgrees",
+        &r,
+        "Binding",
+        None,
+    ));
+    // The record against the pack.
+    let mut r = base();
+    r.record = with(
+        &good_record,
+        -7,
+        bstr(&{
+            let mut hash = tv12::pack_hash(&pack.bytes(&good_header));
+            hash[0] ^= 1;
+            hash
+        }),
+    );
+    tests.push(case(
+        "a pack hash in the record that is not the pack's",
+        "RecordAgrees",
+        &r,
+        "ShardHash",
+        None,
+    ));
+    let mut r = base();
+    r.flip = Some((shard_file(&pack, &good_header).2.len() - 1, 1));
+    tests.push(case(
+        "a shard whose last byte changed, found by its name",
+        "RecordAgrees",
+        &r,
+        "ShardHash",
+        None,
+    ));
+    let mut r = base();
+    r.record = with(&good_record, -3, uint(19));
+    tests.push(case(
+        "a record that says size class 19 for a pack of class 18",
+        "RecordAgrees",
+        &r,
+        "Layout",
+        None,
+    ));
+    let mut r = base();
+    r.record = with(&good_record, -10, uint(1));
+    tests.push(case(
+        "a record that says data pack for a meta pack: the kind is in the header's AAD",
+        "RecordAgrees",
+        &r,
+        "Decrypt",
+        None,
+    ));
+    let mut r = base();
+    r.record = with(
+        &with(&with(&good_record, -4, uint(2)), -5, uint(1)),
+        -6,
+        array(&[b(1, 32), b(2, 32), b(3, 32)]),
+    );
+    tests.push(case(
+        "a record with k = 2 and m = 1: erasure coding is Phase 4",
+        "ErasureP4",
+        &r,
+        "Layout",
+        None,
+    ));
+    // The pack-key wrap.
+    let mut flipped = wrap.clone();
+    flipped[103] ^= 1;
+    let mut r = base();
+    r.record = with(&good_record, -9, bstr(&flipped));
+    tests.push(case(
+        "a pack-key wrap with a changed tag",
+        "PackKeyWrap",
+        &r,
+        "Decrypt",
+        None,
+    ));
+    let mut r = base();
+    r.record = with(&good_record, -1, bstr(&other_id));
+    tests.push(case(
+        "a wrap that was made for another pack ID",
+        "PackKeyWrap",
+        &r,
+        "Decrypt",
+        None,
+    ));
+    let mut r = base();
+    r.record = with(&good_record, -8, uint(9));
+    r.held = vec![2];
+    tests.push(case(
+        "a wrap under epoch 9, which the reader holds no key for",
+        "PackKeyWrap",
+        &r,
+        "MissingKey",
+        None,
+    ));
+    let mut r = base();
+    r.record = with(&good_record, -8, uint(3));
+    r.held = vec![2, 3];
+    tests.push(case(
+        "a wrap whose record says epoch 3: the epoch is in its AAD",
+        "PackKeyWrap",
+        &r,
+        "Decrypt",
+        None,
+    ));
+    tests
+}
+
+// ----------------------------------------------------------------------------------------------
+// A located ref's record against the pack table
+
+fn table_case(
+    comment: &'static str,
+    flag: &'static str,
+    mode: &'static str,
+    records: &[Fields],
+    inline: Option<&Fields>,
+    expect: &'static str,
+) -> TestCase {
+    let encoded: Vec<Vec<u8>> = records.iter().map(|r| map(r)).collect();
+    let mut inputs = vec![
+        ("mode", Input::text(mode)),
+        ("records", Input::Bytes(encoded.concat())),
+        (
+            "recordLens",
+            Input::Ints(encoded.iter().map(|r| int(r.len())).collect()),
+        ),
+    ];
+    if let Some(inline) = inline {
+        inputs.push(("inline", Input::Bytes(map(inline))));
+    }
+    TestCase::new(comment, &[flag], expect, inputs)
+}
+
+fn table_tests() -> Vec<TestCase> {
+    let table: Vec<Fields> = (1..=3)
+        .map(|n| record_fields(n, u64::from(n) * 10))
+        .collect();
+    let listed = record_fields(2, 20);
+    vec![
+        table_case(
+            "the pack table lists the same record",
+            "InlineRecord",
+            "check",
+            &table,
+            Some(&listed),
+            "Ok",
+        ),
+        table_case(
+            "an inline record with another size class",
+            "InlineRecord",
+            "check",
+            &table,
+            Some(&with(&listed, -3, uint(19))),
+            "Binding",
+        ),
+        table_case(
+            "an inline record with another pack hash",
+            "InlineRecord",
+            "check",
+            &table,
+            Some(&with(&listed, -7, b(0x77, 32))),
+            "Binding",
+        ),
+        table_case(
+            "an inline record with another wrap",
+            "InlineRecord",
+            "check",
+            &table,
+            Some(&with(&listed, -9, b(0x77, 104))),
+            "Binding",
+        ),
+        table_case(
+            "an inline record with another sequence number",
+            "InlineRecord",
+            "check",
+            &table,
+            Some(&with(&listed, -2, uint(21))),
+            "Binding",
+        ),
+        table_case(
+            "an inline record of a pack the table does not list",
+            "InlineRecord",
+            "check",
+            &table,
+            Some(&record_fields(9, 90)),
+            "MissingKey",
+        ),
+        table_case(
+            "a table in pack_seq order with every pack_id once",
+            "PackTable",
+            "build",
+            &table,
+            None,
+            "Ok",
+        ),
+        table_case("an empty table", "PackTable", "build", &[], None, "Ok"),
+        table_case(
+            "a pack_seq repeated",
+            "PackTable",
+            "build",
+            &[record_fields(1, 10), record_fields(2, 10)],
+            None,
+            "Merkle",
+        ),
+        table_case(
+            "pack_seq going down",
+            "PackTable",
+            "build",
+            &[record_fields(1, 20), record_fields(2, 10)],
+            None,
+            "Merkle",
+        ),
+        table_case(
+            "a pack_id twice",
+            "PackTable",
+            "build",
+            &[record_fields(1, 10), record_fields(1, 20)],
+            None,
+            "Binding",
+        ),
+    ]
+}
+
+// ----------------------------------------------------------------------------------------------
+// DEK wraps
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn dek_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut stream = Stream::new(seed, "dek-wrap");
+    let kek: [u8; 32] = stream.bytes();
+    let vault: [u8; 16] = stream.bytes();
+    let object: [u8; 16] = stream.bytes();
+    let dek_id: [u8; 16] = stream.bytes();
+    let salt: [u8; 32] = stream.bytes();
+    let dek: [u8; 32] = stream.bytes();
+    let rand: [u8; 32] = stream.bytes();
+    let wrap_with = |label: &'static str,
+                     aad_label: &'static str,
+                     epoch: u32,
+                     object: &[u8; 16],
+                     dek_id: &[u8; 16],
+                     salt: &[u8; 32],
+                     plain: &[u8; 32]|
+     -> Vec<u8> {
+        let key = cx::kdf(
+            &kek,
+            None,
+            labels::full("kdf", label),
+            &[&vault[..], &epoch.to_be_bytes()].concat(),
+        );
+        let aad = if aad_label == "dek-wrap" {
+            cx::aad(
+                labels::full("aad", aad_label),
+                &[&vault, object, dek_id, salt, &epoch.to_be_bytes()],
+            )
+        } else {
+            cx::aad(
+                labels::full("aad", aad_label),
+                &[&vault, object, &epoch.to_be_bytes()],
+            )
+        };
+        let nonce = cx::hedged_nonce(&key, &aad, plain, &rand);
+        cx::seal(&key, &aad, plain, &nonce)
+    };
+    let wrap = wrap_with("dek-wrap", "dek-wrap", 2, &object, &dek_id, &salt, &dek);
+    assert_eq!(wrap.len(), 104);
+    let entry = |object: &[u8], dek_id: &[u8], salt: &[u8], epoch: u64, wrap: &[u8]| -> Vec<u8> {
+        map(&[
+            (-1, bstr(object)),
+            (-2, bstr(dek_id)),
+            (-3, bstr(salt)),
+            (-4, uint(epoch)),
+            (-5, bstr(wrap)),
+        ])
+    };
+    let case = |comment: &'static str,
+                flag: &'static str,
+                held: &[i64],
+                entry: Vec<u8>,
+                expect: &'static str|
+     -> TestCase {
+        let test = TestCase::new(
+            comment,
+            &[flag],
+            expect,
+            vec![
+                ("kek", Input::bytes(&kek)),
+                ("vaultId", Input::bytes(&vault)),
+                ("heldEpochs", Input::Ints(held.to_vec())),
+                ("entry", Input::Bytes(entry)),
+            ],
+        );
+        if expect == "Ok" {
+            test.with_outputs(vec![("dek", Input::bytes(&dek))])
+        } else {
+            test
+        }
+    };
+    let mut other = object;
+    other[0] ^= 1;
+    let mut other_dek = dek_id;
+    other_dek[0] ^= 1;
+    let mut other_salt = salt;
+    other_salt[0] ^= 1;
+    let mut flipped = wrap.clone();
+    flipped[103] ^= 1;
+    let mut zero_nonce = wrap.clone();
+    zero_nonce[..24].fill(0);
+    let zero_dek = wrap_with("dek-wrap", "dek-wrap", 2, &object, &dek_id, &salt, &[0; 32]);
+    let pack_wrap = wrap_with(
+        "pack-key-wrap",
+        "pack-key-wrap",
+        2,
+        &object,
+        &dek_id,
+        &salt,
+        &dek,
+    );
+    let epoch3 = wrap_with("dek-wrap", "dek-wrap", 3, &object, &dek_id, &salt, &dek);
+    vec![
+        case(
+            "a DEK wrap that opens for its object, DEK, salt and epoch",
+            "DekWrap",
+            &[2],
+            entry(&object, &dek_id, &salt, 2, &wrap),
+            "Ok",
+        ),
+        case(
+            "the wrap moved to another object",
+            "DekWrap",
+            &[2],
+            entry(&other, &dek_id, &salt, 2, &wrap),
+            "Decrypt",
+        ),
+        case(
+            "the wrap moved to another DEK ID",
+            "DekWrap",
+            &[2],
+            entry(&object, &other_dek, &salt, 2, &wrap),
+            "Decrypt",
+        ),
+        case(
+            "the wrap with another salt",
+            "DekWrap",
+            &[2],
+            entry(&object, &dek_id, &other_salt, 2, &wrap),
+            "Decrypt",
+        ),
+        case(
+            "the wrap with its epoch changed to 3",
+            "DekWrap",
+            &[2, 3],
+            entry(&object, &dek_id, &salt, 3, &wrap),
+            "Decrypt",
+        ),
+        case(
+            "a wrap made under epoch 3 and listed under epoch 3",
+            "DekWrap",
+            &[2, 3],
+            entry(&object, &dek_id, &salt, 3, &epoch3),
+            "Ok",
+        ),
+        case(
+            "an epoch the reader holds no key for",
+            "MissingKey",
+            &[2],
+            entry(&object, &dek_id, &salt, 4, &wrap),
+            "MissingKey",
+        ),
+        case(
+            "an epoch the reader holds no key for, whatever the wrap holds",
+            "MissingKey",
+            &[3],
+            entry(&object, &dek_id, &salt, 2, &wrap),
+            "MissingKey",
+        ),
+        case(
+            "a changed tag",
+            "DekWrap",
+            &[2],
+            entry(&object, &dek_id, &salt, 2, &flipped),
+            "Decrypt",
+        ),
+        case(
+            "an all-zero nonce",
+            "DekWrap",
+            &[2],
+            entry(&object, &dek_id, &salt, 2, &zero_nonce),
+            "ZeroValue",
+        ),
+        case(
+            "a wrap of an all-zero key",
+            "DekWrap",
+            &[2],
+            entry(&object, &dek_id, &salt, 2, &zero_dek),
+            "ZeroValue",
+        ),
+        case(
+            "a pack-key wrap in a key-table entry",
+            "DekWrap",
+            &[2],
+            entry(&object, &dek_id, &salt, 2, &pack_wrap),
+            "Decrypt",
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of notes")]
+fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
+    vec![
+        (
+            "Shape",
+            &["FS-58", "FS-10", "T-39"],
+            "a structure of 10.5 with its keys, types and sizes",
+        ),
+        (
+            "ZeroValues",
+            &["FS-03", "FS-04", "FS-58", "T-39"],
+            "an all-zero ID, hash or salt, and a counter or epoch of 0",
+        ),
+        (
+            "UnknownKeys",
+            &["FS-20", "FS-22", "FS-58", "T-83"],
+            "an unknown critical key is refused, an unknown non-critical or GREASE key is ignored",
+        ),
+        (
+            "Canonical",
+            &["FS-08", "FS-58", "T-83"],
+            "bytes that are not the deterministic encoding of their value",
+        ),
+        (
+            "PackRecordRanges",
+            &["FS-58", "FS-10", "T-39"],
+            "size class 18 to 24, k 1 to 255, m 0 to 254, pack kind 1 or 2, epochs of 32 bits, at their exact edges",
+        ),
+        (
+            "ShardList",
+            &["FS-58", "FS-62", "T-39"],
+            "k + m is at most 255 and the record lists k + m shard IDs, decided from the head of the list before an ID is read",
+        ),
+        (
+            "Order",
+            &["FS-93", "FS-58", "T-39"],
+            "the first failing key in byte order decides",
+        ),
+        (
+            "LocKeyShape",
+            &["FS-58", "FS-60", "FS-03", "T-39"],
+            "a location key is 33 bytes with a kind of 0x02 to 0x06 or 49 bytes starting 0x01, with no all-zero ID",
+        ),
+        (
+            "LocatedBounds",
+            &["FS-58", "FS-60", "T-47"],
+            "a located blob is at least 72 bytes and ends before the header the smallest pack allows, in u64 arithmetic",
+        ),
+        (
+            "NodeShape",
+            &["FS-58", "FS-72", "T-39"],
+            "a tree node is `{-1 level, -2 items}` of entries or children",
+        ),
+        (
+            "NodeLevel",
+            &["FS-72", "T-86"],
+            "a node holds the level its parent says, which is one less than the parent's",
+        ),
+        (
+            "KeyOrder",
+            &["FS-72", "T-86", "T-83"],
+            "keys strictly increase in a node and among its children: a repeat is as wrong as a swap",
+        ),
+        (
+            "ChildCounts",
+            &["FS-72", "T-86", "T-39"],
+            "a child holds at least one entry and at most 4,096 to the power of its level plus one, and the counts add up without overflow",
+        ),
+        (
+            "NodeWidth",
+            &["FS-11", "FS-72", "T-39"],
+            "at most 4,096 entries or children per node, decided from the head of the array",
+        ),
+        (
+            "TreeShape",
+            &["FS-72", "M-40", "T-86"],
+            "a tree reads back as its sorted entries",
+        ),
+        (
+            "TreeCounts",
+            &["FS-72", "M-40", "T-86"],
+            "the root's leaf count is what the tree holds",
+        ),
+        (
+            "FirstKey",
+            &["FS-72", "M-40", "T-86"],
+            "a child's first key is the first key of the node it names",
+        ),
+        (
+            "KeyRange",
+            &["FS-72", "M-40", "T-86"],
+            "no key of a child reaches the next child's first key, so a node listed twice repeats keys",
+        ),
+        (
+            "Loop",
+            &["FS-72", "FS-11", "T-39"],
+            "a node that lists a node of its own level or above is refused: the level falls by one per step, so no loop is read",
+        ),
+        (
+            "Depth",
+            &["FS-11", "FS-72", "T-39"],
+            "a tree is at most 16 levels deep, the root's level at most 15; a deeper root is refused before anything is read",
+        ),
+        (
+            "BlobHash",
+            &["FS-58", "T-47", "T-86"],
+            "the sealed bytes are checked against blob_hash before they are decrypted",
+        ),
+        (
+            "NodeEpoch",
+            &["FS-57", "FS-58", "FS-30", "M-8"],
+            "a node reference carries the epoch of its key; an absent epoch is refused, an unheld one is a missed key and a node under another epoch does not open",
+        ),
+        (
+            "NodeKind",
+            &["FS-57", "FS-58", "M-8"],
+            "a node sealed as another kind of meta blob does not open",
+        ),
+        (
+            "PackResolve",
+            &["FS-58", "FS-60", "T-47", "T-86"],
+            "a blob is found in the pack its record names, through the pack header",
+        ),
+        (
+            "EntryAgrees",
+            &["FS-58", "T-47", "T-86"],
+            "the offset and length of a located ref equal the header's entry",
+        ),
+        (
+            "HeaderAgrees",
+            &["FS-58", "FS-60", "T-47", "T-86"],
+            "the pack header names the record's pack and kind, lists the blob once and lists it at all",
+        ),
+        (
+            "RecordAgrees",
+            &["FS-58", "FS-62", "FS-64", "T-47"],
+            "the shard, its pack hash, size class and kind are the record's",
+        ),
+        (
+            "ErasureP4",
+            &["FS-58", "FS-61", "FS-62", "T-47"],
+            "erasure coding is Phase 4",
+        ),
+        (
+            "PackKeyWrap",
+            &["FS-50", "FS-58", "FS-30", "M-8"],
+            "a pack-key wrap opens only for its pack and epoch",
+        ),
+        (
+            "MissingKey",
+            &["FS-30", "FS-58", "M-8"],
+            "a key lookup that misses is MissingKey and never a stand-in key",
+        ),
+        (
+            "InlineRecord",
+            &["FS-58", "T-86", "T-47"],
+            "a located ref's inline pack record equals the pack table's record for that pack",
+        ),
+        (
+            "PackTable",
+            &["FS-58", "FS-72", "T-86"],
+            "the pack table is in pack_seq order with every pack_id once",
+        ),
+        (
+            "DekWrap",
+            &["FS-50", "FS-58", "M-8", "T-35"],
+            "a DEK wrap opens only for its object, DEK ID, salt and epoch",
+        ),
+    ]
+}
+
+pub(crate) fn set() -> VectorSet {
+    let seed = seed();
+    VectorSet {
+        file: "tv-10-tables.json",
+        set: "TV-10",
+        structure: "storage-tables",
+        seed: Some(seed),
+        extra: Vec::new(),
+        notes: notes(),
+        groups: vec![
+            ("StructureParse", structure_tests()),
+            ("NodeParse", node_tests()),
+            ("TreeRead", tree_tests(&seed)),
+            ("PackResolve", resolve_tests(&seed)),
+            ("InlineRecord", table_tests()),
+            ("DekWrapOpen", dek_tests(&seed)),
+        ],
+    }
+}

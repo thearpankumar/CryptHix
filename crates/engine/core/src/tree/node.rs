@@ -3,7 +3,7 @@
 use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 
-use crate::tree::{TreeEntry, TreeRef};
+use crate::tree::{MAX_FANOUT, TreeEntry, TreeRef};
 
 /// A child entry of an inner node: `{-1 first key, -2 reference, -3 leaf count}`.
 #[derive(Clone, Debug)]
@@ -180,6 +180,18 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
             Body::Inner(children) => children.last().map(|child| child.first_key.clone()),
         }
     }
+}
+
+/// Reads one node on its own and returns the number of entries below it: the node checks of
+/// [`Node::decode`] with the format's fan-out, for the TV-10 runner and the fuzz targets.
+/// Public only with the `vectors` feature.
+///
+/// # Errors
+///
+/// The [`FormatError`] of the first failing check.
+#[cfg(feature = "vectors")]
+pub fn node_count<E: TreeEntry, R: TreeRef>(bytes: &[u8], level: u8) -> Result<u64, FormatError> {
+    Ok(Node::<E, R>::decode(bytes, level, MAX_FANOUT)?.count)
 }
 
 #[cfg(test)]

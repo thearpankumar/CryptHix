@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 17] = [
+const FUZZ_TARGETS: [FuzzTarget; 20] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -118,6 +118,22 @@ const FUZZ_TARGETS: [FuzzTarget; 17] = [
         dictionary: None,
         // A path is valid up to 4,096 bytes (FS-71); the fuzzer must be able to make 4,097.
         max_len: 5 * 1024,
+    },
+    FuzzTarget {
+        name: "table_structure",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "tree_node",
+        dictionary: None,
+        // A node of 4,097 items (FS-11) is 4,097 bytes of CBOR, and two bytes more.
+        max_len: 8 * 1024,
+    },
+    FuzzTarget {
+        name: "tree_read",
+        dictionary: None,
+        max_len: 256,
     },
 ];
 

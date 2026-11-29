@@ -97,10 +97,10 @@ fn loc(kind: u8, n: u8) -> Vec<u8> {
 
 /// One header entry: where a blob lies.
 #[derive(Clone)]
-struct Entry {
-    loc: Vec<u8>,
-    offset: u64,
-    length: u64,
+pub(crate) struct Entry {
+    pub(crate) loc: Vec<u8>,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
 }
 
 /// Entries of the given lengths from offset 0, back to back, with keys `loc(kind, i)`.
@@ -130,7 +130,7 @@ fn entry_cbor(entry: &Entry) -> Vec<u8> {
 }
 
 /// The header CBOR `{-1: pack_id, -2: pack_kind, -3: [entry…]}`.
-fn header_cbor(pack_id: &[u8], kind: u64, entries: &[Entry]) -> Vec<u8> {
+pub(crate) fn header_cbor(pack_id: &[u8], kind: u64, entries: &[Entry]) -> Vec<u8> {
     let list: Vec<Vec<u8>> = entries.iter().map(entry_cbor).collect();
     cbor::map(&[
         (-1, cbor::bstr(pack_id)),
@@ -141,7 +141,7 @@ fn header_cbor(pack_id: &[u8], kind: u64, entries: &[Entry]) -> Vec<u8> {
 
 /// The sealed header's length: a power of two of at least 4,096 that holds the CBOR and the
 /// 72 bytes of seal (FS-60).
-fn hdr_len_for(cbor_len: usize) -> usize {
+pub(crate) fn hdr_len_for(cbor_len: usize) -> usize {
     (cbor_len + 72).next_power_of_two().max(4096)
 }
 
@@ -182,7 +182,7 @@ fn entries_with_cbor_len(kind: u8, target: usize) -> Vec<Entry> {
 }
 
 /// The header plaintext: `cbor`, a 1 at `pad_at` if given, zeros to `hdr_len − 72` bytes.
-fn plaintext(cbor: &[u8], pad_at: Option<usize>, hdr_len: usize) -> Vec<u8> {
+pub(crate) fn plaintext(cbor: &[u8], pad_at: Option<usize>, hdr_len: usize) -> Vec<u8> {
     let mut out = cbor.to_vec();
     out.resize(hdr_len - 72, 0);
     if let Some(at) = pad_at {
@@ -193,7 +193,7 @@ fn plaintext(cbor: &[u8], pad_at: Option<usize>, hdr_len: usize) -> Vec<u8> {
 }
 
 /// Seals a header plaintext under `ctx` for `kind` with the hedged nonce of `rand`.
-fn seal_header(ctx: &PackCtx, kind: u8, plaintext: &[u8], rand: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn seal_header(ctx: &PackCtx, kind: u8, plaintext: &[u8], rand: &[u8; 32]) -> Vec<u8> {
     let key = ctx.header_key();
     let aad = ctx.aad(kind);
     let nonce = cx::hedged_nonce(&key, &aad, plaintext, rand);

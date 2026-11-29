@@ -24,30 +24,30 @@ fn int(value: usize) -> i64 {
 }
 
 /// `H(hash/pack, pack)` and `H(hash/shard-id, file)`.
-fn pack_hash(pack: &[u8]) -> [u8; 32] {
+pub(crate) fn pack_hash(pack: &[u8]) -> [u8; 32] {
     cx::h(labels::full("hash", "pack"), pack)
 }
 
-fn shard_id(file: &[u8]) -> [u8; 32] {
+pub(crate) fn shard_id(file: &[u8]) -> [u8; 32] {
     cx::h(labels::full("hash", "shard-id"), file)
 }
 
 /// The 96-byte header plaintext of FS-62, every field settable.
 #[derive(Clone)]
-struct Header {
-    pack_id: [u8; 16],
-    index: u8,
-    k: u8,
-    m: u8,
-    size_class: u8,
-    pack_len: u32,
-    stripe_len: u32,
-    pack_hash: [u8; 32],
-    reserved: [u8; 36],
+pub(crate) struct Header {
+    pub(crate) pack_id: [u8; 16],
+    pub(crate) index: u8,
+    pub(crate) k: u8,
+    pub(crate) m: u8,
+    pub(crate) size_class: u8,
+    pub(crate) pack_len: u32,
+    pub(crate) stripe_len: u32,
+    pub(crate) pack_hash: [u8; 32],
+    pub(crate) reserved: [u8; 36],
 }
 
 impl Header {
-    fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         let mut out = self.pack_id.to_vec();
         out.extend_from_slice(&[self.index, self.k, self.m, self.size_class]);
         out.extend_from_slice(&self.pack_len.to_be_bytes());
@@ -74,7 +74,7 @@ impl Stripe {
 
 /// Everything about one shard-open test, with the valid shard of a 2^`class` pack as default.
 #[derive(Clone)]
-struct Shard {
+pub(crate) struct Shard {
     ctx: PackCtx,
     stripe: Stripe,
     header: Header,
@@ -147,7 +147,7 @@ impl Shard {
     }
 
     /// The sealed header: `K_sh`, the synthetic nonce, the AAD of FS-62.
-    fn seal(ctx: &PackCtx, context: &[u8], index: u8, header: &[u8]) -> Vec<u8> {
+    pub(crate) fn seal(ctx: &PackCtx, context: &[u8], index: u8, header: &[u8]) -> Vec<u8> {
         let aad = [
             cx::prefix(labels::full("aad", "shard-header")),
             context.to_vec(),

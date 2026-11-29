@@ -27,6 +27,8 @@ mod tree_ref;
 mod tree_root;
 mod tree_writer;
 
+#[cfg(feature = "vectors")]
+pub use node::node_count;
 pub use node_source::NodeSource;
 pub use rebuild::{RebuildError, rebuild};
 pub use tree_entry::TreeEntry;

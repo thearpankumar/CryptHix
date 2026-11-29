@@ -136,3 +136,24 @@ path = "fuzz_targets/index_path.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "table_structure"
+path = "fuzz_targets/table_structure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_node"
+path = "fuzz_targets/tree_node.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_read"
+path = "fuzz_targets/tree_read.rs"
+test = false
+doc = false
+bench = false

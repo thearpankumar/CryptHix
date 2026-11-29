@@ -39,6 +39,13 @@ pub enum SeedTarget {
     Manifest,
     /// The `index_path` target's input: a path.
     Path,
+    /// The `table_structure` target's input: a selector byte, then the CBOR of the structure.
+    TableStructure,
+    /// The `tree_node` target's input: a kind byte, a level byte, then the CBOR of the node.
+    TreeNode,
+    /// The `tree_read` target's input: a mode byte, a two-byte key number and edits of four
+    /// bytes (blob, two bytes of position, value to xor).
+    TreeRead,
 }
 
 impl SeedTarget {
@@ -59,6 +66,9 @@ impl SeedTarget {
             SeedTarget::Chunker => &["chunker"],
             SeedTarget::PackHeader => &["pack_header"],
             SeedTarget::Shard => &["shard_open"],
+            SeedTarget::TableStructure => &["table_structure"],
+            SeedTarget::TreeNode => &["tree_node"],
+            SeedTarget::TreeRead => &["tree_read"],
             SeedTarget::Manifest => &["manifest_open"],
             SeedTarget::Path => &["index_path"],
         }
@@ -207,6 +217,54 @@ fn pack_header_seed(test: &TestCase, cbor: &[u8]) -> Option<Vec<u8>> {
     Some([&head[..], cbor].concat())
 }
 
+/// The `table_structure` or `tree_node` seed of a TV-10 test that gives its CBOR.
+fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Option<Seed> {
+    let named = |key: &str| {
+        test.inputs.iter().find_map(|(name, input)| match input {
+            Input::Text(value) if *name == key => Some(value.as_str()),
+            _ => None,
+        })
+    };
+    if let Some(structure) = named("structure") {
+        let selector = [
+            "blob-ref",
+            "manifest-ref",
+            "pack-record",
+            "located-ref",
+            "key-entry",
+            "location-entry",
+        ]
+        .iter()
+        .position(|name| *name == structure)?;
+        return Some(Seed {
+            target: SeedTarget::TableStructure,
+            name: format!("{prefix}-{:04}-structure", index + 1),
+            bytes: [&[u8::try_from(selector).ok()?][..], cbor].concat(),
+        });
+    }
+    let kind = ["key-table", "location", "pack-table"]
+        .iter()
+        .position(|name| Some(*name) == named("kind"))?;
+    let level = u8::try_from(int_input(test, "level")?).ok()?;
+    Some(Seed {
+        target: SeedTarget::TreeNode,
+        name: format!("{prefix}-{:04}-node", index + 1),
+        bytes: [&[u8::try_from(kind).ok()?, level][..], cbor].concat(),
+    })
+}
+
+/// The `tree_read` seeds: a mode, a key number and edits of a blob byte.
+const TREE_READS: [(&str, &[u8]); 8] = [
+    ("list", &[0, 0, 0]),
+    ("get-first", &[1, 0, 0]),
+    ("get-last", &[1, 0x10, 0x00]),
+    ("list-edit-root", &[0, 0, 0, 2, 0, 30, 1]),
+    ("list-edit-leaf", &[0, 0, 0, 0, 0x01, 0x00, 0x80]),
+    ("list-edit-small-leaf", &[0, 0, 0, 1, 0, 40, 4]),
+    ("get-edit-root", &[1, 0, 5, 2, 0, 0, 0xff]),
+    ("list-edit-twice", &[0, 0, 0, 0, 0, 9, 1, 0, 0, 9, 1]),
+];
+
 /// Every vector input that a fuzz target can start from, plus a few configs, ID texts and
 /// signed messages.
 #[must_use]
@@ -229,6 +287,10 @@ pub fn seeds() -> Vec<Seed> {
                                 name: format!("{prefix}-{:04}-header", index + 1),
                                 bytes: input,
                             });
+                        }
+                        // The structures and nodes of TV-10 also seed their own targets.
+                        if set.set == "TV-10" {
+                            out.extend(table_seeds(prefix, index, test, bytes));
                         }
                         // The CBOR targets take at most 4,096 bytes; an 8 KiB header is for
                         // `pack_header` alone.
@@ -276,6 +338,13 @@ pub fn seeds() -> Vec<Seed> {
                 });
             }
         }
+    }
+    for (name, bytes) in TREE_READS {
+        out.push(Seed {
+            target: SeedTarget::TreeRead,
+            name: format!("tv-10-tree-{name}"),
+            bytes: bytes.to_vec(),
+        });
     }
     for (name, text) in CONFIGS {
         out.push(Seed {

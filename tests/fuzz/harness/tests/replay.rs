@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 16] = [
+const MIN_SEEDS: [(&str, usize); 19] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -46,6 +46,10 @@ const MIN_SEEDS: [(&str, usize); 16] = [
     ("shard_open", 54),
     ("manifest_open", 75),
     ("index_path", 37),
+    // TV-10: the structures of 10.5, the nodes of a tree and eight edits of a sealed tree.
+    ("table_structure", 162),
+    ("tree_node", 34),
+    ("tree_read", 8),
 ];
 
 #[test]

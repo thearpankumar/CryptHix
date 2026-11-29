@@ -1069,7 +1069,7 @@ const META_KINDS: [(u8, &str); 5] = [
 ];
 
 /// `K_kind_e = KDF(KEK_e, -, label, vault_id ‖ u32be(e))`.
-fn meta_key(kek: &[u8; 32], vault_id: &[u8; 16], kind: u8, epoch: u32) -> [u8; 32] {
+pub(crate) fn meta_key(kek: &[u8; 32], vault_id: &[u8; 16], kind: u8, epoch: u32) -> [u8; 32] {
     let (_, purpose) = META_KINDS
         .iter()
         .find(|(code, _)| *code == kind)
@@ -1078,7 +1078,7 @@ fn meta_key(kek: &[u8; 32], vault_id: &[u8; 16], kind: u8, epoch: u32) -> [u8; 3
     cx::kdf(kek, None, labels::full("kdf", purpose), &context)
 }
 
-fn meta_aad(vault_id: &[u8; 16], kind: u8, epoch: u32, blob_id: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn meta_aad(vault_id: &[u8; 16], kind: u8, epoch: u32, blob_id: &[u8; 32]) -> Vec<u8> {
     cx::aad(
         labels::full("aad", "blob-meta"),
         &[vault_id, &[kind], &epoch.to_be_bytes(), blob_id],
