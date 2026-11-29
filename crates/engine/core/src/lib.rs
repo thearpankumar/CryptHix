@@ -1,7 +1,7 @@
 //! Write and read pipeline: chunk, compress, pad, encrypt, hash and sign.
 //!
 //! This crate holds the data path, in the fixed order of FS-51: chunk → compress → pad →
-//! encrypt → pack → shard. Manifests and packs are here; the storage tables, the path index
+//! encrypt → pack → shard. Manifests, packs and the storage tables are here; the path index
 //! tree, the signed root and the whole write and read path come later in the same item. The
 //! crate stays a pure library: keys and verified certificates come in as typed inputs from the
 //! key hierarchy (E6). Nothing here stores anything yet; the write and read path, which will go
@@ -20,7 +20,12 @@
 //! - [`shard`]: the shard file that holds a pack, k = 1 and m = 0 in Phase 1 (FS-61 to FS-64);
 //! - [`manifest`]: the signed, sealed manifest of an object version and its Merkle root
 //!   (FS-65 to FS-68);
-//! - [`index`]: the path rules of FS-71.
+//! - [`index`]: the path rules of FS-71;
+//! - [`table`]: the storage tables and references of 10.5 (key table, location tree and pack
+//!   table, the pack record, `ref`, `located-ref` and `manifest-ref`), the keys of an epoch and
+//!   the cross-checks of FS-58 that find a blob through them;
+//! - [`tree`]: the one deterministic tree those tables share, written level by level with at
+//!   most 4,096 entries a node and read with every check of FS-72.
 //!
 //! Plaintext, compressed chunks and inner plaintexts live only in fixed-size
 //! [`SecretBuf`](crypthix_crypto::secure_mem::SecretBuf)s, wiped on free; a `Vec` holds only
