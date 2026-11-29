@@ -6,9 +6,9 @@ use crypthix_types::format_error::FormatError;
 use crypthix_types::id::PackId;
 
 use crate::blob::MetaKind;
-use crate::error::ReadError;
+use crate::error::{ReadError, WriteError};
 use crate::table::{EpochKeyring, LocatedRef, LocatedSource, PackReader, PackRecord, ShardSource};
-use crate::tree::{NodeSource, TreeReader, TreeRoot};
+use crate::tree::{NodeSource, TreeReader, TreeRoot, TreeWriter};
 
 /// The records of the pack table, read whole and checked: in `pack_seq` order (the tree's key
 /// order), with every `pack_id` once (FS-58). The table is read whole because a pack is found
@@ -50,17 +50,11 @@ impl PackTable {
             located.sealed(reference)
         };
         let mut reader = TreeReader::<PackRecord, LocatedRef, _>::new(root, keys, source)?;
-        let mut records: Vec<PackRecord> = Vec::new();
-        let mut by_id: HashMap<PackId, usize> = HashMap::new();
-        for record in reader.iter() {
-            let record = record?;
-            if by_id.insert(record.pack_id, records.len()).is_some() {
-                return Err(FormatError::Binding.into());
-            }
-            records.push(record);
-        }
+        let records = reader
+            .iter()
+            .collect::<Result<Vec<PackRecord>, ReadError>>()?;
         drop(reader);
-        let table = Self { records, by_id };
+        let table = Self::from_records(records)?;
         for record in inline.values() {
             if table
                 .record(&record.pack_id)
@@ -70,6 +64,43 @@ impl PackTable {
             }
         }
         Ok(table)
+    }
+
+    /// A table of `records`, which must be in strictly increasing `pack_seq` order with every
+    /// `pack_id` once: what a writer holds in memory before it writes the tree, and what
+    /// [`load`](Self::load) returns.
+    ///
+    /// # Errors
+    ///
+    /// `Merkle` if `pack_seq` does not strictly increase, `Binding` if a `pack_id` repeats.
+    pub fn from_records(records: Vec<PackRecord>) -> Result<Self, FormatError> {
+        let mut by_id: HashMap<PackId, usize> = HashMap::with_capacity(records.len());
+        for (index, record) in records.iter().enumerate() {
+            if index > 0 && records[index - 1].pack_seq >= record.pack_seq {
+                return Err(FormatError::Merkle);
+            }
+            if by_id.insert(record.pack_id, index).is_some() {
+                return Err(FormatError::Binding);
+            }
+        }
+        Ok(Self { records, by_id })
+    }
+
+    /// Writes the table as a tree whose nodes `place` stores (see [`TreeWriter`]): each node
+    /// needs its pack before its parent can name it, so the references are located refs.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`TreeWriter`] and of `place`.
+    pub fn write<P>(&self, place: P) -> Result<TreeRoot<LocatedRef>, WriteError>
+    where
+        P: FnMut(u8, &[u8]) -> Result<LocatedRef, WriteError>,
+    {
+        let mut writer = TreeWriter::new(place);
+        for record in &self.records {
+            writer.push(record.clone())?;
+        }
+        writer.finish()
     }
 
     /// The record of `pack_id`.
@@ -114,7 +145,7 @@ mod tests {
     use super::*;
     use crate::blob::{MetaContext, MetaKey, MetaKind};
     use crate::table::epoch_keys_tests::{kek, vault};
-    use crate::table::test_support::{Shards, epoch, located_tree, pack_id, record};
+    use crate::table::test_support::{Shards, epoch, located, located_tree, pack_id, record};
     use crate::tree::test_support::ring;
 
     fn pack_table_key() -> MetaKey {
@@ -145,6 +176,35 @@ mod tests {
             empty.check_inline(&records[0]),
             Err(FormatError::MissingKey)
         );
+    }
+
+    #[test]
+    fn a_table_made_of_records_checks_order_and_ids_and_writes_a_tree() {
+        let records: Vec<PackRecord> = (1..=4).map(|n| record(n, u64::from(n))).collect();
+        let table = PackTable::from_records(records.clone()).expect("valid");
+        assert_eq!(table.len(), 4);
+        assert_eq!(table.record(&pack_id(3)), Some(&records[2]));
+        let merkle = Err(FormatError::Merkle);
+        let mut again = records.clone();
+        again[3].pack_seq = 3;
+        assert_eq!(PackTable::from_records(again).map(|_| ()), merkle);
+        let mut backwards = records.clone();
+        backwards.reverse();
+        assert_eq!(PackTable::from_records(backwards).map(|_| ()), merkle);
+        let mut same_id = records.clone();
+        same_id[3] = record(1, 4);
+        assert_eq!(
+            PackTable::from_records(same_id).map(|_| ()),
+            Err(FormatError::Binding)
+        );
+        let mut placed = 0;
+        let root = table
+            .write(|_: u8, _: &[u8]| {
+                placed += 1;
+                Ok(located(u8::try_from(placed).expect("small")))
+            })
+            .expect("writes");
+        assert_eq!((root.count, root.level, placed), (4, 0, 1));
     }
 
     #[test]
