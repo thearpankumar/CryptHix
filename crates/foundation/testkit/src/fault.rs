@@ -21,4 +21,29 @@ pub enum Fault {
     /// If operation `n` is an uncached read, one bit of its result is flipped: corruption on
     /// the way to the disk that the read-back check must catch (FS-88, M-45).
     CorruptUncachedReadAt(u64),
+    /// Read number `n` (the first call of `get` is 0, counting reads only, so a lie keeps its
+    /// place when a commit gets more or fewer writes) tells a [`ReadLie`] instead of the truth:
+    /// a store that returns the wrong answer, for the read-back and the reader to catch.
+    ReadLieAt(u64, ReadLie),
+}
+
+/// What a read gets wrong: the answers of a backend that is not trusted, whole operations as
+/// the [`Backend`](crypthix_types::backend::Backend) contract has them.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadLie {
+    /// One bit in the middle of the file is flipped.
+    Flip,
+    /// Only the first half arrives (a short read).
+    Short,
+    /// Nothing arrives (an empty file).
+    Empty,
+    /// The file is reported missing.
+    Missing,
+    /// The read fails with [`BackendError::Unavailable`].
+    Fail,
+    /// The bytes of another stored shard are served (a stale or misplaced file).
+    Stale,
+    /// The answer of the read before is served again (a reordered or replayed answer).
+    Replay,
 }

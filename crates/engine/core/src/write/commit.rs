@@ -8,15 +8,17 @@ use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::sign::SigningKey;
 use crypthix_types::backend::{Backend, BackendError, ByteRange, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, Epoch};
+use crypthix_types::id::{DeviceId, Epoch, KeyringGen};
 use crypthix_types::registry::Features;
 use crypthix_types::store_key::StoreKey;
 
-use crate::blob::{MetaKind, ObjectClass, seal_meta_blob};
+use crate::blob::{MetaKey, MetaKind, ObjectClass, seal_meta_blob};
 use crate::chunk::GearTable;
 use crate::compress::Compressor;
 use crate::error::{ReadError, WriteError};
-use crate::index::{EntryKind, IndexChanges, IndexEntry, IndexPath, SymlinkTarget};
+use crate::index::{
+    BuildCheck, EntryKind, FileEntry, IndexChanges, IndexEntry, IndexPath, IndexRoot, SymlinkTarget,
+};
 use crate::manifest::ManifestSigner;
 use crate::pack::{LocKey, PackKind};
 use crate::read::{TreeRoots, VaultReader};
@@ -25,7 +27,7 @@ use crate::root::{
     SealedRoot, SupersededShareSet, seal_root,
 };
 use crate::table::{
-    BlobRef, KeyEntry, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable,
+    BlobRef, EpochKeyring, KeyEntry, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable,
 };
 use crate::tree::{RebuildError, TreeRoot, TreeWriter};
 use crate::write::data_packs::DataPacks;
@@ -46,11 +48,13 @@ impl From<RebuildError> for WriteError {
 /// One change to the vault, applied in order. A path's parents are made as directories when
 /// they are missing, and a change that would leave an entry without a directory above it, a file
 /// with entries below it or a directory removed with entries still below it is refused with
-/// `Path` (FS-96, F-015); nothing is stored for the commit then.
+/// `Path` (FS-96, F-015), as the change is applied and before any shard is written for it.
 #[non_exhaustive]
 pub enum Change<'a> {
     /// A file: a new object, or the next version of the file already at the path (of the same
-    /// class), read from `source` as a stream.
+    /// class), read from `source` as a stream. A path put more than once in one commit is one
+    /// new object with the content of the last put: a version made in the same commit is not
+    /// continued (FS-96 rule 7).
     PutFile {
         /// Where the file goes.
         path: IndexPath,
@@ -89,7 +93,7 @@ pub struct RootExtras {
     /// The epoch set.
     pub epochs: Vec<EpochEntry>,
     /// The keyring generation.
-    pub keyring_gen: crypthix_types::id::KeyringGen,
+    pub keyring_gen: KeyringGen,
     /// The garbage-collection candidates (FS-91), which this crate neither reads nor changes.
     pub gc_candidates: Option<TreeRoot<BlobRef>>,
     /// The device names.
@@ -160,7 +164,7 @@ const ROOT_FILE_LIMIT: u64 = (1 << 20) + 1;
 /// Writes commits to a backend.
 pub struct Writer<'a> {
     backend: &'a dyn Backend,
-    ring: &'a crate::table::EpochKeyring,
+    ring: &'a EpochKeyring,
     gear: &'a GearTable,
     limits: WriterLimits,
 }
@@ -171,7 +175,7 @@ impl<'a> Writer<'a> {
     #[must_use]
     pub const fn new(
         backend: &'a dyn Backend,
-        ring: &'a crate::table::EpochKeyring,
+        ring: &'a EpochKeyring,
         gear: &'a GearTable,
         limits: WriterLimits,
     ) -> Self {
@@ -207,10 +211,10 @@ impl<'a> Writer<'a> {
     /// written, the read code's error for a file that fails a check, `Backend` for a failed
     /// operation, `Path` for a change that breaks FS-96 or FS-71, `Limit` for an object whose
     /// manifest would pass one pack.
-    pub fn commit(
+    pub fn commit<'c>(
         &self,
         base: Base<'_>,
-        changes: Vec<Change<'_>>,
+        changes: impl IntoIterator<Item = Change<'c>>,
         params: &CommitParams<'_>,
     ) -> Result<CommitOutcome, WriteError> {
         if !self.limits.is_valid() {
@@ -253,7 +257,7 @@ impl<'a> Writer<'a> {
                 locations: BTreeMap::new(),
                 next_seq,
             },
-            data: DataPacks::new(self.limits)?,
+            data: DataPacks::new(self.limits),
             meta: MetaPacks::new(self.limits, self.ring, epoch, verifying, params.device_id),
             key_entries: BTreeMap::new(),
             compressor: Compressor::new()?,
@@ -268,6 +272,15 @@ impl<'a> Writer<'a> {
             created_at: params.now,
             limits: self.limits,
             base: base_reader.as_ref(),
+            // FS-91: a blob whose pack is a garbage-collection candidate may only be reused by a
+            // commit that first removes the candidate, which this crate does not do yet (the
+            // local storage item adds the sweep). Until then, no chunk is reused from an earlier
+            // version while the root names any candidate.
+            reuse_previous: params
+                .extras
+                .gc_candidates
+                .as_ref()
+                .is_none_or(|candidates| candidates.count == 0),
         };
         // 1. chunk, compress, pad, seal, pack; data packs written and read back.
         let mut overlay = Overlay::new(base_reader.as_ref());
@@ -335,7 +348,7 @@ impl<'a> Writer<'a> {
         state: &mut State<'_>,
         overlay: &Overlay<'_>,
         epoch: Epoch,
-    ) -> Result<crate::index::IndexRoot, WriteError> {
+    ) -> Result<IndexRoot, WriteError> {
         let key = self.ring.get(epoch)?.meta_key(MetaKind::Index)?;
         let State { out, meta, .. } = state;
         let place = |_level: u8, cbor: &[u8]| {
@@ -351,7 +364,7 @@ impl<'a> Writer<'a> {
             }
             return Ok(base.rebuild_index(changes, place)?);
         }
-        let mut check = crate::index::BuildCheck::default();
+        let mut check = BuildCheck::default();
         let mut writer = TreeWriter::new(place);
         for entry in overlay.changes.values().flatten() {
             check.check(entry)?;
@@ -399,7 +412,7 @@ impl<'a> Writer<'a> {
             let reference = BlobRef::to_sealed(blob_id, sealed.sealed(), Some(epoch));
             let length = sealed.sealed().len() as u64;
             let plain_hash = hash::hash(HashLabel::Blob, cbor);
-            let blobs = vec![(LocKey::meta(kind.code(), &blob_id)?, sealed.into_sealed())];
+            let blobs = [(LocKey::meta(kind.code(), &blob_id)?, sealed.sealed())];
             ctx.store
                 .write_pack(PackKind::Meta, &blobs, out, |_, read| {
                     let opened = crate::blob::open_meta_blob(key, &blob_id, read)?;
@@ -455,16 +468,14 @@ impl<'a> Writer<'a> {
     fn verify_new_roots(
         &self,
         roots: &TreeRoots,
-        written: &[crate::index::FileEntry],
+        written: &[FileEntry],
         signers: &[ManifestSigner<'_>],
     ) -> Result<(), WriteError> {
-        let reader = VaultReader::open(
-            self.backend,
-            self.ring,
-            roots.clone(),
-            ReadMode::Uncached,
-            None,
-        )?;
+        // Every pack is fetched from the backend uncached at its first read here; the cache is
+        // made for this check alone, so a pack that holds many nodes is fetched once and nothing
+        // from an earlier read or another commit can answer it (FS-88).
+        let cache = PackCache::default();
+        let reader = VaultReader::open_for_commit(self.backend, self.ring, roots.clone(), &cache)?;
         reader.verify_trees()?;
         for file in written {
             let mut read = reader.open_file(file, signers)?;
@@ -508,7 +519,7 @@ fn place_blob(
     out: &mut Outputs,
     meta: &mut MetaPacks<'_>,
     kind: MetaKind,
-    key: &crate::blob::MetaKey,
+    key: &MetaKey,
     epoch: Epoch,
     cbor: &[u8],
 ) -> Result<BlobRef, WriteError> {
@@ -576,6 +587,20 @@ impl<'r> Overlay<'r> {
         Ok(())
     }
 
+    /// Whether any entry lies below `dir` as the changes leave them.
+    fn has_below(&self, dir: &[u8]) -> Result<bool, ReadError> {
+        Ok(!self.below(dir)?.is_empty())
+    }
+
+    /// A file, link or removed entry may not have entries below it (FS-96): `Path`, before
+    /// anything is written for the change.
+    fn check_nothing_below(&self, path: &[u8]) -> Result<(), WriteError> {
+        if self.has_below(path)? {
+            return Err(FormatError::Path.into());
+        }
+        Ok(())
+    }
+
     /// The entries below `dir` as the changes leave them.
     fn below(&self, dir: &[u8]) -> Result<Vec<IndexEntry>, ReadError> {
         let mut found: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
@@ -603,7 +628,7 @@ fn apply(
     ctx: &Ctx<'_>,
     state: &mut State<'_>,
     overlay: &mut Overlay<'_>,
-    written: &mut Vec<crate::index::FileEntry>,
+    written: &mut Vec<FileEntry>,
     change: Change<'_>,
 ) -> Result<(), WriteError> {
     match change {
@@ -613,10 +638,29 @@ fn apply(
             mut source,
         } => {
             overlay.ensure_parents(path.as_bytes())?;
-            let existing = match overlay.get(path.as_bytes())?.as_ref().map(IndexEntry::kind) {
-                Some(EntryKind::File(file)) if file.class == class => Some(*file),
+            overlay.check_nothing_below(path.as_bytes())?;
+            let current = match overlay.get(path.as_bytes())?.as_ref().map(IndexEntry::kind) {
+                Some(EntryKind::File(file)) => Some(*file),
                 _ => None,
             };
+            // A version of this commit is never continued: the path then holds a new object,
+            // and the one this commit made before is dropped (its key, and its check at the end;
+            // the blobs it stored stay in their packs, unreferenced).
+            let made_here = current.filter(|file| {
+                written.iter().any(|done| {
+                    (done.object_id, done.object_version) == (file.object_id, file.object_version)
+                })
+            });
+            if let Some(file) = made_here {
+                state.key_entries.remove(&KeyEntry::key_of(
+                    &file.object_id,
+                    &file.manifest_ref.dek_id,
+                ));
+                written.retain(|done| {
+                    (done.object_id, done.object_version) != (file.object_id, file.object_version)
+                });
+            }
+            let existing = current.filter(|file| made_here.is_none() && file.class == class);
             let (file, key_entry) = put_object(ctx, state, existing.as_ref(), class, &mut source)?;
             if let Some(entry) = key_entry {
                 state.key_entries.insert(
@@ -637,9 +681,13 @@ fn apply(
         }
         Change::PutSymlink { path, target } => {
             overlay.ensure_parents(path.as_bytes())?;
+            overlay.check_nothing_below(path.as_bytes())?;
             overlay.put(IndexEntry::symlink(path, target));
         }
-        Change::Remove(path) => overlay.remove(path.as_bytes()),
+        Change::Remove(path) => {
+            overlay.check_nothing_below(path.as_bytes())?;
+            overlay.remove(path.as_bytes());
+        }
         Change::RemoveTree(path) => {
             for entry in overlay.below(path.as_bytes())? {
                 overlay.remove(entry.path().as_bytes());

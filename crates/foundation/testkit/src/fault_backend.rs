@@ -8,7 +8,7 @@ use crypthix_types::backend::{Backend, BackendError, ByteRange, Capabilities, De
 use crypthix_types::backend::{ListEntry, ObjectMeta, PutMode, PutOutcome, ReadMode};
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 
-use crate::fault::Fault;
+use crate::fault::{Fault, ReadLie};
 use crate::op::{Op, OpKind};
 
 /// Wraps a backend, records every operation and injects one [`Fault`].
@@ -36,6 +36,16 @@ pub struct FaultBackend<B> {
     log: Mutex<Vec<Op>>,
     /// Whether the fault changed the outcome of an operation.
     applied: AtomicBool,
+    reads: Mutex<Reads>,
+}
+
+/// What [`Fault::ReadLieAt`] needs to know about the reads so far.
+#[derive(Debug, Default)]
+struct Reads {
+    /// Calls of `get` so far.
+    count: u64,
+    /// The previous read's honest answer.
+    last: Option<Vec<u8>>,
 }
 
 /// What to do with the operation that is about to run.
@@ -55,6 +65,7 @@ impl<B: Backend> FaultBackend<B> {
             fault,
             log: Mutex::new(Vec::new()),
             applied: AtomicBool::new(false),
+            reads: Mutex::new(Reads::default()),
         }
     }
 
@@ -84,10 +95,28 @@ impl<B: Backend> FaultBackend<B> {
         matches!(self.fault, Fault::CrashAfter(n) if self.ops() > n)
     }
 
+    /// The wrapped backend, to look at what it holds while the wrapper is still in use.
+    #[must_use]
+    pub const fn inner(&self) -> &B {
+        &self.inner
+    }
+
+    /// The number of times `get` was called.
+    #[must_use]
+    pub fn reads(&self) -> u64 {
+        self.read_state().count
+    }
+
     /// The wrapped backend, holding exactly the writes that completed.
     #[must_use]
     pub fn into_inner(self) -> B {
         self.inner
+    }
+
+    fn read_state(&self) -> MutexGuard<'_, Reads> {
+        self.reads
+            .lock()
+            .expect("a test thread panicked while holding the read state")
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Op>> {
@@ -97,12 +126,13 @@ impl<B: Backend> FaultBackend<B> {
     }
 
     /// Records the operation and decides its fate.
-    fn begin(&self, kind: OpKind, key: Option<&StoreKey>) -> Step {
+    fn begin(&self, kind: OpKind, key: Option<&StoreKey>, len: Option<u64>) -> Step {
         let mut log = self.lock();
         let index = u64::try_from(log.len()).unwrap_or(u64::MAX);
         log.push(Op {
             kind,
             key: key.copied(),
+            len,
         });
         match self.fault {
             Fault::CrashAfter(n) if index >= n => Step::Fail(BackendError::Unavailable),
@@ -118,9 +148,10 @@ impl<B: Backend> FaultBackend<B> {
         &self,
         kind: OpKind,
         key: Option<&StoreKey>,
+        len: Option<u64>,
         op: impl FnOnce() -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        match self.begin(kind, key) {
+        match self.begin(kind, key, len) {
             // Corruption applies to uncached reads only; see `get`.
             Step::Run | Step::Corrupt => op(),
             Step::Fail(error) => self.fail(error),
@@ -129,6 +160,70 @@ impl<B: Backend> FaultBackend<B> {
                 self.fail(BackendError::Unavailable)
             }
         }
+    }
+
+    /// Counts a read and, if it is the one a [`Fault::ReadLieAt`] names, tells its lie.
+    fn lie(
+        &self,
+        key: &StoreKey,
+        honest: Result<Vec<u8>, BackendError>,
+    ) -> Result<Vec<u8>, BackendError> {
+        let mut reads = self.read_state();
+        let index = reads.count;
+        reads.count += 1;
+        let previous = reads.last.take();
+        reads.last = honest.as_ref().ok().cloned();
+        drop(reads);
+        let Fault::ReadLieAt(at, lie) = self.fault else {
+            return honest;
+        };
+        if index != at {
+            return honest;
+        }
+        let mut bytes = honest?;
+        self.applied.store(true, Ordering::Relaxed);
+        match lie {
+            ReadLie::Flip => {
+                let middle = bytes.len() / 2;
+                if let Some(byte) = bytes.get_mut(middle) {
+                    *byte ^= 1;
+                }
+                Ok(bytes)
+            }
+            ReadLie::Short => {
+                bytes.truncate(bytes.len() / 2);
+                Ok(bytes)
+            }
+            ReadLie::Empty => Ok(Vec::new()),
+            ReadLie::Missing => Err(BackendError::NotFound),
+            ReadLie::Fail => Err(BackendError::Unavailable),
+            ReadLie::Stale => Ok(self
+                .other_shard(key, &bytes)
+                .unwrap_or_else(|| bytes.iter().map(|b| !b).collect())),
+            ReadLie::Replay => Ok(previous
+                .filter(|old| *old != bytes)
+                .unwrap_or_else(|| bytes.iter().map(|b| !b).collect())),
+        }
+    }
+
+    /// The bytes of a stored shard other than `key` and different from `not`, if there is one.
+    fn other_shard(&self, key: &StoreKey, not: &[u8]) -> Option<Vec<u8>> {
+        let mut others = Vec::new();
+        self.inner
+            .list(StorePrefix::Shards, &mut |entry| {
+                if let ListEntry::File { key: other, .. } = entry
+                    && other != *key
+                {
+                    others.push(other);
+                }
+                ControlFlow::Continue(())
+            })
+            .ok()?;
+        others.into_iter().find_map(|other| {
+            let range = ByteRange::prefix(other.max_file_len());
+            let bytes = self.inner.get(&other, range, ReadMode::Uncached).ok()?;
+            (bytes != not).then_some(bytes)
+        })
     }
 
     fn fail<T>(&self, error: BackendError) -> Result<T, BackendError> {
@@ -148,8 +243,8 @@ impl<B: Backend> Backend for FaultBackend<B> {
         range: ByteRange,
         read: ReadMode,
     ) -> Result<Vec<u8>, BackendError> {
-        match self.begin(OpKind::Get, Some(key)) {
-            Step::Run => self.inner.get(key, range, read),
+        match self.begin(OpKind::Get, Some(key), None) {
+            Step::Run => self.lie(key, self.inner.get(key, range, read)),
             Step::Fail(error) => self.fail(error),
             Step::LoseReply => {
                 let _ = self.inner.get(key, range, read)?;
@@ -169,11 +264,14 @@ impl<B: Backend> Backend for FaultBackend<B> {
     }
 
     fn stat(&self, key: &StoreKey) -> Result<Option<ObjectMeta>, BackendError> {
-        self.run(OpKind::Stat, Some(key), || self.inner.stat(key))
+        self.run(OpKind::Stat, Some(key), None, || self.inner.stat(key))
     }
 
     fn put(&self, key: &StoreKey, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, BackendError> {
-        self.run(OpKind::Put, Some(key), || self.inner.put(key, bytes, mode))
+        let len = u64::try_from(bytes.len()).ok();
+        self.run(OpKind::Put, Some(key), len, || {
+            self.inner.put(key, bytes, mode)
+        })
     }
 
     fn list(
@@ -181,19 +279,20 @@ impl<B: Backend> Backend for FaultBackend<B> {
         prefix: StorePrefix,
         visit: &mut dyn FnMut(ListEntry) -> ControlFlow<()>,
     ) -> Result<(), BackendError> {
-        self.run(OpKind::List(prefix), None, || {
+        self.run(OpKind::List(prefix), None, None, || {
             self.inner.list(prefix, visit)
         })
     }
 
     fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
-        self.run(OpKind::Delete, Some(key), || self.inner.delete(key))
+        self.run(OpKind::Delete, Some(key), None, || self.inner.delete(key))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault::ReadLie;
     use crate::memory_backend::MemoryBackend;
     use crypthix_types::id::RootSeq;
 
@@ -275,6 +374,48 @@ mod tests {
     }
 
     #[test]
+    fn a_read_lie_hits_only_the_read_it_names() {
+        let inner = MemoryBackend::new();
+        for n in 1..=2 {
+            assert_eq!(
+                inner.put(
+                    &root(n),
+                    &[u8::try_from(n).expect("small"); 4],
+                    PutMode::IfAbsent
+                ),
+                Ok(PutOutcome::Created)
+            );
+        }
+        let get = |backend: &FaultBackend<MemoryBackend>, n: u64| {
+            backend.get(&root(n), whole(&root(n)), ReadMode::Uncached)
+        };
+        let lie = |lie| FaultBackend::new(inner.clone(), Fault::ReadLieAt(1, lie));
+        // Writes do not count: only reads.
+        let backend = lie(ReadLie::Flip);
+        assert_eq!(get(&backend, 1), Ok(vec![1; 4]));
+        assert_eq!(
+            backend.put(&root(3), b"x", PutMode::IfAbsent),
+            Ok(PutOutcome::Created)
+        );
+        assert_eq!(get(&backend, 2), Ok(vec![2, 2, 3, 2]));
+        assert_eq!(get(&backend, 2), Ok(vec![2; 4]), "once");
+        assert!(backend.applied());
+        assert_eq!(backend.reads(), 3);
+        let at = |lie| {
+            let backend = FaultBackend::new(inner.clone(), Fault::ReadLieAt(1, lie));
+            let _first = get(&backend, 1);
+            get(&backend, 2)
+        };
+        assert_eq!(at(ReadLie::Short), Ok(vec![2; 2]));
+        assert_eq!(at(ReadLie::Empty), Ok(Vec::new()));
+        assert_eq!(at(ReadLie::Missing), Err(BackendError::NotFound));
+        assert_eq!(at(ReadLie::Fail), Err(BackendError::Unavailable));
+        assert_eq!(at(ReadLie::Replay), Ok(vec![1; 4]), "the answer before");
+        // A stale answer is another stored shard; with none, the bytes are inverted.
+        assert_eq!(at(ReadLie::Stale), Ok(vec![!2; 4]));
+    }
+
+    #[test]
     fn records_every_operation() {
         let backend = FaultBackend::new(MemoryBackend::new(), Fault::None);
         let _ = backend.capabilities();
@@ -286,15 +427,18 @@ mod tests {
             [
                 Op {
                     kind: OpKind::Stat,
-                    key: Some(root(1))
+                    key: Some(root(1)),
+                    len: None
                 },
                 Op {
                     kind: OpKind::List(StorePrefix::Roots),
-                    key: None
+                    key: None,
+                    len: None
                 },
                 Op {
                     kind: OpKind::Delete,
-                    key: Some(root(2))
+                    key: Some(root(2)),
+                    len: None
                 },
             ]
         );

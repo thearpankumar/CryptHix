@@ -198,7 +198,6 @@ mod tests {
     /// takes from `zstd-sys`'s own report (`DEP_ZSTD_INCLUDE`).
     const HEADER: &str = include_str!(env!("CRYPTHIX_ZSTD_HEADER"));
 
-    /// The declarations above are what the vendored header of libzstd 1.5.7 says, line for line.
     /// `Owned::new` refuses every version but the pinned one before it makes a context (F-021):
     /// the seam takes the linked version, nothing is allocated for another one, and the pinned
     /// one still works.
@@ -233,6 +232,7 @@ mod tests {
         assert!(made.is_ok());
     }
 
+    /// The declarations above are what the vendored header of libzstd 1.5.7 says, line for line.
     #[test]
     fn the_declarations_are_the_ones_of_the_vendored_header() {
         for line in [

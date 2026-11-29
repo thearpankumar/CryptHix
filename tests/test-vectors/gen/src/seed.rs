@@ -462,6 +462,11 @@ fn vault_read_seeds() -> Vec<Seed> {
     scripts.push(("delete-shard-0".to_owned(), vec![0xc0, 0, 0, 0]));
     scripts.push(("two-edits".to_owned(), vec![0, 0, 9, 3, 1, 1, 200, 7]));
     scripts.push(("flip-at-start".to_owned(), vec![0, 0, 0, 255]));
+    // A shard emptied and then flipped: the flip has no byte to change.
+    scripts.push((
+        "emptied-then-flipped".to_owned(),
+        vec![0xc0, 0, 0, 1, 0x00, 0, 0, 1],
+    ));
     scripts
         .into_iter()
         .map(|(name, bytes)| Seed {

@@ -62,7 +62,7 @@ const MIN_SEEDS: [(&str, usize); 24] = [
     ("root_open", 85),
     // Edit scripts of a stored vault: one edit of each kind, edits of every shard, and the
     // untouched store.
-    ("vault_read", 12),
+    ("vault_read", 14),
 ];
 
 #[test]

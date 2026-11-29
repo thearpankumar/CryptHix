@@ -207,13 +207,16 @@
 //! let EntryKind::File(file_entry) = entry.kind() else { panic!("a file") };
 //! let verifying = signer.verifying_key();
 //! let mut read = reader.open_file(file_entry, &[ManifestSigner::from_verified(&verifying, device_id)])?;
-//! let mut contents = Vec::new();
+//! // Each chunk is compared with the source where it lies and dropped (wiped), so no plaintext
+//! // is gathered in a growing `Vec`; a caller that keeps the plaintext holds it in a `SecretBuf`.
+//! let mut at = 0;
 //! while let Some(chunk) = read.next_chunk()? {
-//!     contents.extend_from_slice(chunk.as_slice());
+//!     assert_eq!(chunk.as_slice(), &file[at..at + chunk.len()]);
+//!     at += chunk.len();
 //! }
 //! let complete = read.finish()?;
 //! assert_eq!(complete.plaintext_len, file.len() as u64);
-//! assert_eq!(contents, file);
+//! assert_eq!(at, file.len());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 

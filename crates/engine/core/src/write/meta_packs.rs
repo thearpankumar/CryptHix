@@ -4,7 +4,7 @@ use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::sign::VerifyingKey;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{BlobId, DeviceId};
+use crypthix_types::id::{BlobId, DeviceId, Epoch};
 
 use crate::blob::{MetaKind, open_meta_blob};
 use crate::error::WriteError;
@@ -44,7 +44,7 @@ pub(crate) struct MetaPacks<'w> {
     pending_bytes: usize,
     held_total: usize,
     ring: &'w EpochKeyring,
-    epoch: crypthix_types::id::Epoch,
+    epoch: Epoch,
     author: VerifyingKey,
     device_id: DeviceId,
     deferred: bool,
@@ -54,7 +54,7 @@ impl<'w> MetaPacks<'w> {
     pub(crate) const fn new(
         limits: WriterLimits,
         ring: &'w EpochKeyring,
-        epoch: crypthix_types::id::Epoch,
+        epoch: Epoch,
         author: VerifyingKey,
         device_id: DeviceId,
     ) -> Self {
@@ -132,9 +132,9 @@ impl<'w> MetaPacks<'w> {
         }
         let batch: Vec<Pending> = self.pending.drain(..take.max(1)).collect();
         self.pending_bytes = self.pending.iter().map(|p| p.sealed.len()).sum();
-        let blobs: Vec<(LocKey, Vec<u8>)> = batch
+        let blobs: Vec<(LocKey, &[u8])> = batch
             .iter()
-            .map(|p| (p.loc_key.clone(), p.sealed.clone()))
+            .map(|p| (p.loc_key.clone(), p.sealed.as_slice()))
             .collect();
         let (ring, epoch) = (self.ring, self.epoch);
         let signer = ManifestSigner::from_verified(&self.author, self.device_id);

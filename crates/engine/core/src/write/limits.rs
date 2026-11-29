@@ -2,6 +2,21 @@
 
 use crate::limits::{MAX_SIZE_CLASS, MIN_SIZE_CLASS};
 
+/// The longest body of a manifest envelope: the largest sealed manifest less the seal's 72 bytes
+/// and the envelope's 106 (16,772,938, format spec 2.2).
+const MANIFEST_BODY_MAX: usize =
+    crate::manifest::MAX_MANIFEST_LEN - crypthix_crypto::cx_aead::OVERHEAD - 106;
+
+/// The bytes of a manifest's CBOR other than its chunk list, at their smallest (version 1,
+/// sequence numbers and times of one byte): a test measures it.
+const MANIFEST_FIXED_MIN: usize = 156;
+
+/// The chunk list of the largest manifest, at its loosest: the body less the smallest fixed part
+/// and the five-byte head of an array of 65,536 or more items. It never refuses a list that
+/// fits, so a writer stops only past the point where the exact check of `seal_manifest` would
+/// refuse too, and an object of 212,313 chunks of 79 bytes passes (format spec 2.2, F-010).
+pub(crate) const MANIFEST_CHUNK_LIST_BUDGET: usize = MANIFEST_BODY_MAX - MANIFEST_FIXED_MIN - 5;
+
 /// What a writer holds in memory, by counted bytes, so that memory follows the size of a chunk
 /// and of a pack and never the size of a file. A manifest and the changed tree nodes are the only
 /// things that grow with the content, and the manifests of one commit are bounded here too.
@@ -29,15 +44,15 @@ pub struct WriterLimits {
 }
 
 impl WriterLimits {
-    /// The defaults: 4 MiB packs, 8 MiB of plaintext held, 64 objects a pack, 128 MiB of
+    /// The defaults: 4 MiB packs, 4 MiB of plaintext held (one pack's worth, mapped at the first chunk), 64 objects a pack, 128 MiB of
     /// manifests and nodes.
     pub const DEFAULT: Self = Self {
         data_pack_class: 22,
         meta_pack_class: 22,
-        held_plaintext: 8 * 1024 * 1024,
+        held_plaintext: 4 * 1024 * 1024,
         objects_per_pack: 64,
         pending_meta_bytes: 128 * 1024 * 1024,
-        manifest_budget: crate::manifest::MAX_MANIFEST_LEN - 1024,
+        manifest_budget: MANIFEST_CHUNK_LIST_BUDGET,
     };
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.
@@ -77,6 +92,39 @@ pub(crate) fn fits(class: u8, count: usize, bytes: usize, blob_len: usize) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_manifest_budget_is_exact_for_the_largest_object() {
+        use crypthix_crypto::hash::Hash32;
+        use crypthix_types::id::{DekId, DeviceId, ObjectId, VaultId};
+
+        use crate::blob::ObjectClass;
+        use crate::manifest::Manifest;
+
+        let id = |n: u8| [n; 16];
+        let smallest = Manifest {
+            vault_id: VaultId::try_from_bytes(id(1)).expect("non-zero"),
+            object_id: ObjectId::try_from_bytes(id(2)).expect("non-zero"),
+            object_version: 1,
+            prev_manifest_hash: None,
+            class: ObjectClass::Ordinary,
+            dek_id: DekId::try_from_bytes(id(3)).expect("non-zero"),
+            plaintext_len: 0,
+            plaintext_mac: Hash32::try_from_bytes([4; 32]).expect("non-zero"),
+            chunks: Vec::new(),
+            author_device_id: DeviceId::try_from_bytes(id(5)).expect("non-zero"),
+            created_at: 0,
+        };
+        // The array head of no chunks is one byte.
+        let fixed = smallest.encode().expect("encodes").len() - 1;
+        assert_eq!(MANIFEST_FIXED_MIN, fixed, "the smallest fixed part");
+        let budget = WriterLimits::DEFAULT.manifest_budget;
+        // 212,313 chunk references of 79 bytes (a chunk of 64 KiB or more) pass, one more does
+        // not; the object is refused after the first chunk past the cap.
+        assert!(212_313 * 79 <= budget, "212,313 chunks pass");
+        assert!(212_314 * 79 > budget, "212,314 chunks do not");
+        assert_eq!(MANIFEST_BODY_MAX, 16_772_938);
+    }
 
     #[test]
     fn defaults_are_valid_and_each_bound_is_checked() {

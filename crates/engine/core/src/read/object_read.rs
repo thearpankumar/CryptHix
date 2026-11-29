@@ -4,11 +4,11 @@ use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::mac::Mac;
 use crypthix_types::format_error::FormatError;
 
-use crate::blob::{ChunkEntry, ChunkKeys, MetaKind, ObjectOpener, OpenedChunk};
+use crate::blob::{BlobContext, ChunkEntry, ChunkKeys, MetaKind, ObjectOpener, OpenedChunk};
 use crate::compress::Decompressor;
 use crate::error::ReadError;
 use crate::index::FileEntry;
-use crate::manifest::{Manifest, ManifestKeys, ManifestSigner, open_manifest};
+use crate::manifest::{Manifest, ManifestChunk, ManifestKeys, ManifestSigner, open_manifest};
 use crate::pack::LocKey;
 use crate::read::{MANIFEST_LOC_KIND, VaultReader, check_chunk_lengths};
 use crate::table::{
@@ -16,6 +16,7 @@ use crate::table::{
 };
 use crate::tree::TreeReader;
 use crypthix_crypto::label::HashLabel;
+use crypthix_types::id::BlobId;
 
 type Locations<'a> =
     TreeReader<'a, LocationEntry, LocatedRef, LocatedSource<'a, 'a, BackendShards<'a>>>;
@@ -60,6 +61,7 @@ impl std::fmt::Debug for ChunkPlaintext {
 
 /// What a finished read proves: every chunk of the version was read in order, each authentic,
 /// and the plaintext of all of them has the manifest's `plaintext_mac` (FS-69).
+#[non_exhaustive]
 #[must_use]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReadComplete {
@@ -94,7 +96,7 @@ impl<'a> ObjectRead<'a> {
         signers: &[ManifestSigner<'_>],
     ) -> Result<Self, ReadError> {
         let dek = reader.dek(&file.object_id, &file.manifest_ref.dek_id)?;
-        let context = crate::blob::BlobContext::new(
+        let context = BlobContext::new(
             *reader.ring.vault_id(),
             file.object_id,
             file.manifest_ref.dek_id,
@@ -177,10 +179,7 @@ impl<'a> ObjectRead<'a> {
         }
     }
 
-    fn read_chunk(
-        &mut self,
-        chunk: &crate::manifest::ManifestChunk,
-    ) -> Result<OpenedChunk, ReadError> {
+    fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<OpenedChunk, ReadError> {
         let loc_key = LocKey::data(&self.manifest.object_id, &chunk.blob_id);
         let sealed = IndirectSource::new(
             self.reader.packs(),
@@ -188,7 +187,7 @@ impl<'a> ObjectRead<'a> {
             &mut self.locations,
             &self.reader.table,
         )
-        .read(&loc_key)?;
+        .read_of_len(&loc_key, chunk.ct_len)?;
         // The blob the pack gave must be the one the signed list names, by length and hash.
         if u64::try_from(sealed.len()) != Ok(chunk.ct_len)
             || hash::hash(HashLabel::Blob, &sealed) != chunk.ct_hash
@@ -240,7 +239,7 @@ fn open_with_any(
     keys: &ManifestKeys,
     signers: &[ManifestSigner<'_>],
     object_version: u64,
-    blob_id: &crypthix_types::id::BlobId,
+    blob_id: &BlobId,
     sealed: &[u8],
 ) -> Result<Manifest, ReadError> {
     let mut last = ReadError::Format(FormatError::Binding);

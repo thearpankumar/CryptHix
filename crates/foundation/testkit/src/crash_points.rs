@@ -67,7 +67,8 @@ impl Error for CrashFailure {}
 /// [`for_each_crash_point`] for a workload whose file names are not the same on every run, as
 /// the shard names of the real write path are (the hash of random bytes): two runs are the same
 /// if their operations are of the same kind on the same kind of file (a shard is a shard; a root
-/// is the root with that sequence number).
+/// is the root with that sequence number) and put the same number of bytes, so a workload that
+/// reorders its writes, or writes a different file, is still told apart.
 ///
 /// # Errors
 ///
@@ -80,10 +81,12 @@ pub fn for_each_crash_point_shaped<T>(
     drive(setup, workload, check, same_shape)
 }
 
-/// Whether two operations are of the same kind on the same kind of file, whatever the file's ID:
-/// a shard is a shard and a root with a given sequence number is that root.
+/// Whether two operations are of the same kind on the same kind of file, whatever the file's ID,
+/// with the same length for a put: a shard is a shard and a root with a given sequence number is
+/// that root.
 fn same_shape(a: &Op, b: &Op) -> bool {
     a.kind == b.kind
+        && a.len == b.len
         && match (a.key, b.key) {
             (Some(x @ StoreKey::Root(_)), Some(y)) => x == y,
             (Some(x), Some(y)) => std::mem::discriminant(&x) == std::mem::discriminant(&y),

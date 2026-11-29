@@ -195,3 +195,37 @@ fn a_workload_with_random_names_needs_the_shaped_driver() {
     let shaped = crypthix_testkit::for_each_crash_point_shaped(setup, workload, |_, _| Ok(()));
     assert_eq!(shaped, Ok(2));
 }
+
+/// The shaped driver ignores the name of a shard but not what is written: a workload that writes
+/// shards of other sizes on another run is not the dry run's.
+#[test]
+fn the_shaped_driver_tells_a_reordered_write_by_its_length() {
+    use std::sync::atomic::AtomicU8;
+    static RUN: AtomicU8 = AtomicU8::new(0);
+    let workload = |backend: &dyn Backend| {
+        let run = RUN.fetch_add(1, Ordering::SeqCst);
+        // Two shards written in the other order on every other run.
+        let (first, second) = if run.is_multiple_of(2) {
+            (1u8, 2u8)
+        } else {
+            (2, 1)
+        };
+        let long = [shard_bytes(1), shard_bytes(2)].concat();
+        let _created = backend.put(
+            &shard(first),
+            &long[..8 + usize::from(first)],
+            PutMode::IfAbsent,
+        )?;
+        let _created = backend.put(
+            &shard(second),
+            &long[..8 + usize::from(second)],
+            PutMode::IfAbsent,
+        )?;
+        Ok(())
+    };
+    let shaped = crypthix_testkit::for_each_crash_point_shaped(setup, workload, |_, _| Ok(()));
+    assert!(
+        matches!(shaped, Err(CrashFailure::Nondeterministic { .. })),
+        "{shaped:?}"
+    );
+}

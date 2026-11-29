@@ -1,0 +1,467 @@
+//! Rules of one commit through the public API: a path put twice, refused changes that store
+//! nothing, the writer's limits at their value and one above, garbage-collection candidates and
+//! previous versions that do not verify (FS-55, FS-91, FS-96, F-010).
+
+mod vault;
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::error::WriteError;
+use crypthix_core::root::LastAccepted;
+use crypthix_core::table::BlobRef;
+use crypthix_core::tree::TreeRoot;
+use crypthix_core::write::{Base, Change, CommitOutcome, WriterLimits};
+use crypthix_crypto::sign::SigningKey;
+use crypthix_testkit::MemoryBackend;
+use crypthix_types::backend::ReadMode;
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{BlobId, DeviceId};
+use vault::tampered::{Lie, Tampered};
+use vault::{TestVault, committed, hash, noise, path, put, put_owned, shard_count};
+
+#[test]
+fn a_path_put_twice_in_one_commit_is_one_new_object_with_the_last_content() {
+    let vault = TestVault::new();
+    let (first, second) = (noise(150_000, 1), noise(90_000, 2));
+    for base_empty in [true, false] {
+        let backend = MemoryBackend::new();
+        let opened = (!base_empty).then(|| {
+            let root = committed(
+                vault
+                    .commit_to(
+                        &backend,
+                        Base::Empty,
+                        vec![put("keep", ObjectClass::Ordinary, b"k")],
+                    )
+                    .expect("commits"),
+            );
+            vault.open_root(&root, &LastAccepted::Nothing)
+        });
+        let base = opened.as_ref().map_or(Base::Empty, Base::After);
+        let root = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    base,
+                    vec![
+                        put("a", ObjectClass::Ordinary, &first),
+                        put("a", ObjectClass::Ordinary, &second),
+                        // A new file moved and put again, and a class change after a put.
+                        put("m", ObjectClass::Ordinary, &first),
+                        Change::Rename {
+                            from: path("m"),
+                            to: path("n"),
+                        },
+                        put("n", ObjectClass::Ordinary, &second),
+                        put("s", ObjectClass::Ordinary, &first),
+                        put("s", ObjectClass::Secret, &second),
+                    ],
+                )
+                .expect("a path put twice commits"),
+        );
+        let opened = vault.open_root(&root, &LastAccepted::Nothing);
+        for name in ["a", "n", "s"] {
+            let read = vault
+                .read_file(&backend, &opened, name, ReadMode::Uncached, None)
+                .expect("reads");
+            assert_eq!(read, second, "{name}, empty base {base_empty}");
+        }
+        assert_eq!(
+            vault.manifest_of(&backend, &opened, "a").object_version,
+            1,
+            "one commit makes one version"
+        );
+    }
+}
+
+#[test]
+fn a_change_that_is_refused_stores_nothing() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let root = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("d/x", ObjectClass::Ordinary, b"x")],
+            )
+            .expect("commits"),
+    );
+    let opened = vault.open_root(&root, &LastAccepted::Nothing);
+    let before = backend.files();
+    let big = noise(300_000, 5);
+    for changes in [
+        // A file over a directory that has entries below it, after another put.
+        vec![
+            put("other", ObjectClass::Ordinary, &big),
+            put("d", ObjectClass::Ordinary, &big),
+        ],
+        vec![
+            put("other", ObjectClass::Ordinary, &big),
+            Change::Remove(path("d")),
+        ],
+        vec![
+            put("other", ObjectClass::Ordinary, &big),
+            Change::PutSymlink {
+                path: path("d"),
+                target: crypthix_core::index::SymlinkTarget::try_new(b"t").expect("target"),
+            },
+        ],
+    ] {
+        let result = vault.commit_to(&backend, Base::After(&opened), changes);
+        assert_eq!(
+            result.map(|_| ()),
+            Err(WriteError::Format(FormatError::Path))
+        );
+        assert_eq!(backend.files(), before, "no shard, no root");
+    }
+    assert_eq!(shard_count(&backend), before.len() - 1);
+}
+
+#[test]
+fn the_meta_hold_limit_holds_at_its_value() {
+    // The smallest `pending_meta_bytes` that lets a small commit through, found by halving,
+    // passes, and one byte less is `Limit`.
+    let commit = |limits: WriterLimits| {
+        TestVault::new().with_limits(limits).commit_to(
+            &MemoryBackend::new(),
+            Base::Empty,
+            vec![put("f", ObjectClass::Ordinary, b"small")],
+        )
+    };
+    let with_hold = |pending_meta_bytes| WriterLimits {
+        pending_meta_bytes,
+        ..WriterLimits::DEFAULT
+    };
+    let (mut low, mut high) = (0usize, 1usize << 20);
+    assert!(matches!(
+        commit(with_hold(high)),
+        Ok(CommitOutcome::Committed(_))
+    ));
+    while high - low > 1 {
+        let middle = usize::midpoint(low, high);
+        if commit(with_hold(middle)).is_ok() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    assert!(matches!(
+        commit(with_hold(high)),
+        Ok(CommitOutcome::Committed(_))
+    ));
+    assert_eq!(
+        commit(with_hold(high - 1)).map(|_| ()),
+        Err(WriteError::Format(FormatError::Limit)),
+        "one byte under the smallest hold that works"
+    );
+    assert!(high > 100, "a manifest and a node are held: {high}");
+}
+
+/// The size classes of the data packs of a first commit of `count` files of 60,000 bytes.
+fn data_pack_classes(limits: WriterLimits, count: u64) -> Vec<u8> {
+    let vault = TestVault::new().with_limits(limits);
+    let backend = MemoryBackend::new();
+    let files: Vec<Vec<u8>> = (0..count).map(|n| noise(60_000, 20 + n)).collect();
+    let root = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                files
+                    .iter()
+                    .enumerate()
+                    .map(|(n, bytes)| put(&format!("f{n}"), ObjectClass::Ordinary, bytes))
+                    .collect(),
+            )
+            .expect("commits"),
+    );
+    let opened = vault.open_root(&root, &LastAccepted::Nothing);
+    vault
+        .pack_records(&backend, &opened)
+        .iter()
+        .filter(|r| r.pack_kind == crypthix_core::pack::PackKind::Data)
+        .map(|r| r.size_class)
+        .collect()
+}
+
+#[test]
+fn every_object_past_objects_per_pack_starts_a_new_data_pack() {
+    let per = |objects_per_pack| {
+        data_pack_classes(
+            WriterLimits {
+                objects_per_pack,
+                ..WriterLimits::DEFAULT
+            },
+            3,
+        )
+        .len()
+    };
+    assert_eq!(per(3), 1, "three objects fit a pack of three");
+    assert_eq!(per(2), 2, "one more than the limit starts another pack");
+    assert_eq!(per(1), 3);
+}
+
+#[test]
+fn a_data_pack_is_never_filled_past_its_class() {
+    // Ten chunks of about 60 KiB need packs of at most 256 KiB at class 18, and one pack of a
+    // larger class at class 22.
+    let class = |data_pack_class| {
+        data_pack_classes(
+            WriterLimits {
+                data_pack_class,
+                ..WriterLimits::DEFAULT
+            },
+            10,
+        )
+    };
+    let small = class(18);
+    assert!(
+        small.len() >= 3 && small.iter().all(|class| *class <= 18),
+        "{small:?}"
+    );
+    let large = class(22);
+    assert_eq!(large.len(), 1, "{large:?}");
+    assert!(large[0] > 18);
+}
+
+#[test]
+fn the_manifest_budget_admits_exactly_the_chunk_list_it_counts() {
+    // Three chunks (a file of 1.5 MB cuts into chunks of 64 KiB to 1 MiB): the bytes of
+    // its chunk list are the budget that passes, and one byte less is `Limit`.
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let content = noise(1_500_000, 9);
+    let root = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("f", ObjectClass::Ordinary, &content)],
+            )
+            .expect("commits"),
+    );
+    let chunks = vault
+        .manifest_of(
+            &backend,
+            &vault.open_root(&root, &LastAccepted::Nothing),
+            "f",
+        )
+        .chunks;
+    let uint = |n: u64| match n {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    };
+    let listed: usize = chunks
+        .iter()
+        .map(|c| 1 + 34 + uint(c.ct_len) + uint(c.plain_len) + 34)
+        .sum();
+    assert!(chunks.len() >= 2);
+    let try_budget = |manifest_budget| {
+        TestVault::new()
+            .with_limits(WriterLimits {
+                manifest_budget,
+                ..WriterLimits::DEFAULT
+            })
+            .commit_to(
+                &MemoryBackend::new(),
+                Base::Empty,
+                vec![put("f", ObjectClass::Ordinary, &content)],
+            )
+    };
+    assert!(matches!(
+        try_budget(listed),
+        Ok(CommitOutcome::Committed(_))
+    ));
+    assert_eq!(
+        try_budget(listed - 1).map(|_| ()),
+        Err(WriteError::Format(FormatError::Limit))
+    );
+}
+
+#[test]
+fn no_chunk_is_reused_while_the_root_names_garbage_collection_candidates() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let mut content = noise(3 * 1024 * 1024, 4);
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("f", ObjectClass::Ordinary, &content)],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    content[10] ^= 1;
+    let candidates = |count| {
+        move |extras: &mut crypthix_core::write::RootExtras| {
+            let reference = BlobRef::new(
+                BlobId::try_from_bytes([6; 32]).expect("non-zero"),
+                hash(6),
+                Some(crypthix_types::id::Epoch::try_new(2).expect("non-zero")),
+            );
+            extras.gc_candidates = Some(TreeRoot::new(reference, 0, count));
+        }
+    };
+    // Keyed blob IDs are the same whether a chunk is reused or sealed again, so reuse is told
+    // by what is newly stored: the size of the data packs this commit added.
+    let seq1 = vault
+        .pack_records(&backend, &root1)
+        .iter()
+        .map(|r| r.pack_seq)
+        .max()
+        .expect("packs");
+    let added = |backend: &MemoryBackend, root: &[u8]| -> u64 {
+        let opened = vault.open_root(root, &LastAccepted::Nothing);
+        vault
+            .pack_records(backend, &opened)
+            .iter()
+            .filter(|r| r.pack_kind == crypthix_core::pack::PackKind::Data && r.pack_seq > seq1)
+            .map(|r| 1u64 << r.size_class)
+            .sum()
+    };
+    // With a candidate named, nothing of the previous version is referenced again.
+    let held_backend = MemoryBackend::from_files(backend.files());
+    let free_backend = MemoryBackend::from_files(backend.files());
+    let held = committed(
+        vault
+            .commit_with(
+                &held_backend,
+                Base::After(&root1),
+                vec![put("f", ObjectClass::Ordinary, &content)],
+                candidates(1),
+            )
+            .expect("commits"),
+    );
+    // With none (a tree of no entries), reuse is as usual.
+    let free = committed(
+        vault
+            .commit_with(
+                &free_backend,
+                Base::After(&root1),
+                vec![put("f", ObjectClass::Ordinary, &content)],
+                candidates(0),
+            )
+            .expect("commits"),
+    );
+    assert!(
+        added(&held_backend, &held) >= 2 * 1024 * 1024,
+        "all chunks written again: {}",
+        added(&held_backend, &held)
+    );
+    assert!(
+        added(&free_backend, &free) < 1024 * 1024,
+        "one chunk written: {}",
+        added(&free_backend, &free)
+    );
+    assert_eq!(
+        vault
+            .read_file(
+                &held_backend,
+                &vault.open_root(&held, &LastAccepted::Nothing),
+                "f",
+                ReadMode::Uncached,
+                None
+            )
+            .expect("reads"),
+        content
+    );
+}
+
+#[test]
+fn a_previous_version_that_does_not_verify_is_not_continued_or_reused() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let mut content = noise(3 * 1024 * 1024, 11);
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("f", ObjectClass::Ordinary, &content)],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    let old = vault.manifest_of(&backend, &root1, "f");
+    // A second device, whose manifests the first device's reader does not list as a signer.
+    let mut other = TestVault::new();
+    other.signer = SigningKey::from_seed(&[9; 32]).expect("seed");
+    other.device_id = DeviceId::try_from_bytes([9; 16]).expect("non-zero");
+    other.certificates = vec![crypthix_core::root::VerifiedCertificate::from_verified(
+        other.signer.verifying_key(),
+        other.vault_id,
+        other.device_id,
+        hash(9),
+        0b11,
+    )];
+    other.set.devices[0].device_id = other.device_id;
+    content[10] ^= 1;
+    let second = committed(
+        other
+            .commit_to(
+                &backend,
+                Base::After(&root1),
+                vec![put("f", ObjectClass::Ordinary, &content)],
+            )
+            .expect("a previous version no signer vouches for does not stop the commit"),
+    );
+    let root2 = other.open_root(&second, &LastAccepted::Nothing);
+    let new = other.manifest_of(&backend, &root2, "f");
+    assert_ne!(new.object_id, old.object_id, "a new object, no chain");
+    assert_eq!((new.object_version, new.prev_manifest_hash), (1, None));
+    let shared = new
+        .chunks
+        .iter()
+        .filter(|c| old.chunks.iter().any(|o| o.blob_id == c.blob_id))
+        .count();
+    assert_eq!(
+        shared, 0,
+        "nothing reused from a version that did not verify"
+    );
+    assert_eq!(
+        other
+            .read_file(&backend, &root2, "f", ReadMode::Uncached, None)
+            .expect("reads"),
+        content
+    );
+}
+
+#[test]
+fn a_failing_backend_while_the_previous_version_is_read_fails_the_commit() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let content = noise(300_000, 12);
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put_owned("f", ObjectClass::Ordinary, content.clone())],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    let again = || vec![put_owned("f", ObjectClass::Ordinary, content.clone())];
+    let clean = Tampered::new(MemoryBackend::from_files(backend.files()), None);
+    committed(
+        vault
+            .commit_to(&clean, Base::After(&root1), again())
+            .expect("commits"),
+    );
+    for n in 0..clean.gets() {
+        let failing = Tampered::new(
+            MemoryBackend::from_files(backend.files()),
+            Some((n, Lie::Fail)),
+        );
+        let result = vault.commit_to(&failing, Base::After(&root1), again());
+        assert!(
+            matches!(result, Err(WriteError::Backend(_))),
+            "read {n}: a failed read is never hidden as 'nothing to reuse': {result:?}"
+        );
+    }
+}

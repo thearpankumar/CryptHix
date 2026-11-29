@@ -1,17 +1,22 @@
 //! Reading the trees a root commits to, through a backend (FS-58, FS-72).
 
+use std::collections::BTreeMap;
+
 use crypthix_types::backend::{Backend, ReadMode};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{DekId, ObjectId};
 
 use crate::blob::MetaKind;
-use crate::error::ReadError;
-use crate::index::{FileEntry, IndexEntry};
+use crate::error::{ReadError, WriteError};
+use crate::index::{FileEntry, IndexChanges, IndexEntry, IndexRoot};
 use crate::manifest::ManifestSigner;
+use crate::pack::LocKey;
 use crate::read::{ObjectRead, TreeRoots};
 use crate::table::{
     BackendShards, BlobRef, Dek, EpochKeyring, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
     LocationEntry, PackCache, PackReader, PackTable,
 };
-use crate::tree::TreeReader;
+use crate::tree::{RebuildError, TreeReader, TreeRoot};
 
 /// Reads from the trees of one root: the path index, the key table, the location tree and the
 /// pack table, through a backend that is not trusted. Every node, pack and shard is checked as
@@ -75,10 +80,10 @@ impl<'a> VaultReader<'a> {
 
     /// The sealed blob `loc_key`: its pack from the location tree, the record from the pack
     /// table, the blob from the pack, every check on the way.
-    pub(crate) fn read_blob(&self, loc_key: &crate::pack::LocKey) -> Result<Vec<u8>, ReadError> {
+    pub(crate) fn read_blob(&self, loc_key: &LocKey, len: u64) -> Result<Vec<u8>, ReadError> {
         let mut locations = self.location_tree()?;
         IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table)
-            .read(loc_key)
+            .read_of_len(loc_key, len)
     }
 
     pub(crate) fn packs(&self) -> PackReader<'a, BackendShards<'a>> {
@@ -128,11 +133,7 @@ impl<'a> VaultReader<'a> {
     /// # Errors
     ///
     /// `MissingKey` if the key table has none (never a stand-in), and the first failed check.
-    pub fn dek(
-        &self,
-        object_id: &crypthix_types::id::ObjectId,
-        dek_id: &crypthix_types::id::DekId,
-    ) -> Result<Dek, ReadError> {
+    pub fn dek(&self, object_id: &ObjectId, dek_id: &DekId) -> Result<Dek, ReadError> {
         let mut locations = self.location_tree()?;
         let source = IndirectSource::new(
             self.packs(),
@@ -183,7 +184,11 @@ impl<'a> VaultReader<'a> {
     /// The first failed check.
     pub fn verify_trees(&self) -> Result<TreeCounts, ReadError> {
         let mut locations = self.location_tree()?;
-        let located = locations.iter().collect::<Result<Vec<_>, _>>()?.len() as u64;
+        let mut located = 0u64;
+        for entry in locations.iter() {
+            entry?;
+            located += 1;
+        }
         let mut locations = self.location_tree()?;
         let source =
             IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
@@ -219,7 +224,7 @@ impl<'a> VaultReader<'a> {
             self.roots.location.count,
         );
         if (counts.index, counts.key_table, counts.location) != committed {
-            return Err(crypthix_types::format_error::FormatError::Merkle.into());
+            return Err(FormatError::Merkle.into());
         }
         Ok(counts)
     }
@@ -227,11 +232,11 @@ impl<'a> VaultReader<'a> {
     /// Rebuilds the path index with `changes`, handing each new node to `place`.
     pub(crate) fn rebuild_index<P>(
         &self,
-        changes: crate::index::IndexChanges,
+        changes: IndexChanges,
         place: P,
-    ) -> Result<crate::index::IndexRoot, crate::tree::RebuildError>
+    ) -> Result<IndexRoot, RebuildError>
     where
-        P: FnMut(u8, &[u8]) -> Result<BlobRef, crate::error::WriteError>,
+        P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
     {
         let mut locations = self.location_tree()?;
         let source =
@@ -244,11 +249,11 @@ impl<'a> VaultReader<'a> {
     /// Rebuilds the key table with `changes`.
     pub(crate) fn rebuild_key_table<P>(
         &self,
-        changes: std::collections::BTreeMap<Vec<u8>, Option<KeyEntry>>,
+        changes: BTreeMap<Vec<u8>, Option<KeyEntry>>,
         place: P,
-    ) -> Result<crate::tree::TreeRoot<BlobRef>, crate::tree::RebuildError>
+    ) -> Result<TreeRoot<BlobRef>, RebuildError>
     where
-        P: FnMut(u8, &[u8]) -> Result<BlobRef, crate::error::WriteError>,
+        P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
     {
         let mut locations = self.location_tree()?;
         let source = IndirectSource::new(
@@ -265,11 +270,11 @@ impl<'a> VaultReader<'a> {
     /// Rebuilds the location tree with `changes`.
     pub(crate) fn rebuild_locations<P>(
         &self,
-        changes: std::collections::BTreeMap<Vec<u8>, Option<LocationEntry>>,
+        changes: BTreeMap<Vec<u8>, Option<LocationEntry>>,
         place: P,
-    ) -> Result<crate::tree::TreeRoot<LocatedRef>, crate::tree::RebuildError>
+    ) -> Result<TreeRoot<LocatedRef>, RebuildError>
     where
-        P: FnMut(u8, &[u8]) -> Result<LocatedRef, crate::error::WriteError>,
+        P: FnMut(u8, &[u8]) -> Result<LocatedRef, WriteError>,
     {
         let mut locations = self.location_tree()?;
         crate::tree::rebuild(&mut locations, changes, place)
@@ -277,6 +282,7 @@ impl<'a> VaultReader<'a> {
 }
 
 /// How many entries each tree held when [`VaultReader::verify_trees`] read it.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TreeCounts {
     /// Entries of the path index.

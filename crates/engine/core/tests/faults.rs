@@ -81,7 +81,7 @@ fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
                     // root was put, and the root file itself is intact.
                     if n + 1 < reads {
                         assert_eq!(
-                            roots_in(&backend.inner),
+                            roots_in(backend.inner()),
                             0,
                             "{lie:?} at {n}: a root was put"
                         );
@@ -374,7 +374,7 @@ fn a_shard_put_answered_already_exists_is_read_back_like_a_new_one() {
         outcome.map(|_| ()),
         Err(WriteError::Backend(BackendError::NotFound))
     );
-    assert_eq!(roots_in(&lying.inner), 0);
+    assert_eq!(roots_in(lying.inner()), 0);
 }
 
 /// A second commit that reuses chunks, with every lie on every read: the commit fails, or it
@@ -404,14 +404,14 @@ fn every_lie_on_a_commit_that_reuses_chunks_fails_or_reads_back_right() {
             let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
             match vault.commit_to(&liar, Base::After(&root1), second(&changed)) {
                 Err(_) => assert_eq!(
-                    roots_in(&liar.inner),
+                    roots_in(liar.inner()),
                     1 + usize::from(n + 1 == reads),
                     "{lie:?} at {n}"
                 ),
                 Ok(CommitOutcome::Committed(file)) => {
                     let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
                     let read = vault
-                        .read_file(&liar.inner, &root2, "d/big.bin", ReadMode::Uncached, None)
+                        .read_file(liar.inner(), &root2, "d/big.bin", ReadMode::Uncached, None)
                         .expect("a committed root reads");
                     assert_eq!(read, changed, "{lie:?} at {n}");
                 }

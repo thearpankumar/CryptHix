@@ -24,4 +24,7 @@ pub struct Op {
     pub kind: OpKind,
     /// The file it touched; `None` for a listing.
     pub key: Option<StoreKey>,
+    /// The number of bytes a put wrote; `None` for every other operation. A workload whose
+    /// file names change between runs is still told apart from a reordered one by it.
+    pub len: Option<u64>,
 }

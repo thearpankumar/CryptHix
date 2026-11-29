@@ -48,18 +48,14 @@ impl PackStore<'_> {
     pub(crate) fn write_pack(
         &self,
         kind: PackKind,
-        blobs: &[(LocKey, Vec<u8>)],
+        blobs: &[(LocKey, &[u8])],
         out: &mut Outputs,
         mut verify: impl FnMut(usize, &[u8]) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
         let pack_key = KdfKey::random()?;
         let pack_id = PackId::try_from_bytes(random::bytes::<16>()?)?;
         let keys = PackKeys::derive(&pack_key, *self.ring.vault_id(), pack_id)?;
-        let refs: Vec<(LocKey, &[u8])> = blobs
-            .iter()
-            .map(|(loc_key, blob)| (loc_key.clone(), blob.as_slice()))
-            .collect();
-        let pack = build_pack(&keys, kind, &refs)?;
+        let pack = build_pack(&keys, kind, blobs)?;
         let shard = build_shard(&keys, &pack)?;
         let epoch_keys = self.ring.get(self.epoch)?;
         let record = PackRecord {
@@ -103,7 +99,7 @@ impl PackStore<'_> {
         &self,
         record: &PackRecord,
         entries: &[PackEntry],
-        blobs: &[(LocKey, Vec<u8>)],
+        blobs: &[(LocKey, &[u8])],
         verify: &mut impl FnMut(usize, &[u8]) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
         let local = PackCache::new(1usize << crate::limits::MAX_SIZE_CLASS << 1);
@@ -111,7 +107,7 @@ impl PackStore<'_> {
         let reader = PackReader::with_cache(self.ring, shards, &local);
         for (index, ((loc_key, written), entry)) in blobs.iter().zip(entries).enumerate() {
             let read = reader.blob(record, loc_key, Some((entry.offset(), entry.length())))?;
-            if read != *written {
+            if read.as_slice() != *written {
                 return Err(WriteError::ReadBack);
             }
             verify(index, &read)?;

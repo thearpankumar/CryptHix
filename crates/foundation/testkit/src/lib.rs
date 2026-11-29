@@ -13,7 +13,7 @@ mod op;
 pub use crash_points::{
     CrashFailure, CrashPoint, for_each_crash_point, for_each_crash_point_shaped,
 };
-pub use fault::Fault;
+pub use fault::{Fault, ReadLie};
 pub use fault_backend::FaultBackend;
 pub use memory_backend::MemoryBackend;
 pub use op::{Op, OpKind};

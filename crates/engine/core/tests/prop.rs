@@ -55,8 +55,17 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// The cases of a run: `PROPTEST_CASES` as for every property test (the deep run sets 4096), and
+/// 16 without it, since one case commits files of up to 2.2 MB, several times, in debug code.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(16)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 16, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
 
     #[test]
     fn any_sequence_of_commits_reads_back_what_the_model_says(

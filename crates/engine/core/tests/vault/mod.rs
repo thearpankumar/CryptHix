@@ -155,13 +155,25 @@ impl TestVault {
         base: Base<'_>,
         changes: Vec<Change<'_>>,
     ) -> Result<CommitOutcome, WriteError> {
+        self.commit_with(backend, base, changes, |_| {})
+    }
+
+    /// Like [`commit_to`](Self::commit_to), with the root's extras edited first.
+    pub(crate) fn commit_with(
+        &self,
+        backend: &dyn Backend,
+        base: Base<'_>,
+        changes: Vec<Change<'_>>,
+        edit: impl FnOnce(&mut RootExtras),
+    ) -> Result<CommitOutcome, WriteError> {
         let config = VerifiedConfig::from_verified(self.config);
         let set = VerifiedDeviceSet::from_verified(self.set.clone());
         let active = ActiveEpoch::from_verified(self.epoch, hash(12), &self.kek);
-        let extras = match base {
+        let mut extras = match base {
             Base::After(root) => RootExtras::of(root),
             Base::Empty => Self::extras(),
         };
+        edit(&mut extras);
         let params = CommitParams {
             inputs: RootInputs {
                 config: &config,
@@ -300,6 +312,26 @@ impl TestVault {
             .expect("opens")
             .manifest()
             .clone()
+    }
+
+    /// The pack records of the root's pack table, in `pack_seq` order.
+    pub(crate) fn pack_records(
+        &self,
+        backend: &dyn Backend,
+        root: &OpenedRoot,
+    ) -> Vec<crypthix_core::table::PackRecord> {
+        VaultReader::open(
+            backend,
+            &self.ring,
+            TreeRoots::from(root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens")
+        .pack_table()
+        .iter()
+        .cloned()
+        .collect()
     }
 
     pub(crate) fn paths(&self, backend: &dyn Backend, root: &OpenedRoot) -> Vec<String> {

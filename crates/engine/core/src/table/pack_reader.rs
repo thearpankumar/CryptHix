@@ -66,6 +66,31 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
         loc_key: &LocKey,
         at: Option<(u64, u64)>,
     ) -> Result<Vec<u8>, ReadError> {
+        self.fetch(record, loc_key, at, None)
+    }
+
+    /// Like [`blob`](Self::blob), for a blob whose sealed length the caller knows from a signed
+    /// list: an entry of another length is `Binding` before any byte of it is copied (F-013).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`blob`](Self::blob).
+    pub fn blob_of_len(
+        &self,
+        record: &PackRecord,
+        loc_key: &LocKey,
+        len: u64,
+    ) -> Result<Vec<u8>, ReadError> {
+        self.fetch(record, loc_key, None, Some(len))
+    }
+
+    fn fetch(
+        &self,
+        record: &PackRecord,
+        loc_key: &LocKey,
+        at: Option<(u64, u64)>,
+        len: Option<u64>,
+    ) -> Result<Vec<u8>, ReadError> {
         // Phase 1 reads k = 1 and m = 0 only: the one shard holds the pack (FS-61).
         let [shard_id] = record.shard_ids[..] else {
             return Err(FormatError::Layout.into());
@@ -82,7 +107,7 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
         // one keyring is never handed to another.
         if let Some(hit) = self.cache.and_then(|cache| {
             cache.with(&cache_key, |kept| {
-                let entry = pick(&kept.entries, loc_key, at)?;
+                let entry = pick(&kept.entries, loc_key, at, len)?;
                 let pack = VerifiedPack::new(&kept.file[kept.pack_start..], kept.size_class);
                 Ok(pack.blob(&entry)?.to_vec())
             })
@@ -100,7 +125,7 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
         );
         let pack = open_shard(&keys, &expect, &file)?;
         let entries: Vec<PackEntry> = open_pack_header(&keys, record.pack_kind, &pack)?.collect();
-        let found = pick(&entries, loc_key, at).and_then(|entry| {
+        let found = pick(&entries, loc_key, at, len).and_then(|entry| {
             pack.blob(&entry)
                 .map(<[u8]>::to_vec)
                 .map_err(ReadError::from)
@@ -129,6 +154,7 @@ fn pick(
     entries: &[PackEntry],
     loc_key: &LocKey,
     at: Option<(u64, u64)>,
+    len: Option<u64>,
 ) -> Result<PackEntry, ReadError> {
     let mut found: Option<&PackEntry> = None;
     for entry in entries {
@@ -137,7 +163,9 @@ fn pick(
         }
     }
     let entry = found.ok_or(FormatError::Binding)?;
-    if at.is_some_and(|at| at != (entry.offset(), entry.length())) {
+    if at.is_some_and(|at| at != (entry.offset(), entry.length()))
+        || len.is_some_and(|len| len != entry.length())
+    {
         return Err(FormatError::Binding.into());
     }
     Ok(entry.clone())

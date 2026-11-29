@@ -10,11 +10,12 @@ use std::hint::black_box;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::root::LastAccepted;
+use crypthix_core::table::PackCache;
 use crypthix_core::write::{Base, Change};
 use crypthix_crypto::secure_mem::SecretBuf;
 use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::ReadMode;
-use vault::{TestVault, committed, noise, path, put_owned};
+use vault::{TestVault, committed, noise, put_owned};
 
 const SIZES: [(usize, &str); 3] = [
     (4 * 1024, "4KiB"),
@@ -57,8 +58,12 @@ fn path_end_to_end(c: &mut Criterion) {
     let mut group = c.benchmark_group("path");
     group.sample_size(10);
     let vault = TestVault::new();
-    let cases: [(&str, usize, usize); 2] =
-        [("200x4KiB", 200, 4 * 1024), ("4x2MiB", 4, 2 * 1024 * 1024)];
+    let cases: [(&str, usize, usize); 3] = [
+        ("200x4KiB", 200, 4 * 1024),
+        ("4x2MiB", 4, 2 * 1024 * 1024),
+        // About 256 chunks of the average size: what the location lookups per chunk cost.
+        ("1x64MiB", 1, 64 * 1024 * 1024),
+    ];
     for (name, count, len) in cases {
         let files: Vec<Vec<u8>> = (0..count).map(|n| noise(len, n as u64)).collect();
         let changes = || -> Vec<Change<'static>> {
@@ -100,8 +105,27 @@ fn path_end_to_end(c: &mut Criterion) {
                 }
             });
         });
+        // The same reads with the default pack cache: what is left is the work on nodes (a
+        // hash, an AEAD open and a decode of each node on the way), which a cache of verified
+        // nodes would remove (F-014).
+        let cache = PackCache::default();
+        group.bench_function(BenchmarkId::new("read-pack-cache", name), |b| {
+            b.iter(|| {
+                for n in 0..count {
+                    let read = vault
+                        .read_file(
+                            &backend,
+                            &root,
+                            &format!("f{n:04}"),
+                            ReadMode::Cached,
+                            Some(&cache),
+                        )
+                        .expect("reads");
+                    black_box(read);
+                }
+            });
+        });
     }
-    let _ = path("x");
     group.finish();
 }
 

@@ -286,7 +286,8 @@ fn read_all(world: &World, stored: BTreeMap<StoreKey, Vec<u8>>) -> Vec<Option<Ve
     ) else {
         return vec![None; FILES.len()];
     };
-    let tree_ok = reader.verify_trees().is_ok();
+    // The sweep reaches every node; a file's read does not depend on its outcome.
+    let _swept = reader.verify_trees();
     let verifying = world.signer.verifying_key();
     let signers = [ManifestSigner::from_verified(&verifying, world.device_id)];
     FILES
@@ -307,10 +308,6 @@ fn read_all(world: &World, stored: BTreeMap<StoreKey, Vec<u8>>) -> Vec<Option<Ve
                 out.len() as u64,
                 "a complete read has every byte"
             );
-            assert!(
-                tree_ok || out.is_empty() || !out.is_empty(),
-                "reads do not depend on the sweep"
-            );
             Some(out)
         })
         .collect()
@@ -330,7 +327,10 @@ pub fn vault_read(data: &[u8]) {
         let at = usize::from(u16::from_be_bytes([edit[1], edit[2]]));
         match edit[0] >> 6 {
             0 | 1 => {
-                if let Some(file) = stored.get_mut(&key) {
+                // A shard that an earlier edit emptied has no byte to flip.
+                if let Some(file) = stored.get_mut(&key)
+                    && !file.is_empty()
+                {
                     let len = file.len();
                     file[at % len] ^= edit[3].max(1);
                     edited = true;

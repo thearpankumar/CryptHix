@@ -40,7 +40,8 @@ struct Pending {
 /// the pack class and the held plaintext of [`WriterLimits`], whatever the size of the files.
 pub(crate) struct DataPacks {
     limits: WriterLimits,
-    arena: SecretBuf,
+    /// Mapped at the first chunk, so a commit without files maps nothing.
+    arena: Option<SecretBuf>,
     used: usize,
     pending: Vec<Pending>,
     sealed_bytes: usize,
@@ -49,16 +50,16 @@ pub(crate) struct DataPacks {
 }
 
 impl DataPacks {
-    pub(crate) fn new(limits: WriterLimits) -> Result<Self, WriteError> {
-        Ok(Self {
-            arena: SecretBuf::try_zeroed(limits.held_plaintext)?,
+    pub(crate) fn new(limits: WriterLimits) -> Self {
+        Self {
+            arena: None,
             limits,
             used: 0,
             pending: Vec::new(),
             sealed_bytes: 0,
             objects: Vec::new(),
             decompressor: Decompressor::new(),
-        })
+        }
     }
 
     /// Registers an object whose blobs will be added: the keys it is read back with. Packs that
@@ -100,7 +101,7 @@ impl DataPacks {
             loc_key,
             sealed,
         } = blob;
-        let too_much_plaintext = self.used + plain.len() > self.arena.as_slice().len();
+        let too_much_plaintext = self.used + plain.len() > self.limits.held_plaintext;
         let fits_pack = fits(
             self.limits.data_pack_class,
             self.pending.len(),
@@ -111,7 +112,11 @@ impl DataPacks {
             self.write_pending(store, out)?;
         }
         let at = self.used;
-        self.arena.as_mut_slice()[at..at + plain.len()].copy_from_slice(plain);
+        if self.arena.is_none() {
+            self.arena = Some(SecretBuf::try_zeroed(self.limits.held_plaintext)?);
+        }
+        let arena = self.arena.as_mut().ok_or(WriteError::Sequence)?;
+        arena.as_mut_slice()[at..at + plain.len()].copy_from_slice(plain);
         self.used += plain.len();
         self.sealed_bytes += sealed.len();
         self.pending.push(Pending {
@@ -145,12 +150,13 @@ impl DataPacks {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let blobs: Vec<(LocKey, Vec<u8>)> = self
+        let blobs: Vec<(LocKey, &[u8])> = self
             .pending
             .iter()
-            .map(|p| (p.loc_key.clone(), p.sealed.clone()))
+            .map(|p| (p.loc_key.clone(), p.sealed.as_slice()))
             .collect();
-        let (pending, objects, arena) = (&self.pending, &self.objects, self.arena.as_slice());
+        let arena = self.arena.as_ref().map_or(&[][..], SecretBuf::as_slice);
+        let (pending, objects) = (&self.pending, &self.objects);
         let decompressor = &mut self.decompressor;
         let result = store.write_pack(PackKind::Data, &blobs, out, |index, read| {
             let blob = &pending[index];
@@ -172,10 +178,18 @@ impl DataPacks {
 
     /// Forgets the pending blobs and wipes the plaintext held.
     pub(crate) fn clear(&mut self) {
-        self.arena.as_mut_slice()[..self.used].fill(0);
+        if let Some(arena) = self.arena.as_mut() {
+            arena.as_mut_slice()[..self.used].fill(0);
+        }
         self.used = 0;
         self.pending.clear();
         self.sealed_bytes = 0;
+    }
+
+    /// The plaintext area, empty before the first chunk.
+    #[cfg(test)]
+    fn arena(&self) -> &[u8] {
+        self.arena.as_ref().map_or(&[], SecretBuf::as_slice)
     }
 
     /// Wipes everything held, for a failed commit.
@@ -273,7 +287,7 @@ mod tests {
             locations: std::collections::BTreeMap::new(),
             next_seq: 1,
         };
-        let mut packs = DataPacks::new(WriterLimits::DEFAULT)?;
+        let mut packs = DataPacks::new(WriterLimits::DEFAULT);
         let handle = packs.begin_object(&store, &mut out, registered, ObjectClass::Ordinary, 2)?;
         let object = ObjectId::try_from_bytes([2; 16]).expect("non-zero");
         for ((entry, sealed), plain) in blobs.into_iter().zip(held) {
@@ -359,7 +373,7 @@ mod tests {
             locations: std::collections::BTreeMap::new(),
             next_seq: 1,
         };
-        let mut packs = DataPacks::new(WriterLimits::DEFAULT).expect("allocates");
+        let mut packs = DataPacks::new(WriterLimits::DEFAULT);
         let handle = packs
             .begin_object(&store, &mut out, keys(5), ObjectClass::Ordinary, 2)
             .expect("registers");
@@ -375,15 +389,28 @@ mod tests {
             .add(&store, &mut out, blob, &data[..cut])
             .expect("adds");
         assert!(
-            packs.arena.as_slice()[..cut] == data[..cut],
+            packs.arena()[..cut] == data[..cut],
             "held until the pack is written"
         );
         packs.flush(&store, &mut out).expect("writes");
         assert!(
-            packs.arena.as_slice().iter().all(|b| *b == 0),
+            packs.arena().iter().all(|b| *b == 0),
             "wiped after the pack"
         );
         assert_eq!(packs.used, 0);
+    }
+
+    #[test]
+    fn the_plaintext_area_is_mapped_at_the_first_chunk_and_not_before() {
+        let packs = DataPacks::new(WriterLimits::DEFAULT);
+        assert!(packs.arena.is_none(), "a commit without files maps nothing");
+        assert_eq!(packs.arena().len(), 0);
+        // One pack's worth of the default class (4 MiB), not more than the buffers it replaced
+        // held at once plus the pack they are read back against.
+        assert_eq!(
+            WriterLimits::DEFAULT.held_plaintext,
+            1 << WriterLimits::DEFAULT.data_pack_class
+        );
     }
 
     #[test]
@@ -405,7 +432,7 @@ mod tests {
             locations: std::collections::BTreeMap::new(),
             next_seq: 1,
         };
-        let mut packs = DataPacks::new(limits).expect("allocates");
+        let mut packs = DataPacks::new(limits);
         let handle = packs
             .begin_object(&store, &mut out, keys(5), ObjectClass::Ordinary, 2)
             .expect("registers");
