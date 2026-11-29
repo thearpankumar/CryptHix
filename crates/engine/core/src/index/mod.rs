@@ -4,13 +4,24 @@
 //! ([`IndexEntry`]). The tree is the one of [`tree`](crate::tree).
 
 mod file_entry;
+mod index_builder;
+mod index_changes;
 mod index_entry;
+mod index_listing;
 mod index_path;
+mod index_reader;
+mod index_root;
 mod path;
 mod symlink_target;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use file_entry::FileEntry;
+pub use index_builder::{build_index, rebuild_index};
+pub use index_changes::IndexChanges;
 pub use index_entry::{EntryKind, IndexEntry};
+pub use index_listing::{Children, ListedChild, Walk};
 pub use index_path::IndexPath;
+pub use index_root::IndexRoot;
 pub use path::{MAX_COMPONENT_LEN, MAX_PATH_LEN, validate_path};
 pub use symlink_target::{MAX_TARGET_LEN, SymlinkTarget};

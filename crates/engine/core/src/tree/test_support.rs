@@ -96,6 +96,20 @@ impl Store {
         self.put(seal_meta_blob(&node_key(), cbor).expect("seals"))
     }
 
+    /// The number of blobs stored.
+    pub(crate) fn len(&self) -> usize {
+        self.blobs.borrow().len()
+    }
+
+    /// A copy of the stored bytes of a blob.
+    pub(crate) fn take(&self, reference: &BlobRef) -> Vec<u8> {
+        self.blobs
+            .borrow()
+            .get(&reference.blob_id)
+            .cloned()
+            .expect("stored")
+    }
+
     /// Changes the stored bytes of a blob.
     pub(crate) fn tamper(&self, reference: &BlobRef, change: impl FnOnce(&mut Vec<u8>)) {
         change(
