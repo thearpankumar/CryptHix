@@ -108,11 +108,15 @@ impl Backend for Tampered {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ModeLie {
     /// Every `Cached` read is flipped; `Uncached` reads are right.
-    CachedWrong,
+    CachedReads,
     /// The first `Uncached` read of a shard is right and every later one is flipped (a store
     /// that gave the pack back once while it was written and then lost or damaged it);
     /// `Cached` reads are right.
-    LaterUncachedWrong,
+    UncachedAfterFirst,
+    /// Like `UncachedAfterFirst`, for the first shard the commit puts only: the data pack of a
+    /// commit with a file, else the meta pack that holds the new nodes of the index. The
+    /// location tree and pack table, which every reader loads, stay right.
+    FirstShardAfterFirst,
 }
 
 /// A store that is honest about the mode a read asks for only in one direction, so the mode that
@@ -123,6 +127,7 @@ pub(crate) struct ModeLiar {
     old: std::collections::BTreeSet<StoreKey>,
     lie: ModeLie,
     uncached: std::sync::Mutex<std::collections::BTreeMap<StoreKey, u32>>,
+    first_put: std::sync::Mutex<Option<StoreKey>>,
 }
 
 impl ModeLiar {
@@ -133,6 +138,7 @@ impl ModeLiar {
             old,
             lie,
             uncached: std::sync::Mutex::default(),
+            first_put: std::sync::Mutex::default(),
         }
     }
 
@@ -157,8 +163,11 @@ impl Backend for ModeLiar {
             return Ok(bytes);
         }
         let wrong = match (self.lie, read) {
-            (ModeLie::CachedWrong, ReadMode::Cached) => true,
-            (ModeLie::LaterUncachedWrong, ReadMode::Uncached) => {
+            (ModeLie::CachedReads, ReadMode::Cached) => true,
+            (ModeLie::UncachedAfterFirst | ModeLie::FirstShardAfterFirst, ReadMode::Uncached)
+                if self.lie == ModeLie::UncachedAfterFirst
+                    || *self.first_put.lock().expect("not poisoned") == Some(*key) =>
+            {
                 let mut seen = self.uncached.lock().expect("not poisoned");
                 let count = seen.entry(*key).or_insert(0);
                 *count += 1;
@@ -178,6 +187,10 @@ impl Backend for ModeLiar {
     }
 
     fn put(&self, key: &StoreKey, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, BackendError> {
+        if matches!(key, StoreKey::Shard(_)) {
+            let mut first = self.first_put.lock().expect("not poisoned");
+            first.get_or_insert(*key);
+        }
         self.inner.put(key, bytes, mode)
     }
 

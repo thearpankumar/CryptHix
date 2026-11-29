@@ -880,7 +880,7 @@ mod modes {
         // cached would see the wrong bytes.
         let (vault, backend, root) = base();
         let opened = vault.open_root(&root, &LastAccepted::Nothing);
-        let liar = ModeLiar::new(backend, ModeLie::CachedWrong);
+        let liar = ModeLiar::new(backend, ModeLie::CachedReads);
         let content = noise(500_000, 3);
         let file = committed(
             vault
@@ -922,7 +922,7 @@ mod modes {
         ] {
             let (vault, backend, root) = base();
             let opened = vault.open_root(&root, &LastAccepted::Nothing);
-            let liar = ModeLiar::new(backend, ModeLie::LaterUncachedWrong);
+            let liar = ModeLiar::new(backend, ModeLie::FirstShardAfterFirst);
             let result = vault.commit_to(&liar, Base::After(&opened), changes);
             assert!(
                 matches!(
