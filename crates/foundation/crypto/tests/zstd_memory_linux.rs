@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crypthix_crypto::key::SealKey;
 use crypthix_crypto::secure_mem::zstd_probe::{self, LiveBlock};
@@ -236,8 +237,14 @@ fn find(marker: &[u8]) -> Vec<usize> {
             let len = (end - at).min(1 << 20);
             let overlap = marker.len() - 1;
             let want = (len + overlap).min(end - at);
-            let Ok(read) = mem.read_at(&mut buffer[..want], at as u64) else {
-                break;
+            let (read, step) = match mem.read_at(&mut buffer[..want], at as u64) {
+                Ok(read) if read > 0 => (read, len.min(read)),
+                // A page another thread unmapped since the maps were read (a mapping that it
+                // had merged with this one): go on after it, never skip the rest.
+                _ => {
+                    at += 4096;
+                    continue;
+                }
             };
             for (index, window) in buffer[..read].windows(marker.len()).enumerate() {
                 // A read whose source holds this very buffer sees the bytes it has just copied
@@ -248,19 +255,26 @@ fn find(marker: &[u8]) -> Vec<usize> {
                 }
             }
             buffer[..read].fill(0);
-            at += len;
+            at += step;
         }
     }
     hits
 }
 
 /// A 32-byte marker that is in no binary and no earlier test: made at run time.
+static COUNT: AtomicU64 = AtomicU64::new(1);
+
 fn marker() -> Vec<u8> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("time")
         .as_nanos();
-    let seed = u64::try_from(nanos % (1 << 63)).expect("reduced") ^ u64::from(std::process::id());
+    // The counter makes two markers made in the same instant differ: threads starting together
+    // can read the same clock value.
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let seed = u64::try_from(nanos % (1 << 62)).expect("reduced") << 1
+        ^ u64::from(std::process::id())
+        ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut state = seed | 1;
     (0..32)
         .map(|_| {

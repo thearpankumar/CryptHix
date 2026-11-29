@@ -6,6 +6,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::compress::{Compressor, Decompressor};
@@ -114,8 +115,14 @@ fn find(marker: &[u8]) -> Vec<usize> {
         while at < end {
             let len = (end - at).min(1 << 20);
             let want = (len + marker.len() - 1).min(end - at);
-            let Ok(read) = mem.read_at(&mut buffer[..want], at as u64) else {
-                break;
+            let (read, step) = match mem.read_at(&mut buffer[..want], at as u64) {
+                Ok(read) if read > 0 => (read, len.min(read)),
+                // A page another thread unmapped since the maps were read (a mapping that it
+                // had merged with this one): go on after it, never skip the rest.
+                _ => {
+                    at += 4096;
+                    continue;
+                }
             };
             for (index, window) in buffer[..read].windows(marker.len()).enumerate() {
                 if index < len && window == marker && !own.contains(&(at + index)) {
@@ -123,19 +130,26 @@ fn find(marker: &[u8]) -> Vec<usize> {
                 }
             }
             buffer[..read].fill(0);
-            at += len;
+            at += step;
         }
     }
     hits
 }
 
 /// A 32-byte marker that is in no binary and no earlier test: made at run time.
+static COUNT: AtomicU64 = AtomicU64::new(1);
+
 fn marker() -> Vec<u8> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("time")
         .as_nanos();
-    let mut state = (u64::try_from(nanos % (1 << 63)).expect("reduced") ^ 0x9E37_79B9) | 1;
+    // The counter makes two markers made in the same instant differ: threads starting together
+    // can read the same clock value.
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut state = (u64::try_from(nanos % (1 << 62)).expect("reduced") ^ 0x9E37_79B9) << 1
+        ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        | 1;
     (0..32)
         .map(|_| {
             state ^= state << 13;
@@ -170,6 +184,24 @@ fn copies_outside(marker: &[u8], baseline: &[usize], known: &[Range<usize>]) -> 
         .collect()
 }
 
+/// The `/proc/self/maps` line of the mapping that holds `at`, for a failure message.
+fn mapping_line(at: usize) -> String {
+    std::fs::read_to_string("/proc/self/maps")
+        .expect("procfs")
+        .lines()
+        .find(|line| {
+            line.split_whitespace()
+                .next()
+                .and_then(|range| range.split_once('-'))
+                .is_some_and(|(start, end)| {
+                    usize::from_str_radix(start, 16).is_ok_and(|start| start <= at)
+                        && usize::from_str_radix(end, 16).is_ok_and(|end| at < end)
+                })
+        })
+        .unwrap_or("not mapped")
+        .to_owned()
+}
+
 fn range_of(bytes: &[u8]) -> Range<usize> {
     bytes.as_ptr().addr()..bytes.as_ptr().addr() + bytes.len().max(1)
 }
@@ -199,7 +231,8 @@ fn a_wiped_compressor_leaves_no_copy_of_its_last_chunk() {
     for at in &kept {
         assert!(
             blocks.iter().any(|b| b.addr <= *at && *at < b.addr + b.len),
-            "a copy at {at:#x} outside protected memory"
+            "a copy at {at:#x} outside protected memory: {}",
+            mapping_line(*at)
         );
     }
     compressor.wipe();
@@ -231,7 +264,8 @@ fn a_wiped_decompressor_leaves_no_copy_of_its_last_frame() {
     for at in &kept {
         assert!(
             blocks.iter().any(|b| b.addr <= *at && *at < b.addr + b.len),
-            "a copy at {at:#x} outside protected memory"
+            "a copy at {at:#x} outside protected memory: {}",
+            mapping_line(*at)
         );
     }
     decompressor.wipe();
