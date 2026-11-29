@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_path_where_it_is_only_a_childs_first_key_is_a_path_error() {
+    fn a_bad_path_where_it_is_only_the_first_key_of_a_child_is_a_path_error() {
         let keys = ring();
         let store = Store::default();
         let leaf = seal(&store, &leaf_cbor(&[file("a", 1)]));

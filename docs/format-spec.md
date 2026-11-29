@@ -1503,7 +1503,7 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | Crash between every pair of commit steps | TV-20 | previous root valid (`Ok`) | FS-87, M-44, T-90 |
 | Name with uppercase hex or a leading zero; name value differs from content | TV-20 | `NameMismatch` | FS-92 |
 | Index entry removed; path pointed at another object; bad path | TV-21 | `Merkle`, `Binding`, `Path` | FS-71–FS-73, M-40, T-86 |
-| Leaf entry with a missing, extra, mistyped, mis-sized or zero field, a kind outside 1 to 3, an unknown critical key; a first key of a child that is not a path; a file entry against a manifest of another object, DEK, version, class, blob ID or blob hash | TV-21 | `Schema`, `ZeroValue`, `UnknownCritical`, `Path`, `Binding`, `NonCanonical`, `Truncated` | FS-10, FS-20, FS-71–FS-73, FS-65, M-40, T-86 |
+| Leaf entry with a missing, extra, mistyped, wrongly sized or zero field, a kind outside 1 to 3, an unknown critical key; a first key of a child that is not a path; a file entry against a manifest of another object, DEK, version, class, blob ID or blob hash | TV-21 | `Schema`, `ZeroValue`, `UnknownCritical`, `Path`, `Binding`, `NonCanonical`, `Truncated` | FS-10, FS-20, FS-71–FS-73, FS-65, M-40, T-86 |
 | Empty path, leading, trailing or doubled slash, `.` or `..` component, NUL byte, component of 256 bytes, path of 4,097 bytes; the same limits at 255 and 4,096 and every other byte are accepted | TV-21 | `Path`, `Ok` | FS-71, M-37, T-83 |
 
 ---
