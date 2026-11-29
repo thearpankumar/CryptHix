@@ -399,6 +399,7 @@ jobs:
           name: fuzz-artifacts
           path: tests/fuzz/artifacts/
           if-no-files-found: ignore
+          retention-days: 30
 
   # Advisory: surviving mutants in the changed lines are reported, not blocking.
   mutants:
@@ -431,8 +432,12 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-out
-          path: mutants.out/
+          # The results only: the log of every mutant's build made this nearly all of the storage.
+          path: |
+            mutants.out/*.txt
+            mutants.out/outcomes.json
           if-no-files-found: ignore
+          retention-days: 7
 
   ci-ok:
     name: CI OK
