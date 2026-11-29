@@ -69,9 +69,9 @@ jobs:
           tools: cargo-fuzz@0.13.2
       - name: Install the pinned nightly
         run: rustup toolchain install nightly-2026-10-15 --profile minimal
-      # Each night starts from the previous night's corpus.
+      # Each night starts from the previous night's corpus. PR runs restore it but never save.
       - name: Restore the corpus
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -81,6 +81,12 @@ jobs:
           TARGET: ${{ matrix.target }}
           SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '1200' || '30' }}
         run: cargo xtask fuzz "$TARGET" --time "$SECONDS_PER_TARGET"
+      - name: Save the corpus
+        if: github.ref == 'refs/heads/master'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
       - name: Upload crashing inputs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -88,6 +94,7 @@ jobs:
           name: fuzz-artifacts-${{ matrix.target }}
           path: tests/fuzz/artifacts/
           if-no-files-found: ignore
+          retention-days: 30
 
   deep-tests:
     name: Deep property tests (release)
@@ -191,9 +198,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel builds zstd's x86_64 assembly (the Huffman decoder) with Apple clang,
-        # which neither the Arm macOS runner nor Linux does.
-        os: [macos-15, macos-15-intel, windows-2025, ubuntu-24.04-arm]
+        # xcode-27 is GitHub's label for macOS 27, which has Arm runners only, so Intel stays on
+        # macOS 26. macos-26-intel builds zstd's x86_64 assembly (the Huffman decoder) with Apple
+        # clang, which neither the Arm macOS runner nor Linux does.
+        os: [xcode-27, macos-26-intel, windows-2025, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -276,6 +284,7 @@ jobs:
         with:
           name: coverage-lcov
           path: lcov.info
+          retention-days: 7
 
   mutants:
     name: Mutants shard ${{ matrix.shard }}/4
@@ -312,8 +321,12 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-out-${{ matrix.shard }}
-          path: mutants.out/
+          # The results only: the log of every mutant's build made this nearly all of the storage.
+          path: |
+            mutants.out/*.txt
+            mutants.out/outcomes.json
           if-no-files-found: ignore
+          retention-days: 7
 
   links:
     name: External links

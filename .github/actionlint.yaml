@@ -1,0 +1,5 @@
+# actionlint has no other setting for labels it does not know yet, hence the key's name. No
+# self-hosted runner is used: xcode-27 is GitHub's own macOS 27 image, newer than actionlint 1.7.12.
+self-hosted-runner:
+  labels:
+    - xcode-27
