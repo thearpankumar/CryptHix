@@ -26,6 +26,13 @@
       ],
       "description": "limits count bytes, not characters"
     },
+    "EveryByte": {
+      "cites": [
+        "FS-71",
+        "T-59"
+      ],
+      "description": "no byte but NUL and the slash is refused: no normalisation or character filter is applied"
+    },
     "TotalLimit": {
       "cites": [
         "FS-71",
@@ -103,6 +110,18 @@
       "tests": [
         {
           "tcId": 1,
+          "comment": "every byte except NUL and the slash, in three components",
+          "flags": [
+            "EveryByte",
+            "BytesNotCharacters"
+          ],
+          "inputs": {
+            "path": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f2f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 2,
           "comment": "one component",
           "flags": [
             "Normal"
@@ -113,7 +132,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 2,
+          "tcId": 3,
           "comment": "nested components",
           "flags": [
             "Normal"
@@ -124,7 +143,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 3,
+          "tcId": 4,
           "comment": "a component of 255 bytes",
           "flags": [
             "ComponentLimit"
@@ -135,7 +154,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 4,
+          "tcId": 5,
           "comment": "a component of 256 bytes",
           "flags": [
             "ComponentLimit"
@@ -146,7 +165,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 5,
+          "tcId": 6,
           "comment": "255 and 256 bytes after another component",
           "flags": [
             "ComponentLimit"
@@ -157,7 +176,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 6,
+          "tcId": 7,
           "comment": "85 three-byte characters are 255 bytes",
           "flags": [
             "ComponentLimit",
@@ -169,7 +188,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 7,
+          "tcId": 8,
           "comment": "255 bytes of characters and one more byte",
           "flags": [
             "ComponentLimit",
@@ -181,7 +200,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 8,
+          "tcId": 9,
           "comment": "a path of exactly 4,096 bytes",
           "flags": [
             "TotalLimit"
@@ -193,7 +212,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 9,
+          "tcId": 10,
           "comment": "a path of 4,097 bytes",
           "flags": [
             "TotalLimit"
@@ -205,7 +224,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 10,
+          "tcId": 11,
           "comment": "an empty path",
           "flags": [
             "EmptyComponent"
@@ -216,7 +235,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 11,
+          "tcId": 12,
           "comment": "a lone slash",
           "flags": [
             "EmptyComponent",
@@ -228,7 +247,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 12,
+          "tcId": 13,
           "comment": "an absolute path",
           "flags": [
             "EmptyComponent",
@@ -240,7 +259,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 13,
+          "tcId": 14,
           "comment": "a trailing slash",
           "flags": [
             "EmptyComponent",
@@ -252,7 +271,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 14,
+          "tcId": 15,
           "comment": "two slashes in a row",
           "flags": [
             "EmptyComponent"
@@ -263,7 +282,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 15,
+          "tcId": 16,
           "comment": "a dot component",
           "flags": [
             "DotComponent"
@@ -274,7 +293,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 16,
+          "tcId": 17,
           "comment": "a dot in the middle",
           "flags": [
             "DotComponent"
@@ -285,7 +304,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 17,
+          "tcId": 18,
           "comment": "a dot at the end",
           "flags": [
             "DotComponent"
@@ -296,7 +315,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 18,
+          "tcId": 19,
           "comment": "a dot-dot component",
           "flags": [
             "DotDotComponent"
@@ -307,7 +326,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 19,
+          "tcId": 20,
           "comment": "a dot-dot that escapes",
           "flags": [
             "DotDotComponent"
@@ -318,7 +337,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 20,
+          "tcId": 21,
           "comment": "a dot-dot in the middle",
           "flags": [
             "DotDotComponent"
@@ -329,7 +348,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 21,
+          "tcId": 22,
           "comment": "a dot-dot at the end",
           "flags": [
             "DotDotComponent"
@@ -340,7 +359,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 22,
+          "tcId": 23,
           "comment": "three dots are a name",
           "flags": [
             "NotDots"
@@ -351,7 +370,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 23,
+          "tcId": 24,
           "comment": "a name that starts with two dots",
           "flags": [
             "NotDots"
@@ -362,7 +381,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 24,
+          "tcId": 25,
           "comment": "a hidden file",
           "flags": [
             "NotDots"
@@ -373,7 +392,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 25,
+          "tcId": 26,
           "comment": "a NUL byte in a component",
           "flags": [
             "Nul"
@@ -384,7 +403,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 26,
+          "tcId": 27,
           "comment": "a NUL byte at the end",
           "flags": [
             "Nul"
@@ -395,7 +414,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 27,
+          "tcId": 28,
           "comment": "a lone NUL byte",
           "flags": [
             "Nul"
@@ -406,7 +425,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 28,
+          "tcId": 29,
           "comment": "a backslash is an ordinary byte",
           "flags": [
             "OrdinaryBytes"
@@ -417,7 +436,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 29,
+          "tcId": 30,
           "comment": "control characters other than NUL are ordinary bytes",
           "flags": [
             "OrdinaryBytes"
@@ -428,7 +447,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 30,
+          "tcId": 31,
           "comment": "a bidirectional control character is an ordinary byte",
           "flags": [
             "OrdinaryBytes"
@@ -439,7 +458,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 31,
+          "tcId": 32,
           "comment": "bytes that are not UTF-8 are a valid path",
           "flags": [
             "OrdinaryBytes"
@@ -450,7 +469,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 32,
+          "tcId": 33,
           "comment": "an overlong encoding of a dot is not a dot",
           "flags": [
             "OrdinaryBytes"
@@ -461,7 +480,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 33,
+          "tcId": 34,
           "comment": "precomposed i with diaeresis",
           "flags": [
             "NoNormalisation"
@@ -472,7 +491,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 34,
+          "tcId": 35,
           "comment": "decomposed i with diaeresis: another path",
           "flags": [
             "NoNormalisation"
@@ -483,7 +502,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 35,
+          "tcId": 36,
           "comment": "a space is an ordinary byte",
           "flags": [
             "OrdinaryBytes"
@@ -494,7 +513,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 36,
+          "tcId": 37,
           "comment": "sixteen components of 255 bytes, 4,095 bytes in all",
           "flags": [
             "TotalLimit"
@@ -507,5 +526,5 @@
       ]
     }
   ],
-  "numberOfTests": 36
+  "numberOfTests": 37
 }

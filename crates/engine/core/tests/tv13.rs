@@ -28,40 +28,19 @@ use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::NestedType;
 use serde_json::Value;
 
-use common::VectorSet;
+use common::{VectorSet, comment, expect, usize_of};
 
 const FILE: &str = "crypthix/v0/tv-13-manifest.json";
 
 /// The groups of TV-13 and their sizes.
 const GROUPS: [(&str, usize); 6] = [
     ("MerkleRoot", 14),
-    ("ManifestBody", 61),
+    ("ManifestBody", 62),
     ("ChainCheck", 10),
     ("ManifestSeal", 3),
-    ("ManifestOpen", 40),
+    ("ManifestOpen", 42),
     ("ManifestLimit", 2),
 ];
-
-fn comment(test: &Value) -> &str {
-    test["comment"].as_str().expect("comment")
-}
-
-fn expect(test: &Value) -> &str {
-    test["expect"].as_str().expect("expect")
-}
-
-fn usize_of(value: u64) -> usize {
-    usize::try_from(value).expect("fits")
-}
-
-fn ints(test: &Value, key: &str) -> Vec<u64> {
-    test["inputs"][key]
-        .as_array()
-        .unwrap_or_else(|| panic!("input {key}"))
-        .iter()
-        .map(|value| value.as_u64().expect("an integer"))
-        .collect()
-}
 
 fn hash32(bytes: &[u8]) -> Hash32 {
     Hash32::try_from_bytes(bytes.try_into().expect("32 bytes")).expect("non-zero")
@@ -128,7 +107,7 @@ fn leaves(blob_ids: &[u8], ct_hashes: &[u8], plain_lens: &[u64]) -> Vec<ChunkLea
 fn check_merkle(test: &Value) {
     let blob_ids = common::input(test, "blobIds");
     let ct_hashes = common::input(test, "ctHashes");
-    let lens = ints(test, "plainLens");
+    let lens = common::input_ints(test, "plainLens");
     let list = leaves(&blob_ids, &ct_hashes, &lens);
     let root = merkle_root(&list);
     assert_eq!(

@@ -51,8 +51,17 @@ fn tests() -> Vec<TestCase> {
     let euro = "€".repeat(85).into_bytes();
     let mut euro_over = euro.clone();
     euro_over.push(b'x');
+    // Every byte but NUL and '/' in three components, so a validator that refuses any other
+    // byte (a control byte, 0x0b, 0x80, 0xff) fails here.
+    let every_byte = [
+        (0x01u8..=0x2e).collect::<Vec<u8>>(),
+        (0x30..=0x7f).collect(),
+        (0x80..=0xff).collect(),
+    ]
+    .join(&b'/');
     #[rustfmt::skip]
     let tests = vec![
+        case("every byte except NUL and the slash, in three components", &["EveryByte", "BytesNotCharacters"], &every_byte, true),
         case("one component", &["Normal"], b"file.txt", true),
         case("nested components", &["Normal"], b"a/b/c.txt", true),
         case("a component of 255 bytes", &["ComponentLimit"], &components(1, 255), true),
@@ -106,6 +115,11 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "BytesNotCharacters",
             &["FS-71", "T-59"],
             "limits count bytes, not characters",
+        ),
+        (
+            "EveryByte",
+            &["FS-71", "T-59"],
+            "no byte but NUL and the slash is refused: no normalisation or character filter is applied",
         ),
         (
             "TotalLimit",

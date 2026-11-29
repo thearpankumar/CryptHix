@@ -121,3 +121,28 @@ pub(crate) fn output_ints(test: &Value, key: &str) -> Vec<u64> {
 pub(crate) fn has_input(test: &Value, key: &str) -> bool {
     test["inputs"].get(key).is_some()
 }
+
+/// The test's comment, for assertion messages.
+pub(crate) fn comment(test: &Value) -> &str {
+    test["comment"].as_str().expect("comment")
+}
+
+/// The error name (or `Ok`) the test expects.
+pub(crate) fn expect(test: &Value) -> &str {
+    test["expect"].as_str().expect("expect")
+}
+
+/// A JSON integer as a length.
+pub(crate) fn usize_of(value: u64) -> usize {
+    usize::try_from(value).expect("fits")
+}
+
+/// A list of integers given as an input.
+pub(crate) fn input_ints(test: &Value, key: &str) -> Vec<u64> {
+    test["inputs"][key]
+        .as_array()
+        .unwrap_or_else(|| panic!("input {key}"))
+        .iter()
+        .map(|value| value.as_u64().expect("an integer"))
+        .collect()
+}

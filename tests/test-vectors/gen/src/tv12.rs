@@ -325,6 +325,7 @@ fn tests(seed: &[u8; 32]) -> Vec<TestCase> {
     let good = pre::pre(0x08, 168 + (1 << 18));
     let mut bad_magic = good.clone();
     bad_magic[0] ^= 1;
+    let bad_magic_order = bad_magic.clone();
     let mut bad_fmt = good.clone();
     bad_fmt[9] = 1;
     let mut bad_suite = good.clone();
@@ -544,6 +545,64 @@ fn tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "Layout",
     ));
 
+    // Two faults at once: the first check in the order of FS-62 to FS-64 decides, which is the
+    // name, the preamble, the seal, the header's fields, then the pack hash (FS-93).
+    let mut s = with_pre(bad_magic_order);
+    s.id = IdMode::Flipped;
+    tests.push(s.case(
+        "a name that differs from the hash, and a wrong magic",
+        "Order",
+        "ShardHash",
+    ));
+    let mut s = base();
+    s.header.reserved[0] = 1;
+    s.id = IdMode::Flipped;
+    tests.push(s.case(
+        "a name that differs from the hash, and a reserved byte not zero",
+        "Order",
+        "ShardHash",
+    ));
+    let mut flags_order = good.clone();
+    flags_order[15] = 1;
+    let mut s = with_pre(flags_order);
+    s.sealer = Some(PackCtx {
+        pack_key: other.pack_key,
+        ..ctx.clone()
+    });
+    tests.push(s.case(
+        "non-zero flags, and a header sealed under another pack key",
+        "Order",
+        "Flags",
+    ));
+    let mut s = base();
+    s.sealer = Some(PackCtx {
+        pack_key: other.pack_key,
+        ..ctx.clone()
+    });
+    s.header.k = 0;
+    s.record_k = 0;
+    tests.push(s.case(
+        "a header sealed under another pack key, and a k of 0",
+        "Order",
+        "Decrypt",
+    ));
+    let mut s = base();
+    s.header.reserved[0] = 1;
+    s.record_hash = Some(pack_hash(b"another pack"));
+    tests.push(s.case(
+        "a reserved byte not zero, and a pack hash that is another pack's",
+        "Order",
+        "Layout",
+    ));
+    let mut s = base();
+    s.header.stripe_len += 64;
+    s.header.pack_hash = pack_hash(b"another pack");
+    tests.push(s.case(
+        "a stripe_len 64 bytes too long, and a header pack hash that is another pack's",
+        "Order",
+        "Layout",
+    ));
+
     // Erasure coding is Phase 4: a Phase 1 reader has no decoder for it.
     let mut s = base();
     s.header.k = 2;
@@ -718,6 +777,11 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "HeaderFields",
             &["FS-62", "M-39", "T-39"],
             "reserved bytes, k, m, index, class, lengths and the pack ID agree with FS-62 and the pack record",
+        ),
+        (
+            "Order",
+            &["FS-93", "FS-62", "FS-63", "FS-64", "T-47"],
+            "a shard that breaks two rules gives the error of the first check: name against hash, preamble, header seal, header fields, then the pack hash",
         ),
         (
             "ErasureP4",

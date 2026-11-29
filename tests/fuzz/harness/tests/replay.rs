@@ -29,23 +29,23 @@ fn target(name: &str) -> Target {
 /// drives it.
 const MIN_SEEDS: [(&str, usize); 16] = [
     ("preamble", 54),
-    ("cbor_document", 169),
-    ("cbor_differential", 169),
+    ("cbor_document", 186),
+    ("cbor_differential", 186),
     ("store_key", 6),
     ("config_toml", 5),
     ("id_text", 9),
-    ("cx_open", 103),
+    ("cx_open", 105),
     ("verifying_key", 3),
     ("inner_plaintext", 19),
     ("decompress", 37),
-    ("data_blob_open", 132),
+    ("data_blob_open", 134),
     ("chunker", 22),
     // TV-11 (header CBOR with its size class and kind), TV-12 (shard header plaintexts), TV-13
     // (manifest bodies) and TV-21 (paths).
-    ("pack_header", 51),
-    ("shard_open", 50),
-    ("manifest_open", 74),
-    ("index_path", 36),
+    ("pack_header", 68),
+    ("shard_open", 54),
+    ("manifest_open", 75),
+    ("index_path", 37),
 ];
 
 #[test]

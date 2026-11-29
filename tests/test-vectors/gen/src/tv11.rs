@@ -213,7 +213,7 @@ fn build_case(
     let list = entries(kind, lengths);
     let keys: Vec<u8> = list.iter().flat_map(|e| e.loc.clone()).collect();
     let key_len = if kind == 1 { 49 } else { 33 };
-    build_with_keys(comment, flag, ctx, kind, key_len, keys, lengths)
+    build_with_keys(comment, flag, ctx, kind, key_len, &keys, lengths)
 }
 
 fn build_with_keys(
@@ -222,14 +222,14 @@ fn build_with_keys(
     ctx: &PackCtx,
     kind: u8,
     key_len: usize,
-    keys: Vec<u8>,
+    keys: &[u8],
     lengths: &[u64],
 ) -> TestCase {
     let mut inputs = ctx.inputs();
     inputs.extend([
         ("packKind", Input::Int(i64::from(kind))),
         ("locKeyLen", Input::Int(int(key_len))),
-        ("locKeys", Input::Bytes(keys)),
+        ("locKeys", Input::Bytes(keys.to_vec())),
         (
             "blobLens",
             Input::Ints(lengths.iter().map(|l| int64(*l)).collect()),
@@ -242,7 +242,15 @@ fn build_with_keys(
     let hdr_len = hdr_len_for(header_cbor(&[0; 16], u64::from(kind), &list).len());
     let needed = total + hdr_len as u64 + 4;
     let class = (18u8..=24).find(|class| needed <= 1u64 << class);
-    let expected_error = if lengths.iter().any(|l| *l < 72) {
+    // A key with an all-zero ID is refused when the key is made, before the pack is built.
+    let zero_id = keys.chunks(key_len).any(|key| {
+        let (object_id, blob_id) = key[1..].split_at(key.len() - 33);
+        let zero = |id: &[u8]| id.iter().all(|byte| *byte == 0);
+        zero(blob_id) || (!object_id.is_empty() && zero(object_id))
+    });
+    let expected_error = if zero_id {
+        Some("ZeroValue")
+    } else if lengths.iter().any(|l| *l < 72) {
         Some("Layout")
     } else if key_len != if kind == 1 { 49 } else { 33 } {
         Some("Schema")
@@ -385,7 +393,34 @@ fn build_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         &ctx,
         1,
         33,
-        loc(2, 0),
+        &loc(2, 0),
+        &[100],
+    ));
+    tests.push(build_with_keys(
+        "a data key with a zero blob ID",
+        "WriterRefuses",
+        &ctx,
+        1,
+        49,
+        &[&[1u8][..], &loc(1, 0)[1..17], &[0; 32]].concat(),
+        &[100],
+    ));
+    tests.push(build_with_keys(
+        "a data key with a zero object ID",
+        "WriterRefuses",
+        &ctx,
+        1,
+        49,
+        &[&[1u8][..], &[0; 16], &loc(1, 0)[17..]].concat(),
+        &[100],
+    ));
+    tests.push(build_with_keys(
+        "a meta key with a zero blob ID",
+        "WriterRefuses",
+        &ctx,
+        2,
+        33,
+        &[&[2u8][..], &[0; 32]].concat(),
         &[100],
     ));
     tests.push(build_with_keys(
@@ -394,7 +429,7 @@ fn build_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         &ctx,
         2,
         49,
-        loc(1, 0),
+        &loc(1, 0),
         &[100],
     ));
     tests
@@ -1031,6 +1066,223 @@ fn open_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         );
     }
 
+    // Location keys against the pack kind and FS-03: shape first, then the IDs inside.
+    let id_a = &loc(1, 1)[1..17];
+    let id_b = &loc(1, 1)[17..];
+    let with_key = |pack_kind: u64, key: &[u8], length: u64| {
+        cbor::map(&[
+            (-1, cbor::bstr(id)),
+            (-2, cbor::uint(pack_kind)),
+            (
+                -3,
+                cbor::array(&[cbor::array(&[
+                    cbor::bstr(key),
+                    cbor::uint(0),
+                    cbor::uint(length),
+                ])]),
+            ),
+        ])
+    };
+    let key_cases: Vec<(u8, &'static str, &'static str, Vec<u8>)> = vec![
+        (
+            1,
+            "a location key of 49 bytes that starts with 0x07",
+            "Schema",
+            [&[7u8][..], id_a, id_b].concat(),
+        ),
+        (
+            1,
+            "a location key of 49 bytes that starts with 0x00",
+            "Schema",
+            [&[0u8][..], id_a, id_b].concat(),
+        ),
+        (
+            1,
+            "a data key whose object ID is zero",
+            "ZeroValue",
+            [&[1u8][..], &[0; 16], id_b].concat(),
+        ),
+        (
+            1,
+            "a data key whose blob ID is zero",
+            "ZeroValue",
+            [&[1u8][..], id_a, &[0; 32]].concat(),
+        ),
+        (
+            2,
+            "a location key of 49 bytes that starts with 0x01 in a meta pack",
+            "Schema",
+            loc(1, 1),
+        ),
+        (
+            2,
+            "a location key of 33 bytes that starts with 0x00",
+            "Schema",
+            [&[0u8][..], id_a, id_a].concat(),
+        ),
+        (
+            2,
+            "a location key of 33 bytes that starts with 0x01",
+            "Schema",
+            [&[1u8][..], id_a, id_a].concat(),
+        ),
+        (
+            2,
+            "a location key of 33 bytes that starts with 0x07",
+            "Schema",
+            [&[7u8][..], id_a, id_a].concat(),
+        ),
+        (
+            2,
+            "a meta key whose blob ID is zero",
+            "ZeroValue",
+            [&[2u8][..], &[0; 32]].concat(),
+        ),
+    ];
+    for (kind, comment, expect, key) in key_cases {
+        let flag = if expect == "ZeroValue" {
+            "LocKeyZero"
+        } else {
+            "LocKeyShape"
+        };
+        tests.push(
+            Open::new(r, kind, &[], rand())
+                .cbor(with_key(u64::from(kind), &key, 100))
+                .case(comment, flag, expect),
+        );
+    }
+    // The edges of the meta kinds 0x02 to 0x06 are accepted.
+    let edge = |lead: u8, n: u8| Entry {
+        loc: [&[lead][..], blake3::hash(&[0x30, n]).as_bytes()].concat(),
+        offset: u64::from(n) * 100,
+        length: 100,
+    };
+    tests.push(Open::new(r, 2, &[edge(2, 0), edge(6, 1)], rand()).case(
+        "meta keys of kind 0x02 and 0x06, the edges of the range",
+        "LocKeyShape",
+        "Ok",
+    ));
+
+    // Two faults at once: the first failing check in the order of FS-60 and FS-93 decides.
+    let mut both = Open::new(r, 1, &one, rand());
+    both.hdr_len_field = Some(4097);
+    tests.push(both.header(good.clone()).case(
+        "hdr_len not a power of two, and a header that does not open",
+        "Order",
+        "Layout",
+    ));
+    let mut both = Open::new(r, 1, &one, rand());
+    both.hdr_len_field = Some(4097);
+    tests.push(both.header(tamper(100)).case(
+        "hdr_len not a power of two, and a header with a changed byte",
+        "Order",
+        "Layout",
+    ));
+    let mut bad_order = Open::new(r, 1, &[], rand()).cbor(
+        [
+            vec![0xa3],
+            cbor::key(-2),
+            cbor::uint(1),
+            cbor::key(-1),
+            cbor::bstr(id),
+            cbor::key(-3),
+            list_cbor.clone(),
+        ]
+        .concat(),
+    );
+    bad_order.pad_at = Some(bad_order.cbor.len() + 5);
+    tests.push(bad_order.case(
+        "keys out of order, and a non-zero byte in the padding",
+        "Order",
+        "NonCanonical",
+    ));
+    let mut bad_schema = Open::new(r, 1, &[], rand()).cbor(cbor::map(&[
+        (-1, cbor::bstr(id)),
+        (-2, cbor::uint(3)),
+        (-3, list_cbor.clone()),
+    ]));
+    bad_schema.pad_at = Some(bad_schema.cbor.len() + 5);
+    tests.push(bad_schema.case(
+        "a pack kind of 3, and a non-zero byte in the padding",
+        "Order",
+        "Padding",
+    ));
+    tests.push(
+        Open::new(r, 1, &[], rand())
+            .cbor(cbor::map(&[
+                (-1, cbor::bstr(&wrong_id)),
+                (-2, cbor::uint(3)),
+                (-3, list_cbor.clone()),
+            ]))
+            .case("a pack kind of 3 and another pack ID", "Order", "Schema"),
+    );
+    let out_of_bounds = |key: &[u8], length: u64| {
+        cbor::array(&[cbor::array(&[
+            cbor::bstr(key),
+            cbor::uint(0),
+            cbor::uint(length),
+        ])])
+    };
+    tests.push(
+        Open::new(r, 1, &[], rand())
+            .cbor(cbor::map(&[
+                (-1, cbor::bstr(&wrong_id)),
+                (-2, cbor::uint(1)),
+                (-3, out_of_bounds(&one[0].loc, 71)),
+            ]))
+            .case(
+                "another pack ID, and an entry of 71 bytes",
+                "Order",
+                "Binding",
+            ),
+    );
+    tests.push(
+        Open::new(r, 1, &[], rand())
+            .cbor(cbor::map(&[
+                (-1, cbor::bstr(id)),
+                (-2, cbor::uint(1)),
+                (-3, out_of_bounds(&[2; 34], 71)),
+            ]))
+            .case(
+                "a location key of 34 bytes, and an entry of 71 bytes",
+                "Order",
+                "Schema",
+            ),
+    );
+    tests.push(
+        Open::new(r, 1, &[], rand())
+            .cbor(cbor::map(&[
+                (-1, cbor::bstr(id)),
+                (-2, cbor::uint(1)),
+                (
+                    -3,
+                    out_of_bounds(&[&[1u8][..], id_a, &[0; 32]].concat(), 71),
+                ),
+            ]))
+            .case(
+                "a data key with a zero blob ID, and an entry of 71 bytes",
+                "Order",
+                "ZeroValue",
+            ),
+    );
+    let first_bad = cbor::array(&[
+        cbor::array(&[cbor::bstr(&one[0].loc), cbor::uint(0), cbor::uint(71)]),
+        cbor::array(&[cbor::bstr(&[2; 34]), cbor::uint(100), cbor::uint(100)]),
+    ]);
+    tests.push(
+        Open::new(r, 1, &[], rand())
+            .cbor(cbor::map(&[
+                (-1, cbor::bstr(id)),
+                (-2, cbor::uint(1)),
+                (-3, first_bad),
+            ]))
+            .case(
+                "an entry of 71 bytes, then an entry with a key of 34 bytes",
+                "Order",
+                "Layout",
+            ),
+    );
+
     // The entries against the pack (all in u64 arithmetic).
     let end = body_end(18);
     let entry = |n: u8, offset: u64, length: u64| Entry {
@@ -1166,6 +1418,21 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "Binding",
             &["FS-60", "FS-58", "M-8", "T-35"],
             "the header names this pack and this kind",
+        ),
+        (
+            "LocKeyShape",
+            &["FS-60", "FS-58", "T-39"],
+            "a location key is 49 bytes starting 0x01 in a data pack or 33 bytes starting 0x02 to 0x06 in a meta pack",
+        ),
+        (
+            "LocKeyZero",
+            &["FS-03", "FS-60", "T-39"],
+            "an all-zero object ID or blob ID inside a location key is a zero value, after the key's shape",
+        ),
+        (
+            "Order",
+            &["FS-93", "FS-60", "T-39"],
+            "a header that breaks two rules gives the error of the first in the order of FS-60: pack length and hdr_len, seal, CBOR item, padding, schema, binding, then each entry in turn",
         ),
         (
             "EntryBounds",

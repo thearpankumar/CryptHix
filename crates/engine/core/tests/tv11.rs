@@ -21,28 +21,16 @@ use crypthix_crypto::label::{AadLabel, HashLabel};
 use crypthix_types::id::{PackId, VaultId};
 use serde_json::Value;
 
-use common::VectorSet;
+use common::{VectorSet, comment, expect, usize_of};
 
 const FILE: &str = "crypthix/v0/tv-11-pack.json";
 
 /// The groups of TV-11 and their sizes.
 const GROUPS: [(&str, usize); 3] = [
-    ("PackBuild", 28),
+    ("PackBuild", 31),
     ("PackHeaderSeal", 3),
-    ("PackHeaderOpen", 69),
+    ("PackHeaderOpen", 88),
 ];
-
-fn comment(test: &Value) -> &str {
-    test["comment"].as_str().expect("comment")
-}
-
-fn expect(test: &Value) -> &str {
-    test["expect"].as_str().expect("expect")
-}
-
-fn usize_of(value: u64) -> usize {
-    usize::try_from(value).expect("fits")
-}
 
 fn keys(test: &Value) -> PackKeys {
     PackKeys::derive(
@@ -55,15 +43,6 @@ fn keys(test: &Value) -> PackKeys {
 
 fn kind(code: u64) -> PackKind {
     PackKind::from_code(u8::try_from(code).expect("a code")).expect("a pack kind")
-}
-
-fn ints(test: &Value, key: &str) -> Vec<u64> {
-    test["inputs"][key]
-        .as_array()
-        .unwrap_or_else(|| panic!("input {key}"))
-        .iter()
-        .map(|value| value.as_u64().expect("an integer"))
-        .collect()
 }
 
 /// The error name of a failed read or write; anything else is a bug in the set-up.
@@ -103,18 +82,18 @@ fn check_build(test: &Value) {
     let kind = kind(common::int(test, "packKind"));
     let key_len = usize_of(common::int(test, "locKeyLen"));
     let loc_keys = common::input(test, "locKeys");
-    let lens = ints(test, "blobLens");
-    let blobs: Vec<(LocKey, Vec<u8>)> = lens
-        .iter()
-        .zip(loc_keys.chunks(key_len.max(1)))
-        .zip(1u8..)
-        .map(|((len, key), value)| {
-            (
-                LocKey::from_bytes(key).expect("a location key"),
-                vec![value; usize_of(*len)],
-            )
-        })
-        .collect();
+    let lens = common::input_ints(test, "blobLens");
+    let mut blobs: Vec<(LocKey, Vec<u8>)> = Vec::new();
+    for ((len, key), value) in lens.iter().zip(loc_keys.chunks(key_len.max(1))).zip(1u8..) {
+        // A key with a zero ID is refused when it is made (FS-03).
+        match LocKey::from_bytes(key) {
+            Ok(key) => blobs.push((key, vec![value; usize_of(*len)])),
+            Err(error) => {
+                assert_eq!(error.name(), expect(test), "{}", comment(test));
+                return;
+            }
+        }
+    }
     assert_eq!(
         blobs.len(),
         lens.len(),

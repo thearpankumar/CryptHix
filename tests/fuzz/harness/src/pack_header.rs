@@ -13,7 +13,13 @@ use crypthix_crypto::aad::Aad;
 use crypthix_crypto::cx_aead::{self, NonceKind, OVERHEAD};
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::AadLabel;
+use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{PackId, VaultId};
+
+use crate::oracle::{OracleLimits, accepts};
+
+/// The longest input whose item the padding check below looks for, since it tries each prefix.
+const PADDING_CHECK_MAX: usize = 1024;
 
 fn keys() -> PackKeys {
     PackKeys::derive(
@@ -31,7 +37,8 @@ fn keys() -> PackKeys {
 ///
 /// If arbitrary bytes open, any failure is not a format error, or an accepted header has
 /// entries that overlap, are out of order, are shorter than a seal, reach past the pack's
-/// body or have a `loc_key` of the wrong length for the kind.
+/// body or have a `loc_key` of the wrong length for the kind, or the padding rule of FS-60 differs
+/// from the minicbor oracle's reading of where the item ends.
 pub fn pack_header(data: &[u8]) {
     run(data);
 }
@@ -81,11 +88,13 @@ fn run(data: &[u8]) -> bool {
     let mut pack = vec![0u8; pack_len - 4 - sealed.len()];
     pack.extend_from_slice(&sealed);
     pack.extend_from_slice(&u32::try_from(sealed.len()).expect("fits").to_be_bytes());
-    match open_pack_header(
+    let opened = open_pack_header(
         &keys,
         kind,
         &VerifiedPack::assume_verified(&pack, size_class),
-    ) {
+    );
+    check_padding(&plaintext, rest.len(), &opened);
+    match opened {
         Ok(entries) => {
             let body_end = (pack_len - 4 - hdr_len) as u64;
             let mut next = 0u64;
@@ -104,5 +113,31 @@ fn run(data: &[u8]) -> bool {
         }
         Err(ReadError::Format(_)) => false,
         Err(other) => panic!("a header gave {other:?}, which is not a format error"),
+    }
+}
+
+/// FS-60 against a second reading: the item is the shortest prefix of the plaintext that the
+/// minicbor oracle takes as a document, and only then is the rest required to be zero. A tail
+/// with a non-zero byte after a valid item is `Padding`; a zero tail, or no valid item at all,
+/// never is (the CBOR rules come first). An item that ends in zero bytes is not padding.
+fn check_padding<T: std::fmt::Debug>(
+    plaintext: &[u8],
+    rest_len: usize,
+    opened: &Result<T, ReadError>,
+) {
+    if rest_len > PADDING_CHECK_MAX {
+        return;
+    }
+    let end = plaintext.len().min(rest_len + 9);
+    let item_len = (1..=end).find(|len| accepts(&plaintext[..*len], &OracleLimits::FS_11));
+    let is_padding = matches!(opened, Err(ReadError::Format(FormatError::Padding)));
+    match item_len {
+        Some(len) if plaintext[len..].iter().any(|byte| *byte != 0) => {
+            assert!(
+                is_padding,
+                "an item of {len} bytes then a stray byte gave {opened:?}"
+            );
+        }
+        _ => assert!(!is_padding, "no stray byte after the item, yet {opened:?}"),
     }
 }

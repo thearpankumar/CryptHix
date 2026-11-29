@@ -1014,6 +1014,17 @@
         },
         {
           "tcId": 58,
+          "comment": "two chunk lengths of 2^63 whose sum wraps to the plaintext length",
+          "flags": [
+            "ChunkLenLimit"
+          ],
+          "inputs": {
+            "body": "ad20509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb12600275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288284582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1b8000000000000000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1b8000000000000000582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed29022a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 59,
           "comment": "a chunk length of 2^32 − 1, the most the tree commits to",
           "flags": [
             "ChunkLenLimit"
@@ -1027,7 +1038,7 @@
           "reencodes": 1
         },
         {
-          "tcId": 59,
+          "tcId": 60,
           "comment": "a root that differs in one bit",
           "flags": [
             "Merkle"
@@ -1038,7 +1049,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 60,
+          "tcId": 61,
           "comment": "a chunk dropped from the middle, count and length fixed",
           "flags": [
             "Merkle"
@@ -1049,7 +1060,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 61,
+          "tcId": 62,
           "comment": "the final chunk missing, count and length fixed",
           "flags": [
             "Merkle"
@@ -1060,7 +1071,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 62,
+          "tcId": 63,
           "comment": "a chunk duplicated, count and length fixed",
           "flags": [
             "Merkle"
@@ -1071,7 +1082,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 63,
+          "tcId": 64,
           "comment": "two chunks reordered",
           "flags": [
             "Merkle"
@@ -1082,7 +1093,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 64,
+          "tcId": 65,
           "comment": "a chunk dropped, nothing else changed",
           "flags": [
             "ChunkList"
@@ -1093,7 +1104,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 65,
+          "tcId": 66,
           "comment": "a chunk length changed, sum fixed",
           "flags": [
             "Merkle"
@@ -1104,7 +1115,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 66,
+          "tcId": 67,
           "comment": "a ct_hash changed",
           "flags": [
             "Merkle"
@@ -1115,7 +1126,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 67,
+          "tcId": 68,
           "comment": "the tree root without the count wrapped around it",
           "flags": [
             "Merkle"
@@ -1126,7 +1137,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 68,
+          "tcId": 69,
           "comment": "a root that commits to a count of 5",
           "flags": [
             "Merkle"
@@ -1137,7 +1148,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 69,
+          "tcId": 70,
           "comment": "leaves that do not commit to their position",
           "flags": [
             "Merkle"
@@ -1148,7 +1159,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 70,
+          "tcId": 71,
           "comment": "leaves hashed with the node prefix",
           "flags": [
             "Merkle"
@@ -1159,7 +1170,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 71,
+          "tcId": 72,
           "comment": "three chunks with the odd leaf repeated",
           "flags": [
             "Merkle"
@@ -1170,7 +1181,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 72,
+          "tcId": 73,
           "comment": "a single chunk whose root is its bare leaf hash",
           "flags": [
             "Merkle"
@@ -1181,7 +1192,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 73,
+          "tcId": 74,
           "comment": "an empty object with another root",
           "flags": [
             "Merkle"
@@ -1192,7 +1203,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 74,
+          "tcId": 75,
           "comment": "a broken chain, count and root together: the chain first",
           "flags": [
             "Order"
@@ -1203,7 +1214,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 75,
+          "tcId": 76,
           "comment": "a wrong count and root together: the count first",
           "flags": [
             "Order"
@@ -1219,7 +1230,7 @@
       "type": "ChainCheck",
       "tests": [
         {
-          "tcId": 76,
+          "tcId": 77,
           "comment": "the first version, nothing before it",
           "flags": [
             "Chain"
@@ -1232,7 +1243,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 77,
+          "tcId": 78,
           "comment": "version 2 on version 1 with its hash",
           "flags": [
             "Chain"
@@ -1245,7 +1256,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 78,
+          "tcId": 79,
           "comment": "the largest version on the one before",
           "flags": [
             "Chain"
@@ -1258,7 +1269,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 79,
+          "tcId": 80,
           "comment": "version 1 with a version before it",
           "flags": [
             "Chain"
@@ -1271,7 +1282,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 80,
+          "tcId": 81,
           "comment": "a gap: version 3 on version 1",
           "flags": [
             "Chain"
@@ -1284,7 +1295,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 81,
+          "tcId": 82,
           "comment": "a repeat: version 2 on version 2",
           "flags": [
             "Chain"
@@ -1297,7 +1308,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 82,
+          "tcId": 83,
           "comment": "a step back: version 2 on version 3",
           "flags": [
             "Chain"
@@ -1310,7 +1321,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 83,
+          "tcId": 84,
           "comment": "version 2 on version 1 with another hash",
           "flags": [
             "Chain"
@@ -1323,7 +1334,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 84,
+          "tcId": 85,
           "comment": "version 2 with nothing before it",
           "flags": [
             "Chain"
@@ -1336,7 +1347,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 85,
+          "tcId": 86,
           "comment": "the largest version on itself",
           "flags": [
             "Chain"
@@ -1354,7 +1365,7 @@
       "type": "ManifestSeal",
       "tests": [
         {
-          "tcId": 86,
+          "tcId": 87,
           "comment": "a first version of four chunks",
           "flags": [
             "Seal"
@@ -1380,7 +1391,7 @@
           "sealed": "5247c4523173884c1d7cd5242bdf07cb746c70149431bc21ff8b209d9757a8446b0908d7074e6d2f18207f254727742dfb54ca5f99f7f9db0eca17cfa65606e2d96b15549a02b4c7cc17dc4dbc848166a4b4e705d69447f5244ae9ae9d893865663f272b4d0a60d33a12242fed7fbe5ad1f04e979077678fc5158d68e780b98f43ac0c0714064da58ff700e3a7bd6a843542ffb55ed00eddbc0d46dd724454fc2135110923f464d75c31eba0547abf79318da2b91ee5171c50877cd3171de9064b349e3af78fbb6ce3657cdb84adb0cefdd9bc72795ffdeed01f7f44310ae60b09ab59457c685909c66d004af12cdccbd63ecf5018a0a726e50225819d318a29560c64294f81438117f5a92f56aa4bfd96cd82b221f1e2e815b357e840e990b1e5c73397792772f30bf828451d06b7f29691c5d8dadbf4b029cd39658931f9f81cb46c095ffcc5a2e18db4831c8dcc62a240b053d6e5b1d450fbd766e117e214cbcad30bad87027e9eb96072a468d0c96debfe24dfdf9f43f2c37bbc06f88c28212b0a2f75cd7b8380cddd8e2307aff8d90daf6d9338c8a59a111678fdcd80f5399d453411d209e0c925b4d11afe51a32933c664778dd6862aeb852f49426662ad64529735bfc579c086f44ec5bc3b6057a840a08f96b2e2bfe731686a1c4989bc97cbc4b0831c13d51c4ca46255f86371481bc7f3a5cea42f5f8b0abb7ff548da7f0e9fefd9d40a184ed73ef8bf56752d8b0afea5b767e62c57bca0281cc146d0e1cd4d65e475a09c2e53d21b213d2c8416c6b8696ed2991910c67aaba6299c385a3a34885f0322c36459c86e0f53ada4d5aa0db08f1a58d59d5205dce5e7883934a3df9dbcfcb4defd3a6d015ae3eb4adec9b4177514758feb2211d1a15f22a5fe0a9a187d2cffc4f21a46f6"
         },
         {
-          "tcId": 87,
+          "tcId": 88,
           "comment": "a second version of the secret class",
           "flags": [
             "Seal"
@@ -1406,7 +1417,7 @@
           "sealed": "c0995c06fcdfc6f850821bea9196a331d67b0a763ae453a3bf95abf231a5b8c772b65d833aba144271074991c7512c61111c97ac97192c32979dc2cbfef7881569582cd132637da5e9d332e7584e531bc328bce78fae44718a651ac7e3354e2ca95c0b24358a19d536d1d48378f5879207dd6d55cd4e5a7c833461d6a4384c08a2be641a017e4ff81549da94322638009df6ec450b1c38ef67a2496a4419b3a0725cd04ec3e3eafc1767fbc919dc197a4c3818843f2265dfb3a549975d8f8f5a44c6b6016f7b985245d820ca4d78d7c336aa21ebeafb499cea68d5599de3f057cffb127dfa49722bf2e77bbfe7fda7012bcdb73f343908aafcec6fc9bdca8173ddc541fdf01fea5eb9f04de9c1994291eb64286c8c2f04a2c6996f49437ef8605b3d7435f7bf24429dd26789fad92615b703fd867b14f0b8841781ae416fc948f830a104306545c3c3edd9ea7225fd001b66cbd2755cdb52cb2c3ea1d2a4066b39745302bd048078162f42dad88b25b288401eacb6211c1534b75305b916515b664ea1b55cba25dab1dcf59656ddc509ac5b48b955e942d9d52a6862f566d360d15b2e3fb93d9184728a556a1c330a259e57ea51267f387f6294537209a1a3718b1fe2dbbc61899f3627872b22831026637939ebc46fccd8c2806c7f0dbd644e80099a2c531fd7e0517f4d0c511c4cb5a6dd1a76b7ef0797e73f17fbf1b0f2684df7ff00229d5d4ea57a2f25fd6e52690bb7b7ef45beafe1978707d2cbaa310629ca6aa3617d7c27f5044fae78f69074bb7e2c84a82c8c5bbaea620c569f41ed552a478b5d811a736c1fa80aeafe53c73581c263248544ddff8bbf31912a05237f72c06e1f4ee1d1ce12e69895dfca1f9ae3a4793e9acbe96d8d0116896b2b9c30fe42b105dbd1d75fd3e8435066ace7445cedf359dc8aac2073fef56a09df48994858aad61eb2696b2aa611f08b"
         },
         {
-          "tcId": 88,
+          "tcId": 89,
           "comment": "an empty object",
           "flags": [
             "Seal"
@@ -1437,7 +1448,7 @@
       "type": "ManifestOpen",
       "tests": [
         {
-          "tcId": 89,
+          "tcId": 90,
           "comment": "a manifest that opens",
           "flags": [
             "Opens"
@@ -1458,7 +1469,7 @@
           "body": "ad20509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
         },
         {
-          "tcId": 90,
+          "tcId": 91,
           "comment": "a second version that opens",
           "flags": [
             "Opens"
@@ -1479,7 +1490,7 @@
           "body": "ad20509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a2202235820f85d00e33c8c60bb2839137db4fdde916ac8693dac5c354972fbceb884906cd52400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
         },
         {
-          "tcId": 91,
+          "tcId": 92,
           "comment": "read as version 2 though sealed as 1",
           "flags": [
             "Seal"
@@ -1499,7 +1510,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 92,
+          "tcId": 93,
           "comment": "read under another blob ID",
           "flags": [
             "Seal"
@@ -1519,7 +1530,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 93,
+          "tcId": 94,
           "comment": "read in another vault",
           "flags": [
             "Seal"
@@ -1539,7 +1550,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 94,
+          "tcId": 95,
           "comment": "read as another object",
           "flags": [
             "Seal"
@@ -1559,7 +1570,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 95,
+          "tcId": 96,
           "comment": "read under another DEK ID",
           "flags": [
             "Seal"
@@ -1579,7 +1590,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 96,
+          "tcId": 97,
           "comment": "read under another DEK",
           "flags": [
             "Seal"
@@ -1599,7 +1610,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 97,
+          "tcId": 98,
           "comment": "read under another DEK salt",
           "flags": [
             "Seal"
@@ -1619,7 +1630,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 98,
+          "tcId": 99,
           "comment": "a nonce byte changed",
           "flags": [
             "Seal"
@@ -1639,7 +1650,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 99,
+          "tcId": 100,
           "comment": "a commitment byte changed",
           "flags": [
             "Seal"
@@ -1659,7 +1670,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 100,
+          "tcId": 101,
           "comment": "a ciphertext byte changed",
           "flags": [
             "Seal"
@@ -1679,7 +1690,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 101,
+          "tcId": 102,
           "comment": "the last tag byte changed",
           "flags": [
             "Seal"
@@ -1699,7 +1710,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 102,
+          "tcId": 103,
           "comment": "an all-zero nonce",
           "flags": [
             "Seal"
@@ -1719,7 +1730,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 103,
+          "tcId": 104,
           "comment": "71 bytes, one short of a seal",
           "flags": [
             "Seal"
@@ -1739,7 +1750,7 @@
           "expect": "Truncated"
         },
         {
-          "tcId": 104,
+          "tcId": 105,
           "comment": "an envelope of two items",
           "flags": [
             "Envelope"
@@ -1759,7 +1770,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 105,
+          "tcId": 106,
           "comment": "an envelope of four items",
           "flags": [
             "Envelope"
@@ -1779,7 +1790,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 106,
+          "tcId": 107,
           "comment": "a signer field of 31 bytes",
           "flags": [
             "Envelope"
@@ -1799,7 +1810,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 107,
+          "tcId": 108,
           "comment": "a signature of 63 bytes",
           "flags": [
             "Envelope"
@@ -1819,7 +1830,47 @@
           "expect": "Schema"
         },
         {
-          "tcId": 108,
+          "tcId": 109,
+          "comment": "a signer field of 32 zero bytes",
+          "flags": [
+            "Envelope"
+          ],
+          "inputs": {
+            "dek": "a7073a466aa648a6115ea9561ba8434ef5abf6eda4a884012adfffd8b51807e9",
+            "dekSalt": "34a612727a203580423b01a93651ff194834108d569f0015024995999f6ae3c3",
+            "vaultId": "9119a04552253cfbe1ccbf91cf1b83fd",
+            "objectId": "7a57441157c9131a6b060da9124e8a3a",
+            "dekId": "62f7bc7696325cf78ff15cf01d61edb1",
+            "objectVersion": "1",
+            "blobId": "37df352e200a59f9617312ddf910c3363ce237a9b3731b07b1ff9b616235f548",
+            "signerKey": "50cebaf9c377ddedb42ebf9a6783cf90f4a1f556d81452594e969c4ee8c1b576",
+            "signerDeviceId": "b88597a183ba02c9463d8746e8eddd1a",
+            "sealed": "642a01c6ff17cfa5f874441cd4b1cdd8640022a2963c6c2f8eb77964ef7aec0f5c86778719160bddfdd68d989f89648ef468891f55e2723ae7524040723a03a09a93d7f98eb17aadb65cff63245738cfda7dbac5603eb0f43fba1427ad9464308e2efbb7c695e690dd29fdd46e67029c642ca3839b03adfef41dd01e712527eedcc9198739a52fa20c29a74bdd2f09f5a7320d8c3e4662c1ed7f9dfe3cf79deeccd7b8446ff4dbf331b550ac26d74d2b6f11f478bfbee7cb9cb5862b0afda986449065389b49b16211156bd60a7bed12d58beb93a7a960e66105112ceb7cbda7642e175b65dc1b09ac71fd33fef7c0c9973c7917aec52ac3200828660f900885e0d1994f8c84493a5a79346ae79da092c423d36d7dacbed436aab95e53fa6e5c5670a8014d43d71187995d162b34ec38c6112dcbde9fb9deaf3166b8d051a1b6d18e7218a6a381692ae6b515bd12b6acbdb97cbcc66dbc18f871e236e9f15daddb9239852db41732fe3baf75f19a092f6445eb4743de952e0ed8338f47b4af7af58418ccee705f8b482aa35b43abc679e1cd8a13718fb4a3e9ebdc4ae628c093fcd0c8b0190299c64b592bfa09fdf67a4bb14fd6f5f5f78c9d28fc21a36029cee383d349d24029517bd5e58d4b529f76209a4b2dc964e550a033ce208a30f710c424b676de91581ad786b155fea64b8a3e6dd304eb3f20f9cd8d00775a455e1ab557a62100ee406fe1fb335cc53001d6d776819d59f1e87ef0a8e6084f5394b6d0367eddb5d3a1d2a03abaacdb767c7769e613ea72560d40719df9f634b5e6d30808a66855a65d32749e8b88a388e158157fae49ba9a4e090b5827556285005042f282a7b650b59588475d54e4f5fbb1c95bdd409f75501fdadbb7d3ca8eacf62457fdd35565b50058405861fc"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 110,
+          "comment": "a signature of 64 zero bytes under the certified key ID",
+          "flags": [
+            "Envelope"
+          ],
+          "inputs": {
+            "dek": "a7073a466aa648a6115ea9561ba8434ef5abf6eda4a884012adfffd8b51807e9",
+            "dekSalt": "34a612727a203580423b01a93651ff194834108d569f0015024995999f6ae3c3",
+            "vaultId": "9119a04552253cfbe1ccbf91cf1b83fd",
+            "objectId": "7a57441157c9131a6b060da9124e8a3a",
+            "dekId": "62f7bc7696325cf78ff15cf01d61edb1",
+            "objectVersion": "1",
+            "blobId": "37df352e200a59f9617312ddf910c3363ce237a9b3731b07b1ff9b616235f548",
+            "signerKey": "50cebaf9c377ddedb42ebf9a6783cf90f4a1f556d81452594e969c4ee8c1b576",
+            "signerDeviceId": "b88597a183ba02c9463d8746e8eddd1a",
+            "sealed": "b090ee79cbace13319062af4a6ee7832b6acf334c42a8b304f5250dbbe07e73c729e27f947e060dcce642576264ae4dac5206cf6b8d7ac381f1f6c95845b2cf8546b46d91e9788f468dad3a81b8c438e1181ceb7b0a68b129316e6870bef28b10be4e095bf9bf3344cf5e54dcf90bc3e030733765d24e146d7b0d0713d80e2844f336cfa63ea9255ebda09a52edad83a3db554969c96273ea992cd529d4844bbf3f076be65bc1057523afd57b14df1885ec3072dddd66097627a865e220e322959351f99ddf97666260d0a2649de2444fd3d2e74f1965545eed0fb22556f731d583520890f192587e0a92165d579053017d6b1f8e3517b1865135f22a81922566f99f06e74095f7316f434992a916e8742b389b7affadde4a65f554590d955ccd1f38f5709067d340f38f2b134030c5941db2163adbcaee4e1c8eeb901ae119dd53244bd6e6761da796ad100207f1ae85d0c12875deabaa14cc894cb2547fad0868bc47c352da249eedb19ebace3f0a2abafa792efb29efd684d9389d1cd8057c7b7555874f8c942371f0a1c154345dce4a7fd8e71d44b9be92895ec1cf5d4121834d8b49763505bf6bb5893bf3cf3bbb68a7164a7db80753d6e3945a8b85e16c0ffde42ef0938c06744089f1deec35edc4f2df86453495b5fef9032b6f15ceb5ed51a182519f9b19d4bbad763938ad1b0fed0eeab690b016d12ad55a8627b4eeca699e84b8898e4bd94b94883cfd73e12dc496e2c7e697d5c32a9a0cf1255182f2fb4feac1cc3799ef80dce9bf6b25102cb47eefe8c4253abbae9711b6a79988dba65636a853ef495b65a50e50a9f483ea97c252c2c5e3270b9c1422c728cbccdc2102223b839de7aa33d0cb703db46395f3e7607020c9b8efad0c02a8fd132e508a66b9a776300fc9dc4858d"
+          },
+          "expect": "Signature"
+        },
+        {
+          "tcId": 111,
           "comment": "a body that is a map, not bytes",
           "flags": [
             "Envelope"
@@ -1839,7 +1890,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 109,
+          "tcId": 112,
           "comment": "an indefinite-length envelope",
           "flags": [
             "Envelope"
@@ -1859,7 +1910,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 110,
+          "tcId": 113,
           "comment": "a byte after the envelope",
           "flags": [
             "Envelope"
@@ -1879,7 +1930,7 @@
           "expect": "TrailingBytes"
         },
         {
-          "tcId": 111,
+          "tcId": 114,
           "comment": "signed by another device than the certified one: its key ID in the envelope",
           "flags": [
             "Signer"
@@ -1899,7 +1950,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 112,
+          "tcId": 115,
           "comment": "the certified key ID over another device's signature",
           "flags": [
             "Signer"
@@ -1919,7 +1970,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 113,
+          "tcId": 116,
           "comment": "a signature that differs in one bit",
           "flags": [
             "Signer"
@@ -1939,7 +1990,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 114,
+          "tcId": 117,
           "comment": "a body changed after it was signed",
           "flags": [
             "Signer"
@@ -1959,7 +2010,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 115,
+          "tcId": 118,
           "comment": "a manifest signature made under the root's label",
           "flags": [
             "Signer"
@@ -1979,7 +2030,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 116,
+          "tcId": 119,
           "comment": "a signature made under the context of a log entry",
           "flags": [
             "Signer"
@@ -1999,7 +2050,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 117,
+          "tcId": 120,
           "comment": "a signature made under the context of a shard file",
           "flags": [
             "Signer"
@@ -2019,7 +2070,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 118,
+          "tcId": 121,
           "comment": "a bad signature on a body that is not valid CBOR: the signature first",
           "flags": [
             "Order"
@@ -2039,7 +2090,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 119,
+          "tcId": 122,
           "comment": "a body of another vault",
           "flags": [
             "Binding"
@@ -2059,7 +2110,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 120,
+          "tcId": 123,
           "comment": "a body of another object",
           "flags": [
             "Binding"
@@ -2079,7 +2130,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 121,
+          "tcId": 124,
           "comment": "a body of another DEK ID",
           "flags": [
             "Binding"
@@ -2099,7 +2150,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 122,
+          "tcId": 125,
           "comment": "a body that says version 2 in a blob sealed as 1",
           "flags": [
             "Binding"
@@ -2119,7 +2170,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 123,
+          "tcId": 126,
           "comment": "a body whose author is not the certified device",
           "flags": [
             "Binding"
@@ -2139,7 +2190,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 124,
+          "tcId": 127,
           "comment": "a signed body with its keys out of order",
           "flags": [
             "Body"
@@ -2159,7 +2210,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 125,
+          "tcId": 128,
           "comment": "a signed body with a key missing",
           "flags": [
             "Body"
@@ -2179,7 +2230,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 126,
+          "tcId": 129,
           "comment": "a signed body with a chunk count of 3",
           "flags": [
             "Body"
@@ -2199,7 +2250,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 127,
+          "tcId": 130,
           "comment": "a signed body with a wrong Merkle root",
           "flags": [
             "Body"
@@ -2219,7 +2270,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 128,
+          "tcId": 131,
           "comment": "a signed body of version 1 with a previous hash",
           "flags": [
             "Body"
@@ -2244,7 +2295,7 @@
       "type": "ManifestLimit",
       "tests": [
         {
-          "tcId": 129,
+          "tcId": 132,
           "comment": "212,313 chunks, the most a manifest holds",
           "flags": [
             "Limit"
@@ -2268,7 +2319,7 @@
           "sealedLen": 16773082
         },
         {
-          "tcId": 130,
+          "tcId": 133,
           "comment": "212,314 chunks, one more",
           "flags": [
             "Limit"
@@ -2293,5 +2344,5 @@
       ]
     }
   ],
-  "numberOfTests": 130
+  "numberOfTests": 133
 }

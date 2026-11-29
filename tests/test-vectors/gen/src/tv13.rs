@@ -758,6 +758,21 @@ fn body_tests(stream: &mut Stream, mf: &Mf) -> Vec<TestCase> {
         huge.body(),
         None,
     ));
+    // Two lengths of 2^63 add up to 2^64, which wraps to the plaintext length 0 in 64 bits. The
+    // limit of a chunk length comes first, so the sum never wraps in a manifest that reaches it.
+    let mut wraps = mf.clone();
+    wraps.chunks.truncate(2);
+    wraps.chunks[0].plain_len = 1 << 63;
+    wraps.chunks[1].plain_len = 1 << 63;
+    wraps.plaintext_len = 0;
+    wraps.count = 2;
+    tests.push(body_with(
+        "two chunk lengths of 2^63 whose sum wraps to the plaintext length",
+        "ChunkLenLimit",
+        "Limit",
+        wraps.body(),
+        None,
+    ));
     let mut at_cap = mf.clone();
     at_cap.chunks[0].plain_len = u64::from(u32::MAX);
     at_cap = Mf::new(&at_cap, at_cap.chunks.clone());
@@ -1396,6 +1411,20 @@ fn open_tests(stream: &mut Stream, mf: &Mf) -> Vec<TestCase> {
         "Envelope",
         "Schema",
         sealed_env(envelope(&body, &device.key_id(), &sig[..63])),
+        None,
+    ));
+    tests.push(reader.case(
+        "a signer field of 32 zero bytes",
+        "Envelope",
+        "ZeroValue",
+        sealed_env(envelope(&body, &[0; 32], &sig)),
+        None,
+    ));
+    tests.push(reader.case(
+        "a signature of 64 zero bytes under the certified key ID",
+        "Envelope",
+        "Signature",
+        sealed_env(envelope(&body, &device.key_id(), &[0; 64])),
         None,
     ));
     tests.push(reader.case(

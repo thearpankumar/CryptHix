@@ -21,24 +21,12 @@ use crypthix_crypto::mac;
 use crypthix_types::id::{PackId, ShardId, VaultId};
 use serde_json::Value;
 
-use common::VectorSet;
+use common::{VectorSet, comment, expect, usize_of};
 
 const FILE: &str = "crypthix/v0/tv-12-shard.json";
 
 /// The groups of TV-12 and their sizes.
-const GROUPS: [(&str, usize); 3] = [("ShardHeaderSeal", 3), ("ShardBuild", 3), ("ShardOpen", 54)];
-
-fn comment(test: &Value) -> &str {
-    test["comment"].as_str().expect("comment")
-}
-
-fn expect(test: &Value) -> &str {
-    test["expect"].as_str().expect("expect")
-}
-
-fn usize_of(value: u64) -> usize {
-    usize::try_from(value).expect("fits")
-}
+const GROUPS: [(&str, usize); 3] = [("ShardHeaderSeal", 3), ("ShardBuild", 3), ("ShardOpen", 60)];
 
 fn keys(test: &Value) -> PackKeys {
     PackKeys::derive(

@@ -13,7 +13,7 @@ use common::VectorSet;
 const FILE: &str = "crypthix/v0/tv-21-path-index.json";
 
 /// The groups of TV-21 and their sizes. Part 4 of the item adds the index tree groups.
-const GROUPS: [(&str, usize); 1] = [("Path", 36)];
+const GROUPS: [(&str, usize); 1] = [("Path", 37)];
 
 /// A path given as `path` hex, or as `pathPattern` repeated to `pathLength` bytes.
 fn path(test: &Value) -> Vec<u8> {
