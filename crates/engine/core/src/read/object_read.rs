@@ -252,3 +252,151 @@ fn open_with_any(
     }
     Err(last)
 }
+
+#[cfg(test)]
+mod tests {
+    //! Inputs the public API cannot build: a store written by a real commit, then one field of the
+    //! manifest or of the index entry the reader holds made wrong, so each check is reached with
+    //! every check before it passing (F-025).
+
+    use crypthix_testkit::MemoryBackend;
+    use crypthix_types::backend::ReadMode;
+
+    use super::*;
+    use crate::blob::ObjectClass;
+    use crate::index::EntryKind;
+    use crate::root::LastAccepted;
+    use crate::test_vault::{TestVault, committed, noise, put_owned};
+    use crate::write::Base;
+
+    /// Runs `body` on the reader of a file of about a dozen chunks and its index entry.
+    fn with_file(body: impl FnOnce(ObjectRead<'_>, FileEntry, &VaultReader<'_>)) {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let root = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![put_owned("f", ObjectClass::Ordinary, noise(3 << 20, 1))],
+                )
+                .expect("commits"),
+        );
+        let opened = vault.open_root(&root, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            crate::read::TreeRoots::from(&opened),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let entry = reader.entry(b"f").expect("reads").expect("there");
+        let EntryKind::File(file) = *entry.kind() else {
+            panic!("a file")
+        };
+        let verifying = vault.signer.verifying_key();
+        let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
+        let read = reader.open_file(&file, &signers).expect("opens");
+        assert!(read.manifest.chunks.len() > 3, "several chunks");
+        body(read, file, &reader);
+    }
+
+    fn open_with(file: &FileEntry, reader: &VaultReader<'_>) -> Result<(), ReadError> {
+        let vault = TestVault::new();
+        let verifying = vault.signer.verifying_key();
+        let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
+        reader.open_file(file, &signers).map(|_| ())
+    }
+
+    #[test]
+    fn finish_before_the_last_chunk_is_a_chunk_list_error() {
+        with_file(|mut read, _, _| {
+            let _first = read.next_chunk().expect("reads").expect("a chunk");
+            let error = read.finish();
+            assert_eq!(error, Err(ReadError::Format(FormatError::ChunkList)));
+        });
+    }
+
+    #[test]
+    fn a_mac_that_is_not_the_manifests_fails_the_finish_with_signature() {
+        with_file(|mut read, _, _| {
+            read.manifest.plaintext_mac = hash::hash(HashLabel::Blob, b"another plaintext");
+            while read.next_chunk().expect("reads").is_some() {}
+            assert_eq!(
+                read.finish(),
+                Err(ReadError::Format(FormatError::Signature))
+            );
+        });
+    }
+
+    #[test]
+    fn a_whole_read_finishes_with_its_counts() {
+        with_file(|mut read, _, _| {
+            let mut total = 0u64;
+            while let Some(chunk) = read.next_chunk().expect("reads") {
+                total += chunk.len() as u64;
+            }
+            let chunks = read.manifest.chunks.len() as u64;
+            assert_eq!(
+                read.finish(),
+                Ok(ReadComplete {
+                    plaintext_len: total,
+                    chunks
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn a_chunk_whose_hash_is_not_the_manifests_is_binding_and_the_reader_stays_failed() {
+        with_file(|mut read, _, _| {
+            read.manifest.chunks[1].ct_hash = hash::hash(HashLabel::Blob, b"not the blob");
+            assert!(read.next_chunk().expect("the first is right").is_some());
+            let error = read.next_chunk().map(|_| ());
+            assert_eq!(error, Err(ReadError::Format(FormatError::Binding)));
+            // The next call is not another try at the chunk: the reader is failed.
+            let again = read.next_chunk().map(|_| ());
+            assert_eq!(again, Err(ReadError::Format(FormatError::ChunkList)));
+            assert_eq!(
+                read.finish(),
+                Err(ReadError::Format(FormatError::ChunkList))
+            );
+        });
+    }
+
+    #[test]
+    fn a_signed_length_that_is_not_the_blobs_is_binding() {
+        with_file(|mut read, _, _| {
+            read.manifest.chunks[0].ct_len += 1;
+            let error = read.next_chunk().map(|_| ());
+            assert_eq!(error, Err(ReadError::Format(FormatError::Binding)));
+        });
+    }
+
+    #[test]
+    fn a_manifest_hash_that_is_not_the_index_entrys_is_binding_before_anything_is_decrypted() {
+        with_file(|_, mut file, reader| {
+            file.manifest_ref.blob_hash = hash::hash(HashLabel::Blob, b"another manifest");
+            // A wrong version too: were the hash not checked first, the AAD would make the open
+            // fail with `Decrypt`.
+            file.object_version += 1;
+            assert_eq!(
+                open_with(&file, reader),
+                Err(ReadError::Format(FormatError::Binding))
+            );
+        });
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_the_index_entrys_is_binding() {
+        // A class that the signed manifest does not have: everything before the binding passes.
+        with_file(|_, mut file, reader| {
+            file.class = ObjectClass::Secret;
+            assert_eq!(
+                open_with(&file, reader),
+                Err(ReadError::Format(FormatError::Binding))
+            );
+        });
+    }
+}

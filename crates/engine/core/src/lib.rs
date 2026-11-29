@@ -238,5 +238,12 @@ pub mod shard;
 pub mod table;
 #[cfg(test)]
 mod test_data;
+// The end-to-end test vault of `tests/vault`, so unit tests can build real stores and then
+// reach private state to build inputs the public API cannot (F-025).
+#[cfg(test)]
+extern crate self as crypthix_core;
+#[cfg(test)]
+#[path = "../tests/vault/mod.rs"]
+mod test_vault;
 pub mod tree;
 pub mod write;
