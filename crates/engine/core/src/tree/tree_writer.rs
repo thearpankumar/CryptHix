@@ -12,7 +12,7 @@ use crate::tree::open_node::OpenNode;
 use crate::tree::{MAX_DEPTH, NodeLimits, TreeEntry, TreeRef, TreeRoot};
 
 /// Builds a tree from entries pushed in strictly increasing key order, one level at a time. Each
-/// level is cut into nodes by the rule of [`split_rule`](crate::tree::split_rule) (FS-95): a
+/// level is cut into nodes by the rule of FS-95 (`split_rule`): a
 /// node ends at a key-dependent boundary once it holds a minimum, and at the bounds of 4,096
 /// items and [`MAX_NODE_BYTES`](crate::tree::MAX_NODE_BYTES) bytes of CBOR, the array head
 /// included, whatever the keys are. The same rule cuts the inner nodes from the children below,

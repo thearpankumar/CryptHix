@@ -11,8 +11,8 @@ use crypthix_crypto::secure_mem::MemError;
 use crate::blob::{MetaContext, MetaKind};
 
 /// `K_split_e` of one kind of tree in one epoch of one vault: a MAC key, used for nothing but
-/// [`SplitKey::word`]. A writer asks it for one word per item, and the item is the last of its
-/// node if the word is small enough for the item's size (FS-95). A reader never needs it.
+/// the keyed word of an item. A writer asks it for one word per item, and the item is a candidate to
+/// end its node if the word has its top bits zero (FS-95). A reader never needs it.
 pub struct SplitKey {
     key: MacKey,
     kind: MetaKind,
