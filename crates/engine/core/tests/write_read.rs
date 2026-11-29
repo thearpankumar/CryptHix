@@ -205,13 +205,16 @@ fn nothing_is_reused_across_objects_for_secret_files_or_single_chunk_files() {
         let old: HashSet<_> = ids(before).into_iter().collect();
         assert!(ids(&after).iter().all(|id| !old.contains(id)), "{name}");
     }
-    // A change of class starts a new object.
+    // A change of class needs a Remove first (FS-96 rule 8) and starts a new object.
     let third = committed(
         vault
             .commit_to(
                 &backend,
                 Base::After(&root2),
-                vec![put("a", ObjectClass::Secret, &content)],
+                vec![
+                    Change::Remove(vault::path("a")),
+                    put("a", ObjectClass::Secret, &content),
+                ],
             )
             .expect("commits"),
     );
