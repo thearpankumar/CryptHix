@@ -3,7 +3,9 @@
 use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 
-use crate::tree::{MAX_FANOUT, TreeEntry, TreeRef};
+#[cfg(feature = "vectors")]
+use crate::tree::MAX_FANOUT;
+use crate::tree::{TreeEntry, TreeRef};
 
 /// A child entry of an inner node: `{-1 first key, -2 reference, -3 leaf count}`.
 #[derive(Clone, Debug)]
@@ -183,7 +185,7 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
 }
 
 /// Reads one node on its own and returns the number of entries below it: the node checks of
-/// [`Node::decode`] with the format's fan-out, for the TV-10 runner and the fuzz targets.
+/// `Node::decode` with the format's fan-out, for the TV-10 runner and the fuzz targets.
 /// Public only with the `vectors` feature.
 ///
 /// # Errors

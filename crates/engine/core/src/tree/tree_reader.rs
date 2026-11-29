@@ -16,7 +16,7 @@ use crate::tree::{MAX_DEPTH, MAX_FANOUT, NodeSource, TreeEntry, TreeRef, TreeRoo
 /// A node is checked before it is trusted, in this order: its epoch's key is held
 /// (`MissingKey`, before the source is asked), the sealed bytes against `blob_hash`
 /// (`Binding`, before anything is decrypted), the seal (`Decrypt`), then the node itself
-/// ([`Node::decode`]: level, width, key order, child counts) and its place in the tree: its
+/// (`Node::decode`: level, width, key order, child counts) and its place in the tree: its
 /// leaf count equals the one its parent declares, its first key equals the parent's first key
 /// for it, and no key reaches the next sibling's first key (`Merkle`). A lookup reads one node
 /// per level; iteration reads every node once. Nothing is cached.
