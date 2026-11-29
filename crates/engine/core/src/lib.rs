@@ -39,11 +39,13 @@
 //! keyed plaintext MAC), which no code wipes. That metadata is hidden from backends (M-39), not
 //! from a memory dump of the daemon, which holds file plaintext anyway. On Linux a `SecretBuf` is also locked where `RLIMIT_MEMLOCK` allows and kept out
 //! of core dumps; elsewhere, and under Miri, it is plain heap memory
-//! ([`secure_mem`](crypthix_crypto::secure_mem)). Two residuals remain: zstd's working memory is on the C heap, not wiped,
-//! locked or kept from forked children (see [`compress`], R-26), and the gear table, kept in a
-//! `SecretBuf` rather than secret pages, is assumed to leak, since keyed chunkers have been
-//! attacked from observed chunk sizes; Padmé only coarsens those sizes and packs hide them
-//! (T-84).
+//! ([`secure_mem`](crypthix_crypto::secure_mem)). zstd's working memory (its compression and decompression contexts, which keep
+//! pieces of chunk plaintext) comes from the same protected memory through a `ZSTD_customMem`
+//! allocator in `crypthix-crypto` (R-26, see [`compress`]). Residuals remain: copies in registers and on
+//! the stack that no allocator reaches (inside libzstd and in the compiler's spills), and the gear
+//! table, kept in a `SecretBuf` rather than secret pages, is assumed to leak, since keyed
+//! chunkers have been attacked from observed chunk sizes; Padmé only coarsens those sizes and
+//! packs hide them (T-84).
 //!
 //! Errors are [`WriteError`](error::WriteError) and [`ReadError`](error::ReadError). A blob
 //! that does not match what refers to it is always a

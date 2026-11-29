@@ -9,7 +9,8 @@
 //! - [`argon2id`]: Argon2id with the bounds of FS-41;
 //! - [`random`]: keys, IDs and the randomness of every hedged nonce straight from the
 //!   kernel's `getrandom` (FS-01, FS-29, M-36);
-//! - [`secure_mem`]: the protected memory every key and plaintext buffer lives in (O1, T-31).
+//! - [`secure_mem`]: the protected memory every key and plaintext buffer lives in, and the
+//!   memory libzstd's contexts work in, through a `ZSTD_customMem` allocator (O1, T-31, R-26).
 //!
 //! Keys are zeroizing types from [`key`], one per primitive, and never cross a crate API as
 //! bytes (rule 9). Each lives in a slot of protected memory: `memfd_secret` pages where the

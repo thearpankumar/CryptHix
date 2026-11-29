@@ -75,7 +75,41 @@
 //! So a kernel that refused copying calls too would make every key arena fall back a level,
 //! never below the app's minimum, and [`status`](fn@status) would wrongly blame the lock limit.
 //!
+//! # zstd's working memory
+//!
+//! libzstd keeps pieces of chunk plaintext in its contexts (literals and match-finder tables when
+//! compressing, decoded literals and stream buffers when decompressing). [`ZstdCctx`] and
+//! [`ZstdDctx`] make their contexts with `ZSTD_createCCtx_advanced` and
+//! `ZSTD_createDCtx_advanced` and a `ZSTD_customMem` whose allocator maps one block of this module
+//! per allocation, so every byte libzstd allocates, the context and its workspace, is protected
+//! like a [`SecretBuf`]: [`Level::Locked`] where the buffers' share of `RLIMIT_MEMLOCK` allows,
+//! else [`Level::DumpExcluded`] (never [`Level::Secret`], for the reasons below), left out of core
+//! dumps and forked children, between two guard pages, wiped before it is freed and reported by
+//! [`status`](fn@status) like any buffer. Without such memory it is wiped heap memory with
+//! [`Fallback::Platform`], as for buffers. An allocation the kernel refuses makes the allocator
+//! return null, which libzstd reports as its own allocation error; the contexts turn that into
+//! [`ZstdFailure::Memory`], never a verdict on the data.
+//!
+//! The allocator is a few small modules and the only `unsafe` code that libzstd calls back into:
+//! its callbacks are `extern "C"` and panic-free by construction (a panic would abort, never
+//! unwind into C), return null on failure, give memory aligned to 64 bytes, check the size
+//! arithmetic, and find a block's size when it is freed (libzstd does not pass it) in a header at
+//! the start of the block's own mapping. `zstd-sys` binds the functions that take a
+//! `ZSTD_customMem` only behind its `experimental` feature, which `deny.toml` forbids; they, the
+//! struct and the layout checks are declared by hand against the vendored `zstd.h` of libzstd
+//! 1.5.7, and a build against another bundled version fails. The contexts check the version
+//! before their first call, cannot be shared between threads (`Send`, not `Sync`) and, like every
+//! protected memory here, cannot be used in a child forked without `exec` (their methods panic and
+//! dropping them frees nothing).
+//!
+//! A live context keeps the bytes of its last chunk in its protected workspace until they are
+//! overwritten or the context is dropped; only memory libzstd frees is wiped (on drop, and when it
+//! replaces a workspace that no longer fits or has been too large for 128 resets). What no
+//! allocator reaches is not covered: libzstd's stack variables and registers, and the stack copies
+//! of the code that calls it.
+//!
 //! # What this does not cover
+//!
 //!
 //! The final location of every key type and buffer is wiped when it is dropped
 //! (`ZeroizeOnDrop` or a wipe in `Drop`), but copies left behind by moves and by the compiler
@@ -84,7 +118,8 @@
 //! is dropped: CX-AEAD's subkey `K_enc` in the `XChaCha20Poly1305` state for a whole seal or
 //! open, `K_n` in the keyed BLAKE3 state while a seal hashes its plaintext into the nonce, the
 //! HKDF PRK in its HMAC state for each derivation, and the Ed25519 key expanded for each
-//! signature. Hibernation images of locked pages are not covered either.
+//! signature, and libzstd's own stack and registers (see above). Hibernation images of locked pages
+//! are not covered either.
 //!
 //! # Testing
 //!
