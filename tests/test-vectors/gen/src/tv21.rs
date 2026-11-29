@@ -1,0 +1,157 @@
+//! TV-21: the path rules of FS-71. The index tree and the entries of FS-72 and FS-73 are later
+//! groups of this file (the `IndexTree` and entry groups of the encrypt pipeline's fourth part).
+//!
+//! Paths are byte strings. A short path is `path` in hex; a long one is `pathPattern` repeated to
+//! `pathLength` bytes. The expected result comes from reading FS-71 once more here, as a rule per
+//! component, never from `crypthix-core`.
+
+use crate::test_case::{Input, TestCase};
+use crate::vector_set::VectorSet;
+
+fn case(comment: &'static str, flags: &[&'static str], path: &[u8], ok: bool) -> TestCase {
+    let expect = if ok { "Ok" } else { "Path" };
+    TestCase::new(comment, flags, expect, vec![("path", Input::bytes(path))])
+}
+
+/// A path of `n` components of `len` bytes each, joined by `/`.
+fn components(n: usize, len: usize) -> Vec<u8> {
+    vec![vec![b'a'; len]; n].join(&b'/')
+}
+
+/// A long path as a pattern repeated to a length.
+fn long(comment: &'static str, flags: &[&'static str], path: &[u8], ok: bool) -> TestCase {
+    // The pattern is the shortest period of the path, so the file stays small.
+    let period = (1..=path.len())
+        .find(|p| path.iter().enumerate().all(|(i, b)| *b == path[i % p]))
+        .expect("a path is its own period");
+    let expect = if ok { "Ok" } else { "Path" };
+    TestCase::new(
+        comment,
+        flags,
+        expect,
+        vec![
+            ("pathPattern", Input::bytes(&path[..period])),
+            (
+                "pathLength",
+                Input::Int(i64::try_from(path.len()).expect("small")),
+            ),
+        ],
+    )
+}
+
+fn tests() -> Vec<TestCase> {
+    // 16 components of 250 bytes and one of 80, with 16 slashes: 4,096 bytes.
+    let mut longest = components(16, 250);
+    longest.push(b'/');
+    longest.extend_from_slice(&[b'b'; 80]);
+    assert_eq!(longest.len(), 4096);
+    let mut one_over = longest.clone();
+    one_over.push(b'b');
+    // Three-byte characters: 85 of them are 255 bytes, so the limit counts bytes.
+    let euro = "€".repeat(85).into_bytes();
+    let mut euro_over = euro.clone();
+    euro_over.push(b'x');
+    #[rustfmt::skip]
+    let tests = vec![
+        case("one component", &["Normal"], b"file.txt", true),
+        case("nested components", &["Normal"], b"a/b/c.txt", true),
+        case("a component of 255 bytes", &["ComponentLimit"], &components(1, 255), true),
+        case("a component of 256 bytes", &["ComponentLimit"], &components(1, 256), false),
+        case("255 and 256 bytes after another component", &["ComponentLimit"], &[&b"d/"[..], &components(1, 256)].concat(), false),
+        case("85 three-byte characters are 255 bytes", &["ComponentLimit", "BytesNotCharacters"], &euro, true),
+        case("255 bytes of characters and one more byte", &["ComponentLimit", "BytesNotCharacters"], &euro_over, false),
+        long("a path of exactly 4,096 bytes", &["TotalLimit"], &longest, true),
+        long("a path of 4,097 bytes", &["TotalLimit"], &one_over, false),
+        case("an empty path", &["EmptyComponent"], b"", false),
+        case("a lone slash", &["EmptyComponent", "Absolute"], b"/", false),
+        case("an absolute path", &["EmptyComponent", "Absolute"], b"/etc/passwd", false),
+        case("a trailing slash", &["EmptyComponent", "TrailingSlash"], b"a/b/", false),
+        case("two slashes in a row", &["EmptyComponent"], b"a//b", false),
+        case("a dot component", &["DotComponent"], b".", false),
+        case("a dot in the middle", &["DotComponent"], b"a/./b", false),
+        case("a dot at the end", &["DotComponent"], b"a/.", false),
+        case("a dot-dot component", &["DotDotComponent"], b"..", false),
+        case("a dot-dot that escapes", &["DotDotComponent"], b"../x", false),
+        case("a dot-dot in the middle", &["DotDotComponent"], b"a/../b", false),
+        case("a dot-dot at the end", &["DotDotComponent"], b"a/b/..", false),
+        case("three dots are a name", &["NotDots"], b"...", true),
+        case("a name that starts with two dots", &["NotDots"], b"..a/b..", true),
+        case("a hidden file", &["NotDots"], b".hidden/.config", true),
+        case("a NUL byte in a component", &["Nul"], b"a\0b", false),
+        case("a NUL byte at the end", &["Nul"], b"a/b\0", false),
+        case("a lone NUL byte", &["Nul"], b"\0", false),
+        case("a backslash is an ordinary byte", &["OrdinaryBytes"], b"a\\b/c:d", true),
+        case("control characters other than NUL are ordinary bytes", &["OrdinaryBytes"], b"a\x01\n\x7f/b\t", true),
+        case("a bidirectional control character is an ordinary byte", &["OrdinaryBytes"], "a\u{202e}b".as_bytes(), true),
+        case("bytes that are not UTF-8 are a valid path", &["OrdinaryBytes"], &[0xff, 0xfe, b'/', 0xc0, 0xaf], true),
+        case("an overlong encoding of a dot is not a dot", &["OrdinaryBytes"], &[0xc0, 0xae], true),
+        case("precomposed i with diaeresis", &["NoNormalisation"], "na\u{ef}ve".as_bytes(), true),
+        case("decomposed i with diaeresis: another path", &["NoNormalisation"], "nai\u{308}ve".as_bytes(), true),
+        case("a space is an ordinary byte", &["OrdinaryBytes"], b" a / b ", true),
+        case("sixteen components of 255 bytes, 4,095 bytes in all", &["TotalLimit"], &components(16, 255), true),
+    ];
+    tests
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of notes")]
+fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
+    vec![
+        ("Normal", &["FS-71", "M-39"], "a path that keeps every rule"),
+        (
+            "ComponentLimit",
+            &["FS-71", "T-59"],
+            "a component of at most 255 bytes",
+        ),
+        (
+            "BytesNotCharacters",
+            &["FS-71", "T-59"],
+            "limits count bytes, not characters",
+        ),
+        (
+            "TotalLimit",
+            &["FS-71", "T-59"],
+            "a path of at most 4,096 bytes",
+        ),
+        (
+            "EmptyComponent",
+            &["FS-71", "T-59"],
+            "no empty component, which covers the empty path, a leading slash and a doubled slash",
+        ),
+        (
+            "Absolute",
+            &["FS-71", "T-59"],
+            "paths are relative to the vault root",
+        ),
+        ("TrailingSlash", &["FS-71", "T-59"], "no trailing slash"),
+        ("DotComponent", &["FS-71", "T-59"], "no `.` component"),
+        ("DotDotComponent", &["FS-71", "T-59"], "no `..` component"),
+        (
+            "NotDots",
+            &["FS-71", "T-59"],
+            "names that only look like dot components are valid",
+        ),
+        ("Nul", &["FS-71", "T-59"], "no NUL byte anywhere"),
+        (
+            "OrdinaryBytes",
+            &["FS-71", "T-59"],
+            "every other byte is allowed: a path is bytes, never text",
+        ),
+        (
+            "NoNormalisation",
+            &["FS-71", "T-59"],
+            "no Unicode normalisation: two byte strings are two paths",
+        ),
+    ]
+}
+
+pub(crate) fn set() -> VectorSet {
+    VectorSet {
+        file: "tv-21-path-index.json",
+        set: "TV-21",
+        structure: "path-index",
+        seed: None,
+        extra: Vec::new(),
+        notes: notes(),
+        groups: vec![("Path", tests())],
+    }
+}

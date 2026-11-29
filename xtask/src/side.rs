@@ -100,7 +100,8 @@ const FUZZ_TARGETS: [FuzzTarget; 17] = [
     FuzzTarget {
         name: "pack_header",
         dictionary: None,
-        max_len: DEFAULT_MAX_LEN,
+        // A header of 8,192 bytes sealed (FS-60) has about 8,120 bytes of CBOR.
+        max_len: 8 * 1024,
     },
     FuzzTarget {
         name: "shard_open",

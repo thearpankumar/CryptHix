@@ -30,6 +30,15 @@ pub enum SeedTarget {
     /// chunker seed, the vault ID, the data key (all zero for zeros or a pattern) and the
     /// pattern, which the target repeats over the file.
     Chunker,
+    /// The `pack_header` target's input: the size class minus 18, the pack kind minus 1, then the
+    /// CBOR of the header, which the target pads, seals under its own key and reads back.
+    PackHeader,
+    /// The `shard_open` target's input: a 96-byte shard header plaintext.
+    Shard,
+    /// The `manifest_open` target's input: a manifest body, which the target signs and seals.
+    Manifest,
+    /// The `index_path` target's input: a path.
+    Path,
 }
 
 impl SeedTarget {
@@ -48,6 +57,10 @@ impl SeedTarget {
             SeedTarget::Frame => &["decompress"],
             SeedTarget::Chunk => &["data_blob_open"],
             SeedTarget::Chunker => &["chunker"],
+            SeedTarget::PackHeader => &["pack_header"],
+            SeedTarget::Shard => &["shard_open"],
+            SeedTarget::Manifest => &["manifest_open"],
+            SeedTarget::Path => &["index_path"],
         }
     }
 }
@@ -175,6 +188,25 @@ fn zero_run_frame(test: &TestCase) -> Option<Vec<u8>> {
     Some(framed(int_input(test, "plainLen")?, &frame))
 }
 
+/// The `index_path` target's input for a TV-21 test: `path`, or `pathPattern` repeated to
+/// `pathLength` bytes.
+fn path_seed(test: &TestCase) -> Option<Vec<u8>> {
+    if let Some(path) = bytes_input(test, "path") {
+        return Some(path.to_vec());
+    }
+    let length = usize::try_from(int_input(test, "pathLength")?).ok()?;
+    let pattern = bytes_input(test, "pathPattern")?;
+    Some(pattern.iter().copied().cycle().take(length).collect())
+}
+
+/// The `pack_header` target's input for a TV-11 test that gives its header CBOR.
+fn pack_header_seed(test: &TestCase, cbor: &[u8]) -> Option<Vec<u8>> {
+    let kind = u8::try_from(int_input(test, "packKind")?).ok()?;
+    let class = u8::try_from(int_input(test, "sizeClass").unwrap_or(18)).ok()?;
+    let head = [class.checked_sub(18)?, kind.checked_sub(1)?];
+    Some([&head[..], cbor].concat())
+}
+
 /// Every vector input that a fuzz target can start from, plus a few configs, ID texts and
 /// signed messages.
 #[must_use]
@@ -187,7 +219,36 @@ pub fn seeds() -> Vec<Seed> {
             for (key, input) in &test.inputs {
                 let (target, bytes) = match (*key, input) {
                     ("file", Input::Bytes(bytes)) => (SeedTarget::Preamble, bytes.clone()),
-                    ("cbor", Input::Bytes(bytes)) => (SeedTarget::Cbor, bytes.clone()),
+                    ("cbor", Input::Bytes(bytes)) => {
+                        // A pack header's CBOR also seeds the pack header target.
+                        if set.set == "TV-11"
+                            && let Some(input) = pack_header_seed(test, bytes)
+                        {
+                            out.push(Seed {
+                                target: SeedTarget::PackHeader,
+                                name: format!("{prefix}-{:04}-header", index + 1),
+                                bytes: input,
+                            });
+                        }
+                        // The CBOR targets take at most 4,096 bytes; an 8 KiB header is for
+                        // `pack_header` alone.
+                        if bytes.len() > 4096 {
+                            continue;
+                        }
+                        (SeedTarget::Cbor, bytes.clone())
+                    }
+                    ("header", Input::Bytes(bytes)) if set.set == "TV-12" => {
+                        (SeedTarget::Shard, bytes.clone())
+                    }
+                    ("body", Input::Bytes(bytes)) if set.set == "TV-13" && bytes.len() <= 4096 => {
+                        (SeedTarget::Manifest, bytes.clone())
+                    }
+                    ("path" | "pathPattern", Input::Bytes(_)) if set.set == "TV-21" => {
+                        match path_seed(test) {
+                            Some(bytes) => (SeedTarget::Path, bytes),
+                            None => continue,
+                        }
+                    }
                     ("path", Input::Text(path)) => (SeedTarget::StoreKey, path.as_bytes().to_vec()),
                     ("sealed", Input::Bytes(bytes)) => (SeedTarget::Sealed, bytes.clone()),
                     ("inner", Input::Bytes(bytes)) => (SeedTarget::Inner, bytes.clone()),

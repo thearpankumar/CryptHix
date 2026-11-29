@@ -7,6 +7,7 @@
 //! crate's own reading of format spec section 7 ([`cx`]), never with `crypthix-crypto`'s
 //! primitives, so the two implementations check each other.
 
+mod cbor;
 mod cdc;
 mod check;
 mod cx;
@@ -22,7 +23,11 @@ mod tv03;
 mod tv04;
 mod tv05;
 mod tv07;
+mod tv11;
+mod tv12;
+mod tv13;
 mod tv17;
+mod tv21;
 mod vector_set;
 mod zstd_frame;
 

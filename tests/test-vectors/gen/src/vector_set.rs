@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::json::Json;
 use crate::test_case::TestCase;
-use crate::{tv02, tv03, tv04, tv05, tv07, tv17};
+use crate::{tv02, tv03, tv04, tv05, tv07, tv11, tv12, tv13, tv17, tv21};
 
 /// What the generator writes into the `generator` field of a set with no randomness.
 const GENERATOR: &str = "hand-written (crypthix-vector-gen reproduces it)";
@@ -112,6 +112,10 @@ pub fn sets() -> Vec<VectorSet> {
         tv04::set(),
         tv05::set(),
         tv07::set(),
+        tv11::set(),
+        tv12::set(),
+        tv13::set(),
         tv17::set(),
+        tv21::set(),
     ]
 }

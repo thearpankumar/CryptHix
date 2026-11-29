@@ -1,0 +1,1508 @@
+{
+  "set": "TV-12",
+  "structure": "shard",
+  "formatVersion": 0,
+  "suiteId": 1,
+  "generator": "crypthix-vector-gen, seeded test-rng stream, independent section 7 code",
+  "seed": "49e82c213ebb8789f885669454faad42cf7e0911a610dace571829f992b9afd7",
+  "notes": {
+    "HeaderSeal": {
+      "cites": [
+        "FS-62",
+        "FS-29",
+        "M-39"
+      ],
+      "description": "the shard header is sealed under K_sh with the synthetic nonce and the AAD of FS-62; any change to key, IDs, index, preamble or bytes fails to open"
+    },
+    "ShardBuild": {
+      "cites": [
+        "FS-61",
+        "FS-62",
+        "M-39"
+      ],
+      "description": "a k = 1, m = 0 shard is the preamble, the sealed header and the whole pack; rebuilt, it is byte-identical"
+    },
+    "Opens": {
+      "cites": [
+        "FS-62",
+        "FS-64",
+        "T-47"
+      ],
+      "description": "a shard that passes every check returns its pack"
+    },
+    "ShardName": {
+      "cites": [
+        "FS-63",
+        "T-47"
+      ],
+      "description": "the file's hash against its name, before anything is decoded"
+    },
+    "PackHash": {
+      "cites": [
+        "FS-64",
+        "T-47"
+      ],
+      "description": "the pack hash in the header and in the record equals the hash of the pack, checked before any blob is opened"
+    },
+    "Preamble": {
+      "cites": [
+        "FS-06",
+        "FS-07",
+        "T-39"
+      ],
+      "description": "the preamble of a shard, in the order of FS-07; another file type is NameMismatch"
+    },
+    "StripeLength": {
+      "cites": [
+        "FS-62",
+        "T-39"
+      ],
+      "description": "body_len is 168 + stripe_len and the stripe is stripe_len bytes"
+    },
+    "HeaderFields": {
+      "cites": [
+        "FS-62",
+        "M-39",
+        "T-39"
+      ],
+      "description": "reserved bytes, k, m, index, class, lengths and the pack ID agree with FS-62 and the pack record"
+    },
+    "ErasureP4": {
+      "cites": [
+        "FS-61",
+        "FS-62",
+        "T-47"
+      ],
+      "description": "erasure coding with k above 1 or m above 0 is Phase 4; a Phase 1 reader refuses it"
+    }
+  },
+  "testGroups": [
+    {
+      "type": "ShardHeaderSeal",
+      "tests": [
+        {
+          "tcId": 1,
+          "comment": "the header of the only shard of a 2^18 pack",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "785e78c0d323a20a42a596648bb0443ecf79698873d7609cb07288b66b94f8ad",
+            "vaultId": "535dcc3ea66a35dfd1146d8bf6ffdbc4",
+            "packId": "f30f4c3e13da216aa491b22cf939f83c",
+            "shardIndex": 0,
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "header": "f30f4c3e13da216aa491b22cf939f83c0001001200040000000400003fa9e6cd78db219f0286e72375f87a4ae8d29aa98ee434c36bc09e7f850d1f17000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Ok",
+          "nonce": "ea7dfec997011ad4ec6836fe40040a868be5b31e93f7b5a3",
+          "sealed": "ea7dfec997011ad4ec6836fe40040a868be5b31e93f7b5a3487bd131f2ce830988d556651db86c43c9dd473e8ad5dea33de861399049543f73b5eec5e356c90c651de1a38b3ed9b1be4d37c262a655a71e31f565b1adf64faf0cd54f93f2b7fecef1a0ebd4894b3eae516f6b0d0154b666ceafda5748f0b924ea2b5211b4288e221056c6a6668f36a9425a6b3e8df6750dadb0c2897406c2fe31bc292fd7f6a46da681a48656369b"
+        },
+        {
+          "tcId": 2,
+          "comment": "the same header for shard index 1: another AAD, another nonce",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "785e78c0d323a20a42a596648bb0443ecf79698873d7609cb07288b66b94f8ad",
+            "vaultId": "535dcc3ea66a35dfd1146d8bf6ffdbc4",
+            "packId": "f30f4c3e13da216aa491b22cf939f83c",
+            "shardIndex": 1,
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "header": "f30f4c3e13da216aa491b22cf939f83c0001001200040000000400003fa9e6cd78db219f0286e72375f87a4ae8d29aa98ee434c36bc09e7f850d1f17000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Ok",
+          "nonce": "18421fc81b0b8ccc50a6a2b901a4c4ff4fce13b385b64689",
+          "sealed": "18421fc81b0b8ccc50a6a2b901a4c4ff4fce13b385b6468956f08c058f58bd526522426bd39fee8702d7d052f5bb5a426e11f74fc001d684d845b84e98b9847745f4c7de191c1fb3993e6940a2dac1c0187d98acff01ce2c12e716e5bad65633569c64b9608996830937654e3537b3fe974a5529f8f536544cb5500703ea64ede3276995e44c9da915c6d1bb63e5a6b8346cc58d57a1a53933a93e5692df0124419a8d8c1bc9104d"
+        },
+        {
+          "tcId": 3,
+          "comment": "a header that differs in one hash bit: another nonce",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "785e78c0d323a20a42a596648bb0443ecf79698873d7609cb07288b66b94f8ad",
+            "vaultId": "535dcc3ea66a35dfd1146d8bf6ffdbc4",
+            "packId": "f30f4c3e13da216aa491b22cf939f83c",
+            "shardIndex": 0,
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "header": "f30f4c3e13da216aa491b22cf939f83c0001001200040000000400003fa9e6cd78db219f0286e72375f87a4ae8d29aa98ee434c36bc09e7f850d1f16000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Ok",
+          "nonce": "e1ace75ead9eac182aaadd8f524a59c1cd2abee7e8072af2",
+          "sealed": "e1ace75ead9eac182aaadd8f524a59c1cd2abee7e8072af228c39dff2b4861228ddfd59ab30965e1b02e5b46ca6dc924fda16f56c75718e18ec891a9d848fd54422959035ed5a57e0314bd708de7f22a8ce34d1ec85e10ca6210ac3de9e4a6da5b02b6700d7e062c6de8a7a415e9286579afadb46adbbd3f91ca3a05e3c96215df1947ee2227a269d905ee1b70e0c9ed6764c39a258b83d3d60029593372e178b3df8fece95fad42"
+        }
+      ]
+    },
+    {
+      "type": "ShardBuild",
+      "tests": [
+        {
+          "tcId": 4,
+          "comment": "a shard of the smallest pack",
+          "flags": [
+            "ShardBuild"
+          ],
+          "inputs": {
+            "packKey": "cc42c352e5ab57ef6888688e90c33f0dca390e6d1988e920fe4160ea1da2c4b1",
+            "vaultId": "1a4fa063af828f7d2c3e7233982fac4c",
+            "packId": "068e8c34d2f5a08174b5d67d7f751847",
+            "locKey": "01070707070707070707070707070707070909090909090909090909090909090909090909090909090909090909090909",
+            "blobLen": 300
+          },
+          "expect": "Ok",
+          "shardLen": 262332,
+          "preamble": "894348580d0a1a0a0000000108010000000400a8",
+          "headerPrefix": "068e8c34d2f5a08174b5d67d7f751847000100120004000000040000"
+        },
+        {
+          "tcId": 5,
+          "comment": "a shard of a pack of the next class",
+          "flags": [
+            "ShardBuild"
+          ],
+          "inputs": {
+            "packKey": "cc42c352e5ab57ef6888688e90c33f0dca390e6d1988e920fe4160ea1da2c4b1",
+            "vaultId": "1a4fa063af828f7d2c3e7233982fac4c",
+            "packId": "068e8c34d2f5a08174b5d67d7f751847",
+            "locKey": "01070707070707070707070707070707070909090909090909090909090909090909090909090909090909090909090909",
+            "blobLen": 300000
+          },
+          "expect": "Ok",
+          "shardLen": 524476,
+          "preamble": "894348580d0a1a0a0000000108010000000800a8",
+          "headerPrefix": "068e8c34d2f5a08174b5d67d7f751847000100130008000000080000"
+        },
+        {
+          "tcId": 6,
+          "comment": "a shard of a pack of exactly 2^18 bytes of blobs and header",
+          "flags": [
+            "ShardBuild"
+          ],
+          "inputs": {
+            "packKey": "cc42c352e5ab57ef6888688e90c33f0dca390e6d1988e920fe4160ea1da2c4b1",
+            "vaultId": "1a4fa063af828f7d2c3e7233982fac4c",
+            "packId": "068e8c34d2f5a08174b5d67d7f751847",
+            "locKey": "01070707070707070707070707070707070909090909090909090909090909090909090909090909090909090909090909",
+            "blobLen": 258044
+          },
+          "expect": "Ok",
+          "shardLen": 262332,
+          "preamble": "894348580d0a1a0a0000000108010000000400a8",
+          "headerPrefix": "068e8c34d2f5a08174b5d67d7f751847000100120004000000040000"
+        }
+      ]
+    },
+    {
+      "type": "ShardOpen",
+      "tests": [
+        {
+          "tcId": 7,
+          "comment": "a shard of a 2^18 pack",
+          "flags": [
+            "Opens"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "02bce97881d67495edaa78f741a27bb7731901c03745d94b8f8209f7afcd0c44",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 8,
+          "comment": "a shard of a 2^19 pack",
+          "flags": [
+            "Opens"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "f2baf58a2679f36a4cea9fa8904092cab743071e89647d783c53702cef5cf5f6",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 19,
+            "packHash": "aa4dd2ec47a79b052c228c31ce50b798e584a17ab901e62ce927975bff14249b",
+            "preamble": "894348580d0a1a0a0000000108010000000800a8",
+            "sealedHeader": "5795db43a224ab0c89f3e8656cd7060e7a82c75e7e3ece7e3a383edb66fdf55a0d5b9b6890587c3eeb2c2a2733ebd65eb47571e570b8b39198d92cfc4f4dea4acca5e0812336f1da089fc630b00cb35a8126751afe5ebb87c9a8d3d9683bb97f83f52b89392f97bf13d081f6123a2b56a6d83c9d29ad8a1adfd69211d3009c7e10687c37df8b84c5dfedd70f82d709d9b529666e352e7397fd9f025d7cd69d5324f7a82cacfd47d7",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 524288,
+            "header": "2d264655506a537043a95af8edfcea9c000100130008000000080000aa4dd2ec47a79b052c228c31ce50b798e584a17ab901e62ce927975bff14249b000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 9,
+          "comment": "a shard of a 2^24 pack",
+          "flags": [
+            "Opens"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "c5279f4755f1f678231fb7064478c5d31298ae4a66bfbafcd5ed393920d2550a",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 24,
+            "packHash": "0787366da02ac259a5268c7e7a855d81b4bdf4d39156a998f9bfbf3952109ee2",
+            "preamble": "894348580d0a1a0a0000000108010000010000a8",
+            "sealedHeader": "86bec82023e85a83dde16a4bcfb1268dc92ff0327f1e0aa44b3940665d017d51add5f72248439fd7a1522cf684050381d5ef03622d29884380c129b0453a47b836378273273cc2265dbd2d87ce1e94a7b6f1a644f4710dd9442df325fbbf296ba511c406b2246bef072dd8ddfd3a08a74829e60221f92fc6748b853e52515327a1cf7e7c938ea9022b63ac8bcd0ce7658968e5f167b6d516db8b06832a3711d2c8d5c42ee473e0ef",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 16777216,
+            "header": "2d264655506a537043a95af8edfcea9c0001001801000000010000000787366da02ac259a5268c7e7a855d81b4bdf4d39156a998f9bfbf3952109ee2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 10,
+          "comment": "the name differs from the hash in one bit",
+          "flags": [
+            "ShardName"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "03bce97881d67495edaa78f741a27bb7731901c03745d94b8f8209f7afcd0c44",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 11,
+          "comment": "a stripe byte changed after the name was made",
+          "flags": [
+            "ShardName"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "02bce97881d67495edaa78f741a27bb7731901c03745d94b8f8209f7afcd0c44",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "flipAt": 1188,
+            "flipBy": 1,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 12,
+          "comment": "a header byte changed after the name was made",
+          "flags": [
+            "ShardName"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "02bce97881d67495edaa78f741a27bb7731901c03745d94b8f8209f7afcd0c44",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "flipAt": 100,
+            "flipBy": 1,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 13,
+          "comment": "a preamble byte changed after the name was made",
+          "flags": [
+            "ShardName"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "02bce97881d67495edaa78f741a27bb7731901c03745d94b8f8209f7afcd0c44",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "flipAt": 0,
+            "flipBy": 1,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 14,
+          "comment": "the record's pack hash is another pack's",
+          "flags": [
+            "PackHash"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "02bce97881d67495edaa78f741a27bb7731901c03745d94b8f8209f7afcd0c44",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "8d7cea99dd909415bae70cf04d5635f917aee56a08b07a11b93c15174fac45e2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 15,
+          "comment": "the header's pack hash is another pack's",
+          "flags": [
+            "PackHash"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "98a282c13a5dd5252e3ef1ca07ad11bd0ad5704958b4dbeeabb4d234951a831c",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "a1b52d97f2142a12b323a6a006697051d72e4256a0ef71e03a730d8d9e54c9536fa9171de12db73e922645337a524a397fe8f6bdb264f21c15cc79245fdfbeac727418bcdb673368c6d9a12cdd85339954ab372adf99440a752d47f173d06dbd8d777ad9f85cb75216a0e2b0b9596dc85f4054ad6abf680e78b8bca8bdb3f53aa6ec845cf81b59e958d2c155c5900ad645e244d9e2f2084b4a38ca382fc2db551c64cd2100cad71c",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c0001001200040000000400008d7cea99dd909415bae70cf04d5635f917aee56a08b07a11b93c15174fac45e2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 16,
+          "comment": "header and record agree on a hash the pack does not have",
+          "flags": [
+            "PackHash"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "98a282c13a5dd5252e3ef1ca07ad11bd0ad5704958b4dbeeabb4d234951a831c",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "8d7cea99dd909415bae70cf04d5635f917aee56a08b07a11b93c15174fac45e2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "a1b52d97f2142a12b323a6a006697051d72e4256a0ef71e03a730d8d9e54c9536fa9171de12db73e922645337a524a397fe8f6bdb264f21c15cc79245fdfbeac727418bcdb673368c6d9a12cdd85339954ab372adf99440a752d47f173d06dbd8d777ad9f85cb75216a0e2b0b9596dc85f4054ad6abf680e78b8bca8bdb3f53aa6ec845cf81b59e958d2c155c5900ad645e244d9e2f2084b4a38ca382fc2db551c64cd2100cad71c",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c0001001200040000000400008d7cea99dd909415bae70cf04d5635f917aee56a08b07a11b93c15174fac45e2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 17,
+          "comment": "header and record carry the hash of a different pack of the same size",
+          "flags": [
+            "PackHash"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "bf4e0fd9a1a1bae2c64d52a1a1fca5b12fd6c2b2e570c55910ac52a7dc1e7aba",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "d01d7363a07de772266739ac17d5f14c38ca4ae3f173751826ef3d3188edcfd4",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "129aa39c50f80067340c05c446b1d43b00c2f9f08418f0f8289687baa0191a71afe75247fbac20254ec73548a26c696584b25b7e0933bee2cec1d223fb92f70033d28d508468cc7efe8e4672c212695a2fc6ce4f091aa600a50501dbf80f9f684d2db578628b7874bd89a6450d6d68f438023c3eabb027a1f20451cb560a43cdbfc847993f691240fc487c726861754a0a2e7ea2c65eb8d29d23e8daaec37b3baaeb2b59e723ac55",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000d01d7363a07de772266739ac17d5f14c38ca4ae3f173751826ef3d3188edcfd4000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "ShardHash"
+        },
+        {
+          "tcId": 18,
+          "comment": "a wrong magic",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "fe65bc381519364f27b0bb27b630b110050e8f3d1d25c3d62982096f0a4043e3",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "884348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "1edd978adefb661000db4b82f6a82d820f6a30842f803cc37d7acd0d64852519de2b7e637606113f7c8363afaa16552a1d8fb277636ae26bac573d6349e6499de1fcb0392e7f2fc7bf76dd95b78db3aee3a2990b6ec22d1cccbc228080a3b9fa0d5e082d3f5c947cf999f804ecf3f71cf570c9405c20da3480d5f291a6b9c5e96c265685d48d93856dd2abcf87952cc4bb4b89e4d46d1b686a75fd78a52c3d2a87f817ddc91ac536",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Magic"
+        },
+        {
+          "tcId": 19,
+          "comment": "an unknown format",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "1aa2b0f648ebc35ce93d4b40249d9bd5c126a7afdd5637bfd66a0fa2131f73fd",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0001000108010000000400a8",
+            "sealedHeader": "8e4ad3474dd6fdb89cee9f614b95c0078007b7f0af5a62dc974e073920a6d4b4da34527a2d933e72cabd82f72a0d901cfc7da06219db3987e1c1f697fdef0636b1eb81428d128d107090760bbb1607bf48fcd522ed4ad10d398e08cc907352d004605316944382a83b1a569d4ef0041298033028fda3bccde089e8e1dfe91103b763602ba7b9171ddf8f4bd274df24ff702c8790fb52eb8a687f8177cca961cd98d6450750344a34",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "UnsupportedFormat"
+        },
+        {
+          "tcId": 20,
+          "comment": "an unknown suite",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "af0519f728635dc3aa9764e0094c33116485555ad2ae36edc7baea4f56735bf2",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000208010000000400a8",
+            "sealedHeader": "e2cca292b70e6233c0f22bd00a6ab1b70cce43cb40ef0a1654dc0aadf520effbfd4a440f648d3fe34016ec7afd03b7f6f98dfb2f61937e5cd09113a4af85424a7a98f9d8d7c4f1082bed23aed6786725d2696a7edb1b920ff13cada6e21e409833a7794143d9b6441d2e8ceedc9c08b89cdb12fc5629fc177025df50cb8b41074857121044555e22797e5e0fed95ea7c5832e7700222fbc9d8d3b43e92991f15ae4d1e7b4f6834bd",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "UnsupportedSuite"
+        },
+        {
+          "tcId": 21,
+          "comment": "an unknown struct version",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "bebf28b41e30fdbd3350236f445f7093b1d5a90ef5e2a558b76a03583e4f80bd",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108020000000400a8",
+            "sealedHeader": "a85e75f6a739f390561b9ed397879a9b3387ffed0f683d2a2e896b05bc7431bd3f996942aec56123a433bdd62adc6b040ba3f6c791c4b3564fc1a5f62e8fe0392156a778bd4869eb6a88850a2e885a23186a775d9182cc4aa37f30f9506d433f9a79193f2d67a75692e66f78b39f7fa01d75d74709f75f0caff675861a24be635dd0e2cfaf5851d3f8bb14950faf75f06ca4c137238530bfee41699194a0ae4b5ced1883df6555a9",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "UnsupportedStruct"
+        },
+        {
+          "tcId": 22,
+          "comment": "non-zero flags",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "bbaad7a9aa850f2b60c10838eb89920924925a17557a0a93f68fbaea9866ea25",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010001000400a8",
+            "sealedHeader": "e3eb8f85163cde9e7940dd256f3861d65ea5db639cdeeef038f50da1ccaf84ae02c76b3de19e11284096358ce69428518bd249d0ad82d0383454f63326734b58697f1d4aa7bde7824ed91c6c044ed8ca376dba5c109dc181ef47d6c46521cf39c106100e8a3243c961565cd36978bebb16a18edef5fcadfa068aa2ae17a47b2bf4cf77b0025e1af941a4610968cf22b4f26ac0652049c95e78819331d9e0fdf7bef8be95de7407a2",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Flags"
+        },
+        {
+          "tcId": 23,
+          "comment": "a file type of an epoch key file",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "acf37bd5355ef075a4ec5d894448f17bf8b8ac3e7a4d0bd107a7fbbe804c7037",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000104010000000400a8",
+            "sealedHeader": "dcc74fbe060de6e8cf321ea8699b606bf4baee7e33225724ed09495a5aba39a8f8fb62a8aa032451a1ac90102cdb423578b688e1c7987f465649ce780fbdc8ffe88255a5d6819f43c42f2774fee4c3c7809e478fdc51675ec8903fe40ab4e3050fbce3fd3fb744cfe2264f7b5058ee8e908d764c2b2ae6030246fd570548a5ea65979a90af69e3c59703a802bad987ad3dbab8ac0730fd84b96d3dd4bf9be7f96150792f8b61b3c7",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "NameMismatch"
+        },
+        {
+          "tcId": 24,
+          "comment": "a nested type used as a file",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "b9dc21c861673b4262d65661629bf7c774fbf4ee7dbde451a8289bbafff24c76",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000120010000000400a8",
+            "sealedHeader": "d5377988a3c7540ece36e39449e09e81e6df8b752cba0507960bad6fb00a88531b25e1c8d05bf72c6d4a3ab4baea78b2c0b898a8498c395047c1c1f06907374e444c6b004826e428eafa76948cf20c545b0401ae8454a6c24f2567cb54ed94303611c74e860a7c26ed654af451348b24dbcd4e580947b8fb13cb4ae43d6ebd33d6c9ea3b8181611a8735b172594014b37bdbb9bfed9678d5f41c430bb8e466e1c538aad758161808",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "UnknownType"
+        },
+        {
+          "tcId": 25,
+          "comment": "a private-use type",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "62af465d7613f06846311807c6907c40634cd651d277b9a8cfe873945d92b594",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a00000001f0010000000400a8",
+            "sealedHeader": "d662ce8f8c30a8e6b9d5240cb3311a56d4e8ba72ee5ce12139aa35b825a0dc5740a6c2eb74d4b68c79c59e1929daafffa8920a4010cfd43cce680eb68233356a4b39318a3924101d3db250180b82f071ee33c418f1a325a86786f7c909f5a1c3fe069cface0a5fe9e7050b6c3fb0e47324f6db234a57b83b11b6fce43389cedd1f2d58c7c2eb1ebc068320ea497da808d5b2975b3f5214d1c772b05d3e992d3b3703f418a0d0bd4c",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "UnknownType"
+        },
+        {
+          "tcId": 26,
+          "comment": "a body_len over the cap of a shard",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "c74401ee2fc3fe0c3987c523d442a71c16c2c9e48ca6699fcc55ddf128285247",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000010000a9",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Limit"
+        },
+        {
+          "tcId": 27,
+          "comment": "a body_len one longer than the bytes that follow",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "dd2b0d5d344166315d9bb2ff715f13f4bcca25394aa81763a490c8dbdeb06278",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a9",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Truncated"
+        },
+        {
+          "tcId": 28,
+          "comment": "a body_len one shorter than the bytes that follow",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "7e524094efecd9ed66645a18373faeb497d2fdd5e839d650c99a5ecc2ae7aef8",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a7",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "TrailingBytes"
+        },
+        {
+          "tcId": 29,
+          "comment": "a shard whose body is shorter than its sealed header",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "4ae9b69d5c3a96802fcd48205ec72739a81e7550e816d131e37f61b0cc995c7b",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "f0a2d50d47a36615ef39a233a4a87c1b4550acd0446b511a0dc4ace3a7816226",
+            "preamble": "894348580d0a1a0a000000010801000000000064",
+            "sealedHeader": "07070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 0
+          },
+          "expect": "Truncated"
+        },
+        {
+          "tcId": 30,
+          "comment": "a shard with no stripe",
+          "flags": [
+            "StripeLength"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "e33442bfa3130c638d310b142f059a95ff85d5629cc6771420680c6d8c599980",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "f0a2d50d47a36615ef39a233a4a87c1b4550acd0446b511a0dc4ace3a7816226",
+            "preamble": "894348580d0a1a0a0000000108010000000000a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 0,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 31,
+          "comment": "a header sealed under another pack key",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "842250408e5741a2ea864432b82c0490ee07cb236f6d9eeb381baba412556f18",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "c8f40706497dd84e5288887455ff596e3ff9996c9273437d73d201d9db2e9e3c0cc144b8643885f7635f38a4985cacdf97e21c5d7a6d2ba68b6e48e77e2de7e34d490a1100350823c4ecdf064448370c0d2a4bedb1034ff4e909724fd32d1ca784a9b2d1bc648fb7db01afd81aa4ea4e4b8e3f5612bf14e09ddc96fe4574fa2104634e1564a581377f070ce37e69fe73049245eb416e3c2144a48c263af1ad95cd905e4c355fb275",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 32,
+          "comment": "a header sealed for another pack ID",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "33a37a7b7858fb33e931901abb1dcff29e611683335c64efa8d901f97c53294d",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "7b6ea112528471c402e2146b75ac6340c3937b0b213a3b6de13e13f89b7efaf0acbc299d65b961a45c31eb85dcac2755502e65678cd13f3d0e3b649d4d7210058a09944660a53d99f4987d739919145471b5d896e0ef2e32f4e113481054afc463cd49b4f85f25509ab995ba60c96d83dea9c21307469832fc960cb33aafe1a956660aa7d2cc2ab3762b051765c1b55ff25dceb406b910b3f033fbb4f3f3ae8a42d55b3b6d69372e",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 33,
+          "comment": "a header sealed for another vault",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "69581af1a4e3be3c5d2f0200d377b598e673a9c56bd76f7c7973cedd70ba1a3a",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "06ebb1299b5025018f025db772152d9adf0a6b986450b08617e0b0ffb128deb303f9c88cedc0e396fc1032e34373eb84336431642e16a428cd97d8ce47174f40bc8f5d7aabfb8f9c578653d973eba935f0b2d0697a8629d128557bba9018854d682f58c5779602765ffa96d8f6f8e856958de83bb6b1d9ff2323759365d6a0a21acc1c86d7a21bdabd7a06562e20209ef7df65b83d096d594311e2f9019d84fad38d9cbc88ab77c1",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 34,
+          "comment": "a header sealed for shard index 1, read as index 0",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "89dd5f1db3742be85e519d7fba3233de8d39e4de14f0bb15f7aae84c7f74422d",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "05eac0d3a972af59f29c017c979ab97eec5dafbf5648f2d548796420c582cdb5bc5fcbf27eb1ac1a2895455e2118e2766efc45ae3587f48dee9e6a3a2193ca82c8e1c74854e39b33a8d90cd709ab0e3b7127c27321cbb51fa14e358668d3dde38c97116b3e86357b68e94c78c402d31233c37104b7cbbe453225c8f5041a89330c18a2e7f8681dfaa054363c75f090bbe2d299f41769d5b24a06dd121e218b0029690b3220c699be",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 35,
+          "comment": "a header sealed under the first 16 preamble bytes of another file type",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "15f68f427fd5cc73f1148fcfbe4eb9c5490a7c1f634a19bdd8740ee127e56341",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "2945ef1dc6efd39b928de1c1f7476cb59e288450f792853b0db8be099c06f75aa00160ad521dc761725eddb365a4e8d72be58707f65fd35ad8c98a50e4bf7485820f1d4b93e353e618a92faede627396edd8933f273bcc31045ba4f0a725732ae720f114ccf53b1e3d8c5bae4ebc26e0b5e3a0be4b0a204e4927817973082ada62cdbd8bb1c2ac4209a54028bf4ea0ab705a37cc095835f2dc812ae40d3c487e10df9152c60d5cae",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 36,
+          "comment": "a nonce byte of the header changed",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "fd405280867bc18e9a028e9df252e1623e2db93b429cc88cf7143dd7c8e5c005",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "flipAt": 20,
+            "flipBy": 1,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 37,
+          "comment": "a commitment byte of the header changed",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "e235e1e1223b2ee816fa1a4e19721d76e392a718f257d97f5f11c5df5e404a7f",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "flipAt": 50,
+            "flipBy": 1,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 38,
+          "comment": "a ciphertext byte of the header changed",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "364d9e13e151a49a9f0329a94e344ae4132a3df6c31b38172b4ff2657dae92c5",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "flipAt": 120,
+            "flipBy": 1,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 39,
+          "comment": "the last tag byte of the header changed",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "bec495ac9b98eea681a7cffed331ffb2e237e7780ff00bab30d475299cb76d14",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ffe6e007a749d16c79bc186619be1a69f36740dcb800578a3c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "flipAt": 187,
+            "flipBy": 1,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 40,
+          "comment": "an all-zero nonce",
+          "flags": [
+            "HeaderSeal"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "969a1f3e2313b7d13d1c4ce23c00142924a6b5422543ce478c4288420620d41b",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "0000000000000000000000000000000000000000000000003c7fc134050840fd95098bf7fd317332d72578710054e1f00a628e2c2015af981ec615edac210bb70befb8f9b9fa55fa99fd9340070487155b6c6a453cec43e17889eb27e9d45e90f9216e2e2a46759a95d85b7ab2e947a84916a292959326388fa617e24bba8eccec3ead10b358bafef17ce700ad5ae2428cf16ba82a2a581b3e82cdbde7444699b6d4fd8a94ea7910",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 41,
+          "comment": "the first reserved byte not zero",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "ae08a0e19f7cc26baa50bee9446eaf47d5cb8da5a75db9cd7cb4222a11b4ac72",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "f4fa2824c4179018b6cd9baeb8e841d3068b6855fe499a3d56d4b6cfc807d8b430bc3eba313a1fda53d7cadcf8da0c7d6ad419979684761bd3673f8e7c1e4c4f3f1ad81f156b0bb3562070de5472c7add312d5b93313d9823ec1e2b127acc5741398a1a34509db32be85d5c3207c3791e3fff2630dfbe41fe255cd9b42cf3de1fe6c56b19bb94eb6c129c1e0051725a75a2802a91b6b84aa684e4f77856e5d75e79d0a4e7b3ee5b0",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2010000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 42,
+          "comment": "the last reserved byte not zero",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "6c6183241964999d29d85d462f77b8952b7ca337414c2dd381a5af470e224cbb",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "f166b75d630452c6a05c82642a58db819db8a0f127fbff249c1ffa9bbf5c3375307ba7fc80dda2362fa098a689bb814a754dd7985698b09aadcea5975419927d46d56126c4996341e1bc6d79cc1e3dbd316ae94e061c30eaf9c8c9160e54b1435067d77027be9b447c060c314098fc2236fdca5334bad6bff96cbf2ca89afc30b43952eb3e4ca8595e2904bc14a946ce3e3dc0cdb34c1f3b8a3baf4b0fe68cba49d06967c45afac5",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000080"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 43,
+          "comment": "k of 0",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "bc69e7deba64743f88cc648dd06c8519a52b7ffcf372a81d2b2a0fc94523ed56",
+            "shardIndex": 0,
+            "k": 0,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "34d841cf005fa22a202ac9d1c364a1c377b937fa9f7f3e8deeb6e0926725213201437b9f2b8b6233af1f5fcdf88d113fed245c75b1aaf446acb55197c75cae223c264c7a2e67768c0ba9ded555b2701bd2e656590c2e3b2d9376997ecdf6dd508e2d379e3e22d3977274350db27e53c59dd29f81c1e83709f8c2fea57236592b4ae20bd1a6f94457dc10d379f64061e175f23eaa3e42b7fa34c43b3fe17ad39b0c9d8aa7be9accfe",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000000120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 44,
+          "comment": "k + m of 256",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "c1ea1b16e89bb371ade42fcb1002f388bb056db5b5d912079138bb5c1c243a5a",
+            "shardIndex": 0,
+            "k": 200,
+            "m": 56,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "876adfadfd9b648ab41703d0bcd9f22374ffcb9644435a5c2aedf2dc2fcc24658f917e47731d09baf86f8fa577c78591710fe30eb5741c812c2f2347fee6dcc02d12f100e104d80eab2944343eec6adf896b613b15805d9246bffa2f3b1d1b922174069744d76baae3e85eddc9f93c9a94d89947bbef26eac63800f96a7c7ece170f17a9502def603abf32b3a3e178b453ed7e09f8d478ae960e50319954572d9352a5f74cc85146",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c00c838120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 45,
+          "comment": "a shard index not below k + m",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "8efb689040d3aa8e6d8b2631a719023e7123457382d8e0f4e538660272f9b5e4",
+            "shardIndex": 1,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "98bd169eff631e13bdf2b1934639be46f35d1ef492db5c1c46f631b5fc562419b34ed5b7b67127a433d4fc3d9d1ccd1ce3b59b946971420ea48cde3640da89c893b0393abad1e0121aa25c08e88ee056a630019d8116ba0ac9e870328b51e1987c001640ba4830f2be954aece5e6cca68c476ff3deb0087066b43ea54d5429b49a17948c5dcd9221b3389604c7604525523ac613045b2716d33b45d5cb5e7e66652c012251b7ef62",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c010100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 46,
+          "comment": "a size class of 17",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "83b52f296d0b6804c8c0f98b1e0d09683430a7cc193df910c7818226f7b6fd1c",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 17,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "5379007bb93de286f0628e0922b9633c26a6f4720493d0b88ba99033b19a55946aa1d7771d4674058cc16b64802f6f6ca568d86d284f29fef91162f75c511664f9a103114bf903e2df81b561adef9c272f9da61e89dd6a4042a908f227532da63c82f3879258f6ac27f0a1d70c10b2da7246f175db06fefbd652d2db9566f00b7b56c093da9e2451cac006ea06cb5208fd3d4fa1220809ddc533353610959025a343f7ae88d5f3b0",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100110004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 47,
+          "comment": "a size class of 25",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "933e5f27cc4052b39256326f4c8f3234732a2fc6bedd98865c9e5e252cd97e25",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 25,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "04e902a01fb087e6cf2a4680b8f8bf11aed661f61162187c01f2611cb87981b08f3180ed2894b7b5af6784850f5b16c26129d4151b4895a27c81a25b5bdcdf5f0d0cb34c30c2f53b7fff345352b8d5746ae660931b557c73528d7948fd5d55a89f5325aa0d4c28f61768ff21883e924cb863860c0a1d22a382b94e6f3845eaf7bc9cbaede84014f840d42c6f6c904f28946cb81a5d2444a0c1bad00e416174d0f7ddc5a90e9ebc3f",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100190004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 48,
+          "comment": "a size class that is not the record's",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "b3681944d97b108d5d457dfdc387116e460ebde78da22738a3f9a5b281898a79",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "dd94a1582c2f69ad1f8091abf8e053a3d332e79f2b317f4fde3cb3d43c98c3c9ff516195f50c686428f5cfa2e1f3ed6f3e4d64053450cc4bebe0cfe2c696bd11d9e520506c94be4cc27b6b7743ae5dfd33cc782a3a3f39880428ef941562a7be73db3fcd75edd8890b0dd536a4362c89ef562388402876f7302e45c59695ee072bc26ccea6d36211d980297e265db463c18cf5d01626ccae7818819221b1642c5bce935a8bac56d2",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100130004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 49,
+          "comment": "a pack_len that is not 2^size_class",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "03aa529528589db160cf970232fa635c34edee61a28921fe0cc946dd4028b197",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "d876db4a39cbc40e96f1d7ba8f47e48fbc341f6b9c22bec61ec345b02288b8c17e7d4ea4465b4cfe4ba0f5812afb4b579a639c440b4e4c049a73aa0abecae0b037003ac2fb12a6a24bd7760459fd6784b43961296de9a4e5d50e7a7ee8d438e6e48551015abf53f38c807d3f77edc71f3a6e953dfe04787889c8e4767a19305a501135d2f853a13c0e203a164e27a707b307d5619392b38b0b471e0499dce2de8390e32b06ea1843",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004004000040040e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 50,
+          "comment": "a stripe_len 64 bytes too long",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "03f6558734247887db2afc2e2e254787aad83eebe504bb4ca4876a294273692b",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "28caf440f2102395305f6aac1b46e3d4327556b152728976282a2167a925dc0ece33a082dde0664c7f682432935a198ec24396e318dfcd705f257d477804e3c4c750547d4356f7c7af47e6813f135f55b3653e5271f1032431d5e8c63586ed1db5b110a984fd1b4b866218f33e135f2006206ab6c7d735cedfb26bf4d53b64bbaccb66dd3913aa1a504856dfb6407b1ffc29a2ea89695f2b7adfd18da0755deacd0277ad27b38fcf",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040040e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 51,
+          "comment": "a stripe_len 64 bytes too short",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "ad24cf75de24614825918ff857d4577836195ce2c1f4cd878aef549de2928844",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "27e1a6852eb585d9867e062802958f0a8c18873be1a654da1dabc619b7c8c6bea7e650b92bdd30fe689f0e1a7838b23e4b3d382ae7379cda28ef8ad3c47a3343a27b15ccec8b6e297a56bb00074dfcacda494815b41c7bb57c4369cf041778bc6abee97db856499d5a303cfb2cef573ccd32722129ad016e8c6bddc61327797e66ad348edc59f6cdbf4369eee206545e246ac5b296f501c2a9edffd2025f3d71091665bce9e1c27a",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c00010012000400000003ffc0e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 52,
+          "comment": "a stripe_len that is not a multiple of 64",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "feec3def94464f115d1efa0813e0c4fe903eda3eaa373ea90667da24a37794c7",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "1e775f98ba4a9b72e3ffba555250de296d6cc59c3e884a754dbf8f7f7b7d989d6b6fd8d2583b8874f1c29b977356f2e6167a144bdf6e86ef8ea7d7eed88b497f6e445b70428d5761deb8548759e5c8f2ba8d2014bba52d51f1f2d1875073dd2fbe1fc017034d4a4bb88d4657c5d4052ced2f01f981543ff2e083553bc9cecdb61b08efa6e228bab00a9adb7e75f24fc8a96935f533620f80bd7f3de3f42cd039e789b9cefc7ccd6a",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c00010012000400000003ffffe390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 53,
+          "comment": "a header that names another pack",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "dc8aeecd80d1a33e1bf6ae5597418793d232eae8c4bdaf7a87851616e8fbb2de",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "380c73e8b8c6a5d3f81ff00243d77aabc86dbd8f0cd9a4f7ea531231325eba19139a89a8e8bf4357484c84b6094885a4e8e3ce7012769dfbaba6dd6555eb4e3b1b1e5d2a5fe3c686aebdb86551d93f281daa14b20043e163beb323119ab6fbc4a142fac5cbe045f5138d86eec4550abf3c5ebd3e550f6ee99bcf785e663c9b23ff3b2e1264f59efa5f9661392fc8b0ac4eda025994b2340f825717b96e505ea113b48d4048b5f3d5",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "6311643e74e1e6e6b6670ae0b95e7d83000100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 54,
+          "comment": "an m that is not the record's",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "d8c9a62b79732e7a260f53a4ff39f4bbd00fe1461e8d0226a91abc47ec3c9909",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "f4cebd0d0cf02bc613a7c2c2e0da70b4781462ede3192b6b7b338431048906168a5bcaf20d6d73a02712e0b75ef11048b48a564cea4d1be073161b201d2c7a0e1d447c1ed82a896ee2d91a24c69737b95ffdf093638a22db6d39d3e307ed0a58af6d9e3a76559d0aa735590b9911c1c18bad116938092628e458bc29b2f78b09c3f40fb561e18fe51d82751eb3271114bd862aa3d742aefde073264d5b53958b59f9616c7fb90655",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000101120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 55,
+          "comment": "a k that is not the record's",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "9728b0e4e5310e6acf2deb1d48486879acf9bb597b492d6eb3b73ee98f6229a3",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "ea08a10e1f89b77d6f539acb6c31c6a4807e477ea6646f50f5d691b4882fc542d1455f197416be15abfae5c70c7aff132874e8e0f32d60681c0c0e8e85adc6a05117f6dae86027c98fbfccbdbe3e51d38066731ed11e76f2eb840289b2126dc457cd1a64185efe8ffde8e8eb6b9dec0bc00217ecc0cc2e030f143bdf4270ce084c601c7bf347f72f94b480eea87c1bbcc4086fa0c08a81765b1e41b4b8e34b02c7727ac81ed483e7",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000200120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 56,
+          "comment": "a shard index that is not the record's",
+          "flags": [
+            "HeaderFields"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "40a350eca57aa6d9d659134b0dd65384127177f20f8bdb8fd7a662a8525b3068",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "f9e2d2a3070fef249efc59e5d644e9f337d5b56e5353d961c2ece3be6332a1272bcb77221243fed72e63457e5753391dd23c4137578d626bbe8dbb30a07465eadae878578aabedc131a27c3dbea9630c4c6ad3a8d109884bbdbd7135e513f6213a3e7d270f6d645b4cc038162d0bcb57dfcb2099ace5ac72460fc389728f54d33d297ab85e64787a6eacce57941190705e31fb946594783f569df429be5a336f53638973320d3da5",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c010100120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 57,
+          "comment": "a stripe 64 bytes shorter than stripe_len says",
+          "flags": [
+            "StripeLength"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "360ba1d1f597a4c106039e1465b848bc8404ef100f4a5e872cbfc4c4db242fb1",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "b2f424af216c8788b6763a3220e44e184151f40415573e63743b8263061a277c",
+            "preamble": "894348580d0a1a0a000000010801000000040068",
+            "sealedHeader": "d4a2c06145644fc3d239121dab01b516676fd62ef157208ec920efcb1a8308ec0dcb426e6e42362878f2f60f9e0615174964a1b611ede3a45a257b1597c4180315462f1467e68b1366b8c3141a7f58dd6e2a74df5b85639081c39ff4877e68b013198f1c73a4a345d0c646cbc6830e3d7750a634bf21fc16df6b1f73d533c503bafcbad27750c50365bd7102fdcd57c175d6e6a8da060c85944e32d940af24c97a8cd567237ec391",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262080,
+            "header": "2d264655506a537043a95af8edfcea9c000100120004000000040000b2f424af216c8788b6763a3220e44e184151f40415573e63743b8263061a277c000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 58,
+          "comment": "a stripe one byte longer than stripe_len says",
+          "flags": [
+            "StripeLength"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "5a0e58ac61dc75da17c6bac6eddf05ee4bfb2006b141cd211643687ca2e531ed",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "3c0dc85d20232b18d48b2d515531148f86b8ee29100ffe412bf86c09ccb6d9d8",
+            "preamble": "894348580d0a1a0a0000000108010000000400a9",
+            "sealedHeader": "53d1dda42304fdaabcd7c4a9cb5127f2596de28863529ab895d2675f846c5216e13c08b55490a7123a0ca4c49a3db08b6ca00c7322e0116f9c59b7b31aab13964bad5684d4b7d7608d2f7b37b45f874c9276b4826e7ab7a3b17ec7bfa9e71233ea44c47349d3c2a45f50ab0ae71eb8ca49d3072eb86f9a804bc2f00779939b6b2225df157590ae4f72f5bce399e37234c455a5fd65e63ace016de1bbfa908b2f76dd2e198f2038d0",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262145,
+            "header": "2d264655506a537043a95af8edfcea9c0001001200040000000400003c0dc85d20232b18d48b2d515531148f86b8ee29100ffe412bf86c09ccb6d9d8000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 59,
+          "comment": "k = 2, m = 0, a consistent shard that Phase 4 reads",
+          "flags": [
+            "ErasureP4"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "6bb951907f1fe6ac8f49e3e1f400a8d622a2585dc177cb73b48a6b0fea2281d7",
+            "shardIndex": 0,
+            "k": 2,
+            "m": 0,
+            "sizeClass": 18,
+            "packHash": "74609d78c052eda79e9607f637c957b29392a30f666eed7f6aa813bcdb54b5db",
+            "preamble": "894348580d0a1a0a0000000108010000000200a8",
+            "sealedHeader": "912d82ccf85872a7bfe0b307d46980a9ff46df075fa94c5c4716015ec2e9d3e39d34f20584399a32f628e2fd21aaee17c4aa46d3b94539841140149d1b72a4be7b2e517579e28543d4e71f8a9577f4c360be8748f3b3682eb4cf4e3515a086592b6e3689b67973eff24a8ba3aef16ee2003c871e75d312d2072da18e02784bfacd4e2088d8dbab4cb34a81ad09df9e30fd8fc430ed0751d1c216f8f5b55450c793ae869b7d3eea04",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 131072,
+            "header": "2d264655506a537043a95af8edfcea9c00020012000400000002000074609d78c052eda79e9607f637c957b29392a30f666eed7f6aa813bcdb54b5db000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        },
+        {
+          "tcId": 60,
+          "comment": "k = 1, m = 1, a consistent shard that Phase 4 reads",
+          "flags": [
+            "ErasureP4"
+          ],
+          "inputs": {
+            "packKey": "dc697ca6f6684b6aa308b5994fcc3d2c7e2a764ff7cd347e37e8fbd8358eb985",
+            "vaultId": "b634e1f8cec459b04de445ce51272ea8",
+            "packId": "2d264655506a537043a95af8edfcea9c",
+            "shardId": "d8c9a62b79732e7a260f53a4ff39f4bbd00fe1461e8d0226a91abc47ec3c9909",
+            "shardIndex": 0,
+            "k": 1,
+            "m": 1,
+            "sizeClass": 18,
+            "packHash": "e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2",
+            "preamble": "894348580d0a1a0a0000000108010000000400a8",
+            "sealedHeader": "f4cebd0d0cf02bc613a7c2c2e0da70b4781462ede3192b6b7b338431048906168a5bcaf20d6d73a02712e0b75ef11048b48a564cea4d1be073161b201d2c7a0e1d447c1ed82a896ee2d91a24c69737b95ffdf093638a22db6d39d3e307ed0a58af6d9e3a76559d0aa735590b9911c1c18bad116938092628e458bc29b2f78b09c3f40fb561e18fe51d82751eb3271114bd862aa3d742aefde073264d5b53958b59f9616c7fb90655",
+            "dataKey": "75d121bf04b0b083fe5cb9f9baf667ea0485623ed17ab1673e200afae2678581",
+            "length": 262144,
+            "header": "2d264655506a537043a95af8edfcea9c000101120004000000040000e390cc59130eed91fd1b2c524a192464c48575851b03bd0e7af4413ec3b6dfb2000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Layout"
+        }
+      ]
+    }
+  ],
+  "numberOfTests": 60
+}

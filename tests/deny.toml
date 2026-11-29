@@ -41,7 +41,8 @@ allow-wildcard-paths = true
 # Dependency rule 3: only crypthix-crypto may import cryptography crates. `wrappers` lists the
 # only crates allowed to depend on a banned crate directly: crypthix-crypto, the audited crates
 # it wraps, test-only crates, the vector generator, which reimplements format spec section 7 on
-# its own so TV-04 and TV-05 check crypthix-crypto against an independent reading, and the fuzz
+# its own so TV-04 and TV-05 check crypthix-crypto against an independent reading (and signs
+# TV-13 manifests with ed25519-dalek, whose signatures are deterministic), and the fuzz
 # harness, which checks FS-14 against curve25519-dalek directly. Both workspaces share this list
 # (tests/deny.toml must equal this file), so each sees a few wrappers that only the other uses.
 deny = [
@@ -53,7 +54,7 @@ deny = [
     { crate = "chacha20", wrappers = ["chacha20poly1305", "crypthix-crypto", "proptest"], reason = "raw stream cipher; crypthix-crypto uses it only for the test-rng stream" },
     { crate = "chacha20poly1305", wrappers = ["crypthix-crypto", "crypthix-vector-gen"] },
     { crate = "curve25519-dalek", wrappers = ["ed25519-dalek", "crypthix-fuzz-harness"], reason = "reached only through ed25519-dalek in crypthix-crypto" },
-    { crate = "ed25519-dalek", wrappers = ["crypthix-crypto", "crypthix-fuzz-harness"] },
+    { crate = "ed25519-dalek", wrappers = ["crypthix-crypto", "crypthix-fuzz-harness", "crypthix-vector-gen"], reason = "the generator signs TV-13 manifests with its own envelope code, deterministic per RFC 8032" },
     # Randomness comes straight from the kernel through crypthix-crypto (FS-01). The other
     # parents are test or build tools only: rand and tempfile (proptest), ahash, jsonschema,
     # jsonschema-value and referencing (the vector schema test), jobserver (cc, for libFuzzer).

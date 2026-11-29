@@ -46,3 +46,19 @@ harness = false
 [[test]]
 name = "tv07"
 required-features = ["vectors"]
+
+[[test]]
+name = "tv21"
+required-features = ["vectors"]
+
+[[test]]
+name = "tv11"
+required-features = ["vectors"]
+
+[[test]]
+name = "tv12"
+required-features = ["vectors"]
+
+[[test]]
+name = "tv13"
+required-features = ["vectors"]

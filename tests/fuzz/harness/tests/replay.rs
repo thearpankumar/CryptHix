@@ -29,23 +29,23 @@ fn target(name: &str) -> Target {
 /// drives it.
 const MIN_SEEDS: [(&str, usize); 16] = [
     ("preamble", 54),
-    ("cbor_document", 119),
-    ("cbor_differential", 119),
+    ("cbor_document", 169),
+    ("cbor_differential", 169),
     ("store_key", 6),
     ("config_toml", 5),
     ("id_text", 9),
-    ("cx_open", 63),
+    ("cx_open", 103),
     ("verifying_key", 3),
     ("inner_plaintext", 19),
     ("decompress", 37),
-    ("data_blob_open", 92),
-    ("chunker", 21),
-    // No vector set feeds these yet (TV-10 to TV-13 and TV-21 are not generated); the tests
-    // below and the saved regressions run them.
-    ("pack_header", 0),
-    ("shard_open", 0),
-    ("manifest_open", 0),
-    ("index_path", 0),
+    ("data_blob_open", 132),
+    ("chunker", 22),
+    // TV-11 (header CBOR with its size class and kind), TV-12 (shard header plaintexts), TV-13
+    // (manifest bodies) and TV-21 (paths).
+    ("pack_header", 51),
+    ("shard_open", 50),
+    ("manifest_open", 74),
+    ("index_path", 36),
 ];
 
 #[test]

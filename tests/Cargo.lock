@@ -302,6 +302,7 @@ dependencies = [
  "chacha20poly1305",
  "crypthix-crypto",
  "crypthix-types",
+ "ed25519-dalek",
  "hkdf",
  "jsonschema",
  "serde_json",
