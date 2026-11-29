@@ -1,5 +1,7 @@
 //! The manifest body (FS-65 to FS-68).
 
+use std::fmt;
+
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
@@ -18,7 +20,10 @@ pub(crate) struct ParsedManifest {
 /// One chunk of a version: `[blob_id, ct_len, plain_len, ct_hash]`. The four fields are the
 /// chunk-ref of FS-65 and change only with a new struct version, so it is built with a struct
 /// literal.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// Its `Debug` shows only the lengths: a keyed blob ID is a MAC of the chunk's content (FS-55),
+/// so it is kept out of logs and test output, as [`ChunkEntry`](crate::blob::ChunkEntry) does.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ManifestChunk {
     /// The chunk's blob ID.
     pub blob_id: BlobId,
@@ -34,7 +39,10 @@ pub struct ManifestChunk {
 /// `chunks` when it is written and are checked against it when it is read. The reserved keys
 /// (`fs_attrs`, `merge_parents`) are not fields yet, and a format 0 reader drops them; a new
 /// field comes with a new struct version, so a struct literal builds a manifest.
-#[derive(Clone, PartialEq, Eq, Debug)]
+///
+/// Its `Debug` leaves out the chunks' blob IDs and `plaintext_mac`, which are MACs of file
+/// content.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Manifest {
     /// The vault.
     pub vault_id: VaultId,
@@ -58,6 +66,31 @@ pub struct Manifest {
     pub author_device_id: DeviceId,
     /// Unix seconds.
     pub created_at: u64,
+}
+
+impl fmt::Debug for ManifestChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestChunk")
+            .field("ct_len", &self.ct_len)
+            .field("plain_len", &self.plain_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Manifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Manifest")
+            .field("vault_id", &self.vault_id)
+            .field("object_id", &self.object_id)
+            .field("object_version", &self.object_version)
+            .field("class", &self.class)
+            .field("dek_id", &self.dek_id)
+            .field("plaintext_len", &self.plaintext_len)
+            .field("chunks", &self.chunks.len())
+            .field("author_device_id", &self.author_device_id)
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Manifest {
@@ -373,6 +406,19 @@ pub(crate) mod tests {
         manifest
             .encode_with(manifest.chunks.len() as u64, &root_of(manifest))
             .expect("encodes")
+    }
+
+    #[test]
+    fn debug_keeps_content_macs_out() {
+        let manifest = manifest(2);
+        let shown = format!("{manifest:?} {:?}", manifest.chunks[0]);
+        let blob_hex = "01".repeat(32);
+        let mac_hex = "04".repeat(32);
+        assert!(
+            !shown.contains(&blob_hex) && !shown.contains(&mac_hex),
+            "{shown}"
+        );
+        assert!(shown.contains("plain_len"));
     }
 
     #[test]

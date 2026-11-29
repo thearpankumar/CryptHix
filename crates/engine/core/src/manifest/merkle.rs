@@ -1,12 +1,14 @@
 //! The Merkle root over a manifest's chunk list (FS-66, RFC 9162).
 
+use std::fmt;
+
 use crypthix_crypto::hash::{Hash32, Hasher};
 use crypthix_crypto::label::HashLabel;
 use crypthix_types::id::BlobId;
 
 /// What the Merkle tree commits to for one chunk: `blob_id ‖ ct_hash ‖ u32be(plain_len)`. The
 /// three fields are FS-66's and fixed for format 0.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ChunkLeaf {
     /// The chunk's blob ID.
     pub blob_id: BlobId,
@@ -20,6 +22,15 @@ fn hasher(prefix: u8) -> Hasher {
     let mut hasher = Hasher::new(HashLabel::MerkleManifest);
     hasher.update(&[prefix]);
     hasher
+}
+
+/// Prints only the length: the blob ID is a MAC of the chunk's content (FS-55).
+impl fmt::Debug for ChunkLeaf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkLeaf")
+            .field("plain_len", &self.plain_len)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `leaf_i = H(hash/merkle-manifest, 0x00 ‖ u64be(i) ‖ blob_id ‖ ct_hash ‖ u32be(plain_len))`.
