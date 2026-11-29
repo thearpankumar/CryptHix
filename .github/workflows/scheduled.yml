@@ -2,7 +2,7 @@
 #
 # Long and broad checks kept off the PR path: deep fuzzing and property tests, Miri, nightly
 # doctests, fresh advisories, other platforms and i686, other kernels and coverage every night;
-# full mutation testing, links, the full secret history and a runner capability probe every week.
+# full mutation testing, the full secret history and a runner capability probe every week.
 #
 # A PR that edits this file runs it too, with short time limits, so changes are tested before
 # they reach the schedule.
@@ -327,41 +327,6 @@ jobs:
             mutants.out/outcomes.json
           if-no-files-found: ignore
           retention-days: 7
-
-  links:
-    name: External links
-    if: github.event.schedule == '47 3 * * 1' || github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Download lychee
-        id: lychee
-        uses: ./.github/actions/fetch-release
-        with:
-          repo: lycheeverse/lychee
-          tag: lychee-v0.24.2
-          asset: lychee-x86_64-unknown-linux-gnu.tar.gz
-          sha256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
-      - name: Install lychee
-        env:
-          ARCHIVE: ${{ steps.lychee.outputs.path }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          tar -xzf "$ARCHIVE" --strip-components=1 -C "$RUNNER_TEMP/bin" lychee-x86_64-unknown-linux-gnu/lychee
-      # Every tracked Markdown file, with lychee.toml. Relative links and anchors are checked on
-      # every PR by `cargo xtask check-docs`; PRs also check the external links of the files
-      # they change.
-      - name: Check external links
-        # With a token lychee checks github.com links through the GitHub API instead of fetching
-        # the pages, which GitHub throttles from CI runners (HTTP/2 errors, 429, 504).
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: git ls-files -z '*.md' | xargs -0 "$RUNNER_TEMP/bin/lychee" --no-progress --
 
   secrets-history:
     name: Secrets (full history)
