@@ -771,3 +771,85 @@ fn one_large_commit_is_bounded_by_the_manifests_it_holds_and_not_by_the_trees() 
         Err(WriteError::Format(FormatError::Limit))
     );
 }
+
+#[test]
+fn chunks_of_the_previous_version_are_reused_and_one_that_does_not_read_back_is_written_again() {
+    // F-025: a file of many chunks, so keyed blob IDs; a version with one changed byte reuses
+    // the others, and when a stored blob of the previous version is damaged or gone the chunk
+    // is written again and the commit still reads back.
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let content = noise(3 * 1024 * 1024, 31);
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("f", ObjectClass::Ordinary, &content)],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    let old = vault.manifest_of(&backend, &root1, "f");
+    let mut changed = content.clone();
+    changed[1_500_000] ^= 1;
+    let again = || vec![put("f", ObjectClass::Ordinary, &changed)];
+    let shared = |backend: &MemoryBackend, file: Vec<u8>| {
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let new = vault.manifest_of(backend, &root, "f");
+        assert_eq!(
+            vault
+                .read_file(backend, &root, "f", ReadMode::Uncached, None)
+                .expect("reads"),
+            changed
+        );
+        new.chunks
+            .iter()
+            .filter(|c| old.chunks.iter().any(|o| o.blob_id == c.blob_id))
+            .count()
+    };
+    let clean = MemoryBackend::from_files(backend.files());
+    let file = committed(
+        vault
+            .commit_to(&clean, Base::After(&root1), again())
+            .expect("commits"),
+    );
+    assert!(
+        shared(&clean, file) >= old.chunks.len() - 2,
+        "unchanged chunks are reused"
+    );
+    // Every stored shard of the first version damaged, and gone, in turn.
+    let shards: Vec<_> = backend
+        .files()
+        .keys()
+        .filter(|k| matches!(k, crypthix_types::store_key::StoreKey::Shard(_)))
+        .copied()
+        .collect();
+    let (mut damaged_ok, mut gone_ok) = (0, 0);
+    for key in shards {
+        for gone in [false, true] {
+            let mut files = backend.files();
+            if gone {
+                files.remove(&key);
+            } else {
+                let file = files.get_mut(&key).expect("there");
+                let middle = file.len() / 2;
+                file[middle] ^= 1;
+            }
+            let store = MemoryBackend::from_files(files);
+            if let Ok(outcome) = vault.commit_to(&store, Base::After(&root1), again()) {
+                let reused = shared(&store, committed(outcome));
+                assert!(
+                    reused < old.chunks.len(),
+                    "a chunk of the lost pack is not reused"
+                );
+                if gone {
+                    gone_ok += 1;
+                } else {
+                    damaged_ok += 1;
+                }
+            }
+        }
+    }
+    assert!(damaged_ok >= 1 && gone_ok >= 1, "{damaged_ok} {gone_ok}");
+}

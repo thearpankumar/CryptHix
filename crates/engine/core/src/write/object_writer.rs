@@ -412,3 +412,90 @@ pub(crate) fn put_object(
     )?;
     Ok((file, id.key_entry))
 }
+
+#[cfg(test)]
+mod tests {
+    //! The rules of which blobs of a previous version are candidates for reuse (FS-55), with the
+    //! earlier checks of a commit out of the way: the commit itself never offers a secret or
+    //! other-class previous version, so only the function can be given one (F-025).
+
+    use super::*;
+
+    fn id(n: u8) -> Identity {
+        Identity {
+            object_id: ObjectId::try_from_bytes([n; 16]).expect("non-zero"),
+            dek_id: DekId::try_from_bytes([n; 16]).expect("non-zero"),
+            dek: KdfKey::from_bytes([n; 32]).expect("non-zero"),
+            salt: [n; 32],
+            version: 2,
+            prev_hash: None,
+            key_entry: None,
+            previous: None,
+        }
+    }
+
+    fn manifest(of: &Identity, class: ObjectClass, plain_len: u64) -> Manifest {
+        Manifest {
+            vault_id: VaultId::try_from_bytes([9; 16]).expect("non-zero"),
+            object_id: of.object_id,
+            object_version: 1,
+            prev_manifest_hash: None,
+            class,
+            dek_id: of.dek_id,
+            plaintext_len: plain_len,
+            plaintext_mac: hash::hash(HashLabel::Blob, b"mac"),
+            chunks: vec![ManifestChunk {
+                blob_id: BlobId::try_from_bytes([7; 32]).expect("non-zero"),
+                ct_len: 1_000,
+                plain_len,
+                ct_hash: hash::hash(HashLabel::Blob, b"blob"),
+            }],
+            author_device_id: DeviceId::try_from_bytes([8; 16]).expect("non-zero"),
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn the_blobs_of_an_ordinary_previous_version_of_the_same_object_are_candidates() {
+        let me = id(1);
+        let known = reusable(
+            Some(&manifest(&me, ObjectClass::Ordinary, 900)),
+            &me,
+            ObjectClass::Ordinary,
+        );
+        assert_eq!(known.len(), 1);
+    }
+
+    #[test]
+    fn a_secret_class_object_has_no_candidates() {
+        let me = id(1);
+        let previous = manifest(&me, ObjectClass::Secret, 900);
+        assert!(reusable(Some(&previous), &me, ObjectClass::Secret).is_empty());
+    }
+
+    #[test]
+    fn a_previous_version_of_another_class_has_no_candidates() {
+        let me = id(1);
+        let previous = manifest(&me, ObjectClass::Secret, 900);
+        assert!(reusable(Some(&previous), &me, ObjectClass::Ordinary).is_empty());
+    }
+
+    #[test]
+    fn another_object_or_another_dek_has_no_candidates() {
+        let me = id(1);
+        let other = id(2);
+        let previous = manifest(&other, ObjectClass::Ordinary, 900);
+        assert!(reusable(Some(&previous), &me, ObjectClass::Ordinary).is_empty());
+        let mut same_object = manifest(&me, ObjectClass::Ordinary, 900);
+        same_object.dek_id = other.dek_id;
+        assert!(reusable(Some(&same_object), &me, ObjectClass::Ordinary).is_empty());
+    }
+
+    #[test]
+    fn a_chunk_whose_lengths_are_outside_the_format_is_not_a_candidate() {
+        let me = id(1);
+        let previous = manifest(&me, ObjectClass::Ordinary, (1 << 20) + 1);
+        assert!(reusable(Some(&previous), &me, ObjectClass::Ordinary).is_empty());
+        assert!(reusable(None, &me, ObjectClass::Ordinary).is_empty());
+    }
+}

@@ -213,6 +213,33 @@ mod tests {
         Err(ReadError::Format(error))
     }
 
+    #[test]
+    fn a_signed_length_that_is_not_the_entrys_is_binding_before_the_blob_is_copied() {
+        // F-013, FS-67: the entry of key 2 is 300 bytes. Every other length, from the
+        // uncached path and from a warm cache, is `Binding`; the right one reads.
+        let pack = make_pack(3, 1, PackKind::Meta, &blobs());
+        let ring = ring();
+        let shards = Shards::new(&[&pack]);
+        let cache = crate::table::PackCache::default();
+        for reader in [
+            PackReader::new(&ring, shards.source()),
+            PackReader::with_cache(&ring, shards.source(), &cache),
+            PackReader::with_cache(&ring, shards.source(), &cache),
+        ] {
+            for wrong in [0, 72, 299, 301, u64::MAX] {
+                assert_eq!(
+                    reader.blob_of_len(&pack.record, &meta_key(2), wrong),
+                    format(FormatError::Binding),
+                    "length {wrong}"
+                );
+            }
+            assert_eq!(
+                reader.blob_of_len(&pack.record, &meta_key(2), 300),
+                Ok(vec![0xa2; 300])
+            );
+        }
+    }
+
     mod cached {
         use super::*;
         use crate::table::test_support::{epoch, pack_id};
