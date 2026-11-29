@@ -187,6 +187,7 @@ pub(crate) fn set() -> VectorSet {
             ("Path", tests()),
             ("EntryParse", entry_tests()),
             ("NodeParse", node_tests()),
+            ("Split", crate::tv21_split::split_tests()),
             ("IndexTree", tree_tests(&seed)),
             ("ManifestCheck", manifest_tests()),
             ("RootParse", root_tests()),

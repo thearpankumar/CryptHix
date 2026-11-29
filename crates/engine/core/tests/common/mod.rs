@@ -93,6 +93,13 @@ pub(crate) fn output(test: &Value, key: &str) -> Vec<u8> {
     hex(test[key].as_str().unwrap_or_else(|| panic!("output {key}")))
 }
 
+/// A signed integer input of a generated test.
+pub(crate) fn signed(test: &Value, key: &str) -> i64 {
+    test["inputs"][key]
+        .as_i64()
+        .unwrap_or_else(|| panic!("integer input {key}"))
+}
+
 /// An integer input of a generated test.
 pub(crate) fn int(test: &Value, key: &str) -> u64 {
     test["inputs"][key]
@@ -157,4 +164,27 @@ pub(crate) fn text_output<'a>(test: &'a Value, key: &str) -> &'a str {
     test[key]
         .as_str()
         .unwrap_or_else(|| panic!("text output {key}"))
+}
+
+/// The node `base` (a CBOR map) with the entry `1: bstr(pad zero bytes)` added as its first
+/// entry, the padding of a node of an exact size: the map head grows by no byte (it has fewer
+/// than 23 entries), key 1 sorts before every negative key, and the byte string's head takes
+/// 1, 2, 3 or 5 bytes.
+pub(crate) fn padded(base: &[u8], pad: usize) -> Vec<u8> {
+    let mut out = vec![base[0] + 1, 0x01];
+    match pad {
+        0..=23 => out.push(0x40 | u8::try_from(pad).expect("small")),
+        24..=255 => out.extend([0x58, u8::try_from(pad).expect("small")]),
+        256..=65_535 => {
+            out.push(0x59);
+            out.extend(u16::try_from(pad).expect("small").to_be_bytes());
+        }
+        _ => {
+            out.push(0x5a);
+            out.extend(u32::try_from(pad).expect("fits").to_be_bytes());
+        }
+    }
+    out.resize(out.len() + pad, 0);
+    out.extend_from_slice(&base[1..]);
+    out
 }

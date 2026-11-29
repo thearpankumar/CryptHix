@@ -1,6 +1,6 @@
 //! Runs TV-10: the storage tables and references of FS-58 (format spec 10.5).
 //!
-//! Seven groups. `StructureParse` reads one structure from its CBOR. `NodeParse` reads one tree
+//! Eight groups. `StructureParse` reads one structure from its CBOR. `NodeParse` reads one tree
 //! node on its own; a node of the `location-sequence` pattern has `count` entries, entry `i`
 //! (from 1) being the location key `0x02 ‖ 24 zero bytes ‖ u64be(i)` and the pack `[0x11; 16]`.
 //! `TreeRead` gives a tree of sealed key-table nodes (`blobs`, cut by `blobLens`, with their IDs
@@ -13,7 +13,10 @@
 //! pack table's `records` and a `locKey` to look up) or a pack table (`pack-table`) from the
 //! `root` located ref, level and count, through the meta packs given as parts (`shardIds`,
 //! `preambles`, `sealedShardHeaders`, `bodies` and `headers`, each cut by its `...Lens`; a pack
-//! is built as in `PackResolve`). `DekWrapOpen` opens the DEK of a key-table `entry`.
+//! is built as in `PackResolve`). `DekWrapOpen` opens the DEK of a key-table `entry`. `Split` writes a tree of the `pattern`'s
+//! `count` entries with the bounds `fanout` and `maxBytes` and checks the number of items in
+//! every node, level by level (`widths`), or `Limit`; a `NodeParse` test with `padLen` reads the
+//! node `cbor` with an unknown key 1 of that many zero bytes added.
 
 #[allow(dead_code, reason = "each runner uses part of the shared helpers")]
 mod common;
@@ -21,18 +24,18 @@ mod common;
 use std::collections::HashMap;
 
 use crypthix_core::blob::MetaKind;
-use crypthix_core::error::ReadError;
-use crypthix_core::pack::LocKey;
+use crypthix_core::error::{ReadError, WriteError};
+use crypthix_core::pack::{LocKey, PackKind};
 use crypthix_core::table::{
     BlobRef, EpochKeyring, EpochKeys, KeyEntry, LocatedRef, LocatedSource, LocationEntry,
     ManifestRef, PackReader, PackRecord, PackTable,
 };
-use crypthix_core::tree::{TreeReader, TreeRoot, node_count};
+use crypthix_core::tree::{TreeReader, TreeRoot, node_count, tree_shape};
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
 use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{BlobId, Epoch, ShardId, VaultId};
+use crypthix_types::id::{BlobId, DekId, Epoch, ObjectId, PackId, ShardId, VaultId};
 use serde_json::Value;
 
 use common::{VectorSet, comment, expect, usize_of};
@@ -40,9 +43,10 @@ use common::{VectorSet, comment, expect, usize_of};
 const FILE: &str = "crypthix/v0/tv-10-tables.json";
 
 /// The groups of TV-10 and their sizes.
-const GROUPS: [(&str, usize); 7] = [
-    ("StructureParse", 162),
-    ("NodeParse", 36),
+const GROUPS: [(&str, usize); 8] = [
+    ("StructureParse", 163),
+    ("NodeParse", 40),
+    ("Split", 7),
     ("TreeRead", 34),
     ("PackResolve", 19),
     ("InlineRecord", 11),
@@ -127,6 +131,11 @@ fn nodes(test: &Value) -> Result<u64, &'static str> {
     let bytes = if common::has_input(test, "pattern") {
         assert_eq!(common::text(test, "pattern"), "location-sequence");
         location_sequence(usize_of(common::int(test, "count")))
+    } else if common::has_input(test, "padLen") {
+        common::padded(
+            &common::input(test, "cbor"),
+            usize_of(common::int(test, "padLen")),
+        )
     } else {
         common::input(test, "cbor")
     };
@@ -138,6 +147,108 @@ fn nodes(test: &Value) -> Result<u64, &'static str> {
         other => panic!("kind {other}"),
     }
     .map_err(format_name)
+}
+
+/// The reference every node of a tree is given in a `Split` test: a blob reference of
+/// `[0x01; 32]`, `[0x02; 32]` and epoch 2.
+fn split_blob_ref() -> BlobRef {
+    BlobRef::new(
+        BlobId::try_from_bytes([1; 32]).expect("non-zero"),
+        Hash32::try_from_bytes([2; 32]).expect("non-zero"),
+        Some(Epoch::try_new(2).expect("non-zero")),
+    )
+}
+
+/// A located ref whose pack record has `shards` shard IDs.
+fn split_located(shards: usize) -> LocatedRef {
+    let record = PackRecord {
+        pack_id: PackId::try_from_bytes([7; 16]).expect("non-zero"),
+        pack_seq: 1,
+        size_class: 18,
+        k: u8::try_from(shards).expect("at most 255"),
+        m: 0,
+        shard_ids: vec![ShardId::try_from_bytes([7; 32]).expect("non-zero"); shards],
+        pack_hash: Hash32::try_from_bytes([0x47; 32]).expect("non-zero"),
+        wrap_epoch: Epoch::try_new(2).expect("non-zero"),
+        wrap: [0x27; 104],
+        pack_kind: PackKind::Meta,
+    };
+    LocatedRef::new(split_blob_ref(), record, 0, 200)
+}
+
+/// The result of a `Split` test: the widths of every level as the vector writes them, the root's
+/// level and the number of entries. The entries come from the pattern the test names.
+fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
+    let count = usize_of(common::int(test, "count"));
+    let fanout = usize_of(common::int(test, "fanout"));
+    let max_bytes = usize_of(common::int(test, "maxBytes"));
+    let shape = match (common::text(test, "kind"), common::text(test, "pattern")) {
+        ("key-table", "key-table-sequence") => tree_shape(
+            (1..=count as u128).map(|i| KeyEntry {
+                object_id: ObjectId::try_from_bytes(i.to_be_bytes()).expect("non-zero"),
+                dek_id: DekId::try_from_bytes([2; 16]).expect("non-zero"),
+                dek_salt: [3; 32],
+                wrap_epoch: Epoch::try_new(2).expect("non-zero"),
+                wrap: [4; 104],
+            }),
+            &split_blob_ref(),
+            fanout,
+            max_bytes,
+        ),
+        ("location", "location-sequence") => tree_shape(
+            (1..=count as u64).map(|i| {
+                let mut key = vec![2u8];
+                key.extend_from_slice(&[0; 24]);
+                key.extend_from_slice(&i.to_be_bytes());
+                LocationEntry {
+                    loc_key: LocKey::from_bytes(&key).expect("a location key"),
+                    pack_id: PackId::try_from_bytes([0x11; 16]).expect("non-zero"),
+                }
+            }),
+            &split_located(usize_of(common::int(test, "refShards"))),
+            fanout,
+            max_bytes,
+        ),
+        ("pack-table", "pack-records") => {
+            let shards = usize_of(common::int(test, "shards"));
+            tree_shape(
+                (0..count as u64).map(|i| PackRecord {
+                    pack_id: PackId::try_from_bytes((u128::from(i) + 1).to_be_bytes())
+                        .expect("non-zero"),
+                    pack_seq: i + 1,
+                    size_class: 18,
+                    k: u8::try_from(shards).expect("at most 255"),
+                    m: 0,
+                    shard_ids: vec![ShardId::try_from_bytes([8; 32]).expect("non-zero"); shards],
+                    pack_hash: Hash32::try_from_bytes([9; 32]).expect("non-zero"),
+                    wrap_epoch: Epoch::try_new(2).expect("non-zero"),
+                    wrap: [6; 104],
+                    pack_kind: PackKind::Meta,
+                }),
+                &split_located(usize_of(common::int(test, "refShards"))),
+                fanout,
+                max_bytes,
+            )
+        }
+        other => panic!("pattern {other:?}"),
+    }
+    .map_err(|error| match error {
+        WriteError::Format(error) => error.name(),
+        other => panic!("not a format error: {other:?}"),
+    })?;
+    let widths = shape
+        .widths
+        .iter()
+        .map(|level| {
+            level
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok((widths, shape.level, shape.count))
 }
 
 fn ring(test: &Value, epochs: &[u64]) -> EpochKeyring {
@@ -379,6 +490,16 @@ fn storage_tables() {
                             comment(test)
                         );
                     }
+                }),
+                "Split" => check(test, split(test), |(widths, level, count)| {
+                    assert_eq!(
+                        widths,
+                        common::text_output(test, "widths"),
+                        "{}",
+                        comment(test)
+                    );
+                    assert_eq!(u64::from(*level), common::output_int(test, "level"));
+                    assert_eq!(*count, common::output_int(test, "count"));
                 }),
                 "TreeRead" => tree(test),
                 "PackResolve" => check(test, resolve(test), |blob| {

@@ -48,12 +48,12 @@ const MIN_SEEDS: [(&str, usize); 23] = [
     ("index_path", 37),
     // TV-21: the leaf entries and the index roots, and ten edits of a sealed index tree read by lookup, listing and
     // walk.
-    ("index_entry", 138),
+    ("index_entry", 147),
     ("index_read", 10),
     // TV-10: the structures of 10.5, the nodes of a tree (and TV-21's index nodes) and eight
     // edits of a sealed tree.
-    ("table_structure", 162),
-    ("tree_node", 64),
+    ("table_structure", 163),
+    ("tree_node", 70),
     ("tree_read", 8),
     // Eight edits of a pack table and a location tree: references, records and shards.
     ("table_load", 8),
@@ -454,6 +454,44 @@ fn root_open_on_inputs_that_open() {
         let mut changed = file.clone();
         changed[bit / 8] ^= 1 << (bit % 8);
         assert!(!root_open_accepts(&changed), "bit {bit}");
+    }
+}
+
+#[test]
+fn tree_node_at_its_size_limit() {
+    use crypthix_core::table::{BlobRef, KeyEntry};
+    use crypthix_core::tree::{MAX_NODE_BYTES, node_count};
+
+    // An empty leaf with an unknown key 1 of zero bytes that makes the node exactly 2 MiB, and
+    // one byte more, which a fuzzer's input length never reaches by chance. The size is
+    // decided from the length alone: `Limit`, whatever the bytes are.
+    let node = |len: usize| {
+        let pad = len - 11;
+        let mut bytes = vec![0xa3, 0x01, 0x5a];
+        bytes.extend(u32::try_from(pad).expect("fits").to_be_bytes());
+        bytes.resize(bytes.len() + pad, 0);
+        bytes.extend_from_slice(&[0x20, 0x00, 0x21, 0x80]);
+        assert_eq!(bytes.len(), len);
+        bytes
+    };
+    let exact = node(MAX_NODE_BYTES);
+    assert_eq!(node_count::<KeyEntry, BlobRef>(&exact, 0), Ok(0));
+    let over = node(MAX_NODE_BYTES + 1);
+    assert_eq!(
+        node_count::<KeyEntry, BlobRef>(&over, 0),
+        Err(FormatError::Limit)
+    );
+    assert_eq!(
+        node_count::<KeyEntry, BlobRef>(&vec![0xff; MAX_NODE_BYTES + 1], 0),
+        Err(FormatError::Limit),
+        "junk of that size is Limit, not a CBOR error"
+    );
+    for kind in 0..4u8 {
+        for bytes in [&exact, &over] {
+            let mut input = vec![kind, 0];
+            input.extend_from_slice(bytes);
+            target("tree_node")(&input);
+        }
     }
 }
 

@@ -5,7 +5,7 @@ use crypthix_core::error::ReadError;
 use crypthix_core::table::{
     BlobRef, EpochKeyring, EpochKeys, LocatedRef, LocationEntry, PackRecord,
 };
-use crypthix_core::tree::{TreeEntry, TreeReader, TreeRef, TreeRoot, node_count};
+use crypthix_core::tree::{MAX_NODE_BYTES, TreeEntry, TreeReader, TreeRef, TreeRoot, node_count};
 use crypthix_crypto::key::KdfKey;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{Epoch, VaultId};
@@ -22,7 +22,7 @@ const FANOUT: u64 = 4096;
 ///
 /// # Panics
 ///
-/// If a node that reads is not a document the oracle accepts, has more entries than its level
+/// If a node over 2 MiB is not `Limit`, a node that reads is not a document the oracle accepts, has more entries than its level
 /// allows, a leaf does not iterate exactly its count of strictly increasing keys, a wrong count
 /// does not give `Merkle`, or any failure is not what a reader gives.
 pub fn tree_node(data: &[u8]) {
@@ -39,7 +39,13 @@ pub fn tree_node(data: &[u8]) {
 }
 
 fn run<E: TreeEntry, R: TreeRef + FromBlob>(cbor: &[u8], level: u8) {
-    let Ok(count) = node_count::<E, R>(cbor, level) else {
+    let result = node_count::<E, R>(cbor, level);
+    // The size bound is decided from the length, before anything is read (FS-11, 10.5).
+    if cbor.len() > MAX_NODE_BYTES {
+        assert_eq!(result, Err(FormatError::Limit), "a node over 2 MiB");
+        return;
+    }
+    let Ok(count) = result else {
         return;
     };
     assert!(

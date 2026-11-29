@@ -553,6 +553,82 @@ pub(crate) fn entry_tests() -> Vec<TestCase> {
             );
         }
     }
+    // The cap on the unknown keys an entry may carry (10.5): the sum, over the kept keys (0 to
+    // 4,095), of each encoded key and encoded value is at most 1,024 bytes. The same on read and
+    // on write, so an entry that reads is written back as it came.
+    for (comment, n, ok) in [
+        (
+            "1,024 bytes of unknown keys: one key 1 and a value of 1,020 bytes",
+            1020usize,
+            true,
+        ),
+        ("1,025 bytes of unknown keys", 1021, false),
+    ] {
+        for (kind, base, path, target) in [
+            (1i64, &file, &b"docs/plan.txt"[..], None),
+            (2, &dir, &b"docs"[..], None),
+            (3, &link, &b"docs/link"[..], Some(&b"../target"[..])),
+        ] {
+            let fields = with(base, 1, b(0xcd, n));
+            tests.push(if ok {
+                entry(
+                    comment,
+                    "UnknownCap",
+                    map(&fields),
+                    "Ok",
+                    Some((kind, path, target)),
+                )
+                .with_extra_output("rewritten", Input::Bytes(map(&fields)))
+            } else {
+                entry(comment, "UnknownCap", map(&fields), "Limit", None)
+            });
+        }
+    }
+    {
+        let fields = with(
+            &with(&with(&dir, 4096, b(1, 5000)), 0x1a1a, b(2, 3000)),
+            -0x0a0a,
+            b(3, 2000),
+        );
+        tests.push(
+            entry(
+                "keys that a rewrite drops do not count against the cap",
+                "UnknownCap",
+                map(&fields),
+                "Ok",
+                Some((2, b"docs", None)),
+            )
+            .with_extra_output("rewritten", Input::Bytes(map(&dir))),
+        );
+    }
+    tests.push(bad(
+        "the cap is checked before the path: unknown keys sort first",
+        "UnknownCap",
+        &with(&with(&dir, 1, b(0xcd, 1021)), -1, bstr(b"a//b")),
+        "Limit",
+    ));
+    // The largest valid entry of the index: a symlink with a path and a target of 4,096 bytes
+    // and 1,024 bytes of unknown keys in 326 keys (keys 0 to 23 take two bytes each, 24 to 255
+    // three, 256 to 325 four), so the map head takes three bytes: 9,229 bytes.
+    {
+        let path = long_path(4096);
+        let target = vec![b't'; 4096];
+        let mut fields = link_fields(&path, &target);
+        for k in 0..326 {
+            fields.push((k, uint(0)));
+        }
+        let cbor = map(&fields);
+        assert_eq!(cbor.len(), 9229);
+        let case = entry(
+            "the largest valid entry: a symlink with 4,096-byte path and target and 326 unknown keys",
+            "LargestEntry",
+            cbor.clone(),
+            "Ok",
+            Some((3, &path, Some(&target))),
+        )
+        .with_extra_output("rewritten", Input::Bytes(cbor));
+        tests.push(case);
+    }
     // The first key in key order decides.
     tests.extend([
         bad(
@@ -957,6 +1033,21 @@ pub(crate) fn node_tests() -> Vec<TestCase> {
         } else {
             case
         });
+    }
+    // A node of exactly 2 MiB and one byte more (10.5), padded with an unknown key 1.
+    let leaf = leaf_cbor(&[map(&dir_fields(b"a")), map(&dir_fields(b"b"))]);
+    for (comment, over) in [
+        ("an index node of exactly 2,097,152 bytes", false),
+        ("an index node of 2,097,153 bytes", true),
+    ] {
+        tests.push(crate::split::padded_node(
+            "index",
+            0,
+            &leaf,
+            comment,
+            over,
+            Some(2),
+        ));
     }
     tests
 }
@@ -2086,6 +2177,41 @@ pub(crate) fn manifest_tests() -> Vec<TestCase> {
 #[allow(clippy::too_many_lines, reason = "one table of notes")]
 pub(crate) fn index_notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
     vec![
+        (
+            "UnknownCap",
+            &["FS-20", "FS-11", "T-39"],
+            "the unknown keys 0 to 4,095 of an entry take at most 1,024 bytes, the same on read and write, so an entry that reads is written back; the check comes first, since these keys sort before the known ones",
+        ),
+        (
+            "LargestEntry",
+            &["FS-73", "FS-11", "T-39"],
+            "the largest valid entry of the index, which a node must hold twice over",
+        ),
+        (
+            "NodeSize",
+            &["FS-11", "FS-72", "T-39"],
+            "a node of at most 2,097,152 bytes: the size is decided from the length, before the node is read",
+        ),
+        (
+            "SplitByCount",
+            &["FS-72", "FS-11", "T-86"],
+            "a node takes the next entry unless it would pass 4,096 entries: the last node takes the remainder",
+        ),
+        (
+            "SplitBySize",
+            &["FS-72", "FS-11", "T-39", "T-86"],
+            "a node also stops before it would pass the size bound, so valid entries of any size can always be written",
+        ),
+        (
+            "SplitExact",
+            &["FS-72", "FS-11", "T-86"],
+            "the size counts the array head that grows with the number of items: a node of exactly the bound holds, one byte less splits",
+        ),
+        (
+            "SplitLimit",
+            &["FS-11", "T-39"],
+            "an entry that does not fit a node alone is Limit",
+        ),
         (
             "Entry",
             &["FS-73", "M-40", "T-86"],

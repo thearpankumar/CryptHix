@@ -216,6 +216,62 @@ where
     }
 }
 
+/// The shape of a tree a writer made: the number of items in each node of each level (leaves
+/// first, nodes in key order), the root's level and the number of entries.
+#[cfg(feature = "vectors")]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TreeShape {
+    /// Items per node, by level.
+    pub widths: Vec<Vec<usize>>,
+    /// The root's level.
+    pub level: u8,
+    /// The entries below the root.
+    pub count: u64,
+}
+
+/// Builds a tree of `entries` with the given bounds of a node, every node referred to by
+/// `reference`, and returns its shape. Public only with the `vectors` feature, for the
+/// vector runners, which test the split rule at the format's bounds and at small ones.
+///
+/// # Errors
+///
+/// The errors of [`TreeWriter::push`] and [`TreeWriter::finish`].
+#[cfg(feature = "vectors")]
+pub fn tree_shape<E: TreeEntry, R: TreeRef>(
+    entries: impl IntoIterator<Item = E>,
+    reference: &R,
+    fanout: usize,
+    max_bytes: usize,
+) -> Result<TreeShape, WriteError> {
+    let limits = NodeLimits { fanout, max_bytes };
+    let mut widths: Vec<Vec<usize>> = Vec::new();
+    let mut writer = TreeWriter::<E, R, _>::with_limits(
+        |level: u8, bytes: &[u8]| {
+            let node = Node::<E, R>::decode_with(bytes, level, limits)?;
+            let width = match node.body {
+                crate::tree::node::Body::Leaf(items) => items.len(),
+                crate::tree::node::Body::Inner(items) => items.len(),
+            };
+            let level = usize::from(level);
+            if widths.len() <= level {
+                widths.resize(level + 1, Vec::new());
+            }
+            widths[level].push(width);
+            Ok(reference.clone())
+        },
+        limits,
+    );
+    for entry in entries {
+        writer.push(entry)?;
+    }
+    let root = writer.finish()?;
+    Ok(TreeShape {
+        widths,
+        level: root.level,
+        count: root.count,
+    })
+}
+
 /// Builds a tree of `entries` (in strictly increasing key order) with every node sealed as a
 /// meta blob under `key`, and returns the blobs and the root. The references are [`BlobRef`]s
 /// carrying the key's epoch; storing the blobs and finding them again is the caller's work.

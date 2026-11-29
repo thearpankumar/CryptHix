@@ -1,6 +1,6 @@
 //! Runs TV-21: the path index (format spec 12, FS-70 to FS-73).
 //!
-//! Six groups. `Path` checks the path rules of FS-71 (`path`, or `pathPattern` repeated to
+//! Seven groups. `Path` checks the path rules of FS-71 (`path`, or `pathPattern` repeated to
 //! `pathLength` bytes). `EntryParse` reads a leaf entry from its `cbor` and checks the `kind`,
 //! `path` and `target` it reads as. `NodeParse` reads one index node (`level`, `cbor`) and its
 //! entry `count`. `IndexTree` gives a tree of sealed index nodes (`blobs`, cut by `blobLens`,
@@ -9,7 +9,10 @@
 //! a directory that has none), `walk` everything below a `directory` or `iterate` all (lines
 //! of paths). `ManifestCheck` checks a file entry against a manifest, both given by their
 //! fields. `RootParse` reads the `index` field of the signed root (`cbor`, with the `level` and
-//! `leafCount` it must read as). An `EntryParse` test with a `rewritten` output also writes the
+//! `leafCount` it must read as). `Split` writes the tree of the `index-paths` pattern with the
+//! bounds `fanout` and `maxBytes` and checks the items in every node (`widths`), or `Limit`; a
+//! `NodeParse` test with `padLen` reads the node `cbor` with an unknown key 1 of that many zero
+//! bytes added. An `EntryParse` test with a `rewritten` output also writes the
 //! entry again and compares the bytes (FS-20).
 
 #[allow(dead_code, reason = "each runner uses part of the shared helpers")]
@@ -18,13 +21,13 @@ mod common;
 use std::collections::HashMap;
 
 use crypthix_core::blob::ObjectClass;
-use crypthix_core::error::ReadError;
+use crypthix_core::error::{ReadError, WriteError};
 use crypthix_core::index::{
     EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, ListedChild, validate_path,
 };
 use crypthix_core::manifest::Manifest;
 use crypthix_core::table::{BlobRef, EpochKeyring, EpochKeys, ManifestRef};
-use crypthix_core::tree::{TreeReader, TreeRoot, node_count};
+use crypthix_core::tree::{TreeReader, TreeRoot, node_count, tree_shape};
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
 use crypthix_types::cbor::{Encoder, Limits};
@@ -37,10 +40,11 @@ use common::{VectorSet, comment, expect, usize_of};
 const FILE: &str = "crypthix/v0/tv-21-path-index.json";
 
 /// The groups of TV-21 and their sizes.
-const GROUPS: [(&str, usize); 6] = [
+const GROUPS: [(&str, usize); 7] = [
     ("Path", 37),
-    ("EntryParse", 106),
-    ("NodeParse", 34),
+    ("EntryParse", 115),
+    ("NodeParse", 36),
+    ("Split", 13),
     ("IndexTree", 82),
     ("ManifestCheck", 9),
     ("RootParse", 32),
@@ -211,6 +215,11 @@ fn nodes(test: &Value) {
             level,
             usize_of(common::int(test, "count")),
         )
+    } else if common::has_input(test, "padLen") {
+        common::padded(
+            &common::input(test, "cbor"),
+            usize_of(common::int(test, "padLen")),
+        )
     } else {
         common::input(test, "cbor")
     };
@@ -222,6 +231,130 @@ fn nodes(test: &Value) {
             "{}",
             comment(test)
         );
+    });
+}
+
+/// Entry `i` of the `index-paths` pattern (see the generator): a path of `path_len` bytes of `a`
+/// with a `/` at every 241st byte but the last and `i` in decimal as its first six bytes, then
+/// a file entry (`target_len` below 0) or a link of `target_len` bytes `0x74`, and `unknown_len`
+/// bytes `0xcd` in an unknown key 1 (none when 0).
+fn pattern_entry(i: usize, path_len: usize, target_len: i64, unknown_len: usize) -> IndexEntry {
+    let mut path: Vec<u8> = (0..path_len)
+        .map(|j| {
+            if (j + 1) % 241 == 0 && j != path_len - 1 {
+                b'/'
+            } else {
+                b'a'
+            }
+        })
+        .collect();
+    path[..6].copy_from_slice(format!("{i:06}").as_bytes());
+    let mut encoder = Encoder::new();
+    encoder
+        .map(|map| {
+            if unknown_len > 0 {
+                map.entry(1, |e| {
+                    e.bytes(&vec![0xcd; unknown_len]);
+                    Ok(())
+                })?;
+            }
+            map.entry(-1, |e| {
+                e.bytes(&path);
+                Ok(())
+            })?;
+            if target_len < 0 {
+                map.entry(-2, |e| {
+                    e.uint(1);
+                    Ok(())
+                })?;
+                map.entry(-3, |e| {
+                    e.bytes(&[1; 16]);
+                    Ok(())
+                })?;
+                map.entry(-4, |e| {
+                    e.uint(1);
+                    Ok(())
+                })?;
+                map.entry(-5, |e| {
+                    e.map(|m| {
+                        m.entry(-1, |e| {
+                            e.bytes(&[1; 32]);
+                            Ok(())
+                        })?;
+                        m.entry(-2, |e| {
+                            e.bytes(&[0x11; 32]);
+                            Ok(())
+                        })?;
+                        m.entry(-3, |e| {
+                            e.bytes(&[1; 16]);
+                            Ok(())
+                        })
+                    })
+                })?;
+                map.entry(-6, |e| {
+                    e.uint(1);
+                    Ok(())
+                })
+            } else {
+                map.entry(-2, |e| {
+                    e.uint(3);
+                    Ok(())
+                })?;
+                map.entry(-7, |e| {
+                    e.bytes(&vec![b't'; usize::try_from(target_len).expect("small")]);
+                    Ok(())
+                })
+            }
+        })
+        .expect("encodes");
+    let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
+    IndexEntry::decode(&bytes).expect("an entry of the pattern reads")
+}
+
+/// A `Split` test: write the tree of the `index-paths` entries with the bounds `fanout` and
+/// `maxBytes` and check the items in every node, level by level, or `Limit`.
+fn split(test: &Value) {
+    assert_eq!(common::text(test, "pattern"), "index-paths");
+    let path_len = usize_of(common::int(test, "pathLen"));
+    let target_len = common::signed(test, "targetLen");
+    let unknown_len = usize_of(common::int(test, "unknownLen"));
+    let reference = BlobRef::new(
+        BlobId::try_from_bytes([1; 32]).expect("non-zero"),
+        Hash32::try_from_bytes([2; 32]).expect("non-zero"),
+        Some(Epoch::try_new(2).expect("non-zero")),
+    );
+    let result = tree_shape(
+        (0..usize_of(common::int(test, "count")))
+            .map(|i| pattern_entry(i, path_len, target_len, unknown_len)),
+        &reference,
+        usize_of(common::int(test, "fanout")),
+        usize_of(common::int(test, "maxBytes")),
+    )
+    .map_err(|error| match error {
+        WriteError::Format(error) => error.name(),
+        other => panic!("not a format error: {other:?}"),
+    });
+    check(test, result, |shape| {
+        let widths = shape
+            .widths
+            .iter()
+            .map(|level| {
+                level
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        assert_eq!(
+            widths,
+            common::text_output(test, "widths"),
+            "{}",
+            comment(test)
+        );
+        assert_eq!(u64::from(shape.level), common::output_int(test, "level"));
+        assert_eq!(shape.count, common::output_int(test, "count"));
     });
 }
 
@@ -407,6 +540,7 @@ fn index() {
                 "Path" => paths(test),
                 "EntryParse" => entries(test),
                 "NodeParse" => nodes(test),
+                "Split" => split(test),
                 "IndexTree" => tree(test),
                 "ManifestCheck" => check(test, manifest_check(test), |()| {}),
                 "RootParse" => roots(test),

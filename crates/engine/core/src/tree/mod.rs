@@ -38,4 +38,6 @@ pub use tree_entry::TreeEntry;
 pub use tree_reader::{TreeIter, TreeReader};
 pub use tree_ref::TreeRef;
 pub use tree_root::TreeRoot;
+#[cfg(feature = "vectors")]
+pub use tree_writer::{TreeShape, tree_shape};
 pub use tree_writer::{TreeWriter, write_sealed_tree};

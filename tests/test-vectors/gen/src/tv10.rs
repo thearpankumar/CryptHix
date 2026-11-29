@@ -223,6 +223,39 @@ fn field_cases(
 #[allow(clippy::too_many_lines, reason = "one table of cases")]
 fn structure_tests() -> Vec<TestCase> {
     let mut tests = Vec::new();
+    // The largest located ref the CDDL allows (10.5): 255 shard IDs and the widest numbers,
+    // 8,952 bytes. A node must hold two of the largest child of every tree.
+    let widest_ref = map(&[
+        (-1, b(1, 32)),
+        (-2, b(2, 32)),
+        (-3, uint(u64::from(u32::MAX))),
+    ]);
+    let widest_record = map(&[
+        (-1, b(7, 16)),
+        (-2, uint(u64::MAX)),
+        (-3, uint(24)),
+        (-4, uint(255)),
+        (-5, uint(0)),
+        (-6, array(&vec![b(7, 32); 255])),
+        (-7, b(9, 32)),
+        (-8, uint(u64::from(u32::MAX))),
+        (-9, b(6, 104)),
+        (-10, uint(2)),
+    ]);
+    let largest = map(&[
+        (-1, widest_ref),
+        (-2, widest_record),
+        (-3, uint(8_000_000)),
+        (-4, uint(8_000_000)),
+    ]);
+    assert_eq!(largest.len(), 8952);
+    tests.push(parse(
+        "located-ref",
+        "the largest located ref: 255 shard IDs and the widest numbers",
+        "LargestEntry",
+        largest,
+        "Ok",
+    ));
     // ref
     field_cases(
         "blob-ref",
@@ -1003,6 +1036,32 @@ fn node_tests() -> Vec<TestCase> {
                 Vec::new()
             }),
         );
+    }
+    // A node of exactly 2 MiB and one byte more (10.5): three entries or two children and an
+    // unknown key 1 whose padding takes the rest. The size is decided from the length, before
+    // anything is read.
+    let leaf = leaf_of(&e);
+    let inner = inner_of(1, &[child(&[10], 1, 5), child(&[20], 2, 5)]);
+    for (comment, level, base, over, count) in [
+        ("a leaf of exactly 2,097,152 bytes", 0, &leaf, false, 3),
+        ("a leaf of 2,097,153 bytes", 0, &leaf, true, 3),
+        (
+            "an inner node of exactly 2,097,152 bytes",
+            1,
+            &inner,
+            false,
+            10,
+        ),
+        ("an inner node of 2,097,153 bytes", 1, &inner, true, 10),
+    ] {
+        tests.push(crate::split::padded_node(
+            "key-table",
+            level,
+            base,
+            comment,
+            over,
+            Some(count),
+        ));
     }
     tests
 }
@@ -2743,6 +2802,36 @@ fn dek_tests(seed: &[u8; 32]) -> Vec<TestCase> {
 fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
     vec![
         (
+            "LargestEntry",
+            &["FS-58", "FS-11", "T-39"],
+            "the largest located ref the CDDL allows, which a node must hold twice over",
+        ),
+        (
+            "NodeSize",
+            &["FS-11", "FS-72", "T-39"],
+            "a node of at most 2,097,152 bytes: the size is decided from the length, before the node is read",
+        ),
+        (
+            "SplitByCount",
+            &["FS-58", "FS-72", "FS-11", "T-86"],
+            "a node takes the next entry unless it would pass 4,096 entries: the last node takes the remainder",
+        ),
+        (
+            "SplitBySize",
+            &["FS-58", "FS-72", "FS-11", "T-39", "T-86"],
+            "a node also stops before it would pass the size bound, so the largest valid entries and children can always be written",
+        ),
+        (
+            "SplitExact",
+            &["FS-58", "FS-72", "FS-11", "T-86"],
+            "the size counts the array head that grows with the number of items: a node of exactly the bound holds, one byte less splits",
+        ),
+        (
+            "SplitLimit",
+            &["FS-11", "T-39"],
+            "an entry that does not fit a node alone is Limit",
+        ),
+        (
             "Shape",
             &["FS-58", "FS-10", "T-39"],
             "a structure of 10.5 with its keys, types and sizes",
@@ -2927,6 +3016,7 @@ pub(crate) fn set() -> VectorSet {
         groups: vec![
             ("StructureParse", structure_tests()),
             ("NodeParse", node_tests()),
+            ("Split", crate::tv10_split::split_tests()),
             ("TreeRead", tree_tests(&seed)),
             ("PackResolve", resolve_tests(&seed)),
             ("InlineRecord", table_tests()),
