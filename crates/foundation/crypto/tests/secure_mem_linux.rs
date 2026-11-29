@@ -894,8 +894,9 @@ fn child_checks(key: SealKey, buf: SecretBuf, parent_level: Level) {
 /// child's arenas (one faulted-in page each; guard pages are never touched) share the limit of
 /// four pages with every other secret page of the same user. As with
 /// [`a_secret_arena_fits_a_limit_of_its_data_and_guard_pages`], `.config/nextest.toml` runs it
-/// alone, and a child refused for other secret memory of the user skips the level check, which
-/// only a kernel the probe found to charge per user may do ([`secret_refused_per_user`]).
+/// alone. Under `cargo test` other secret memory of the user may come and go between the two
+/// arenas, so a parent or a child refused for it skips the check that their levels are equal,
+/// which only a kernel the probe found to charge per user may do ([`secret_refused_per_user`]).
 #[test]
 fn a_forked_child_gets_the_levels_its_own_limit_allows() {
     in_child_knowing_accounting(
@@ -930,12 +931,17 @@ fn fork_with_the_lock_limit_used_up() {
     let status = secure_mem::status();
     assert_eq!(status.buffer_level, Some(Level::DumpExcluded));
     assert_eq!(status.buffer_reason, Some(Fallback::LockLimit));
+    let parent_refused = secret_refused_per_user(&status);
     let Some(child) = fork() else {
         run_child(|| {
             let status = secure_mem::init(config.with_minimum(Level::Locked))
                 .expect("the child's own limit has room for its arena");
             let child_level = if status.key_level == Some(key_level) {
                 key_level
+            } else if parent_refused {
+                // The user's other secret memory was freed between the two arenas.
+                assert_eq!(status.key_level, Some(Level::Secret), "{status:?}");
+                Level::Secret
             } else {
                 assert_eq!(key_level, Level::Secret, "{status:?}");
                 assert!(secret_refused_per_user(&status), "{status:?}");
