@@ -31,6 +31,39 @@
       ],
       "description": "a node of at most 2,097,152 bytes: the size is decided from the length, before the node is read"
     },
+    "SplitNatural": {
+      "cites": [
+        "FS-58",
+        "FS-72",
+        "FS-11",
+        "FS-95",
+        "M-50",
+        "T-98"
+      ],
+      "description": "a node ends after a candidate item (a keyed word with its leading bits zero) that comes at least the minimum of items after the last candidate: the cuts depend on the keys alone, never on the values or sizes, and the same content gives the same nodes"
+    },
+    "SplitMinItems": {
+      "cites": [
+        "FS-58",
+        "FS-72",
+        "FS-11",
+        "FS-95",
+        "M-50",
+        "T-98"
+      ],
+      "description": "a natural cut needs the minimum of items since the last candidate, so every node it closes holds at least that many and each level shrinks by that factor whatever the keys are; a key with a candidate at every item cuts at the bounds only"
+    },
+    "SplitGap": {
+      "cites": [
+        "FS-58",
+        "FS-72",
+        "FS-11",
+        "FS-95",
+        "M-50",
+        "T-98"
+      ],
+      "description": "the count of items runs from the last candidate and not from the last cut, so a cut is decided by the items around it and an edit moves only the cuts near it"
+    },
     "SplitByCount": {
       "cites": [
         "FS-58",
@@ -38,7 +71,7 @@
         "FS-11",
         "T-86"
       ],
-      "description": "a node takes the next entry unless it would pass 4,096 entries: the last node takes the remainder"
+      "description": "with no natural cut a node takes the next entry unless it would pass 4,096 entries (a forced cut): the last node takes the remainder"
     },
     "SplitBySize": {
       "cites": [
@@ -48,7 +81,7 @@
         "T-39",
         "T-86"
       ],
-      "description": "a node also stops before it would pass the size bound, so the largest valid entries and children can always be written"
+      "description": "a node also stops before it would pass the size bound (a forced cut), so the largest valid entries and children can always be written"
     },
     "SplitExact": {
       "cites": [
@@ -2940,16 +2973,116 @@
       "tests": [
         {
           "tcId": 210,
-          "comment": "4,097 key-table entries: the count splits at 4,096",
+          "comment": "5,000 key-table entries at the format's parameters: nodes end at keyed boundaries",
           "flags": [
-            "SplitByCount"
+            "SplitNatural"
+          ],
+          "inputs": {
+            "kind": "key-table",
+            "pattern": "key-table-sequence",
+            "count": 5000,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 16,
+            "targetShift": 5
+          },
+          "expect": "Ok",
+          "widths": "52,60,39,24,27,57,94,49,23,27,19,89,42,33,65,35,40,53,62,32,29,39,17,47,25,107,20,76,51,22,62,19,72,48,50,55,16,25,17,48,38,48,70,39,16,67,25,24,17,57,27,68,51,29,55,28,20,16,24,69,37,39,41,140,98,26,73,73,21,31,30,49,58,46,58,92,53,48,45,17,49,40,68,50,24,23,33,46,16,33,44,34,31,29,54,22,32,29,60,211,32,33,27,17,34,63,46,55,60,39,28,8/27,85/2",
+          "level": 2,
+          "count": 5000
+        },
+        {
+          "tcId": 211,
+          "comment": "20,000 location entries at the format's parameters",
+          "flags": [
+            "SplitNatural"
+          ],
+          "inputs": {
+            "kind": "location",
+            "pattern": "location-sequence",
+            "refShards": 1,
+            "count": 20000,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 16,
+            "targetShift": 5
+          },
+          "expect": "Ok",
+          "widths": "30,44,51,22,188,85,23,56,19,23,48,103,35,100,38,64,77,26,34,72,39,127,43,43,26,56,140,38,34,43,34,58,43,31,24,46,19,38,38,28,71,33,67,17,47,42,104,49,27,35,38,30,35,17,21,91,30,208,42,16,54,60,58,72,112,26,30,36,25,47,52,21,64,17,122,24,46,48,51,55,63,63,59,37,69,36,66,25,68,36,21,36,37,24,58,39,37,65,102,81,21,57,58,18,37,25,19,31,43,21,22,94,49,58,89,91,62,46,117,68,83,16,39,146,16,40,169,177,20,38,83,21,125,39,29,35,32,16,40,52,37,30,52,119,86,80,30,81,30,35,30,41,35,58,29,20,37,93,21,37,88,49,56,57,126,96,146,61,54,23,57,29,47,28,77,30,149,74,25,19,39,34,115,30,44,64,20,54,29,51,51,111,30,46,28,21,112,22,31,28,57,17,55,51,58,16,40,53,55,59,49,115,68,65,56,92,33,28,20,52,86,29,17,76,16,62,29,21,57,252,19,58,37,70,28,43,53,24,65,21,31,22,25,20,26,19,52,68,17,53,63,61,165,71,92,18,37,31,30,61,26,23,24,107,21,19,29,39,76,53,44,44,76,52,91,23,29,26,29,65,38,75,18,80,20,56,67,30,24,52,18,59,35,45,50,110,67,23,40,59,27,18,60,43,46,17,16,77,19,120,24,37,34,115,28,33,103,61,59,36,64,54,66,112,67,141,45,19,27,96,26,33,22,86,32,27,49,273,35,94,45,20,41,50,30,35,141,69,22,32,67,46,83,77,51,77,59,29,39,70,81,47,30,38,97,31,44,125,26,43,119,37,47,46,85,16,39,44,33/113,52,69,60,19,66/6",
+          "level": 2,
+          "count": 20000
+        },
+        {
+          "tcId": 212,
+          "comment": "600 pack records of one shard at the format's parameters",
+          "flags": [
+            "SplitNatural"
+          ],
+          "inputs": {
+            "kind": "pack-table",
+            "pattern": "pack-records",
+            "shards": 1,
+            "refShards": 1,
+            "count": 600,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 16,
+            "targetShift": 5
+          },
+          "expect": "Ok",
+          "widths": "48,74,30,78,20,16,30,39,83,127,55/11",
+          "level": 1,
+          "count": 600
+        },
+        {
+          "tcId": 213,
+          "comment": "5,000 key-table entries with small nodes: the inner levels end at keyed boundaries too",
+          "flags": [
+            "SplitNatural"
+          ],
+          "inputs": {
+            "kind": "key-table",
+            "pattern": "key-table-sequence",
+            "count": 5000,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 4,
+            "targetShift": 3
+          },
+          "expect": "Ok",
+          "widths": "4,11,20,17,9,5,7,6,5,5,19,4,23,14,17,7,12,17,4,6,9,15,17,6,8,12,6,6,12,18,20,12,15,34,23,5,8,9,5,19,10,5,16,5,5,4,9,11,24,6,29,18,9,4,9,9,5,17,10,8,10,6,10,10,12,15,10,18,10,5,10,28,7,7,4,28,16,21,7,4,8,12,9,14,14,11,7,10,22,14,5,6,25,14,4,5,8,16,10,6,29,5,8,20,14,6,13,12,7,17,9,4,47,12,4,5,13,7,12,6,25,4,4,11,7,6,4,13,17,25,6,9,7,13,13,4,7,6,22,11,9,23,5,16,18,8,9,8,17,7,12,6,5,4,14,12,9,6,5,6,12,25,11,16,11,6,19,18,13,8,12,6,8,8,8,15,7,11,8,6,7,5,11,5,9,8,4,12,7,10,4,7,40,4,6,5,11,6,9,19,13,7,9,12,14,21,4,12,29,5,6,12,5,17,10,6,6,16,16,4,13,11,16,23,4,20,10,7,5,5,22,7,28,4,8,26,5,5,7,11,24,5,5,4,4,24,21,31,11,5,12,17,13,32,10,9,26,11,9,10,8,9,26,14,28,4,11,9,7,7,8,6,15,7,4,5,30,9,5,10,9,5,7,4,5,4,9,9,31,11,4,10,16,5,51,7,13,13,5,19,20,4,14,4,12,8,9,11,9,4,4,4,19,21,5,22,18,17,10,6,6,10,15,7,17,15,12,14,4,20,18,12,10,8,5,15,21,6,7,10,6,4,18,11,6,29,7,4,16,8,15,8,13,18,10,5,24,5,5,16,7,8,6,13,10,7,8,6,32,14,7,34,7,7,15,4,4,6,6,13,12,15,23,35,33,16,19,11,4,11,7,6,12,4,8,12,5,5,11,21,17,7,9,6,21,5,10,10,26,9,9,30,15,24,8,10,4,10,15,30,11,5,9,13,6,9,7,8,12,19,13,15,4,4/21,14,24,5,7,8,9,33,4,8,5,19,7,13,24,5,4,22,9,17,5,8,12,15,30,6,7,38,31,4,7,8,5/16,11,6/3",
+          "level": 3,
+          "count": 5000
+        },
+        {
+          "tcId": 214,
+          "comment": "every item is a candidate: it is never 16 items after the last one, so the bounds alone cut",
+          "flags": [
+            "SplitMinItems"
           ],
           "inputs": {
             "kind": "key-table",
             "pattern": "key-table-sequence",
             "count": 4097,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
             "fanout": 4096,
-            "maxBytes": 2097152
+            "maxBytes": 2097152,
+            "minItems": 16,
+            "targetShift": 0
           },
           "expect": "Ok",
           "widths": "4096,1/2",
@@ -2957,8 +3090,103 @@
           "count": 4097
         },
         {
-          "tcId": 211,
-          "comment": "4,097 location entries: the count splits at 4,096",
+          "tcId": 215,
+          "comment": "every other item is a candidate and the minimum is 4: candidates 2 apart cut nothing, and the count runs from the last candidate",
+          "flags": [
+            "SplitGap"
+          ],
+          "inputs": {
+            "kind": "key-table",
+            "pattern": "key-table-sequence",
+            "count": 100,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 4,
+            "targetShift": 1
+          },
+          "expect": "Ok",
+          "widths": "25,21,13,41/4",
+          "level": 1,
+          "count": 100
+        },
+        {
+          "tcId": 216,
+          "comment": "a candidate in four and the minimum is 3: a cut waits until 3 items have passed since the last candidate",
+          "flags": [
+            "SplitGap"
+          ],
+          "inputs": {
+            "kind": "location",
+            "pattern": "location-sequence",
+            "refShards": 1,
+            "count": 400,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 3,
+            "targetShift": 2
+          },
+          "expect": "Ok",
+          "widths": "5,11,13,8,25,7,5,5,9,3,3,4,3,7,16,4,7,3,9,4,5,3,13,4,6,3,8,13,4,3,7,11,10,4,5,6,3,4,8,4,8,6,11,7,4,6,6,12,7,3,4,13,31,7/7,7,8,10,7,6,3,6/5,3/2",
+          "level": 3,
+          "count": 400
+        },
+        {
+          "tcId": 217,
+          "comment": "600 pack records of 255 shard IDs: the cut is by key and not by size, so a node holds as many large records as small ones",
+          "flags": [
+            "SplitNatural"
+          ],
+          "inputs": {
+            "kind": "pack-table",
+            "pattern": "pack-records",
+            "shards": 255,
+            "refShards": 1,
+            "count": 600,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 16,
+            "targetShift": 5
+          },
+          "expect": "Ok",
+          "widths": "48,74,30,78,20,16,30,39,83,127,55/11",
+          "level": 1,
+          "count": 600
+        },
+        {
+          "tcId": 218,
+          "comment": "4,097 key-table entries with no natural cut: the count splits at 4,096",
+          "flags": [
+            "SplitByCount"
+          ],
+          "inputs": {
+            "kind": "key-table",
+            "pattern": "key-table-sequence",
+            "count": 4097,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
+            "fanout": 4096,
+            "maxBytes": 2097152,
+            "minItems": 1099511627776,
+            "targetShift": 5
+          },
+          "expect": "Ok",
+          "widths": "4096,1/2",
+          "level": 1,
+          "count": 4097
+        },
+        {
+          "tcId": 219,
+          "comment": "4,097 location entries with no natural cut: the count splits at 4,096",
           "flags": [
             "SplitByCount"
           ],
@@ -2967,8 +3195,13 @@
             "pattern": "location-sequence",
             "refShards": 1,
             "count": 4097,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
             "fanout": 4096,
-            "maxBytes": 2097152
+            "maxBytes": 2097152,
+            "minItems": 1099511627776,
+            "targetShift": 5
           },
           "expect": "Ok",
           "widths": "4096,1/2",
@@ -2976,8 +3209,8 @@
           "count": 4097
         },
         {
-          "tcId": 212,
-          "comment": "4,096 pack records of 255 shard IDs: the size splits the leaves",
+          "tcId": 220,
+          "comment": "4,096 pack records of 255 shard IDs with no natural cut: the size splits the leaves",
           "flags": [
             "SplitBySize"
           ],
@@ -2987,8 +3220,13 @@
             "shards": 255,
             "refShards": 1,
             "count": 4096,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
             "fanout": 4096,
-            "maxBytes": 2097152
+            "maxBytes": 2097152,
+            "minItems": 1099511627776,
+            "targetShift": 5
           },
           "expect": "Ok",
           "widths": "237,236,236,236,236,236,236,236,236,236,236,236,236,236,236,236,236,83/18",
@@ -2996,7 +3234,7 @@
           "count": 4096
         },
         {
-          "tcId": 213,
+          "tcId": 221,
           "comment": "a small bound that holds two of the largest records and located refs per node",
           "flags": [
             "SplitBySize"
@@ -3007,8 +3245,13 @@
             "shards": 255,
             "refShards": 255,
             "count": 16,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
             "fanout": 4096,
-            "maxBytes": 20000
+            "maxBytes": 20000,
+            "minItems": 1099511627776,
+            "targetShift": 5
           },
           "expect": "Ok",
           "widths": "2,2,2,2,2,2,2,2/2,2,2,2/2,2/2",
@@ -3016,7 +3259,7 @@
           "count": 16
         },
         {
-          "tcId": 214,
+          "tcId": 222,
           "comment": "a pack record that does not fit a node alone",
           "flags": [
             "SplitLimit"
@@ -3027,13 +3270,18 @@
             "shards": 255,
             "refShards": 1,
             "count": 3,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
             "fanout": 4096,
-            "maxBytes": 8000
+            "maxBytes": 8000,
+            "minItems": 1099511627776,
+            "targetShift": 5
           },
           "expect": "Limit"
         },
         {
-          "tcId": 215,
+          "tcId": 223,
           "comment": "ten key-table entries in a node of exactly their size",
           "flags": [
             "SplitExact"
@@ -3042,8 +3290,13 @@
             "kind": "key-table",
             "pattern": "key-table-sequence",
             "count": 10,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
             "fanout": 4096,
-            "maxBytes": 1815
+            "maxBytes": 1815,
+            "minItems": 1099511627776,
+            "targetShift": 5
           },
           "expect": "Ok",
           "widths": "10",
@@ -3051,7 +3304,7 @@
           "count": 10
         },
         {
-          "tcId": 216,
+          "tcId": 224,
           "comment": "the same entries with a bound one byte smaller split",
           "flags": [
             "SplitExact"
@@ -3060,8 +3313,13 @@
             "kind": "key-table",
             "pattern": "key-table-sequence",
             "count": 10,
+            "kek": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "vaultId": "abababababababababababababababab",
+            "epoch": 2,
             "fanout": 4096,
-            "maxBytes": 1814
+            "maxBytes": 1814,
+            "minItems": 1099511627776,
+            "targetShift": 5
           },
           "expect": "Ok",
           "widths": "9,1/2",
@@ -3074,7 +3332,7 @@
       "type": "TreeRead",
       "tests": [
         {
-          "tcId": 217,
+          "tcId": 225,
           "comment": "a tree of one leaf",
           "flags": [
             "TreeShape"
@@ -3099,7 +3357,7 @@
           "keys": "010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303"
         },
         {
-          "tcId": 218,
+          "tcId": 226,
           "comment": "a lookup that finds its entry",
           "flags": [
             "TreeShape"
@@ -3125,7 +3383,7 @@
           "found": 1
         },
         {
-          "tcId": 219,
+          "tcId": 227,
           "comment": "a lookup that finds nothing",
           "flags": [
             "TreeShape"
@@ -3151,7 +3409,7 @@
           "found": 0
         },
         {
-          "tcId": 220,
+          "tcId": 228,
           "comment": "an empty tree",
           "flags": [
             "TreeShape"
@@ -3176,7 +3434,7 @@
           "keys": ""
         },
         {
-          "tcId": 221,
+          "tcId": 229,
           "comment": "two leaves under a root of level 1",
           "flags": [
             "TreeShape"
@@ -3203,7 +3461,7 @@
           "keys": "01010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202050505050505050505050505050505050505050505050505050505050505050506060606060606060606060606060606060606060606060606060606060606060707070707070707070707070707070707070707070707070707070707070707"
         },
         {
-          "tcId": 222,
+          "tcId": 230,
           "comment": "a lookup in the right leaf",
           "flags": [
             "TreeShape"
@@ -3231,7 +3489,7 @@
           "found": 1
         },
         {
-          "tcId": 223,
+          "tcId": 231,
           "comment": "a lookup before the first key",
           "flags": [
             "TreeShape"
@@ -3259,7 +3517,7 @@
           "found": 0
         },
         {
-          "tcId": 224,
+          "tcId": 232,
           "comment": "the root count is one over",
           "flags": [
             "TreeCounts"
@@ -3285,7 +3543,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 225,
+          "tcId": 233,
           "comment": "the root count is one short",
           "flags": [
             "TreeCounts"
@@ -3311,7 +3569,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 226,
+          "tcId": 234,
           "comment": "the root count is 2^64 − 1",
           "flags": [
             "TreeCounts"
@@ -3337,7 +3595,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 227,
+          "tcId": 235,
           "comment": "the root count is 0",
           "flags": [
             "TreeCounts"
@@ -3363,7 +3621,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 228,
+          "tcId": 236,
           "comment": "the root's level is 2 where the node says 1",
           "flags": [
             "NodeLevel"
@@ -3389,7 +3647,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 229,
+          "tcId": 237,
           "comment": "the root's level is 0 where the node says 1",
           "flags": [
             "NodeLevel"
@@ -3415,7 +3673,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 230,
+          "tcId": 238,
           "comment": "a child count one short",
           "flags": [
             "ChildCounts"
@@ -3441,7 +3699,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 231,
+          "tcId": 239,
           "comment": "a child count one over",
           "flags": [
             "ChildCounts"
@@ -3467,7 +3725,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 232,
+          "tcId": 240,
           "comment": "a first key that is not the child's",
           "flags": [
             "FirstKey"
@@ -3493,7 +3751,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 233,
+          "tcId": 241,
           "comment": "a first key that is the child's second",
           "flags": [
             "FirstKey"
@@ -3519,7 +3777,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 234,
+          "tcId": 242,
           "comment": "a child that holds a key of its sibling",
           "flags": [
             "KeyRange"
@@ -3545,7 +3803,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 235,
+          "tcId": 243,
           "comment": "one node listed under two parents' keys",
           "flags": [
             "KeyRange"
@@ -3570,7 +3828,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 236,
+          "tcId": 244,
           "comment": "children in the wrong order",
           "flags": [
             "KeyOrder"
@@ -3596,7 +3854,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 237,
+          "tcId": 245,
           "comment": "a leaf where a node of level 1 is claimed",
           "flags": [
             "NodeLevel"
@@ -3621,7 +3879,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 238,
+          "tcId": 246,
           "comment": "a node of level 1 listed as the child of a node of level 1",
           "flags": [
             "Loop"
@@ -3647,7 +3905,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 239,
+          "tcId": 247,
           "comment": "a tree 16 levels deep: a root of level 15",
           "flags": [
             "Depth"
@@ -3687,7 +3945,7 @@
           "keys": "0101010101010101010101010101010101010101010101010101010101010101"
         },
         {
-          "tcId": 240,
+          "tcId": 248,
           "comment": "a lookup in a tree 16 levels deep",
           "flags": [
             "Depth"
@@ -3728,7 +3986,7 @@
           "found": 1
         },
         {
-          "tcId": 241,
+          "tcId": 249,
           "comment": "a root of level 16: 17 levels deep",
           "flags": [
             "Depth"
@@ -3768,7 +4026,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 242,
+          "tcId": 250,
           "comment": "a root of level 255",
           "flags": [
             "Depth"
@@ -3808,7 +4066,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 243,
+          "tcId": 251,
           "comment": "a leaf with keys 2, 1",
           "flags": [
             "KeyOrder"
@@ -3832,7 +4090,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 244,
+          "tcId": 252,
           "comment": "a leaf with key 1 twice",
           "flags": [
             "KeyOrder"
@@ -3856,7 +4114,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 245,
+          "tcId": 253,
           "comment": "the sealed bytes changed: the hash fails before the seal is tried",
           "flags": [
             "BlobHash"
@@ -3880,7 +4138,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 246,
+          "tcId": 254,
           "comment": "the reference holds another hash",
           "flags": [
             "BlobHash"
@@ -3904,7 +4162,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 247,
+          "tcId": 255,
           "comment": "a node reference without an epoch (rootEpoch 0 stands for absent)",
           "flags": [
             "NodeEpoch"
@@ -3928,7 +4186,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 248,
+          "tcId": 256,
           "comment": "an epoch the reader holds no key for",
           "flags": [
             "NodeEpoch"
@@ -3952,7 +4210,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 249,
+          "tcId": 257,
           "comment": "a node sealed as a location node, read as a key-table node",
           "flags": [
             "NodeKind"
@@ -3976,7 +4234,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 250,
+          "tcId": 258,
           "comment": "a node sealed under epoch 3 and referenced as epoch 2",
           "flags": [
             "NodeEpoch"
@@ -4000,7 +4258,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 251,
+          "tcId": 259,
           "comment": "a sealed node of exactly 2,097,224 bytes with its hash is read to the seal, which fails",
           "flags": [
             "SealedSize"
@@ -4023,7 +4281,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 252,
+          "tcId": 260,
           "comment": "a sealed node of 2,097,225 bytes with its hash is Limit, before the seal is opened",
           "flags": [
             "SealedSize"
@@ -4046,7 +4304,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 253,
+          "tcId": 261,
           "comment": "a sealed node of one pack (16 MiB) with its hash is Limit",
           "flags": [
             "SealedSize"
@@ -4069,7 +4327,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 254,
+          "tcId": 262,
           "comment": "a sealed node of 2,097,225 bytes with a wrong hash is Binding, the hash first",
           "flags": [
             "SealedSize"
@@ -4092,7 +4350,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 255,
+          "tcId": 263,
           "comment": "a sealed node of exactly 2,097,224 bytes with a wrong hash is Binding",
           "flags": [
             "SealedSize"
@@ -4120,7 +4378,7 @@
       "type": "PackResolve",
       "tests": [
         {
-          "tcId": 256,
+          "tcId": 264,
           "comment": "a blob found by its location key",
           "flags": [
             "PackResolve"
@@ -4142,7 +4400,7 @@
           "blob": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
         },
         {
-          "tcId": 257,
+          "tcId": 265,
           "comment": "a located ref's offset and length equal the header's entry",
           "flags": [
             "PackResolve"
@@ -4166,7 +4424,7 @@
           "blob": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
         },
         {
-          "tcId": 258,
+          "tcId": 266,
           "comment": "the located ref's offset is one over the header's",
           "flags": [
             "EntryAgrees"
@@ -4189,7 +4447,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 259,
+          "tcId": 267,
           "comment": "the located ref's offset is one under the header's",
           "flags": [
             "EntryAgrees"
@@ -4212,7 +4470,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 260,
+          "tcId": 268,
           "comment": "the located ref's length is one short of the header's",
           "flags": [
             "EntryAgrees"
@@ -4235,7 +4493,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 261,
+          "tcId": 269,
           "comment": "the located ref's length is one over the header's",
           "flags": [
             "EntryAgrees"
@@ -4258,7 +4516,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 262,
+          "tcId": 270,
           "comment": "the location tree names this pack for a blob its header does not list",
           "flags": [
             "PackResolve"
@@ -4279,7 +4537,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 263,
+          "tcId": 271,
           "comment": "a header that names another pack",
           "flags": [
             "HeaderAgrees"
@@ -4300,7 +4558,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 264,
+          "tcId": 272,
           "comment": "a header that names the data kind in a meta pack",
           "flags": [
             "HeaderAgrees"
@@ -4321,7 +4579,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 265,
+          "tcId": 273,
           "comment": "a header that lists the key twice",
           "flags": [
             "HeaderAgrees"
@@ -4342,7 +4600,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 266,
+          "tcId": 274,
           "comment": "a pack hash in the record that is not the pack's",
           "flags": [
             "RecordAgrees"
@@ -4363,7 +4621,7 @@
           "expect": "ShardHash"
         },
         {
-          "tcId": 267,
+          "tcId": 275,
           "comment": "a shard whose last byte changed, found by its name",
           "flags": [
             "RecordAgrees"
@@ -4386,7 +4644,7 @@
           "expect": "ShardHash"
         },
         {
-          "tcId": 268,
+          "tcId": 276,
           "comment": "a record that says size class 19 for a pack of class 18",
           "flags": [
             "RecordAgrees"
@@ -4407,7 +4665,7 @@
           "expect": "Layout"
         },
         {
-          "tcId": 269,
+          "tcId": 277,
           "comment": "a record that says data pack for a meta pack: the kind is in the header's AAD",
           "flags": [
             "RecordAgrees"
@@ -4428,7 +4686,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 270,
+          "tcId": 278,
           "comment": "a record with k = 2 and m = 1: erasure coding is Phase 4",
           "flags": [
             "ErasureP4"
@@ -4449,7 +4707,7 @@
           "expect": "Layout"
         },
         {
-          "tcId": 271,
+          "tcId": 279,
           "comment": "a pack-key wrap with a changed tag",
           "flags": [
             "PackKeyWrap"
@@ -4470,7 +4728,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 272,
+          "tcId": 280,
           "comment": "a wrap that was made for another pack ID",
           "flags": [
             "PackKeyWrap"
@@ -4491,7 +4749,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 273,
+          "tcId": 281,
           "comment": "a wrap under epoch 9, which the reader holds no key for",
           "flags": [
             "PackKeyWrap"
@@ -4512,7 +4770,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 274,
+          "tcId": 282,
           "comment": "a wrap whose record says epoch 3: the epoch is in its AAD",
           "flags": [
             "PackKeyWrap"
@@ -4539,7 +4797,7 @@
       "type": "InlineRecord",
       "tests": [
         {
-          "tcId": 275,
+          "tcId": 283,
           "comment": "the pack table lists the same record",
           "flags": [
             "InlineRecord"
@@ -4557,7 +4815,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 276,
+          "tcId": 284,
           "comment": "an inline record with another size class",
           "flags": [
             "InlineRecord"
@@ -4575,7 +4833,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 277,
+          "tcId": 285,
           "comment": "an inline record with another pack hash",
           "flags": [
             "InlineRecord"
@@ -4593,7 +4851,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 278,
+          "tcId": 286,
           "comment": "an inline record with another wrap",
           "flags": [
             "InlineRecord"
@@ -4611,7 +4869,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 279,
+          "tcId": 287,
           "comment": "an inline record with another sequence number",
           "flags": [
             "InlineRecord"
@@ -4629,7 +4887,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 280,
+          "tcId": 288,
           "comment": "an inline record of a pack the table does not list",
           "flags": [
             "InlineRecord"
@@ -4647,7 +4905,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 281,
+          "tcId": 289,
           "comment": "a table in pack_seq order with every pack_id once",
           "flags": [
             "PackTable"
@@ -4664,7 +4922,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 282,
+          "tcId": 290,
           "comment": "an empty table",
           "flags": [
             "PackTable"
@@ -4677,7 +4935,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 283,
+          "tcId": 291,
           "comment": "a pack_seq repeated",
           "flags": [
             "PackTable"
@@ -4693,7 +4951,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 284,
+          "tcId": 292,
           "comment": "pack_seq going down",
           "flags": [
             "PackTable"
@@ -4709,7 +4967,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 285,
+          "tcId": 293,
           "comment": "a pack_id twice",
           "flags": [
             "PackTable"
@@ -4730,7 +4988,7 @@
       "type": "LocatedTree",
       "tests": [
         {
-          "tcId": 286,
+          "tcId": 294,
           "comment": "a blob found through a located ref that agrees with the pack table",
           "flags": [
             "LocatedRead"
@@ -4776,7 +5034,7 @@
           "pack": "ec9bc91dc69de0c34fda056d79ac8711"
         },
         {
-          "tcId": 287,
+          "tcId": 295,
           "comment": "the second blob is in another pack",
           "flags": [
             "LocatedRead"
@@ -4822,7 +5080,7 @@
           "pack": "33333333333333333333333333333333"
         },
         {
-          "tcId": 288,
+          "tcId": 296,
           "comment": "a blob the location tree does not list",
           "flags": [
             "MissingKey"
@@ -4867,7 +5125,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 289,
+          "tcId": 297,
           "comment": "the pack table's record of the pack differs from the located ref's",
           "flags": [
             "InlineRecord"
@@ -4912,7 +5170,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 290,
+          "tcId": 298,
           "comment": "the pack table does not list the pack the located ref names",
           "flags": [
             "InlineRecord"
@@ -4956,7 +5214,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 291,
+          "tcId": 299,
           "comment": "a located ref whose reference has no epoch",
           "flags": [
             "LocatedRead"
@@ -5001,7 +5259,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 292,
+          "tcId": 300,
           "comment": "a located ref whose offset is not the header's",
           "flags": [
             "InlineRecord"
@@ -5046,7 +5304,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 293,
+          "tcId": 301,
           "comment": "a pack table read through located refs",
           "flags": [
             "PackTable"
@@ -5091,7 +5349,7 @@
           "packIds": "414141414141414141414141414141414242424242424242424242424242424243434343434343434343434343434343"
         },
         {
-          "tcId": 294,
+          "tcId": 302,
           "comment": "two located refs of one tree disagree about the pack that holds their nodes",
           "flags": [
             "InlineRecord"
@@ -5135,7 +5393,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 295,
+          "tcId": 303,
           "comment": "the pack table lists the pack of its own nodes with a record that differs from theirs",
           "flags": [
             "InlineRecord"
@@ -5184,7 +5442,7 @@
       "type": "DekWrapOpen",
       "tests": [
         {
-          "tcId": 296,
+          "tcId": 304,
           "comment": "a DEK wrap that opens for its object, DEK, salt and epoch",
           "flags": [
             "DekWrap"
@@ -5201,7 +5459,7 @@
           "dek": "b062addd0aff3761903fc519d3db587ecd59f700a94ce597750a93eb848835a6"
         },
         {
-          "tcId": 297,
+          "tcId": 305,
           "comment": "the wrap moved to another object",
           "flags": [
             "DekWrap"
@@ -5217,7 +5475,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 298,
+          "tcId": 306,
           "comment": "the wrap moved to another DEK ID",
           "flags": [
             "DekWrap"
@@ -5233,7 +5491,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 299,
+          "tcId": 307,
           "comment": "the wrap with another salt",
           "flags": [
             "DekWrap"
@@ -5249,7 +5507,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 300,
+          "tcId": 308,
           "comment": "the wrap with its epoch changed to 3",
           "flags": [
             "DekWrap"
@@ -5266,7 +5524,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 301,
+          "tcId": 309,
           "comment": "a wrap made under epoch 3 and listed under epoch 3",
           "flags": [
             "DekWrap"
@@ -5284,7 +5542,7 @@
           "dek": "b062addd0aff3761903fc519d3db587ecd59f700a94ce597750a93eb848835a6"
         },
         {
-          "tcId": 302,
+          "tcId": 310,
           "comment": "an epoch the reader holds no key for",
           "flags": [
             "MissingKey"
@@ -5300,7 +5558,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 303,
+          "tcId": 311,
           "comment": "an epoch the reader holds no key for, whatever the wrap holds",
           "flags": [
             "MissingKey"
@@ -5316,7 +5574,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 304,
+          "tcId": 312,
           "comment": "a changed tag",
           "flags": [
             "DekWrap"
@@ -5332,7 +5590,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 305,
+          "tcId": 313,
           "comment": "an all-zero nonce",
           "flags": [
             "DekWrap"
@@ -5348,7 +5606,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 306,
+          "tcId": 314,
           "comment": "a wrap of an all-zero key",
           "flags": [
             "DekWrap"
@@ -5364,7 +5622,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 307,
+          "tcId": 315,
           "comment": "a pack-key wrap in a key-table entry",
           "flags": [
             "DekWrap"
@@ -5382,5 +5640,5 @@
       ]
     }
   ],
-  "numberOfTests": 307
+  "numberOfTests": 315
 }

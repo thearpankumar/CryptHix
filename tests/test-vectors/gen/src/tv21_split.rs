@@ -12,7 +12,7 @@
 //! reading of the rule.
 
 use crate::cbor::{bstr, map, uint};
-use crate::split::{self, FANOUT, Item, MAX_BYTES};
+use crate::split::{self, Bounds, FANOUT, Item, MAX_BYTES, REAL};
 use crate::test_case::{Input, TestCase};
 
 fn int(value: usize) -> i64 {
@@ -85,12 +85,12 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
                    flag: &'static str,
                    count: usize,
                    (path_len, target_len, unknown_len): (usize, i64, usize),
-                   bounds: (usize, usize),
+                   bounds: Bounds,
                    expect_ok: bool| {
         let entries: Vec<Item> = (0..count)
             .map(|i| entry(i, path_len, target_len, unknown_len))
             .collect();
-        let result = split::widths(entries, &reference(), bounds.0, bounds.1);
+        let result = split::widths(entries, &reference(), bounds, 0x03);
         assert_eq!(result.is_some(), expect_ok, "{comment}");
         tests.push(split::case(
             comment,
@@ -107,45 +107,110 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
             result,
         ));
     };
-    let real = (FANOUT, MAX_BYTES);
+    let real = REAL;
+    let forced = Bounds::forced(FANOUT, MAX_BYTES);
+    // The minimum and the share of items that are candidates, at the format's bounds.
+    let rule = |min_items, target_shift| Bounds {
+        min_items,
+        target_shift,
+        ..REAL
+    };
+    // Natural boundaries at the format's parameters.
     add(
-        "4,096 ordinary files fit one node",
-        "SplitByCount",
+        "4,096 ordinary files at the format's parameters: nodes end at keyed boundaries",
+        "SplitNatural",
         4096,
         (100, -1, 0),
         real,
         true,
     );
     add(
-        "4,097 ordinary files: the count splits at 4,096",
-        "SplitByCount",
-        4097,
+        "20,000 ordinary files: three levels",
+        "SplitNatural",
+        20_000,
         (100, -1, 0),
         real,
         true,
     );
     add(
-        "4,096 files with paths of 4,096 bytes: the size splits the leaves",
-        "SplitBySize",
+        "4,096 files with paths of 4,096 bytes: half the target in each entry",
+        "SplitNatural",
         4096,
         (4096, -1, 0),
         real,
         true,
     );
     add(
-        "4,096 links with paths and targets of 4,096 bytes",
-        "SplitBySize",
+        "4,096 links with paths and targets of 4,096 bytes: the cut is by key and not by size",
+        "SplitNatural",
         4096,
         (4096, 4096, 0),
         real,
         true,
     );
     add(
-        "4,096 links of 4,096 bytes with 1,024 bytes of unknown keys",
-        "SplitBySize",
+        "4,096 links of 4,096 bytes with 1,024 bytes of unknown keys: cut by key, so the nodes are as large as 227 of them allow",
+        "SplitNatural",
         4096,
         (4096, 4096, 1020),
         real,
+        true,
+    );
+    add(
+        "every item is a candidate: it is never 16 items after the last one, so the bounds alone cut",
+        "SplitMinItems",
+        4097,
+        (100, -1, 0),
+        rule(16, 0),
+        true,
+    );
+    add(
+        "every other item is a candidate and the minimum is 4: candidates 2 apart cut nothing",
+        "SplitGap",
+        100,
+        (100, -1, 0),
+        rule(4, 1),
+        true,
+    );
+    // No natural cut: the bounds alone.
+    add(
+        "4,096 ordinary files with no natural cut fit one node",
+        "SplitByCount",
+        4096,
+        (100, -1, 0),
+        forced,
+        true,
+    );
+    add(
+        "4,097 ordinary files with no natural cut: the count splits at 4,096",
+        "SplitByCount",
+        4097,
+        (100, -1, 0),
+        forced,
+        true,
+    );
+    add(
+        "4,096 files with paths of 4,096 bytes and no natural cut: the size splits the leaves",
+        "SplitBySize",
+        4096,
+        (4096, -1, 0),
+        forced,
+        true,
+    );
+    add(
+        "4,096 links with paths and targets of 4,096 bytes and no natural cut",
+        "SplitBySize",
+        4096,
+        (4096, 4096, 0),
+        forced,
+        true,
+    );
+    add(
+        "4,096 links of 4,096 bytes with 1,024 bytes of unknown keys and no natural cut",
+        "SplitBySize",
+        4096,
+        (4096, 4096, 1020),
+        forced,
         true,
     );
     // Small bounds, which test the rule where the real one would need too many entries.
@@ -154,7 +219,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitBySize",
         300,
         (200, -1, 0),
-        (4096, 2000),
+        Bounds::forced(FANOUT, 2000),
         true,
     );
     add(
@@ -162,7 +227,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitBySize",
         40,
         (100, 100, 0),
-        (4096, 1000),
+        Bounds::forced(FANOUT, 1000),
         true,
     );
     add(
@@ -170,7 +235,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitBySize",
         40,
         (4096, -1, 0),
-        (4096, 12_000),
+        Bounds::forced(FANOUT, 12_000),
         true,
     );
     add(
@@ -178,7 +243,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitBySize",
         40,
         (4096, 4096, 1020),
-        (4096, 20_000),
+        Bounds::forced(FANOUT, 20_000),
         true,
     );
     add(
@@ -186,7 +251,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitByCount",
         40,
         (8, -1, 0),
-        (7, 1 << 20),
+        Bounds::forced(7, 1 << 20),
         true,
     );
     // Exactly at the bound.
@@ -196,7 +261,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitExact",
         7,
         (50, -1, 0),
-        (4096, exact),
+        Bounds::forced(FANOUT, exact),
         true,
     );
     add(
@@ -204,7 +269,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitExact",
         7,
         (50, -1, 0),
-        (4096, exact - 1),
+        Bounds::forced(FANOUT, exact - 1),
         true,
     );
     // The array head grows at 24 items: 24 entries fit only if the head's second byte does.
@@ -214,7 +279,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitExact",
         24,
         (20, -1, 0),
-        (4096, exact24),
+        Bounds::forced(FANOUT, exact24),
         true,
     );
     add(
@@ -222,7 +287,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitExact",
         24,
         (20, -1, 0),
-        (4096, exact24 - 1),
+        Bounds::forced(FANOUT, exact24 - 1),
         true,
     );
     add(
@@ -230,7 +295,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         "SplitLimit",
         3,
         (400, -1, 0),
-        (4096, 300),
+        Bounds::forced(FANOUT, 300),
         false,
     );
     tests

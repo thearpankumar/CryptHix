@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::PackId;
 
-use crate::blob::MetaKind;
+use crate::blob::{MetaKind, SplitKey};
 use crate::error::{ReadError, WriteError};
 use crate::table::{EpochKeyring, LocatedRef, LocatedSource, PackReader, PackRecord, ShardSource};
 use crate::tree::{NodeSource, TreeReader, TreeRoot, TreeWriter};
@@ -92,11 +92,11 @@ impl PackTable {
     /// # Errors
     ///
     /// The errors of [`TreeWriter`] and of `place`.
-    pub fn write<P>(&self, place: P) -> Result<TreeRoot<LocatedRef>, WriteError>
+    pub fn write<P>(&self, place: P, split: &SplitKey) -> Result<TreeRoot<LocatedRef>, WriteError>
     where
         P: FnMut(u8, &[u8]) -> Result<LocatedRef, WriteError>,
     {
-        let mut writer = TreeWriter::new(place);
+        let mut writer = TreeWriter::new(place, split);
         for record in &self.records {
             writer.push(record.clone())?;
         }
@@ -199,10 +199,13 @@ mod tests {
         );
         let mut placed = 0;
         let root = table
-            .write(|_: u8, _: &[u8]| {
-                placed += 1;
-                Ok(located(u8::try_from(placed).expect("small")))
-            })
+            .write(
+                |_: u8, _: &[u8]| {
+                    placed += 1;
+                    Ok(located(u8::try_from(placed).expect("small")))
+                },
+                pack_table_key().split_key(),
+            )
             .expect("writes");
         assert_eq!((root.count, root.level, placed), (4, 0, 1));
     }
@@ -263,26 +266,29 @@ mod tests {
         let mut writer_packs = Vec::new();
         let key = pack_table_key();
         let mut count = 0u64;
-        let mut tree = crate::tree::TreeWriter::new(|_l: u8, cbor: &[u8]| {
-            count += 1;
-            let sealed = crate::blob::seal_meta_blob(&key, cbor)?;
-            let loc_key = crate::pack::LocKey::meta(6, sealed.blob_id()).expect("kind");
-            let reference = crate::table::BlobRef::to_sealed(
-                *sealed.blob_id(),
-                sealed.sealed(),
-                Some(epoch(2)),
-            );
-            let length = sealed.sealed().len() as u64;
-            let pack = crate::table::test_support::make_pack(
-                250,
-                count,
-                crate::pack::PackKind::Meta,
-                &[(loc_key, sealed.into_sealed())],
-            );
-            let located = LocatedRef::new(reference, pack.record.clone(), 0, length);
-            writer_packs.push(pack);
-            Ok(located)
-        });
+        let mut tree = crate::tree::TreeWriter::new(
+            |_l: u8, cbor: &[u8]| {
+                count += 1;
+                let sealed = crate::blob::seal_meta_blob(&key, cbor)?;
+                let loc_key = crate::pack::LocKey::meta(6, sealed.blob_id()).expect("kind");
+                let reference = crate::table::BlobRef::to_sealed(
+                    *sealed.blob_id(),
+                    sealed.sealed(),
+                    Some(epoch(2)),
+                );
+                let length = sealed.sealed().len() as u64;
+                let pack = crate::table::test_support::make_pack(
+                    250,
+                    count,
+                    crate::pack::PackKind::Meta,
+                    &[(loc_key, sealed.into_sealed())],
+                );
+                let located = LocatedRef::new(reference, pack.record.clone(), 0, length);
+                writer_packs.push(pack);
+                Ok(located)
+            },
+            key.split_key(),
+        );
         for record in records {
             tree.push(record).expect("pushes");
         }

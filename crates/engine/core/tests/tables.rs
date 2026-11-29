@@ -111,23 +111,26 @@ fn located_tree<E: TreeEntry>(
 ) -> (Vec<PackRecord>, TreeRoot<LocatedRef>) {
     let key = meta_key(E::KIND);
     let mut records: Vec<PackRecord> = Vec::new();
-    let mut writer = TreeWriter::new(|_level: u8, cbor: &[u8]| {
-        let sealed = seal_meta_blob(&key, cbor)?;
-        let n = first + u8::try_from(records.len()).expect("few");
-        let loc_key = LocKey::meta(E::KIND.code(), sealed.blob_id()).expect("kind");
-        let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch()));
-        let length = sealed.sealed().len() as u64;
-        let seq = first_seq + records.len() as u64;
-        let record = put_pack(
-            backend,
-            n,
-            seq,
-            PackKind::Meta,
-            &[(loc_key, sealed.into_sealed())],
-        );
-        records.push(record.clone());
-        Ok(LocatedRef::new(reference, record, 0, length))
-    });
+    let mut writer = TreeWriter::new(
+        |_level: u8, cbor: &[u8]| {
+            let sealed = seal_meta_blob(&key, cbor)?;
+            let n = first + u8::try_from(records.len()).expect("few");
+            let loc_key = LocKey::meta(E::KIND.code(), sealed.blob_id()).expect("kind");
+            let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch()));
+            let length = sealed.sealed().len() as u64;
+            let seq = first_seq + records.len() as u64;
+            let record = put_pack(
+                backend,
+                n,
+                seq,
+                PackKind::Meta,
+                &[(loc_key, sealed.into_sealed())],
+            );
+            records.push(record.clone());
+            Ok(LocatedRef::new(reference, record, 0, length))
+        },
+        key.split_key(),
+    );
     for entry in entries {
         writer.push(entry).expect("pushes");
     }

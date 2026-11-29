@@ -1,4 +1,4 @@
-//! A tree of three sealed nodes read from a hostile source (FS-58, FS-72, T-47).
+//! A tree of many sealed nodes read from a hostile source (FS-58, FS-72, T-47).
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -12,7 +12,8 @@ use crypthix_crypto::key::KdfKey;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, DekId, Epoch, ObjectId, VaultId};
 
-/// A tree of 4,097 key-table entries: two leaves of 4,096 and 1 and a root, sealed.
+/// A tree of 4,097 key-table entries cut at keyed boundaries into leaves and inner nodes, sealed
+/// (about 80 nodes, at least three: two leaves and a root).
 struct Fixture {
     ring: EpochKeyring,
     blobs: Vec<(BlobId, Vec<u8>)>,
@@ -46,7 +47,8 @@ fn fixture() -> &'static Fixture {
         let entries: Vec<KeyEntry> = (0..4097).map(entry).collect();
         let keys = entries.iter().map(|e| e.key().into_owned()).collect();
         let (blobs, root) = write_sealed_tree(entries, &key).expect("builds");
-        assert_eq!(blobs.len(), 3);
+        assert!(blobs.len() >= 3, "{} nodes", blobs.len());
+        assert!(root.level >= 1);
         let blobs = blobs
             .into_iter()
             .map(|blob| (*blob.blob_id(), blob.into_sealed()))
@@ -68,7 +70,7 @@ fn fixture() -> &'static Fixture {
 ///
 /// If the tree reads and is not the tree that was built, an edit that changed a blob read is
 /// not `Binding`, more nodes are fetched than the tree has, or a lookup fetches more than one
-/// node per level.
+/// node per level (the root's level plus one).
 pub fn tree_read(data: &[u8]) {
     let fixture = fixture();
     let (mode, pick, edits) = match data {
@@ -119,7 +121,11 @@ pub fn tree_read(data: &[u8]) {
                 assert_eq!(error, ReadError::Format(FormatError::Binding));
             }
         }
-        assert!(fetches.get() <= 3, "{} fetches", fetches.get());
+        assert!(
+            fetches.get() <= fixture.blobs.len(),
+            "{} fetches",
+            fetches.get()
+        );
     } else {
         let wanted = entry(u32::from(pick) % 4200);
         let key = wanted.key().into_owned();
@@ -130,6 +136,10 @@ pub fn tree_read(data: &[u8]) {
                 assert_eq!(error, ReadError::Format(FormatError::Binding));
             }
         }
-        assert!(fetches.get() <= 2, "{} fetches", fetches.get());
+        assert!(
+            fetches.get() <= usize::from(fixture.root.level) + 1,
+            "{} fetches",
+            fetches.get()
+        );
     }
 }

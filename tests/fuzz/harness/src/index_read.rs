@@ -81,7 +81,7 @@ fn fixture() -> &'static Fixture {
             .map(|entry| (entry.path().as_bytes().to_vec(), entry.clone()))
             .collect();
         let (blobs, root) = build_index(model.values().cloned(), &key).expect("builds");
-        assert_eq!(blobs.len(), 3);
+        assert!(blobs.len() >= 3, "{} nodes", blobs.len());
         let blobs = blobs
             .into_iter()
             .map(|blob| (*blob.blob_id(), blob.into_sealed()))
@@ -132,7 +132,7 @@ pub fn index_read(data: &[u8]) {
     };
     let mut tree =
         TreeReader::<IndexEntry, BlobRef, _>::new(fixture.root.clone(), &fixture.ring, source)
-            .expect("the root is of level 1");
+            .expect("the root opens");
     let directory = DIRECTORIES[pick % DIRECTORIES.len()];
     let prefix = if directory.is_empty() {
         String::new()
@@ -147,6 +147,7 @@ pub fn index_read(data: &[u8]) {
         .collect();
     let outcome: Result<(), ReadError>;
     let limit;
+
     match mode % 4 {
         0 | 3 => {
             let walk_all = mode % 4 == 0;
@@ -165,7 +166,7 @@ pub fn index_read(data: &[u8]) {
             outcome = got.map(|entries| {
                 assert_eq!(entries.iter().collect::<Vec<_>>(), wanted, "a walk");
             });
-            limit = 3;
+            limit = fixture.blobs.len();
         }
         1 => {
             let keys: Vec<&Vec<u8>> = fixture.model.keys().collect();
@@ -176,7 +177,7 @@ pub fn index_read(data: &[u8]) {
             outcome = tree.entry(&wanted).map(|found| {
                 assert_eq!(found.as_ref(), fixture.model.get(&wanted), "a lookup");
             });
-            limit = 2;
+            limit = usize::from(fixture.root.level) + 1; // one node per level
         }
         _ => {
             let direct: Vec<&IndexEntry> = below
@@ -194,8 +195,8 @@ pub fn index_read(data: &[u8]) {
                     .collect();
                 assert_eq!(children, wanted, "a listing");
             });
-            // Each child with entries below it costs a lookup and a seek of two nodes each.
-            limit = 3 + 4 * 3;
+            // The directory's nodes, and a lookup and a seek for each child with entries below.
+            limit = fixture.blobs.len() + 4 * (usize::from(fixture.root.level) + 2);
         }
     }
     match outcome {

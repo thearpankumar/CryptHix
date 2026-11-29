@@ -1,19 +1,82 @@
-//! The split rule of tree nodes (format spec 10.5), written here once more from the spec: the
+//! The split rule of tree nodes (format spec 10.5, FS-95), written here once more from the spec: the
 //! `Split` groups of TV-10 and TV-21 and the exact-size node cases use it.
 //!
-//! Entries are taken in order, and a node takes the next one unless it would then pass
-//! `fanout` entries or `max_bytes` bytes of CBOR: the map of `{-1 level, -2 [items]}` takes 4
-//! bytes (one each for the map head, key -1, the level and key -2) and the array head takes 1
-//! byte up to 23 items, 2 up to 255 and 3 up to 65,535. The same rule fills each level from the
-//! children below it. The expected result is the number of items in every node, level by level.
+//! A level is cut into nodes from left to right, and every cut starts a node from nothing. A
+//! node takes the next item unless it would then pass `fanout` items or `max_bytes` bytes of
+//! CBOR (a forced cut before the item): the map of `{-1 level, -2 [items]}` takes 4 bytes (one
+//! each for the map head, key -1, the level and key -2) and the array head takes 1 byte up to 23
+//! items, 2 up to 255 and 3 up to 65,535. Otherwise the item joins. An item is a candidate when
+//! `word >> (64 - target_shift) == 0`, where `word` is the first 8 bytes, big-endian, of
+//! `MAC(K_split, u8 level ‖ key)`, `key` being the item's sort key (an entry's key, a child's
+//! first key) and `level` the level of the nodes that hold the items; a candidate is the last
+//! item of its node (a natural cut) when at least `min_items` items have passed since the
+//! previous candidate, itself counted, the start of the level counting as a candidate. The count
+//! belongs to the level: a cut does not reset it. `K_split = KDF(KEK, -, kdf/tree-split-key, vault_id ‖
+//! u32be(epoch) ‖ u8 kind)`. The same rule fills each level from the children below it. The
+//! expected result is the number of items in every node, level by level.
 
 use crate::cbor::{bstr, map, uint};
 use crate::test_case::{Input, TestCase};
 use crate::{cx, labels};
 
-/// The format's bounds (10.5).
+/// The bounds and parameters of a node.
+#[derive(Clone, Copy)]
+pub(crate) struct Bounds {
+    pub(crate) fanout: usize,
+    pub(crate) max_bytes: usize,
+    pub(crate) min_items: usize,
+    pub(crate) target_shift: u32,
+}
+
+/// The format's bounds (10.5) and parameters (FS-95).
 pub(crate) const FANOUT: usize = 4096;
 pub(crate) const MAX_BYTES: usize = 1 << 21;
+pub(crate) const REAL: Bounds = Bounds {
+    fanout: FANOUT,
+    max_bytes: MAX_BYTES,
+    min_items: 16,
+    target_shift: 5,
+};
+
+/// No natural cut: the minimum can never be reached, so only the bounds cut.
+pub(crate) const NEVER: usize = 1 << 40;
+
+impl Bounds {
+    /// The format's bounds with no natural cut, which shows the forced cuts alone.
+    pub(crate) const fn forced(fanout: usize, max_bytes: usize) -> Self {
+        Self {
+            fanout,
+            max_bytes,
+            min_items: NEVER,
+            target_shift: 5,
+        }
+    }
+}
+
+/// The inputs every `Split` test names: the KEK, vault and epoch the split key comes from, and
+/// the kind byte of the tree (0x03 index, 0x04 key table, 0x05 location, 0x06 pack table).
+pub(crate) const KEK: [u8; 32] = [0x5C; 32];
+pub(crate) const VAULT: [u8; 16] = [0xAB; 16];
+pub(crate) const EPOCH: u32 = 2;
+
+/// `K_split` of a tree of kind `kind`.
+pub(crate) fn split_key(kind: u8) -> [u8; 32] {
+    let mut context = VAULT.to_vec();
+    context.extend_from_slice(&EPOCH.to_be_bytes());
+    context.push(kind);
+    cx::kdf(&KEK, None, labels::full("kdf", "tree-split-key"), &context)
+}
+
+/// The word of an item at `level` with sort key `key`.
+fn word(key_of_tree: &[u8; 32], level: usize, key: &[u8]) -> u64 {
+    let mut input = vec![u8::try_from(level).expect("at most 16 levels")];
+    input.extend_from_slice(key);
+    u64::from_be_bytes(
+        cx::mac(key_of_tree, &input)[..8]
+            .try_into()
+            .expect("8 bytes"),
+    )
+}
 
 /// A tree is at most 16 levels deep: the root's level is at most 15 (FS-11).
 const MAX_LEVELS: usize = 16;
@@ -51,32 +114,53 @@ pub(crate) fn node_len(count: usize, items: usize) -> usize {
 
 /// The number of items in each node of each level (leaves first) of the tree of `entries`,
 /// where a child refers to its node by the CBOR `reference`, or `None` if the rule cannot be
-/// kept: an item that does not fit a node alone, or more than 16 levels.
+/// kept: an item that does not fit a node alone, or more than 16 levels. `kind` is the tree's
+/// kind byte.
 pub(crate) fn widths(
     entries: Vec<Item>,
     reference: &[u8],
-    fanout: usize,
-    max_bytes: usize,
+    bounds: Bounds,
+    kind: u8,
 ) -> Option<Vec<Vec<usize>>> {
+    let tree_key = split_key(kind);
     let mut level = entries;
     let mut levels: Vec<Vec<usize>> = Vec::new();
     loop {
-        // Cut the level into nodes, each as full as the rule allows.
+        // Cut the level into nodes.
         let mut nodes: Vec<Vec<Item>> = Vec::new();
         let mut bytes = 0usize;
+        let mut closed = true;
+        let mut since = 0usize;
         for item in level {
             let len = item.cbor.len();
             // An item that does not fit a node alone cannot be written at all.
-            if node_len(1, len) > max_bytes {
+            if node_len(1, len) > bounds.max_bytes {
                 return None;
             }
-            let open = nodes.last().map_or(0, Vec::len);
-            if open == 0 || open + 1 > fanout || node_len(open + 1, bytes + len) > max_bytes {
+            let open = if closed {
+                0
+            } else {
+                nodes.last().map_or(0, Vec::len)
+            };
+            let forced =
+                open + 1 > bounds.fanout || node_len(open + 1, bytes + len) > bounds.max_bytes;
+            if open == 0 || forced {
                 nodes.push(Vec::new());
                 bytes = 0;
             }
             bytes += len;
-            nodes.last_mut().expect("a node is open").push(item);
+            nodes.last_mut().expect("a node is open").push(Item {
+                key: item.key.clone(),
+                cbor: item.cbor,
+                count: item.count,
+            });
+            since += 1;
+            let candidate = bounds.target_shift == 0
+                || word(&tree_key, levels.len(), &item.key) >> (64 - bounds.target_shift) == 0;
+            closed = candidate && since >= bounds.min_items;
+            if candidate {
+                since = 0;
+            }
         }
         if nodes.is_empty() {
             nodes.push(Vec::new());
@@ -102,7 +186,7 @@ pub(crate) fn widths(
     }
 }
 
-/// A `Split` test: `inputs` describe the entries, `fanout` and `max_bytes` the bounds, and the
+/// A `Split` test: `inputs` describe the entries, `bounds` the bounds and parameters, and the
 /// expected result is the widths of every level, written as the widths of a level joined by
 /// commas and the levels by slashes, with the root's level and the number of entries.
 pub(crate) fn case(
@@ -110,17 +194,20 @@ pub(crate) fn case(
     flag: &'static str,
     mut inputs: Vec<(&'static str, Input)>,
     count: usize,
-    bounds: (usize, usize),
+    bounds: Bounds,
     result: Option<Vec<Vec<usize>>>,
 ) -> TestCase {
-    inputs.push(("count", Input::Int(i64::try_from(count).expect("small"))));
+    let int = |value: usize| Input::Int(i64::try_from(value).expect("small"));
+    inputs.push(("count", int(count)));
+    inputs.push(("kek", Input::bytes(&KEK)));
+    inputs.push(("vaultId", Input::bytes(&VAULT)));
+    inputs.push(("epoch", Input::Int(i64::from(EPOCH))));
+    inputs.push(("fanout", int(bounds.fanout)));
+    inputs.push(("maxBytes", int(bounds.max_bytes)));
+    inputs.push(("minItems", int(bounds.min_items)));
     inputs.push((
-        "fanout",
-        Input::Int(i64::try_from(bounds.0).expect("small")),
-    ));
-    inputs.push((
-        "maxBytes",
-        Input::Int(i64::try_from(bounds.1).expect("small")),
+        "targetShift",
+        int(usize::try_from(bounds.target_shift).expect("small")),
     ));
     match result {
         Some(levels) => {

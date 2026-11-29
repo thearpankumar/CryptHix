@@ -125,23 +125,26 @@ fn located_tree<E: TreeEntry>(
 ) -> (Vec<PackRecord>, TreeRoot<LocatedRef>) {
     let key = meta_key(E::KIND);
     let mut records: Vec<PackRecord> = Vec::new();
-    let mut writer = TreeWriter::new(|_level: u8, cbor: &[u8]| {
-        let sealed = seal_meta_blob(&key, cbor)?;
-        let n = first + u8::try_from(records.len()).expect("few");
-        let loc_key = LocKey::meta(E::KIND.code(), sealed.blob_id()).expect("kind");
-        let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch()));
-        let length = sealed.sealed().len() as u64;
-        let seq = first_seq + records.len() as u64;
-        let record = put_pack(
-            backend,
-            n,
-            seq,
-            PackKind::Meta,
-            &[(loc_key, sealed.into_sealed())],
-        );
-        records.push(record.clone());
-        Ok(LocatedRef::new(reference, record, 0, length))
-    });
+    let mut writer = TreeWriter::new(
+        |_level: u8, cbor: &[u8]| {
+            let sealed = seal_meta_blob(&key, cbor)?;
+            let n = first + u8::try_from(records.len()).expect("few");
+            let loc_key = LocKey::meta(E::KIND.code(), sealed.blob_id()).expect("kind");
+            let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch()));
+            let length = sealed.sealed().len() as u64;
+            let seq = first_seq + records.len() as u64;
+            let record = put_pack(
+                backend,
+                n,
+                seq,
+                PackKind::Meta,
+                &[(loc_key, sealed.into_sealed())],
+            );
+            records.push(record.clone());
+            Ok(LocatedRef::new(reference, record, 0, length))
+        },
+        key.split_key(),
+    );
     for entry in entries {
         writer.push(entry).expect("pushes");
     }
@@ -187,7 +190,8 @@ const DEK_ID: [u8; 16] = [3; 16];
 const DEK_SALT: [u8; 32] = [4; 32];
 const DEK_KEY: [u8; 32] = [77; 32];
 
-/// The entries of the vault: 4,100 files, so the index has two levels, and a few directories.
+/// The entries of the vault: 4,100 files, so the index has more than one level, and a few
+/// directories.
 fn entries() -> BTreeMap<Vec<u8>, IndexEntry> {
     let mut all: Vec<IndexEntry> = (0..4100u32)
         .map(|n| {
@@ -210,23 +214,23 @@ fn entries() -> BTreeMap<Vec<u8>, IndexEntry> {
         .collect()
 }
 
-/// A vault whose index nodes are in the meta packs 40 up, one per pack. `locate` can rewrite
+/// A vault whose index nodes are in the meta packs 100 up (sequence 1000 up), one per pack. `locate` can rewrite
 /// the location entries.
 fn vault_with(locate: impl FnOnce(&mut BTreeMap<Vec<u8>, LocationEntry>)) -> Vault {
     let mut backend = Backend::default();
     let entries = entries();
     let (blobs, index) =
         build_index(entries.values().cloned(), &meta_key(MetaKind::Index)).expect("builds");
-    assert_eq!(index.level, 1);
+    assert!(index.level >= 1);
     let mut records: Vec<PackRecord> = Vec::new();
     let mut locations: BTreeMap<Vec<u8>, LocationEntry> = BTreeMap::new();
     for blob in blobs {
-        let n = 40 + u8::try_from(records.len()).expect("few");
+        let n = 100 + u8::try_from(records.len()).expect("few");
         let loc_key = LocKey::meta(0x03, blob.blob_id()).expect("kind");
         let record = put_pack(
             &mut backend,
             n,
-            1 + records.len() as u64,
+            1000 + records.len() as u64,
             PackKind::Meta,
             &[(loc_key.clone(), blob.into_sealed())],
         );
@@ -240,7 +244,7 @@ fn vault_with(locate: impl FnOnce(&mut BTreeMap<Vec<u8>, LocationEntry>)) -> Vau
         records.push(record);
     }
     let index_shards: Vec<ShardId> = records.iter().map(|r| r.shard_ids[0]).collect();
-    // The key table: one DEK, its nodes in meta packs 50 up and in the location tree.
+    // The key table: one DEK, its nodes in meta packs 90 up (sequence 2000 up) and in the location tree.
     let dek = KdfKey::from_bytes(DEK_KEY).expect("non-zero");
     let wrapped = epoch_keys()
         .wrap_dek(
@@ -253,12 +257,12 @@ fn vault_with(locate: impl FnOnce(&mut BTreeMap<Vec<u8>, LocationEntry>)) -> Vau
     let (key_blobs, key_table) =
         write_sealed_tree([wrapped], &meta_key(MetaKind::KeyTable)).expect("writes");
     for blob in key_blobs {
-        let n = 50 + u8::try_from(records.len() - index_shards.len()).expect("few");
+        let n = 90 + u8::try_from(records.len() - index_shards.len()).expect("few");
         let loc_key = LocKey::meta(MetaKind::KeyTable.code(), blob.blob_id()).expect("kind");
         let record = put_pack(
             &mut backend,
             n,
-            1 + records.len() as u64,
+            2000 + records.len() as u64,
             PackKind::Meta,
             &[(loc_key.clone(), blob.into_sealed())],
         );
@@ -272,7 +276,7 @@ fn vault_with(locate: impl FnOnce(&mut BTreeMap<Vec<u8>, LocationEntry>)) -> Vau
         records.push(record);
     }
     locate(&mut locations);
-    let (location_packs, location) = located_tree(&mut backend, locations.into_values(), 20, 10);
+    let (location_packs, location) = located_tree(&mut backend, locations.into_values(), 20, 3000);
     records.extend(location_packs);
     let (_, pack_table) = located_tree(&mut backend, records, 30, 100);
     Vault {
@@ -409,7 +413,7 @@ fn a_backend_that_lacks_a_pack_is_not_found_and_never_tampering() {
 
 #[test]
 fn an_index_node_located_in_another_pack_is_binding() {
-    let other = pack_id(41);
+    let other = pack_id(101);
     let vault = vault_with(|locations| {
         for entry in locations.values_mut() {
             if entry.loc_key.as_bytes()[0] == 0x03 {
@@ -448,12 +452,17 @@ fn a_changed_index_replaces_the_old_one_and_reads_back_through_the_same_tables()
     )
     .expect("opens");
     let mut written: HashMap<BlobId, Vec<u8>> = HashMap::new();
-    let new_index = rebuild_index(&mut old, changes, |_, cbor| {
-        let blob = seal_meta_blob(&key, cbor)?;
-        let reference = BlobRef::to_sealed(*blob.blob_id(), blob.sealed(), Some(epoch()));
-        written.insert(*blob.blob_id(), blob.into_sealed());
-        Ok(reference)
-    })
+    let new_index = rebuild_index(
+        &mut old,
+        changes,
+        |_, cbor| {
+            let blob = seal_meta_blob(&key, cbor)?;
+            let reference = BlobRef::to_sealed(*blob.blob_id(), blob.sealed(), Some(epoch()));
+            written.insert(*blob.blob_id(), blob.into_sealed());
+            Ok(reference)
+        },
+        key.split_key(),
+    )
     .expect("rebuilds");
     assert_eq!(new_index.leaf_count, vault.entries.len() as u64);
     let mut fresh = TreeReader::<IndexEntry, BlobRef, _>::new(

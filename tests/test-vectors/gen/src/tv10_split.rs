@@ -16,7 +16,7 @@
 //! -10 2}, -3 0, -4 200}`. The result comes from [`split`], this crate's own reading of the rule.
 
 use crate::cbor::{array, bstr, map, uint};
-use crate::split::{self, FANOUT, Item, MAX_BYTES};
+use crate::split::{self, Bounds, FANOUT, Item, MAX_BYTES, REAL};
 use crate::test_case::{Input, TestCase};
 
 fn int(value: usize) -> i64 {
@@ -89,8 +89,21 @@ fn key_table_node(n: u128) -> usize {
 #[allow(clippy::too_many_lines, reason = "one table of cases")]
 pub(crate) fn split_tests() -> Vec<TestCase> {
     let mut tests = Vec::new();
-    let real = (FANOUT, MAX_BYTES);
-    // (comment, flag, kind, pattern, count, shards, refShards, bounds, ok)
+    let real = REAL;
+    let forced = Bounds::forced(FANOUT, MAX_BYTES);
+    // The minimum and the share of items that are candidates, at the format's bounds.
+    let rule = |min_items, target_shift| Bounds {
+        min_items,
+        target_shift,
+        ..REAL
+    };
+    // Small nodes, so inner levels are cut by keyed words too.
+    let small_natural = Bounds {
+        min_items: 4,
+        target_shift: 3,
+        ..REAL
+    };
+    // (comment, flag, kind, count, shards, refShards, bounds, ok)
     #[allow(clippy::type_complexity, reason = "one table of cases")]
     let table: Vec<(
         &'static str,
@@ -99,37 +112,117 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         usize,
         usize,
         usize,
-        (usize, usize),
+        Bounds,
         bool,
     )> = vec![
         (
-            "4,097 key-table entries: the count splits at 4,096",
+            "5,000 key-table entries at the format's parameters: nodes end at keyed boundaries",
+            "SplitNatural",
+            "key-table",
+            5000,
+            0,
+            0,
+            real,
+            true,
+        ),
+        (
+            "20,000 location entries at the format's parameters",
+            "SplitNatural",
+            "location",
+            20_000,
+            0,
+            1,
+            real,
+            true,
+        ),
+        (
+            "600 pack records of one shard at the format's parameters",
+            "SplitNatural",
+            "pack-table",
+            600,
+            1,
+            1,
+            real,
+            true,
+        ),
+        (
+            "5,000 key-table entries with small nodes: the inner levels end at keyed boundaries too",
+            "SplitNatural",
+            "key-table",
+            5000,
+            0,
+            0,
+            small_natural,
+            true,
+        ),
+        (
+            "every item is a candidate: it is never 16 items after the last one, so the bounds alone cut",
+            "SplitMinItems",
+            "key-table",
+            4097,
+            0,
+            0,
+            rule(16, 0),
+            true,
+        ),
+        (
+            "every other item is a candidate and the minimum is 4: candidates 2 apart cut nothing, and the count runs from the last candidate",
+            "SplitGap",
+            "key-table",
+            100,
+            0,
+            0,
+            rule(4, 1),
+            true,
+        ),
+        (
+            "a candidate in four and the minimum is 3: a cut waits until 3 items have passed since the last candidate",
+            "SplitGap",
+            "location",
+            400,
+            0,
+            1,
+            rule(3, 2),
+            true,
+        ),
+        (
+            "600 pack records of 255 shard IDs: the cut is by key and not by size, so a node holds as many large records as small ones",
+            "SplitNatural",
+            "pack-table",
+            600,
+            255,
+            1,
+            real,
+            true,
+        ),
+        (
+            "4,097 key-table entries with no natural cut: the count splits at 4,096",
             "SplitByCount",
             "key-table",
             4097,
             0,
             0,
-            real,
+            forced,
             true,
         ),
         (
-            "4,097 location entries: the count splits at 4,096",
+            "4,097 location entries with no natural cut: the count splits at 4,096",
             "SplitByCount",
             "location",
             4097,
             0,
             1,
-            real,
+            forced,
             true,
         ),
         (
-            "4,096 pack records of 255 shard IDs: the size splits the leaves",
+            "4,096 pack records of 255 shard IDs with no natural cut: the size splits the leaves",
             "SplitBySize",
             "pack-table",
             4096,
             255,
             1,
-            real,
+            forced,
             true,
         ),
         (
@@ -139,7 +232,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
             16,
             255,
             255,
-            (FANOUT, 20_000),
+            Bounds::forced(FANOUT, 20_000),
             true,
         ),
         (
@@ -149,7 +242,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
             3,
             255,
             1,
-            (FANOUT, 8000),
+            Bounds::forced(FANOUT, 8000),
             false,
         ),
         (
@@ -159,7 +252,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
             10,
             0,
             0,
-            (FANOUT, key_table_node(10)),
+            Bounds::forced(FANOUT, key_table_node(10)),
             true,
         ),
         (
@@ -169,7 +262,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
             10,
             0,
             0,
-            (FANOUT, key_table_node(10) - 1),
+            Bounds::forced(FANOUT, key_table_node(10) - 1),
             true,
         ),
     ];
@@ -191,7 +284,12 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
                 "pack-records",
             ),
         };
-        let result = split::widths(entries, &reference, bounds.0, bounds.1);
+        let kind_byte = match kind {
+            "key-table" => 0x04,
+            "location" => 0x05,
+            _ => 0x06,
+        };
+        let result = split::widths(entries, &reference, bounds, kind_byte);
         assert_eq!(result.is_some(), ok, "{comment}");
         let mut inputs = vec![
             ("kind", Input::text(kind)),

@@ -7,14 +7,26 @@ pub const MAX_DEPTH: u8 = 16;
 /// Most bytes in the CBOR plaintext of one node, for every tree (section 10.5): 2^21, 2 MiB.
 pub const MAX_NODE_BYTES: usize = 1 << 21;
 
-/// The two bounds of a node: entries and encoded bytes. The format's values are
+/// Fewest items between two natural boundaries, and in any node that one closes, so every level
+/// above the leaves has at least this many times fewer nodes than the one below (FS-95): 16
+/// levels of 16 hold 2^64.
+pub const MIN_NODE_ITEMS: usize = 16;
+/// An item is a candidate for a natural boundary with probability 2^-`TARGET_SHIFT`: one in 32.
+pub const TARGET_SHIFT: u32 = 5;
+
+/// The bounds and the rule parameters of a node. The format's values are
 /// [`NodeLimits::FORMAT_0`]; tests use smaller ones to reach deep trees and size splits fast.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct NodeLimits {
-    /// Most entries or children.
+    /// Most entries or children (a hard bound, read by every reader).
     pub(crate) fanout: usize,
-    /// Most bytes of the node's CBOR.
+    /// Most bytes of the node's CBOR (a hard bound, read by every reader).
     pub(crate) max_bytes: usize,
+    /// Fewest items between two natural boundaries (a writer rule).
+    pub(crate) min_items: usize,
+    /// An item is a candidate for a natural boundary with probability 2^-`target_shift` (a
+    /// writer rule).
+    pub(crate) target_shift: u32,
 }
 
 impl NodeLimits {
@@ -22,14 +34,31 @@ impl NodeLimits {
     pub(crate) const FORMAT_0: Self = Self {
         fanout: MAX_FANOUT,
         max_bytes: MAX_NODE_BYTES,
+        min_items: MIN_NODE_ITEMS,
+        target_shift: TARGET_SHIFT,
     };
 
-    /// The format's size bound with a narrower fan-out.
+    /// Both hard bounds given, and no natural boundary before the node is full, to test size
+    /// splits with small nodes.
+    #[cfg(test)]
+    pub(crate) const fn sized(fanout: usize, max_bytes: usize) -> Self {
+        Self {
+            fanout,
+            max_bytes,
+            min_items: usize::MAX,
+            target_shift: TARGET_SHIFT,
+        }
+    }
+
+    /// The format's size bound with a narrower fan-out, and no natural boundary before the
+    /// node is full: nodes fill to `fanout`, which tests of the reader and of deep trees want.
     #[cfg(test)]
     pub(crate) const fn with_fanout(fanout: usize) -> Self {
         Self {
             fanout,
             max_bytes: MAX_NODE_BYTES,
+            min_items: usize::MAX,
+            target_shift: TARGET_SHIFT,
         }
     }
 }

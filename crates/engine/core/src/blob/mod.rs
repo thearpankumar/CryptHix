@@ -31,6 +31,7 @@ mod opened_chunk;
 mod seal_meta_blob;
 mod sealed_chunk;
 mod sealed_meta;
+mod split_key;
 
 pub use blob_context::BlobContext;
 pub use blob_id_kind::BlobIdKind;
@@ -56,3 +57,6 @@ pub use opened_chunk::OpenedChunk;
 pub use seal_meta_blob::seal_meta_blob;
 pub use sealed_chunk::SealedChunk;
 pub use sealed_meta::SealedMeta;
+#[cfg(test)]
+pub(crate) use split_key::Force;
+pub use split_key::SplitKey;

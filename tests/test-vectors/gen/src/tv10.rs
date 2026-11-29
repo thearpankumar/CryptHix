@@ -2924,14 +2924,29 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "a node of at most 2,097,152 bytes: the size is decided from the length, before the node is read",
         ),
         (
+            "SplitNatural",
+            &["FS-58", "FS-72", "FS-11", "FS-95", "M-50", "T-98"],
+            "a node ends after a candidate item (a keyed word with its leading bits zero) that comes at least the minimum of items after the last candidate: the cuts depend on the keys alone, never on the values or sizes, and the same content gives the same nodes",
+        ),
+        (
+            "SplitMinItems",
+            &["FS-58", "FS-72", "FS-11", "FS-95", "M-50", "T-98"],
+            "a natural cut needs the minimum of items since the last candidate, so every node it closes holds at least that many and each level shrinks by that factor whatever the keys are; a key with a candidate at every item cuts at the bounds only",
+        ),
+        (
+            "SplitGap",
+            &["FS-58", "FS-72", "FS-11", "FS-95", "M-50", "T-98"],
+            "the count of items runs from the last candidate and not from the last cut, so a cut is decided by the items around it and an edit moves only the cuts near it",
+        ),
+        (
             "SplitByCount",
             &["FS-58", "FS-72", "FS-11", "T-86"],
-            "a node takes the next entry unless it would pass 4,096 entries: the last node takes the remainder",
+            "with no natural cut a node takes the next entry unless it would pass 4,096 entries (a forced cut): the last node takes the remainder",
         ),
         (
             "SplitBySize",
             &["FS-58", "FS-72", "FS-11", "T-39", "T-86"],
-            "a node also stops before it would pass the size bound, so the largest valid entries and children can always be written",
+            "a node also stops before it would pass the size bound (a forced cut), so the largest valid entries and children can always be written",
         ),
         (
             "SplitExact",

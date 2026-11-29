@@ -74,6 +74,7 @@ pub(crate) fn build(store: &Store, entries: &[IndexEntry], fanout: usize) -> Tre
             let sealed = seal_meta_blob(&key, cbor)?;
             Ok(store.put(sealed))
         },
+        key.split_key(),
         fanout,
     );
     for entry in sorted {

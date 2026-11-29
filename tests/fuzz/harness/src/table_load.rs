@@ -66,15 +66,18 @@ fn pack_of(
 /// One node of `entries` sealed under `key`, as the root of a tree of one leaf.
 fn one_node<E: TreeEntry>(entries: Vec<E>, key: &MetaKey) -> (BlobRef, Vec<u8>, u64) {
     let mut placed: Option<(Vec<u8>, u64)> = None;
-    let mut writer = TreeWriter::new(|_: u8, cbor: &[u8]| {
-        let sealed = seal_meta_blob(key, cbor)?;
-        placed = Some((sealed.sealed().to_vec(), sealed.sealed().len() as u64));
-        Ok(BlobRef::to_sealed(
-            *sealed.blob_id(),
-            sealed.sealed(),
-            Some(Epoch::try_new(1).expect("non-zero")),
-        ))
-    });
+    let mut writer = TreeWriter::new(
+        |_: u8, cbor: &[u8]| {
+            let sealed = seal_meta_blob(key, cbor)?;
+            placed = Some((sealed.sealed().to_vec(), sealed.sealed().len() as u64));
+            Ok(BlobRef::to_sealed(
+                *sealed.blob_id(),
+                sealed.sealed(),
+                Some(Epoch::try_new(1).expect("non-zero")),
+            ))
+        },
+        key.split_key(),
+    );
     for entry in entries {
         writer.push(entry).expect("pushes");
     }

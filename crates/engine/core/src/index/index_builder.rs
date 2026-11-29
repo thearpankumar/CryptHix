@@ -1,6 +1,6 @@
 //! Building an index and building a changed one.
 
-use crate::blob::{MetaKey, SealedMeta};
+use crate::blob::{MetaKey, SealedMeta, SplitKey};
 use crate::error::WriteError;
 use crypthix_types::format_error::FormatError;
 
@@ -61,13 +61,14 @@ pub fn rebuild_index<S, P>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
     changes: IndexChanges,
     place: P,
+    split: &SplitKey,
 ) -> Result<IndexRoot, RebuildError>
 where
     S: NodeSource<BlobRef>,
     P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
 {
     check_changes(old, &changes.changes)?;
-    Ok(rebuild(old, changes.changes, place)?.into())
+    Ok(rebuild(old, changes.changes, place, split)?.into())
 }
 
 #[cfg(test)]
@@ -158,12 +159,17 @@ mod tests {
         changes.remove(&path("not-there")); // ignored
         let key = index_key();
         let mut placed = Vec::new();
-        let new_root = rebuild_index(&mut tree, changes, |_, cbor| {
-            let sealed = seal_meta_blob(&key, cbor)?;
-            let reference = store.put(sealed);
-            placed.push(reference);
-            Ok(reference)
-        })
+        let new_root = rebuild_index(
+            &mut tree,
+            changes,
+            |_, cbor| {
+                let sealed = seal_meta_blob(&key, cbor)?;
+                let reference = store.put(sealed);
+                placed.push(reference);
+                Ok(reference)
+            },
+            key.split_key(),
+        )
         .expect("rebuilds");
         let mut expected = model(&old);
         expected.insert(b"d/f05".to_vec(), file("d/f05", 200));
@@ -202,9 +208,12 @@ mod tests {
         let mut tree = reader(&store, root, &keys, 4096);
         let mut changes = IndexChanges::new();
         changes.put(file("c", 2));
-        let new_root = rebuild_index(&mut tree, changes, |_, cbor| {
-            Ok(store.put(seal_meta_blob(&key, cbor)?))
-        })
+        let new_root = rebuild_index(
+            &mut tree,
+            changes,
+            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            key.split_key(),
+        )
         .expect("rebuilds");
         let read = read_all(&store, new_root);
         assert_eq!(read[0], kept, "the entry that was not touched is the same");
@@ -231,17 +240,26 @@ mod tests {
         let mut changes = IndexChanges::new();
         changes.remove(&path("f00000"));
         changes.put(file("g", 2));
-        let new_root = rebuild_index(&mut tree, changes, |_, cbor| {
-            Ok(store.put(seal_meta_blob(&key, cbor)?))
-        })
+        let new_root = rebuild_index(
+            &mut tree,
+            changes,
+            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            key.split_key(),
+        )
         .expect("rebuilds");
-        assert_eq!((new_root.level, new_root.leaf_count), (1, 5000));
+        // The new tree is written with the format's rule and has the levels it gives; the old one was
+        // filled to 4,096 by the test helper.
+        assert_eq!(new_root.leaf_count, 5000);
+        assert!(new_root.level >= 1);
         // A damaged node of the old index stops it with the reader's error.
         store.tamper(&root.reference, |bytes| bytes[50] ^= 1);
         let mut tree = reader(&store, root, &keys, 4096);
-        let result = rebuild_index(&mut tree, IndexChanges::new(), |_, cbor| {
-            Ok(store.put(seal_meta_blob(&key, cbor)?))
-        });
+        let result = rebuild_index(
+            &mut tree,
+            IndexChanges::new(),
+            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            key.split_key(),
+        );
         assert_eq!(
             result.map(|_| ()),
             Err(RebuildError::Read(crate::error::ReadError::Format(
@@ -355,10 +373,15 @@ mod tests {
             changes.put(fat_file(8191));
             changes.remove(&IndexPath::try_new(long_path(100).as_bytes()).expect("path"));
             let mut placed: Vec<Vec<u8>> = Vec::new();
-            let new_root = rebuild_index(&mut tree, changes, |_, cbor| {
-                placed.push(cbor.to_vec());
-                Ok(store.put(seal_meta_blob(&index_key(), cbor)?))
-            })
+            let new_root = rebuild_index(
+                &mut tree,
+                changes,
+                |_, cbor| {
+                    placed.push(cbor.to_vec());
+                    Ok(store.put(seal_meta_blob(&index_key(), cbor)?))
+                },
+                index_key().split_key(),
+            )
             .expect("a rebuild never fails because of sizes");
             let mut expected: BTreeMap<Vec<u8>, IndexEntry> = model(&old);
             expected.insert(long_path(1).into_bytes(), fat_link(1, true));

@@ -6,6 +6,7 @@ use std::fmt;
 
 use crypthix_types::format_error::FormatError;
 
+use crate::blob::SplitKey;
 use crate::error::{ReadError, WriteError};
 use crate::tree::{NodeLimits, NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter};
 
@@ -73,6 +74,7 @@ pub fn rebuild<E, R, S, P>(
     old: &mut TreeReader<'_, E, R, S>,
     changes: BTreeMap<Vec<u8>, Option<E>>,
     place: P,
+    split: &SplitKey,
 ) -> Result<TreeRoot<R>, RebuildError>
 where
     E: TreeEntry,
@@ -80,7 +82,7 @@ where
     S: NodeSource<R>,
     P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
 {
-    rebuild_with_limits(old, changes, place, NodeLimits::FORMAT_0)
+    rebuild_with_limits(old, changes, place, split, NodeLimits::FORMAT_0)
 }
 
 /// [`rebuild`] with a narrower fan-out, to test deep trees without millions of entries.
@@ -89,6 +91,7 @@ pub(crate) fn rebuild_with_fanout<E, R, S, P>(
     old: &mut TreeReader<'_, E, R, S>,
     changes: BTreeMap<Vec<u8>, Option<E>>,
     place: P,
+    split: &SplitKey,
     fanout: usize,
 ) -> Result<TreeRoot<R>, RebuildError>
 where
@@ -97,7 +100,7 @@ where
     S: NodeSource<R>,
     P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
 {
-    rebuild_with_limits(old, changes, place, NodeLimits::with_fanout(fanout))
+    rebuild_with_limits(old, changes, place, split, NodeLimits::with_fanout(fanout))
 }
 
 /// [`rebuild`] with both bounds of a node given, to test size splits with small nodes.
@@ -105,6 +108,7 @@ pub(crate) fn rebuild_with_limits<E, R, S, P>(
     old: &mut TreeReader<'_, E, R, S>,
     changes: BTreeMap<Vec<u8>, Option<E>>,
     place: P,
+    split: &SplitKey,
     limits: NodeLimits,
 ) -> Result<TreeRoot<R>, RebuildError>
 where
@@ -120,7 +124,7 @@ where
     }) {
         return Err(WriteError::Format(FormatError::Schema).into());
     }
-    let mut writer = TreeWriter::with_limits(place, limits);
+    let mut writer = TreeWriter::with_limits(place, split, limits);
     let mut changes = changes.into_iter().peekable();
     for entry in old.iter() {
         let entry = entry?;
@@ -154,7 +158,7 @@ mod tests {
     use crate::blob::seal_meta_blob;
     use crate::table::BlobRef;
     use crate::table::test_support::epoch;
-    use crate::tree::test_support::{Item, Store, item, key_bytes, node_key, ring};
+    use crate::tree::test_support::{Item, Store, item, key_bytes, node_key, ring, split};
     use crate::tree::{TreeWriter, write_sealed_tree};
 
     type Placed = Vec<(u8, Vec<u8>)>;
@@ -163,10 +167,13 @@ mod tests {
     /// The nodes (as CBOR, with references that depend on placement order only) of a tree.
     fn nodes_of(entries: &BTreeMap<u32, Item>) -> (Placed, TreeRoot<BlobRef>) {
         let mut placed: Placed = Vec::new();
-        let mut writer = TreeWriter::new(|level: u8, bytes: &[u8]| {
-            placed.push((level, bytes.to_vec()));
-            Ok(fake_ref(placed.len()))
-        });
+        let mut writer = TreeWriter::new(
+            |level: u8, bytes: &[u8]| {
+                placed.push((level, bytes.to_vec()));
+                Ok(fake_ref(placed.len()))
+            },
+            split(),
+        );
         for entry in entries.values() {
             writer.push(*entry).expect("pushes");
         }
@@ -203,10 +210,15 @@ mod tests {
             .iter()
             .map(|(key, change)| (key_bytes(*key), *change))
             .collect();
-        let new_root = rebuild(&mut reader, by_key, |level: u8, bytes: &[u8]| {
-            placed.push((level, bytes.to_vec()));
-            Ok(fake_ref(placed.len()))
-        })?;
+        let new_root = rebuild(
+            &mut reader,
+            by_key,
+            |level: u8, bytes: &[u8]| {
+                placed.push((level, bytes.to_vec()));
+                Ok(fake_ref(placed.len()))
+            },
+            split(),
+        )?;
         let mut model = old.clone();
         for (key, change) in changes {
             match change {
@@ -271,7 +283,7 @@ mod tests {
                         blobs.push(sealed);
                         Ok(reference)
                     },
-                    fanout,
+                    split(), fanout,
                 );
                 for key in &old {
                     writer.push(item(*key)).expect("pushes");
@@ -300,7 +312,7 @@ mod tests {
                         placed.push((level, bytes.to_vec()));
                         Ok(fake_ref(placed.len()))
                     },
-                    fanout,
+                    split(), fanout,
                 )
                 .expect("rebuilds");
                 let mut fresh: Placed = Vec::new();
@@ -309,7 +321,7 @@ mod tests {
                         fresh.push((level, bytes.to_vec()));
                         Ok(fake_ref(fresh.len()))
                     },
-                    fanout,
+                    split(), fanout,
                 );
                 for entry in model.values() {
                     fresh_writer.push(*entry).expect("pushes");
@@ -327,7 +339,7 @@ mod tests {
         use proptest::prelude::*;
 
         use super::*;
-        use crate::tree::test_support::{Fat, model_widths, ref_cbor};
+        use crate::tree::test_support::{Fat, model_widths, ref_cbor, split};
 
         type Shape = (usize, usize);
 
@@ -355,6 +367,7 @@ mod tests {
                     placed.push((level, bytes.to_vec()));
                     Ok(make(placed.len(), bytes))
                 },
+                split(),
                 limits,
             );
             for entry in entries.values() {
@@ -389,6 +402,7 @@ mod tests {
                     let sealed = seal_meta_blob(&node_key(), bytes)?;
                     Ok(store.put(sealed))
                 },
+                split(),
                 limits,
             );
             for entry in old.values() {
@@ -416,6 +430,7 @@ mod tests {
                     placed.push((level, bytes.to_vec()));
                     Ok(make(placed.len(), bytes))
                 },
+                split(),
                 limits,
             )
             .expect("rebuilds");
@@ -442,10 +457,7 @@ mod tests {
             // a count of up to 9 bytes.
             let entry = Fat::new(0, 40, 250).encoded_len();
             let child = 1 + (1 + 2 + 40) + (1 + ref_cbor(&fake_ref(1)).len()) + 10;
-            NodeLimits {
-                fanout,
-                max_bytes: 4 + 3 + 2 * entry.max(child) + slack,
-            }
+            NodeLimits::sized(fanout, 4 + 3 + 2 * entry.max(child) + slack)
         }
 
         proptest! {
@@ -469,7 +481,7 @@ mod tests {
                 let (nodes, root) = build(&old, limits);
                 let ref_len = ref_cbor(&fake_ref(1)).len();
                 let entries: Vec<Fat> = old.values().cloned().collect();
-                let widths = model_widths(&entries, ref_len, limits.fanout, limits.max_bytes);
+                let widths = model_widths(&entries, ref_len, limits, split());
                 let top = usize::from(root.level);
                 prop_assert_eq!(widths.len(), top + 1);
                 for (level, expected) in widths.iter().enumerate() {
@@ -608,14 +620,19 @@ mod tests {
         }
         store.tamper(&reference, |bytes| bytes[40] ^= 1);
         let mut reader = TreeReader::<Item, _, _>::new(root, &keys, store.source()).expect("opens");
-        let result = rebuild(&mut reader, BTreeMap::new(), |_: u8, bytes: &[u8]| {
-            let sealed = seal_meta_blob(&node_key(), bytes)?;
-            Ok(BlobRef::to_sealed(
-                *sealed.blob_id(),
-                sealed.sealed(),
-                Some(epoch(2)),
-            ))
-        });
+        let result = rebuild(
+            &mut reader,
+            BTreeMap::new(),
+            |_: u8, bytes: &[u8]| {
+                let sealed = seal_meta_blob(&node_key(), bytes)?;
+                Ok(BlobRef::to_sealed(
+                    *sealed.blob_id(),
+                    sealed.sealed(),
+                    Some(epoch(2)),
+                ))
+            },
+            split(),
+        );
         assert_eq!(
             result.map(|_| ()),
             Err(RebuildError::Read(ReadError::Format(FormatError::Binding)))

@@ -364,7 +364,7 @@ mod tests {
     use crate::table::BlobRef;
     use crate::table::test_support::{blob_ref, epoch};
     use crate::tree::test_support::{
-        ChildSpec, Item, Store, build, inner_cbor, item, key_bytes, leaf_cbor, ring,
+        ChildSpec, Item, Store, build, inner_cbor, item, key_bytes, leaf_cbor, ring, split,
     };
 
     const MERKLE: ReadError = ReadError::Format(FormatError::Merkle);
@@ -434,13 +434,14 @@ mod tests {
         let keys = ring();
         let store = Store::default();
         let root = build(&store, 1..=9000);
-        assert_eq!(root.level, 1);
+        assert!(root.level >= 1);
+        let nodes = usize::from(root.level) + 1;
         let mut tree = reader(&store, root, &keys).expect("opens");
         assert_eq!(tree.get(&key_bytes(5000)).expect("reads"), Some(item(5000)));
-        assert_eq!(store.fetches.get(), 2);
+        assert_eq!(store.fetches.get(), nodes);
         store.fetches.set(0);
         assert_eq!(tree.get(&key_bytes(0)).expect("reads"), None);
-        assert!(store.fetches.get() <= 2);
+        assert!(store.fetches.get() <= nodes);
     }
 
     #[test]
@@ -634,10 +635,7 @@ mod tests {
 
         let keys = ring();
         let store = Store::default();
-        let limits = NodeLimits {
-            fanout: 4096,
-            max_bytes: 200,
-        };
+        let limits = NodeLimits::sized(4096, 200);
         let read = |reference: BlobRef| {
             let source = store.source();
             let mut tree = TreeReader::<Item, _, _>::with_limits(
@@ -723,6 +721,7 @@ mod tests {
                 blobs.push(sealed);
                 Ok(reference)
             },
+            split(),
             3,
         );
         for entry in model.values() {
@@ -757,6 +756,7 @@ mod tests {
                 blobs.push(sealed);
                 Ok(reference)
             },
+            split(),
             fanout,
         );
         for entry in model.values() {
@@ -903,7 +903,7 @@ mod tests {
                         blobs.push(sealed);
                         Ok(reference)
                     },
-                    fanout,
+                    split(), fanout,
                 );
                 for key in &keys {
                     writer.push(item(*key)).expect("pushes");

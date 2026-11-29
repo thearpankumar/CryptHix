@@ -19,9 +19,15 @@
 //! range is handed down so a node shared by two parents cannot repeat keys.
 
 mod limits;
+#[cfg(test)]
+mod locality_tests;
 mod node;
 mod node_source;
+mod open_node;
 mod rebuild;
+#[cfg(test)]
+mod rule_tests;
+mod split_rule;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod tree_entry;
@@ -31,7 +37,7 @@ mod tree_root;
 mod tree_writer;
 
 pub(crate) use limits::NodeLimits;
-pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES};
+pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES, MIN_NODE_ITEMS, TARGET_SHIFT};
 #[cfg(feature = "vectors")]
 pub use node::node_count;
 pub use node_source::NodeSource;
@@ -41,5 +47,5 @@ pub use tree_reader::{TreeIter, TreeReader};
 pub use tree_ref::TreeRef;
 pub use tree_root::TreeRoot;
 #[cfg(feature = "vectors")]
-pub use tree_writer::{TreeShape, tree_shape};
+pub use tree_writer::{ShapeLimits, TreeShape, tree_shape};
 pub use tree_writer::{TreeWriter, write_sealed_tree};

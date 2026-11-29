@@ -7,7 +7,7 @@ use crypthix_crypto::key::{KdfKey, SealKey};
 use crypthix_crypto::label::SealKeyLabel;
 use crypthix_crypto::secure_mem::MemError;
 
-use crate::blob::{MetaContext, MetaKind};
+use crate::blob::{MetaContext, MetaKind, SplitKey};
 
 /// `K_kind_e` together with the [`MetaContext`] it was derived for: the key that seals one kind
 /// of meta blob in one epoch of one vault (FS-38, FS-57).
@@ -18,6 +18,7 @@ use crate::blob::{MetaContext, MetaKind};
 /// kind byte, or one epoch's key with another epoch, would seal blobs that never open.
 pub struct MetaKey {
     key: SealKey,
+    split: SplitKey,
     context: MetaContext,
 }
 
@@ -44,7 +45,12 @@ impl MetaKey {
             .field(context.vault_id().as_bytes())
             .u32be(context.epoch().get());
         let key = kdf::kdf(kek, None, label, &kdf_context)?;
-        Ok(Self { key, context })
+        let split = SplitKey::derive(kek, &context)?;
+        Ok(Self {
+            key,
+            split,
+            context,
+        })
     }
 
     /// The seal key, `K_kind_e`. Public only with the `vectors` feature, for the test-vector
@@ -60,6 +66,13 @@ impl MetaKey {
     #[must_use]
     pub(crate) const fn seal_key(&self) -> &SealKey {
         &self.key
+    }
+
+    /// `K_split_e`, the key that cuts this kind of tree into nodes in this epoch (FS-95), made
+    /// from the same KEK under its own label.
+    #[must_use]
+    pub const fn split_key(&self) -> &SplitKey {
+        &self.split
     }
 
     /// The vault, kind and epoch the key was derived for.
@@ -92,6 +105,12 @@ pub(crate) mod tests {
         )
     }
 
+    fn key_split_word(kek: &KdfKey, kind: MetaKind) -> u64 {
+        SplitKey::derive(kek, &meta_context(kind, 2))
+            .expect("derives")
+            .word(0, b"k")
+    }
+
     #[test]
     fn each_kind_uses_its_fs_38_label_and_context() {
         let kek = KdfKey::from_bytes([5; 32]).expect("non-zero");
@@ -114,6 +133,10 @@ pub(crate) mod tests {
             assert_eq!(key.seal_key().to_bytes(), expected(label), "{kind:?}");
             assert_eq!(key.context(), &meta_context(kind, 2));
         }
+        let split = key_split_word(&kek, MetaKind::Index);
+        let from_meta = MetaKey::derive(&kek, meta_context(MetaKind::Index, 2)).expect("derives");
+        assert_eq!(from_meta.split_key().word(0, b"k"), split);
+        assert_eq!(from_meta.split_key().kind(), MetaKind::Index);
         let other_epoch = MetaKey::derive(&kek, meta_context(MetaKind::Index, 3)).expect("derives");
         assert_ne!(
             other_epoch.seal_key().to_bytes(),

@@ -21,6 +21,8 @@
 
 #[allow(dead_code, reason = "each runner uses part of the shared helpers")]
 mod common;
+#[path = "common/split.rs"]
+mod split_input;
 
 use std::collections::HashMap;
 
@@ -47,7 +49,7 @@ const FILE: &str = "crypthix/v0/tv-10-tables.json";
 const GROUPS: [(&str, usize); 8] = [
     ("StructureParse", 163),
     ("NodeParse", 46),
-    ("Split", 7),
+    ("Split", 15),
     ("TreeRead", 39),
     ("PackResolve", 19),
     ("InlineRecord", 11),
@@ -181,8 +183,7 @@ fn split_located(shards: usize) -> LocatedRef {
 /// level and the number of entries. The entries come from the pattern the test names.
 fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
     let count = usize_of(common::int(test, "count"));
-    let fanout = usize_of(common::int(test, "fanout"));
-    let max_bytes = usize_of(common::int(test, "maxBytes"));
+    let limits = split_input::limits(test);
     let shape = match (common::text(test, "kind"), common::text(test, "pattern")) {
         ("key-table", "key-table-sequence") => tree_shape(
             (1..=count as u128).map(|i| KeyEntry {
@@ -193,8 +194,8 @@ fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
                 wrap: [4; 104],
             }),
             &split_blob_ref(),
-            fanout,
-            max_bytes,
+            split_input::key(test, MetaKind::KeyTable).split_key(),
+            limits,
         ),
         ("location", "location-sequence") => tree_shape(
             (1..=count as u64).map(|i| {
@@ -207,8 +208,8 @@ fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
                 }
             }),
             &split_located(usize_of(common::int(test, "refShards"))),
-            fanout,
-            max_bytes,
+            split_input::key(test, MetaKind::Location).split_key(),
+            limits,
         ),
         ("pack-table", "pack-records") => {
             let shards = usize_of(common::int(test, "shards"));
@@ -227,8 +228,8 @@ fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
                     pack_kind: PackKind::Meta,
                 }),
                 &split_located(usize_of(common::int(test, "refShards"))),
-                fanout,
-                max_bytes,
+                split_input::key(test, MetaKind::PackTable).split_key(),
+                limits,
             )
         }
         other => panic!("pattern {other:?}"),

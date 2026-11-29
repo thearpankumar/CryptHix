@@ -17,10 +17,12 @@
 
 #[allow(dead_code, reason = "each runner uses part of the shared helpers")]
 mod common;
+#[path = "common/split.rs"]
+mod split_input;
 
 use std::collections::HashMap;
 
-use crypthix_core::blob::ObjectClass;
+use crypthix_core::blob::{MetaKind, ObjectClass};
 use crypthix_core::error::{ReadError, WriteError};
 use crypthix_core::index::{
     EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, ListedChild, validate_path,
@@ -44,7 +46,7 @@ const GROUPS: [(&str, usize); 7] = [
     ("Path", 37),
     ("EntryParse", 115),
     ("NodeParse", 36),
-    ("Split", 15),
+    ("Split", 22),
     ("IndexTree", 87),
     ("ManifestCheck", 9),
     ("RootParse", 32),
@@ -327,8 +329,8 @@ fn split(test: &Value) {
         (0..usize_of(common::int(test, "count")))
             .map(|i| pattern_entry(i, path_len, target_len, unknown_len)),
         &reference,
-        usize_of(common::int(test, "fanout")),
-        usize_of(common::int(test, "maxBytes")),
+        split_input::key(test, MetaKind::Index).split_key(),
+        split_input::limits(test),
     )
     .map_err(|error| match error {
         WriteError::Format(error) => error.name(),

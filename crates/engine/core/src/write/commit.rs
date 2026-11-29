@@ -374,10 +374,10 @@ impl<'a> Writer<'a> {
                     None => changes.remove(&IndexPath::try_new(path)?),
                 }
             }
-            return Ok(base.rebuild_index(changes, place)?);
+            return Ok(base.rebuild_index(changes, place, key.split_key())?);
         }
         let mut check = BuildCheck::default();
-        let mut writer = TreeWriter::new(place);
+        let mut writer = TreeWriter::new(place, key.split_key());
         for entry in overlay.changes.values().flatten() {
             check.check(entry)?;
             writer.push(entry.clone())?;
@@ -399,9 +399,9 @@ impl<'a> Writer<'a> {
             place_blob(&ctx.store, out, meta, MetaKind::KeyTable, key, epoch, cbor)
         };
         if let Some(base) = base {
-            return Ok(base.rebuild_key_table(changes, place)?);
+            return Ok(base.rebuild_key_table(changes, place, key.split_key())?);
         }
-        let mut writer = TreeWriter::new(place);
+        let mut writer = TreeWriter::new(place, key.split_key());
         for entry in changes.into_values().flatten() {
             writer.push(entry)?;
         }
@@ -448,11 +448,16 @@ impl<'a> Writer<'a> {
     ) -> Result<TreeRoot<LocatedRef>, WriteError> {
         let changes: BTreeMap<Vec<u8>, Option<LocationEntry>> =
             std::mem::take(&mut state.out.locations);
+        let split = self
+            .ring
+            .get(epoch)?
+            .meta_key(MetaKind::Location)?
+            .split_key();
         let place = self.located_place(ctx, &mut state.out, MetaKind::Location, epoch)?;
         if let Some(base) = base {
-            return Ok(base.rebuild_locations(changes, place)?);
+            return Ok(base.rebuild_locations(changes, place, split)?);
         }
-        let mut writer = TreeWriter::new(place);
+        let mut writer = TreeWriter::new(place, split);
         for entry in changes.into_values().flatten() {
             writer.push(entry)?;
         }
@@ -471,8 +476,13 @@ impl<'a> Writer<'a> {
         });
         records.append(&mut state.out.records);
         let table = PackTable::from_records(records)?;
+        let split = self
+            .ring
+            .get(epoch)?
+            .meta_key(MetaKind::PackTable)?
+            .split_key();
         let place = self.located_place(ctx, &mut state.out, MetaKind::PackTable, epoch)?;
-        table.write(place)
+        table.write(place, split)
     }
 
     /// Reads the new trees as a reader of the new root would, from the medium: every node,

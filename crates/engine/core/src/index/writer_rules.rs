@@ -138,9 +138,12 @@ mod tests {
         let mut changes = IndexChanges::new();
         edit(&mut changes);
         let key = index_key();
-        rebuild_index(&mut tree, changes, |_, cbor| {
-            Ok(store.put(seal_meta_blob(&key, cbor)?))
-        })
+        rebuild_index(
+            &mut tree,
+            changes,
+            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            key.split_key(),
+        )
         .map(|_| ())
     }
 

@@ -14,7 +14,7 @@ use crate::error::ReadError;
 use crate::table::epoch_keys_tests::{kek, vault};
 use crate::table::test_support::{array, bstr, epoch, map, uint};
 use crate::table::{BlobRef, EpochKeyring, EpochKeys};
-use crate::tree::{TreeEntry, TreeRoot};
+use crate::tree::{NodeLimits, TreeEntry, TreeRoot};
 
 /// `{-1 key (4 bytes), -2 value}`, sealed as key-table nodes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -272,36 +272,54 @@ impl TreeEntry for Fat {
 }
 
 /// The widths of the nodes of each level (leaves first) that the rule of section 10.5 gives for
-/// `entries`, worked out from the sizes alone and independently of the writer: take the next
-/// entry unless the node would pass `fanout` entries or `max_bytes` (the 4 bytes of the map and
-/// the level and the array head included). A child is its first key, a reference of
-/// `ref_len` bytes and a count.
+/// `entries`, worked out from the sizes and the keyed words alone and independently of the
+/// writer, one level at a time as a plain loop over the items: an item joins the open node
+/// unless that would pass `fanout` items or `max_bytes` (the 4 bytes of the map and the level and
+/// the array head included), in which case the node is cut before it; and the node is cut after
+/// an item that is a candidate (its word has `target_shift` leading zero bits) when `min_items`
+/// items have passed since the previous candidate, the start of the level counting as one. A
+/// child is its first key, a reference of `ref_len` bytes and a count.
 pub(crate) fn model_widths(
     entries: &[Fat],
     ref_len: usize,
-    fanout: usize,
-    max_bytes: usize,
+    limits: NodeLimits,
+    split: &crate::blob::SplitKey,
 ) -> Vec<Vec<usize>> {
-    let group = |sizes: &[usize]| -> Vec<usize> {
+    let group = |level: u8, sizes: &[usize], keys: &[Vec<u8>]| -> Vec<usize> {
         let mut widths = Vec::new();
-        let (mut n, mut bytes) = (0usize, 0usize);
-        for size in sizes {
-            if n > 0 && (n + 1 > fanout || 4 + head_len(n + 1) + bytes + size > max_bytes) {
+        let (mut n, mut bytes, mut since) = (0usize, 0usize, 0usize);
+        for (size, key) in sizes.iter().zip(keys) {
+            if n > 0
+                && (n + 1 > limits.fanout || 4 + head_len(n + 1) + bytes + size > limits.max_bytes)
+            {
                 widths.push(n);
                 (n, bytes) = (0, 0);
             }
             n += 1;
             bytes += size;
+            since += 1;
+            let candidate = limits.target_shift == 0
+                || split.word(level, key) >> (64 - limits.target_shift) == 0;
+            if candidate {
+                if since >= limits.min_items {
+                    widths.push(n);
+                    (n, bytes) = (0, 0);
+                }
+                since = 0;
+            }
         }
-        widths.push(n);
+        if n > 0 || widths.is_empty() {
+            widths.push(n);
+        }
         widths
     };
     let mut sizes: Vec<usize> = entries.iter().map(Fat::encoded_len).collect();
-    let mut keys: Vec<usize> = entries.iter().map(|e| e.key.len()).collect();
+    let mut keys: Vec<Vec<u8>> = entries.iter().map(|e| e.key.clone()).collect();
     let mut counts: Vec<u64> = vec![1; entries.len()];
     let mut levels = Vec::new();
+    let mut level = 0u8;
     loop {
-        let widths = group(&sizes);
+        let widths = group(level, &sizes, &keys);
         let done = widths.len() == 1;
         levels.push(widths.clone());
         if done {
@@ -310,19 +328,33 @@ pub(crate) fn model_widths(
         let (mut next_keys, mut next_counts) = (Vec::new(), Vec::new());
         let mut at = 0;
         for width in widths {
-            next_keys.push(keys[at]);
+            next_keys.push(keys[at].clone());
             next_counts.push(counts[at..at + width].iter().sum::<u64>());
             at += width;
         }
         keys = next_keys;
         counts = next_counts;
+        level += 1;
         sizes = keys
             .iter()
             .zip(&counts)
             .map(|(key, count)| {
                 let count = usize::try_from(*count).expect("small");
-                1 + (1 + bstr_len(*key)) + (1 + ref_len) + (1 + head_len(count))
+                1 + (1 + bstr_len(key.len())) + (1 + ref_len) + (1 + head_len(count))
             })
             .collect();
     }
+}
+
+/// The split key of [`Item`]'s tree (a leaked key, so a writer can hold it for a whole test).
+pub(crate) fn split() -> &'static crate::blob::SplitKey {
+    Box::leak(Box::new(node_key())).split_key()
+}
+
+/// A split key of [`Item`]'s tree whose words a test forces, to show that a bound does not
+/// depend on luck.
+pub(crate) fn forced(force: crate::blob::Force) -> &'static crate::blob::SplitKey {
+    let key = node_key();
+    let derived = crate::blob::SplitKey::derive(&kek(5), key.context()).expect("derives");
+    Box::leak(Box::new(derived.with_force(force)))
 }

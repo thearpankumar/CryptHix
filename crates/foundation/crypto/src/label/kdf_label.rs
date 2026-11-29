@@ -40,6 +40,8 @@ labels! {
     LocationKey => "location-key",
     /// The key of pack-table nodes.
     PackTableKey => "pack-table-key",
+    /// The MAC key that decides where the nodes of one tree are cut (FS-95).
+    TreeSplitKey => "tree-split-key",
     /// The key of the root's sealed part.
     RootSeal => "root-seal",
     /// The key of an object's manifest.

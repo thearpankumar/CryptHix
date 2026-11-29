@@ -4,49 +4,20 @@ use std::marker::PhantomData;
 
 use crypthix_types::format_error::FormatError;
 
-use crate::blob::{MetaKey, SealedMeta, seal_meta_blob};
+use crate::blob::{MetaKey, SealedMeta, SplitKey, seal_meta_blob};
 use crate::error::WriteError;
 use crate::table::BlobRef;
-use crate::tree::node::{Child, Node, child_len, encode_inner, encode_leaf, entry_len, node_len};
+use crate::tree::node::{Child, Node, child_len, encode_inner, encode_leaf, entry_len};
+use crate::tree::open_node::OpenNode;
 use crate::tree::{MAX_DEPTH, NodeLimits, TreeEntry, TreeRef, TreeRoot};
 
-/// The pending items of one node and the bytes they take.
-struct Pending<T> {
-    items: Vec<T>,
-    bytes: usize,
-}
-
-impl<T> Pending<T> {
-    const fn new() -> Self {
-        Self {
-            items: Vec::new(),
-            bytes: 0,
-        }
-    }
-
-    /// Whether an item of `len` bytes still fits: the node would not pass `limits.fanout` items
-    /// or `limits.max_bytes`, counted exactly with the array head that grows with the count.
-    fn fits(&self, len: usize, limits: NodeLimits) -> bool {
-        self.items.len() < limits.fanout
-            && node_len(self.items.len() + 1, self.bytes + len) <= limits.max_bytes
-    }
-
-    fn add(&mut self, item: T, len: usize) {
-        self.items.push(item);
-        self.bytes += len;
-    }
-
-    fn take(&mut self) -> Vec<T> {
-        self.bytes = 0;
-        std::mem::take(&mut self.items)
-    }
-}
-
-/// Builds a tree from entries pushed in strictly increasing key order, one level at a time:
-/// entries are taken in order, and a node takes the next one unless it would then pass 4,096
-/// entries or [`MAX_NODE_BYTES`](crate::tree::MAX_NODE_BYTES) bytes of CBOR, the array head
-/// included. The same rule fills the inner nodes from the children below. It looks at the
-/// content in front of it only, so the same content gives the same nodes (section 10.5).
+/// Builds a tree from entries pushed in strictly increasing key order, one level at a time. Each
+/// level is cut into nodes by the rule of [`split_rule`](crate::tree::split_rule) (FS-95): a
+/// node ends at a key-dependent boundary once it holds a minimum, and at the bounds of 4,096
+/// items and [`MAX_NODE_BYTES`](crate::tree::MAX_NODE_BYTES) bytes of CBOR, the array head
+/// included, whatever the keys are. The same rule cuts the inner nodes from the children below,
+/// by each child's first key. A node's start carries no state, so the rule is a function of the
+/// sorted content and the key and no history shows in the nodes (section 10.5).
 ///
 /// Memory is one pending node per level (at most 16 of at most 2 MiB, FS-95), whatever the number of
 /// entries. Every node is read back with the reader's own checks before it is handed to
@@ -56,39 +27,42 @@ impl<T> Pending<T> {
 /// it: for the key table and the path index, a [`BlobRef`] to a sealed blob
 /// ([`write_sealed_tree`]); for the location tree and the pack table, a `LocatedRef` once the
 /// node is packed, since a parent needs its children's locations.
-pub struct TreeWriter<E, R, P> {
+pub struct TreeWriter<'key, E, R, P> {
     place: P,
+    split: &'key SplitKey,
     limits: NodeLimits,
     /// The pending entries of level 0.
-    leaf: Pending<E>,
+    leaf: OpenNode<E>,
     /// `inner[i]` holds the pending children of nodes at level `i + 1`.
-    inner: Vec<Pending<Child<R>>>,
+    inner: Vec<OpenNode<Child<R>>>,
     /// The last key pushed.
     previous: Option<Vec<u8>>,
     marker: PhantomData<R>,
 }
 
-impl<E: TreeEntry, R: TreeRef, P> TreeWriter<E, R, P>
+impl<'key, E: TreeEntry, R: TreeRef, P> TreeWriter<'key, E, R, P>
 where
     P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
 {
-    /// A writer that hands each finished node to `place`.
-    pub const fn new(place: P) -> Self {
-        Self::with_limits(place, NodeLimits::FORMAT_0)
+    /// A writer that hands each finished node to `place` and cuts nodes with `split`, which must
+    /// be the key of the entries' tree (`Binding` at the first push otherwise).
+    pub const fn new(place: P, split: &'key SplitKey) -> Self {
+        Self::with_limits(place, split, NodeLimits::FORMAT_0)
     }
 
     /// A writer with a narrower fan-out, to test deep trees without millions of entries.
     #[cfg(test)]
-    pub(crate) const fn with_fanout(place: P, fanout: usize) -> Self {
-        Self::with_limits(place, NodeLimits::with_fanout(fanout))
+    pub(crate) const fn with_fanout(place: P, split: &'key SplitKey, fanout: usize) -> Self {
+        Self::with_limits(place, split, NodeLimits::with_fanout(fanout))
     }
 
-    /// A writer with both bounds of a node given, to test size splits with small nodes.
-    pub(crate) const fn with_limits(place: P, limits: NodeLimits) -> Self {
+    /// A writer with the bounds and parameters of a node given, to test with small nodes.
+    pub(crate) const fn with_limits(place: P, split: &'key SplitKey, limits: NodeLimits) -> Self {
         Self {
             place,
+            split,
             limits,
-            leaf: Pending::new(),
+            leaf: OpenNode::new(),
             inner: Vec::new(),
             previous: None,
             marker: PhantomData,
@@ -100,28 +74,36 @@ where
     /// # Errors
     ///
     /// - [`WriteError::Format`] with `Merkle` if its key does not follow the last one's, with
-    ///   `Limit` if the tree would pass 16 levels or the entry alone does not fit a node, or
-    ///   the error a reader would give for a node that includes the entry.
+    ///   `Binding` if the split key is that of another kind of tree, with `Limit` if the tree
+    ///   would pass 16 levels or the entry alone does not fit a node, or the error a reader
+    ///   would give for a node that includes the entry.
     /// - Any error of `place`.
     pub fn push(&mut self, entry: E) -> Result<(), WriteError> {
+        self.check_kind()?;
         let key: Vec<u8> = entry.key().into_owned();
         if self.previous.as_ref().is_some_and(|last| *last >= key) {
             return Err(FormatError::Merkle.into());
         }
         let len = entry_len(&entry)?;
-        if !self.leaf.fits(len, self.limits) {
-            // Nothing to flush: the entry does not fit a node even alone.
-            if self.leaf.items.is_empty() {
-                return Err(FormatError::Limit.into());
-            }
+        if self.leaf.cut_before(len, self.limits) {
             self.flush_leaf()?;
-            if !self.leaf.fits(len, self.limits) {
-                return Err(FormatError::Limit.into());
-            }
         }
+        // An entry that does not fit an empty node does not fit at all.
+        if !self.leaf.fits(len, self.limits) {
+            return Err(FormatError::Limit.into());
+        }
+        let word = self.split.word(0, &key);
         self.previous = Some(key);
-        self.leaf.add(entry, len);
+        self.leaf.add(entry, len, word, self.limits);
         Ok(())
+    }
+
+    fn check_kind(&self) -> Result<(), WriteError> {
+        if self.split.kind() == E::KIND {
+            Ok(())
+        } else {
+            Err(FormatError::Binding.into())
+        }
     }
 
     /// Finishes the tree and returns what commits to it.
@@ -130,16 +112,18 @@ where
     ///
     /// The errors of [`push`](Self::push).
     pub fn finish(mut self) -> Result<TreeRoot<R>, WriteError> {
+        self.check_kind()?;
         if self.inner.is_empty() {
-            let count = self.leaf.items.len() as u64;
-            let bytes = encode_leaf(&self.leaf.items)?;
+            let count = self.leaf.len() as u64;
+            let bytes = encode_leaf(self.leaf.items())?;
             Node::<E, R>::decode_with(&bytes, 0, self.limits)?;
             let reference = (self.place)(0, &bytes)?;
             return Ok(TreeRoot::new(reference, 0, count));
         }
         self.flush_leaf()?;
         // Push each level up into the next until one level is left: that level is the root. A
-        // level is only ever made by an overflow, so the root has at least two children.
+        // level is only ever made by a node of the level below closing, and the last node of the
+        // level below is pushed up here too, so the root has at least two children.
         let mut index = 0;
         while index + 1 < self.inner.len() {
             self.flush_inner(index)?;
@@ -197,21 +181,21 @@ where
         Ok(((self.place)(level, &bytes)?, node.count))
     }
 
+    /// Adds a child of a node at level `index` to the pending node at level `index + 1`.
     fn add_child(&mut self, index: usize, child: Child<R>) -> Result<(), WriteError> {
         if self.inner.len() == index {
-            self.inner.push(Pending::new());
+            self.inner.push(OpenNode::new());
         }
         let len = child_len(&child)?;
-        if !self.inner[index].fits(len, self.limits) {
-            if self.inner[index].items.is_empty() {
-                return Err(FormatError::Limit.into());
-            }
+        if self.inner[index].cut_before(len, self.limits) {
             self.flush_inner(index)?;
-            if !self.inner[index].fits(len, self.limits) {
-                return Err(FormatError::Limit.into());
-            }
         }
-        self.inner[index].add(child, len);
+        if !self.inner[index].fits(len, self.limits) {
+            return Err(FormatError::Limit.into());
+        }
+        let level = u8::try_from(index + 1).map_err(|_| FormatError::Limit)?;
+        let word = self.split.word(level, &child.first_key);
+        self.inner[index].add(child, len, word, self.limits);
         Ok(())
     }
 }
@@ -229,8 +213,23 @@ pub struct TreeShape {
     pub count: u64,
 }
 
-/// Builds a tree of `entries` with the given bounds of a node, every node referred to by
-/// `reference`, and returns its shape. Public only with the `vectors` feature, for the
+/// The bounds and parameters of a node for [`tree_shape`]: the format's are 4,096, 2,097,152, 16
+/// and 5 ([`MAX_FANOUT`](crate::tree::MAX_FANOUT) and the constants beside it).
+#[cfg(feature = "vectors")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShapeLimits {
+    /// Most items in a node.
+    pub fanout: usize,
+    /// Most bytes of CBOR in a node.
+    pub max_bytes: usize,
+    /// Fewest items between two natural boundaries.
+    pub min_items: usize,
+    /// An item is a candidate for a natural boundary with probability 2^-`target_shift`.
+    pub target_shift: u32,
+}
+
+/// Builds a tree of `entries` with the given bounds of a node, cut by `split`, every node
+/// referred to by `reference`, and returns its shape. Public only with the `vectors` feature, for the
 /// vector runners, which test the split rule at the format's bounds and at small ones.
 ///
 /// # Errors
@@ -240,10 +239,15 @@ pub struct TreeShape {
 pub fn tree_shape<E: TreeEntry, R: TreeRef>(
     entries: impl IntoIterator<Item = E>,
     reference: &R,
-    fanout: usize,
-    max_bytes: usize,
+    split: &SplitKey,
+    shape: ShapeLimits,
 ) -> Result<TreeShape, WriteError> {
-    let limits = NodeLimits { fanout, max_bytes };
+    let limits = NodeLimits {
+        fanout: shape.fanout,
+        max_bytes: shape.max_bytes,
+        min_items: shape.min_items,
+        target_shift: shape.target_shift,
+    };
     let mut widths: Vec<Vec<usize>> = Vec::new();
     let mut writer = TreeWriter::<E, R, _>::with_limits(
         |level: u8, bytes: &[u8]| {
@@ -259,6 +263,7 @@ pub fn tree_shape<E: TreeEntry, R: TreeRef>(
             widths[level].push(width);
             Ok(reference.clone())
         },
+        split,
         limits,
     );
     for entry in entries {
@@ -294,12 +299,15 @@ pub fn write_sealed_tree<E: TreeEntry>(
     }
     let epoch = key.context().epoch();
     let mut blobs: Vec<SealedMeta> = Vec::new();
-    let mut writer = TreeWriter::new(|_level: u8, cbor: &[u8]| {
-        let sealed = seal_meta_blob(key, cbor)?;
-        let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch));
-        blobs.push(sealed);
-        Ok(reference)
-    });
+    let mut writer = TreeWriter::new(
+        |_level: u8, cbor: &[u8]| {
+            let sealed = seal_meta_blob(key, cbor)?;
+            let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch));
+            blobs.push(sealed);
+            Ok(reference)
+        },
+        key.split_key(),
+    );
     for entry in entries {
         writer.push(entry)?;
     }
@@ -317,7 +325,9 @@ mod tests {
     use crate::table::epoch_keys_tests::{kek, vault};
     use crate::table::test_support::{epoch, hash};
     use crate::tree::node::{Body, Node};
-    use crate::tree::test_support::{Item, inner_cbor, item, key_bytes, leaf_cbor, node_key};
+    use crate::tree::test_support::{
+        Item, inner_cbor, item, key_bytes, leaf_cbor, node_key, split,
+    };
 
     type Placed = Vec<(u8, Vec<u8>)>;
 
@@ -339,6 +349,7 @@ mod tests {
                 placed.push((level, bytes.to_vec()));
                 Ok(fake(u32::try_from(placed.len()).expect("small")))
             },
+            split(),
             fanout,
         );
         for key in keys {
@@ -463,7 +474,7 @@ mod tests {
         use super::*;
         use crate::table::LocatedRef;
         use crate::table::test_support::{blob_ref, record};
-        use crate::tree::test_support::{Fat, head_len, model_widths, ref_cbor};
+        use crate::tree::test_support::{Fat, head_len, model_widths, ref_cbor, split};
 
         fn fat_write(
             entries: &[Fat],
@@ -475,6 +486,7 @@ mod tests {
                     placed.push((level, bytes.to_vec()));
                     Ok(fake(u32::try_from(placed.len()).expect("small")))
                 },
+                split(),
                 limits,
             );
             for entry in entries {
@@ -515,14 +527,11 @@ mod tests {
 
         #[test]
         fn a_leaf_is_split_by_size_when_the_count_is_far_from_the_limit() {
-            let limits = NodeLimits {
-                fanout: 4096,
-                max_bytes: 1000,
-            };
+            let limits = NodeLimits::sized(4096, 1000);
             let entries = fats(50, 8, 100);
             let (placed, _) = fat_write(&entries, limits).expect("writes");
             let widths = widths_of(&placed, limits);
-            assert_eq!(widths, model_widths(&entries, ref_len(), 4096, 1000));
+            assert_eq!(widths, model_widths(&entries, ref_len(), limits, split()));
             assert!(widths[0].len() > 1 && widths[0][0] < 50);
         }
 
@@ -533,10 +542,7 @@ mod tests {
                 let entries = fats(n, 4, 100);
                 let exact =
                     4 + head_len(n as usize) + entries.iter().map(Fat::encoded_len).sum::<usize>();
-                let at = |max_bytes| NodeLimits {
-                    fanout: 4096,
-                    max_bytes,
-                };
+                let at = |max_bytes| NodeLimits::sized(4096, max_bytes);
                 let (placed, _) = fat_write(&entries, at(exact)).expect("writes");
                 assert_eq!(placed.len(), 1, "{n} entries in {exact} bytes");
                 assert_eq!(placed[0].1.len(), exact);
@@ -548,10 +554,7 @@ mod tests {
 
         #[test]
         fn an_entry_that_cannot_fit_a_node_alone_is_refused() {
-            let limits = NodeLimits {
-                fanout: 4096,
-                max_bytes: 100,
-            };
+            let limits = NodeLimits::sized(4096, 100);
             let big = [Fat::new(1, 4, 200)];
             assert_eq!(
                 fat_write(&big, limits).map(|_| ()),
@@ -562,24 +565,18 @@ mod tests {
         #[test]
         fn inner_nodes_are_split_by_size_too() {
             // Long first keys: a child is about 200 bytes, a leaf holds 3 entries.
-            let limits = NodeLimits {
-                fanout: 4096,
-                max_bytes: 700,
-            };
+            let limits = NodeLimits::sized(4096, 700);
             let entries = fats(200, 120, 10);
             let (placed, root) = fat_write(&entries, limits).expect("writes");
             let widths = widths_of(&placed, limits);
-            assert_eq!(widths, model_widths(&entries, ref_len(), 4096, 700));
+            assert_eq!(widths, model_widths(&entries, ref_len(), limits, split()));
             assert!(widths.len() >= 3, "{widths:?}");
             assert_eq!(root.count, 200);
         }
 
         #[test]
         fn a_node_over_the_size_is_limit_before_anything_is_read() {
-            let limits = NodeLimits {
-                fanout: 4096,
-                max_bytes: 100,
-            };
+            let limits = NodeLimits::sized(4096, 100);
             let node = leaf_cbor(&(1..=20).collect::<Vec<u32>>());
             assert!(node.len() > 100);
             assert_eq!(
@@ -592,15 +589,9 @@ mod tests {
                 Err(FormatError::Limit)
             );
             let exact = leaf_cbor(&[1, 2, 3, 4, 5, 6, 7, 8]);
-            let limits = NodeLimits {
-                fanout: 4096,
-                max_bytes: exact.len(),
-            };
+            let limits = NodeLimits::sized(4096, exact.len());
             assert!(Node::<Item, BlobRef>::decode_with(&exact, 0, limits).is_ok());
-            let limits = NodeLimits {
-                max_bytes: exact.len() - 1,
-                ..limits
-            };
+            let limits = NodeLimits::sized(4096, exact.len() - 1);
             assert_eq!(
                 Node::<Item, BlobRef>::decode_with(&exact, 0, limits).map(|n| n.count),
                 Err(FormatError::Limit)
@@ -626,11 +617,13 @@ mod tests {
             // each with a first key of 4,096 bytes and a located ref of 255 shard IDs, which
             // before the size bound made one node of about 36 MiB.
             let mut placed: Vec<(u8, Vec<u8>)> = Vec::new();
-            let mut writer: TreeWriter<Fat, LocatedRef, _> =
-                TreeWriter::new(|level, bytes: &[u8]| {
+            let mut writer: TreeWriter<'_, Fat, LocatedRef, _> = TreeWriter::new(
+                |level, bytes: &[u8]| {
                     placed.push((level, bytes.to_vec()));
                     Ok(largest_located())
-                });
+                },
+                split(),
+            );
             for n in 0..4096u32 {
                 let first = Fat::new(n, 4096, 0);
                 writer
@@ -670,10 +663,7 @@ mod tests {
             let entry = Fat::new(1, 4, pad);
             let child = 1 + (1 + 5) + (1 + ref_len()) + 1 + head_len(1 << 15);
             assert!(entry.encoded_len() >= child && 3 * child > 2 * entry.encoded_len());
-            let limits = NodeLimits {
-                fanout: 4096,
-                max_bytes: 4 + 1 + 2 * entry.encoded_len(),
-            };
+            let limits = NodeLimits::sized(4096, 4 + 1 + 2 * entry.encoded_len());
             let n = 1u32 << 16;
             let (_, root) = fat_write(&fats(n, 4, pad), limits).expect("16 levels hold 2^16");
             assert_eq!(root.level, 15);
@@ -692,6 +682,7 @@ mod tests {
                 calls += 1;
                 Err(WriteError::Sequence)
             },
+            split(),
             2,
         );
         writer.push(item(1)).expect("buffered");

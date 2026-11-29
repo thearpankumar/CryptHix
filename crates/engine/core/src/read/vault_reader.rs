@@ -6,7 +6,7 @@ use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DekId, ObjectId};
 
-use crate::blob::MetaKind;
+use crate::blob::{MetaKind, SplitKey};
 use crate::error::{ReadError, WriteError};
 use crate::index::{FileEntry, IndexChanges, IndexEntry, IndexRoot};
 use crate::manifest::ManifestSigner;
@@ -234,6 +234,7 @@ impl<'a> VaultReader<'a> {
         &self,
         changes: IndexChanges,
         place: P,
+        split: &SplitKey,
     ) -> Result<IndexRoot, RebuildError>
     where
         P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
@@ -243,7 +244,7 @@ impl<'a> VaultReader<'a> {
             IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
         let mut index =
             TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
-        crate::index::rebuild_index(&mut index, changes, place)
+        crate::index::rebuild_index(&mut index, changes, place, split)
     }
 
     /// Rebuilds the key table with `changes`.
@@ -251,6 +252,7 @@ impl<'a> VaultReader<'a> {
         &self,
         changes: BTreeMap<Vec<u8>, Option<KeyEntry>>,
         place: P,
+        split: &SplitKey,
     ) -> Result<TreeRoot<BlobRef>, RebuildError>
     where
         P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
@@ -264,7 +266,7 @@ impl<'a> VaultReader<'a> {
         );
         let mut keys =
             TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
-        crate::tree::rebuild(&mut keys, changes, place)
+        crate::tree::rebuild(&mut keys, changes, place, split)
     }
 
     /// Rebuilds the location tree with `changes`.
@@ -272,12 +274,13 @@ impl<'a> VaultReader<'a> {
         &self,
         changes: BTreeMap<Vec<u8>, Option<LocationEntry>>,
         place: P,
+        split: &SplitKey,
     ) -> Result<TreeRoot<LocatedRef>, RebuildError>
     where
         P: FnMut(u8, &[u8]) -> Result<LocatedRef, WriteError>,
     {
         let mut locations = self.location_tree()?;
-        crate::tree::rebuild(&mut locations, changes, place)
+        crate::tree::rebuild(&mut locations, changes, place, split)
     }
 }
 
