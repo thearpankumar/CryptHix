@@ -55,6 +55,9 @@ pub enum SeedTarget {
     /// The `table_load` target's input: a mode byte and edits of four bytes (selector, two bytes
     /// of position, value to xor).
     TableLoad,
+    /// The `root_open` target's input: a mode byte, a byte for what the device remembers, then a
+    /// whole root file, a clear body or the plaintext of the sealed part.
+    RootOpen,
 }
 
 impl SeedTarget {
@@ -83,6 +86,7 @@ impl SeedTarget {
             SeedTarget::Path => &["index_path"],
             SeedTarget::IndexEntry => &["index_entry"],
             SeedTarget::IndexRead => &["index_read"],
+            SeedTarget::RootOpen => &["root_open"],
         }
     }
 }
@@ -434,6 +438,7 @@ pub fn seeds() -> Vec<Seed> {
         }
     }
     out.extend(fixed_seeds());
+    out.extend(crate::root_seeds::seeds());
     out
 }
 

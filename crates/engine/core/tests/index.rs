@@ -13,6 +13,11 @@ use crypthix_core::index::{
     rebuild_index,
 };
 use crypthix_core::pack::{LocKey, PackKeys, PackKind, build_pack};
+use crypthix_core::root::{
+    ActiveEpoch, CAPABILITY_SIGN_ROOT, ConfigFacts, DeviceName, DeviceSetEntry, DeviceSetFacts,
+    DeviceStatus, EpochEntry, EpochState, LastAccepted, ParsedRoot, RootContent, RootDraft,
+    RootInputs, VerifiedCertificate, VerifiedConfig, VerifiedDeviceSet, seal_root,
+};
 use crypthix_core::shard::build_shard;
 use crypthix_core::table::{
     BlobRef, EpochKeyring, EpochKeys, IndirectSource, LocatedRef, LocatedSource, LocationEntry,
@@ -22,8 +27,11 @@ use crypthix_core::tree::{TreeEntry, TreeReader, TreeRoot, TreeWriter};
 use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::HashLabel;
+use crypthix_crypto::sign::SigningKey;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{BlobId, DekId, Epoch, ObjectId, PackId, ShardId, VaultId};
+use crypthix_types::id::{BlobId, DekId, DeviceId, DeviceSetSeq, Epoch, KeyringGen, ObjectId};
+use crypthix_types::id::{PackId, ShardId, VaultId};
+use crypthix_types::registry::{Features, FormatVersion, SuiteId};
 
 const EPOCH: u32 = 2;
 
@@ -408,4 +416,147 @@ fn a_changed_index_replaces_the_old_one_and_reads_back_through_the_same_tables()
 
 fn standard() -> Vault {
     vault_with(|_| {})
+}
+
+/// The signed root of `world`, sealed and read back through the public API only: its four trees
+/// come out of an opened root and nothing else (M-40, T-43, T-86).
+fn root_of(world: &Vault) -> (Vec<u8>, ConfigFacts, DeviceSetFacts) {
+    let device_id = DeviceId::try_from_bytes([8; 16]).expect("non-zero");
+    let signer = SigningKey::from_seed(&[8; 32]).expect("seed");
+    let config = ConfigFacts {
+        vault_id: vault(),
+        config_hash: hash::hash(HashLabel::File, b"config"),
+        format_version: FormatVersion::V0,
+        min_format_version: 0,
+        suite_id: SuiteId::SUITE_0001,
+        features: Features::EMPTY,
+        min_device_set_seq: DeviceSetSeq::FIRST,
+        min_device_set_hash: hash::hash(HashLabel::File, b"set 1"),
+    };
+    let set = DeviceSetFacts {
+        vault_id: vault(),
+        seq: DeviceSetSeq::FIRST,
+        hash: hash::hash(HashLabel::File, b"set 1"),
+        devices: vec![DeviceSetEntry {
+            device_id,
+            cert_hash: hash::hash(HashLabel::File, b"cert"),
+            status: DeviceStatus::Active,
+        }],
+    };
+    let certificate = VerifiedCertificate::from_verified(
+        signer.verifying_key(),
+        vault(),
+        device_id,
+        hash::hash(HashLabel::File, b"cert"),
+        CAPABILITY_SIGN_ROOT,
+    );
+    let kek = kek();
+    let epoch_hash = hash::hash(HashLabel::File, b"epoch 2");
+    let active = ActiveEpoch::from_verified(epoch(), epoch_hash, &kek);
+    let (config_input, set_input) = (
+        VerifiedConfig::from_verified(config),
+        VerifiedDeviceSet::from_verified(set.clone()),
+    );
+    let certificates = [certificate];
+    let inputs = RootInputs {
+        config: &config_input,
+        device_set: &set_input,
+        certificates: &certificates,
+        active_epoch: &active,
+    };
+    let draft = RootDraft {
+        min_format_version: 0,
+        features: Features::EMPTY,
+        issued_at: 1_700_000_000,
+        content: RootContent {
+            index: world.index,
+            key_table: TreeRoot::new(
+                BlobRef::new(
+                    blob_id(60),
+                    hash::hash(HashLabel::Blob, b"key table"),
+                    Some(epoch()),
+                ),
+                0,
+                0,
+            ),
+            location: world.location.clone(),
+            pack_table: world.pack_table.clone(),
+            epochs: vec![EpochEntry {
+                epoch: epoch(),
+                file_hash: epoch_hash,
+                state: EpochState::Active,
+            }],
+            keyring_gen: KeyringGen::FIRST,
+            gc_candidates: None,
+            device_names: vec![DeviceName {
+                device_id,
+                name: "laptop".to_owned(),
+            }],
+            superseded_share_sets: Vec::new(),
+        },
+    };
+    let sealed = seal_root(&inputs, &signer, None, &draft).expect("seals");
+    (sealed.bytes().to_vec(), config, set)
+}
+
+#[test]
+fn the_index_is_read_through_the_trees_of_an_opened_signed_root() {
+    let world = standard();
+    let (file, config, set) = root_of(&world);
+    let device_id = DeviceId::try_from_bytes([8; 16]).expect("non-zero");
+    let signer = SigningKey::from_seed(&[8; 32]).expect("seed");
+    let certificate = VerifiedCertificate::from_verified(
+        signer.verifying_key(),
+        vault(),
+        device_id,
+        hash::hash(HashLabel::File, b"cert"),
+        CAPABILITY_SIGN_ROOT,
+    );
+    let kek = kek();
+    let active = ActiveEpoch::from_verified(epoch(), hash::hash(HashLabel::File, b"epoch 2"), &kek);
+    let (config_input, set_input) = (
+        VerifiedConfig::from_verified(config),
+        VerifiedDeviceSet::from_verified(set),
+    );
+    let certificates = [certificate];
+    let inputs = RootInputs {
+        config: &config_input,
+        device_set: &set_input,
+        certificates: &certificates,
+        active_epoch: &active,
+    };
+    let opened = ParsedRoot::parse(&file, &config_input)
+        .expect("parses")
+        .verify(&inputs, &LastAccepted::Nothing)
+        .expect("verifies")
+        .open(&active)
+        .expect("opens");
+    assert_eq!(opened.index(), &world.index);
+    assert_eq!(opened.pack_table(), &world.pack_table);
+    assert_eq!(opened.location(), &world.location);
+    assert_eq!(opened.device_names()[0].name, "laptop");
+    let model = world.entries.clone();
+    with_index(&world, *opened.index(), |tree| {
+        assert_eq!(
+            tree.entry(b"a/c/d"),
+            Ok(model.get(b"a/c/d".as_slice()).cloned())
+        );
+        assert_eq!(
+            tree.entry(b"big/f04099"),
+            Ok(model.get(b"big/f04099".as_slice()).cloned())
+        );
+        assert_eq!(tree.entry(b"nothing"), Ok(None));
+    })
+    .expect("reads");
+    // A root signed for another vault's certificate set, or read without the signer's
+    // certificate, gives no trees at all.
+    let none: [VerifiedCertificate; 0] = [];
+    let without = RootInputs {
+        certificates: &none,
+        ..inputs
+    };
+    let refused = ParsedRoot::parse(&file, &config_input)
+        .expect("parses")
+        .verify(&without, &LastAccepted::Nothing);
+    assert_eq!(refused.map(|_| ()), Err(format(FormatError::CertChain)));
 }

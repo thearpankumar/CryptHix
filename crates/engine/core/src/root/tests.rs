@@ -1242,3 +1242,69 @@ fn a_root_cannot_be_mixed_with_parts_of_another_root_of_another_time() {
         );
     }
 }
+
+// ---- Pinned bytes ----
+
+/// One root, built by hand: the 20-byte preamble, the envelope `[body, signer, signature]`, the
+/// body's thirteen keys in deterministic order, a sealed part of 100 bytes of 0xAB (the seal
+/// itself is the CX-AEAD's, which TV-15 pins), signed by the Ed25519 key of seed `[8; 32]`.
+/// These bytes, the key ID, the signature and the chain hash were computed by a short Python
+/// program written from RFC 8032, the BLAKE3 specification and format spec 5.1, 5.2, 7.1, 13 and
+/// 14.1, without this code.
+const PINNED_ROOT: &str = concat!(
+    "894348580d0a1a0a00000001090100000000019c83590134ad20500101010101",
+    "0101010101010101010101210122f623002400250126a3200021002200278202",
+    "58200c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    "0c0c285820050505050505050505050505050505050505050505050505050505",
+    "0505050505298206582007070707070707070707070707070707070707070707",
+    "070707070707070707072a825008080808080808080808080808080808582009",
+    "090909090909090909090909090909090909090909090909090909090909092b",
+    "1a6553f1002c5864abababababababababababababababababababababababab",
+    "abababababababababababababababababababababababababababababababab",
+    "abababababababababababababababababababababababababababababababab",
+    "abababababababababababab58207961e7b42041740d700391cc13f4cfd646aa",
+    "7a0e4fd3ae2fdeadbd4f237da8305840b30f02c55d15a2651215d1f27d84a961",
+    "3dc275013e92d562880e2e8290f0b80c2bb9ded1e73546b9448f70dd6d6d1ea3",
+    "d27f6fde11d44b4c87ad113dbb240e04",
+);
+const PINNED_KEY_ID: &str = "7961e7b42041740d700391cc13f4cfd646aa7a0e4fd3ae2fdeadbd4f237da830";
+const PINNED_SIGNATURE: &str = "b30f02c55d15a2651215d1f27d84a9613dc275013e92d562880e2e8290f0b80c2bb9ded1e73546b9448f70dd6d6d1ea3d27f6fde11d44b4c87ad113dbb240e04";
+const PINNED_ROOT_HASH: &str = "d9bf80d3c1c3b9345822bb8b5a94dd3cd71e37f4463e561315b0e361dc5bdbdf";
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+        .collect()
+}
+
+#[test]
+fn a_root_built_by_hand_has_the_bytes_this_code_writes_and_verifies() {
+    let fx = Fixture::new();
+    let pinned = unhex(PINNED_ROOT);
+    // The code writes the same bytes: the CBOR encoder, the signature input and the signer.
+    let template = first(&fx);
+    let rebuilt = Fixture::forge(&template, |f| f.fields.sealed = vec![0xAB; 100]);
+    assert_eq!(rebuilt, pinned);
+    assert_eq!(
+        fx.signer.verifying_key().key_id().as_bytes().as_slice(),
+        unhex(PINNED_KEY_ID)
+    );
+    assert!(
+        pinned
+            .windows(64)
+            .any(|window| window == unhex(PINNED_SIGNATURE))
+    );
+    // The code reads them: steps 1 to 5 pass, the chain hash is the independent one, and the
+    // sealed part, which is not a real seal, does not open.
+    let verified = fx.verify(&pinned, &NOTHING).expect("verifies");
+    assert_eq!(
+        verified.root_hash().as_bytes().as_slice(),
+        unhex(PINNED_ROOT_HASH)
+    );
+    assert_eq!(verified.chain(), Chain::Start);
+    assert_eq!(
+        code(&fx.open(&pinned, &NOTHING)),
+        fail(FormatError::Decrypt)
+    );
+}

@@ -22,7 +22,7 @@ zstd-safe = { version = "8.2.0", default-features = false }
 # and `meta_blob_aad`, `MetaKind::from_code`, `ChunkRef::from_parts` and the
 # `scaled_for_fuzzing` chunkers, `PackKeys::header_key`, `shard_header_key` and
 # `shard_nonce_key`, `ManifestKeys::seal_key`, `VerifiedPack::assume_verified` and
-# `tree::node_count`), for the
+# `tree::node_count`, `RootContent::to_padded_plaintext` and `from_padded_plaintext`), for the
 # TV-07 runner and the fuzz targets (FS-55, FS-94).
 # Release builds must never enable it; `cargo xtask check-features` fails if anything in the
 # main workspace does. It must not enable `crypthix-crypto/vectors` either.

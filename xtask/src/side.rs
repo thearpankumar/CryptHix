@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 23] = [
+const FUZZ_TARGETS: [FuzzTarget; 24] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -151,6 +151,13 @@ const FUZZ_TARGETS: [FuzzTarget; 23] = [
         name: "table_load",
         dictionary: None,
         max_len: 256,
+    },
+    FuzzTarget {
+        name: "root_open",
+        dictionary: None,
+        // A root file is about 1.4 KiB with a sealed part of a few hundred bytes, and two bytes
+        // more for the mode and the state.
+        max_len: 4096,
     },
 ];
 

@@ -16,6 +16,7 @@ mod json;
 mod labels;
 mod padme;
 mod pre;
+mod root_seeds;
 mod seed;
 mod test_case;
 mod tv02;

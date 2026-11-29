@@ -226,6 +226,30 @@ impl RootContent {
     }
 }
 
+/// The padded plaintext of the sealed part, for the fuzz targets and the TV-15 runner, which
+/// seal and open it with their own keys. Only with the test-only `vectors` feature.
+#[cfg(feature = "vectors")]
+impl RootContent {
+    /// The padded plaintext, after checking that a reader accepts it.
+    ///
+    /// # Errors
+    ///
+    /// The [`FormatError`] a reader would give for the same content.
+    pub fn to_padded_plaintext(&self, features: Features) -> Result<Vec<u8>, FormatError> {
+        self.to_plaintext(features)
+    }
+
+    /// Reads a padded plaintext as an opened root does (padding, then schema).
+    ///
+    /// # Errors
+    ///
+    /// `NonCanonical`, `Limit`, `Truncated` for the CBOR; `Padding`; then `Schema`, `ZeroValue`,
+    /// `UnknownCritical` for the map.
+    pub fn from_padded_plaintext(plain: &[u8], features: Features) -> Result<Self, FormatError> {
+        Self::from_plaintext(plain, features)
+    }
+}
+
 impl EpochState {
     const fn code(self) -> u64 {
         match self {

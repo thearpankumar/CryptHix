@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 22] = [
+const MIN_SEEDS: [(&str, usize); 23] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -57,6 +57,9 @@ const MIN_SEEDS: [(&str, usize); 22] = [
     ("tree_read", 8),
     // Eight edits of a pack table and a location tree: references, records and shards.
     ("table_load", 8),
+    // The signed vault root: whole files, clear bodies with one rule broken each and sealed
+    // plaintexts (the seeds of the generator's `root_seeds`).
+    ("root_open", 85),
 ];
 
 #[test]
@@ -392,6 +395,64 @@ fn manifest_open_on_inputs_that_open() {
     };
     let body = manifest.encode().expect("encodes");
     base_and_flips("manifest", &body, 0..body.len() * 8, manifest_open_accepts);
+}
+
+#[test]
+fn root_open_on_inputs_that_open() {
+    use crypthix_fuzz_harness::root_open_accepts;
+
+    let seeds = seeds();
+    let find = |name: &str| {
+        seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"))
+            .bytes
+            .clone()
+    };
+    // The roots that open, in each mode and against each state they follow.
+    for name in [
+        "root-file-one",
+        "root-file-two-direct",
+        "root-file-two-unanchored",
+        "root-file-four-gap",
+        "root-body-one",
+        "root-body-two-direct",
+        "root-body-unknown-4096",
+        "root-body-grease-key",
+        "root-body-expires-at",
+        "root-body-ro-compat-bit",
+        "root-plain-valid",
+        "root-plain-no-gc",
+        "root-plain-unknown-keys",
+        "root-plain-grease",
+        "root-plain-counter-anchors",
+    ] {
+        assert!(root_open_accepts(&find(name)), "{name} opens");
+    }
+    // And the ones that must not: older, forked, damaged.
+    for name in [
+        "root-file-one-rollback",
+        "root-file-one-rollback-below-two",
+        "root-file-two-fork",
+        "root-file-hand-built",
+        "root-file-flipped-signature",
+        "root-body-seq-zero",
+        "root-body-unknown-critical",
+        "root-plain-log-head-without-bit",
+        "root-plain-one-pad-byte-too-many",
+        "root-plain-no-active-epoch",
+    ] {
+        assert!(!root_open_accepts(&find(name)), "{name} is refused");
+    }
+    // Every bit of a signed root: none of its changes opens.
+    let file = find("root-file-one");
+    // The first two bytes are the mode and the state; flipping those picks another input.
+    for bit in (16..file.len() * 8).step_by(13) {
+        let mut changed = file.clone();
+        changed[bit / 8] ^= 1 << (bit % 8);
+        assert!(!root_open_accepts(&changed), "bit {bit}");
+    }
 }
 
 #[test]

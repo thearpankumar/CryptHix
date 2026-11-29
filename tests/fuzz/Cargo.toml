@@ -178,3 +178,10 @@ path = "fuzz_targets/table_load.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "root_open"
+path = "fuzz_targets/root_open.rs"
+test = false
+doc = false
+bench = false
