@@ -19,6 +19,8 @@ mod pack_record;
 pub(crate) mod test_support;
 
 pub use blob_ref::BlobRef;
+#[cfg(test)]
+pub(crate) use epoch_keys::tests as epoch_keys_tests;
 pub use epoch_keys::{EpochKeyring, EpochKeys};
 pub use key_entry::KeyEntry;
 pub use located_ref::LocatedRef;

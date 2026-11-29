@@ -95,3 +95,4 @@ pub mod shard;
 pub mod table;
 #[cfg(test)]
 mod test_data;
+pub mod tree;

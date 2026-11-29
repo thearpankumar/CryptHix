@@ -1,0 +1,670 @@
+//! Reading a tree.
+
+use std::marker::PhantomData;
+use std::vec;
+
+use crypthix_types::format_error::FormatError;
+
+use crate::blob::open_meta_blob;
+use crate::error::ReadError;
+use crate::table::EpochKeyring;
+use crate::tree::node::{Body, Child, Node};
+use crate::tree::{MAX_DEPTH, MAX_FANOUT, NodeSource, TreeEntry, TreeRef, TreeRoot};
+
+/// Reads a tree through a source of sealed nodes, checking every node it reads (FS-72).
+///
+/// A node is checked before it is trusted, in this order: its epoch's key is held
+/// (`MissingKey`, before the source is asked), the sealed bytes against `blob_hash`
+/// (`Binding`, before anything is decrypted), the seal (`Decrypt`), then the node itself
+/// ([`Node::decode`]: level, width, key order, child counts) and its place in the tree: its
+/// leaf count equals the one its parent declares, its first key equals the parent's first key
+/// for it, and no key reaches the next sibling's first key (`Merkle`). A lookup reads one node
+/// per level; iteration reads every node once. Nothing is cached.
+pub struct TreeReader<'keys, E, R, S> {
+    root: TreeRoot<R>,
+    keys: &'keys EpochKeyring,
+    source: S,
+    fanout: usize,
+    marker: PhantomData<E>,
+}
+
+/// A node being walked.
+struct Frame<E, R> {
+    level: u8,
+    /// The first key of the next sibling, or of the parent's: every key here is below it.
+    hi: Option<Vec<u8>>,
+    items: Items<E, R>,
+}
+
+enum Items<E, R> {
+    Leaf(vec::IntoIter<E>),
+    Inner(Vec<Child<R>>, usize),
+}
+
+/// Entries in key order, each node read and checked as the walk reaches it. It stops after its
+/// first error.
+pub struct TreeIter<'reader, 'keys, E, R, S> {
+    reader: &'reader mut TreeReader<'keys, E, R, S>,
+    stack: Vec<Frame<E, R>>,
+    started: bool,
+    failed: bool,
+}
+
+impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, S> {
+    /// A reader of the tree `root` names. Nothing is read yet.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Limit`] if the root is at a level of 16 or more: the tree would be over
+    /// 16 levels deep (FS-11). It is refused before the source is asked for anything.
+    pub fn new(root: TreeRoot<R>, keys: &'keys EpochKeyring, source: S) -> Result<Self, ReadError> {
+        Self::with_fanout(root, keys, source, MAX_FANOUT)
+    }
+
+    /// A reader with a narrower fan-out, for the tests of deep trees.
+    pub(crate) fn with_fanout(
+        root: TreeRoot<R>,
+        keys: &'keys EpochKeyring,
+        source: S,
+        fanout: usize,
+    ) -> Result<Self, ReadError> {
+        if root.level >= MAX_DEPTH {
+            return Err(FormatError::Limit.into());
+        }
+        Ok(Self {
+            root,
+            keys,
+            source,
+            fanout,
+            marker: PhantomData,
+        })
+    }
+
+    /// The entry with `key`, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// The error of the first node that fails a check, as described on [`TreeReader`], or of
+    /// the source.
+    ///
+    /// # Panics
+    ///
+    /// On Linux, in a child forked without `exec` after a key was made.
+    pub fn get(&mut self, key: &[u8]) -> Result<Option<E>, ReadError> {
+        let mut level = self.root.level;
+        let root = self.root.reference.clone();
+        let mut node = self.load(&root, level, None, None, self.root.count)?;
+        let mut hi: Option<Vec<u8>> = None;
+        loop {
+            match node.body {
+                Body::Leaf(mut entries) => {
+                    let found = entries.binary_search_by(|entry| entry.key().as_slice().cmp(key));
+                    return Ok(found.ok().map(|index| entries.swap_remove(index)));
+                }
+                Body::Inner(children) => {
+                    let after = children.partition_point(|child| child.first_key.as_slice() <= key);
+                    let Some(index) = after.checked_sub(1) else {
+                        return Ok(None);
+                    };
+                    let child = &children[index];
+                    let next_hi = children
+                        .get(index + 1)
+                        .map(|next| next.first_key.clone())
+                        .or(hi);
+                    level -= 1;
+                    node = self.load(
+                        &child.reference,
+                        level,
+                        Some(&child.first_key),
+                        next_hi.as_deref(),
+                        child.count,
+                    )?;
+                    hi = next_hi;
+                }
+            }
+        }
+    }
+
+    /// Every entry in key order.
+    pub fn iter(&mut self) -> TreeIter<'_, 'keys, E, R, S> {
+        TreeIter {
+            reader: self,
+            stack: Vec::new(),
+            started: false,
+            failed: false,
+        }
+    }
+
+    /// The number of entries the root commits to.
+    pub const fn len(&self) -> u64 {
+        self.root.count
+    }
+
+    /// Whether the tree has no entries.
+    pub const fn is_empty(&self) -> bool {
+        self.root.count == 0
+    }
+
+    /// Fetches, checks and decodes one node, which must be at `level`, hold `count` entries,
+    /// start at `first` (if given) and hold only keys below `hi` (if given).
+    fn load(
+        &mut self,
+        reference: &R,
+        level: u8,
+        first: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        count: u64,
+    ) -> Result<Node<E, R>, ReadError> {
+        let blob = *reference.blob();
+        let epoch = blob.epoch.ok_or(FormatError::Schema)?;
+        let keys = self.keys;
+        let key = keys.get(epoch)?.meta_key(E::KIND)?;
+        let sealed = self.source.sealed(reference)?;
+        if !blob.matches(&sealed) {
+            return Err(FormatError::Binding.into());
+        }
+        let plaintext = open_meta_blob(key, &blob.blob_id, &sealed)?;
+        let node = Node::<E, R>::decode(plaintext.as_slice(), level, self.fanout)?;
+        let first_ok = first.is_none_or(|first| node.first_key().as_deref() == Some(first));
+        let last_ok = match (hi, node.last_key()) {
+            (Some(hi), Some(last)) => last.as_slice() < hi,
+            _ => true,
+        };
+        if node.count != count || !first_ok || !last_ok {
+            return Err(FormatError::Merkle.into());
+        }
+        Ok(node)
+    }
+}
+
+impl<E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeIter<'_, '_, E, R, S> {
+    fn frame(node: Node<E, R>, level: u8, hi: Option<Vec<u8>>) -> Frame<E, R> {
+        let items = match node.body {
+            Body::Leaf(entries) => Items::Leaf(entries.into_iter()),
+            Body::Inner(children) => Items::Inner(children, 0),
+        };
+        Frame { level, hi, items }
+    }
+
+    fn step(&mut self) -> Result<Option<E>, ReadError> {
+        if !self.started {
+            self.started = true;
+            let root = self.reader.root.reference.clone();
+            let (level, count) = (self.reader.root.level, self.reader.root.count);
+            let node = self.reader.load(&root, level, None, None, count)?;
+            self.stack.push(Self::frame(node, level, None));
+        }
+        while let Some(frame) = self.stack.last_mut() {
+            match &mut frame.items {
+                Items::Leaf(entries) => match entries.next() {
+                    Some(entry) => return Ok(Some(entry)),
+                    None => {
+                        self.stack.pop();
+                    }
+                },
+                Items::Inner(children, next) => {
+                    let Some(child) = children.get(*next) else {
+                        self.stack.pop();
+                        continue;
+                    };
+                    let hi = children
+                        .get(*next + 1)
+                        .map(|sibling| sibling.first_key.clone())
+                        .or_else(|| frame.hi.clone());
+                    let (reference, first, count) = (
+                        child.reference.clone(),
+                        child.first_key.clone(),
+                        child.count,
+                    );
+                    *next += 1;
+                    let level = frame.level - 1;
+                    let node =
+                        self.reader
+                            .load(&reference, level, Some(&first), hi.as_deref(), count)?;
+                    self.stack.push(Self::frame(node, level, hi));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<E: TreeEntry, R: TreeRef, S: NodeSource<R>> Iterator for TreeIter<'_, '_, E, R, S> {
+    type Item = Result<E, ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        match self.step() {
+            Ok(entry) => entry.map(Ok),
+            Err(error) => {
+                self.failed = true;
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crypthix_types::format_error::FormatError;
+
+    use super::*;
+    use crate::table::BlobRef;
+    use crate::table::test_support::{blob_ref, epoch};
+    use crate::tree::test_support::{
+        ChildSpec, Item, Store, build, inner_cbor, item, key_bytes, leaf_cbor, ring,
+    };
+
+    const MERKLE: ReadError = ReadError::Format(FormatError::Merkle);
+
+    type Fetch<'a> = Box<dyn FnMut(&BlobRef) -> Result<Vec<u8>, ReadError> + 'a>;
+
+    fn reader<'a>(
+        store: &'a Store,
+        root: TreeRoot<BlobRef>,
+        keys: &'a EpochKeyring,
+    ) -> Result<TreeReader<'a, Item, BlobRef, Fetch<'a>>, ReadError> {
+        TreeReader::new(root, keys, Box::new(store.source()))
+    }
+
+    fn all(
+        reader: &mut TreeReader<'_, Item, BlobRef, impl NodeSource<BlobRef>>,
+    ) -> Result<Vec<u32>, ReadError> {
+        reader
+            .iter()
+            .map(|entry| entry.map(|item| item.key))
+            .collect()
+    }
+
+    /// Seals a leaf of `keys` and returns its reference and first key.
+    fn leaf(store: &Store, keys: &[u32]) -> ChildSpec {
+        (
+            key_bytes(keys[0]),
+            store.seal(&leaf_cbor(keys)),
+            keys.len() as u64,
+        )
+    }
+
+    fn root_of(store: &Store, level: u64, children: &[ChildSpec]) -> TreeRoot<BlobRef> {
+        let count = children.iter().map(|c| c.2).sum();
+        TreeRoot::new(
+            store.seal(&inner_cbor(level, children)),
+            u8::try_from(level).expect("small"),
+            count,
+        )
+    }
+
+    #[test]
+    fn a_tree_reads_like_the_sorted_map_it_was_built_from() {
+        let keys = ring();
+        for n in [0u32, 1, 2, 100, 4096, 4097, 9000] {
+            let store = Store::default();
+            let root = build(&store, (0..n).map(|i| i * 2 + 1));
+            let mut tree = reader(&store, root, &keys).expect("opens");
+            assert_eq!(tree.len(), u64::from(n));
+            assert_eq!(tree.is_empty(), n == 0);
+            let expected: Vec<u32> = (0..n).map(|i| i * 2 + 1).collect();
+            assert_eq!(all(&mut tree), Ok(expected), "{n} entries");
+            for probe in [0, 1, 2, 3, n, 2 * n.max(1) - 1, 2 * n, 2 * n + 1, 2 * n + 2] {
+                let found = tree.get(&key_bytes(probe)).expect("reads");
+                let present = n > 0 && probe % 2 == 1 && probe < 2 * n;
+                assert_eq!(
+                    found,
+                    present.then(|| item(probe)),
+                    "{n} entries, key {probe}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lookup_fetches_one_node_per_level_and_nothing_more() {
+        let keys = ring();
+        let store = Store::default();
+        let root = build(&store, 1..=9000);
+        assert_eq!(root.level, 1);
+        let mut tree = reader(&store, root, &keys).expect("opens");
+        assert_eq!(tree.get(&key_bytes(5000)).expect("reads"), Some(item(5000)));
+        assert_eq!(store.fetches.get(), 2);
+        store.fetches.set(0);
+        assert_eq!(tree.get(&key_bytes(0)).expect("reads"), None);
+        assert!(store.fetches.get() <= 2);
+    }
+
+    #[test]
+    fn the_depth_limit_holds_at_sixteen_levels_and_one_more_is_refused_unread() {
+        let keys = ring();
+        let store = Store::default();
+        let mut child = leaf(&store, &[7]);
+        for level in 1..=15u64 {
+            let root = root_of(&store, level, std::slice::from_ref(&child));
+            child = (key_bytes(7), root.reference, 1);
+            if level == 15 {
+                let mut tree = reader(&store, root, &keys).expect("sixteen levels are allowed");
+                assert_eq!(all(&mut tree), Ok(vec![7]));
+                assert_eq!(tree.get(&key_bytes(7)), Ok(Some(item(7))));
+            }
+        }
+        // A root that claims level 16 is refused before the source is asked for anything.
+        store.fetches.set(0);
+        let too_deep = TreeRoot::new(child.1, 16, 1);
+        assert_eq!(
+            reader(&store, too_deep, &keys).map(|_| ()),
+            Err(ReadError::Format(FormatError::Limit))
+        );
+        assert_eq!(store.fetches.get(), 0);
+    }
+
+    #[test]
+    fn the_root_count_must_equal_what_the_tree_holds() {
+        let keys = ring();
+        let store = Store::default();
+        let root = build(&store, 1..=5);
+        for wrong in [0, 4, 6, u64::MAX] {
+            let bad = TreeRoot::new(root.reference, 0, wrong);
+            let mut tree = reader(&store, bad, &keys).expect("opens");
+            assert_eq!(all(&mut tree), Err(MERKLE), "count {wrong}");
+            assert_eq!(tree.get(&key_bytes(1)), Err(MERKLE));
+        }
+    }
+
+    #[test]
+    fn a_wrong_level_first_key_or_leaf_count_is_merkle() {
+        let keys = ring();
+        let store = Store::default();
+        let left = leaf(&store, &[1, 2]);
+        let right = leaf(&store, &[10, 11, 12]);
+        let good = root_of(&store, 1, &[left.clone(), right.clone()]);
+        assert_eq!(
+            all(&mut reader(&store, good, &keys).expect("opens")),
+            Ok(vec![1, 2, 10, 11, 12])
+        );
+        // The child count is wrong in either direction.
+        for count in [1, 3, 99] {
+            let bad = root_of(&store, 1, &[(left.0.clone(), left.1, count), right.clone()]);
+            assert_eq!(
+                all(&mut reader(&store, bad, &keys).expect("opens")),
+                Err(MERKLE),
+                "{count}"
+            );
+        }
+        // The first key does not match the child's.
+        let bad = root_of(&store, 1, &[(key_bytes(0), left.1, 2), right.clone()]);
+        assert_eq!(
+            all(&mut reader(&store, bad, &keys).expect("opens")),
+            Err(MERKLE)
+        );
+        let bad = root_of(&store, 1, &[left.clone(), (key_bytes(11), right.1, 3)]);
+        assert_eq!(
+            all(&mut reader(&store, bad, &keys).expect("opens")),
+            Err(MERKLE)
+        );
+        // The child is at the wrong level: a leaf where a level 1 node is claimed.
+        let bad = root_of(&store, 2, &[(left.0.clone(), left.1, 2)]);
+        assert_eq!(
+            all(&mut reader(&store, bad, &keys).expect("opens")),
+            Err(MERKLE)
+        );
+        let one_up = root_of(&store, 2, &[(left.0.clone(), good_inner(&store, &left), 2)]);
+        assert_eq!(
+            all(&mut reader(&store, one_up, &keys).expect("opens")),
+            Ok(vec![1, 2])
+        );
+    }
+
+    fn good_inner(store: &Store, child: &ChildSpec) -> BlobRef {
+        root_of(store, 1, std::slice::from_ref(child)).reference
+    }
+
+    #[test]
+    fn a_child_may_not_hold_keys_outside_its_range() {
+        let keys = ring();
+        let store = Store::default();
+        // The left child holds a key that belongs to the right one.
+        let left = leaf(&store, &[1, 2, 10]);
+        let right = leaf(&store, &[10, 11]);
+        let bad = root_of(&store, 1, &[left, right]);
+        assert_eq!(
+            all(&mut reader(&store, bad, &keys).expect("opens")),
+            Err(MERKLE)
+        );
+        // The same leaf under two parents repeats its keys.
+        let shared = leaf(&store, &[1, 2]);
+        let again = (key_bytes(5), shared.1, 2);
+        let bad = root_of(&store, 1, &[shared, again]);
+        assert_eq!(
+            all(&mut reader(&store, bad, &keys).expect("opens")),
+            Err(MERKLE)
+        );
+    }
+
+    #[test]
+    fn a_loop_ends_at_the_level_check() {
+        let keys = ring();
+        let store = Store::default();
+        let child = leaf(&store, &[1]);
+        let inner = root_of(&store, 1, &[child]);
+        // A level 1 node that lists itself as its child.
+        let looped = root_of(&store, 1, &[(key_bytes(1), inner.reference, 1)]);
+        store.fetches.set(0);
+        let mut tree = reader(&store, looped, &keys).expect("opens");
+        assert_eq!(all(&mut tree), Err(MERKLE));
+        assert!(store.fetches.get() <= 2, "{} fetches", store.fetches.get());
+    }
+
+    #[test]
+    fn keys_that_do_not_increase_and_huge_counts_are_merkle_with_bounded_work() {
+        let keys = ring();
+        let store = Store::default();
+        let unsorted = TreeRoot::new(store.seal(&leaf_cbor(&[2, 1])), 0, 2);
+        assert_eq!(
+            all(&mut reader(&store, unsorted, &keys).expect("opens")),
+            Err(MERKLE)
+        );
+        let repeated = TreeRoot::new(store.seal(&leaf_cbor(&[1, 1])), 0, 2);
+        assert_eq!(
+            all(&mut reader(&store, repeated, &keys).expect("opens")),
+            Err(MERKLE)
+        );
+        let child = leaf(&store, &[1]);
+        for count in [0, u64::MAX, 4097] {
+            let huge = TreeRoot::new(
+                store.seal(&inner_cbor(1, &[(child.0.clone(), child.1, count)])),
+                1,
+                count,
+            );
+            store.fetches.set(0);
+            assert_eq!(
+                all(&mut reader(&store, huge, &keys).expect("opens")),
+                Err(MERKLE),
+                "{count}"
+            );
+            assert_eq!(
+                store.fetches.get(),
+                1,
+                "refused at the node, before its child is read"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hash_is_checked_before_anything_is_decrypted() {
+        let keys = ring();
+        let store = Store::default();
+        let root = build(&store, 1..=3);
+        store.tamper(&root.reference, |bytes| bytes[30] ^= 1);
+        let mut tree = reader(&store, root.clone(), &keys).expect("opens");
+        assert_eq!(
+            tree.get(&key_bytes(1)),
+            Err(ReadError::Format(FormatError::Binding))
+        );
+        assert_eq!(all(&mut tree), Err(ReadError::Format(FormatError::Binding)));
+        // A node sealed under another kind's key has the right hash and fails to open.
+        let other = Store::default();
+        let index_key = crate::blob::MetaKey::derive(
+            &crate::table::epoch_keys_tests::kek(5),
+            crate::blob::MetaContext::new(
+                crate::table::epoch_keys_tests::vault(),
+                crate::blob::MetaKind::Index,
+                epoch(2),
+            ),
+        )
+        .expect("derives");
+        let sealed = crate::blob::seal_meta_blob(&index_key, &leaf_cbor(&[1])).expect("seals");
+        let reference = other.put(sealed);
+        let mut tree = reader(&other, TreeRoot::new(reference, 0, 1), &keys).expect("opens");
+        assert_eq!(all(&mut tree), Err(ReadError::Format(FormatError::Decrypt)));
+    }
+
+    #[test]
+    fn a_missing_epoch_or_key_and_a_missing_blob_are_not_stand_ins() {
+        let keys = ring();
+        let store = Store::default();
+        let root = build(&store, 1..=3);
+        let no_epoch = BlobRef {
+            epoch: None,
+            ..root.reference
+        };
+        let mut tree = reader(&store, TreeRoot::new(no_epoch, 0, 3), &keys).expect("opens");
+        assert_eq!(all(&mut tree), Err(ReadError::Format(FormatError::Schema)));
+        store.fetches.set(0);
+        let later = BlobRef {
+            epoch: Some(epoch(9)),
+            ..root.reference
+        };
+        let mut tree = reader(&store, TreeRoot::new(later, 0, 3), &keys).expect("opens");
+        assert_eq!(
+            all(&mut tree),
+            Err(ReadError::Format(FormatError::MissingKey))
+        );
+        assert_eq!(
+            store.fetches.get(),
+            0,
+            "no fetch for an epoch nobody can open"
+        );
+        let absent = TreeRoot::new(blob_ref(77), 0, 1);
+        let mut tree = reader(&store, absent, &keys).expect("opens");
+        assert_eq!(all(&mut tree), Err(ReadError::NotFound));
+    }
+
+    #[test]
+    fn iteration_stops_after_its_first_error() {
+        let keys = ring();
+        let store = Store::default();
+        let left = leaf(&store, &[1, 2]);
+        let bad = (key_bytes(10), blob_ref(5), 1);
+        let root = root_of(&store, 1, &[left, bad]);
+        let mut tree = reader(&store, root, &keys).expect("opens");
+        let mut walk = tree.iter();
+        assert_eq!(walk.next(), Some(Ok(item(1))));
+        assert_eq!(walk.next(), Some(Ok(item(2))));
+        assert_eq!(walk.next(), Some(Err(ReadError::NotFound)));
+        assert_eq!(walk.next(), None);
+    }
+
+    #[test]
+    fn a_narrow_deep_tree_matches_the_model() {
+        let keys = ring();
+        let model: BTreeMap<u32, Item> = (0..300).map(|i| (i * 7, item(i * 7))).collect();
+        let mut blobs = Vec::new();
+        let mut writer = crate::tree::TreeWriter::with_fanout(
+            |level: u8, bytes: &[u8]| {
+                let sealed =
+                    crate::blob::seal_meta_blob(&crate::tree::test_support::node_key(), bytes)?;
+                let reference =
+                    BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(2)));
+                blobs.push(sealed);
+                let _ = level;
+                Ok(reference)
+            },
+            3,
+        );
+        for entry in model.values() {
+            writer.push(*entry).expect("pushes");
+        }
+        let root = writer.finish().expect("finishes");
+        assert!(root.level >= 5);
+        let store = Store::default();
+        for blob in blobs {
+            store.put(blob);
+        }
+        let mut tree = TreeReader::with_fanout(root, &keys, store.source(), 3).expect("opens");
+        let walked: Vec<Item> = tree.iter().collect::<Result<_, _>>().expect("reads");
+        assert_eq!(walked, model.values().copied().collect::<Vec<_>>());
+        for probe in 0..2200u32 {
+            assert_eq!(
+                tree.get(&key_bytes(probe)).expect("reads"),
+                model.get(&probe).copied()
+            );
+        }
+    }
+
+    mod model {
+        use std::collections::BTreeSet;
+
+        use proptest::collection::btree_set;
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            /// A tree of any narrow fan-out reads like the sorted set it was built from:
+            /// iteration gives it in order, a lookup finds exactly its members, the root count
+            /// is its size, and a lookup never reads more nodes than the tree has levels.
+            #[test]
+            fn a_tree_is_a_sorted_map(
+                keys in btree_set(0u32..2000, 0..200),
+                fanout in prop_oneof![Just(2usize), Just(3), Just(5), Just(16)],
+                probes in proptest::collection::vec(0u32..2100, 0..20),
+            ) {
+                let ring = ring();
+                let mut blobs = Vec::new();
+                let mut writer = crate::tree::TreeWriter::with_fanout(
+                    |_: u8, bytes: &[u8]| {
+                        let key = crate::tree::test_support::node_key();
+                        let sealed = crate::blob::seal_meta_blob(&key, bytes)?;
+                        let reference =
+                            BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(2)));
+                        blobs.push(sealed);
+                        Ok(reference)
+                    },
+                    fanout,
+                );
+                for key in &keys {
+                    writer.push(item(*key)).expect("pushes");
+                }
+                let root = writer.finish().expect("finishes");
+                prop_assert_eq!(root.count, keys.len() as u64);
+                let levels = u64::from(root.level) + 1;
+                let store = Store::default();
+                for blob in blobs {
+                    store.put(blob);
+                }
+                let mut tree = TreeReader::<Item, _, _>::with_fanout(
+                    root,
+                    &ring,
+                    store.source(),
+                    fanout,
+                )
+                .expect("opens");
+                let walked: Vec<u32> = tree
+                    .iter()
+                    .map(|entry| entry.expect("reads").key)
+                    .collect();
+                let expected: Vec<u32> = keys.iter().copied().collect();
+                prop_assert_eq!(walked, expected);
+                let members: BTreeSet<u32> = keys.clone();
+                for probe in probes {
+                    store.fetches.set(0);
+                    let found = tree.get(&key_bytes(probe)).expect("reads");
+                    prop_assert_eq!(found, members.contains(&probe).then(|| item(probe)));
+                    prop_assert!(store.fetches.get() as u64 <= levels);
+                }
+            }
+        }
+    }
+}

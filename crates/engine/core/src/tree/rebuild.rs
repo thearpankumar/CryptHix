@@ -1,0 +1,275 @@
+//! Building a changed tree from an old one.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+use crypthix_types::format_error::FormatError;
+
+use crate::error::{ReadError, WriteError};
+use crate::tree::TreeWriter;
+use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
+
+/// Why a tree could not be rebuilt.
+#[non_exhaustive]
+#[must_use]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RebuildError {
+    /// The old tree did not read.
+    Read(ReadError),
+    /// The new tree could not be written.
+    Write(WriteError),
+}
+
+impl fmt::Display for RebuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RebuildError::Read(_) => "the old tree did not read",
+            RebuildError::Write(_) => "the new tree could not be written",
+        })
+    }
+}
+
+impl Error for RebuildError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            RebuildError::Read(error) => Some(error),
+            RebuildError::Write(error) => Some(error),
+        }
+    }
+}
+
+impl From<ReadError> for RebuildError {
+    fn from(error: ReadError) -> Self {
+        RebuildError::Read(error)
+    }
+}
+
+impl From<WriteError> for RebuildError {
+    fn from(error: WriteError) -> Self {
+        RebuildError::Write(error)
+    }
+}
+
+/// Builds the tree of `old` with `changes` applied: `Some(entry)` adds or replaces the entry
+/// under that key, `None` removes it (a key that is not there is ignored).
+///
+/// The old tree is read in order, merged with the changes, and written again through a
+/// [`TreeWriter`], so the result is exactly the tree of the new content: the same entries give
+/// the same nodes, whatever the history (section 10.5). Memory is that of one pass of the
+/// reader and the writer, never the whole tree. The old tree is checked as it is read (FS-72),
+/// so a damaged old tree stops the rebuild with the reader's error. The cost is one pass over
+/// the whole tree; reusing the nodes before the first change is part 7's work.
+///
+/// # Errors
+///
+/// [`RebuildError::Read`] for the first error of the old tree, [`RebuildError::Write`] for an
+/// error of the writer or `place`, or `Schema` if an added entry's key is not the one it is
+/// listed under.
+pub fn rebuild<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    place: P,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+{
+    if changes
+        .iter()
+        .any(|(key, change)| change.as_ref().is_some_and(|entry| entry.key() != *key))
+    {
+        return Err(WriteError::Format(FormatError::Schema).into());
+    }
+    let mut writer = TreeWriter::new(place);
+    let mut changes = changes.into_iter().peekable();
+    for entry in old.iter() {
+        let entry = entry?;
+        let key = entry.key();
+        while let Some((_, change)) = changes.next_if(|(changed, _)| *changed < key) {
+            if let Some(added) = change {
+                writer.push(added)?;
+            }
+        }
+        match changes.next_if(|(changed, _)| *changed == key) {
+            Some((_, Some(replacement))) => writer.push(replacement)?,
+            Some((_, None)) => {}
+            None => writer.push(entry)?,
+        }
+    }
+    for (_, change) in changes {
+        if let Some(added) = change {
+            writer.push(added)?;
+        }
+    }
+    Ok(writer.finish()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crypthix_types::format_error::FormatError;
+
+    use super::*;
+    use crate::blob::seal_meta_blob;
+    use crate::table::BlobRef;
+    use crate::table::test_support::epoch;
+    use crate::tree::test_support::{Item, Store, item, key_bytes, node_key, ring};
+    use crate::tree::{TreeWriter, write_sealed_tree};
+
+    type Placed = Vec<(u8, Vec<u8>)>;
+    type Rebuilt = (Placed, TreeRoot<BlobRef>, BTreeMap<u32, Item>);
+
+    /// The nodes (as CBOR, with references that depend on placement order only) of a tree.
+    fn nodes_of(entries: &BTreeMap<u32, Item>) -> (Placed, TreeRoot<BlobRef>) {
+        let mut placed: Placed = Vec::new();
+        let mut writer = TreeWriter::new(|level: u8, bytes: &[u8]| {
+            placed.push((level, bytes.to_vec()));
+            Ok(fake_ref(placed.len()))
+        });
+        for entry in entries.values() {
+            writer.push(*entry).expect("pushes");
+        }
+        let root = writer.finish().expect("finishes");
+        (placed, root)
+    }
+
+    fn fake_ref(n: usize) -> BlobRef {
+        let mut id = [1u8; 32];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        BlobRef::new(
+            crypthix_types::id::BlobId::try_from_bytes(id).expect("non-zero"),
+            crate::table::test_support::hash(1),
+            Some(epoch(2)),
+        )
+    }
+
+    /// Rebuilds the sealed tree of `old` with `changes`, and returns the new nodes the way
+    /// `nodes_of` shows them (the CBOR is what is compared).
+    fn changed(
+        old: &BTreeMap<u32, Item>,
+        changes: &BTreeMap<u32, Option<Item>>,
+    ) -> Result<Rebuilt, RebuildError> {
+        let keys = ring();
+        let store = Store::default();
+        let (blobs, root) =
+            write_sealed_tree(old.values().copied(), &node_key()).expect("builds the old tree");
+        for blob in blobs {
+            store.put(blob);
+        }
+        let mut reader = TreeReader::new(root, &keys, store.source()).expect("opens");
+        let mut placed: Placed = Vec::new();
+        let by_key: BTreeMap<Vec<u8>, Option<Item>> = changes
+            .iter()
+            .map(|(key, change)| (key_bytes(*key), *change))
+            .collect();
+        let new_root = rebuild(&mut reader, by_key, |level: u8, bytes: &[u8]| {
+            placed.push((level, bytes.to_vec()));
+            Ok(fake_ref(placed.len()))
+        })?;
+        let mut model = old.clone();
+        for (key, change) in changes {
+            match change {
+                Some(entry) => model.insert(*key, *entry),
+                None => model.remove(key),
+            };
+        }
+        Ok((placed, new_root, model))
+    }
+
+    fn map_of(keys: impl IntoIterator<Item = u32>) -> BTreeMap<u32, Item> {
+        keys.into_iter().map(|key| (key, item(key))).collect()
+    }
+
+    #[test]
+    fn a_changed_tree_has_the_bytes_of_a_tree_built_from_the_new_content() {
+        let old = map_of((0..9000).map(|i| i * 2));
+        let mut changes = BTreeMap::new();
+        changes.insert(0, None);
+        changes.insert(1, Some(item(1)));
+        changes.insert(
+            4000,
+            Some(Item {
+                key: 4000,
+                value: 250,
+            }),
+        );
+        changes.insert(4001, None);
+        changes.insert(17_998, None);
+        changes.insert(99_999, Some(item(99_999)));
+        let (placed, root, model) = changed(&old, &changes).expect("rebuilds");
+        let (fresh, fresh_root) = nodes_of(&model);
+        assert_eq!(placed, fresh);
+        assert_eq!(root, fresh_root);
+        assert_eq!(model.len() as u64, root.count);
+    }
+
+    #[test]
+    fn no_changes_and_every_entry_removed() {
+        let old = map_of(1..=50);
+        let (placed, root, model) = changed(&old, &BTreeMap::new()).expect("rebuilds");
+        assert_eq!(placed, nodes_of(&old).0);
+        assert_eq!((root.count, model.len()), (50, 50));
+        let removed: BTreeMap<u32, Option<Item>> = (1..=50).map(|k| (k, None)).collect();
+        let (placed, root, _) = changed(&old, &removed).expect("rebuilds");
+        assert_eq!((placed.len(), root.count, root.level), (1, 0, 0));
+        let from_empty = map_of([]);
+        let added: BTreeMap<u32, Option<Item>> = (1..=5).map(|k| (k, Some(item(k)))).collect();
+        let (_, root, _) = changed(&from_empty, &added).expect("rebuilds");
+        assert_eq!(root.count, 5);
+    }
+
+    #[test]
+    fn an_entry_under_another_key_is_refused() {
+        let old = map_of(1..=3);
+        let mut changes = BTreeMap::new();
+        changes.insert(2, Some(item(9)));
+        assert_eq!(
+            changed(&old, &changes).map(|_| ()),
+            Err(RebuildError::Write(WriteError::Format(FormatError::Schema)))
+        );
+    }
+
+    #[test]
+    fn a_bad_old_tree_stops_the_rebuild_with_the_reader_error() {
+        let keys = ring();
+        let store = Store::default();
+        let (blobs, root) = write_sealed_tree((1..=20).map(item), &node_key()).expect("builds");
+        let reference = root.reference;
+        for blob in blobs {
+            store.put(blob);
+        }
+        store.tamper(&reference, |bytes| bytes[40] ^= 1);
+        let mut reader = TreeReader::<Item, _, _>::new(root, &keys, store.source()).expect("opens");
+        let result = rebuild(&mut reader, BTreeMap::new(), |_: u8, bytes: &[u8]| {
+            let sealed = seal_meta_blob(&node_key(), bytes)?;
+            Ok(BlobRef::to_sealed(
+                *sealed.blob_id(),
+                sealed.sealed(),
+                Some(epoch(2)),
+            ))
+        });
+        assert_eq!(
+            result.map(|_| ()),
+            Err(RebuildError::Read(ReadError::Format(FormatError::Binding)))
+        );
+    }
+
+    #[test]
+    fn the_error_names_its_cause() {
+        let read = RebuildError::from(ReadError::NotFound);
+        let write = RebuildError::from(WriteError::Sequence);
+        assert_ne!(read.to_string(), write.to_string());
+        assert_eq!(
+            read.source().map(ToString::to_string),
+            Some(ReadError::NotFound.to_string())
+        );
+        assert_eq!(
+            write.source().map(ToString::to_string),
+            Some(WriteError::Sequence.to_string())
+        );
+    }
+}

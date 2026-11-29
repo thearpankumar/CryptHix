@@ -1,0 +1,434 @@
+//! One node of a tree: its CBOR form and every check a reader makes on it.
+
+use crypthix_types::cbor::{Document, Encoder, Limits};
+use crypthix_types::format_error::FormatError;
+
+use crate::tree::{TreeEntry, TreeRef};
+
+/// A child entry of an inner node: `{-1 first key, -2 reference, -3 leaf count}`.
+#[derive(Clone, Debug)]
+pub(crate) struct Child<R> {
+    /// The first key of the child node.
+    pub(crate) first_key: Vec<u8>,
+    /// The child node.
+    pub(crate) reference: R,
+    /// The number of entries below it.
+    pub(crate) count: u64,
+}
+
+/// What a node holds.
+#[derive(Debug)]
+pub(crate) enum Body<E, R> {
+    /// Entries, at level 0.
+    Leaf(Vec<E>),
+    /// Children, at any other level.
+    Inner(Vec<Child<R>>),
+}
+
+/// A node that passed every check that needs no other node.
+#[derive(Debug)]
+pub(crate) struct Node<E, R> {
+    pub(crate) body: Body<E, R>,
+    /// The entries below it.
+    pub(crate) count: u64,
+}
+
+/// The most entries a node at `level` can hold below it: `fanout^(level + 1)`, or `u64::MAX`
+/// where that overflows.
+pub(crate) fn capacity(fanout: usize, level: u8) -> u64 {
+    let fanout = u64::try_from(fanout).unwrap_or(u64::MAX);
+    (0..=level)
+        .try_fold(1u64, |total, _| total.checked_mul(fanout))
+        .unwrap_or(u64::MAX)
+}
+
+/// The CBOR of a leaf node.
+pub(crate) fn encode_leaf<E: TreeEntry>(entries: &[E]) -> Result<Vec<u8>, FormatError> {
+    encode_node(0, |e| {
+        for entry in entries {
+            entry.write(e)?;
+        }
+        Ok(())
+    })
+}
+
+/// The CBOR of an inner node.
+pub(crate) fn encode_inner<R: TreeRef>(
+    level: u8,
+    children: &[Child<R>],
+) -> Result<Vec<u8>, FormatError> {
+    encode_node(level, |e| {
+        for child in children {
+            e.map(|map| {
+                map.entry(-1, |e| {
+                    e.bytes(&child.first_key);
+                    Ok(())
+                })?;
+                map.entry(-2, |e| child.reference.write(e))?;
+                map.entry(-3, |e| {
+                    e.uint(child.count);
+                    Ok(())
+                })
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// `{-1 level, -2 [items]}`.
+fn encode_node(
+    level: u8,
+    items: impl FnOnce(&mut Encoder) -> Result<(), FormatError>,
+) -> Result<Vec<u8>, FormatError> {
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(u64::from(level));
+            Ok(())
+        })?;
+        map.entry(-2, |e| e.array(items))
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
+impl<E: TreeEntry, R: TreeRef> Node<E, R> {
+    /// Reads a node that must be at `level`, with at most `fanout` entries. The checks run in
+    /// this order and the first failure is the error (FS-93): the CBOR and the schema of
+    /// `{-1 level, -2 items}`, the level (`Merkle`), the width before any item is read
+    /// (`Limit`), then each item in turn and the order of keys (`Merkle`), the child counts
+    /// (`Merkle`).
+    ///
+    /// # Errors
+    ///
+    /// The [`FormatError`] of the first failing check above.
+    pub(crate) fn decode(bytes: &[u8], level: u8, fanout: usize) -> Result<Self, FormatError> {
+        let document = Document::parse(bytes, &Limits::FORMAT_0)?;
+        let mut map = document.root().map()?;
+        let declared = map.required(-1)?.uint()?;
+        let items = map.required(-2)?.array()?;
+        map.finish()?;
+        if declared != u64::from(level) {
+            return Err(FormatError::Merkle);
+        }
+        // The width comes from the array's head: nothing is read or allocated for a node that
+        // is too wide.
+        if items.len() > fanout {
+            return Err(FormatError::Limit);
+        }
+        if level == 0 {
+            let mut entries: Vec<E> = Vec::with_capacity(items.len());
+            let mut previous: Option<Vec<u8>> = None;
+            for item in items {
+                let entry = E::read(item?)?;
+                let key = entry.key();
+                if previous.as_ref().is_some_and(|last| *last >= key) {
+                    return Err(FormatError::Merkle);
+                }
+                previous = Some(key);
+                entries.push(entry);
+            }
+            let count = entries.len() as u64;
+            return Ok(Self {
+                body: Body::Leaf(entries),
+                count,
+            });
+        }
+        let most = capacity(fanout, level - 1);
+        let mut children: Vec<Child<R>> = Vec::with_capacity(items.len());
+        let mut total = 0u64;
+        for item in items {
+            let mut fields = item?.map()?;
+            let first_key = fields.required(-1)?.bytes()?.to_vec();
+            let reference = R::read(fields.required(-2)?)?;
+            let count = fields.required(-3)?.uint()?;
+            fields.finish()?;
+            let ordered = children
+                .last()
+                .is_none_or(|last| last.first_key < first_key);
+            if !ordered || count == 0 || count > most {
+                return Err(FormatError::Merkle);
+            }
+            total = total.checked_add(count).ok_or(FormatError::Merkle)?;
+            children.push(Child {
+                first_key,
+                reference,
+                count,
+            });
+        }
+        if children.is_empty() {
+            return Err(FormatError::Merkle);
+        }
+        Ok(Self {
+            body: Body::Inner(children),
+            count: total,
+        })
+    }
+
+    /// The first key of the node, or `None` for an empty leaf.
+    pub(crate) fn first_key(&self) -> Option<Vec<u8>> {
+        match &self.body {
+            Body::Leaf(entries) => entries.first().map(TreeEntry::key),
+            Body::Inner(children) => children.first().map(|child| child.first_key.clone()),
+        }
+    }
+
+    /// The last key of a leaf, or the first key of the last child of an inner node: the
+    /// largest key the node shows without reading a child.
+    pub(crate) fn last_key(&self) -> Option<Vec<u8>> {
+        match &self.body {
+            Body::Leaf(entries) => entries.last().map(TreeEntry::key),
+            Body::Inner(children) => children.last().map(|child| child.first_key.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::BlobRef;
+    use crate::table::test_support::{array, blob_ref, bstr, map, uint};
+    use crate::tree::test_support::{ChildSpec, Item, inner_cbor, item, key_bytes, leaf_cbor};
+
+    type N = Node<Item, BlobRef>;
+
+    fn children(n: u32) -> Vec<ChildSpec> {
+        (1..=n)
+            .map(|i| {
+                (
+                    key_bytes(i * 10),
+                    blob_ref(u8::try_from(i).expect("small")),
+                    5,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn capacity_is_fanout_to_the_level_plus_one_and_saturates() {
+        assert_eq!(capacity(4096, 0), 4096);
+        assert_eq!(capacity(4096, 1), 4096 * 4096);
+        assert_eq!(capacity(4096, 4), 1 << 60);
+        assert_eq!(capacity(4096, 5), u64::MAX);
+        assert_eq!(capacity(4096, 15), u64::MAX);
+        assert_eq!(capacity(4, 2), 64);
+    }
+
+    #[test]
+    fn a_leaf_round_trips_and_reports_its_keys() {
+        let entries: Vec<Item> = [3, 9, 20].map(item).to_vec();
+        let bytes = encode_leaf(&entries).expect("encodes");
+        assert_eq!(bytes, leaf_cbor(&[3, 9, 20]));
+        let node = N::decode(&bytes, 0, 4096).expect("decodes");
+        assert_eq!(node.count, 3);
+        assert_eq!(node.first_key(), Some(key_bytes(3)));
+        assert_eq!(node.last_key(), Some(key_bytes(20)));
+        match node.body {
+            Body::Leaf(read) => assert_eq!(read, entries),
+            Body::Inner(_) => panic!("a level-0 node is a leaf"),
+        }
+        let empty = N::decode(&leaf_cbor(&[]), 0, 4096).expect("an empty leaf decodes");
+        assert_eq!((empty.count, empty.first_key()), (0, None));
+    }
+
+    #[test]
+    fn an_inner_node_round_trips_and_sums_its_counts() {
+        let specs = children(3);
+        let list: Vec<Child<BlobRef>> = specs
+            .iter()
+            .map(|(key, reference, count)| Child {
+                first_key: key.clone(),
+                reference: *reference,
+                count: *count,
+            })
+            .collect();
+        let bytes = encode_inner(1, &list).expect("encodes");
+        assert_eq!(bytes, inner_cbor(1, &specs));
+        let node = N::decode(&bytes, 1, 4096).expect("decodes");
+        assert_eq!(node.count, 15);
+        assert_eq!(node.first_key(), Some(key_bytes(10)));
+        assert_eq!(node.last_key(), Some(key_bytes(30)));
+    }
+
+    #[test]
+    fn the_width_limit_holds_at_its_exact_value() {
+        let keys: Vec<u32> = (1..=4096).collect();
+        assert_eq!(
+            N::decode(&leaf_cbor(&keys), 0, 4096).map(|n| n.count),
+            Ok(4096)
+        );
+        let keys: Vec<u32> = (1..=4097).collect();
+        assert_eq!(
+            N::decode(&leaf_cbor(&keys), 0, 4096).map(|n| n.count),
+            Err(FormatError::Limit)
+        );
+        let small = |n: u32| -> Vec<ChildSpec> {
+            children(n).into_iter().map(|(k, r, _)| (k, r, 1)).collect()
+        };
+        assert_eq!(
+            N::decode(&inner_cbor(1, &small(4)), 1, 4).map(|n| n.count),
+            Ok(4)
+        );
+        assert_eq!(
+            N::decode(&inner_cbor(1, &small(5)), 1, 4).map(|n| n.count),
+            Err(FormatError::Limit)
+        );
+        // The width is decided from the array's head, before an item is read: items that are
+        // not entries at all are still `Limit` when there are too many.
+        let junk = map(&[(-1, uint(0)), (-2, array(&vec![uint(0); 4097]))]);
+        assert_eq!(
+            N::decode(&junk, 0, 4096).map(|n| n.count),
+            Err(FormatError::Limit)
+        );
+        let junk = map(&[(-1, uint(0)), (-2, array(&vec![uint(0); 4096]))]);
+        assert_eq!(
+            N::decode(&junk, 0, 4096).map(|n| n.count),
+            Err(FormatError::Schema)
+        );
+    }
+
+    #[test]
+    fn the_level_must_be_the_expected_one() {
+        let merkle = Err(FormatError::Merkle);
+        assert_eq!(
+            N::decode(&leaf_cbor(&[1]), 1, 4096).map(|n| n.count),
+            merkle
+        );
+        assert_eq!(
+            N::decode(&inner_cbor(1, &children(2)), 0, 4096).map(|n| n.count),
+            merkle
+        );
+        assert_eq!(
+            N::decode(&inner_cbor(1, &children(2)), 2, 4096).map(|n| n.count),
+            merkle
+        );
+        // A level that is not a small integer is wrong, not a panic.
+        assert_eq!(
+            N::decode(&inner_cbor(u64::MAX, &children(2)), 1, 4096).map(|n| n.count),
+            merkle
+        );
+    }
+
+    #[test]
+    fn keys_must_strictly_increase() {
+        let merkle = Err(FormatError::Merkle);
+        assert_eq!(
+            N::decode(&leaf_cbor(&[1, 1]), 0, 4096).map(|n| n.count),
+            merkle
+        );
+        assert_eq!(
+            N::decode(&leaf_cbor(&[2, 1]), 0, 4096).map(|n| n.count),
+            merkle
+        );
+        assert_eq!(
+            N::decode(&leaf_cbor(&[1, 2, 3, 3]), 0, 4096).map(|n| n.count),
+            merkle
+        );
+        let mut specs = children(3);
+        specs[1].0 = specs[0].0.clone();
+        assert_eq!(
+            N::decode(&inner_cbor(1, &specs), 1, 4096).map(|n| n.count),
+            merkle
+        );
+        let mut specs = children(3);
+        specs.swap(0, 2);
+        assert_eq!(
+            N::decode(&inner_cbor(1, &specs), 1, 4096).map(|n| n.count),
+            merkle
+        );
+    }
+
+    #[test]
+    fn child_counts_are_checked_with_checked_arithmetic() {
+        let merkle = Err(FormatError::Merkle);
+        let with_count = |level: u64, counts: &[u64]| {
+            let specs: Vec<ChildSpec> = counts
+                .iter()
+                .enumerate()
+                .map(|(i, count)| {
+                    (
+                        key_bytes(u32::try_from(i).expect("small")),
+                        blob_ref(1),
+                        *count,
+                    )
+                })
+                .collect();
+            N::decode(
+                &inner_cbor(level, &specs),
+                u8::try_from(level).expect("small"),
+                4096,
+            )
+            .map(|n| n.count)
+        };
+        assert_eq!(with_count(1, &[1, 4096]), Ok(4097));
+        assert_eq!(
+            with_count(1, &[0, 3]),
+            merkle,
+            "a child holds at least one entry"
+        );
+        assert_eq!(with_count(1, &[4097]), merkle, "a leaf holds at most 4,096");
+        assert_eq!(with_count(2, &[4096 * 4096]), Ok(4096 * 4096));
+        assert_eq!(with_count(2, &[4096 * 4096 + 1]), merkle);
+        assert_eq!(with_count(1, &[u64::MAX]), merkle);
+        assert_eq!(
+            with_count(6, &[u64::MAX, u64::MAX]),
+            merkle,
+            "the sum overflows"
+        );
+        assert_eq!(with_count(6, &[u64::MAX - 1, 1]), Ok(u64::MAX));
+        let none: &[u64] = &[];
+        assert_eq!(with_count(1, none), merkle, "an inner node has children");
+    }
+
+    #[test]
+    fn schema_errors_unknown_keys_and_garbage() {
+        let schema = Err(FormatError::Schema);
+        let good = leaf_cbor(&[1]);
+        assert_eq!(
+            N::decode(&map(&[(-1, uint(0))]), 0, 4096).map(|n| n.count),
+            schema
+        );
+        assert_eq!(
+            N::decode(&map(&[(-2, array(&[]))]), 0, 4096).map(|n| n.count),
+            schema
+        );
+        assert_eq!(
+            N::decode(&map(&[(-1, bstr(b"x")), (-2, array(&[]))]), 0, 4096).map(|n| n.count),
+            schema
+        );
+        assert_eq!(
+            N::decode(&map(&[(-1, uint(0)), (-2, uint(1))]), 0, 4096).map(|n| n.count),
+            schema
+        );
+        let critical = map(&[(-1, uint(0)), (-2, array(&[])), (-3, uint(0))]);
+        assert_eq!(
+            N::decode(&critical, 0, 4096).map(|n| n.count),
+            Err(FormatError::UnknownCritical)
+        );
+        let extra = map(&[
+            (-1, uint(0)),
+            (-2, array(&[])),
+            (1, uint(0)),
+            (4096, uint(0)),
+        ]);
+        assert_eq!(N::decode(&extra, 0, 4096).map(|n| n.count), Ok(0));
+        assert_eq!(
+            N::decode(&[], 0, 4096).map(|n| n.count),
+            Err(FormatError::Truncated)
+        );
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(
+            N::decode(&trailing, 0, 4096).map(|n| n.count),
+            Err(FormatError::TrailingBytes)
+        );
+        // An inner node whose child has a wrong key type.
+        let bad_child = map(&[
+            (-1, uint(1)),
+            (
+                -2,
+                array(&[map(&[(-1, uint(1)), (-2, uint(1)), (-3, uint(1))])]),
+            ),
+        ]);
+        assert_eq!(N::decode(&bad_child, 1, 4096).map(|n| n.count), schema);
+    }
+}
