@@ -101,39 +101,57 @@ pub(crate) fn parse_decimal(text: &str) -> Result<u64, ParseIdError> {
 
 counter!(
     /// A key epoch.
-    Epoch, u32, NonZeroU32
+    Epoch,
+    u32,
+    NonZeroU32
 );
 counter!(
     /// A keyring generation.
-    KeyringGen, u32, NonZeroU32
+    KeyringGen,
+    u32,
+    NonZeroU32
 );
 counter!(
     /// The version of a share set.
-    ShareSetVersion, u32, NonZeroU32
+    ShareSetVersion,
+    u32,
+    NonZeroU32
 );
 counter!(
     /// The sequence number of a vault root, the anti-rollback counter.
-    RootSeq, u64, NonZeroU64
+    RootSeq,
+    u64,
+    NonZeroU64
 );
 counter!(
     /// The sequence number of the vault config.
-    ConfigSeq, u64, NonZeroU64
+    ConfigSeq,
+    u64,
+    NonZeroU64
 );
 counter!(
     /// The sequence number of a device set.
-    DeviceSetSeq, u64, NonZeroU64
+    DeviceSetSeq,
+    u64,
+    NonZeroU64
 );
 counter!(
     /// The sequence number of a device certificate.
-    CertSeq, u64, NonZeroU64
+    CertSeq,
+    u64,
+    NonZeroU64
 );
 counter!(
     /// The version of an object.
-    ObjectVersion, u64, NonZeroU64
+    ObjectVersion,
+    u64,
+    NonZeroU64
 );
 counter!(
     /// The sequence number of a genome-log entry.
-    LogSeq, u64, NonZeroU64
+    LogSeq,
+    u64,
+    NonZeroU64
 );
 
 #[cfg(test)]

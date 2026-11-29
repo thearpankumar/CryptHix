@@ -48,8 +48,7 @@ pub(crate) fn check() -> Result<(), String> {
 fn check_folder(dir: &Path, problems: &mut Vec<String>) -> Result<(), String> {
     let name = dir
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let source = fs::read_to_string(dir.join("SOURCE"))
         .map_err(|error| format!("cannot read {name}/SOURCE: {error}"))?;
     let mut recorded = match parse_blobs(&source) {

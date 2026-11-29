@@ -1720,7 +1720,7 @@ fn child_with_a_reserve_of_the_whole_limit() {
     let page = rustix::param::page_size();
     let default = Config::default();
     let default_reserve =
-        default.max_pages() + 2 * (default.max_pages() / default.pages_per_arena().get());
+        default.max_pages() + 2 * (default.max_pages() / default.pages_per_arena());
     assert!(3 * ARENAS > default_reserve, "past the default reserve");
     let hard_pages = process::getrlimit(Resource::Memlock)
         .maximum
