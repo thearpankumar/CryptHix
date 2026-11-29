@@ -53,14 +53,43 @@ impl PackKeys {
         &self.pack_id
     }
 
+    /// `K_ph`, which seals the pack header. Public only with the `vectors` feature, for the
+    /// fuzz targets: sealing with it directly would bypass the header's AAD.
+    #[cfg(feature = "vectors")]
+    #[must_use]
+    pub const fn header_key(&self) -> &SealKey {
+        &self.header
+    }
+
+    /// `K_ph`, which seals the pack header.
+    #[cfg(not(feature = "vectors"))]
     pub(crate) const fn header_key(&self) -> &SealKey {
         &self.header
     }
 
+    /// `K_sh`, which seals the shard header. Public only with the `vectors` feature.
+    #[cfg(feature = "vectors")]
+    #[must_use]
+    pub const fn shard_header_key(&self) -> &SealKey {
+        &self.shard_header
+    }
+
+    /// `K_sh`, which seals the shard header.
+    #[cfg(not(feature = "vectors"))]
     pub(crate) const fn shard_header_key(&self) -> &SealKey {
         &self.shard_header
     }
 
+    /// `K_shn`, the key of the synthetic shard-header nonce. Public only with the `vectors`
+    /// feature.
+    #[cfg(feature = "vectors")]
+    #[must_use]
+    pub const fn shard_nonce_key(&self) -> &ShardNonceKey {
+        &self.shard_nonce
+    }
+
+    /// `K_shn`, the key of the synthetic shard-header nonce.
+    #[cfg(not(feature = "vectors"))]
     pub(crate) const fn shard_nonce_key(&self) -> &ShardNonceKey {
         &self.shard_nonce
     }

@@ -2,13 +2,15 @@
 
 use crate::{cbor_differential, cbor_document, cbor_structured, config_toml, cx_open, id_text};
 use crate::{chunker, data_blob_open, decompress, inner_plaintext};
-use crate::{preamble, store_key, verifying_key};
+use crate::{
+    index_path, manifest_open, pack_header, preamble, shard_open, store_key, verifying_key,
+};
 
 /// A fuzz target body: panics when a property fails on the input.
 pub type Target = fn(&[u8]);
 
 /// Every target, by the name its fuzz binary and regression directory use.
-pub const TARGETS: [(&str, Target); 13] = [
+pub const TARGETS: [(&str, Target); 17] = [
     ("preamble", preamble),
     ("cbor_document", cbor_document),
     ("cbor_differential", cbor_differential),
@@ -22,4 +24,8 @@ pub const TARGETS: [(&str, Target); 13] = [
     ("decompress", decompress),
     ("data_blob_open", data_blob_open),
     ("chunker", chunker),
+    ("pack_header", pack_header),
+    ("shard_open", shard_open),
+    ("manifest_open", manifest_open),
+    ("index_path", index_path),
 ];

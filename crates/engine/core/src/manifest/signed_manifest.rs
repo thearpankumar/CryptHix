@@ -500,8 +500,8 @@ mod tests {
         let one = keys().plaintext_mac().update(b"hello").finalize();
         let again = keys()
             .plaintext_mac()
-            .update(b"hel")
-            .update(b"lo")
+            .update(b"he")
+            .update(b"llo")
             .finalize();
         assert_eq!(one, again);
         let other = ManifestKeys::derive(

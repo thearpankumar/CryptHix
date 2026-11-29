@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 12] = [
+const MIN_SEEDS: [(&str, usize); 16] = [
     ("preamble", 54),
     ("cbor_document", 119),
     ("cbor_differential", 119),
@@ -40,6 +40,12 @@ const MIN_SEEDS: [(&str, usize); 12] = [
     ("decompress", 37),
     ("data_blob_open", 92),
     ("chunker", 21),
+    // No vector set feeds these yet (TV-10 to TV-13 and TV-21 are not generated); the tests
+    // below and the saved regressions run them.
+    ("pack_header", 0),
+    ("shard_open", 0),
+    ("manifest_open", 0),
+    ("index_path", 0),
 ];
 
 #[test]
@@ -206,5 +212,102 @@ fn small_limit_boundaries() {
         );
         cbor_differential(&at);
         cbor_differential(&over);
+    }
+}
+
+/// Inputs for the targets no vector set feeds yet, built to reach the accepting path of each.
+#[test]
+fn storage_targets_on_inputs_that_open() {
+    use crypthix_core::blob::ObjectClass;
+    use crypthix_core::manifest::{Manifest, ManifestChunk};
+    use crypthix_crypto::hash::Hash32;
+    use crypthix_types::cbor::{Encoder, Limits};
+    use crypthix_types::id::{BlobId, DekId, DeviceId, ObjectId, VaultId};
+
+    // A pack header with one data entry: class 0 (2^18), kind 0 (data), then the CBOR.
+    let mut encoder = Encoder::new();
+    encoder
+        .map(|map| {
+            map.entry(-1, |e| {
+                e.bytes(&[2; 16]);
+                Ok(())
+            })?;
+            map.entry(-2, |e| {
+                e.uint(1);
+                Ok(())
+            })?;
+            map.entry(-3, |e| {
+                e.array(|e| {
+                    e.array(|e| {
+                        e.bytes(&[[1u8].as_slice(), &[4; 16], &[5; 32]].concat());
+                        e.uint(0);
+                        e.uint(100);
+                        Ok(())
+                    })
+                })
+            })
+        })
+        .expect("encodes");
+    let cbor = encoder.finish(&Limits::FORMAT_0).expect("one item");
+    target("pack_header")(&[&[0u8, 0][..], &cbor].concat());
+    for bit in 0..cbor.len() * 8 {
+        let mut mutated = [&[0u8, 0][..], &cbor].concat();
+        mutated[2 + bit / 8] ^= 1 << (bit % 8);
+        target("pack_header")(&mutated);
+    }
+
+    // A shard header for an all-zero 256 KiB pack: odd first byte, k = 1, size class 18.
+    let mut header = vec![1u8; 1];
+    header.resize(16, 0);
+    header.extend_from_slice(&[0, 1, 0, 18]);
+    header.extend_from_slice(&(1u32 << 18).to_be_bytes());
+    header.extend_from_slice(&(1u32 << 18).to_be_bytes());
+    target("shard_open")(&header);
+    for bit in 0..header.len() * 8 {
+        let mut mutated = header.clone();
+        mutated[bit / 8] ^= 1 << (bit % 8);
+        target("shard_open")(&mutated);
+    }
+
+    // A manifest of two chunks, then each of its bits flipped.
+    let id = |n: u8| Hash32::try_from_bytes([n; 32]).expect("non-zero");
+    let chunk = |n: u8| ManifestChunk {
+        blob_id: BlobId::try_from_bytes([n; 32]).expect("non-zero"),
+        ct_len: 1000,
+        plain_len: 500,
+        ct_hash: id(n + 1),
+    };
+    let manifest = Manifest {
+        vault_id: VaultId::try_from_bytes([1; 16]).expect("non-zero"),
+        object_id: ObjectId::try_from_bytes([2; 16]).expect("non-zero"),
+        object_version: 1,
+        prev_manifest_hash: None,
+        class: ObjectClass::Ordinary,
+        dek_id: DekId::try_from_bytes([3; 16]).expect("non-zero"),
+        plaintext_len: 1000,
+        plaintext_mac: id(9),
+        chunks: vec![chunk(10), chunk(20)],
+        author_device_id: DeviceId::try_from_bytes([5; 16]).expect("non-zero"),
+        created_at: 1,
+    };
+    let body = manifest.encode().expect("encodes");
+    target("manifest_open")(&body);
+    for bit in 0..body.len() * 8 {
+        let mut mutated = body.clone();
+        mutated[bit / 8] ^= 1 << (bit % 8);
+        target("manifest_open")(&mutated);
+    }
+
+    for path in [
+        &b"a/b"[..],
+        b"",
+        b"/",
+        b"a//b",
+        b"a/..",
+        b"a\0b",
+        &[b'a'; 256],
+        &[b'a'; 255],
+    ] {
+        target("index_path")(path);
     }
 }

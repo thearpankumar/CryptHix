@@ -56,6 +56,10 @@ jobs:
           - decompress
           - data_blob_open
           - chunker
+          - pack_header
+          - shard_open
+          - manifest_open
+          - index_path
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

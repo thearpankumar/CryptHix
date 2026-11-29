@@ -65,6 +65,16 @@ impl ManifestKeys {
         Mac::new(&self.plaintext_mac)
     }
 
+    /// `K_man`, which seals the manifest envelope. Public only with the `vectors` feature, for
+    /// the fuzz targets: sealing with it directly would bypass the manifest's AAD.
+    #[cfg(feature = "vectors")]
+    #[must_use]
+    pub const fn seal_key(&self) -> &SealKey {
+        &self.manifest
+    }
+
+    /// `K_man`, which seals the manifest envelope.
+    #[cfg(not(feature = "vectors"))]
     pub(crate) const fn seal_key(&self) -> &SealKey {
         &self.manifest
     }

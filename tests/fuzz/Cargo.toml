@@ -108,3 +108,31 @@ path = "fuzz_targets/chunker.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pack_header"
+path = "fuzz_targets/pack_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shard_open"
+path = "fuzz_targets/shard_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_open"
+path = "fuzz_targets/manifest_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_path"
+path = "fuzz_targets/index_path.rs"
+test = false
+doc = false
+bench = false

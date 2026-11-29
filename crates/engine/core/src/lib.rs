@@ -1,7 +1,10 @@
 //! Write and read pipeline: chunk, compress, pad, encrypt, hash and sign.
 //!
-//! This crate holds the first stage of the data path, in the fixed order of FS-51: chunk →
-//! compress → pad → encrypt. Packs, shards, manifests and the trees come later.
+//! This crate holds the data path, in the fixed order of FS-51: chunk → compress → pad →
+//! encrypt → pack → shard. Manifests and packs are here; the storage tables, the path index
+//! tree, the signed root and the whole write and read path come later in the same item. The
+//! crate stays a pure library: keys and verified certificates come in as typed inputs from the
+//! key hierarchy (E6), and storage goes through the `Backend` trait of `crypthix-types`.
 //!
 //! - [`chunk`]: FastCDC 2020 with a secret per-vault gear table, 64 KiB / 256 KiB / 1 MiB, for
 //!   ordinary objects, and fixed 1 MiB chunks for secret-class objects (FS-52), over memory
@@ -11,7 +14,12 @@
 //! - [`pad`] and [`inner`]: the inner plaintext `comp ‖ rsv ‖ payload_len ‖ payload`, padded
 //!   with Padmé (FS-54);
 //! - [`blob`]: data blobs sealed under `K_chunk` with keyed or random blob IDs (FS-55, FS-56)
-//!   and meta blobs sealed under their epoch's key (FS-57).
+//!   and meta blobs sealed under their epoch's key (FS-57);
+//! - [`pack`]: size-class packs with a sealed header (FS-59, FS-60);
+//! - [`shard`]: the shard file that holds a pack, k = 1 and m = 0 in Phase 1 (FS-61 to FS-64);
+//! - [`manifest`]: the signed, sealed manifest of an object version and its Merkle root
+//!   (FS-65 to FS-68);
+//! - [`index`]: the path rules of FS-71.
 //!
 //! Plaintext, compressed chunks and inner plaintexts live only in fixed-size
 //! [`SecretBuf`](crypthix_crypto::secure_mem::SecretBuf)s, wiped on free; a `Vec` holds only
@@ -73,6 +81,7 @@ pub mod compress;
 pub mod error;
 #[cfg(test)]
 mod fault;
+pub mod index;
 pub mod inner;
 pub mod limits;
 pub mod manifest;
