@@ -1,4 +1,16 @@
 //! The signed vault root (format spec 14).
+//!
+//! A root file is read in three steps that the types enforce. [`ParsedRoot::parse`] reads the
+//! preamble, the file type, the config's feature bits and the envelope (FS-79 step 1) and
+//! trusts nothing. [`ParsedRoot::verify`] runs steps 2 to 5: the signer's certificate and the
+//! signature over the raw body, the decode and the binding to the certificate, the config, the
+//! device set, the signer's place in it and the active epoch, and monotonicity against a
+//! [`LastAccepted`]. Only then is there a [`VerifiedRoot`], whose clear fields can be used.
+//! [`VerifiedRoot::open`] opens the sealed part (step 6) into an [`OpenedRoot`], which holds
+//! the typed roots of the four trees. [`seal_root`] writes one and reads it back through the same
+//! checks. The config, certificate, device set and active epoch are inputs from the key
+//! hierarchy (E6); see [`VerifiedConfig`], [`VerifiedCertificate`], [`VerifiedDeviceSet`] and
+//! [`ActiveEpoch`].
 
 mod fields;
 mod inputs;

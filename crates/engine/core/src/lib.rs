@@ -1,8 +1,8 @@
 //! Write and read pipeline: chunk, compress, pad, encrypt, hash and sign.
 //!
 //! This crate holds the data path, in the fixed order of FS-51: chunk → compress → pad →
-//! encrypt → pack → shard. Manifests, packs, the storage tables and the path index are here; the
-//! signed root and the whole write and read path come later in the same item. The crate stays a
+//! encrypt → pack → shard. Manifests, packs, the storage tables, the path index and the signed
+//! vault root are here; the whole write and read path comes later in the same item. The crate stays a
 //! pure library: keys and verified certificates come in as typed inputs from the key hierarchy
 //! (E6). Nothing here stores anything yet; the write and read path, which will go through the
 //! `Backend` trait of `crypthix-types`, comes later in the same item.
@@ -22,6 +22,10 @@
 //!   (FS-65 to FS-68);
 //! - [`index`]: the path rules of FS-71, the leaf entry of the path index (FS-73), the index root,
 //!   building and rebuilding an index, and its lookups, listings and walks (FS-72);
+//! - [`root`]: the signed vault root (FS-77 to FS-80): a [`ParsedRoot`](root::ParsedRoot), then a
+//!   [`VerifiedRoot`](root::VerifiedRoot), then an [`OpenedRoot`](root::OpenedRoot), each made only
+//!   from the one before, so nothing sealed is reachable before the checks of FS-79 passed, and
+//!   [`seal_root`](root::seal_root) for the writer;
 //! - [`table`]: the storage tables and references of 10.5 (key table, location tree and pack
 //!   table, the pack record, `ref`, `located-ref` and `manifest-ref`), the keys of an epoch and
 //!   the cross-checks of FS-58 that find a blob through them;

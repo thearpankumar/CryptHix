@@ -140,8 +140,8 @@ impl AcceptedRoot {
     ///
     /// # Errors
     ///
-    /// `Rollback` for anything that is not the direct successor, or the errors of
-    /// [`LastAccepted::check`] otherwise.
+    /// `Rollback` for anything that is not the direct successor, or
+    /// the errors of monotonicity (see [`LastAccepted`]) otherwise.
     pub fn check_successor(&self, next: &crate::root::VerifiedRoot) -> Result<(), FormatError> {
         match LastAccepted::Root(*self).check(&next.fields, &next.root_hash)? {
             Chain::Direct => Ok(()),
