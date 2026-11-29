@@ -3,6 +3,8 @@
 
 use std::io::Cursor;
 
+pub(crate) mod tampered;
+
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::chunk::GearTable;
 use crypthix_core::error::{ReadError, WriteError};
@@ -48,6 +50,14 @@ pub(crate) fn path(text: &str) -> IndexPath {
 }
 
 pub(crate) fn put<'a>(text: &str, class: ObjectClass, bytes: &'a [u8]) -> Change<'a> {
+    Change::PutFile {
+        path: path(text),
+        class,
+        source: Box::new(Cursor::new(bytes)),
+    }
+}
+
+pub(crate) fn put_owned(text: &str, class: ObjectClass, bytes: Vec<u8>) -> Change<'static> {
     Change::PutFile {
         path: path(text),
         class,

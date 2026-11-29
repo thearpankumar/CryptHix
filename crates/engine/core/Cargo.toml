@@ -68,3 +68,7 @@ required-features = ["vectors"]
 [[test]]
 name = "tv10"
 required-features = ["vectors"]
+
+[[bench]]
+name = "pipeline"
+harness = false

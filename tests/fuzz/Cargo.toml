@@ -185,3 +185,10 @@ path = "fuzz_targets/root_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vault_read"
+path = "fuzz_targets/vault_read.rs"
+test = false
+doc = false
+bench = false

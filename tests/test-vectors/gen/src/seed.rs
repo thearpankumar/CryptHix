@@ -58,6 +58,9 @@ pub enum SeedTarget {
     /// The `root_open` target's input: a mode byte, a byte for what the device remembers, then a
     /// whole root file, a clear body or the plaintext of the sealed part.
     RootOpen,
+    /// The `vault_read` target's input: edits of four bytes (a pick of a stored shard whose top
+    /// two bits choose flip, cut, empty or delete, two bytes of position, a value to xor).
+    VaultRead,
 }
 
 impl SeedTarget {
@@ -87,6 +90,7 @@ impl SeedTarget {
             SeedTarget::IndexEntry => &["index_entry"],
             SeedTarget::IndexRead => &["index_read"],
             SeedTarget::RootOpen => &["root_open"],
+            SeedTarget::VaultRead => &["vault_read"],
         }
     }
 }
@@ -439,7 +443,33 @@ pub fn seeds() -> Vec<Seed> {
     }
     out.extend(fixed_seeds());
     out.extend(crate::root_seeds::seeds());
+    out.extend(vault_read_seeds());
     out
+}
+
+/// Edit scripts for the `vault_read` target: none, one edit of each kind on a few shards, and
+/// every shard flipped in the middle (so each kind of stored file is reached).
+fn vault_read_seeds() -> Vec<Seed> {
+    let mut scripts: Vec<(String, Vec<u8>)> = vec![("untouched".to_owned(), Vec::new())];
+    for (kind, name) in [(0u8, "flip"), (2, "cut"), (3, "emptied")] {
+        for pick in [0u8, 1, 2] {
+            scripts.push((
+                format!("{name}-shard-{pick}"),
+                vec![(kind << 6) | pick, 0, 40, 1],
+            ));
+        }
+    }
+    scripts.push(("delete-shard-0".to_owned(), vec![0xc0, 0, 0, 0]));
+    scripts.push(("two-edits".to_owned(), vec![0, 0, 9, 3, 1, 1, 200, 7]));
+    scripts.push(("flip-at-start".to_owned(), vec![0, 0, 0, 255]));
+    scripts
+        .into_iter()
+        .map(|(name, bytes)| Seed {
+            target: SeedTarget::VaultRead,
+            name: format!("vault-read-{name}"),
+            bytes,
+        })
+        .collect()
 }
 
 #[cfg(test)]

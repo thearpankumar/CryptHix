@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 23] = [
+const MIN_SEEDS: [(&str, usize); 24] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -60,6 +60,9 @@ const MIN_SEEDS: [(&str, usize); 23] = [
     // The signed vault root: whole files, clear bodies with one rule broken each and sealed
     // plaintexts (the seeds of the generator's `root_seeds`).
     ("root_open", 85),
+    // Edit scripts of a stored vault: one edit of each kind, edits of every shard, and the
+    // untouched store.
+    ("vault_read", 12),
 ];
 
 #[test]

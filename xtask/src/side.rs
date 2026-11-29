@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 24] = [
+const FUZZ_TARGETS: [FuzzTarget; 25] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -159,6 +159,12 @@ const FUZZ_TARGETS: [FuzzTarget; 24] = [
         // more for the mode and the state. The 1 MiB cap of the body is out of reach of an input
         // this short: `crypthix-core`'s unit tests cover it at its value and one above.
         max_len: 4096,
+    },
+    FuzzTarget {
+        name: "vault_read",
+        dictionary: None,
+        // Sixteen edits of four bytes.
+        max_len: 64,
     },
 ];
 

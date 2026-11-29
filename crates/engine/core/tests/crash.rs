@@ -1,0 +1,232 @@
+//! Crash tests of the commit (M-44, T-90): a commit crashed after every backend operation. A
+//! restart finds the old root, complete and readable, or the new one, and nothing in between,
+//! and the commit can be run again.
+
+mod vault;
+
+use std::collections::BTreeMap;
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::error::WriteError;
+use crypthix_core::read::{TreeRoots, VaultReader};
+use crypthix_core::root::{LastAccepted, OpenedRoot};
+use crypthix_core::write::{Base, Change, CommitOutcome};
+use crypthix_testkit::{MemoryBackend, for_each_crash_point_shaped};
+use crypthix_types::backend::{Backend, BackendError, ReadMode};
+use vault::{TestVault, committed, noise, put_owned};
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+/// One kind of commit to crash: the state before it (committed once, or nothing), the changes,
+/// and the files the vault holds before and after.
+struct Scenario {
+    before: Files,
+    after: Files,
+    changes: fn() -> Vec<Change<'static>>,
+    first: Option<fn() -> Vec<Change<'static>>>,
+}
+
+fn content(seed: u64, len: usize) -> Vec<u8> {
+    noise(len, seed)
+}
+
+fn changes_of(files: &[(&str, ObjectClass, Vec<u8>)]) -> Vec<Change<'static>> {
+    files
+        .iter()
+        .map(|(name, class, bytes)| put_owned(name, *class, bytes.clone()))
+        .collect()
+}
+
+fn run(
+    commit: &dyn Fn(&dyn Backend) -> Result<CommitOutcome, WriteError>,
+    backend: &dyn Backend,
+) -> Result<(), BackendError> {
+    match commit(backend) {
+        Ok(_) => Ok(()),
+        Err(WriteError::Backend(error)) => Err(error),
+        Err(_) => Err(BackendError::InvalidResponse),
+    }
+}
+
+fn check_state(
+    vault: &TestVault,
+    survivor: &MemoryBackend,
+    expected: &Files,
+) -> Result<(), String> {
+    let root = vault.current(survivor).ok_or("no root")?;
+    let reader = VaultReader::open(
+        survivor,
+        &vault.ring,
+        TreeRoots::from(&root),
+        ReadMode::Uncached,
+        None,
+    )
+    .map_err(|e| format!("the root's trees do not open: {e:?}"))?;
+    reader
+        .verify_trees()
+        .map_err(|e| format!("a tree does not read: {e:?}"))?;
+    let files: Vec<String> = reader
+        .below(b"")
+        .map_err(|e| format!("the index does not read: {e:?}"))?
+        .iter()
+        .filter(|entry| matches!(entry.kind(), crypthix_core::index::EntryKind::File(_)))
+        .map(|entry| String::from_utf8_lossy(entry.path().as_bytes()).into_owned())
+        .collect();
+    let mut wanted: Vec<String> = expected.keys().cloned().collect();
+    wanted.sort();
+    if files != wanted {
+        return Err(format!("the files are {files:?}, not {wanted:?}"));
+    }
+    for (name, bytes) in expected {
+        let read = vault
+            .read_file(survivor, &root, name, ReadMode::Uncached, None)
+            .map_err(|e| format!("{name} does not read: {e:?}"))?;
+        if &read != bytes {
+            return Err(format!("{name} differs"));
+        }
+    }
+    Ok(())
+}
+
+fn crash_every_step(scenario: &Scenario) -> u64 {
+    let vault = TestVault::new();
+    // The state before: one commit on an empty store, or nothing.
+    let base_backend = MemoryBackend::new();
+    let base_root: Option<OpenedRoot> = scenario.first.map(|first| {
+        let file = committed(
+            vault
+                .commit_to(&base_backend, Base::Empty, first())
+                .expect("the first commit"),
+        );
+        vault.open_root(&file, &LastAccepted::Nothing)
+    });
+    let setup = || MemoryBackend::from_files(base_backend.files());
+    let workload = |backend: &dyn Backend| {
+        let base = base_root.as_ref().map_or(Base::Empty, Base::After);
+        run(&|b| vault.commit_to(b, base, (scenario.changes)()), backend)
+    };
+    let total = for_each_crash_point_shaped(setup, workload, |point, survivor| {
+        let state = if vault.current(survivor).is_some_and(|root| {
+            base_root
+                .as_ref()
+                .is_none_or(|base| root.accepted().root_seq() != base.accepted().root_seq())
+        }) {
+            &scenario.after
+        } else {
+            &scenario.before
+        };
+        if state.is_empty() && vault.current(survivor).is_none() {
+            // The first commit crashed before its root: an empty store, no root.
+            if survivor
+                .files()
+                .keys()
+                .any(|k| matches!(k, crypthix_types::store_key::StoreKey::Root(_)))
+            {
+                return Err("a root file without a readable root".to_owned());
+            }
+        } else {
+            check_state(&vault, survivor, state).map_err(|m| format!("at {point:?}: {m}"))?;
+        }
+        // The commit can be run again, on top of whatever root is current.
+        let current = vault.current(survivor);
+        let base = current.as_ref().map_or(Base::Empty, Base::After);
+        match vault.commit_to(survivor, base, (scenario.changes)()) {
+            Ok(CommitOutcome::Committed(_)) => Ok(()),
+            other => Err(format!("running the commit again: {other:?}")),
+        }
+    })
+    .expect("every crash point is safe");
+    assert!(total > 5, "{total} operations");
+    total
+}
+
+#[test]
+fn the_first_commit_crashed_at_every_step_leaves_nothing_or_all() {
+    let files = [
+        ("a/small.txt", ObjectClass::Ordinary, content(1, 1000)),
+        ("a/big.bin", ObjectClass::Ordinary, content(2, 300_000)),
+        ("secret", ObjectClass::Secret, content(3, 200_000)),
+    ];
+    let after: Files = files
+        .iter()
+        .map(|(n, _, b)| ((*n).to_owned(), b.clone()))
+        .collect();
+    let scenario = Scenario {
+        before: Files::new(),
+        after,
+        changes: || {
+            changes_of(&[
+                ("a/small.txt", ObjectClass::Ordinary, content(1, 1000)),
+                ("a/big.bin", ObjectClass::Ordinary, content(2, 300_000)),
+                ("secret", ObjectClass::Secret, content(3, 200_000)),
+            ])
+        },
+        first: None,
+    };
+    crash_every_step(&scenario);
+}
+
+fn first_files() -> Vec<Change<'static>> {
+    changes_of(&[
+        ("keep.txt", ObjectClass::Ordinary, content(10, 50_000)),
+        ("big.bin", ObjectClass::Ordinary, content(11, 400_000)),
+    ])
+}
+
+fn before_files() -> Files {
+    Files::from([
+        ("keep.txt".to_owned(), content(10, 50_000)),
+        ("big.bin".to_owned(), content(11, 400_000)),
+    ])
+}
+
+#[test]
+fn a_commit_that_changes_a_vault_crashed_at_every_step() {
+    let mut after = before_files();
+    after.insert("new/file.txt".to_owned(), content(12, 70_000));
+    after.insert("keep.txt".to_owned(), content(13, 20_000));
+    let scenario = Scenario {
+        before: before_files(),
+        after,
+        changes: || {
+            changes_of(&[
+                ("new/file.txt", ObjectClass::Ordinary, content(12, 70_000)),
+                ("keep.txt", ObjectClass::Ordinary, content(13, 20_000)),
+            ])
+        },
+        first: Some(first_files),
+    };
+    crash_every_step(&scenario);
+}
+
+#[test]
+fn a_commit_that_reuses_chunks_crashed_at_every_step() {
+    let mut changed = content(11, 400_000);
+    changed[200_000] ^= 0xff;
+    let mut after = before_files();
+    after.insert("big.bin".to_owned(), changed);
+    let scenario = Scenario {
+        before: before_files(),
+        after,
+        changes: || {
+            let mut changed = content(11, 400_000);
+            changed[200_000] ^= 0xff;
+            changes_of(&[("big.bin", ObjectClass::Ordinary, changed)])
+        },
+        first: Some(first_files),
+    };
+    crash_every_step(&scenario);
+}
+
+#[test]
+fn a_removal_crashed_at_every_step() {
+    let mut after = before_files();
+    after.remove("keep.txt");
+    let scenario = Scenario {
+        before: before_files(),
+        after,
+        changes: || vec![Change::Remove(vault::path("keep.txt"))],
+        first: Some(first_files),
+    };
+    crash_every_step(&scenario);
+}

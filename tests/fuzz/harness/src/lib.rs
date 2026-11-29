@@ -32,6 +32,7 @@ mod table_structure;
 mod targets;
 mod tree_node;
 mod tree_read;
+mod vault_read;
 mod verifying_key;
 
 pub use cbor_differential::{SMALL, cbor_differential};
@@ -60,4 +61,5 @@ pub use table_structure::table_structure;
 pub use targets::{TARGETS, Target};
 pub use tree_node::tree_node;
 pub use tree_read::tree_read;
+pub use vault_read::vault_read;
 pub use verifying_key::verifying_key;

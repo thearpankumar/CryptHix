@@ -9,6 +9,7 @@ use crate::fault::Fault;
 use crate::fault_backend::FaultBackend;
 use crate::memory_backend::MemoryBackend;
 use crate::op::Op;
+use crypthix_types::store_key::StoreKey;
 
 /// Where a run was crashed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,6 +64,34 @@ impl fmt::Display for CrashFailure {
 
 impl Error for CrashFailure {}
 
+/// [`for_each_crash_point`] for a workload whose file names are not the same on every run, as
+/// the shard names of the real write path are (the hash of random bytes): two runs are the same
+/// if their operations are of the same kind on the same kind of file (a shard is a shard; a root
+/// is the root with that sequence number).
+///
+/// # Errors
+///
+/// As [`for_each_crash_point`].
+pub fn for_each_crash_point_shaped<T>(
+    setup: impl Fn() -> MemoryBackend,
+    workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
+    check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
+) -> Result<u64, CrashFailure> {
+    drive(setup, workload, check, same_shape)
+}
+
+/// Whether two operations are of the same kind on the same kind of file, whatever the file's ID:
+/// a shard is a shard and a root with a given sequence number is that root.
+fn same_shape(a: &Op, b: &Op) -> bool {
+    a.kind == b.kind
+        && match (a.key, b.key) {
+            (Some(x @ StoreKey::Root(_)), Some(y)) => x == y,
+            (Some(x), Some(y)) => std::mem::discriminant(&x) == std::mem::discriminant(&y),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 /// Crashes `workload` after every possible number of operations and checks each result.
 ///
 /// The workload first runs once without faults to count its `N` operations. Then, for every
@@ -82,7 +111,16 @@ impl Error for CrashFailure {}
 pub fn for_each_crash_point<T>(
     setup: impl Fn() -> MemoryBackend,
     workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
+    check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
+) -> Result<u64, CrashFailure> {
+    drive(setup, workload, check, |a, b| a == b)
+}
+
+fn drive<T>(
+    setup: impl Fn() -> MemoryBackend,
+    workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
     mut check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
+    same_op: impl Fn(&Op, &Op) -> bool,
 ) -> Result<u64, CrashFailure> {
     let dry = FaultBackend::new(setup(), Fault::None);
     workload(&dry).map_err(CrashFailure::DryRun)?;
@@ -103,7 +141,12 @@ pub fn for_each_crash_point<T>(
         let ran = backend.log();
         let prefix = usize::try_from(after).unwrap_or(usize::MAX);
         let reached = after == total || backend.ops() > after;
-        if !reached || ran.get(..prefix) != log.get(..prefix) {
+        let prefix_same = match (ran.get(..prefix), log.get(..prefix)) {
+            (Some(a), Some(b)) => a.iter().zip(b).all(|(x, y)| same_op(x, y)),
+            (None, None) => true,
+            _ => false,
+        };
+        if !reached || !prefix_same {
             return Err(CrashFailure::Nondeterministic { point });
         }
         let survivor = backend.into_inner();

@@ -1,0 +1,475 @@
+//! What the writer and the reader do with a store that fails or lies (M-45, FS-88, T-91): the
+//! read-back aborts the commit and the root is not put; later damage is an error, never data.
+
+mod vault;
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::error::{ReadError, WriteError};
+use crypthix_core::read::{TreeRoots, VaultReader};
+use crypthix_core::root::{LastAccepted, OpenedRoot};
+use crypthix_core::table::PackCache;
+use crypthix_core::write::{Base, CommitOutcome};
+use crypthix_testkit::{Fault, FaultBackend, MemoryBackend, OpKind};
+use crypthix_types::backend::{BackendError, ReadMode};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::store_key::StoreKey;
+use vault::tampered::{ALL_LIES, Lie, Tampered};
+use vault::{TestVault, committed, noise, put_owned};
+
+fn files() -> Vec<(&'static str, ObjectClass, Vec<u8>)> {
+    vec![
+        ("d/small.txt", ObjectClass::Ordinary, noise(900, 1)),
+        ("d/big.bin", ObjectClass::Ordinary, noise(200_000, 2)),
+        ("secret", ObjectClass::Secret, noise(70_000, 3)),
+    ]
+}
+
+fn changes() -> Vec<crypthix_core::write::Change<'static>> {
+    files()
+        .into_iter()
+        .map(|(n, c, b)| put_owned(n, c, b))
+        .collect()
+}
+
+fn is_root(key: &StoreKey) -> bool {
+    matches!(key, StoreKey::Root(_))
+}
+
+fn roots_in(backend: &MemoryBackend) -> usize {
+    backend.files().keys().filter(|k| is_root(k)).count()
+}
+
+/// The first commit with one lie on read number `n`. Returns the outcome and whether the lie
+/// was told at all (the commit made at least `n + 1` reads).
+fn first_commit_with(
+    vault: &TestVault,
+    n: u64,
+    lie: Lie,
+) -> (Result<CommitOutcome, WriteError>, bool, Tampered) {
+    let backend = Tampered::new(MemoryBackend::new(), Some((n, lie)));
+    let outcome = vault.commit_to(&backend, Base::Empty, changes());
+    let applied = backend.applied();
+    (outcome, applied, backend)
+}
+
+#[test]
+fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
+    let vault = TestVault::new();
+    // How many reads a clean commit makes.
+    let clean = Tampered::new(MemoryBackend::new(), None);
+    committed(
+        vault
+            .commit_to(&clean, Base::Empty, changes())
+            .expect("commits"),
+    );
+    let reads = clean.gets();
+    assert!(reads >= 8, "{reads} reads");
+    for lie in ALL_LIES {
+        for n in 0..reads {
+            let (outcome, applied, backend) = first_commit_with(&vault, n, lie);
+            assert!(applied, "{lie:?} at read {n}");
+            match outcome {
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            error,
+                            WriteError::Format(_) | WriteError::Backend(_) | WriteError::ReadBack
+                        ),
+                        "{lie:?} at {n}: {error:?}"
+                    );
+                    // The root read-back is the last read: a lie there is reported after the
+                    // root was put, and the root file itself is intact.
+                    if n + 1 < reads {
+                        assert_eq!(
+                            roots_in(&backend.inner),
+                            0,
+                            "{lie:?} at {n}: a root was put"
+                        );
+                    } else {
+                        assert!(
+                            matches!(error, WriteError::ReadBack | WriteError::Backend(_)),
+                            "{error:?}"
+                        );
+                    }
+                }
+                Ok(other) => panic!("{lie:?} at read {n} was not noticed: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_put_at_any_step_leaves_no_root_and_the_old_one_current() {
+    let vault = TestVault::new();
+    let base_backend = MemoryBackend::new();
+    let first = committed(
+        vault
+            .commit_to(&base_backend, Base::Empty, changes())
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    let second = || {
+        vec![put_owned(
+            "d/new.txt",
+            ObjectClass::Ordinary,
+            noise(40_000, 9),
+        )]
+    };
+    let dry = FaultBackend::new(MemoryBackend::from_files(base_backend.files()), Fault::None);
+    committed(
+        vault
+            .commit_to(&dry, Base::After(&root1), second())
+            .expect("commits"),
+    );
+    let puts: Vec<u64> = dry
+        .log()
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.kind == OpKind::Put)
+        .map(|(i, _)| u64::try_from(i).expect("small"))
+        .collect();
+    assert!(puts.len() >= 5);
+    for (nth, index) in puts.iter().enumerate() {
+        let is_last = nth + 1 == puts.len();
+        let backend = FaultBackend::new(
+            MemoryBackend::from_files(base_backend.files()),
+            Fault::ErrorAt(*index, BackendError::QuotaExceeded),
+        );
+        let outcome = vault.commit_to(&backend, Base::After(&root1), second());
+        assert!(backend.applied());
+        assert_eq!(
+            outcome.map(|_| ()),
+            Err(WriteError::Backend(BackendError::QuotaExceeded)),
+            "put {nth}"
+        );
+        let survivor = backend.into_inner();
+        assert_eq!(
+            roots_in(&survivor),
+            1,
+            "put {nth}: no new root{}",
+            if is_last { " (the root put)" } else { "" }
+        );
+        let current = vault.current(&survivor).expect("the old root");
+        assert_eq!(
+            vault
+                .read_file(&survivor, &current, "d/big.bin", ReadMode::Uncached, None)
+                .expect("reads"),
+            noise(200_000, 2)
+        );
+    }
+}
+
+#[test]
+fn a_root_put_that_failed_but_landed_is_a_commit_and_a_lost_race_is_not() {
+    let vault = TestVault::new();
+    let dry = FaultBackend::new(MemoryBackend::new(), Fault::None);
+    committed(
+        vault
+            .commit_to(&dry, Base::Empty, changes())
+            .expect("commits"),
+    );
+    let root_put = dry
+        .log()
+        .iter()
+        .position(|op| op.kind == OpKind::Put && op.key.as_ref().is_some_and(is_root))
+        .expect("a root put");
+    // The put took effect, its reply was lost: the file is read and is this commit's own.
+    let landed = FaultBackend::new(MemoryBackend::new(), Fault::LostReplyAt(root_put as u64));
+    let outcome = vault
+        .commit_to(&landed, Base::Empty, changes())
+        .expect("resolved by reading");
+    assert!(
+        matches!(outcome, CommitOutcome::Committed(_)),
+        "{outcome:?}"
+    );
+    assert!(landed.applied());
+    let survivor = landed.into_inner();
+    assert_eq!(roots_in(&survivor), 1);
+    // The root read-back lies: the root was put and cannot be taken back, so it is an error
+    // that says the read-back failed, never success.
+    let corrupt = FaultBackend::new(
+        MemoryBackend::new(),
+        Fault::CorruptUncachedReadAt(root_put as u64 + 1),
+    );
+    let outcome = vault.commit_to(&corrupt, Base::Empty, changes());
+    assert_eq!(outcome.map(|_| ()), Err(WriteError::ReadBack));
+    assert!(corrupt.applied());
+}
+
+fn first_root(vault: &TestVault) -> (MemoryBackend, OpenedRoot) {
+    let backend = MemoryBackend::new();
+    let file = committed(
+        vault
+            .commit_to(&backend, Base::Empty, changes())
+            .expect("commits"),
+    );
+    let root = vault.open_root(&file, &LastAccepted::Nothing);
+    (backend, root)
+}
+
+fn read_everything(
+    vault: &TestVault,
+    backend: &MemoryBackend,
+    root: &OpenedRoot,
+) -> Result<(), ReadError> {
+    let reader = VaultReader::open(
+        backend,
+        &vault.ring,
+        TreeRoots::from(root),
+        ReadMode::Uncached,
+        None,
+    )?;
+    reader.verify_trees()?;
+    for (name, _, bytes) in files() {
+        let read = vault.read_file(backend, root, name, ReadMode::Uncached, None)?;
+        assert_eq!(
+            read, bytes,
+            "{name}: data that looks complete is never wrong"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn damage_to_any_stored_shard_later_is_a_shard_hash_error_never_wrong_data() {
+    let vault = TestVault::new();
+    let (backend, root) = first_root(&vault);
+    read_everything(&vault, &backend, &root).expect("clean");
+    let shards: Vec<StoreKey> = backend
+        .files()
+        .keys()
+        .filter(|k| matches!(k, StoreKey::Shard(_)))
+        .copied()
+        .collect();
+    assert!(shards.len() >= 4, "{} shards", shards.len());
+    for key in &shards {
+        for damage in ["flip", "short", "empty"] {
+            let mut stored = backend.files();
+            let file = stored.get_mut(key).expect("there");
+            match damage {
+                "flip" => {
+                    let middle = file.len() / 2;
+                    file[middle] ^= 1;
+                }
+                "short" => file.truncate(file.len() / 2),
+                _ => file.clear(),
+            }
+            let damaged = MemoryBackend::from_files(stored);
+            assert_eq!(
+                read_everything(&vault, &damaged, &root),
+                Err(ReadError::Format(FormatError::ShardHash)),
+                "{damage} of a shard"
+            );
+        }
+        // Missing is its own error, not corruption.
+        let mut stored = backend.files();
+        stored.remove(key);
+        let missing = MemoryBackend::from_files(stored);
+        assert_eq!(
+            read_everything(&vault, &missing, &root),
+            Err(ReadError::NotFound)
+        );
+    }
+}
+
+#[test]
+fn a_damaged_or_foreign_root_file_does_not_open() {
+    let vault = TestVault::new();
+    let (backend, _) = first_root(&vault);
+    let (key, file) = backend
+        .files()
+        .into_iter()
+        .find(|(k, _)| is_root(k))
+        .expect("a root");
+    let _ = key;
+    let config = crypthix_core::root::VerifiedConfig::from_verified(vault.config);
+    for at in [0, 8, 19, 20, file.len() / 2, file.len() - 1] {
+        let mut damaged = file.clone();
+        damaged[at] ^= 1;
+        let parsed = crypthix_core::root::ParsedRoot::parse(&damaged, &config);
+        let opened = parsed.map_err(ReadError::from).and_then(|parsed| {
+            let set = crypthix_core::root::VerifiedDeviceSet::from_verified(vault.set.clone());
+            let active = crypthix_core::root::ActiveEpoch::from_verified(
+                vault.epoch,
+                vault::hash(12),
+                &vault.kek,
+            );
+            let inputs = crypthix_core::root::RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &vault.certificates,
+                active_epoch: &active,
+            };
+            parsed
+                .verify(&inputs, &LastAccepted::Nothing)?
+                .open(&active)
+                .map(|_| ())
+        });
+        assert!(opened.is_err(), "a flipped byte at {at} opened");
+    }
+}
+
+#[test]
+fn the_read_back_never_trusts_a_cache_and_a_cached_reader_cannot_ask_for_one_to_be_skipped() {
+    let vault = TestVault::new();
+    let (backend, root) = first_root(&vault);
+    let cache = PackCache::default();
+    // Cached reads of every file warm the cache with every pack they need.
+    for (name, _, bytes) in files() {
+        let read = vault
+            .read_file(&backend, &root, name, ReadMode::Cached, Some(&cache))
+            .expect("reads");
+        assert_eq!(read, bytes);
+    }
+    assert!(!cache.is_empty());
+    // The cache still answers a cached reader after the medium is damaged: that is what a cache
+    // is, and why FS-88 must not use one.
+    let shards: Vec<StoreKey> = backend
+        .files()
+        .keys()
+        .filter(|k| matches!(k, StoreKey::Shard(_)))
+        .copied()
+        .collect();
+    for key in shards {
+        let mut stored = backend.files();
+        let file = stored.get_mut(&key).expect("there");
+        let middle = file.len() / 2;
+        file[middle] ^= 1;
+        let damaged = MemoryBackend::from_files(stored);
+        // The uncached reader is handed the same warm cache and ignores it: it sees the damage
+        // wherever the damaged shard is read (the pack table is read at open, the rest after).
+        let outcome = VaultReader::open(
+            &damaged,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            Some(&cache),
+        )
+        .and_then(|reader| {
+            reader.verify_trees()?;
+            for (name, _, _) in files() {
+                vault.read_file(&damaged, &root, name, ReadMode::Uncached, Some(&cache))?;
+            }
+            Ok(())
+        });
+        assert_eq!(outcome, Err(ReadError::Format(FormatError::ShardHash)));
+    }
+}
+
+#[test]
+fn a_shard_put_answered_already_exists_is_read_back_like_a_new_one() {
+    let vault = TestVault::new();
+    // The first attempt landed and the retry found the file: the read-back is the check, and it
+    // passes because the file is what was written.
+    let retried = Tampered::new(MemoryBackend::new(), None).answering_already_exists(true);
+    committed(
+        vault
+            .commit_to(&retried, Base::Empty, changes())
+            .expect("commits"),
+    );
+    // A backend that says the file exists and does not hold it: the read-back finds it missing.
+    let lying = Tampered::new(MemoryBackend::new(), None).answering_already_exists(false);
+    let outcome = vault.commit_to(&lying, Base::Empty, changes());
+    assert_eq!(
+        outcome.map(|_| ()),
+        Err(WriteError::Backend(BackendError::NotFound))
+    );
+    assert_eq!(roots_in(&lying.inner), 0);
+}
+
+/// A second commit that reuses chunks, with every lie on every read: the commit fails, or it
+/// commits a root whose files are exactly right; it never references data it did not verify.
+#[test]
+fn every_lie_on_a_commit_that_reuses_chunks_fails_or_reads_back_right() {
+    let vault = TestVault::new();
+    let (backend, root1) = first_root(&vault);
+    let mut changed = noise(200_000, 2);
+    changed[100_000] ^= 0xff;
+    let second = |changed: &Vec<u8>| {
+        vec![put_owned(
+            "d/big.bin",
+            ObjectClass::Ordinary,
+            changed.clone(),
+        )]
+    };
+    let clean = Tampered::new(MemoryBackend::from_files(backend.files()), None);
+    committed(
+        vault
+            .commit_to(&clean, Base::After(&root1), second(&changed))
+            .expect("commits"),
+    );
+    let reads = clean.gets();
+    for lie in ALL_LIES {
+        for n in 0..reads {
+            let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
+            match vault.commit_to(&liar, Base::After(&root1), second(&changed)) {
+                Err(_) => assert_eq!(
+                    roots_in(&liar.inner),
+                    1 + usize::from(n + 1 == reads),
+                    "{lie:?} at {n}"
+                ),
+                Ok(CommitOutcome::Committed(file)) => {
+                    let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
+                    let read = vault
+                        .read_file(&liar.inner, &root2, "d/big.bin", ReadMode::Uncached, None)
+                        .expect("a committed root reads");
+                    assert_eq!(read, changed, "{lie:?} at {n}");
+                }
+                Ok(other) => panic!("{lie:?} at {n}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_blob_of_the_previous_version_is_not_reused_and_the_new_version_is_right() {
+    let vault = TestVault::new();
+    let (backend, root1) = first_root(&vault);
+    // Damage every data shard except the metadata: find the pack of big.bin's chunks by
+    // damaging each shard in turn and keeping the cases where only the data read fails.
+    let mut changed = noise(200_000, 2);
+    changed[100] ^= 1;
+    let mut survived = 0;
+    for key in backend
+        .files()
+        .keys()
+        .filter(|k| matches!(k, StoreKey::Shard(_)))
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        let mut stored = backend.files();
+        let file = stored.get_mut(&key).expect("there");
+        let middle = file.len() / 2;
+        file[middle] ^= 1;
+        let damaged = MemoryBackend::from_files(stored);
+        match vault.commit_to(
+            &damaged,
+            Base::After(&root1),
+            vec![put_owned(
+                "d/big.bin",
+                ObjectClass::Ordinary,
+                changed.clone(),
+            )],
+        ) {
+            Ok(CommitOutcome::Committed(file)) => {
+                // Only a shard nothing needs to read (the damaged data pack, whose chunks were
+                // not reused) lets the commit through, and then everything reads.
+                let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
+                let new = vault
+                    .read_file(&damaged, &root2, "d/big.bin", ReadMode::Uncached, None)
+                    .expect("reads");
+                assert_eq!(new, changed);
+                survived += 1;
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => assert!(
+                matches!(error, WriteError::Format(_) | WriteError::Backend(_)),
+                "{error:?}"
+            ),
+        }
+    }
+    assert!(
+        survived >= 1,
+        "a damaged data pack must not stop a new version that rewrites its chunks"
+    );
+}

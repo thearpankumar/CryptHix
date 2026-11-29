@@ -191,3 +191,250 @@ impl Drop for DataPacks {
         self.wipe();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crypthix_crypto::key::KdfKey;
+    use crypthix_testkit::MemoryBackend;
+    use crypthix_types::format_error::FormatError;
+    use crypthix_types::id::{DekId, ObjectId};
+
+    use super::*;
+    use crate::blob::{BlobContext, ObjectSealer};
+    use crate::chunk::{Chunks, GearTable};
+    use crate::compress::Compressor;
+    use crate::table::epoch_keys_tests::vault;
+    use crate::table::test_support::epoch;
+    use crate::tree::test_support::ring;
+    use crate::write::pack_store::Outputs;
+
+    fn keys(n: u8) -> ChunkKeys {
+        let context = BlobContext::new(
+            vault(),
+            ObjectId::try_from_bytes([2; 16]).expect("non-zero"),
+            DekId::try_from_bytes([3; 16]).expect("non-zero"),
+        );
+        ChunkKeys::derive(
+            &KdfKey::from_bytes([n; 32]).expect("non-zero"),
+            &[9; 32],
+            context,
+        )
+        .expect("derives")
+    }
+
+    fn plain(entry: &ChunkEntry) -> usize {
+        usize::try_from(entry.plain_len()).expect("a chunk fits memory")
+    }
+
+    /// Bytes that do not compress and cut into several chunks.
+    fn text(len: usize, seed: u8) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(seed);
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_be_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// The two chunks of an ordinary object, sealed under `sealing` keys, from `data`.
+    fn seal_two(sealing: &ChunkKeys, data: &[u8]) -> Vec<(ChunkEntry, Vec<u8>)> {
+        let gear = GearTable::derive(&KdfKey::from_bytes([7; 32]).expect("non-zero"), &vault())
+            .expect("gear");
+        let chunks = Chunks::new(&gear, ObjectClass::Ordinary, data);
+        let mut sealer = ObjectSealer::new(sealing, chunks.object_shape());
+        let mut compressor = Compressor::new().expect("zstd");
+        chunks
+            .chunk_refs()
+            .map(|chunk| {
+                let made = sealer.seal(&mut compressor, chunk).expect("seals");
+                (*made.entry(), made.into_sealed())
+            })
+            .collect()
+    }
+
+    /// Stores `blobs`, sealed as they are, with `held` as the plaintext the read-back must give.
+    fn store_with(
+        registered: ChunkKeys,
+        blobs: Vec<(ChunkEntry, Vec<u8>)>,
+        held: &[&[u8]],
+    ) -> Result<(), WriteError> {
+        let backend = MemoryBackend::new();
+        let ring = ring();
+        let store = PackStore {
+            backend: &backend,
+            ring: &ring,
+            epoch: epoch(2),
+        };
+        let mut out = Outputs {
+            records: Vec::new(),
+            locations: std::collections::BTreeMap::new(),
+            next_seq: 1,
+        };
+        let mut packs = DataPacks::new(WriterLimits::DEFAULT)?;
+        let handle = packs.begin_object(&store, &mut out, registered, ObjectClass::Ordinary, 2)?;
+        let object = ObjectId::try_from_bytes([2; 16]).expect("non-zero");
+        for ((entry, sealed), plain) in blobs.into_iter().zip(held) {
+            let loc_key = LocKey::data(&object, entry.blob_id());
+            let blob = NewBlob {
+                object: handle,
+                entry,
+                loc_key,
+                sealed,
+            };
+            packs.add(&store, &mut out, blob, plain)?;
+        }
+        packs.flush(&store, &mut out)
+    }
+
+    #[test]
+    fn the_read_back_passes_when_the_stored_chunks_are_the_source() {
+        let data = text(900_000, 1);
+        let blobs = seal_two(&keys(5), &data);
+        let held: Vec<&[u8]> = vec![&data[..plain(&blobs[0].0)], &data[plain(&blobs[0].0)..]];
+        assert!(blobs.len() >= 2);
+        assert_eq!(store_with(keys(5), blobs, &held), Ok(()));
+    }
+
+    /// A fault in chunking or compression: what was sealed is not what the source held, though
+    /// every blob is perfectly valid. Only comparing with the source finds it (FS-88, T-91).
+    #[test]
+    fn a_chunk_that_differs_from_the_source_before_sealing_is_caught() {
+        let data = text(900_000, 1);
+        let mut wrong = data.clone();
+        wrong[10] ^= 1;
+        let blobs = seal_two(&keys(5), &wrong);
+        let cut = plain(&blobs[0].0);
+        let held: Vec<&[u8]> = vec![&data[..cut], &data[cut..]];
+        assert_eq!(store_with(keys(5), blobs, &held), Err(WriteError::ReadBack));
+        // The same fault for a chunk that was cut one byte short or long: lengths differ.
+        let blobs = seal_two(&keys(5), &data);
+        let cut = plain(&blobs[0].0);
+        let held: Vec<&[u8]> = vec![&data[..cut - 1], &data[cut - 1..]];
+        assert_eq!(store_with(keys(5), blobs, &held), Err(WriteError::ReadBack));
+    }
+
+    /// A fault in sealing: a blob sealed under other keys than the object's, or with a blob ID
+    /// that is not the MAC of its chunk, does not open as the object's chunk.
+    #[test]
+    fn a_blob_sealed_wrongly_is_caught_by_opening_it() {
+        let data = text(900_000, 1);
+        let cut = {
+            let blobs = seal_two(&keys(5), &data);
+            plain(&blobs[0].0)
+        };
+        let held: Vec<&[u8]> = vec![&data[..cut], &data[cut..]];
+        let other_keys = seal_two(&keys(6), &data);
+        assert_eq!(
+            store_with(keys(5), other_keys, &held),
+            Err(WriteError::Format(FormatError::Decrypt))
+        );
+        // Blobs sealed in the right order but with their IDs exchanged.
+        let mut blobs = seal_two(&keys(5), &data);
+        let (first, second) = (blobs[0].0, blobs[1].0);
+        blobs[0].0 = ChunkEntry::new(*second.blob_id(), first.plain_len());
+        blobs[1].0 = ChunkEntry::new(*first.blob_id(), second.plain_len());
+        assert!(matches!(
+            store_with(keys(5), blobs, &held),
+            Err(WriteError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn the_plaintext_held_is_wiped_after_every_pack_and_on_failure() {
+        let data = text(900_000, 1);
+        let blobs = seal_two(&keys(5), &data);
+        let cut = plain(&blobs[0].0);
+        let backend = MemoryBackend::new();
+        let ring = ring();
+        let store = PackStore {
+            backend: &backend,
+            ring: &ring,
+            epoch: epoch(2),
+        };
+        let mut out = Outputs {
+            records: Vec::new(),
+            locations: std::collections::BTreeMap::new(),
+            next_seq: 1,
+        };
+        let mut packs = DataPacks::new(WriterLimits::DEFAULT).expect("allocates");
+        let handle = packs
+            .begin_object(&store, &mut out, keys(5), ObjectClass::Ordinary, 2)
+            .expect("registers");
+        let object = ObjectId::try_from_bytes([2; 16]).expect("non-zero");
+        let (entry, sealed) = blobs[0].clone();
+        let blob = NewBlob {
+            object: handle,
+            entry,
+            loc_key: LocKey::data(&object, entry.blob_id()),
+            sealed,
+        };
+        packs
+            .add(&store, &mut out, blob, &data[..cut])
+            .expect("adds");
+        assert!(
+            packs.arena.as_slice()[..cut] == data[..cut],
+            "held until the pack is written"
+        );
+        packs.flush(&store, &mut out).expect("writes");
+        assert!(
+            packs.arena.as_slice().iter().all(|b| *b == 0),
+            "wiped after the pack"
+        );
+        assert_eq!(packs.used, 0);
+    }
+
+    #[test]
+    fn a_pack_fills_and_the_next_blob_starts_another_with_plaintext_bounded() {
+        // Plaintext held may not pass the bound: 3 MiB limit forces a pack per 1 MiB chunk.
+        let limits = WriterLimits {
+            held_plaintext: crate::limits::MAX_CHUNK,
+            ..WriterLimits::DEFAULT
+        };
+        let backend = MemoryBackend::new();
+        let ring = ring();
+        let store = PackStore {
+            backend: &backend,
+            ring: &ring,
+            epoch: epoch(2),
+        };
+        let mut out = Outputs {
+            records: Vec::new(),
+            locations: std::collections::BTreeMap::new(),
+            next_seq: 1,
+        };
+        let mut packs = DataPacks::new(limits).expect("allocates");
+        let handle = packs
+            .begin_object(&store, &mut out, keys(5), ObjectClass::Ordinary, 2)
+            .expect("registers");
+        let object = ObjectId::try_from_bytes([2; 16]).expect("non-zero");
+        let data = text(4 * 600_000, 3);
+        let gear = GearTable::derive(&KdfKey::from_bytes([7; 32]).expect("non-zero"), &vault())
+            .expect("gear");
+        let sealing = keys(5);
+        let chunks = Chunks::new(&gear, ObjectClass::Ordinary, &data);
+        let mut sealer = ObjectSealer::new(&sealing, chunks.object_shape());
+        let mut compressor = Compressor::new().expect("zstd");
+        let mut count = 0;
+        for chunk in chunks.chunk_refs() {
+            let made = sealer.seal(&mut compressor, chunk).expect("seals");
+            let entry = *made.entry();
+            let blob = NewBlob {
+                object: handle,
+                entry,
+                loc_key: LocKey::data(&object, entry.blob_id()),
+                sealed: made.into_sealed(),
+            };
+            packs
+                .add(&store, &mut out, blob, chunk.bytes())
+                .expect("adds");
+            assert!(packs.used <= limits.held_plaintext, "{} held", packs.used);
+            count += 1;
+        }
+        packs.flush(&store, &mut out).expect("writes");
+        assert!(count >= 3);
+        assert!(out.records.len() >= 2, "{} packs", out.records.len());
+    }
+}

@@ -172,3 +172,26 @@ fn a_nondeterministic_workload_is_reported() {
         "a workload that changes between runs is flagged: {failure:?}"
     );
 }
+
+/// A workload whose shard names are random (their hashes, as in the real write path) cannot
+/// repeat its dry run name for name: the strict driver calls it nondeterministic, the shaped one
+/// compares the operations by kind and by the kind of file they touch.
+#[test]
+fn a_workload_with_random_names_needs_the_shaped_driver() {
+    use std::sync::atomic::AtomicU8;
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    let workload = |backend: &dyn Backend| {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst).max(1);
+        let _created = backend.put(&shard(n), &shard_bytes(n), PutMode::IfAbsent)?;
+        backend
+            .put(&root(2), NEW_ROOT, PutMode::IfAbsent)
+            .map(|_| ())
+    };
+    let strict = for_each_crash_point(setup, workload, |_, _| Ok(()));
+    assert!(
+        matches!(strict, Err(CrashFailure::Nondeterministic { .. })),
+        "{strict:?}"
+    );
+    let shaped = crypthix_testkit::for_each_crash_point_shaped(setup, workload, |_, _| Ok(()));
+    assert_eq!(shaped, Ok(2));
+}

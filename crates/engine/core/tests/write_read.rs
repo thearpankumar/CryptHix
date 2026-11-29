@@ -399,3 +399,78 @@ fn renames_and_removals(
         Err(crypthix_core::error::ReadError::NotFound)
     );
 }
+
+use crypthix_core::write::WriterLimits;
+
+#[test]
+fn an_object_whose_manifest_would_not_fit_one_pack_fails_with_limit_before_storing_more() {
+    // The real cap is 212,313 chunks (about 52 GiB); the budget is scaled down to a few chunk
+    // references to show the rule: the object is refused at the first chunk past it and no
+    // shard has been written yet.
+    let limits = WriterLimits {
+        manifest_budget: 3 * 75,
+        ..WriterLimits::DEFAULT
+    };
+    let vault = TestVault::new().with_limits(limits);
+    let backend = MemoryBackend::new();
+    let content = noise(3 * 1024 * 1024, 7);
+    let result = vault.commit_to(
+        &backend,
+        Base::Empty,
+        vec![put("big", ObjectClass::Ordinary, &content)],
+    );
+    assert_eq!(
+        result.map(|_| ()),
+        Err(WriteError::Format(FormatError::Limit))
+    );
+    assert_eq!(shard_count(&backend), 0, "nothing was stored for it");
+    assert!(backend.files().is_empty());
+    // An object at the budget is accepted.
+    let ok = WriterLimits {
+        manifest_budget: 40 * 75,
+        ..WriterLimits::DEFAULT
+    };
+    let vault = TestVault::new().with_limits(ok);
+    assert!(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("big", ObjectClass::Ordinary, &content)]
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_file_larger_than_every_bound_is_written_in_many_small_packs() {
+    // 256 KiB packs and room for one 1 MiB chunk of plaintext: a 6 MiB file crosses both bounds
+    // many times, and still reads back whole.
+    let limits = WriterLimits {
+        data_pack_class: 18,
+        held_plaintext: 1024 * 1024,
+        ..WriterLimits::DEFAULT
+    };
+    let vault = TestVault::new().with_limits(limits);
+    let backend = MemoryBackend::new();
+    let content = noise(6 * 1024 * 1024 + 17, 8);
+    let file = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("big", ObjectClass::Ordinary, &content)],
+            )
+            .expect("commits"),
+    );
+    let root = vault.open_root(&file, &LastAccepted::Nothing);
+    assert!(
+        shard_count(&backend) >= 10,
+        "{} shards",
+        shard_count(&backend)
+    );
+    let read = vault
+        .read_file(&backend, &root, "big", ReadMode::Cached, None)
+        .expect("reads");
+    assert_eq!(read, content);
+}

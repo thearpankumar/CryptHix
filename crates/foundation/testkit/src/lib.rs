@@ -10,7 +10,9 @@ mod fault_backend;
 mod memory_backend;
 mod op;
 
-pub use crash_points::{CrashFailure, CrashPoint, for_each_crash_point};
+pub use crash_points::{
+    CrashFailure, CrashPoint, for_each_crash_point, for_each_crash_point_shaped,
+};
 pub use fault::Fault;
 pub use fault_backend::FaultBackend;
 pub use memory_backend::MemoryBackend;
