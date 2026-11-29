@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| Status | Format 0, draft v0.9 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, and generated vectors for TV-11, TV-12 (k = 1), TV-13 and the path rules of TV-21 (TV-10 and the rest of TV-21 are not generated yet). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
+| Status | Format 0, draft v0.10 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, and generated vectors for TV-11, TV-12 (k = 1), TV-13 and the path rules of TV-21 (TV-10 and the rest of TV-21 are not generated yet). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
 | Owner | Arpan ([@thearpankumar](https://github.com/thearpankumar)) |
 | Date | 2026-10-29 |
 | Format / suite | Format version `0x0000`, suite `0x0001` |
