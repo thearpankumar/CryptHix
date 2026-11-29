@@ -75,6 +75,7 @@ pub mod error;
 mod fault;
 pub mod inner;
 pub mod limits;
+pub mod manifest;
 pub mod pack;
 pub mod pad;
 pub mod shard;
