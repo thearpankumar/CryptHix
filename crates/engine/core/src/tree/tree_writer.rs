@@ -48,7 +48,7 @@ impl<T> Pending<T> {
 /// included. The same rule fills the inner nodes from the children below. It looks at the
 /// content in front of it only, so the same content gives the same nodes (section 10.5).
 ///
-/// Memory is one pending node per level (at most 16 of at most 1 MiB), whatever the number of
+/// Memory is one pending node per level (at most 16 of at most 2 MiB, FS-95), whatever the number of
 /// entries. Every node is read back with the reader's own checks before it is handed to
 /// `place`, so a writer refuses what a reader would reject.
 ///

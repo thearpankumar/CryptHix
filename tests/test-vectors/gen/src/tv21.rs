@@ -13,6 +13,7 @@
 //! the signed vault root (14.1): `{-1 ref, -2 level, -3 leaf_count}`.
 
 use crate::test_case::{Input, TestCase};
+use crate::tv10::Forest;
 use crate::tv21_index::{
     entry_tests, index_notes, manifest_tests, node_tests, root_tests, tree_tests,
 };
@@ -119,6 +120,11 @@ fn tests() -> Vec<TestCase> {
 #[allow(clippy::too_many_lines, reason = "one table of notes")]
 fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
     vec![
+        (
+            "SealedSize",
+            &["FS-95", "FS-58", "FS-93", "T-39"],
+            "a sealed node is checked in this order: its hash (Binding), its length against 2,097,152 plus the 72 bytes of a seal (Limit), then the seal (Decrypt)",
+        ),
         ("Normal", &["FS-71", "M-37"], "a path that keeps every rule"),
         (
             "ComponentLimit",
@@ -188,9 +194,21 @@ pub(crate) fn set() -> VectorSet {
             ("EntryParse", entry_tests()),
             ("NodeParse", node_tests()),
             ("Split", crate::tv21_split::split_tests()),
-            ("IndexTree", tree_tests(&seed)),
+            ("IndexTree", index_tree_tests(&seed)),
             ("ManifestCheck", manifest_tests()),
             ("RootParse", root_tests()),
         ],
     }
+}
+
+/// `IndexTree`: the trees of sealed nodes and the sealed-size cases of FS-95.
+fn index_tree_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut tests = tree_tests(seed);
+    let forest = Forest::labelled(seed, "index-sealed-size");
+    tests.extend(crate::split::sealed_size_cases(
+        &forest.kek,
+        &forest.vault,
+        None,
+    ));
+    tests
 }

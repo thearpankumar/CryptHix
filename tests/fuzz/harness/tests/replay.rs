@@ -496,6 +496,33 @@ fn tree_node_at_its_size_limit() {
 }
 
 #[test]
+fn index_entry_at_its_unknown_key_cap() {
+    use crypthix_core::index::{IndexEntry, MAX_UNKNOWN_BYTES};
+
+    // A directory entry with an unknown key 1 whose key and value take `total` bytes: the key
+    // (1 byte) and a byte string with a 3-byte head (a length of 256 or more). Random input
+    // rarely lands on the exact cap (FS-20, FS-95).
+    let entry = |total: usize| {
+        let len = total - 4;
+        let mut bytes = vec![0xa3, 0x01, 0x59];
+        bytes.extend(u16::try_from(len).expect("fits").to_be_bytes());
+        bytes.resize(bytes.len() + len, 0xab);
+        bytes.extend_from_slice(&[0x20, 0x41, b'a', 0x21, 0x02]);
+        bytes
+    };
+    let at = entry(MAX_UNKNOWN_BYTES);
+    assert!(
+        IndexEntry::decode(&at).is_ok(),
+        "1,024 bytes of unknown keys read"
+    );
+    let over = entry(MAX_UNKNOWN_BYTES + 1);
+    assert_eq!(IndexEntry::decode(&over), Err(FormatError::Limit));
+    for bytes in [&at, &over] {
+        target("index_entry")(bytes);
+    }
+}
+
+#[test]
 fn index_path_at_its_limits() {
     use crypthix_core::index::validate_path;
 

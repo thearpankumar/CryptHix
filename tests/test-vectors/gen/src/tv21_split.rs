@@ -166,6 +166,22 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         true,
     );
     add(
+        "paths of 4,096 bytes, the largest child (4,189 bytes): two per inner node",
+        "SplitBySize",
+        40,
+        (4096, -1, 0),
+        (4096, 12_000),
+        true,
+    );
+    add(
+        "the largest entries (9,229 bytes) at a bound that holds two: leaves of two, inner nodes of four",
+        "SplitBySize",
+        40,
+        (4096, 4096, 1020),
+        (4096, 20_000),
+        true,
+    );
+    add(
         "the count splits first when the entries are small",
         "SplitByCount",
         40,

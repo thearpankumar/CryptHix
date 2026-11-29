@@ -565,6 +565,18 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_refuses_unknown_keys_over_the_cap() {
+        // Only a reader fills `unknown` and it refuses more than the cap, so the write-side
+        // check is reached only by building the state by hand.
+        let (key, value) = unknown_of(MAX_UNKNOWN_BYTES);
+        let mut entry = decode(&with(&file_fields(), key, value)).expect("at the cap");
+        let (_, extra) = entry.unknown[0].clone();
+        entry.unknown.push((2, extra));
+        let mut encoder = Encoder::new();
+        assert_eq!(entry.write_map(&mut encoder), Err(FormatError::Limit));
+    }
+
+    #[test]
     fn the_cap_counts_every_kept_key_and_its_whole_value() {
         // Many small keys: 0 to 23 take 2 bytes each, 24 to 255 three, 256 up four.
         let mut fields = file_fields();

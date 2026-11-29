@@ -9,6 +9,7 @@
 
 use crate::cbor::{bstr, map, uint};
 use crate::test_case::{Input, TestCase};
+use crate::{cx, labels};
 
 /// The format's bounds (10.5).
 pub(crate) const FANOUT: usize = 4096;
@@ -194,4 +195,74 @@ pub(crate) fn padded_node(
         (false, Some(count)) => case.with_outputs(vec![("count", Input::Int(count))]),
         _ => case,
     }
+}
+
+/// The sealed bytes of a node in these cases are not a real seal: `junkLen` bytes of 0xAA, named
+/// by the root reference (`rootBlobId`, the hash `rootBlobHash` of them or of other bytes), so a
+/// reader's order of checks shows: the hash (`Binding`), then the size from the length
+/// (`Limit`, above 2,097,152 plus the 72 bytes of a seal), then the seal (`Decrypt`).
+/// `kind` is the tree's `kind` input where the set has one (TV-10).
+pub(crate) fn sealed_size_cases(
+    kek: &[u8; 32],
+    vault: &[u8; 16],
+    kind: Option<&'static str>,
+) -> Vec<TestCase> {
+    const SEAL: usize = 72;
+    let mut out = Vec::new();
+    for (comment, len, right_hash, expect) in [
+        (
+            "a sealed node of exactly 2,097,224 bytes with its hash is read to the seal, which fails",
+            MAX_BYTES + SEAL,
+            true,
+            "Decrypt",
+        ),
+        (
+            "a sealed node of 2,097,225 bytes with its hash is Limit, before the seal is opened",
+            MAX_BYTES + SEAL + 1,
+            true,
+            "Limit",
+        ),
+        (
+            "a sealed node of one pack (16 MiB) with its hash is Limit",
+            1 << 24,
+            true,
+            "Limit",
+        ),
+        (
+            "a sealed node of 2,097,225 bytes with a wrong hash is Binding, the hash first",
+            MAX_BYTES + SEAL + 1,
+            false,
+            "Binding",
+        ),
+        (
+            "a sealed node of exactly 2,097,224 bytes with a wrong hash is Binding",
+            MAX_BYTES + SEAL,
+            false,
+            "Binding",
+        ),
+    ] {
+        let junk = vec![0xAA; len];
+        let mut hash = cx::h(labels::full("hash", "blob"), &junk);
+        if !right_hash {
+            hash[0] ^= 1;
+        }
+        let mut inputs = vec![("kek", Input::bytes(kek)), ("vaultId", Input::bytes(vault))];
+        if let Some(kind) = kind {
+            inputs.push(("kind", Input::text(kind)));
+        }
+        inputs.extend([
+            ("rootBlobId", Input::bytes(&[0x5A; 32])),
+            ("rootBlobHash", Input::bytes(&hash)),
+            ("rootEpoch", Input::Int(2)),
+            ("rootLevel", Input::Int(0)),
+            ("rootCount", Input::text("1")),
+            ("blobIds", Input::Bytes(Vec::new())),
+            ("blobLens", Input::Ints(Vec::new())),
+            ("blobs", Input::Bytes(Vec::new())),
+            ("mode", Input::text("iterate")),
+            ("junkLen", Input::Int(i64::try_from(len).expect("small"))),
+        ]);
+        out.push(TestCase::new(comment, &["SealedSize"], expect, inputs));
+    }
+    out
 }

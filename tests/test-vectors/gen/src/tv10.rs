@@ -225,29 +225,7 @@ fn structure_tests() -> Vec<TestCase> {
     let mut tests = Vec::new();
     // The largest located ref the CDDL allows (10.5): 255 shard IDs and the widest numbers,
     // 8,952 bytes. A node must hold two of the largest child of every tree.
-    let widest_ref = map(&[
-        (-1, b(1, 32)),
-        (-2, b(2, 32)),
-        (-3, uint(u64::from(u32::MAX))),
-    ]);
-    let widest_record = map(&[
-        (-1, b(7, 16)),
-        (-2, uint(u64::MAX)),
-        (-3, uint(24)),
-        (-4, uint(255)),
-        (-5, uint(0)),
-        (-6, array(&vec![b(7, 32); 255])),
-        (-7, b(9, 32)),
-        (-8, uint(u64::from(u32::MAX))),
-        (-9, b(6, 104)),
-        (-10, uint(2)),
-    ]);
-    let largest = map(&[
-        (-1, widest_ref),
-        (-2, widest_record),
-        (-3, uint(8_000_000)),
-        (-4, uint(8_000_000)),
-    ]);
+    let largest = widest_located();
     assert_eq!(largest.len(), 8952);
     tests.push(parse(
         "located-ref",
@@ -686,6 +664,135 @@ fn child(first: &[u8], blob: u8, count: u64) -> Vec<u8> {
 
 fn inner_of(level: u64, children: &[Vec<u8>]) -> Vec<u8> {
     map(&[(-1, uint(level)), (-2, array(children))])
+}
+
+/// The widest reference to a tree node: the widest epoch.
+fn widest_ref() -> Vec<u8> {
+    map(&[
+        (-1, b(1, 32)),
+        (-2, b(2, 32)),
+        (-3, uint(u64::from(u32::MAX))),
+    ])
+}
+
+/// The largest pack record the CDDL allows: 255 shard IDs and the widest numbers.
+fn widest_record(seq: u64) -> Vec<u8> {
+    map(&[
+        (-1, b(7, 16)),
+        (-2, uint(seq)),
+        (-3, uint(24)),
+        (-4, uint(255)),
+        (-5, uint(0)),
+        (-6, array(&vec![b(7, 32); 255])),
+        (-7, b(9, 32)),
+        (-8, uint(u64::from(u32::MAX))),
+        (-9, b(6, 104)),
+        (-10, uint(2)),
+    ])
+}
+
+/// The largest located ref: 8,952 bytes.
+fn widest_located() -> Vec<u8> {
+    map(&[
+        (-1, widest_ref()),
+        (-2, widest_record(u64::MAX)),
+        (-3, uint(8_000_000)),
+        (-4, uint(8_000_000)),
+    ])
+}
+
+/// `NodeParse` cases of two of the largest entries (leaves) and children (inner nodes) of every
+/// tree: a node must always hold two, or the tree could not grow (FS-95).
+fn largest_node_tests() -> Vec<TestCase> {
+    let key_entry = |n: u8| {
+        map(&[
+            (-1, b(n, 16)),
+            (-2, b(n, 16)),
+            (-3, b(3, 32)),
+            (-4, uint(u64::from(u32::MAX))),
+            (-5, b(4, 104)),
+        ])
+    };
+    let location_entry = |n: u8| {
+        let mut key = vec![1u8];
+        key.extend_from_slice(&[n; 48]);
+        map(&[(-1, bstr(&key)), (-2, b(0xFF, 16))])
+    };
+    let widest_child = |first: &[u8], located: Option<&[u8]>| {
+        map(&[
+            (-1, bstr(first)),
+            (-2, located.map_or_else(widest_ref, <[u8]>::to_vec)),
+            (-3, uint(4096)),
+        ])
+    };
+    let located = widest_located();
+    let loc_key = |n: u8| vec![n; 49];
+    let mut tests = Vec::new();
+    for (kind, comment, level, cbor) in [
+        (
+            "key-table",
+            "two of the largest key-table entries (185 bytes each)",
+            0,
+            leaf_of(&[key_entry(1), key_entry(2)]),
+        ),
+        (
+            "key-table",
+            "two of the largest key-table children (a 32-byte first key, the widest epoch)",
+            1,
+            inner_of(
+                1,
+                &[widest_child(&[1; 32], None), widest_child(&[2; 32], None)],
+            ),
+        ),
+        (
+            "location",
+            "two of the largest location entries (a 49-byte key and a pack ID, 71 bytes each)",
+            0,
+            leaf_of(&[location_entry(1), location_entry(2)]),
+        ),
+        (
+            "location",
+            "two of the largest location children (the largest located ref, 9,016 bytes each)",
+            1,
+            inner_of(
+                1,
+                &[
+                    widest_child(&loc_key(1), Some(&located)),
+                    widest_child(&loc_key(2), Some(&located)),
+                ],
+            ),
+        ),
+        (
+            "pack-table",
+            "two of the largest pack records (255 shard IDs, 8,860 bytes each)",
+            0,
+            leaf_of(&[widest_record(u64::MAX - 1), widest_record(u64::MAX)]),
+        ),
+        (
+            "pack-table",
+            "two of the largest pack-table children (the largest located ref, a pack_seq as first key)",
+            1,
+            inner_of(
+                1,
+                &[
+                    widest_child(&(u64::MAX - 1).to_be_bytes(), Some(&located)),
+                    widest_child(&u64::MAX.to_be_bytes(), Some(&located)),
+                ],
+            ),
+        ),
+    ] {
+        tests.push(node(
+            kind,
+            comment,
+            "LargestEntry",
+            level,
+            cbor,
+            "Ok",
+            // An inner node counts the entries below its children: two of 4,096.
+            Some(if level == 0 { 2 } else { 8192 }),
+        ));
+    }
+    tests
 }
 
 #[allow(clippy::too_many_lines, reason = "one table of cases")]
@@ -2802,6 +2909,11 @@ fn dek_tests(seed: &[u8; 32]) -> Vec<TestCase> {
 fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
     vec![
         (
+            "SealedSize",
+            &["FS-95", "FS-58", "FS-93", "T-39"],
+            "a sealed node is checked in this order: its hash (Binding), its length against 2,097,152 plus the 72 bytes of a seal (Limit), then the seal (Decrypt)",
+        ),
+        (
             "LargestEntry",
             &["FS-58", "FS-11", "T-39"],
             "the largest located ref the CDDL allows, which a node must hold twice over",
@@ -3015,13 +3127,31 @@ pub(crate) fn set() -> VectorSet {
         notes: notes(),
         groups: vec![
             ("StructureParse", structure_tests()),
-            ("NodeParse", node_tests()),
+            ("NodeParse", node_tests_all()),
             ("Split", crate::tv10_split::split_tests()),
-            ("TreeRead", tree_tests(&seed)),
+            ("TreeRead", tree_read_tests(&seed)),
             ("PackResolve", resolve_tests(&seed)),
             ("InlineRecord", table_tests()),
             ("LocatedTree", located_tests(&seed)),
             ("DekWrapOpen", dek_tests(&seed)),
         ],
     }
+}
+
+/// `TreeRead`: the trees of sealed nodes and the sealed-size cases of FS-95.
+fn tree_read_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut tests = tree_tests(seed);
+    let forest = Forest::labelled(seed, "sealed-size");
+    tests.extend(crate::split::sealed_size_cases(
+        &forest.kek,
+        &forest.vault,
+        Some("key-table"),
+    ));
+    tests
+}
+
+fn node_tests_all() -> Vec<TestCase> {
+    let mut tests = node_tests();
+    tests.extend(largest_node_tests());
+    tests
 }

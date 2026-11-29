@@ -236,6 +236,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         use super::*;
+        use crate::blob::open_meta_blob;
         use crate::index::IndexPath;
         use crate::table::test_support::{bstr, map, uint};
         use crate::tree::MAX_NODE_BYTES;
@@ -339,9 +340,23 @@ mod tests {
             assert_eq!(fresh_root.leaf_count, new_root.leaf_count);
             assert_eq!(fresh_root.level, new_root.level);
             for blob in &blobs {
-                fresh.push(blob.sealed().to_vec());
+                let opened = open_meta_blob(&index_key(), blob.blob_id(), blob.sealed());
+                fresh.push(opened.expect("opens").as_slice().to_vec());
             }
-            assert_eq!(placed.len(), fresh.len(), "the same nodes");
+            // The sealed bytes differ by nonce and the inner nodes hold the random IDs and hashes
+            // of their children, so the leaves are compared by their CBOR and the inner nodes by
+            // their number and size.
+            let split = |nodes: Vec<Vec<u8>>| -> (Vec<Vec<u8>>, Vec<usize>) {
+                let (mut leaves, inner): (Vec<_>, Vec<_>) = nodes
+                    .into_iter()
+                    .partition(|node| node.starts_with(&[0xA2, 0x20, 0x00]));
+                leaves.sort();
+                (leaves, inner.iter().map(Vec::len).collect())
+            };
+            let (placed_leaves, placed_inner) = split(placed.clone());
+            let (fresh_leaves, fresh_inner) = split(fresh);
+            assert_eq!(placed_leaves, fresh_leaves, "the same leaves");
+            assert_eq!(placed_inner, fresh_inner, "the same inner nodes");
             assert_eq!(read_all(&store, new_root), expected);
             // Every placed node is in the bound.
             assert!(placed.iter().all(|node| node.len() <= MAX_NODE_BYTES));

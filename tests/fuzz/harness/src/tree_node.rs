@@ -22,9 +22,10 @@ const FANOUT: u64 = 4096;
 ///
 /// # Panics
 ///
-/// If a node over 2 MiB is not `Limit`, a node that reads is not a document the oracle accepts, has more entries than its level
-/// allows, a leaf does not iterate exactly its count of strictly increasing keys, a wrong count
-/// does not give `Merkle`, or any failure is not what a reader gives.
+/// If a node over 2 MiB is not `Limit`, a node that reads is not a document the oracle accepts,
+/// has more entries than its level allows, a leaf does not iterate exactly its count of strictly
+/// increasing keys, a wrong count does not give `Merkle`, or any failure is not what a reader
+/// gives.
 pub fn tree_node(data: &[u8]) {
     let [kind, level, rest @ ..] = data else {
         return;

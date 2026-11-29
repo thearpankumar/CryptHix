@@ -44,8 +44,8 @@ const GROUPS: [(&str, usize); 7] = [
     ("Path", 37),
     ("EntryParse", 115),
     ("NodeParse", 36),
-    ("Split", 13),
-    ("IndexTree", 82),
+    ("Split", 15),
+    ("IndexTree", 87),
     ("ManifestCheck", 9),
     ("RootParse", 32),
 ];
@@ -402,7 +402,12 @@ enum Answer {
 
 fn tree(test: &Value) {
     let ring = ring(test);
-    let store = blobs(test);
+    let mut store = blobs(test);
+    if common::has_input(test, "junkLen") {
+        // Sealed bytes that are no seal, named by the root (`SealedSize`).
+        let id = BlobId::try_from_bytes(common::input_array(test, "rootBlobId")).expect("non-zero");
+        store.insert(id, vec![0xAA; usize_of(common::int(test, "junkLen"))]);
+    }
     let epoch = common::int(test, "rootEpoch");
     let root = TreeRoot::new(
         BlobRef::new(

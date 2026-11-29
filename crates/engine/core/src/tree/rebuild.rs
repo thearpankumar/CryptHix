@@ -335,11 +335,21 @@ mod tests {
 
         /// Nodes of the entries, with references that depend on placement order only.
         fn build(entries: &BTreeMap<u32, Fat>, limits: NodeLimits) -> (Placed, TreeRoot<BlobRef>) {
+            build_with(entries, limits, &|n, _| fake_ref(n))
+        }
+
+        /// As [`build`], with the reference of each node made by `make` from its place and
+        /// its CBOR.
+        fn build_with(
+            entries: &BTreeMap<u32, Fat>,
+            limits: NodeLimits,
+            make: &dyn Fn(usize, &[u8]) -> BlobRef,
+        ) -> (Placed, TreeRoot<BlobRef>) {
             let mut placed: Placed = Vec::new();
             let mut writer = TreeWriter::with_limits(
                 |level: u8, bytes: &[u8]| {
                     placed.push((level, bytes.to_vec()));
-                    Ok(fake_ref(placed.len()))
+                    Ok(make(placed.len(), bytes))
                 },
                 limits,
             );
@@ -357,6 +367,16 @@ mod tests {
             old: &BTreeMap<u32, Fat>,
             changes: &BTreeMap<u32, Option<Fat>>,
             limits: NodeLimits,
+        ) -> (Placed, TreeRoot<BlobRef>) {
+            rebuilt_with(old, changes, limits, &|n, _| fake_ref(n))
+        }
+
+        /// As [`rebuilt`], with the references of the new nodes made by `make`.
+        fn rebuilt_with(
+            old: &BTreeMap<u32, Fat>,
+            changes: &BTreeMap<u32, Option<Fat>>,
+            limits: NodeLimits,
+            make: &dyn Fn(usize, &[u8]) -> BlobRef,
         ) -> (Placed, TreeRoot<BlobRef>) {
             let keys = ring();
             let store = Store::default();
@@ -390,7 +410,7 @@ mod tests {
                 by_key,
                 |level: u8, bytes: &[u8]| {
                     placed.push((level, bytes.to_vec()));
-                    Ok(fake_ref(placed.len()))
+                    Ok(make(placed.len(), bytes))
                 },
                 limits,
             )
@@ -476,6 +496,46 @@ mod tests {
                     prop_assert_eq!(rebuilt(&current, &one, limits), build(&next, limits));
                     current = next;
                 }
+            }
+        }
+
+        /// A reference whose width depends on the node it names: an epoch of 1 to 5 bytes, as
+        /// epochs and located refs of different widths give (FS-95 item 2).
+        fn varied_ref(n: usize, bytes: &[u8]) -> BlobRef {
+            let width = bytes.iter().fold(n, |sum, byte| sum + usize::from(*byte)) % 5;
+            let sealed_under = [1u32, 24, 256, 65_536, 1 << 24][width];
+            BlobRef::new(
+                fake_ref(n).blob_id,
+                crate::table::test_support::hash(1),
+                Some(epoch(sealed_under)),
+            )
+        }
+
+        proptest! {
+            /// References of mixed widths: the nodes still depend on the content and the
+            /// references it is given, not on how the tree came to be, so a rebuild gives the
+            /// nodes of a fresh build, every node is within the bound and reads back.
+            #[test]
+            fn mixed_reference_widths_give_the_same_nodes_whatever_the_history(
+                old in btree_map(0u32..200, (4usize..40, 0usize..250), 0..60),
+                changes in btree_map(0u32..220, proptest::option::of((4usize..40, 0usize..250)), 0..30),
+                fanout in prop_oneof![Just(2usize), Just(3), Just(7), Just(4096)],
+                slack in 0usize..500,
+            ) {
+                let limits = limits(fanout, slack);
+                let old: BTreeMap<u32, Fat> = old.into_iter().map(|(k, s)| (k, fat(k, s))).collect();
+                let changes: BTreeMap<u32, Option<Fat>> = changes
+                    .into_iter()
+                    .map(|(k, s)| (k, s.map(|s| fat(k, s))))
+                    .collect();
+                let fresh = build_with(&apply(&old, &changes), limits, &varied_ref);
+                for (level, bytes) in &fresh.0 {
+                    prop_assert!(bytes.len() <= limits.max_bytes);
+                    prop_assert!(
+                        crate::tree::node::Node::<Fat, BlobRef>::decode_with(bytes, *level, limits).is_ok()
+                    );
+                }
+                prop_assert_eq!(rebuilt_with(&old, &changes, limits, &varied_ref), fresh);
             }
         }
 

@@ -3,7 +3,8 @@
 //! Eight groups. `StructureParse` reads one structure from its CBOR. `NodeParse` reads one tree
 //! node on its own; a node of the `location-sequence` pattern has `count` entries, entry `i`
 //! (from 1) being the location key `0x02 ‖ 24 zero bytes ‖ u64be(i)` and the pack `[0x11; 16]`.
-//! `TreeRead` gives a tree of sealed key-table nodes (`blobs`, cut by `blobLens`, with their IDs
+//! `TreeRead` (also `junkLen`: the root names that many bytes of 0xAA, `SealedSize`) gives a tree
+//! of sealed key-table nodes (`blobs`, cut by `blobLens`, with their IDs
 //! in `blobIds`) and the root reference, and iterates it or looks one key up. `PackResolve`
 //! gives a meta pack of class 18 as `body`, the sealed `header` and the shard's `preamble` and
 //! `sealedShardHeader`: the pack is `body ‖ zeros ‖ header ‖ u32be(len(header))`, the shard file
@@ -13,8 +14,8 @@
 //! pack table's `records` and a `locKey` to look up) or a pack table (`pack-table`) from the
 //! `root` located ref, level and count, through the meta packs given as parts (`shardIds`,
 //! `preambles`, `sealedShardHeaders`, `bodies` and `headers`, each cut by its `...Lens`; a pack
-//! is built as in `PackResolve`). `DekWrapOpen` opens the DEK of a key-table `entry`. `Split` writes a tree of the `pattern`'s
-//! `count` entries with the bounds `fanout` and `maxBytes` and checks the number of items in
+//! is built as in `PackResolve`). `DekWrapOpen` opens the DEK of a key-table `entry`. `Split` writes
+//! a tree of the `pattern`'s `count` entries with the bounds `fanout` and `maxBytes` and checks the number of items in
 //! every node, level by level (`widths`), or `Limit`; a `NodeParse` test with `padLen` reads the
 //! node `cbor` with an unknown key 1 of that many zero bytes added.
 
@@ -45,9 +46,9 @@ const FILE: &str = "crypthix/v0/tv-10-tables.json";
 /// The groups of TV-10 and their sizes.
 const GROUPS: [(&str, usize); 8] = [
     ("StructureParse", 163),
-    ("NodeParse", 40),
+    ("NodeParse", 46),
     ("Split", 7),
-    ("TreeRead", 34),
+    ("TreeRead", 39),
     ("PackResolve", 19),
     ("InlineRecord", 11),
     ("LocatedTree", 10),
@@ -283,7 +284,12 @@ fn blobs(test: &Value) -> HashMap<BlobId, Vec<u8>> {
 
 fn tree(test: &Value) {
     let ring = ring(test, &[2]);
-    let store = blobs(test);
+    let mut store = blobs(test);
+    if common::has_input(test, "junkLen") {
+        // Sealed bytes that are no seal, named by the root (`SealedSize`).
+        let id = BlobId::try_from_bytes(common::input_array(test, "rootBlobId")).expect("non-zero");
+        store.insert(id, vec![0xAA; usize_of(common::int(test, "junkLen"))]);
+    }
     let epoch = common::int(test, "rootEpoch");
     let root = TreeRoot::new(
         BlobRef::new(
