@@ -92,53 +92,77 @@ macro_rules! fixed_id {
 
 fixed_id!(
     /// The vault ID: `H(hash/vault-id, master_pk ‖ vault_nonce)[..16]` (FS-02).
-    VaultId, 16, clear
+    VaultId,
+    16,
+    clear
 );
 fixed_id!(
     /// The random nonce that goes into the vault ID.
-    VaultNonce, 16, clear
+    VaultNonce,
+    16,
+    clear
 );
 fixed_id!(
     /// A random device ID, chosen at enrolment.
-    DeviceId, 16, clear
+    DeviceId,
+    16,
+    clear
 );
 fixed_id!(
     /// A random share-slot ID.
-    SlotId, 16, clear
+    SlotId,
+    16,
+    clear
 );
 fixed_id!(
     /// A random share-set ID.
-    ShareSetId, 16, clear
+    ShareSetId,
+    16,
+    clear
 );
 fixed_id!(
     /// The ID of a queue-job sender: a daemon component, or a device on the bus (format spec
     /// section 16).
-    SenderId, 16, clear
+    SenderId,
+    16,
+    clear
 );
 fixed_id!(
     /// A shard ID: the BLAKE3 hash of the whole shard file, used as its name.
-    ShardId, 32, clear
+    ShardId,
+    32,
+    clear
 );
 fixed_id!(
     /// A key ID: the hash of a public key, named in signed envelopes.
-    KeyId, 32, clear
+    KeyId,
+    32,
+    clear
 );
 fixed_id!(
     /// A random object ID. Never stored in clear.
-    ObjectId, 16, hidden
+    ObjectId,
+    16,
+    hidden
 );
 fixed_id!(
     /// A random DEK ID. Never stored in clear.
-    DekId, 16, hidden
+    DekId,
+    16,
+    hidden
 );
 fixed_id!(
     /// A random pack ID. Never stored in clear.
-    PackId, 16, hidden
+    PackId,
+    16,
+    hidden
 );
 fixed_id!(
     /// A blob ID: keyed per object for ordinary data, random otherwise. Never stored in clear,
     /// since equal IDs reveal equal content.
-    BlobId, 32, hidden
+    BlobId,
+    32,
+    hidden
 );
 
 #[cfg(test)]
