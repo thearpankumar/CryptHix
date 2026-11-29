@@ -1,0 +1,102 @@
+//! The key of the location tree (FS-58, section 10.5).
+
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{BlobId, ObjectId};
+
+/// `0x01 ‖ object_id ‖ blob_id` (49 bytes) for a data blob, `kind ‖ blob_id` (33 bytes) for a
+/// meta blob of kind 0x02 to 0x06.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct LocKey(Vec<u8>);
+
+impl LocKey {
+    /// The key of a data blob.
+    #[must_use]
+    pub fn data(object_id: &ObjectId, blob_id: &BlobId) -> Self {
+        let mut bytes = Vec::with_capacity(49);
+        bytes.push(0x01);
+        bytes.extend_from_slice(object_id.as_bytes());
+        bytes.extend_from_slice(blob_id.as_bytes());
+        Self(bytes)
+    }
+
+    /// The key of a meta blob of `kind`, 0x02 (manifest) to 0x06 (pack-table node).
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Schema`] for any other kind byte.
+    pub fn meta(kind: u8, blob_id: &BlobId) -> Result<Self, FormatError> {
+        if !(0x02..=0x06).contains(&kind) {
+            return Err(FormatError::Schema);
+        }
+        let mut bytes = Vec::with_capacity(33);
+        bytes.push(kind);
+        bytes.extend_from_slice(blob_id.as_bytes());
+        Ok(Self(bytes))
+    }
+
+    /// Reads a key from a header: 33 bytes with a kind of 0x02 to 0x06, or 49 bytes with
+    /// `0x01` first.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Schema`] for any other length or leading byte.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
+        let valid = match (bytes.len(), bytes.first()) {
+            (49, Some(0x01)) => true,
+            (33, Some(kind)) => (0x02..=0x06).contains(kind),
+            _ => false,
+        };
+        if valid {
+            Ok(Self(bytes.to_vec()))
+        } else {
+            Err(FormatError::Schema)
+        }
+    }
+
+    /// The key's bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blob_id() -> BlobId {
+        BlobId::try_from_bytes([7; 32]).expect("non-zero")
+    }
+
+    #[test]
+    fn data_key_is_49_bytes_with_the_marker() {
+        let key = LocKey::data(
+            &ObjectId::try_from_bytes([3; 16]).expect("non-zero"),
+            &blob_id(),
+        );
+        let mut expected = vec![1u8];
+        expected.extend_from_slice(&[3; 16]);
+        expected.extend_from_slice(&[7; 32]);
+        assert_eq!(key.as_bytes(), expected.as_slice());
+    }
+
+    #[test]
+    fn meta_key_is_kind_and_blob_id() {
+        let key = LocKey::meta(0x05, &blob_id()).expect("kind");
+        let mut expected = vec![5u8];
+        expected.extend_from_slice(&[7; 32]);
+        assert_eq!(key.as_bytes(), expected.as_slice());
+    }
+
+    #[test]
+    fn other_kinds_and_shapes_are_schema_errors() {
+        for kind in [0x00, 0x01, 0x07, 0x08, 0xff] {
+            assert_eq!(LocKey::meta(kind, &blob_id()), Err(FormatError::Schema));
+        }
+        assert_eq!(LocKey::from_bytes(&[1; 33]), Err(FormatError::Schema));
+        assert_eq!(LocKey::from_bytes(&[2; 49]), Err(FormatError::Schema));
+        assert_eq!(LocKey::from_bytes(&[2; 32]), Err(FormatError::Schema));
+        assert_eq!(LocKey::from_bytes(&[]), Err(FormatError::Schema));
+        assert!(LocKey::from_bytes(&[2; 33]).is_ok());
+    }
+}
