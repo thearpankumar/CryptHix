@@ -2,8 +2,10 @@
 //! the path index (format spec 10.5, 12; FS-72).
 //!
 //! A tree is a sorted list of entries in nodes of at most 4,096 entries and 2 MiB of CBOR
-//! ([`MAX_NODE_BYTES`], FS-95). Each level is filled left to right, a node taking the next item
-//! unless it would pass either bound, so the same content gives the same nodes ([`TreeWriter`]).
+//! ([`MAX_NODE_BYTES`], FS-95). Each level is cut into nodes at keyed content-defined
+//! boundaries (at least [`MIN_NODE_ITEMS`] items apart) and at those bounds, so the same content
+//! under the same epoch's key gives the same nodes and a small change changes only the nodes
+//! near it ([`TreeWriter`], `split_rule`).
 //! A node is sealed as a meta blob; a leaf (level 0) holds entries and any other node holds
 //! children `{first key, reference, leaf count}`. The root
 //! reference carries the root node's level and the total count ([`TreeRoot`], FS-72).
@@ -21,6 +23,8 @@
 mod limits;
 #[cfg(test)]
 mod locality_tests;
+#[cfg(test)]
+mod measure_tests;
 mod node;
 mod node_source;
 mod open_node;

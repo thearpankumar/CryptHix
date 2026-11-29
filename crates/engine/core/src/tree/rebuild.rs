@@ -55,15 +55,14 @@ impl From<WriteError> for RebuildError {
 /// under that key, `None` removes it (a key that is not there is ignored).
 ///
 /// The old tree is read in order, merged with the changes, and written again through a
-/// [`TreeWriter`], so the result is exactly the tree of the new content: the same entries give
-/// the same nodes, whatever the history (section 10.5). Memory is that of one pass of the
+/// [`TreeWriter`], so the result is exactly the tree of the new content: the same entries under
+/// the same key give the same nodes, whatever the history (section 10.5). Memory is that of one pass of the
 /// reader and the writer, never the whole tree. The old tree is checked as it is read (FS-72),
 /// so a damaged old tree stops the rebuild with the reader's error. The cost is one pass over
 /// the whole tree, and every node of the new tree is sealed and stored again. Reusing the
-/// unchanged nodes was weighed in part 7 and left out: a reused blob must not be a garbage
-/// collection candidate (FS-91, which the local storage item implements), and the reader gives
-/// no node-level access yet. The result would be the same tree, so it can be added without a
-/// format change.
+/// unchanged nodes is part 7d: the split rule (FS-95) already makes a change local, so the
+/// unchanged nodes are the same nodes, but this function still reads the old tree whole and
+/// writes the new one whole.
 ///
 /// # Errors
 ///
