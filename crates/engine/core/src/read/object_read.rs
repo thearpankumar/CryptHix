@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_hash_that_is_not_the_index_entrys_is_binding_before_anything_is_decrypted() {
+    fn a_manifest_hash_that_is_not_the_index_entry_is_binding_before_anything_is_decrypted() {
         with_file(|_, mut file, reader| {
             file.manifest_ref.blob_hash = hash::hash(HashLabel::Blob, b"another manifest");
             // A wrong version too: were the hash not checked first, the AAD would make the open
@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_that_is_not_the_index_entrys_is_binding() {
+    fn a_manifest_that_is_not_the_index_entry_is_binding() {
         // A class that the signed manifest does not have: everything before the binding passes.
         with_file(|_, mut file, reader| {
             file.class = ObjectClass::Secret;

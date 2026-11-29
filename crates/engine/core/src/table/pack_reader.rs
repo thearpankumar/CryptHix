@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_length_that_is_not_the_entrys_is_binding_before_the_blob_is_copied() {
+    fn a_signed_length_that_is_not_the_entry_is_binding_before_the_blob_is_copied() {
         // F-013, FS-67: the entry of key 2 is 300 bytes. Every other length, from the
         // uncached path and from a warm cache, is `Binding`; the right one reads.
         let pack = make_pack(3, 1, PackKind::Meta, &blobs());
