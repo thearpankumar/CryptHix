@@ -33,8 +33,9 @@ pub enum WriteError {
     Random(RandomError),
     /// The CX-AEAD seal of a blob, a pack header, a shard header or a manifest failed.
     Seal(SealError),
-    /// zstd itself failed (FS-53): it could not make a context, refused a parameter, failed
-    /// to compress, or is not the libzstd version FS-53 pins. Named like
+    /// zstd itself failed (FS-53): it refused a parameter, failed to compress, or is not the
+    /// libzstd version FS-53 pins. Running out of protected memory for its context or workspace
+    /// is [`Memory`](WriteError::Memory), never this. Named like
     /// [`ReadError::Zstd`](crate::error::ReadError::Zstd).
     Zstd(CompressError),
     /// The input breaks a format rule, with the error a reader would give: `Limit` for a chunk
@@ -133,7 +134,7 @@ mod tests {
             (MemError::MapFailed.into(), &MemError::MapFailed),
             (RandomError.into(), &RandomError),
             (SealError::TooLong.into(), &SealError::TooLong),
-            (CompressError::Context.into(), &CompressError::Context),
+            (CompressError::Zstd("x").into(), &CompressError::Zstd("x")),
             (FormatError::Limit.into(), &FormatError::Limit),
             (WriteError::Key(key), &key),
         ];

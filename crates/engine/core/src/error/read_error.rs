@@ -33,9 +33,9 @@ pub enum ReadError {
     Format(FormatError),
     /// No protected memory for the plaintext (O1).
     Memory(MemError),
-    /// zstd itself failed: it could not make or reset a decompression context, ran out of
-    /// memory while decoding, or is not the libzstd version FS-53 pins
-    /// ([`CompressError::Version`]). Not a format error: it depends on the reader, not on the
+    /// zstd itself failed: it could not reset a decompression context, or is not the libzstd
+    /// version FS-53 pins ([`CompressError::Version`]). Running out of protected memory for its
+    /// context or buffers is [`Memory`](ReadError::Memory), never this. Not a format error: it depends on the reader, not on the
     /// frame. Named like [`WriteError::Zstd`](crate::error::WriteError::Zstd).
     Zstd(CompressError),
     /// A key could not be derived for a reason neither `Format` nor `Memory` names.
@@ -114,8 +114,8 @@ mod tests {
             (FormatError::Binding.into(), &FormatError::Binding),
             (MemError::MapFailed.into(), &MemError::MapFailed),
             (
-                ReadError::Zstd(CompressError::Context),
-                &CompressError::Context,
+                ReadError::Zstd(CompressError::Zstd("x")),
+                &CompressError::Zstd("x"),
             ),
             (
                 ReadError::Key(KeyError::Random(RandomError)),

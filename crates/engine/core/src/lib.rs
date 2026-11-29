@@ -42,7 +42,9 @@
 //! ([`secure_mem`](crypthix_crypto::secure_mem)). zstd's working memory (its compression and decompression contexts, which keep
 //! pieces of chunk plaintext) comes from the same protected memory through a `ZSTD_customMem`
 //! allocator in `crypthix-crypto` (R-26, see [`compress`]). Residuals remain: copies in registers and on
-//! the stack that no allocator reaches (inside libzstd and in the compiler's spills), and the gear
+//! the stack that no allocator reaches (inside libzstd and in the compiler's spills); the bytes of the
+//! last chunk in a kept zstd context, protected but not wiped until `Compressor::wipe`,
+//! `Decompressor::wipe` or a drop; and the gear
 //! table, kept in a `SecretBuf` rather than secret pages, is assumed to leak, since keyed
 //! chunkers have been attacked from observed chunk sizes; Padmé only coarsens those sizes and
 //! packs hide them (T-84).

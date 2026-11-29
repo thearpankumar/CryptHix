@@ -5,13 +5,11 @@
 )]
 
 use std::ffi::{c_int, c_void};
-use std::ptr::NonNull;
 
 use zstd_sys::{ZSTD_CCtx, ZSTD_cParameter};
 
-use crate::secure_mem::fork_generation::{self, Generation};
 use crate::secure_mem::zstd_failure::ZstdFailure;
-use crate::secure_mem::{MemError, zstd_ffi};
+use crate::secure_mem::zstd_ffi::{self, Owned};
 
 /// A compression parameter, as `ZSTD_CCtx_setParameter` takes it.
 #[non_exhaustive]
@@ -34,7 +32,9 @@ pub enum ZstdCParameter {
 /// core dumps and forked children, behind guard pages, wiped when libzstd frees it (when the
 /// context is dropped, or when libzstd replaces a workspace that no longer fits or has been far
 /// too large for a long time). Memory libzstd keeps in the context between calls stays in
-/// protected memory too.
+/// protected memory too, with the bytes of the last chunk in it until it is overwritten or the
+/// context is dropped: libzstd frees nothing on a reset, so nothing is wiped then. Drop the
+/// context to wipe it.
 ///
 /// One allocation is one mapping (see [`SecretBuf`](crate::secure_mem::SecretBuf) for its cost),
 /// and a context holds two (itself and its workspace) once it has compressed. Keep and reuse a
@@ -42,16 +42,10 @@ pub enum ZstdCParameter {
 ///
 /// It can be moved to another thread but not shared (`Send`, not `Sync`). In a child forked
 /// without `exec` after it was made its memory is not there ([`secure_mem`](crate::secure_mem#fork)):
-/// every method panics, and dropping it frees nothing.
+/// every method fails with [`ZstdFailure::Forked`], and dropping it frees nothing.
 pub struct ZstdCctx {
-    context: NonNull<ZSTD_CCtx>,
-    generation: Generation,
+    context: Owned<ZSTD_CCtx>,
 }
-
-// SAFETY: the context is memory this value owns alone and libzstd keeps no thread-local state
-// for it, so it may be used from any one thread at a time, which `&mut self` ensures. Its
-// allocator callbacks are thread safe (`zstd_block`).
-unsafe impl Send for ZstdCctx {}
 
 impl ZstdCctx {
     /// A context with libzstd's defaults, which are what `ZSTD_createCCtx` gives: the same code
@@ -62,36 +56,18 @@ impl ZstdCctx {
     /// - [`ZstdFailure::Version`] if the linked libzstd is not 1.5.7.
     /// - [`ZstdFailure::Memory`] if protected memory cannot be had for the context.
     pub fn new() -> Result<Self, ZstdFailure> {
-        zstd_ffi::check_version()?;
-        let generation = fork_generation::current();
-        // SAFETY: the callbacks are sound for any call libzstd makes (`zstd_block`), match the
-        // declared signatures, and need no state, so `opaque` null and no lifetime to keep.
-        let context = unsafe { zstd_ffi::ZSTD_createCCtx_advanced(zstd_ffi::custom_mem()) };
-        let context = NonNull::new(context).ok_or(ZstdFailure::Memory(MemError::MapFailed))?;
-        Ok(Self {
-            context,
-            generation,
-        })
-    }
-
-    /// The raw context, after checking this process made it.
-    fn live(&self) -> *mut ZSTD_CCtx {
-        assert!(
-            self.generation == fork_generation::current(),
-            "a zstd context made before fork is not in the child"
-        );
-        self.context.as_ptr()
+        // SAFETY: the matching constructor and destructor of libzstd.
+        let context =
+            unsafe { Owned::new(zstd_ffi::ZSTD_createCCtx_advanced, zstd_sys::ZSTD_freeCCtx) }?;
+        Ok(Self { context })
     }
 
     /// Sets a parameter.
     ///
     /// # Errors
     ///
-    /// [`ZstdFailure::Code`] if libzstd refuses the value.
-    ///
-    /// # Panics
-    ///
-    /// In a child forked without `exec` after the context was made.
+    /// - [`ZstdFailure::Code`] if libzstd refuses the value.
+    /// - [`ZstdFailure::Forked`] in a child forked without `exec` after the context was made.
     pub fn set_parameter(&mut self, parameter: ZstdCParameter) -> Result<(), ZstdFailure> {
         use ZSTD_cParameter::{
             ZSTD_c_checksumFlag, ZSTD_c_compressionLevel, ZSTD_c_contentSizeFlag,
@@ -106,8 +82,9 @@ impl ZstdCctx {
             ZstdCParameter::ChecksumFlag(on) => (ZSTD_c_checksumFlag, c_int::from(on)),
             ZstdCParameter::DictIdFlag(on) => (ZSTD_c_dictIDFlag, c_int::from(on)),
         };
-        // SAFETY: `live` is a context this value owns and no one else uses (`&mut self`).
-        let result = unsafe { zstd_sys::ZSTD_CCtx_setParameter(self.live(), name, value) };
+        let context = self.context.live()?;
+        // SAFETY: `context` is one this value owns and no one else uses (`&mut self`).
+        let result = unsafe { zstd_sys::ZSTD_CCtx_setParameter(context, name, value) };
         zstd_ffi::check(result).map(|_| ())
     }
 
@@ -120,12 +97,9 @@ impl ZstdCctx {
     ///
     /// - [`ZstdFailure::Memory`] if libzstd needed protected memory it could not get.
     /// - [`ZstdFailure::Code`] for any other failure, such as `dst` too small.
-    ///
-    /// # Panics
-    ///
-    /// In a child forked without `exec` after the context was made.
+    /// - [`ZstdFailure::Forked`] in a child forked without `exec` after the context was made.
     pub fn compress2(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize, ZstdFailure> {
-        let context = self.live();
+        let context = self.context.live()?;
         // SAFETY: `context` is owned and exclusive (`&mut self`); the pointers and lengths come
         // from live slices, `dst` writable for its length and `src` readable for its length,
         // and libzstd keeps neither after the call returns (the session is reset on failure,
@@ -151,18 +125,6 @@ impl ZstdCctx {
             }
         }
         result
-    }
-}
-
-impl Drop for ZstdCctx {
-    fn drop(&mut self) {
-        // In a child forked after it was made the memory is not there and, once reused, is
-        // someone else's: leave it. Otherwise libzstd hands every block back to `zstd_block`,
-        // which wipes it.
-        if self.generation == fork_generation::current() {
-            // SAFETY: made by `ZSTD_createCCtx_advanced`, freed once, here.
-            unsafe { zstd_sys::ZSTD_freeCCtx(self.context.as_ptr()) };
-        }
     }
 }
 
@@ -423,6 +385,27 @@ mod tests {
         for worker in workers {
             worker.join().expect("no panic");
         }
+    }
+
+    /// A context made here and dropped on another thread leaves no live block behind on this
+    /// one, and what that thread frees is wiped first.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn a_context_dropped_on_another_thread_leaves_nothing_live_and_wiped() {
+        use crate::secure_mem::zstd_probe;
+        let mut cctx = ZstdCctx::new().expect("context");
+        fs53(&mut cctx);
+        ours(&mut cctx, &text(100_000));
+        assert_ne!(zstd_probe::live_blocks().len(), 0);
+        let (frees, unwiped) = std::thread::spawn(move || {
+            drop(cctx);
+            zstd_probe::frees_and_unwiped()
+        })
+        .join()
+        .expect("no panic");
+        assert!(frees >= 2, "the context and its workspace: {frees}");
+        assert_eq!(unwiped, 0, "freed wiped, on the thread that freed them");
+        assert_eq!(zstd_probe::live_blocks().len(), 0, "and gone from this one");
     }
 
     #[test]

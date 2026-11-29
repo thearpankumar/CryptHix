@@ -4,12 +4,12 @@
     reason = "callbacks called from C, which hand memory out and take it back as raw pointers"
 )]
 
-#[cfg(test)]
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem;
 use std::ptr;
 
+use crate::secure_mem::MemError;
 use crate::secure_mem::secret_vec::SecretVec;
 #[cfg(any(test, feature = "vectors"))]
 use crate::secure_mem::zstd_probe;
@@ -25,21 +25,44 @@ struct Header {
 /// Bytes between the start of a mapping and the block handed to libzstd.
 const HEADER: usize = mem::size_of::<Header>();
 
+std::thread_local! {
+    /// Why the latest allocation on this thread returned null. libzstd reports a null only as
+    /// `ZSTD_error_memory_allocation`, so the callback keeps the cause for [`take_refusal`].
+    static REFUSED: Cell<Option<MemError>> = const { Cell::new(None) };
+}
+
+fn refuse(error: MemError) -> *mut u8 {
+    // No destructor, so the local is there whenever a callback runs.
+    let _ = REFUSED.try_with(|refused| refused.set(Some(error)));
+    ptr::null_mut()
+}
+
+/// The cause of the latest refusal on this thread, cleared: [`MemError::MapFailed`] when none was
+/// recorded, as when the error did not come from a refusal of this allocator.
+pub(super) fn take_refusal() -> MemError {
+    REFUSED
+        .try_with(Cell::take)
+        .ok()
+        .flatten()
+        .unwrap_or(MemError::MapFailed)
+}
+
 /// A block of `size` bytes, aligned to 64 bytes, or null.
 ///
 /// Never panics and never aborts: a size that cannot be added to the header, a mapping the
 /// kernel refuses and an injected failure all give null, which libzstd reports as its own
-/// allocation error.
+/// allocation error; [`take_refusal`] then says which it was.
 pub(super) fn allocate(size: usize) -> *mut u8 {
     #[cfg(any(test, feature = "vectors"))]
     if zstd_probe::should_fail() {
-        return ptr::null_mut();
+        return refuse(MemError::MapFailed);
     }
     let Some(total) = size.checked_add(HEADER) else {
-        return ptr::null_mut();
+        return refuse(MemError::TooLarge);
     };
-    let Ok(mut mapping) = SecretVec::<u8>::try_new(total) else {
-        return ptr::null_mut();
+    let mut mapping = match SecretVec::<u8>::try_new(total) {
+        Ok(mapping) => mapping,
+        Err(error) => return refuse(error),
     };
     // A fresh, non-empty mapping of this process, so its pointer is there and can be taken.
     let base = mapping.as_mut_slice().as_mut_ptr();
@@ -247,6 +270,38 @@ mod tests {
             }
             assert_eq!(zstd_probe::live_blocks().len(), 0);
         }
+    }
+
+    /// Off Linux and under Miri a block is wiped heap memory and `status` says why, as for any
+    /// plaintext buffer (R-26): the fallback is reported, never silent.
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[test]
+    fn without_protected_memory_a_block_says_why_it_is_on_the_heap() {
+        let block = allocate(100);
+        assert!(!block.is_null());
+        assert_eq!(block.addr() % 64, 0, "aligned on the heap too");
+        let status = crate::secure_mem::status();
+        assert_eq!(status.buffer_level, Some(crate::secure_mem::Level::Heap));
+        assert_eq!(
+            status.buffer_reason,
+            Some(crate::secure_mem::Fallback::Platform)
+        );
+        WIPED_AT_FREE.set(None);
+        // SAFETY: from `allocate`, released once.
+        unsafe { release(block) };
+        assert_eq!(WIPED_AT_FREE.get(), Some(true), "wiped on free");
+    }
+
+    #[test]
+    fn a_refusal_records_its_cause_once() {
+        let _ = take_refusal();
+        assert!(allocate(usize::MAX).is_null());
+        assert_eq!(take_refusal(), MemError::TooLarge);
+        assert_eq!(take_refusal(), MemError::MapFailed, "taken, and none left");
+        let guard = zstd_probe::fail_allocation(0);
+        assert!(allocate(10).is_null());
+        drop(guard);
+        assert_eq!(take_refusal(), MemError::MapFailed);
     }
 
     #[test]

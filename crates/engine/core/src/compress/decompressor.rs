@@ -26,6 +26,17 @@ impl Decompressor {
         Self { dctx: None }
     }
 
+    /// Wipes everything zstd holds for this decompressor: its context, with the decoded literals
+    /// and any stream buffer, is freed, and libzstd's allocator wipes each block before it
+    /// unmaps it, so no byte of the last frame is left in zstd's working memory. The next frame
+    /// makes a context again, which costs a mapping; call this when decoding pauses (the end of a
+    /// read, an idle reader), not between the chunks of one (a kept context holds the bytes of its
+    /// last frame, in protected memory, until this or its drop: libzstd frees nothing when a
+    /// session ends).
+    pub fn wipe(&mut self) {
+        self.dctx = None;
+    }
+
     /// The `plain_len` bytes `frame` decompresses to.
     ///
     /// In this order, each failure being `Decompress` (FS-53) unless said otherwise:
@@ -200,6 +211,41 @@ mod tests {
             decompressor.dctx.is_none(),
             "no context for a refused length"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn wiping_frees_every_block_and_the_next_frame_decodes_again() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let data = text(300_000);
+        let frame = frame_of(&data, &[]);
+        let mut decompressor = Decompressor::new();
+        let plain = decompressor.decode(&frame, 300_000).expect("decodes");
+        assert_eq!(plain.as_slice(), data.as_slice());
+        assert_ne!(zstd_probe::live_blocks().len(), 0);
+        decompressor.wipe();
+        assert!(decompressor.dctx.is_none());
+        assert_eq!(
+            zstd_probe::live_blocks().len(),
+            0,
+            "freed, and wiped as freed"
+        );
+        decompressor.wipe();
+        let again = decompressor
+            .decode(&frame, 300_000)
+            .expect("a context is made again");
+        assert_eq!(again.as_slice(), data.as_slice());
+        // A failed allocation of the new context is the memory error and leaves nothing live.
+        decompressor.wipe();
+        {
+            let _guard = zstd_probe::fail_allocation(0);
+            assert_eq!(
+                decompressor.decode(&frame, 300_000).map(|_| ()),
+                Err(ReadError::Memory(MemError::MapFailed))
+            );
+        }
+        assert_eq!(zstd_probe::live_blocks().len(), 0);
+        assert!(decompressor.decode(&frame, 300_000).is_ok());
     }
 
     #[test]

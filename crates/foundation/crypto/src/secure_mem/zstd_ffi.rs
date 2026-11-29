@@ -23,11 +23,13 @@
 
 use std::ffi::c_void;
 use std::mem;
+use std::ptr::NonNull;
 
 use zstd_sys::{ZSTD_CCtx, ZSTD_DCtx};
 
+use crate::secure_mem::fork_generation::{self, Generation};
+use crate::secure_mem::zstd_block;
 use crate::secure_mem::zstd_failure::ZstdFailure;
-use crate::secure_mem::{MemError, zstd_block};
 
 /// `ZSTD_allocFunction`: a block of `size` bytes, or null; never aborts.
 pub(super) type AllocFunction = extern "C" fn(opaque: *mut c_void, size: usize) -> *mut c_void;
@@ -90,8 +92,72 @@ pub(super) fn check_version() -> Result<(), ZstdFailure> {
     }
 }
 
+/// A libzstd context (`ZSTD_CCtx` or `ZSTD_DCtx`) that this process made with the protected
+/// allocator and owns alone: the one place that checks the version before the first call, the
+/// fork rule and the drop, for both context types.
+pub(super) struct Owned<T> {
+    context: NonNull<T>,
+    generation: Generation,
+    free: unsafe extern "C" fn(*mut T) -> usize,
+}
+
+// SAFETY: the context is memory this value owns alone and libzstd keeps no thread-local state
+// for it, so it may be used from any one thread at a time, which the `&mut self` of every
+// method of the types that hold it ensures. Its allocator callbacks are thread safe
+// (`zstd_block`). Not `Sync`: the pointer makes it neither, and nothing here changes that.
+unsafe impl<T> Send for Owned<T> {}
+
+impl<T> Owned<T> {
+    /// Makes a context with `create`, after the version check: libzstd is not called before it.
+    ///
+    /// # Safety
+    ///
+    /// `create` is `ZSTD_createCCtx_advanced` or `ZSTD_createDCtx_advanced`, and `free` the
+    /// matching `ZSTD_freeCCtx` or `ZSTD_freeDCtx`.
+    pub(super) unsafe fn new(
+        create: unsafe extern "C" fn(CustomMem) -> *mut T,
+        free: unsafe extern "C" fn(*mut T) -> usize,
+    ) -> Result<Self, ZstdFailure> {
+        check_version()?;
+        let generation = fork_generation::current();
+        // SAFETY: the callbacks are sound for any call libzstd makes (`zstd_block`), match the
+        // declared signatures, and need no state, so `opaque` null and no lifetime to keep; the
+        // caller says `create` is a libzstd constructor.
+        let context = unsafe { create(custom_mem()) };
+        let context =
+            NonNull::new(context).ok_or_else(|| ZstdFailure::Memory(zstd_block::take_refusal()))?;
+        Ok(Self {
+            context,
+            generation,
+            free,
+        })
+    }
+
+    /// The raw context, or [`ZstdFailure::Forked`] in a child forked without `exec` since it was
+    /// made, whose memory is not there.
+    pub(super) fn live(&self) -> Result<*mut T, ZstdFailure> {
+        if self.generation == fork_generation::current() {
+            Ok(self.context.as_ptr())
+        } else {
+            Err(ZstdFailure::Forked)
+        }
+    }
+}
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        // In a child forked after it was made the memory is not there and, once reused, is
+        // someone else's: leave it. Otherwise libzstd hands every block back to `zstd_block`,
+        // which wipes it.
+        if self.generation == fork_generation::current() {
+            // SAFETY: made by the matching constructor, freed once, here.
+            unsafe { (self.free)(self.context.as_ptr()) };
+        }
+    }
+}
+
 /// A libzstd `size_t` result as a `Result`: an error code, or the count it returned. Running out
-/// of memory is [`ZstdFailure::Memory`].
+/// of memory is [`ZstdFailure::Memory`], with the cause the allocator recorded.
 pub(super) fn check(result: usize) -> Result<usize, ZstdFailure> {
     // SAFETY: pure functions of their argument.
     let (is_error, code) = unsafe {
@@ -103,7 +169,7 @@ pub(super) fn check(result: usize) -> Result<usize, ZstdFailure> {
     if !is_error {
         Ok(result)
     } else if code == zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation {
-        Err(ZstdFailure::Memory(MemError::MapFailed))
+        Err(ZstdFailure::Memory(zstd_block::take_refusal()))
     } else {
         Err(ZstdFailure::Code(result))
     }
@@ -111,44 +177,16 @@ pub(super) fn check(result: usize) -> Result<usize, ZstdFailure> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::process::Command;
-
     use super::*;
+    use crate::secure_mem::MemError;
 
-    /// `zstd.h` of the libzstd that `zstd-sys` builds, found through `cargo metadata`.
-    fn vendored_header() -> String {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-        let output = Command::new(cargo)
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--offline",
-                "--manifest-path",
-            ])
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-            .output()
-            .expect("cargo runs");
-        assert!(output.status.success(), "cargo metadata failed");
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("cargo metadata is JSON");
-        let manifest = metadata["packages"]
-            .as_array()
-            .expect("packages")
-            .iter()
-            .find(|package| package["name"] == "zstd-sys")
-            .and_then(|package| package["manifest_path"].as_str())
-            .expect("zstd-sys is a dependency");
-        let header = PathBuf::from(manifest).with_file_name("zstd/lib/zstd.h");
-        std::fs::read_to_string(header).expect("the vendored zstd.h")
-    }
+    /// `zstd.h` of the libzstd that `zstd-sys` builds, whose path the build script of this crate
+    /// takes from `zstd-sys`'s own report (`DEP_ZSTD_INCLUDE`).
+    const HEADER: &str = include_str!(env!("CRYPTHIX_ZSTD_HEADER"));
 
     /// The declarations above are what the vendored header of libzstd 1.5.7 says, line for line.
     #[test]
-    #[cfg_attr(miri, ignore = "runs cargo")]
     fn the_declarations_are_the_ones_of_the_vendored_header() {
-        let header = vendored_header();
         for line in [
             "typedef void* (*ZSTD_allocFunction) (void* opaque, size_t size);",
             "typedef void  (*ZSTD_freeFunction) (void* opaque, void* address);",
@@ -159,7 +197,7 @@ mod tests {
             "#define ZSTD_VERSION_MINOR    5",
             "#define ZSTD_VERSION_RELEASE  7",
         ] {
-            assert!(header.contains(line), "zstd.h no longer says: {line}");
+            assert!(HEADER.contains(line), "zstd.h no longer says: {line}");
         }
     }
 
@@ -175,9 +213,21 @@ mod tests {
         let memory =
             (zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize).wrapping_neg();
         let other = (zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize).wrapping_neg();
+        let _ = zstd_block::take_refusal();
         assert_eq!(check(memory), Err(ZstdFailure::Memory(MemError::MapFailed)));
         assert_eq!(check(other), Err(ZstdFailure::Code(other)));
         assert_eq!(check(0), Ok(0));
         assert_eq!(check(1234), Ok(1234));
+    }
+
+    /// The cause the allocator recorded is the one reported, and a refusal is reported once.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn the_memory_error_names_the_refusal_that_caused_it() {
+        let memory =
+            (zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize).wrapping_neg();
+        assert!(zstd_block::allocate(usize::MAX).is_null());
+        assert_eq!(check(memory), Err(ZstdFailure::Memory(MemError::TooLarge)));
+        assert_eq!(check(memory), Err(ZstdFailure::Memory(MemError::MapFailed)));
     }
 }

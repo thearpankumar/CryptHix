@@ -13,10 +13,6 @@ use crate::limits::ZSTD_VERSION;
 #[must_use]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CompressError {
-    /// zstd could not make a context. Not returned since zstd's memory comes from protected
-    /// memory: a context that cannot be allocated is the `Memory` kind of
-    /// [`WriteError`] and [`ReadError`], never this.
-    Context,
     /// zstd returned an error; its name from `ZSTD_getErrorName`.
     Zstd(&'static str),
     /// The linked libzstd is not the version FS-53 pins
@@ -32,16 +28,19 @@ impl CompressError {
     }
 
     /// What a failed call into libzstd that was not a lack of memory means: its error name, or the
-    /// version that is linked. `Memory` is never this: it is the `Memory` kind of the callers'
-    /// errors (see the `From` impls below).
+    /// version that is linked. A lack of memory is never this: it is the `Memory` kind of the
+    /// callers' errors (see the `From` impls below), which map it before they call this.
     pub(crate) fn from_failure(failure: ZstdFailure) -> Self {
         match failure {
             ZstdFailure::Code(code) => Self::from_code(code),
             ZstdFailure::Version(linked) => CompressError::Version(linked),
             ZstdFailure::Position => CompressError::Zstd("a buffer position past its end"),
-            // Callers map it to their `Memory` kind first; if one did not, this is still the
-            // truth about it and not a verdict on the data.
-            ZstdFailure::Memory(_) | _ => CompressError::Context,
+            ZstdFailure::Forked => {
+                CompressError::Zstd("a zstd context made before fork is not usable in the child")
+            }
+            // A mapping mistake fails loudly as a zstd error that says so, never as a verdict on
+            // the data or as a context that could not be made (which no longer exists).
+            ZstdFailure::Memory(_) | _ => CompressError::Zstd("unexpected libzstd failure"),
         }
     }
 
@@ -58,7 +57,6 @@ impl CompressError {
 impl fmt::Display for CompressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CompressError::Context => f.write_str("zstd could not allocate a context"),
             CompressError::Zstd(name) => write!(f, "zstd failed: {name}"),
             CompressError::Version(linked) => write!(
                 f,

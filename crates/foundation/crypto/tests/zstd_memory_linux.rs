@@ -7,9 +7,10 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::process::Command;
 
+use crypthix_crypto::key::SealKey;
 use crypthix_crypto::secure_mem::zstd_probe::{self, LiveBlock};
 use crypthix_crypto::secure_mem::{
-    self, Level, ZstdCParameter, ZstdCctx, ZstdDParameter, ZstdDctx,
+    self, Config, Fallback, Level, ZstdCParameter, ZstdCctx, ZstdDParameter, ZstdDctx, ZstdFailure,
 };
 
 /// Set, to the name of its test, in the child process [`in_child`] starts.
@@ -153,11 +154,21 @@ fn every_live_allocation_is_dump_excluded_unforkable_and_between_guard_pages() {
     check_blocks(&blocks, None);
 }
 
+fn required() -> bool {
+    std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_some_and(|value| value == "1")
+}
+
+/// Skips where the limit has no room, saying so, and fails there where
+/// `CRYPTHIX_REQUIRE_SECRETMEM=1` says the system has what the check needs (CI sets it).
 #[test]
 #[expect(clippy::print_stderr, reason = "a skipped check says so")]
 fn a_small_context_is_locked_when_the_limit_has_room() {
     let limit = rustix::process::getrlimit(rustix::process::Resource::Memlock);
     if limit.current.is_some_and(|bytes| bytes < 4 << 20) {
+        assert!(
+            !required(),
+            "RLIMIT_MEMLOCK is below 4 MiB, but CRYPTHIX_REQUIRE_SECRETMEM=1"
+        );
         eprintln!("skipped: RLIMIT_MEMLOCK below 4 MiB");
         return;
     }
@@ -191,8 +202,16 @@ fn with_no_lock_allowance_every_block_is_dump_excluded_and_nothing_fails() {
     );
 }
 
+/// One scan at a time: a scan copies the memory it reads into its own buffer, so another test's
+/// scan running at the same moment would find its marker in that copy. (Under nextest every test
+/// has a process of its own and this lock is never contended.)
+static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Every address in `/proc/self/mem` where `marker` starts.
 fn find(marker: &[u8]) -> Vec<usize> {
+    let _one_at_a_time = SCAN
+        .lock()
+        .expect("no scan panicked while holding the lock");
     let mem = File::open("/proc/self/mem").expect("own memory");
     let maps = std::fs::read_to_string("/proc/self/maps").expect("procfs");
     let mut hits = Vec::new();
@@ -313,9 +332,18 @@ fn plaintext_zstd_copies_stay_in_protected_blocks_and_are_gone_once_it_is_droppe
     );
 }
 
+/// Reads memory the C heap has just freed, which another thread allocating at the same moment
+/// can overwrite, so it runs in a child process of one test thread (as the fork test does).
 #[test]
-#[expect(unsafe_code, reason = "the plain C API of libzstd, as the control")]
 fn the_same_check_sees_a_marker_left_by_libzstds_own_heap_context() {
+    in_child(
+        "the_same_check_sees_a_marker_left_by_libzstds_own_heap_context",
+        the_c_heap_control,
+    );
+}
+
+#[expect(unsafe_code, reason = "the plain C API of libzstd, as the control")]
+fn the_c_heap_control() {
     // The control: the context of the C heap, freed, leaves its copy of the literals behind
     // (glibc does not wipe), so the check above could tell. Read at the copy's address right
     // after the free, through a file opened before, so nothing allocates over it first.
@@ -363,17 +391,17 @@ fn a_forked_child_cannot_use_an_inherited_context_and_drops_it_safely() {
                 return;
             }
             run_child(|| {
-                // Using it panics (the hook of `run_child` would end the child at once, so hide it).
-                std::panic::set_hook(Box::new(|_| {}));
-                let used = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = cctx.compress2(&mut [0u8; 100], b"x");
-                }));
-                assert!(used.is_err(), "an inherited context must not be used");
-                let used = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = dctx.reset_session();
-                }));
-                assert!(used.is_err());
-                exit_on_panic();
+                // Using it is an error, not a panic, and calls nothing in libzstd.
+                assert_eq!(
+                    cctx.compress2(&mut [0u8; 100], b"x"),
+                    Err(ZstdFailure::Forked),
+                    "an inherited context must not be used"
+                );
+                assert_eq!(dctx.reset_session(), Err(ZstdFailure::Forked));
+                assert_eq!(
+                    cctx.set_parameter(ZstdCParameter::CompressionLevel(3)),
+                    Err(ZstdFailure::Forked)
+                );
                 // Dropping touches no memory of the parent's, and a context of its own works.
                 drop(cctx);
                 drop(dctx);
@@ -403,6 +431,197 @@ fn contexts_work_from_many_threads_at_once_with_every_block_protected() {
     for worker in workers {
         worker.join().expect("no panic");
     }
+}
+
+/// An input of `len` bytes of random letters (so zstd's literals are Huffman coded) with `marker`
+/// in its last block, which is the one libzstd's buffers still hold when the chunk is done.
+fn letters_with(marker: &[u8], len: usize) -> Vec<u8> {
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    let mut data: Vec<u8> = (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            b'a' + (state % 26) as u8
+        })
+        .collect();
+    let at = len - 1000 - marker.len();
+    data[at..at + marker.len()].copy_from_slice(marker);
+    data
+}
+
+fn within(range: &std::ops::Range<usize>, at: usize) -> bool {
+    range.contains(&at)
+}
+
+/// Copies of `marker` that are neither in `baseline` nor in one of the buffers `known`.
+fn new_copies(marker: &[u8], baseline: &[usize], known: &[std::ops::Range<usize>]) -> Vec<usize> {
+    find(marker)
+        .into_iter()
+        .filter(|at| !baseline.contains(at) && !known.iter().any(|range| within(range, *at)))
+        .collect()
+}
+
+/// All of a vector's buffer, which libzstd may have written past the length it reported.
+fn range_of_vec(bytes: &Vec<u8>) -> std::ops::Range<usize> {
+    bytes.as_ptr().addr()..bytes.as_ptr().addr() + bytes.capacity().max(1)
+}
+
+#[test]
+fn plaintext_in_a_decompression_context_stays_in_protected_blocks_and_is_gone_once_it_is_dropped() {
+    let marker = marker();
+    let input = letters_with(&marker, 300_000);
+    let frame = compress(&mut ZstdCctx::new().expect("context"), &input);
+    let baseline = find(&marker);
+    let mut dctx = ZstdDctx::new().expect("context");
+    let plain = decompress(&mut dctx, &frame, input.len());
+    assert_eq!(plain, input);
+    let known = [range_of_vec(&frame), range_of_vec(&plain)];
+    let blocks = zstd_probe::live_blocks();
+    let alive = new_copies(&marker, &baseline, &known);
+    assert!(
+        !alive.is_empty(),
+        "libzstd kept a copy of the decoded literals or the window while the context lived"
+    );
+    for at in &alive {
+        assert!(
+            blocks.iter().any(|b| b.addr <= *at && *at < b.addr + b.len),
+            "a copy at {at:#x} outside protected memory"
+        );
+    }
+    drop(dctx);
+    let after = new_copies(&marker, &baseline, &known);
+    assert!(
+        after.is_empty(),
+        "plaintext left in freed memory: {after:x?}"
+    );
+}
+
+/// What a reset leaves, stated: libzstd frees nothing when a session ends, so a kept context
+/// still holds its last chunk, in a protected block, until it is dropped (R-26). The test would
+/// fail if a reset began to wipe, so the documentation would have to follow.
+#[test]
+fn a_kept_context_still_holds_its_last_chunk_in_protected_memory_until_it_is_dropped() {
+    let marker = marker();
+    let input = letters_with(&marker, 100_000);
+    let baseline = find(&marker);
+    let mut cctx = ZstdCctx::new().expect("context");
+    let frame = compress(&mut cctx, &input);
+    let known = [range_of_vec(&frame)];
+    let blocks = zstd_probe::live_blocks();
+    // A second chunk with other contents, which ends the first one's session and reuses its
+    // workspace; the first chunk's literals are overwritten only where the second reaches.
+    let other = compress(&mut cctx, &text(2000));
+    assert!(!other.is_empty(), "the second chunk made a frame");
+    let kept = new_copies(&marker, &baseline, &known);
+    assert!(
+        !kept.is_empty(),
+        "a reset frees nothing, so nothing is wiped"
+    );
+    for at in &kept {
+        assert!(
+            blocks.iter().any(|b| b.addr <= *at && *at < b.addr + b.len),
+            "a copy at {at:#x} outside protected memory"
+        );
+    }
+    drop(cctx);
+    assert!(
+        new_copies(&marker, &baseline, &known).is_empty(),
+        "nothing is left once the context is dropped"
+    );
+}
+
+/// libzstd frees a workspace that has been far too large for 128 resets in a row, and makes a
+/// smaller one: the old one is wiped before it is unmapped.
+#[test]
+fn a_replaced_workspace_leaves_no_plaintext() {
+    let marker = marker();
+    let big = letters_with(&marker, 1 << 20);
+    let baseline = find(&marker);
+    let mut cctx = ZstdCctx::new().expect("context");
+    let frame = compress(&mut cctx, &big);
+    let known = [range_of_vec(&frame)];
+    let workspace = zstd_probe::live_blocks();
+    assert!(
+        !new_copies(&marker, &baseline, &known).is_empty(),
+        "the workspace holds a copy of the chunk"
+    );
+    for _ in 0..200 {
+        compress(&mut cctx, &text(500));
+    }
+    assert_ne!(
+        zstd_probe::live_blocks(),
+        workspace,
+        "the workspace was replaced"
+    );
+    let after = new_copies(&marker, &baseline, &known);
+    assert!(
+        after.is_empty(),
+        "plaintext left by a replaced workspace: {after:x?}"
+    );
+}
+
+/// Zstd blocks lock only the buffers' share of `RLIMIT_MEMLOCK`: with the share spent, the next
+/// block is dump-excluded, and keys, which have a share of their own, still lock (O1).
+#[test]
+fn zstd_blocks_never_draw_on_the_share_kept_for_keys() {
+    in_child(
+        "zstd_blocks_never_draw_on_the_share_kept_for_keys",
+        child_with_the_buffers_share_spent_on_zstd_blocks,
+    );
+}
+
+fn child_with_the_buffers_share_spent_on_zstd_blocks() {
+    let page = rustix::param::page_size();
+    // Two arenas of one data page: the reserve is each one's data and two guard pages.
+    let config = Config::default()
+        .with_minimum(Level::Locked)
+        .with_pages_per_arena(1)
+        .with_max_pages(2);
+    let reserve = 2 * 3;
+    let share = 4;
+    set_memlock_limit(u64::try_from((reserve + share) * page).expect("fits"));
+    let status = secure_mem::init(config).expect("the first arena fits the limit");
+    let per_arena = status.key_slots_total;
+    // Contexts of one page each, until the share is spent and more.
+    let contexts: Vec<ZstdCctx> = (0..2 * share)
+        .map(|_| ZstdCctx::new().expect("a context, locked or not"))
+        .collect();
+    let blocks = zstd_probe::live_blocks();
+    let vmas = smaps();
+    let locked = blocks
+        .iter()
+        .filter(|block| vma_at(&vmas, block.addr).flags.iter().any(|f| f == "lo"))
+        .count();
+    assert!(locked >= 1, "some blocks fit the share: {locked}");
+    assert!(locked <= share, "no more than the share: {locked}");
+    assert!(locked < blocks.len(), "the share ran out: {locked}");
+    check_blocks(&blocks, None);
+    assert_eq!(
+        secure_mem::status().buffer_reason,
+        Some(Fallback::LockLimit)
+    );
+    // Every key slot of both arenas, with the share spent: both arenas still lock.
+    let keys: Vec<SealKey> = (0..2 * per_arena)
+        .map(|_| SealKey::random().expect("a key"))
+        .collect();
+    let after = secure_mem::status();
+    assert_eq!(after.key_slots_total, 2 * per_arena, "{after:?}");
+    assert!(after.key_level >= Some(Level::Locked), "{after:?}");
+    assert_eq!(after.last_failure, None);
+    assert!(keys.iter().all(|key| key.level() >= Level::Locked));
+    drop((contexts, keys));
+}
+
+fn set_memlock_limit(bytes: u64) {
+    rustix::process::setrlimit(
+        rustix::process::Resource::Memlock,
+        rustix::process::Rlimit {
+            current: Some(bytes),
+            maximum: Some(bytes),
+        },
+    )
+    .expect("lowering a limit is allowed");
 }
 
 #[expect(clippy::print_stdout, reason = "tells the parent test the checks ran")]

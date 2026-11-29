@@ -99,17 +99,20 @@
 //! struct and the layout checks are declared by hand against the vendored `zstd.h` of libzstd
 //! 1.5.7, and a build against another bundled version fails. The contexts check the version
 //! before their first call, cannot be shared between threads (`Send`, not `Sync`) and, like every
-//! protected memory here, cannot be used in a child forked without `exec` (their methods panic and
-//! dropping them frees nothing).
+//! protected memory here, cannot be used in a child forked without `exec` (their methods return
+//! [`ZstdFailure::Forked`] and dropping them frees nothing).
 //!
-//! A live context keeps the bytes of its last chunk in its protected workspace until they are
-//! overwritten or the context is dropped; only memory libzstd frees is wiped (on drop, and when it
-//! replaces a workspace that no longer fits or has been too large for 128 resets). What no
-//! allocator reaches is not covered: libzstd's stack variables and registers, and the stack copies
-//! of the code that calls it.
+//! libzstd frees nothing when a session ends or is reset, and the allocator wipes only what
+//! libzstd frees: on drop, and when libzstd replaces a workspace that no longer fits or has been
+//! too large for 128 resets. So a context that is kept holds the bytes of its last chunk in its
+//! protected memory until they are overwritten or it is dropped. To wipe it while it is not in
+//! use, drop it and make another when work resumes (`crypthix-core`'s `Compressor::wipe` and
+//! `Decompressor::wipe` do); wiping after every chunk would cost a context's mappings per chunk,
+//! and the context's own tables and literals are the only plaintext it keeps. What no allocator
+//! reaches is not covered: libzstd's stack variables and registers, and the stack copies of the
+//! code that calls it.
 //!
 //! # What this does not cover
-//!
 //!
 //! The final location of every key type and buffer is wiped when it is dropped
 //! (`ZeroizeOnDrop` or a wipe in `Drop`), but copies left behind by moves and by the compiler

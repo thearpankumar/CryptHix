@@ -20,12 +20,17 @@
 //! [`ReadError`](crate::error::ReadError), never a zstd error, a format error or a chunk stored
 //! raw, and the frames are byte for byte those of a context from libzstd's own allocator (TV-07).
 //!
-//! Not covered: a context that is kept keeps the bytes of its last chunk in its workspace
-//! (protected, but not wiped between chunks, only when it is dropped or its workspace is
-//! replaced); libzstd's own stack variables and registers, and those of the compiler's spills in
-//! this crate, hold pieces of plaintext for a moment and are not wiped; a block that could be
-//! locked only below the buffers' share of `RLIMIT_MEMLOCK` is dump-excluded but can be swapped
-//! out, and hibernation images of locked pages are out of reach (AS-6).
+//! Wiping: libzstd frees nothing when a chunk is done, so a context that is kept holds the bytes
+//! of its last chunk (literals and match tables when compressing, decoded literals and stream
+//! buffers when decompressing) in its protected memory until they are overwritten or it is freed.
+//! [`Compressor::wipe`] and [`Decompressor::wipe`] free the context, which wipes every block, and
+//! the next chunk makes it again: call them when work pauses. Wiping after every chunk would cost
+//! the mappings of a context per chunk (see `benches/inner.rs`, `encode+wipe` and `decode+wipe`).
+//!
+//! Not covered: libzstd's own stack variables and registers, and the compiler's spills in this
+//! crate, hold pieces of plaintext for a moment and are not wiped; a block that could be locked
+//! only below the buffers' share of `RLIMIT_MEMLOCK` is dump-excluded but can be swapped out, and
+//! hibernation images of locked pages are out of reach (AS-6).
 
 mod compress_error;
 mod compressor;

@@ -19,7 +19,8 @@ use crate::limits::{MAX_CHUNK, WINDOW_LOG, ZSTD_LEVEL};
 /// ([`keep_compressed`](compress::keep_compressed)); otherwise, and always for the secret
 /// class, the chunk is stored raw.
 pub struct Compressor {
-    cctx: ZstdCctx,
+    /// `None` after [`wipe`](Compressor::wipe), until the next chunk makes it again.
+    cctx: Option<ZstdCctx>,
     /// Large enough for the frame of a maximum chunk. The part zstd is given, the bound of the
     /// chunk, is wiped after each use.
     scratch: SecretBuf,
@@ -37,9 +38,20 @@ impl Compressor {
     ///   scratch buffer.
     pub fn new() -> Result<Self, WriteError> {
         CompressError::check_version(zstd_safe::version_number())?;
-        // Every parameter the zstd-safe constructor set: the context is built by the same libzstd
-        // code (`ZSTD_createCCtx` is `ZSTD_createCCtx_advanced` with no allocator), so these are
-        // all that differs from libzstd's defaults, the stored compression level included.
+        let cctx = Self::make_context()?;
+        #[cfg(test)]
+        crate::fault::allocation()?;
+        let scratch = SecretBuf::try_zeroed(zstd_safe::compress_bound(MAX_CHUNK))?;
+        Ok(Self {
+            cctx: Some(cctx),
+            scratch,
+        })
+    }
+
+    /// A context with every parameter the zstd-safe constructor set: it is built by the same
+    /// libzstd code (`ZSTD_createCCtx` is `ZSTD_createCCtx_advanced` with no allocator), so these
+    /// are all that differs from libzstd's defaults, the stored compression level included.
+    fn make_context() -> Result<ZstdCctx, WriteError> {
         let mut cctx = ZstdCctx::new()?;
         let parameters = [
             ZstdCParameter::CompressionLevel(ZSTD_LEVEL),
@@ -51,10 +63,17 @@ impl Compressor {
         for parameter in parameters {
             cctx.set_parameter(parameter)?;
         }
-        #[cfg(test)]
-        crate::fault::allocation()?;
-        let scratch = SecretBuf::try_zeroed(zstd_safe::compress_bound(MAX_CHUNK))?;
-        Ok(Self { cctx, scratch })
+        Ok(cctx)
+    }
+
+    /// Wipes everything zstd holds for this compressor: its context and workspace are freed, and
+    /// libzstd's allocator wipes each block before it unmaps it, so no byte of the last chunk is
+    /// left in zstd's working memory. The next chunk makes a context again, which costs a few
+    /// mappings; call this when compressing pauses (the end of an object, an idle writer), not
+    /// between the chunks of one (a kept context holds the bytes of its last chunk, in
+    /// protected memory, until this or its drop: libzstd frees nothing when a session ends).
+    pub fn wipe(&mut self) {
+        self.cctx = None;
     }
 
     /// The inner plaintext of `chunk`: its zstd frame where that is kept, else the chunk itself
@@ -85,7 +104,13 @@ impl Compressor {
         let Some(scratch) = self.scratch.as_mut_slice().get_mut(..bound) else {
             return Err(CompressError::Zstd("chunk bound longer than the scratch buffer").into());
         };
-        let compressed = self.cctx.compress2(&mut *scratch, chunk);
+        let compressed = match &mut self.cctx {
+            Some(cctx) => cctx.compress2(&mut *scratch, chunk),
+            slot @ None => {
+                let made = Self::make_context()?;
+                slot.insert(made).compress2(&mut *scratch, chunk)
+            }
+        };
         #[cfg(test)]
         let compressed = crate::fault::compress(compressed);
         let inner = match compressed {
@@ -171,6 +196,8 @@ mod tests {
             let mut frame = vec![0u8; zstd_safe::compress_bound(len)];
             let written = compressor
                 .cctx
+                .as_mut()
+                .expect("made")
                 .compress2(&mut frame[..], &chunk)
                 .expect("compresses");
             frame.truncate(written);
@@ -281,6 +308,8 @@ mod tests {
             let mut out = vec![MARK; zstd_safe::compress_bound(chunk.len())];
             let written = compressor
                 .cctx
+                .as_mut()
+                .expect("made")
                 .compress2(&mut out[..], &chunk)
                 .expect("compresses");
             let touched = out
@@ -334,6 +363,8 @@ mod tests {
                 let mut frame = vec![0u8; zstd_safe::compress_bound(len)];
                 let written = compressor
                     .cctx
+                    .as_mut()
+                    .expect("made")
                     .compress2(&mut frame[..], &chunk)
                     .expect("compresses");
                 frame.truncate(written);
@@ -472,6 +503,67 @@ mod tests {
             inner::decode_inner(&inner).map(|view| view.comp()),
             Ok(Comp::Zstd)
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn wiping_frees_every_block_and_the_next_chunk_gives_the_same_frame() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let mut compressor = Compressor::new().expect("context");
+        let chunk = text(70_000);
+        let before = compressor
+            .encode_chunk(&chunk, ObjectClass::Ordinary)
+            .expect("encodes");
+        assert_ne!(zstd_probe::live_blocks().len(), 0);
+        compressor.wipe();
+        assert_eq!(
+            zstd_probe::live_blocks().len(),
+            0,
+            "nothing of zstd's is left alive, and each block was wiped as it was freed"
+        );
+        compressor.wipe();
+        let after = compressor
+            .encode_chunk(&chunk, ObjectClass::Ordinary)
+            .expect("a context is made again");
+        assert_eq!(
+            before.as_slice(),
+            after.as_slice(),
+            "TV-07 bytes, wiped or not"
+        );
+        assert_ne!(zstd_probe::live_blocks().len(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn a_wiped_compressor_that_cannot_make_its_context_says_memory_and_recovers() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let mut compressor = Compressor::new().expect("context");
+        compressor.wipe();
+        let chunk = text(70_000);
+        {
+            let _guard = zstd_probe::fail_allocation(0);
+            assert_eq!(
+                compressor
+                    .encode_chunk(&chunk, ObjectClass::Ordinary)
+                    .map(|_| ()),
+                Err(WriteError::Memory(MemError::MapFailed)),
+                "the context"
+            );
+        }
+        assert_eq!(zstd_probe::live_blocks().len(), 0, "nothing leaked");
+        let inner = compressor
+            .encode_chunk(&chunk, ObjectClass::Ordinary)
+            .expect("the next call works");
+        assert_eq!(
+            inner::decode_inner(&inner).map(|view| view.comp()),
+            Ok(Comp::Zstd)
+        );
+        // The secret class never needs a context.
+        compressor.wipe();
+        compressor
+            .encode_chunk(&chunk, ObjectClass::Secret)
+            .expect("raw");
+        assert_eq!(zstd_probe::live_blocks().len(), 0);
     }
 
     #[test]

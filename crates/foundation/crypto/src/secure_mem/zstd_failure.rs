@@ -14,7 +14,9 @@ use crate::secure_mem::MemError;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ZstdFailure {
     /// No protected memory could be had for libzstd's working memory: its allocation callback
-    /// returned null, which libzstd reports as `ZSTD_error_memory_allocation`.
+    /// returned null, which libzstd reports as `ZSTD_error_memory_allocation`. The error is the
+    /// cause the callback recorded for that refusal ([`MemError::TooLarge`] for a size that cannot
+    /// be mapped, else [`MemError::MapFailed`]).
     Memory(MemError),
     /// libzstd returned an error, as the `size_t` it uses for one (the negated `ZSTD_ErrorCode`).
     /// `zstd_safe::get_error_name` names it.
@@ -23,6 +25,9 @@ pub enum ZstdFailure {
     Version(u32),
     /// A position handed in lies past the end of its buffer.
     Position,
+    /// The context was made before a `fork` without `exec` and this is the child: its memory is
+    /// not there (see [`secure_mem`](crate::secure_mem#fork)). Nothing was called into libzstd.
+    Forked,
 }
 
 impl fmt::Display for ZstdFailure {
@@ -31,9 +36,16 @@ impl fmt::Display for ZstdFailure {
             ZstdFailure::Memory(error) => write!(f, "libzstd could not get memory: {error}"),
             ZstdFailure::Code(_) => f.write_str("libzstd returned an error"),
             ZstdFailure::Version(linked) => {
-                write!(f, "libzstd {linked} is linked, not the pinned 10507")
+                write!(
+                    f,
+                    "libzstd {linked} is linked, not the pinned {}",
+                    zstd_sys::ZSTD_VERSION_NUMBER
+                )
             }
             ZstdFailure::Position => f.write_str("a buffer position is past the end"),
+            ZstdFailure::Forked => {
+                f.write_str("a zstd context made before fork cannot be used in the child")
+            }
         }
     }
 }
@@ -53,6 +65,10 @@ mod tests {
         assert_eq!(
             ZstdFailure::Version(10_508).to_string(),
             "libzstd 10508 is linked, not the pinned 10507"
+        );
+        assert_eq!(
+            ZstdFailure::Forked.to_string(),
+            "a zstd context made before fork cannot be used in the child"
         );
     }
 }

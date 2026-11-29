@@ -5,13 +5,11 @@
 )]
 
 use std::ffi::{c_int, c_void};
-use std::ptr::NonNull;
 
 use zstd_sys::{ZSTD_DCtx, ZSTD_inBuffer, ZSTD_outBuffer};
 
-use crate::secure_mem::fork_generation::{self, Generation};
 use crate::secure_mem::zstd_failure::ZstdFailure;
-use crate::secure_mem::{MemError, zstd_ffi};
+use crate::secure_mem::zstd_ffi::{self, Owned};
 
 /// A decompression parameter, as `ZSTD_DCtx_setParameter` takes it.
 #[non_exhaustive]
@@ -23,16 +21,15 @@ pub enum ZstdDParameter {
 
 /// A libzstd decompression context (`ZSTD_DCtx`), all of whose memory comes from protected memory
 /// (R-26), as for [`ZstdCctx`](crate::secure_mem::ZstdCctx): the context, which holds decoded
-/// literals, and the buffers libzstd makes for a stream on first use.
+/// literals, and the buffers libzstd makes for a stream on first use. libzstd frees nothing on a
+/// reset, so the bytes of the last frame stay in it, protected, until they are overwritten or the
+/// context is dropped, which wipes it.
 ///
-/// `Send`, not `Sync`; unusable in a child forked without `exec` after it was made.
+/// `Send`, not `Sync`; every method fails with [`ZstdFailure::Forked`] in a child forked without
+/// `exec` after it was made.
 pub struct ZstdDctx {
-    context: NonNull<ZSTD_DCtx>,
-    generation: Generation,
+    context: Owned<ZSTD_DCtx>,
 }
-
-// SAFETY: as for `ZstdCctx`.
-unsafe impl Send for ZstdDctx {}
 
 impl ZstdDctx {
     /// A context with libzstd's defaults, which are what `ZSTD_createDCtx` gives: the same code
@@ -43,36 +40,18 @@ impl ZstdDctx {
     /// - [`ZstdFailure::Version`] if the linked libzstd is not 1.5.7.
     /// - [`ZstdFailure::Memory`] if protected memory cannot be had for the context.
     pub fn new() -> Result<Self, ZstdFailure> {
-        zstd_ffi::check_version()?;
-        let generation = fork_generation::current();
-        // SAFETY: the callbacks are sound for any call libzstd makes (`zstd_block`), match the
-        // declared signatures, and need no state, so `opaque` null and no lifetime to keep.
-        let context = unsafe { zstd_ffi::ZSTD_createDCtx_advanced(zstd_ffi::custom_mem()) };
-        let context = NonNull::new(context).ok_or(ZstdFailure::Memory(MemError::MapFailed))?;
-        Ok(Self {
-            context,
-            generation,
-        })
-    }
-
-    /// The raw context, after checking this process made it.
-    fn live(&self) -> *mut ZSTD_DCtx {
-        assert!(
-            self.generation == fork_generation::current(),
-            "a zstd context made before fork is not in the child"
-        );
-        self.context.as_ptr()
+        // SAFETY: the matching constructor and destructor of libzstd.
+        let context =
+            unsafe { Owned::new(zstd_ffi::ZSTD_createDCtx_advanced, zstd_sys::ZSTD_freeDCtx) }?;
+        Ok(Self { context })
     }
 
     /// Sets a parameter.
     ///
     /// # Errors
     ///
-    /// [`ZstdFailure::Code`] if libzstd refuses the value.
-    ///
-    /// # Panics
-    ///
-    /// In a child forked without `exec` after the context was made.
+    /// - [`ZstdFailure::Code`] if libzstd refuses the value.
+    /// - [`ZstdFailure::Forked`] in a child forked without `exec` after the context was made.
     pub fn set_parameter(&mut self, parameter: ZstdDParameter) -> Result<(), ZstdFailure> {
         let (name, value) = match parameter {
             ZstdDParameter::WindowLogMax(log) => (
@@ -80,8 +59,9 @@ impl ZstdDctx {
                 c_int::try_from(log).unwrap_or(c_int::MAX),
             ),
         };
-        // SAFETY: `live` is a context this value owns and no one else uses (`&mut self`).
-        let result = unsafe { zstd_sys::ZSTD_DCtx_setParameter(self.live(), name, value) };
+        let context = self.context.live()?;
+        // SAFETY: `context` is one this value owns and no one else uses (`&mut self`).
+        let result = unsafe { zstd_sys::ZSTD_DCtx_setParameter(context, name, value) };
         zstd_ffi::check(result).map(|_| ())
     }
 
@@ -90,16 +70,14 @@ impl ZstdDctx {
     ///
     /// # Errors
     ///
-    /// [`ZstdFailure::Code`] if libzstd refuses.
-    ///
-    /// # Panics
-    ///
-    /// In a child forked without `exec` after the context was made.
+    /// - [`ZstdFailure::Code`] if libzstd refuses.
+    /// - [`ZstdFailure::Forked`] in a child forked without `exec` after the context was made.
     pub fn reset_session(&mut self) -> Result<(), ZstdFailure> {
+        let context = self.context.live()?;
         // SAFETY: as for `set_parameter`.
         let result = unsafe {
             zstd_sys::ZSTD_DCtx_reset(
-                self.live(),
+                context,
                 zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
             )
         };
@@ -116,10 +94,7 @@ impl ZstdDctx {
     ///   its stream buffers at the first call of a frame).
     /// - [`ZstdFailure::Code`] for any other failure; the context is unusable until
     ///   [`reset_session`](ZstdDctx::reset_session).
-    ///
-    /// # Panics
-    ///
-    /// In a child forked without `exec` after the context was made.
+    /// - [`ZstdFailure::Forked`] in a child forked without `exec` after the context was made.
     pub fn decompress_stream(
         &mut self,
         out: &mut [u8],
@@ -130,6 +105,7 @@ impl ZstdDctx {
         if *out_pos > out.len() || *in_pos > input.len() {
             return Err(ZstdFailure::Position);
         }
+        let context = self.context.live()?;
         let mut output = ZSTD_outBuffer {
             dst: out.as_mut_ptr().cast::<c_void>(),
             size: out.len(),
@@ -143,9 +119,8 @@ impl ZstdDctx {
         // SAFETY: the context is owned and exclusive (`&mut self`); both buffer structs describe
         // live slices, `dst` writable and `src` readable for their `size`, with `pos <= size`
         // as checked above; libzstd keeps neither pointer after the call.
-        let result = unsafe {
-            zstd_sys::ZSTD_decompressStream(self.live(), &raw mut output, &raw mut source)
-        };
+        let result =
+            unsafe { zstd_sys::ZSTD_decompressStream(context, &raw mut output, &raw mut source) };
         let result = zstd_ffi::check(result)?;
         // libzstd promises `pos <= size`; the slices are only indexed through these, so check.
         if output.pos > out.len() || source.pos > input.len() {
@@ -154,16 +129,6 @@ impl ZstdDctx {
         *out_pos = output.pos;
         *in_pos = source.pos;
         Ok(result)
-    }
-}
-
-impl Drop for ZstdDctx {
-    fn drop(&mut self) {
-        // As for `ZstdCctx`: not in a forked child; otherwise every block is wiped as it is freed.
-        if self.generation == fork_generation::current() {
-            // SAFETY: made by `ZSTD_createDCtx_advanced`, freed once, here.
-            unsafe { zstd_sys::ZSTD_freeDCtx(self.context.as_ptr()) };
-        }
     }
 }
 
@@ -176,7 +141,7 @@ impl std::fmt::Debug for ZstdDctx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secure_mem::zstd_probe;
+    use crate::secure_mem::{MemError, zstd_probe};
 
     fn text(len: usize) -> Vec<u8> {
         b"0123456789abcdef"
