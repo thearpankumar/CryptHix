@@ -8,6 +8,7 @@ use std::fmt;
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::sign::VerifyingKey;
+use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, VaultId};
 use crypthix_types::registry::{Features, FormatVersion, SuiteId};
 
@@ -223,8 +224,29 @@ pub struct RootInputs<'inputs> {
     pub config: &'inputs VerifiedConfig,
     /// The device set the root names.
     pub device_set: &'inputs VerifiedDeviceSet,
-    /// The certificates the signer is looked up in, by the key ID of their `sig_pk`.
+    /// The certificates the signer is looked up in, by the key ID of their `sig_pk`: at most one
+    /// per key (the newest `cert_seq`, FS-76); two for the signer's key are `CertChain`.
     pub certificates: &'inputs [VerifiedCertificate],
     /// The active epoch.
     pub active_epoch: &'inputs ActiveEpoch<'inputs>,
+}
+
+impl<'inputs> RootInputs<'inputs> {
+    /// The one certificate for which `matches` holds. None is `CertChain`, and so are two: the
+    /// inputs name one certificate per key (FS-76 asks for the newest `cert_seq`, which the key
+    /// hierarchy picks), and a second one that fits could be a stale one that the first
+    /// shadows, so no choice is made between them.
+    pub(crate) fn certificate(
+        &self,
+        matches: impl Fn(&VerifiedCertificate) -> bool,
+    ) -> Result<&'inputs VerifiedCertificate, FormatError> {
+        let mut found = self
+            .certificates
+            .iter()
+            .filter(|certificate| matches(certificate));
+        match (found.next(), found.next()) {
+            (Some(certificate), None) => Ok(certificate),
+            _ => Err(FormatError::CertChain),
+        }
+    }
 }

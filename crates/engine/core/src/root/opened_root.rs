@@ -1,7 +1,8 @@
 //! A root that passed every check of FS-79.
 
 use crypthix_crypto::hash::Hash32;
-use crypthix_types::id::{KeyringGen, RootSeq};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{Epoch, KeyringGen, RootSeq};
 
 use crate::index::IndexRoot;
 use crate::root::SupersededShareSet;
@@ -79,10 +80,33 @@ impl OpenedRoot {
         &self.content.pack_table
     }
 
-    /// The epoch set.
+    /// The epoch set, as the root commits to it. Only the active epoch's file hash was checked
+    /// when the root opened (it is an input); the caller that reads any other epoch's key file
+    /// MUST check it with [`check_epoch_file`](Self::check_epoch_file) first (FS-78).
     #[must_use]
     pub fn epochs(&self) -> &[EpochEntry] {
         &self.content.epochs
+    }
+
+    /// Checks the hash of an epoch key file against the one the root commits to for that epoch
+    /// (FS-78, T-43): a backend that swaps an old epoch file is caught here.
+    ///
+    /// # Errors
+    ///
+    /// `MissingKey` for an epoch the root does not list, `Binding` for another hash.
+    pub fn check_epoch_file(&self, epoch: Epoch, file_hash: &Hash32) -> Result<(), FormatError> {
+        let entry = self
+            .content
+            .epochs
+            .iter()
+            .find(|entry| entry.epoch == epoch)
+            .ok_or(FormatError::MissingKey)?;
+        // Hash32 equality runs in constant time (FS-15).
+        if entry.file_hash == *file_hash {
+            Ok(())
+        } else {
+            Err(FormatError::Binding)
+        }
     }
 
     /// The keyring generation.

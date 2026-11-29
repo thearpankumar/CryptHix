@@ -156,7 +156,8 @@ const FUZZ_TARGETS: [FuzzTarget; 24] = [
         name: "root_open",
         dictionary: None,
         // A root file is about 1.4 KiB with a sealed part of a few hundred bytes, and two bytes
-        // more for the mode and the state.
+        // more for the mode and the state. The 1 MiB cap of the body is out of reach of an input
+        // this short: `crypthix-core`'s unit tests cover it at its value and one above.
         max_len: 4096,
     },
 ];

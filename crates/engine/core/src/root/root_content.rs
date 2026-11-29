@@ -188,6 +188,20 @@ impl RootContent {
             return Err(FormatError::Padding);
         }
         let mut map = document.root().map()?;
+        // The keys are read in the byte order of their encodings, so that of two failures the
+        // earlier one in the document decides (FS-93): 1, 2, 3 and 5 (0x01 to 0x05), then -1 to
+        // -7 (0x20 to 0x26).
+        let device_names = read_device_names(map.required(1)?)?;
+        // Reserved keys: present only with their feature bit (14.1).
+        for (key, bit) in [
+            (2, Features::RO_COMPAT_LOG),
+            (3, Features::RO_COMPAT_SNAPSHOTS),
+        ] {
+            if map.optional(key)?.is_some() && features.ro_compat() >> bit & 1 == 0 {
+                return Err(FormatError::Schema);
+            }
+        }
+        let superseded_share_sets = read_superseded(map.required(5)?)?;
         let index = IndexRoot::from(read_tree_root::<BlobRef>(map.required(-1)?)?);
         let key_table = read_tree_root::<BlobRef>(map.required(-2)?)?;
         let location = read_tree_root::<LocatedRef>(map.required(-3)?)?;
@@ -200,17 +214,6 @@ impl RootContent {
             .optional(-7)?
             .map(read_tree_root::<BlobRef>)
             .transpose()?;
-        let device_names = read_device_names(map.required(1)?)?;
-        let superseded_share_sets = read_superseded(map.required(5)?)?;
-        // Reserved keys: present only with their feature bit (14.1).
-        for (key, bit) in [
-            (2, Features::RO_COMPAT_LOG),
-            (3, Features::RO_COMPAT_SNAPSHOTS),
-        ] {
-            if map.optional(key)?.is_some() && features.ro_compat() >> bit & 1 == 0 {
-                return Err(FormatError::Schema);
-            }
-        }
         map.finish()?;
         Ok(Self {
             index,
@@ -713,6 +716,68 @@ pub(crate) mod tests {
             Err(FormatError::Schema)
         );
         assert_eq!(read(&share(bstr(&[1; 16]), uint(0))).map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn epoch_and_keyring_generation_are_read_at_the_top_of_32_bits_and_refused_above() {
+        let top = u64::from(u32::MAX);
+        let epochs = |n: u64| {
+            with(
+                &entries(),
+                -5,
+                array(&[map(&[(-1, uint(n)), (-2, bstr(&[11; 32])), (-3, uint(2))])]),
+            )
+        };
+        assert_eq!(
+            read(&epochs(top)).map(|c| c.epochs[0].epoch.get()),
+            Ok(u32::MAX)
+        );
+        assert_eq!(read(&epochs(top + 1)), Err(FormatError::Schema));
+        assert_eq!(
+            read(&with(&entries(), -6, uint(top))).map(|c| c.keyring_gen.get()),
+            Ok(u32::MAX)
+        );
+        assert_eq!(
+            read(&with(&entries(), -6, uint(top + 1))),
+            Err(FormatError::Schema)
+        );
+    }
+
+    #[test]
+    fn of_two_failures_in_the_map_the_key_first_in_byte_order_decides() {
+        // FS-93: 1, 2, 3 and 5 encode as 0x01 to 0x05 and sort before -1 to -7 (0x20 to 0x26).
+        let too_deep = tree_root(cbor(&|e| blob_ref(1).write(e)), 16, 1);
+        let zero_name = array(&[map(&[(-1, bstr(&[0; 16])), (-2, cbor(&|e| e.text("a")))])]);
+        let zero_share = array(&[map(&[(-1, bstr(&[0; 16])), (-2, uint(1))])]);
+        let broken_tree = with(&entries(), -1, too_deep);
+        assert_eq!(read(&broken_tree), Err(FormatError::Limit));
+        assert_eq!(
+            read(&with(&broken_tree, 1, zero_name.clone())),
+            Err(FormatError::ZeroValue),
+            "key 1 before key -1"
+        );
+        assert_eq!(
+            read(&with(&broken_tree, 5, zero_share.clone())),
+            Err(FormatError::ZeroValue),
+            "key 5 before key -1"
+        );
+        let schema_name = array(&[map(&[(-1, bstr(&[1; 15])), (-2, cbor(&|e| e.text("a")))])]);
+        assert_eq!(
+            read(&with(&with(&broken_tree, 5, zero_share), 1, schema_name)),
+            Err(FormatError::Schema),
+            "key 1 before key 5"
+        );
+        // Key 2 without its feature bit (Schema) comes before key -1 as well.
+        assert_eq!(
+            read(&with(&with(&broken_tree, 1, zero_name), 2, uint(1))),
+            Err(FormatError::ZeroValue),
+            "key 1 before key 2"
+        );
+        assert_eq!(
+            read(&with(&broken_tree, 2, uint(1))),
+            Err(FormatError::Schema),
+            "key 2 before key -1"
+        );
     }
 
     #[test]

@@ -15,6 +15,18 @@ use crate::root::fields::RootFields;
 use crate::root::verified_root::{root_seal_aad, root_seal_key};
 use crate::root::{AcceptedRoot, Chain, LastAccepted, ParsedRoot, RootContent, RootInputs};
 
+/// What a root follows. A writer says it outright, so a caller that lost its state cannot start
+/// a second chain by passing "none" (the missing-state confusion of FS-81).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub enum Predecessor<'previous> {
+    /// The first root of a vault, sequence 1 with no `prev_root_hash`: for `init` only. The
+    /// compare-and-swap of FS-87 still refuses it where a root exists.
+    First,
+    /// The root this device accepted last.
+    After(&'previous AcceptedRoot),
+}
+
 /// What a writer chooses for a root; everything else comes from the inputs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RootDraft {
@@ -57,7 +69,7 @@ impl SealedRoot {
     }
 }
 
-/// Signs and seals the root that follows `previous` (none for the first), under the inputs.
+/// Signs and seals the root that follows `previous`, under the inputs.
 ///
 /// The sequence number and `prev_root_hash` come from `previous`; the config, device set,
 /// signer and active epoch from `inputs`. The file is then read back with every check of FS-79
@@ -69,7 +81,7 @@ impl SealedRoot {
 /// # Errors
 ///
 /// - [`WriteError::Format`] with `Feature` for an unknown `ro_compat` or `incompat` bit in the
-///   config or the draft, `CertChain` for a signing key that no certificate names, and for
+///   config or the draft, `CertChain` for a signing key that no certificate, or two, name, and for
 ///   anything else the error a reader gives (`Downgrade`, `Revoked`, `Binding`, `Rollback`,
 ///   `Schema`...); `Limit` for a sequence number that would wrap and for a root over 1 MiB.
 /// - [`WriteError::Memory`], [`WriteError::Random`] and [`WriteError::Seal`] as for any seal.
@@ -80,21 +92,17 @@ impl SealedRoot {
 pub fn seal_root(
     inputs: &RootInputs<'_>,
     signer: &SigningKey,
-    previous: Option<&AcceptedRoot>,
+    previous: Predecessor<'_>,
     draft: &RootDraft,
 ) -> Result<SealedRoot, WriteError> {
     let config = inputs.config.facts();
     config.features.check_write(Features::EMPTY)?;
     draft.features.check_write(Features::EMPTY)?;
     let signer_key = signer.verifying_key();
-    let certificate = inputs
-        .certificates
-        .iter()
-        .find(|certificate| *certificate.key() == signer_key)
-        .ok_or(FormatError::CertChain)?;
+    let certificate = inputs.certificate(|certificate| *certificate.key() == signer_key)?;
     let (root_seq, prev_root_hash) = match previous {
-        None => (RootSeq::FIRST, None),
-        Some(previous) => (
+        Predecessor::First => (RootSeq::FIRST, None),
+        Predecessor::After(previous) => (
             previous
                 .root_seq()
                 .checked_next()
@@ -151,9 +159,10 @@ pub fn seal_root(
         .to_vec();
     bytes.extend_from_slice(&envelope);
     // Read it back as a reader would.
-    let last = previous.map_or(LastAccepted::Nothing, |previous| {
-        LastAccepted::Root(*previous)
-    });
+    let last = match previous {
+        Predecessor::First => LastAccepted::Nothing,
+        Predecessor::After(previous) => LastAccepted::Root(*previous),
+    };
     let verified = ParsedRoot::parse(&bytes, inputs.config)?
         .verify(inputs, &last)
         .map_err(to_write_error)?;

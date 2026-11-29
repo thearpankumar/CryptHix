@@ -6,6 +6,7 @@ use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceSetSeq, RootSeq};
 use crypthix_types::registry::Features;
 
+use crate::root::VerifiedRoot;
 use crate::root::fields::RootFields;
 
 /// What a device remembers of the newest root it accepted (FS-81 keeps it in the device state).
@@ -34,6 +35,26 @@ impl AcceptedRoot {
             min_format_version,
             device_set_seq,
             features_seen,
+        }
+    }
+
+    /// Whether `next` may follow this root when writing or when filling a gap: sequence one
+    /// higher, `prev_root_hash` equal to this root's hash, no lower device set, minimum format
+    /// or feature set (FS-80, FS-77, FS-18, FS-81).
+    ///
+    /// # Errors
+    ///
+    /// The errors of monotonicity (see [`LastAccepted`]): `Rollback` for a lower sequence, a
+    /// device set or a minimum format, `Fork` for another root at this sequence or a
+    /// `prev_root_hash` that is not this root's, `Downgrade` for a minimum format or feature set
+    /// below what was seen. Not a direct successor otherwise: `Rollback` for this very root
+    /// again (it is not newer), `Binding` for a root that skips some (its link to this one is
+    /// not what refers to it; fill the gap root by root, each against the one before).
+    pub fn check_successor(&self, next: &VerifiedRoot) -> Result<(), FormatError> {
+        match LastAccepted::Root(*self).check(&next.fields, &next.root_hash)? {
+            Chain::Direct => Ok(()),
+            Chain::Same => Err(FormatError::Rollback),
+            _ => Err(FormatError::Binding),
         }
     }
 
@@ -129,23 +150,6 @@ impl LastAccepted {
             Ok(Chain::Direct)
         } else {
             Err(FormatError::Fork)
-        }
-    }
-}
-
-impl AcceptedRoot {
-    /// Whether `next` may follow this root when writing or when filling a gap: sequence one
-    /// higher, `prev_root_hash` equal to this root's hash, no lower device set, minimum format
-    /// or feature set (FS-80, FS-77, FS-18, FS-81).
-    ///
-    /// # Errors
-    ///
-    /// `Rollback` for anything that is not the direct successor, or
-    /// the errors of monotonicity (see [`LastAccepted`]) otherwise.
-    pub fn check_successor(&self, next: &crate::root::VerifiedRoot) -> Result<(), FormatError> {
-        match LastAccepted::Root(*self).check(&next.fields, &next.root_hash)? {
-            Chain::Direct => Ok(()),
-            _ => Err(FormatError::Rollback),
         }
     }
 }

@@ -17,8 +17,8 @@ mod inputs;
 mod last_accepted;
 mod opened_root;
 mod parsed_root;
+mod root_content;
 mod seal_root;
-mod sealed;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -32,6 +32,6 @@ pub use inputs::{
 pub use last_accepted::{AcceptedRoot, Chain, LastAccepted};
 pub use opened_root::OpenedRoot;
 pub use parsed_root::ParsedRoot;
-pub use seal_root::{RootDraft, SealedRoot, seal_root};
-pub use sealed::{DeviceName, EpochEntry, EpochState, RootContent, SupersededShareSet};
+pub use root_content::{DeviceName, EpochEntry, EpochState, RootContent, SupersededShareSet};
+pub use seal_root::{Predecessor, RootDraft, SealedRoot, seal_root};
 pub use verified_root::VerifiedRoot;

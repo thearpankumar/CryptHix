@@ -15,15 +15,15 @@ use crypthix_core::index::{
 use crypthix_core::pack::{LocKey, PackKeys, PackKind, build_pack};
 use crypthix_core::root::{
     ActiveEpoch, CAPABILITY_SIGN_ROOT, ConfigFacts, DeviceName, DeviceSetEntry, DeviceSetFacts,
-    DeviceStatus, EpochEntry, EpochState, LastAccepted, ParsedRoot, RootContent, RootDraft,
-    RootInputs, VerifiedCertificate, VerifiedConfig, VerifiedDeviceSet, seal_root,
+    DeviceStatus, EpochEntry, EpochState, LastAccepted, ParsedRoot, Predecessor, RootContent,
+    RootDraft, RootInputs, VerifiedCertificate, VerifiedConfig, VerifiedDeviceSet, seal_root,
 };
 use crypthix_core::shard::build_shard;
 use crypthix_core::table::{
-    BlobRef, EpochKeyring, EpochKeys, IndirectSource, LocatedRef, LocatedSource, LocationEntry,
-    ManifestRef, PackReader, PackRecord, PackTable,
+    BlobRef, EpochKeyring, EpochKeys, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
+    LocationEntry, ManifestRef, PackReader, PackRecord, PackTable,
 };
-use crypthix_core::tree::{TreeEntry, TreeReader, TreeRoot, TreeWriter};
+use crypthix_core::tree::{TreeEntry, TreeReader, TreeRoot, TreeWriter, write_sealed_tree};
 use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::HashLabel;
@@ -177,7 +177,15 @@ struct Vault {
     entries: BTreeMap<Vec<u8>, IndexEntry>,
     /// The shards of the packs that hold the index's nodes.
     index_shards: Vec<ShardId>,
+    /// The key table, with the one DEK of `DEK_OBJECT`.
+    key_table: TreeRoot<BlobRef>,
 }
+
+/// The object whose DEK the key table holds, the DEK's ID, its salt and its key bytes.
+const DEK_OBJECT: [u8; 16] = [7; 16];
+const DEK_ID: [u8; 16] = [3; 16];
+const DEK_SALT: [u8; 32] = [4; 32];
+const DEK_KEY: [u8; 32] = [77; 32];
 
 /// The entries of the vault: 4,100 files, so the index has two levels, and a few directories.
 fn entries() -> BTreeMap<Vec<u8>, IndexEntry> {
@@ -232,6 +240,37 @@ fn vault_with(locate: impl FnOnce(&mut BTreeMap<Vec<u8>, LocationEntry>)) -> Vau
         records.push(record);
     }
     let index_shards: Vec<ShardId> = records.iter().map(|r| r.shard_ids[0]).collect();
+    // The key table: one DEK, its nodes in meta packs 50 up and in the location tree.
+    let dek = KdfKey::from_bytes(DEK_KEY).expect("non-zero");
+    let wrapped = epoch_keys()
+        .wrap_dek(
+            ObjectId::try_from_bytes(DEK_OBJECT).expect("non-zero"),
+            DekId::try_from_bytes(DEK_ID).expect("non-zero"),
+            DEK_SALT,
+            &dek,
+        )
+        .expect("wraps");
+    let (key_blobs, key_table) =
+        write_sealed_tree([wrapped], &meta_key(MetaKind::KeyTable)).expect("writes");
+    for blob in key_blobs {
+        let n = 50 + u8::try_from(records.len() - index_shards.len()).expect("few");
+        let loc_key = LocKey::meta(MetaKind::KeyTable.code(), blob.blob_id()).expect("kind");
+        let record = put_pack(
+            &mut backend,
+            n,
+            1 + records.len() as u64,
+            PackKind::Meta,
+            &[(loc_key.clone(), blob.into_sealed())],
+        );
+        locations.insert(
+            loc_key.as_bytes().to_vec(),
+            LocationEntry {
+                loc_key,
+                pack_id: record.pack_id,
+            },
+        );
+        records.push(record);
+    }
     locate(&mut locations);
     let (location_packs, location) = located_tree(&mut backend, locations.into_values(), 20, 10);
     records.extend(location_packs);
@@ -243,6 +282,7 @@ fn vault_with(locate: impl FnOnce(&mut BTreeMap<Vec<u8>, LocationEntry>)) -> Vau
         index,
         entries,
         index_shards,
+        key_table,
     }
 }
 
@@ -259,16 +299,34 @@ fn with_index<T>(
         >,
     ) -> T,
 ) -> Result<T, ReadError> {
+    with_index_in(vault, &vault.location, &vault.pack_table, index, read)
+}
+
+/// As [`with_index`], with the location tree and pack table given: the ones of an opened root.
+fn with_index_in<T>(
+    vault: &Vault,
+    location: &TreeRoot<LocatedRef>,
+    pack_table: &TreeRoot<LocatedRef>,
+    index: IndexRoot,
+    read: impl FnOnce(
+        &mut TreeReader<
+            '_,
+            IndexEntry,
+            BlobRef,
+            &mut dyn FnMut(&BlobRef) -> Result<Vec<u8>, ReadError>,
+        >,
+    ) -> T,
+) -> Result<T, ReadError> {
     let ring = ring();
     let shards = |id: &ShardId| vault.backend.get(id);
-    let table = PackTable::load(vault.pack_table.clone(), &ring, shards)?;
+    let table = PackTable::load(pack_table.clone(), &ring, shards)?;
     let source = LocatedSource::new(
         PackReader::new(&ring, shards),
         MetaKind::Location,
         Some(&table),
     );
     let mut locations =
-        TreeReader::<LocationEntry, LocatedRef, _>::new(vault.location.clone(), &ring, source)?;
+        TreeReader::<LocationEntry, LocatedRef, _>::new(location.clone(), &ring, source)?;
     let mut indirect = IndirectSource::new(
         PackReader::new(&ring, shards),
         MetaKind::Index,
@@ -470,15 +528,7 @@ fn root_of(world: &Vault) -> (Vec<u8>, ConfigFacts, DeviceSetFacts) {
         issued_at: 1_700_000_000,
         content: RootContent {
             index: world.index,
-            key_table: TreeRoot::new(
-                BlobRef::new(
-                    blob_id(60),
-                    hash::hash(HashLabel::Blob, b"key table"),
-                    Some(epoch()),
-                ),
-                0,
-                0,
-            ),
+            key_table: world.key_table.clone(),
             location: world.location.clone(),
             pack_table: world.pack_table.clone(),
             epochs: vec![EpochEntry {
@@ -495,8 +545,75 @@ fn root_of(world: &Vault) -> (Vec<u8>, ConfigFacts, DeviceSetFacts) {
             superseded_share_sets: Vec::new(),
         },
     };
-    let sealed = seal_root(&inputs, &signer, None, &draft).expect("seals");
+    let sealed = seal_root(&inputs, &signer, Predecessor::First, &draft).expect("seals");
     (sealed.bytes().to_vec(), config, set)
+}
+
+/// The DEK and a blob read through the key table, the location tree and the pack table of an
+/// opened root, with the readers of parts 3 and 4: nothing comes from `world`'s own roots.
+fn read_through_the_trees_of(world: &Vault, opened: &crypthix_core::root::OpenedRoot) {
+    let ring = ring();
+    let shards = |id: &ShardId| world.backend.get(id);
+    let table = PackTable::load(opened.pack_table().clone(), &ring, shards).expect("loads");
+    let source = LocatedSource::new(
+        PackReader::new(&ring, shards),
+        MetaKind::Location,
+        Some(&table),
+    );
+    let mut locations =
+        TreeReader::<LocationEntry, LocatedRef, _>::new(opened.location().clone(), &ring, source)
+            .expect("opens");
+    // The DEK, from the key table's nodes.
+    let mut indirect = IndirectSource::new(
+        PackReader::new(&ring, shards),
+        MetaKind::KeyTable,
+        &mut locations,
+        &table,
+    );
+    let mut fetch = |reference: &BlobRef| {
+        use crypthix_core::tree::NodeSource;
+        indirect.sealed(reference)
+    };
+    let mut keys = TreeReader::<KeyEntry, BlobRef, _>::new(
+        opened.key_table().clone(),
+        &ring,
+        &mut fetch as &mut dyn FnMut(&BlobRef) -> Result<Vec<u8>, ReadError>,
+    )
+    .expect("opens");
+    let object = ObjectId::try_from_bytes(DEK_OBJECT).expect("non-zero");
+    let dek = keys
+        .dek(
+            &ring,
+            &object,
+            &DekId::try_from_bytes(DEK_ID).expect("non-zero"),
+        )
+        .expect("the DEK");
+    assert_eq!(dek.salt, DEK_SALT);
+    let other = ObjectId::try_from_bytes([9; 16]).expect("non-zero");
+    assert!(matches!(
+        keys.dek(
+            &ring,
+            &other,
+            &DekId::try_from_bytes(DEK_ID).expect("non-zero")
+        ),
+        Err(ReadError::Format(FormatError::MissingKey))
+    ));
+    // A blob, found by its location key in the location tree, then its record in the pack
+    // table, then read from its pack.
+    let loc_key = LocKey::meta(
+        MetaKind::KeyTable.code(),
+        &opened.key_table().reference.blob_id,
+    )
+    .expect("kind");
+    let pack_id = locations.pack_of(&loc_key).expect("located");
+    let record = table.record(&pack_id).expect("in the table");
+    let blob = PackReader::new(&ring, shards)
+        .blob(record, &loc_key, None)
+        .expect("reads");
+    assert_eq!(
+        hash::hash(HashLabel::Blob, &blob),
+        opened.key_table().reference.blob_hash
+    );
 }
 
 #[test]
@@ -534,19 +651,27 @@ fn the_index_is_read_through_the_trees_of_an_opened_signed_root() {
     assert_eq!(opened.index(), &world.index);
     assert_eq!(opened.pack_table(), &world.pack_table);
     assert_eq!(opened.location(), &world.location);
+    assert_eq!(opened.key_table(), &world.key_table);
     assert_eq!(opened.device_names()[0].name, "laptop");
     let model = world.entries.clone();
-    with_index(&world, *opened.index(), |tree| {
-        assert_eq!(
-            tree.entry(b"a/c/d"),
-            Ok(model.get(b"a/c/d".as_slice()).cloned())
-        );
-        assert_eq!(
-            tree.entry(b"big/f04099"),
-            Ok(model.get(b"big/f04099".as_slice()).cloned())
-        );
-        assert_eq!(tree.entry(b"nothing"), Ok(None));
-    })
+    read_through_the_trees_of(&world, &opened);
+    with_index_in(
+        &world,
+        opened.location(),
+        opened.pack_table(),
+        *opened.index(),
+        |tree| {
+            assert_eq!(
+                tree.entry(b"a/c/d"),
+                Ok(model.get(b"a/c/d".as_slice()).cloned())
+            );
+            assert_eq!(
+                tree.entry(b"big/f04099"),
+                Ok(model.get(b"big/f04099".as_slice()).cloned())
+            );
+            assert_eq!(tree.entry(b"nothing"), Ok(None));
+        },
+    )
     .expect("reads");
     // A root signed for another vault's certificate set, or read without the signer's
     // certificate, gives no trees at all.

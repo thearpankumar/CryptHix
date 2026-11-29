@@ -445,7 +445,9 @@ fn root_open_on_inputs_that_open() {
     ] {
         assert!(!root_open_accepts(&find(name)), "{name} is refused");
     }
-    // Every bit of a signed root: none of its changes opens.
+    // Every 13th bit of a signed root (all of them would take minutes in a debug build; the
+    // unit tests of `crypthix-core` flip each bit of the preamble and signature): none of these
+    // changes opens.
     let file = find("root-file-one");
     // The first two bytes are the mode and the state; flipping those picks another input.
     for bit in (16..file.len() * 8).step_by(13) {

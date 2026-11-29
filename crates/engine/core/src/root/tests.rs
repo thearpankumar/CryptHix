@@ -6,15 +6,31 @@ use std::fmt::Debug;
 use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::{HashLabel, SigLabel};
+use crypthix_types::cbor::{Document, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, RootSeq};
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::{Features, FileType};
 
-use super::test_support::{Fixture, device, map_with_extra, pad, plain_of, vault};
+use super::test_support::{Fixture, Resign, device, map_with_extra, pad, plain_of, vault};
 use super::*;
 use crate::error::{ReadError, WriteError};
 use crate::table::test_support::hash as hash_of;
+
+/// The signature of a root file's envelope.
+fn signature_of(file: &[u8]) -> [u8; 64] {
+    let (_, body) = Preamble::parse(file).expect("a root file");
+    let document = Document::parse(body, &Limits::FORMAT_0).expect("envelope");
+    let mut items = document.root().array().expect("array");
+    items.next();
+    items.next();
+    items
+        .next()
+        .expect("a signature")
+        .expect("item")
+        .bytes_exact()
+        .expect("64 bytes")
+}
 
 /// The format error of a failed read; any other kind of failure is a bug in the test.
 fn code<T: Debug>(result: &Result<T, ReadError>) -> Result<(), FormatError> {
@@ -79,7 +95,7 @@ fn a_first_root_is_written_read_and_opened() {
 }
 
 #[test]
-fn two_roots_of_the_same_content_differ_in_every_sealed_byte_position_that_matters() {
+fn two_seals_of_the_same_content_differ_and_each_opens() {
     // The sealed part has a hedged nonce: sealing twice gives two roots, so a replayed seal is
     // never mistaken for the same root (FS-29), and each still opens.
     let fx = Fixture::new();
@@ -117,15 +133,25 @@ fn a_successor_names_its_predecessor_and_may_follow_it() {
     let three = fx.seal(Some(&accepted_two));
     let skipped = fx.verify(three.bytes(), &last).expect("verifies");
     assert_eq!(skipped.chain(), Chain::Gap { skipped: 1 });
+    // A newer root is no rollback: its link to the accepted one is what is missing (`Binding`).
     assert_eq!(
         accepted_one.check_successor(&skipped),
-        Err(FormatError::Rollback)
+        Err(FormatError::Binding)
     );
     assert_eq!(accepted_two.check_successor(&skipped), Ok(()));
     // A different root at the accepted sequence is a fork.
     let other_two = fx.seal(Some(&accepted_one));
     let other = fx.verify(other_two.bytes(), &NOTHING).expect("verifies");
     assert_eq!(accepted_two.check_successor(&other), Err(FormatError::Fork));
+    // So is another root at the first one's sequence (the very hash is `Same`, above).
+    let other_one = fx.seal(None);
+    let other = fx.verify(other_one.bytes(), &NOTHING).expect("verifies");
+    assert_eq!(accepted_one.check_successor(&other), Err(FormatError::Fork));
+    // A root older than the accepted one is a rollback.
+    assert_eq!(
+        accepted_two.check_successor(&again),
+        Err(FormatError::Rollback)
+    );
 }
 
 // ---- The writer refuses what a reader rejects ----
@@ -225,7 +251,8 @@ fn a_writer_refuses_what_the_inputs_forbid() {
     // A signing key that is not the certificate's.
     let fx = Fixture::new();
     let other = crypthix_crypto::sign::SigningKey::from_seed(&[9; 32]).expect("seed");
-    let refused = fx.with_inputs(|inputs| seal_root(inputs, &other, None, &Fixture::draft()));
+    let refused =
+        fx.with_inputs(|inputs| seal_root(inputs, &other, Predecessor::First, &Fixture::draft()));
     assert_eq!(write_code(&refused), fail(FormatError::CertChain));
 }
 
@@ -589,17 +616,19 @@ fn step_two_verifies_the_signature_over_the_raw_body_with_the_root_label_and_con
             "{label:?}"
         );
     }
-    // The signature covers the body: a body re-encoded with another field fails.
-    let spliced = Fixture::forge(&file, |f| {
-        f.signature = Some(Box::new(|signature| signature));
-        f.raw_body = Some(f.fields.encode().expect("encodes"));
+    // The signature covers the body: the body of a field changed after signing, under the
+    // signature of the original, fails; the same edit signed afresh is a valid root.
+    let original = signature_of(&file);
+    let edited = Fixture::forge(&file, |f| {
         f.fields.issued_at += 1;
+        f.signature = Some(Box::new(move |_| original));
     });
     assert_eq!(
-        code(&fx.verify(&spliced, &NOTHING)),
-        Ok(()),
-        "the honest signature of the edited body"
+        code(&fx.verify(&edited, &NOTHING)),
+        fail(FormatError::Signature)
     );
+    let resigned = Fixture::forge(&file, |f| f.fields.issued_at += 1);
+    assert_eq!(code(&fx.verify(&resigned, &NOTHING)), Ok(()));
 }
 
 fn signing_id() -> crypthix_types::id::KeyId {
@@ -1100,12 +1129,20 @@ fn no_single_bit_flip_truncation_or_extension_of_a_root_is_accepted() {
     let file = fx.seal(Some(&accepted)).bytes().to_vec();
     let last = LastAccepted::Root(accepted);
     assert_eq!(code(&fx.open(&file, &last)), Ok(()));
+    // All eight bits of the preamble, the envelope's heads and the signer (the first 128
+    // bytes) and of the signature (the last 64); in the rest the bit rotates through all eight
+    // over the file, since a flip there costs a signature check and the sealed part is
+    // authenticated as a whole.
     for at in 0..file.len() {
-        // Every byte, with the bit that rotates through all eight over the file.
-        let bit = at % 8;
-        let mut bytes = file.clone();
-        bytes[at] ^= 1 << bit;
-        assert!(fx.open(&bytes, &last).is_err(), "byte {at} bit {bit}");
+        let all = at < 128 || at >= file.len() - 64;
+        for bit in 0..8 {
+            if !all && bit != at % 8 {
+                continue;
+            }
+            let mut bytes = file.clone();
+            bytes[at] ^= 1 << bit;
+            assert!(fx.open(&bytes, &last).is_err(), "byte {at} bit {bit}");
+        }
     }
     for len in 0..file.len() {
         assert!(fx.open(&file[..len], &last).is_err(), "cut to {len}");
@@ -1210,8 +1247,6 @@ fn a_root_cannot_be_mixed_with_parts_of_another_root_of_another_time() {
     let accepted = fx.accepted(&a);
     let b = fx.seal(Some(&accepted));
     let last = LastAccepted::Root(accepted);
-    let sealed_of = |file: &[u8]| Fixture::forge(file, |_| ()).len();
-    let _ = sealed_of;
     // B's sealed part under A's clear fields and A's under B's, each signed afresh.
     let take_sealed = |from: &[u8]| {
         let mut sealed = Vec::new();
@@ -1225,9 +1260,37 @@ fn a_root_cannot_be_mixed_with_parts_of_another_root_of_another_time() {
     );
     let b_with_a = Fixture::forge(b.bytes(), |f| f.fields.sealed = take_sealed(&a));
     assert_eq!(code(&fx.open(&b_with_a, &last)), fail(FormatError::Decrypt));
-    // Without a new signature the spliced file does not verify at all.
-    let (_, body_a) = Preamble::parse(&a).expect("root");
-    assert!(body_a.len() > 100);
+    // Spliced without a new signature, a file does not verify at all: B's sealed part or B's
+    // clear fields under A's signature, and the other way round (and, at one sequence, the
+    // clear fields of another root with the same sequence).
+    let keep = |signature: [u8; 64]| -> Resign { Box::new(move |_| signature) };
+    let a_signature = signature_of(&a);
+    let spliced_sealed = Fixture::forge(&a, |f| {
+        f.fields.sealed = take_sealed(b.bytes());
+        f.signature = Some(keep(a_signature));
+    });
+    assert_eq!(
+        code(&fx.verify(&spliced_sealed, &NOTHING)),
+        fail(FormatError::Signature)
+    );
+    let b_clear = Fixture::forge(b.bytes(), |f| f.fields.sealed = take_sealed(&a));
+    let spliced_clear = Fixture::forge(&a, |f| {
+        f.fields = Fixture::forge_fields(&b_clear);
+        f.signature = Some(keep(a_signature));
+    });
+    assert_eq!(
+        code(&fx.verify(&spliced_clear, &NOTHING)),
+        fail(FormatError::Signature)
+    );
+    let another_one = fx.seal(None);
+    let spliced_same_seq = Fixture::forge(&a, |f| {
+        f.fields = Fixture::forge_fields(another_one.bytes());
+        f.signature = Some(keep(a_signature));
+    });
+    assert_eq!(
+        code(&fx.verify(&spliced_same_seq, &NOTHING)),
+        fail(FormatError::Signature)
+    );
     // The same root under an older or newer config, device set or epoch file.
     for edit in [
         (|fx: &mut Fixture| fx.config.config_hash = hash_of(0x44)) as fn(&mut Fixture),
@@ -1243,10 +1306,345 @@ fn a_root_cannot_be_mixed_with_parts_of_another_root_of_another_time() {
     }
 }
 
+// ---- Inputs, pairs of failures and limits that the first tests did not reach ----
+
+#[test]
+fn a_root_is_verified_against_the_config_it_was_parsed_with() {
+    let fx = Fixture::new();
+    let file = first(&fx);
+    let parsed_with = VerifiedConfig::from_verified(fx.config);
+    let verify_with =
+        |edit: &dyn Fn(&mut Fixture)| {
+            let mut other = Fixture::new();
+            edit(&mut other);
+            code(&other.with_inputs(|inputs| {
+                ParsedRoot::parse(&file, &parsed_with)?.verify(inputs, &NOTHING)
+            }))
+        };
+    assert_eq!(verify_with(&|_| ()), Ok(()));
+    assert_eq!(
+        verify_with(&|other| other.config.config_hash = hash_of(0x44)),
+        fail(FormatError::Binding)
+    );
+    assert_eq!(
+        verify_with(&|other| other.config.min_format_version = 1),
+        fail(FormatError::Binding)
+    );
+    assert_eq!(
+        verify_with(&|other| other.config.features = Features::new(1, 0, 0)),
+        fail(FormatError::Binding)
+    );
+}
+
+#[test]
+fn two_certificates_for_one_key_are_refused_and_never_chosen_between() {
+    let file = first(&Fixture::new());
+    let mut fx = Fixture::new();
+    // A re-issued certificate of the same device and key, listed after the first.
+    fx.certs.push(VerifiedCertificate::from_verified(
+        fx.signer.verifying_key(),
+        vault(),
+        device(),
+        hash_of(10),
+        0b11,
+    ));
+    assert_eq!(
+        code(&fx.verify(&file, &NOTHING)),
+        fail(FormatError::CertChain)
+    );
+    fx.certs.reverse();
+    assert_eq!(
+        code(&fx.verify(&file, &NOTHING)),
+        fail(FormatError::CertChain)
+    );
+    // The certificate check comes before the signature.
+    let bad_signature = Fixture::forge(&file, |f| {
+        f.signature = Some(Box::new(|mut sig| {
+            sig[0] ^= 1;
+            sig
+        }));
+    });
+    assert_eq!(
+        code(&fx.verify(&bad_signature, &NOTHING)),
+        fail(FormatError::CertChain)
+    );
+    // The writer refuses them as well.
+    assert_eq!(
+        write_code(&fx.try_seal(None, &Fixture::draft())),
+        fail(FormatError::CertChain)
+    );
+    // Another device's certificate in the list does not matter.
+    let mut fx = Fixture::new();
+    let other = crypthix_crypto::sign::SigningKey::from_seed(&[9; 32]).expect("seed");
+    fx.certs.push(VerifiedCertificate::from_verified(
+        other.verifying_key(),
+        vault(),
+        DeviceId::try_from_bytes([9; 16]).expect("non-zero"),
+        hash_of(10),
+        0b11,
+    ));
+    assert_eq!(code(&fx.verify(&file, &NOTHING)), Ok(()));
+}
+
+#[test]
+fn of_two_failures_inside_steps_two_and_four_the_earlier_check_decides() {
+    let file = first(&Fixture::new());
+    let bad_signature = Fixture::forge(&file, |f| {
+        f.signature = Some(Box::new(|mut sig| {
+            sig[0] ^= 1;
+            sig
+        }));
+    });
+    // Step 2: the certificate (of another vault, without `sign-root`) before the signature.
+    let mut other_vault = Fixture::new();
+    other_vault.certs[0] = VerifiedCertificate::from_verified(
+        other_vault.signer.verifying_key(),
+        crypthix_types::id::VaultId::try_from_bytes([2; 16]).expect("non-zero"),
+        device(),
+        hash_of(9),
+        0b11,
+    );
+    assert_eq!(
+        code(&other_vault.verify(&bad_signature, &NOTHING)),
+        fail(FormatError::CertChain)
+    );
+    // Step 4. Hashes before the sequence rules: a wrong device set hash, or a wrong sequence
+    // (which is a binding, not the minimum's rollback), before the minimum.
+    let run = |file: &[u8], edit: &dyn Fn(&mut Fixture)| {
+        let mut fx = Fixture::new();
+        edit(&mut fx);
+        code(&fx.verify(file, &NOTHING))
+    };
+    let seq = |n: u64| DeviceSetSeq::try_new(n).expect("non-zero");
+    let binding = fail(FormatError::Binding);
+    let wrong_set_hash = Fixture::forge(&file, |f| f.fields.device_set_hash = hash_of(2));
+    assert_eq!(
+        run(&wrong_set_hash, &|fx| fx.config.min_device_set_seq = seq(9)),
+        binding
+    );
+    let old_set_seq = Fixture::forge(&file, |f| f.fields.device_set_seq = seq(3));
+    assert_eq!(
+        run(&old_set_seq, &|fx| fx.config.min_device_set_seq = seq(5)),
+        binding
+    );
+    // The minimum (`Rollback`, or `Binding` for the set it pins) before the signer.
+    assert_eq!(
+        run(&file, &|fx| {
+            fx.config.min_device_set_seq = seq(9);
+            fx.set.devices.clear();
+        }),
+        fail(FormatError::Rollback)
+    );
+    assert_eq!(
+        run(&file, &|fx| {
+            fx.config.min_device_set_seq = seq(6);
+            fx.set.devices.clear();
+        }),
+        binding
+    );
+    assert_eq!(
+        run(&file, &|fx| {
+            fx.config.min_device_set_seq = seq(9);
+            fx.set.devices[0].status = DeviceStatus::Revoked;
+        }),
+        fail(FormatError::Rollback)
+    );
+    // The signer (missing: `CertChain`, revoked, another certificate) before the epoch.
+    let wrong_epoch = Fixture::forge(&file, |f| f.fields.active_epoch_file_hash = hash_of(2));
+    assert_eq!(
+        run(&wrong_epoch, &|fx| fx.set.devices.clear()),
+        fail(FormatError::CertChain)
+    );
+    assert_eq!(
+        run(&wrong_epoch, &|fx| fx.set.devices[0].cert_hash = hash_of(2)),
+        fail(FormatError::CertChain)
+    );
+    assert_eq!(
+        run(&wrong_epoch, &|fx| fx.set.devices[0].status =
+            DeviceStatus::Revoked),
+        fail(FormatError::Revoked)
+    );
+    assert_eq!(run(&wrong_epoch, &|_| ()), binding);
+}
+
+#[test]
+fn a_root_is_read_at_the_largest_sequence_number() {
+    let fx = Fixture::new();
+    let file = first(&fx);
+    let top = RootSeq::try_new(u64::MAX).expect("non-zero");
+    let sealed = fx.seal_plain(
+        u64::MAX,
+        &plain_of(&crate::root::root_content::tests::content()),
+    );
+    let at_top = Fixture::forge(&file, |f| {
+        f.fields.root_seq = top;
+        f.fields.prev_root_hash = Some(hash_of(3));
+        f.fields.sealed = sealed;
+    });
+    let opened = fx.open(&at_top, &NOTHING).expect("opens");
+    assert_eq!(opened.root_seq(), top);
+    assert_eq!(opened.chain(), Chain::Unanchored);
+    // No root can follow it (the writer stops: `a_writer_stops_at_a_sequence_that_would_wrap`).
+    let last = LastAccepted::Root(opened.accepted());
+    assert_eq!(code(&fx.open(&file, &last)), fail(FormatError::Rollback));
+}
+
+#[test]
+fn the_other_epochs_file_hashes_are_checked_against_the_root() {
+    let fx = Fixture::new();
+    let opened = fx.open(&first(&fx), &NOTHING).expect("opens");
+    let epoch = |n: u32| Epoch::try_new(n).expect("non-zero");
+    assert_eq!(opened.check_epoch_file(epoch(2), &hash_of(12)), Ok(()));
+    assert_eq!(opened.check_epoch_file(epoch(1), &hash_of(11)), Ok(()));
+    assert_eq!(
+        opened.check_epoch_file(epoch(1), &hash_of(12)),
+        Err(FormatError::Binding)
+    );
+    assert_eq!(
+        opened.check_epoch_file(epoch(2), &hash_of(11)),
+        Err(FormatError::Binding)
+    );
+    assert_eq!(
+        opened.check_epoch_file(epoch(3), &hash_of(12)),
+        Err(FormatError::MissingKey)
+    );
+}
+
+#[test]
+fn a_writer_reaches_the_cap_in_padme_steps_and_refuses_the_step_over_it() {
+    // A writer's body is the sealed part (a Padmé length, 72 bytes more) in an envelope, so it
+    // grows in steps of 16 KiB near 1 MiB and cannot land on the cap itself: the body of the
+    // largest step under it is accepted, and the first plaintext that pads to the next step,
+    // one byte longer, is refused (`Limit`). The reader's cap at exactly 1 MiB is
+    // `the_body_is_accepted_at_exactly_one_mebibyte_and_refused_one_above`.
+    let fx = Fixture::new();
+    let step = 1usize << 14;
+    let largest = (1usize << 20) - step;
+    let draft_of = |name_len: usize| {
+        let mut draft = Fixture::draft();
+        draft.content.device_names[0].name = "x".repeat(name_len);
+        draft
+    };
+    let item_len = |draft: &RootDraft| {
+        let plain = draft.content.to_plaintext(Features::EMPTY).expect("writes");
+        let (item, _) = Document::parse_prefix(&plain, &Limits::FORMAT_0).expect("an item");
+        item.as_bytes().len()
+    };
+    let mut name_len = largest - item_len(&draft_of(0)) - 4;
+    while item_len(&draft_of(name_len)) < largest {
+        name_len += 1;
+    }
+    while item_len(&draft_of(name_len)) > largest {
+        name_len -= 1;
+    }
+    assert_eq!(item_len(&draft_of(name_len)), largest);
+    let at = fx
+        .try_seal(None, &draft_of(name_len))
+        .expect("under the cap");
+    let body_len = at.bytes().len() - Preamble::LEN;
+    assert!(
+        body_len < 1 << 20 && body_len > (1 << 20) - 2 * step,
+        "{body_len}"
+    );
+    assert_eq!(
+        write_code(&fx.try_seal(None, &draft_of(name_len + 1))),
+        fail(FormatError::Limit)
+    );
+    assert!(fx.open(at.bytes(), &NOTHING).is_ok());
+}
+
+// ---- A sealed part made outside this code ----
+
+/// A root of sequence 1 written by the test-vector generator (`root-file-one` of its fuzz
+/// seeds), which has its own CBOR writer, `H`, `KDF`, CX-AEAD, Padmé and signature input,
+/// written from format spec 5, 7 and 14.1 and not from this code. Its sealed part is a real
+/// seal under `K_root_s` and the AAD of 14.1, so it opens only if the key's label and context,
+/// the AAD's fields and their order, the padding and the map's layout are what the spec says.
+const GENERATED_ROOT: &str = concat!(
+    "894348580d0a1a0a000000010901000000000561835904f9ad20500101010101",
+    "0101010101010101010101210122f623002400250126a3200021002200278202",
+    "58200c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    "0c0c285820050505050505050505050505050505050505050505050505050505",
+    "0505050505298206582007070707070707070707070707070707070707070707",
+    "070707070707070707072a825008080808080808080808080808080808582009",
+    "090909090909090909090909090909090909090909090909090909090909092b",
+    "1a6553f1002c590428665483b82fb89337df622a536297b57b5d16a3deedb8f1",
+    "e8a81d4c146d95b28fdbe3b9fc914b840e2faa126af728760d11ab2988e8c464",
+    "68bb2cbcd066340ce1d45d471daddaab66d6a7dff8e6998def3cca95e4efe2f6",
+    "48d1c450909b4cc0cb3e4e47f481d77a7ae10735624088dc23f676f0235e7d31",
+    "c78a797503d20b75b0b227d4cc4dab23b472159bacfbab36d7a100d22bde943e",
+    "0de7acb3345b37849eb1d8ccccbea59cfe298e2f0786eaecf85cb6af86ac002b",
+    "3d9d1a090330d26dd42a8621f2a7e1e7442e67f668b116ae14eb3ad96c311159",
+    "6bc62ae79166e0859bfe86eb13ad00cdd42a7383ffd52215debdfbb1d96b8263",
+    "81f41af34efed7bd634eea292da8368264bcac54e0e836e514740ac48ec12e9a",
+    "96e85df543bb30ef5aff538099904198eee8b98cdaa43cd7cedf4b6ae201ba91",
+    "39f1ba6bfed867afc5f3a9312df8c02b8609b2f261219131aeb03b1a349b4f00",
+    "4195aa7a8a711ce93f4f8c1c1df6ee377e290130c4813a5d964baf4228655978",
+    "d3075533e5fb13d2464e0ac52aafa488f51de551e683460de07d426c60337883",
+    "9d2470b5958cd5da04b439bf34b55758322845f5e07fdae1e8b72c7064689461",
+    "8587dd7e3e269d1e577e7d5d3b5638a2e16b5f207afc219e9fda64d931ed9c95",
+    "a290288d2c26a6673291343103163e63f8f7a15855b7397f4f269a74c29c708e",
+    "860ad087ca3ce41f1fe35395b73a2439c1353ef7d864a1ac433d0e7064f01010",
+    "d26c91a3ec550e906de7ba16ae0568963a7c3f9a8d0cbdaaa20bc67f125f62dd",
+    "2f1cfd87bd0255542ae1ea2c69b1443a38584276d835a69b97dc4d4558c5618b",
+    "4f2963ac87a3d32c281f8a4090dd125a1058e14a705bb7a1a9eabbe0cb39936e",
+    "588d108c91330f41ba2d5039f783f98c0ba29697a2f83dbab3642379d6b0c52d",
+    "00a6bf8ee84117e0c0f56f8f67575c9f62dbc3fd4de28b8ea078af6de09d0645",
+    "bf7e83315425d4f92440bc4dd7761e59425e72ddbe8636c96ee8cf32c958239f",
+    "d80c471bf2cbf03c125fa7f34f55ffd54e4305230298d8732d67d44284833932",
+    "a26e2c0ea416a5c53cd98a3faa876a5283b57d9d0708ca053403c65c7daf184a",
+    "e75ce7ddfa7ee9df76bbb91ac70bae297c44bae47bd74a90996dc9472fd0b525",
+    "20b258a377bfa4bdacb7163dd6c76eedeb3fe3c181c94db99716796192af667c",
+    "1320bedc613e078e12fa40dc3cf1c4394dcd235c754157a5c12b3fff983350e4",
+    "af4f45007febf663029d2f9ef7221f75686a41f2adb4f36454d275769af1a303",
+    "351b4069f54db6704f9addca51abab202b9ff810a4e6ac4aafc64aefc3f69a41",
+    "56dfef7b7040ae3fc1af9dd4e47905c999ee48ed3dec220094baaae19ca4eb5e",
+    "d3dd00e5462bde883bcca2fa3ebd27c11ad27e329856daaea3852dc9f02e0310",
+    "0e7c27e846de58ba7a6ab0a1b52bb9d6fb59fabb2a241dfdf0c60ab6e3a6004c",
+    "34ed9c46d78f3f108397f42aec3a37381558207961e7b42041740d700391cc13",
+    "f4cfd646aa7a0e4fd3ae2fdeadbd4f237da8305840813bc38ededdc9bee7c1cb",
+    "4bc839adc224e238fcbe9b29b878eb98e7fb5d0c8acd595010e35dd4ae254364",
+    "9c939947517bc83aa7d6bc487003738de5d61dc604",
+);
+
+#[test]
+fn a_root_sealed_by_the_generator_opens_with_this_codes_key_and_aad() {
+    let fx = Fixture::new();
+    let file = unhex(GENERATED_ROOT);
+    let opened = fx.open(&file, &NOTHING).expect("opens");
+    assert_eq!(opened.chain(), Chain::Start);
+    assert_eq!(opened.root_seq().get(), 1);
+    let expected = Fixture::draft().content;
+    assert_eq!(opened.index(), &expected.index);
+    assert_eq!(opened.key_table(), &expected.key_table);
+    // The generator's location and pack records are its own; their counts are the same.
+    assert_eq!(opened.location().count, expected.location.count);
+    assert_eq!(opened.pack_table().count, expected.pack_table.count);
+    assert_eq!(opened.epochs(), &expected.epochs[..]);
+    assert_eq!(opened.keyring_gen(), expected.keyring_gen);
+    assert_eq!(opened.gc_candidates(), expected.gc_candidates.as_ref());
+    assert_eq!(opened.device_names(), &expected.device_names[..]);
+    assert_eq!(
+        opened.superseded_share_sets(),
+        &expected.superseded_share_sets[..]
+    );
+    // The same seal under the sequence number of another root does not open: `K_root_s` and the
+    // AAD name it (T-43).
+    let two = Fixture::forge(&file, |f| {
+        f.fields.root_seq = RootSeq::try_new(2).expect("non-zero");
+        f.fields.prev_root_hash = Some(hash_of(3));
+    });
+    assert_eq!(code(&fx.open(&two, &NOTHING)), fail(FormatError::Decrypt));
+    // This code's own seal of the same plaintext has the generator's length: Padmé and the
+    // seal's overhead agree.
+    let mine = fx.seal(None);
+    assert_eq!(mine.bytes().len(), file.len());
+}
+
 // ---- Pinned bytes ----
 
 /// One root, built by hand: the 20-byte preamble, the envelope `[body, signer, signature]`, the
-/// body's thirteen keys in deterministic order, a sealed part of 100 bytes of 0xAB (the seal
+/// body's thirteen keys in deterministic order, a sealed part of 100 bytes of 0xAB (a real seal is pinned by `GENERATED_ROOT` below; the seal
 /// itself is the CX-AEAD's, which TV-15 pins), signed by the Ed25519 key of seed `[8; 32]`.
 /// These bytes, the key ID, the signature and the chain hash were computed by a short Python
 /// program written from RFC 8032, the BLAKE3 specification and format spec 5.1, 5.2, 7.1, 13 and

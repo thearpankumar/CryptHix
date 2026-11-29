@@ -26,6 +26,8 @@ pub struct ParsedRoot<'file> {
     body: &'file [u8],
     signer: KeyId,
     signature: Signature,
+    /// The config the preamble was checked against; `verify` takes the same one.
+    config: ConfigFacts,
 }
 
 impl<'file> ParsedRoot<'file> {
@@ -65,6 +67,7 @@ impl<'file> ParsedRoot<'file> {
             body: inner,
             signer,
             signature,
+            config: *facts,
         })
     }
 
@@ -73,8 +76,9 @@ impl<'file> ParsedRoot<'file> {
     ///
     /// # Errors
     ///
-    /// The first failing check, in the order of FS-79: `CertChain` for a signer without a
-    /// certificate, of another vault or without `sign-root`; `Signature`; the errors of the
+    /// `Binding` if `inputs` hold another config than the one [`parse`](Self::parse) was given.
+    /// Then the first failing check, in the order of FS-79: `CertChain` for a signer without a
+    /// certificate (or two for one key), of another vault or without `sign-root`; `Signature`; the errors of the
     /// decode (`NonCanonical`, `Schema`, `ZeroValue`, `UnknownCritical`...); `UnsupportedFormat`,
     /// `UnsupportedSuite`, `Downgrade` and `Feature` for the root's format, suite, minimum format
     /// and bits; `Binding` for a vault, signer, config, device set or epoch that is not the one
@@ -88,12 +92,13 @@ impl<'file> ParsedRoot<'file> {
         last: &LastAccepted,
     ) -> Result<VerifiedRoot, ReadError> {
         let config = inputs.config.facts();
+        // The preamble was checked against one config (FS-17): every later check must use it.
+        if *config != self.config {
+            return Err(FormatError::Binding.into());
+        }
         // Step 2.
         let certificate = inputs
-            .certificates
-            .iter()
-            .find(|certificate| same_key_id(&certificate.key().key_id(), &self.signer))
-            .ok_or(FormatError::CertChain)?;
+            .certificate(|certificate| same_key_id(&certificate.key().key_id(), &self.signer))?;
         if certificate.vault_id() != &config.vault_id
             || certificate.capabilities() & CAPABILITY_SIGN_ROOT == 0
         {

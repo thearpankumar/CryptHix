@@ -15,11 +15,11 @@ use crypthix_types::registry::{Features, FileType, FormatVersion, SuiteId};
 
 use crate::error::{ReadError, WriteError};
 use crate::root::fields::RootFields;
-use crate::root::sealed::tests::content;
+use crate::root::root_content::tests::content;
 use crate::root::{
     AcceptedRoot, ActiveEpoch, ConfigFacts, DeviceSetEntry, DeviceSetFacts, DeviceStatus,
-    LastAccepted, OpenedRoot, ParsedRoot, RootDraft, RootInputs, SealedRoot, VerifiedCertificate,
-    VerifiedConfig, VerifiedDeviceSet, VerifiedRoot, seal_root,
+    LastAccepted, OpenedRoot, ParsedRoot, Predecessor, RootDraft, RootInputs, SealedRoot,
+    VerifiedCertificate, VerifiedConfig, VerifiedDeviceSet, VerifiedRoot, seal_root,
 };
 use crate::table::test_support::hash;
 
@@ -109,6 +109,7 @@ impl Fixture {
         previous: Option<&AcceptedRoot>,
         draft: &RootDraft,
     ) -> Result<SealedRoot, WriteError> {
+        let previous = previous.map_or(Predecessor::First, Predecessor::After);
         self.with_inputs(|inputs| seal_root(inputs, &self.signer, previous, draft))
     }
 
@@ -149,6 +150,13 @@ impl Fixture {
             .field(vault().as_bytes())
             .u64be(seq);
         cx_aead::seal(&key, &aad, plain, NonceKind::Hedged).expect("seals")
+    }
+
+    /// The clear fields of a root file, decoded without any check.
+    pub(crate) fn forge_fields(file: &[u8]) -> RootFields {
+        let mut fields = None;
+        Self::forge(file, |forge| fields = Some(forge.fields.clone()));
+        fields.expect("fields")
     }
 
     /// Rebuilds `file` with `edit` applied and signs it again, unless `edit` says otherwise.
