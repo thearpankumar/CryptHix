@@ -86,8 +86,9 @@ impl PackTable {
         Ok(Self { records, by_id })
     }
 
-    /// Writes the table as a tree whose nodes `place` stores (see [`TreeWriter`]): each node
-    /// needs its pack before its parent can name it, so the references are located refs.
+    /// Writes the table as a tree whose nodes `place` stores (see [`TreeWriter`]), cut under
+    /// `split`, the pack-table key of the epoch: each node needs its pack before its parent can
+    /// name it, so the references are located refs.
     ///
     /// # Errors
     ///

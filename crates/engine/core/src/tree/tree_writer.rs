@@ -675,6 +675,40 @@ mod tests {
     }
 
     #[test]
+    fn a_split_key_of_another_kind_of_tree_is_refused_at_the_first_push_and_at_finish() {
+        let index = MetaKey::derive(
+            &kek(5),
+            MetaContext::new(vault(), MetaKind::Index, epoch(2)),
+        )
+        .expect("derives");
+        let place = |_: u8, _: &[u8]| -> Result<BlobRef, WriteError> { Ok(fake(1)) };
+        let mut writer = TreeWriter::new(place, index.split_key());
+        assert_eq!(
+            writer.push(item(1)),
+            Err(WriteError::Format(FormatError::Binding))
+        );
+        let writer = TreeWriter::<Item, BlobRef, _>::new(place, index.split_key());
+        assert_eq!(
+            writer.finish().map(|_| ()),
+            Err(WriteError::Format(FormatError::Binding))
+        );
+    }
+
+    #[test]
+    fn the_format_parameters_are_the_documented_ones() {
+        let format = NodeLimits::FORMAT_0;
+        assert_eq!(
+            (
+                format.fanout,
+                format.max_bytes,
+                format.min_items,
+                format.target_shift
+            ),
+            (4096, 2_097_152, 16, 5)
+        );
+    }
+
+    #[test]
     fn an_error_of_the_place_function_stops_the_tree() {
         let mut calls = 0;
         let mut writer = TreeWriter::with_fanout(

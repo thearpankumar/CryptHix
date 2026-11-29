@@ -30,3 +30,17 @@ pub(crate) fn key(test: &Value, kind: MetaKind) -> MetaKey {
         .expect("non-zero");
     MetaKey::derive(&kek, MetaContext::new(vault, kind, epoch)).expect("derives")
 }
+
+/// Whether the limits are the format's own (4,096 items, 2 MiB, a minimum of 16 items, one
+/// candidate in 32): the cases that say they run "at the format's parameters" must be, so the
+/// constants of the writer and the generator's cannot drift apart unseen.
+pub(crate) fn is_format(limits: &ShapeLimits) -> bool {
+    use crypthix_core::tree::{MAX_FANOUT, MAX_NODE_BYTES, MIN_NODE_ITEMS, TARGET_SHIFT};
+    *limits
+        == ShapeLimits {
+            fanout: MAX_FANOUT,
+            max_bytes: MAX_NODE_BYTES,
+            min_items: MIN_NODE_ITEMS,
+            target_shift: TARGET_SHIFT,
+        }
+}

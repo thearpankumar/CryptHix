@@ -51,7 +51,8 @@ pub fn build_index(
 /// Builds the index of `old` with `changes` applied, handing each new node to `place` (see
 /// [`rebuild`](crate::tree::rebuild)). The old index is read and checked as it is merged, so a
 /// damaged one stops the rebuild with the reader's error, and the result is exactly the index
-/// of the new content, whatever its history.
+/// of the new content under `split` (the index key of the epoch that writes it), whatever its
+/// history.
 ///
 /// # Errors
 ///

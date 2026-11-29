@@ -325,12 +325,16 @@ fn split(test: &Value) {
         Hash32::try_from_bytes([2; 32]).expect("non-zero"),
         Some(Epoch::try_new(2).expect("non-zero")),
     );
+    let limits = split_input::limits(test);
+    if comment(test).contains("at the format's parameters") {
+        assert!(split_input::is_format(&limits), "{}", comment(test));
+    }
     let result = tree_shape(
         (0..usize_of(common::int(test, "count")))
             .map(|i| pattern_entry(i, path_len, target_len, unknown_len)),
         &reference,
         split_input::key(test, MetaKind::Index).split_key(),
-        split_input::limits(test),
+        limits,
     )
     .map_err(|error| match error {
         WriteError::Format(error) => error.name(),

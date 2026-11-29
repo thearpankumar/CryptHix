@@ -184,6 +184,9 @@ fn split_located(shards: usize) -> LocatedRef {
 fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
     let count = usize_of(common::int(test, "count"));
     let limits = split_input::limits(test);
+    if comment(test).contains("at the format's parameters") {
+        assert!(split_input::is_format(&limits), "{}", comment(test));
+    }
     let shape = match (common::text(test, "kind"), common::text(test, "pattern")) {
         ("key-table", "key-table-sequence") => tree_shape(
             (1..=count as u128).map(|i| KeyEntry {

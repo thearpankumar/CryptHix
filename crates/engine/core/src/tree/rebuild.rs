@@ -52,7 +52,8 @@ impl From<WriteError> for RebuildError {
 }
 
 /// Builds the tree of `old` with `changes` applied: `Some(entry)` adds or replaces the entry
-/// under that key, `None` removes it (a key that is not there is ignored).
+/// under that key, `None` removes it (a key that is not there is ignored). The nodes are cut
+/// under `split`, the key of the epoch that writes them, whatever key cut the old ones.
 ///
 /// The old tree is read in order, merged with the changes, and written again through a
 /// [`TreeWriter`], so the result is exactly the tree of the new content: the same entries under
