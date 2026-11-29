@@ -9,13 +9,19 @@
 //! [`tree`](crate::tree).
 
 pub(crate) mod blob_ref;
+mod epoch_keys;
+mod key_entry;
 mod located_ref;
+mod location_entry;
 mod manifest_ref;
 mod pack_record;
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub use blob_ref::BlobRef;
+pub use epoch_keys::{EpochKeyring, EpochKeys};
+pub use key_entry::KeyEntry;
 pub use located_ref::LocatedRef;
+pub use location_entry::LocationEntry;
 pub use manifest_ref::ManifestRef;
 pub use pack_record::PackRecord;

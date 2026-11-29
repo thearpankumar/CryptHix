@@ -40,6 +40,9 @@ pub enum ReadError {
     Zstd(CompressError),
     /// A key could not be derived for a reason neither `Format` nor `Memory` names.
     Key(KeyError),
+    /// The source has no such shard or blob: the backend does not hold it (or cannot say). Not
+    /// a format error, since nothing was read that could be tampered with.
+    NotFound,
 }
 
 impl fmt::Display for ReadError {
@@ -49,6 +52,7 @@ impl fmt::Display for ReadError {
             ReadError::Memory(_) => "no protected memory for the plaintext",
             ReadError::Zstd(_) => "zstd failed",
             ReadError::Key(_) => "a key could not be derived",
+            ReadError::NotFound => "the source does not hold the shard or blob",
         })
     }
 }
@@ -60,6 +64,7 @@ impl Error for ReadError {
             ReadError::Memory(error) => Some(error),
             ReadError::Zstd(error) => Some(error),
             ReadError::Key(error) => Some(error),
+            ReadError::NotFound => None,
         }
     }
 }
@@ -123,9 +128,11 @@ mod tests {
             assert_eq!(source.to_string(), cause.to_string());
             messages.push(error.to_string());
         }
+        assert_eq!(ReadError::NotFound.source().map(ToString::to_string), None);
+        messages.push(ReadError::NotFound.to_string());
         messages.sort();
         messages.dedup();
-        assert_eq!(messages.len(), 4, "two kinds share a message");
+        assert_eq!(messages.len(), 5, "two kinds share a message");
     }
 
     #[test]
