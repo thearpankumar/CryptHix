@@ -103,3 +103,93 @@ impl Backend for Tampered {
         self.backend.delete(key)
     }
 }
+
+/// What a [`ModeLiar`] gets wrong, for shards that were not in the store when it was made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ModeLie {
+    /// Every `Cached` read is flipped; `Uncached` reads are right.
+    CachedWrong,
+    /// The first `Uncached` read of a shard is right and every later one is flipped (a store
+    /// that gave the pack back once while it was written and then lost or damaged it);
+    /// `Cached` reads are right.
+    LaterUncachedWrong,
+}
+
+/// A store that is honest about the mode a read asks for only in one direction, so the mode that
+/// each read-back asks for is told apart (M-45, FS-88): a check that reads in the wrong mode
+/// sees right bytes where the real one sees wrong bytes, or the reverse.
+pub(crate) struct ModeLiar {
+    inner: MemoryBackend,
+    old: std::collections::BTreeSet<StoreKey>,
+    lie: ModeLie,
+    uncached: std::sync::Mutex<std::collections::BTreeMap<StoreKey, u32>>,
+}
+
+impl ModeLiar {
+    pub(crate) fn new(inner: MemoryBackend, lie: ModeLie) -> Self {
+        let old = inner.files().keys().copied().collect();
+        Self {
+            inner,
+            old,
+            lie,
+            uncached: std::sync::Mutex::default(),
+        }
+    }
+
+    pub(crate) fn inner(&self) -> &MemoryBackend {
+        &self.inner
+    }
+}
+
+impl Backend for ModeLiar {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn get(
+        &self,
+        key: &StoreKey,
+        range: ByteRange,
+        read: ReadMode,
+    ) -> Result<Vec<u8>, BackendError> {
+        let mut bytes = self.inner.get(key, range, read)?;
+        if !matches!(key, StoreKey::Shard(_)) || self.old.contains(key) || bytes.is_empty() {
+            return Ok(bytes);
+        }
+        let wrong = match (self.lie, read) {
+            (ModeLie::CachedWrong, ReadMode::Cached) => true,
+            (ModeLie::LaterUncachedWrong, ReadMode::Uncached) => {
+                let mut seen = self.uncached.lock().expect("not poisoned");
+                let count = seen.entry(*key).or_insert(0);
+                *count += 1;
+                *count > 1
+            }
+            _ => false,
+        };
+        if wrong {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+        }
+        Ok(bytes)
+    }
+
+    fn stat(&self, key: &StoreKey) -> Result<Option<ObjectMeta>, BackendError> {
+        self.inner.stat(key)
+    }
+
+    fn put(&self, key: &StoreKey, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, BackendError> {
+        self.inner.put(key, bytes, mode)
+    }
+
+    fn list(
+        &self,
+        prefix: StorePrefix,
+        visit: &mut dyn FnMut(ListEntry) -> ControlFlow<()>,
+    ) -> Result<(), BackendError> {
+        self.inner.list(prefix, visit)
+    }
+
+    fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
+        self.inner.delete(key)
+    }
+}

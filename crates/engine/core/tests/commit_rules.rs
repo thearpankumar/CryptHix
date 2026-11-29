@@ -853,3 +853,85 @@ fn chunks_of_the_previous_version_are_reused_and_one_that_does_not_read_back_is_
     }
     assert!(damaged_ok >= 1 && gone_ok >= 1, "{damaged_ok} {gone_ok}");
 }
+
+mod modes {
+    use super::*;
+    use vault::tampered::{ModeLiar, ModeLie};
+
+    fn base() -> (TestVault, MemoryBackend, Vec<u8>) {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let root = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![put("keep", ObjectClass::Ordinary, b"k")],
+                )
+                .expect("commits"),
+        );
+        (vault, backend, root)
+    }
+
+    #[test]
+    fn the_read_back_of_a_pack_asks_for_the_medium_and_not_for_a_cache() {
+        // A store whose cached reads of new shards are wrong and whose uncached reads are
+        // right: a commit that reads its packs back uncached succeeds, and one that read them
+        // cached would see the wrong bytes.
+        let (vault, backend, root) = base();
+        let opened = vault.open_root(&root, &LastAccepted::Nothing);
+        let liar = ModeLiar::new(backend, ModeLie::CachedWrong);
+        let content = noise(500_000, 3);
+        let file = committed(
+            vault
+                .commit_to(
+                    &liar,
+                    Base::After(&opened),
+                    vec![
+                        put("d/f", ObjectClass::Ordinary, &content),
+                        Change::MakeDirectory(path("e")),
+                    ],
+                )
+                .expect("every read-back of the commit is uncached"),
+        );
+        let after = vault.open_root(&file, &LastAccepted::Nothing);
+        assert_eq!(
+            vault
+                .read_file(liar.inner(), &after, "d/f", ReadMode::Uncached, None)
+                .expect("reads"),
+            content
+        );
+    }
+
+    #[test]
+    fn the_final_check_reads_every_new_node_and_file_from_the_medium_again() {
+        // The first uncached read of a new shard is right (its pack read-back), every later one
+        // is wrong: the check before the root, which reads everything again, must see it. A
+        // commit of directories only has no file to read, so only the walk of the trees can;
+        // a commit of one file has data packs that only the read of the file reads again.
+        for changes in [
+            vec![
+                Change::MakeDirectory(path("e")),
+                Change::MakeDirectory(path("f")),
+            ],
+            vec![put(
+                "only-a-file",
+                ObjectClass::Ordinary,
+                &noise(300_000, 4),
+            )],
+        ] {
+            let (vault, backend, root) = base();
+            let opened = vault.open_root(&root, &LastAccepted::Nothing);
+            let liar = ModeLiar::new(backend, ModeLie::LaterUncachedWrong);
+            let result = vault.commit_to(&liar, Base::After(&opened), changes);
+            assert!(
+                matches!(
+                    result,
+                    Err(WriteError::Format(_) | WriteError::ReadBack | WriteError::Backend(_))
+                ),
+                "{:?}",
+                result.map(|_| ())
+            );
+        }
+    }
+}
