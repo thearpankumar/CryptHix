@@ -49,10 +49,10 @@
 //! chunkers have been attacked from observed chunk sizes; Padmé only coarsens those sizes and
 //! packs hide them (T-84).
 //!
-//! - [`write`]: [`Writer::commit`](write::Writer::commit), the write path in the order of FS-87
+//! - [`mod@write`]: [`Writer::commit`](write::Writer::commit), the write path in the order of FS-87
 //!   with the read-after-write check of FS-88 and chunk reuse, from a source of plaintext bytes to
 //!   a signed root put with `IfAbsent`;
-//! - [`read`]: [`VaultReader`](read::VaultReader) and [`ObjectRead`](read::ObjectRead), the read
+//! - [`mod@read`]: [`VaultReader`](read::VaultReader) and [`ObjectRead`](read::ObjectRead), the read
 //!   path from the trees of a verified root to one authentic chunk at a time, complete and
 //!   trusted as a whole only when [`finish`](read::ObjectRead::finish) has checked
 //!   `plaintext_mac`.
