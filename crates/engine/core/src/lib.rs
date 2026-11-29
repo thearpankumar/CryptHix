@@ -30,7 +30,7 @@
 //!   table, the pack record, `ref`, `located-ref` and `manifest-ref`), the keys of an epoch and
 //!   the cross-checks of FS-58 that find a blob through them;
 //! - [`tree`]: the one deterministic tree those tables share, written level by level with at
-//!   most 4,096 entries a node and read with every check of FS-72.
+//!   most 4,096 entries and 2 MiB of CBOR a node (FS-95) and read with every check of FS-72.
 //!
 //! Plaintext, compressed chunks and inner plaintexts live only in fixed-size
 //! [`SecretBuf`](crypthix_crypto::secure_mem::SecretBuf)s, wiped on free; a `Vec` holds only

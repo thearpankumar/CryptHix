@@ -16,7 +16,8 @@ use crate::tree::{MAX_DEPTH, NodeLimits, NodeSource, TreeEntry, TreeRef, TreeRoo
 ///
 /// A node is checked before it is trusted, in this order: its epoch's key is held
 /// (`MissingKey`, before the source is asked), the sealed bytes against `blob_hash`
-/// (`Binding`, before anything is decrypted), the seal (`Decrypt`), then the node itself
+/// (`Binding`, before anything is decrypted), the size from the length (`Limit`, 2 MiB and the
+/// seal's overhead), the seal (`Decrypt`), then the node itself
 /// (`Node::decode`: level, width, key order, child counts) and its place in the tree: its
 /// leaf count equals the one its parent declares, its first key equals the parent's first key
 /// for it, and no key reaches the next sibling's first key (`Merkle`). A lookup reads one node
@@ -214,7 +215,7 @@ impl<E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeIter<'_, '_, E, R, S> {
     /// Nothing is read until the next step. It then reads one node per level down to `key` and
     /// checks each like a walk does; the siblings before it are not read. Memory is the nodes
     /// of one path and, above each, the children of its parent: at most 16 levels of at most
-    /// 4,096 entries, whatever the size of the tree.
+    /// 4,096 entries and 2 MiB each, whatever the size of the tree.
     pub fn seek(&mut self, key: &[u8]) {
         self.stack.clear();
         self.started = false;

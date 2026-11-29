@@ -38,7 +38,7 @@ impl<'keys, S: NodeSource<BlobRef>> TreeReader<'keys, IndexEntry, BlobRef, S> {
     /// tree. The listing reads the tree in order, and for a child with entries below it jumps
     /// past all of them (a seek to the key after `child/`) instead of reading them, so work
     /// is the nodes of the children and of one path to each jump, and memory is at most 16
-    /// nodes of the tree (each up to the 16 MiB of FS-11), whatever the number of entries. Children come in the order of their
+    /// nodes of the tree (each up to 2 MiB, FS-95), whatever the number of entries. Children come in the order of their
     /// entries; a child with no entry of its own ([`ListedChild::Implied`](crate::index::ListedChild))
     /// comes where its first descendant is.
     ///
@@ -57,8 +57,7 @@ impl<'keys, S: NodeSource<BlobRef>> TreeReader<'keys, IndexEntry, BlobRef, S> {
     }
 
     /// Every entry below `directory` (`b""` is the whole index), not the directory's own, in
-    /// path order, read lazily with memory of at most 16 nodes (one path through the tree; a node is bounded only by the 16 MiB
-    /// of FS-11).
+    /// path order, read lazily with memory of at most 16 nodes (one path through the tree; a node is at most 2 MiB, FS-95).
     ///
     /// # Errors
     ///
