@@ -615,7 +615,7 @@ mod tests {
             (
                 "version zero",
                 |m| m.object_version = 0,
-                FormatError::Schema,
+                FormatError::ZeroValue,
             ),
             (
                 "version 1 with a previous hash",

@@ -35,7 +35,7 @@ const FILE: &str = "crypthix/v0/tv-13-manifest.json";
 /// The groups of TV-13 and their sizes.
 const GROUPS: [(&str, usize); 6] = [
     ("MerkleRoot", 14),
-    ("ManifestBody", 60),
+    ("ManifestBody", 61),
     ("ChainCheck", 10),
     ("ManifestSeal", 3),
     ("ManifestOpen", 40),
