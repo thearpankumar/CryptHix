@@ -158,3 +158,101 @@ fn a_key_under_which_no_item_is_a_candidate_cuts_nowhere_but_at_the_bounds() {
     assert!(closed.iter().all(|w| *w == 4096), "{widths:?}");
     assert_eq!(*last, 10_000 - 2 * 4096);
 }
+
+#[test]
+fn sixteen_levels_of_the_minimum_hold_every_count_the_format_allows() {
+    // FS-95, item 5: every level has at least `MIN_NODE_ITEMS` times fewer nodes (less one), so
+    // `MIN_NODE_ITEMS`^16 must reach 2^64, the most entries a count can name.
+    assert!(
+        (crate::tree::MIN_NODE_ITEMS as u128).pow(16) >= 1u128 << 64,
+        "16 levels of the minimum must hold 2^64 entries"
+    );
+}
+
+/// The largest entry the format allows is 9,229 bytes (FS-95 item 1); a `Fat` of this key and
+/// padding takes 9,200.
+fn largest(n: u32, key_len: usize) -> Fat {
+    let pad = 9_200 - 6 - key_len.max(4);
+    Fat::new(n, key_len, pad)
+}
+
+/// The bounds of FS-95 hold under every key, for every order and size of entries: nodes of at
+/// most 4,096 items and 2 MiB, and every level above the leaves with at most `(N - 1) / 16 + 1`
+/// nodes for `N` nodes below. Keys that make every item a candidate or none are included, so
+/// the bounds do not depend on luck.
+fn check_bounds(entries: &[Fat], label: &str) {
+    let limits = NodeLimits::FORMAT_0;
+    for key in [split(), forced(Force::Always), forced(Force::Never)] {
+        let (placed, root) = write(entries, limits, key).expect(label);
+        let shape = widths(&placed, limits);
+        for (level, w) in shape.iter().enumerate() {
+            assert!(
+                w.iter().all(|n| *n <= limits.fanout),
+                "{label}: level {level}"
+            );
+        }
+        for (level, bytes) in placed.iter().map(|(l, b)| (*l, b.len())) {
+            assert!(
+                bytes <= limits.max_bytes,
+                "{label}: level {level} node of {bytes}"
+            );
+        }
+        for pair in shape.windows(2) {
+            let (below, above) = (pair[0].len(), pair[1].len());
+            assert!(
+                above <= (below - 1) / limits.min_items + 1,
+                "{label}: {below} -> {above}"
+            );
+            assert!(above < below, "{label}: a level that does not shrink");
+        }
+        assert!(usize::from(root.level) < 16);
+        assert_eq!(root.count, entries.len() as u64);
+        // The root has at least two children above level 0.
+        if let Some(top) = shape.last() {
+            assert_eq!(top.len(), 1);
+            if shape.len() > 1 {
+                assert!(top[0] >= 2, "{label}: a root with one child");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_bounds_hold_for_the_largest_the_smallest_and_mixed_entries_under_every_key() {
+    // 1,000 of the largest entries (a size cut every 227), then very small ones, then mixed.
+    check_bounds(
+        &(0..1000).map(|n| largest(n, 100)).collect::<Vec<_>>(),
+        "largest",
+    );
+    check_bounds(&fats(6000, 4, 0), "smallest");
+    let mixed: Vec<Fat> = (0..1500u32)
+        .map(|n| Fat::new(n, 4 + (n as usize * 7) % 300, (n as usize * 131) % 9000))
+        .collect();
+    check_bounds(&mixed, "mixed");
+    // A tree of one entry and an empty tree.
+    check_bounds(&fats(1, 4, 0), "one entry");
+    check_bounds(&[], "empty");
+}
+
+proptest! {
+    #[test]
+    fn the_bounds_hold_for_keys_with_long_shared_prefixes_runs_and_any_sizes(
+        shapes in proptest::collection::vec((4usize..300, 0usize..9000), 1..300),
+        prefix in 0usize..200,
+    ) {
+        // Keys share a prefix of up to 200 bytes and then count up: the hostile order of names
+        // that differ only at the end.
+        let entries: Vec<Fat> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, (key_len, pad))| {
+                let mut fat = Fat::new(u32::try_from(i).expect("small"), (*key_len).max(4), *pad);
+                let mut key = vec![0x41; prefix];
+                key.extend_from_slice(&fat.key);
+                fat.key = key;
+                fat
+            })
+            .collect();
+        check_bounds(&entries, "prefixes");
+    }
+}
