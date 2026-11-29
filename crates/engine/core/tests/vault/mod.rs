@@ -1,0 +1,326 @@
+//! A small vault for the end-to-end tests: one device, one epoch, fixed test keys, any backend.
+#![allow(dead_code, reason = "each test file uses some of the helpers")]
+
+use std::io::Cursor;
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::chunk::GearTable;
+use crypthix_core::error::{ReadError, WriteError};
+use crypthix_core::index::{EntryKind, IndexEntry, IndexPath};
+use crypthix_core::manifest::ManifestSigner;
+use crypthix_core::read::{TreeRoots, VaultReader};
+use crypthix_core::root::{
+    ActiveEpoch, ConfigFacts, DeviceSetEntry, DeviceSetFacts, DeviceStatus, EpochEntry, EpochState,
+    LastAccepted, OpenedRoot, ParsedRoot, RootInputs, VerifiedCertificate, VerifiedConfig,
+    VerifiedDeviceSet,
+};
+use crypthix_core::table::{EpochKeyring, EpochKeys, PackCache};
+use crypthix_core::write::{
+    Base, Change, CommitOutcome, CommitParams, RootExtras, Writer, WriterLimits,
+};
+use crypthix_crypto::hash::Hash32;
+use crypthix_crypto::key::KdfKey;
+use crypthix_crypto::sign::SigningKey;
+use crypthix_types::backend::{Backend, ReadMode};
+use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, KeyringGen, VaultId};
+use crypthix_types::registry::{Features, FormatVersion, SuiteId};
+use crypthix_types::store_key::StoreKey;
+
+pub(crate) fn hash(n: u8) -> Hash32 {
+    Hash32::try_from_bytes([n; 32]).expect("non-zero")
+}
+
+/// Bytes that do not compress, the same every run for one `seed`.
+pub(crate) fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ seed.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_be_bytes()[0]
+        })
+        .collect()
+}
+
+pub(crate) fn path(text: &str) -> IndexPath {
+    IndexPath::try_new(text.as_bytes()).expect("valid path")
+}
+
+pub(crate) fn put<'a>(text: &str, class: ObjectClass, bytes: &'a [u8]) -> Change<'a> {
+    Change::PutFile {
+        path: path(text),
+        class,
+        source: Box::new(Cursor::new(bytes)),
+    }
+}
+
+pub(crate) struct TestVault {
+    pub(crate) vault_id: VaultId,
+    pub(crate) device_id: DeviceId,
+    pub(crate) signer: SigningKey,
+    pub(crate) kek: KdfKey,
+    pub(crate) epoch: Epoch,
+    pub(crate) config: ConfigFacts,
+    pub(crate) set: DeviceSetFacts,
+    pub(crate) certificates: Vec<VerifiedCertificate>,
+    pub(crate) ring: EpochKeyring,
+    pub(crate) gear: GearTable,
+    pub(crate) limits: WriterLimits,
+}
+
+impl TestVault {
+    pub(crate) fn new() -> Self {
+        let vault_id = VaultId::try_from_bytes([1; 16]).expect("non-zero");
+        let device_id = DeviceId::try_from_bytes([8; 16]).expect("non-zero");
+        let signer = SigningKey::from_seed(&[8; 32]).expect("seed");
+        let epoch = Epoch::try_new(2).expect("non-zero");
+        let kek = || KdfKey::from_bytes([5; 32]).expect("non-zero");
+        let mut ring = EpochKeyring::new(vault_id);
+        ring.insert(EpochKeys::derive(&kek(), vault_id, epoch).expect("derives"))
+            .expect("inserts");
+        Self {
+            certificates: vec![VerifiedCertificate::from_verified(
+                signer.verifying_key(),
+                vault_id,
+                device_id,
+                hash(9),
+                0b11,
+            )],
+            config: ConfigFacts {
+                vault_id,
+                config_hash: hash(5),
+                format_version: FormatVersion::V0,
+                min_format_version: 0,
+                suite_id: SuiteId::SUITE_0001,
+                features: Features::EMPTY,
+                min_device_set_seq: DeviceSetSeq::try_new(1).expect("non-zero"),
+                min_device_set_hash: hash(0x31),
+            },
+            set: DeviceSetFacts {
+                vault_id,
+                seq: DeviceSetSeq::try_new(6).expect("non-zero"),
+                hash: hash(7),
+                devices: vec![DeviceSetEntry {
+                    device_id,
+                    cert_hash: hash(9),
+                    status: DeviceStatus::Active,
+                }],
+            },
+            gear: GearTable::derive(&KdfKey::from_bytes([7; 32]).expect("non-zero"), &vault_id)
+                .expect("gear"),
+            vault_id,
+            device_id,
+            signer,
+            kek: kek(),
+            epoch,
+            ring,
+            limits: WriterLimits::DEFAULT,
+        }
+    }
+
+    pub(crate) fn with_limits(mut self, limits: WriterLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub(crate) fn extras() -> RootExtras {
+        let vault = TestVault::new();
+        RootExtras {
+            epochs: vec![EpochEntry {
+                epoch: vault.epoch,
+                file_hash: hash(12),
+                state: EpochState::Active,
+            }],
+            keyring_gen: KeyringGen::try_new(1).expect("non-zero"),
+            gc_candidates: None,
+            device_names: Vec::new(),
+            superseded_share_sets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn commit_to(
+        &self,
+        backend: &dyn Backend,
+        base: Base<'_>,
+        changes: Vec<Change<'_>>,
+    ) -> Result<CommitOutcome, WriteError> {
+        let config = VerifiedConfig::from_verified(self.config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let active = ActiveEpoch::from_verified(self.epoch, hash(12), &self.kek);
+        let extras = match base {
+            Base::After(root) => RootExtras::of(root),
+            Base::Empty => Self::extras(),
+        };
+        let params = CommitParams {
+            inputs: RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &self.certificates,
+                active_epoch: &active,
+            },
+            signer: &self.signer,
+            device_id: self.device_id,
+            other_signers: &[],
+            extras,
+            min_format_version: 0,
+            features: Features::EMPTY,
+            now: 1_700_000_000,
+        };
+        Writer::new(backend, &self.ring, &self.gear, self.limits).commit(base, changes, &params)
+    }
+
+    pub(crate) fn open_root(&self, file: &[u8], last: &LastAccepted) -> OpenedRoot {
+        let config = VerifiedConfig::from_verified(self.config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let active = ActiveEpoch::from_verified(self.epoch, hash(12), &self.kek);
+        let inputs = RootInputs {
+            config: &config,
+            device_set: &set,
+            certificates: &self.certificates,
+            active_epoch: &active,
+        };
+        ParsedRoot::parse(file, &config)
+            .expect("parses")
+            .verify(&inputs, last)
+            .expect("verifies")
+            .open(&active)
+            .expect("opens")
+    }
+
+    /// The current root of a backend: the newest root file, verified and opened.
+    pub(crate) fn current(&self, backend: &dyn Backend) -> Option<OpenedRoot> {
+        let mut newest = None;
+        backend
+            .list(
+                crypthix_types::store_key::StorePrefix::Roots,
+                &mut |entry| {
+                    if let crypthix_types::backend::ListEntry::File { key, .. } = entry {
+                        newest = newest.max(Some(key));
+                    }
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .expect("lists");
+        let key = newest?;
+        let file = backend
+            .get(
+                &key,
+                crypthix_types::backend::ByteRange::prefix(2 << 20),
+                ReadMode::Uncached,
+            )
+            .expect("reads");
+        Some(self.open_root(&file, &LastAccepted::Nothing))
+    }
+
+    /// The whole content of a file, read through the public API and checked at the end.
+    pub(crate) fn read_file(
+        &self,
+        backend: &dyn Backend,
+        root: &OpenedRoot,
+        file_path: &str,
+        mode: ReadMode,
+        cache: Option<&PackCache>,
+    ) -> Result<Vec<u8>, ReadError> {
+        let reader = VaultReader::open(backend, &self.ring, TreeRoots::from(root), mode, cache)?;
+        let entry = reader
+            .entry(file_path.as_bytes())?
+            .ok_or(ReadError::NotFound)?;
+        let EntryKind::File(file) = entry.kind() else {
+            return Err(ReadError::NotFound);
+        };
+        let verifying = self.signer.verifying_key();
+        let signers = [ManifestSigner::from_verified(&verifying, self.device_id)];
+        let mut read = reader.open_file(file, &signers)?;
+        let mut out = Vec::new();
+        while let Some(chunk) = read.next_chunk()? {
+            out.extend_from_slice(chunk.as_slice());
+        }
+        let complete = read.finish()?;
+        assert_eq!(complete.plaintext_len, out.len() as u64);
+        Ok(out)
+    }
+
+    pub(crate) fn entry_of(
+        &self,
+        backend: &dyn Backend,
+        root: &OpenedRoot,
+        p: &str,
+    ) -> Option<IndexEntry> {
+        VaultReader::open(
+            backend,
+            &self.ring,
+            TreeRoots::from(root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens")
+        .entry(p.as_bytes())
+        .expect("reads")
+    }
+}
+
+impl TestVault {
+    /// The verified manifest of the file at `file_path`.
+    pub(crate) fn manifest_of(
+        &self,
+        backend: &dyn Backend,
+        root: &OpenedRoot,
+        file_path: &str,
+    ) -> crypthix_core::manifest::Manifest {
+        let reader = VaultReader::open(
+            backend,
+            &self.ring,
+            TreeRoots::from(root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens");
+        let entry = reader
+            .entry(file_path.as_bytes())
+            .expect("reads")
+            .expect("there");
+        let EntryKind::File(file) = entry.kind() else {
+            panic!("not a file");
+        };
+        let verifying = self.signer.verifying_key();
+        let signers = [ManifestSigner::from_verified(&verifying, self.device_id)];
+        reader
+            .open_file(file, &signers)
+            .expect("opens")
+            .manifest()
+            .clone()
+    }
+
+    pub(crate) fn paths(&self, backend: &dyn Backend, root: &OpenedRoot) -> Vec<String> {
+        let reader = VaultReader::open(
+            backend,
+            &self.ring,
+            TreeRoots::from(root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens");
+        reader
+            .below(b"")
+            .expect("walks")
+            .iter()
+            .map(|entry| String::from_utf8_lossy(entry.path().as_bytes()).into_owned())
+            .collect()
+    }
+}
+
+pub(crate) fn committed(outcome: CommitOutcome) -> Vec<u8> {
+    match outcome {
+        CommitOutcome::Committed(root) => root.bytes().to_vec(),
+        other => panic!("not committed: {other:?}"),
+    }
+}
+
+pub(crate) fn shard_count(backend: &crypthix_testkit::MemoryBackend) -> usize {
+    backend
+        .files()
+        .keys()
+        .filter(|key| matches!(key, StoreKey::Shard(_)))
+        .count()
+}

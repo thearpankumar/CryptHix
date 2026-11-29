@@ -8,6 +8,7 @@
 //! [`ManifestRef`]) and the three tables themselves; the one tree code they share is in
 //! [`tree`](crate::tree).
 
+mod backend_shards;
 pub(crate) mod blob_ref;
 mod dek;
 mod epoch_keys;
@@ -17,6 +18,7 @@ mod located_ref;
 mod located_source;
 mod location_entry;
 mod manifest_ref;
+mod pack_cache;
 mod pack_reader;
 mod pack_record;
 mod pack_table;
@@ -24,6 +26,7 @@ mod shard_source;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use backend_shards::BackendShards;
 pub use blob_ref::BlobRef;
 pub use dek::Dek;
 #[cfg(test)]
@@ -35,6 +38,9 @@ pub use located_ref::LocatedRef;
 pub use located_source::LocatedSource;
 pub use location_entry::LocationEntry;
 pub use manifest_ref::ManifestRef;
+pub use pack_cache::{
+    CachedPack, DEFAULT_PACK_CACHE_BYTES, PackCache, PackCacheKey, PackCacheStats,
+};
 pub use pack_reader::PackReader;
 pub use pack_record::PackRecord;
 pub use pack_table::PackTable;

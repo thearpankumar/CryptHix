@@ -2,14 +2,18 @@
 
 use std::error::Error;
 use std::fmt;
+use std::io;
 
 use crypthix_crypto::cx_aead::SealError;
 use crypthix_crypto::key::KeyError;
 use crypthix_crypto::random::RandomError;
 use crypthix_crypto::secure_mem::MemError;
+use crypthix_types::backend::BackendError;
 use crypthix_types::format_error::FormatError;
 
+use crate::chunk::StreamError;
 use crate::compress::CompressError;
+use crate::error::ReadError;
 
 /// Nothing was written: no protected memory, no randomness, a failed seal or compression, or
 /// input that breaks a format rule. It is the error of sealing chunks and meta blobs, of
@@ -52,6 +56,13 @@ pub enum WriteError {
     /// sealed and the sealer did not move on. Any blob it sealed before a failed `finish` must
     /// not be stored.
     Sequence,
+    /// The backend failed or refused a write or a read-back read.
+    Backend(BackendError),
+    /// A read-back after the writes did not give back what was written: the bytes the store
+    /// returns do not rebuild the source (FS-88, M-45). Nothing was committed.
+    ReadBack,
+    /// The source of the file's bytes could not be read, or the chunker already failed.
+    Input(io::ErrorKind),
 }
 
 impl fmt::Display for WriteError {
@@ -64,6 +75,9 @@ impl fmt::Display for WriteError {
             WriteError::Format(_) => "the input breaks a format rule",
             WriteError::Key(_) => "a key could not be derived",
             WriteError::Sequence => "the chunks sealed are not those of the object, in order",
+            WriteError::Backend(_) => "the backend failed",
+            WriteError::ReadBack => "the read-back did not match what was written",
+            WriteError::Input(_) => "the source of the file could not be read",
         })
     }
 }
@@ -77,7 +91,39 @@ impl Error for WriteError {
             WriteError::Zstd(error) => Some(error),
             WriteError::Format(error) => Some(error),
             WriteError::Key(error) => Some(error),
-            WriteError::Sequence => None,
+            WriteError::Backend(error) => Some(error),
+            WriteError::Sequence | WriteError::ReadBack | WriteError::Input(_) => None,
+        }
+    }
+}
+
+impl From<BackendError> for WriteError {
+    fn from(error: BackendError) -> Self {
+        WriteError::Backend(error)
+    }
+}
+
+/// A failure of a read-back keeps its kind: a missing file stays a missing file, a failed check
+/// stays that check, so a commit that aborts tells corruption from absence.
+impl From<ReadError> for WriteError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Format(error) => WriteError::Format(error),
+            ReadError::Memory(error) => WriteError::Memory(error),
+            ReadError::Zstd(error) => WriteError::Zstd(error),
+            ReadError::Key(error) => WriteError::Key(error),
+            ReadError::NotFound => WriteError::Backend(BackendError::NotFound),
+            ReadError::Backend(error) => WriteError::Backend(error),
+        }
+    }
+}
+
+impl From<StreamError> for WriteError {
+    fn from(error: StreamError) -> Self {
+        match error {
+            StreamError::Io(error) => WriteError::Input(error.kind()),
+            StreamError::Memory(error) => WriteError::Memory(error),
+            _ => WriteError::Input(io::ErrorKind::Other),
         }
     }
 }
@@ -149,6 +195,22 @@ mod tests {
         messages.sort();
         messages.dedup();
         assert_eq!(messages.len(), 7, "two kinds share a message");
+    }
+
+    #[test]
+    fn a_backend_failure_and_a_read_back_mismatch_are_their_own_kinds() {
+        let backend = WriteError::from(BackendError::Unavailable);
+        assert_eq!(backend, WriteError::Backend(BackendError::Unavailable));
+        assert_eq!(
+            backend.source().map(ToString::to_string),
+            Some(BackendError::Unavailable.to_string())
+        );
+        assert_eq!(WriteError::ReadBack.source().map(ToString::to_string), None);
+        assert_ne!(backend.to_string(), WriteError::ReadBack.to_string());
+        assert_ne!(
+            WriteError::ReadBack,
+            WriteError::Format(FormatError::Binding)
+        );
     }
 
     #[test]

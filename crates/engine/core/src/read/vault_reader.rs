@@ -1,0 +1,288 @@
+//! Reading the trees a root commits to, through a backend (FS-58, FS-72).
+
+use crypthix_types::backend::{Backend, ReadMode};
+
+use crate::blob::MetaKind;
+use crate::error::ReadError;
+use crate::index::{FileEntry, IndexEntry};
+use crate::manifest::ManifestSigner;
+use crate::read::{ObjectRead, TreeRoots};
+use crate::table::{
+    BackendShards, BlobRef, Dek, EpochKeyring, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
+    LocationEntry, PackCache, PackReader, PackTable,
+};
+use crate::tree::TreeReader;
+
+/// Reads from the trees of one root: the path index, the key table, the location tree and the
+/// pack table, through a backend that is not trusted. Every node, pack and shard is checked as
+/// it is read (FS-58, FS-63, FS-64, FS-72), so nothing a backend returns is believed.
+///
+/// With [`ReadMode::Uncached`] and no cache it is the read-back of FS-88: it asks the backend to
+/// bypass its caches and keeps nothing, so a pack it reads is the pack on the medium. A cache
+/// can only be given to a reader of [`ReadMode::Cached`]; a read-back is never answered from it.
+pub struct VaultReader<'a> {
+    pub(crate) backend: &'a dyn Backend,
+    pub(crate) ring: &'a EpochKeyring,
+    pub(crate) roots: TreeRoots,
+    pub(crate) table: PackTable,
+    pub(crate) cache: Option<&'a PackCache>,
+    pub(crate) mode: ReadMode,
+}
+
+impl<'a> VaultReader<'a> {
+    /// A reader of `roots` over `backend`, which loads the pack table (checked as it is read).
+    ///
+    /// # Errors
+    ///
+    /// Any error of reading the pack table: a missing or corrupt shard, a key the ring lacks.
+    pub fn open(
+        backend: &'a dyn Backend,
+        ring: &'a EpochKeyring,
+        roots: TreeRoots,
+        mode: ReadMode,
+        cache: Option<&'a PackCache>,
+    ) -> Result<Self, ReadError> {
+        // The cache is for ordinary reads only; the read-back of FS-88 must see the medium.
+        let cache = match mode {
+            ReadMode::Cached => cache,
+            ReadMode::Uncached => None,
+        };
+        let shards = BackendShards::new(backend, mode);
+        let table = PackTable::load(roots.pack_table.clone(), ring, shards)?;
+        Ok(Self {
+            backend,
+            ring,
+            roots,
+            table,
+            cache,
+            mode,
+        })
+    }
+
+    /// A reader for a commit's own use: [`ReadMode::Uncached`], but with a `cache` made for this
+    /// commit alone, so every pack in it was fetched fresh from the backend during the commit
+    /// and a reader that checks many blobs of one pack fetches it once.
+    pub(crate) fn open_for_commit(
+        backend: &'a dyn Backend,
+        ring: &'a EpochKeyring,
+        roots: TreeRoots,
+        cache: &'a PackCache,
+    ) -> Result<Self, ReadError> {
+        let mut reader = Self::open(backend, ring, roots, ReadMode::Uncached, None)?;
+        reader.cache = Some(cache);
+        Ok(reader)
+    }
+
+    /// The sealed blob `loc_key`: its pack from the location tree, the record from the pack
+    /// table, the blob from the pack, every check on the way.
+    pub(crate) fn read_blob(&self, loc_key: &crate::pack::LocKey) -> Result<Vec<u8>, ReadError> {
+        let mut locations = self.location_tree()?;
+        IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table)
+            .read(loc_key)
+    }
+
+    pub(crate) fn packs(&self) -> PackReader<'a, BackendShards<'a>> {
+        let shards = BackendShards::new(self.backend, self.mode);
+        match self.cache {
+            Some(cache) => PackReader::with_cache(self.ring, shards, cache),
+            None => PackReader::new(self.ring, shards),
+        }
+    }
+
+    /// The location tree reader, over the pack records inline in its refs.
+    pub(crate) fn location_tree<'r>(
+        &'r self,
+    ) -> Result<
+        TreeReader<'r, LocationEntry, LocatedRef, LocatedSource<'r, 'r, BackendShards<'r>>>,
+        ReadError,
+    >
+    where
+        'a: 'r,
+    {
+        let source = LocatedSource::new(self.packs(), MetaKind::Location, Some(&self.table));
+        TreeReader::new(self.roots.location.clone(), self.ring, source)
+    }
+
+    /// The pack table as read.
+    #[must_use]
+    pub const fn pack_table(&self) -> &PackTable {
+        &self.table
+    }
+
+    /// The entry at `path`, or `None` if the index has none (a checked leaf, never confused with
+    /// an error).
+    ///
+    /// # Errors
+    ///
+    /// The first failed check of the index, location tree and pack table on the way, or of the
+    /// backend.
+    pub fn entry(&self, path: &[u8]) -> Result<Option<IndexEntry>, ReadError> {
+        let mut locations = self.location_tree()?;
+        let source =
+            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?.entry(path)
+    }
+
+    /// The DEK of an object.
+    ///
+    /// # Errors
+    ///
+    /// `MissingKey` if the key table has none (never a stand-in), and the first failed check.
+    pub fn dek(
+        &self,
+        object_id: &crypthix_types::id::ObjectId,
+        dek_id: &crypthix_types::id::DekId,
+    ) -> Result<Dek, ReadError> {
+        let mut locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::KeyTable,
+            &mut locations,
+            &self.table,
+        );
+        TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?
+            .dek(self.ring, object_id, dek_id)
+    }
+
+    /// Starts reading a file: its DEK, its manifest (signature, binding to the index entry, chain
+    /// of every chunk length) and nothing of its content yet.
+    ///
+    /// # Errors
+    ///
+    /// The first failed check, in the order of FS-65 and FS-93; no chunk is fetched before every
+    /// check of the manifest and its chunk list passed.
+    pub fn open_file(
+        &'a self,
+        file: &FileEntry,
+        signers: &[ManifestSigner<'_>],
+    ) -> Result<ObjectRead<'a>, ReadError> {
+        ObjectRead::open(self, file, signers)
+    }
+
+    /// Every entry below the directory `dir` (`""` for the whole index), in path order.
+    ///
+    /// # Errors
+    ///
+    /// The first failed check.
+    pub fn below(&self, dir: &[u8]) -> Result<Vec<IndexEntry>, ReadError> {
+        let mut locations = self.location_tree()?;
+        let source =
+            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        let mut tree =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
+        tree.walk(dir)?.collect()
+    }
+
+    /// Reads every node of the path index, the key table and the location tree, which checks
+    /// each blob's hash, seal, structure and leaf counts (FS-72, FS-58). The pack table was
+    /// read, with the same checks, when the reader was opened. Returns the number of entries
+    /// of each tree.
+    ///
+    /// # Errors
+    ///
+    /// The first failed check.
+    pub fn verify_trees(&self) -> Result<TreeCounts, ReadError> {
+        let mut locations = self.location_tree()?;
+        let located = locations.iter().collect::<Result<Vec<_>, _>>()?.len() as u64;
+        let mut locations = self.location_tree()?;
+        let source =
+            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        let mut index =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
+        let mut indexed = 0u64;
+        for entry in index.iter() {
+            entry?;
+            indexed += 1;
+        }
+        let mut locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::KeyTable,
+            &mut locations,
+            &self.table,
+        );
+        let mut keys =
+            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
+        let mut keyed = 0u64;
+        for entry in keys.iter() {
+            entry?;
+            keyed += 1;
+        }
+        let counts = TreeCounts {
+            index: indexed,
+            key_table: keyed,
+            location: located,
+        };
+        let committed = (
+            self.roots.index.leaf_count,
+            self.roots.key_table.count,
+            self.roots.location.count,
+        );
+        if (counts.index, counts.key_table, counts.location) != committed {
+            return Err(crypthix_types::format_error::FormatError::Merkle.into());
+        }
+        Ok(counts)
+    }
+
+    /// Rebuilds the path index with `changes`, handing each new node to `place`.
+    pub(crate) fn rebuild_index<P>(
+        &self,
+        changes: crate::index::IndexChanges,
+        place: P,
+    ) -> Result<crate::index::IndexRoot, crate::tree::RebuildError>
+    where
+        P: FnMut(u8, &[u8]) -> Result<BlobRef, crate::error::WriteError>,
+    {
+        let mut locations = self.location_tree()?;
+        let source =
+            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        let mut index =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
+        crate::index::rebuild_index(&mut index, changes, place)
+    }
+
+    /// Rebuilds the key table with `changes`.
+    pub(crate) fn rebuild_key_table<P>(
+        &self,
+        changes: std::collections::BTreeMap<Vec<u8>, Option<KeyEntry>>,
+        place: P,
+    ) -> Result<crate::tree::TreeRoot<BlobRef>, crate::tree::RebuildError>
+    where
+        P: FnMut(u8, &[u8]) -> Result<BlobRef, crate::error::WriteError>,
+    {
+        let mut locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::KeyTable,
+            &mut locations,
+            &self.table,
+        );
+        let mut keys =
+            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
+        crate::tree::rebuild(&mut keys, changes, place)
+    }
+
+    /// Rebuilds the location tree with `changes`.
+    pub(crate) fn rebuild_locations<P>(
+        &self,
+        changes: std::collections::BTreeMap<Vec<u8>, Option<LocationEntry>>,
+        place: P,
+    ) -> Result<crate::tree::TreeRoot<LocatedRef>, crate::tree::RebuildError>
+    where
+        P: FnMut(u8, &[u8]) -> Result<LocatedRef, crate::error::WriteError>,
+    {
+        let mut locations = self.location_tree()?;
+        crate::tree::rebuild(&mut locations, changes, place)
+    }
+}
+
+/// How many entries each tree held when [`VaultReader::verify_trees`] read it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TreeCounts {
+    /// Entries of the path index.
+    pub index: u64,
+    /// Entries of the key table.
+    pub key_table: u64,
+    /// Entries of the location tree.
+    pub location: u64,
+}

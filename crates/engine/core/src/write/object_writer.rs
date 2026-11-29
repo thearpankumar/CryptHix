@@ -1,0 +1,377 @@
+//! Writing one object version: chunk, reuse or seal, pack, and a signed manifest.
+
+use std::collections::HashMap;
+use std::io::Read;
+
+use crypthix_crypto::hash::{self, Hash32};
+use crypthix_crypto::key::KdfKey;
+use crypthix_crypto::label::HashLabel;
+use crypthix_crypto::random;
+use crypthix_crypto::sign::SigningKey;
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{BlobId, DekId, DeviceId, ObjectId, VaultId};
+
+use crate::blob::{BlobContext, ChunkEntry, ChunkKeys, ObjectClass, ObjectOpener, ObjectSealer};
+use crate::chunk::{ChunkCount, GearTable, ObjectShape, StreamChunker};
+use crate::compress::{Compressor, Decompressor};
+use crate::error::{ReadError, WriteError};
+use crate::index::FileEntry;
+use crate::manifest::{
+    Manifest, ManifestChunk, ManifestKeys, ManifestSigner, check_chain, seal_manifest,
+};
+use crate::pack::LocKey;
+use crate::read::{MANIFEST_LOC_KIND, VaultReader, check_chunk_lengths};
+use crate::table::{BlobRef, KeyEntry, ManifestRef};
+use crate::write::data_packs::{DataPacks, NewBlob};
+use crate::write::limits::WriterLimits;
+use crate::write::meta_packs::{Expect, ManifestCheck, MetaPacks};
+use crate::write::pack_store::{Outputs, PackStore};
+
+/// What stays the same for every object of a commit.
+pub(crate) struct Ctx<'w> {
+    pub(crate) store: PackStore<'w>,
+    pub(crate) vault_id: VaultId,
+    pub(crate) gear: &'w GearTable,
+    pub(crate) signer: &'w SigningKey,
+    pub(crate) device_id: DeviceId,
+    pub(crate) signers: &'w [ManifestSigner<'w>],
+    pub(crate) created_at: u64,
+    pub(crate) limits: WriterLimits,
+    /// The reader of the base root for DEKs, previous manifests and reuse checks.
+    pub(crate) base: Option<&'w VaultReader<'w>>,
+}
+
+/// What a commit builds up while objects are written.
+pub(crate) struct State<'w> {
+    pub(crate) out: Outputs,
+    pub(crate) data: DataPacks,
+    pub(crate) meta: MetaPacks<'w>,
+    pub(crate) key_entries: std::collections::BTreeMap<Vec<u8>, Option<KeyEntry>>,
+    pub(crate) compressor: Compressor,
+}
+
+impl Drop for State<'_> {
+    fn drop(&mut self) {
+        // On every path, errors included, nothing of an object stays in zstd's memory.
+        self.compressor.wipe();
+        self.data.wipe();
+    }
+}
+
+/// A blob of the previous version that a new chunk may reuse.
+#[derive(Clone, Copy)]
+struct Known {
+    ct_len: u64,
+    ct_hash: Hash32,
+}
+
+/// The identity a new version of an object continues.
+struct Identity {
+    object_id: ObjectId,
+    dek_id: DekId,
+    dek: KdfKey,
+    salt: [u8; 32],
+    version: u64,
+    prev_hash: Option<Hash32>,
+    key_entry: Option<KeyEntry>,
+    previous: Option<Manifest>,
+}
+
+fn identity(ctx: &Ctx<'_>, existing: Option<&FileEntry>) -> Result<Identity, WriteError> {
+    if let (Some(file), Some(base)) = (existing, ctx.base) {
+        let dek = base.dek(&file.object_id, &file.manifest_ref.dek_id)?;
+        // The previous manifest is opened with every check; a version that does not verify
+        // gives nothing to reuse, and the new version still chains to its hash (FS-68).
+        let previous = match base.open_file(file, ctx.signers) {
+            Ok(read) => Some(read.manifest().clone()),
+            Err(error @ (ReadError::Memory(_) | ReadError::Key(_))) => return Err(error.into()),
+            Err(_) => None,
+        };
+        return Ok(Identity {
+            object_id: file.object_id,
+            dek_id: file.manifest_ref.dek_id,
+            dek: dek.key,
+            salt: dek.salt,
+            version: file
+                .object_version
+                .checked_add(1)
+                .ok_or(FormatError::Limit)?,
+            prev_hash: Some(file.manifest_ref.blob_hash),
+            key_entry: None,
+            previous,
+        });
+    }
+    let object_id = ObjectId::try_from_bytes(random::bytes::<16>()?)?;
+    let dek_id = DekId::try_from_bytes(random::bytes::<16>()?)?;
+    let dek = KdfKey::random()?;
+    let salt = random::bytes::<32>()?;
+    let key_entry = ctx
+        .store
+        .ring
+        .get(ctx.store.epoch)?
+        .wrap_dek(object_id, dek_id, salt, &dek)?;
+    Ok(Identity {
+        object_id,
+        dek_id,
+        dek,
+        salt,
+        version: 1,
+        prev_hash: None,
+        key_entry: Some(key_entry),
+        previous: None,
+    })
+}
+
+/// The blobs of the previous version that a new version of the same object, DEK and class may
+/// reuse: only an ordinary object's, whose chunk lengths are within the format's limits.
+fn reusable(
+    previous: Option<&Manifest>,
+    id: &Identity,
+    class: ObjectClass,
+) -> HashMap<BlobId, Known> {
+    let Some(previous) = previous else {
+        return HashMap::new();
+    };
+    if previous.object_id != id.object_id
+        || previous.dek_id != id.dek_id
+        || previous.class != class
+        || class != ObjectClass::Ordinary
+    {
+        return HashMap::new();
+    }
+    previous
+        .chunks
+        .iter()
+        .filter(|chunk| check_chunk_lengths(chunk).is_ok())
+        .map(|chunk| {
+            (
+                chunk.blob_id,
+                Known {
+                    ct_len: chunk.ct_len,
+                    ct_hash: chunk.ct_hash,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Whether the stored blob of a candidate for reuse is still there and opens, from the medium,
+/// to exactly the chunk that is being written (FS-55, FS-88): its length and hash against the
+/// manifest, then the checks of FS-56, then the plaintext against the source.
+fn reuse_holds(
+    ctx: &Ctx<'_>,
+    keys: &ChunkKeys,
+    shape: ObjectShape,
+    decompressor: &mut Decompressor,
+    object_id: &ObjectId,
+    candidate: (&BlobId, Known),
+    plain: &[u8],
+) -> Result<bool, WriteError> {
+    let Some(base) = ctx.base else {
+        return Ok(false);
+    };
+    let (blob_id, known) = candidate;
+    let sealed = match base.read_blob(&LocKey::data(object_id, blob_id)) {
+        Ok(sealed) => sealed,
+        Err(error @ (ReadError::Memory(_) | ReadError::Key(_))) => return Err(error.into()),
+        Err(_) => return Ok(false),
+    };
+    if u64::try_from(sealed.len()) != Ok(known.ct_len)
+        || hash::hash(HashLabel::Blob, &sealed) != known.ct_hash
+    {
+        return Ok(false);
+    }
+    let opener = ObjectOpener::new(keys, shape.class(), shape.kind_count());
+    let entry = ChunkEntry::new(*blob_id, plain.len() as u64);
+    match opener.open(decompressor, &entry, &sealed) {
+        Ok(chunk) => Ok(chunk.as_slice() == plain),
+        Err(error @ (ReadError::Memory(_) | ReadError::Key(_))) => Err(error.into()),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The bytes one chunk reference takes in a manifest's CBOR.
+fn chunk_ref_len(ct_len: u64, plain_len: u64) -> usize {
+    fn uint_len(n: u64) -> usize {
+        match n {
+            0..=23 => 1,
+            24..=0xff => 2,
+            0x100..=0xffff => 3,
+            0x1_0000..=0xffff_ffff => 5,
+            _ => 9,
+        }
+    }
+    1 + 34 + uint_len(ct_len) + uint_len(plain_len) + 34
+}
+
+/// The chunks of one version as written, and what was computed from the source as received.
+struct Chunked {
+    chunks: Vec<ManifestChunk>,
+    plaintext_len: u64,
+    plaintext_mac: Hash32,
+}
+
+/// Cuts `source` as a stream and, for each chunk, reuses or seals it and adds it to the data
+/// packs. Memory is the chunker's window, one chunk, the packs and the chunk list.
+fn write_chunks(
+    ctx: &Ctx<'_>,
+    state: &mut State<'_>,
+    id: &Identity,
+    class: ObjectClass,
+    source: &mut dyn Read,
+) -> Result<Chunked, WriteError> {
+    let known_previous = reusable(id.previous.as_ref(), id, class);
+    let context = BlobContext::new(ctx.vault_id, id.object_id, id.dek_id);
+    let keys = ChunkKeys::derive(&id.dek, &id.salt, context)?;
+    let verify_keys = ChunkKeys::derive(&id.dek, &id.salt, context)?;
+    let mut mac = ManifestKeys::derive(&id.dek, &id.salt, context)?.plaintext_mac();
+    let mut chunker = StreamChunker::new(ctx.gear, class, source)?;
+    let mut sealer: Option<ObjectSealer<'_>> = None;
+    let mut handle = 0;
+    let mut current: HashMap<BlobId, Known> = HashMap::new();
+    let mut chunks: Vec<ManifestChunk> = Vec::new();
+    let (mut plaintext_len, mut list_bytes) = (0u64, 0usize);
+    let mut scratch = Decompressor::new();
+    while let Some(chunk) = chunker.next_chunk()? {
+        mac.update(chunk.bytes());
+        plaintext_len += chunk.bytes().len() as u64;
+        let shape = chunk.object_shape();
+        if sealer.is_none() {
+            handle = state.data.begin_object(
+                &ctx.store,
+                &mut state.out,
+                ChunkKeys::derive(&id.dek, &id.salt, context)?,
+                class,
+                shape.kind_count(),
+            )?;
+            sealer = Some(ObjectSealer::new(&keys, shape));
+        }
+        let sealer = sealer.as_mut().ok_or(WriteError::Sequence)?;
+        let identified = sealer.identify(chunk)?;
+        let keyed = identified.keyed_id().copied();
+        // A chunk of this version that is equal to an earlier one is stored once; one equal to
+        // a chunk of the previous version of this object is reused if its blob still reads back
+        // as that chunk. Random IDs (secret, single chunk) are never looked up (T-85).
+        let mut found = keyed.and_then(|blob_id| current.get(&blob_id).copied());
+        if let (None, Some(blob_id)) = (found, keyed)
+            && let Some(known) = known_previous.get(&blob_id).copied()
+        {
+            let candidate = (&blob_id, known);
+            if reuse_holds(
+                ctx,
+                &verify_keys,
+                shape,
+                &mut scratch,
+                &id.object_id,
+                candidate,
+                chunk.bytes(),
+            )? {
+                found = Some(known);
+            }
+        }
+        let manifest_chunk = if let Some(known) = found {
+            let entry = sealer.reuse(identified)?;
+            ManifestChunk {
+                blob_id: *entry.blob_id(),
+                ct_len: known.ct_len,
+                plain_len: entry.plain_len(),
+                ct_hash: known.ct_hash,
+            }
+        } else {
+            let made = sealer.seal_identified(&mut state.compressor, identified)?;
+            let entry = *made.entry();
+            let ct_hash = hash::hash(HashLabel::Blob, made.sealed());
+            let ct_len = made.sealed().len() as u64;
+            let new_blob = NewBlob {
+                object: handle,
+                entry,
+                loc_key: LocKey::data(&id.object_id, entry.blob_id()),
+                sealed: made.into_sealed(),
+            };
+            state
+                .data
+                .add(&ctx.store, &mut state.out, new_blob, chunk.bytes())?;
+            if keyed.is_some() {
+                current.insert(*entry.blob_id(), Known { ct_len, ct_hash });
+            }
+            ManifestChunk {
+                blob_id: *entry.blob_id(),
+                ct_len,
+                plain_len: entry.plain_len(),
+                ct_hash,
+            }
+        };
+        list_bytes += chunk_ref_len(manifest_chunk.ct_len, manifest_chunk.plain_len);
+        if list_bytes > ctx.limits.manifest_budget {
+            return Err(FormatError::Limit.into());
+        }
+        chunks.push(manifest_chunk);
+    }
+    drop(chunker);
+    let count = match sealer {
+        Some(sealer) => sealer.finish()?,
+        None => ObjectSealer::new(&keys, ObjectShape::new(class, ChunkCount::Zero)).finish()?,
+    };
+    if count != chunks.len() as u64 {
+        return Err(WriteError::Sequence);
+    }
+    Ok(Chunked {
+        chunks,
+        plaintext_len,
+        plaintext_mac: mac.finalize(),
+    })
+}
+
+/// Writes one version of an object read from `source` and returns the index entry for it, and
+/// the key table entry if the object is new. Nothing is referenced by a root yet.
+pub(crate) fn put_object(
+    ctx: &Ctx<'_>,
+    state: &mut State<'_>,
+    existing: Option<&FileEntry>,
+    class: ObjectClass,
+    source: &mut dyn Read,
+) -> Result<(FileEntry, Option<KeyEntry>), WriteError> {
+    let id = identity(ctx, existing)?;
+    let written = write_chunks(ctx, state, &id, class, source)?;
+    let context = BlobContext::new(ctx.vault_id, id.object_id, id.dek_id);
+    let manifest_keys = ManifestKeys::derive(&id.dek, &id.salt, context)?;
+    let check_keys = ManifestKeys::derive(&id.dek, &id.salt, context)?;
+    let manifest = Manifest {
+        vault_id: ctx.vault_id,
+        object_id: id.object_id,
+        object_version: id.version,
+        prev_manifest_hash: id.prev_hash,
+        class,
+        dek_id: id.dek_id,
+        plaintext_len: written.plaintext_len,
+        plaintext_mac: written.plaintext_mac,
+        chunks: written.chunks,
+        author_device_id: ctx.device_id,
+        created_at: ctx.created_at,
+    };
+    check_chain(
+        id.prev_hash.as_ref().map(|hash| (id.version - 1, hash)),
+        &manifest,
+    )?;
+    let envelope = seal_manifest(&manifest_keys, ctx.signer, ctx.device_id, &manifest)?;
+    let blob_ref = BlobRef::to_sealed(*envelope.blob_id(), envelope.sealed(), None);
+    let file = FileEntry::new(
+        id.object_id,
+        id.version,
+        ManifestRef::new(*envelope.blob_id(), blob_ref.blob_hash, id.dek_id),
+        class,
+    )?;
+    state.meta.add(
+        &ctx.store,
+        &mut state.out,
+        LocKey::meta(MANIFEST_LOC_KIND, envelope.blob_id())?,
+        *envelope.blob_id(),
+        envelope.sealed().to_vec(),
+        Expect::Manifest(Box::new(ManifestCheck {
+            keys: check_keys,
+            version: id.version,
+            manifest,
+        })),
+    )?;
+    Ok((file, id.key_entry))
+}

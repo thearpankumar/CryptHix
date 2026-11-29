@@ -6,6 +6,7 @@ use std::fmt;
 use crypthix_crypto::cx_aead::OpenError;
 use crypthix_crypto::key::KeyError;
 use crypthix_crypto::secure_mem::MemError;
+use crypthix_types::backend::BackendError;
 use crypthix_types::format_error::FormatError;
 
 use crate::compress::CompressError;
@@ -43,6 +44,9 @@ pub enum ReadError {
     /// The source has no such shard or blob: the backend does not hold it (or cannot say). Not
     /// a format error, since nothing was read that could be tampered with.
     NotFound,
+    /// The backend failed for a reason other than a missing file: unavailable, refused, or an
+    /// answer that broke its contract. Not a statement about the data.
+    Backend(BackendError),
 }
 
 impl fmt::Display for ReadError {
@@ -53,6 +57,7 @@ impl fmt::Display for ReadError {
             ReadError::Zstd(_) => "zstd failed",
             ReadError::Key(_) => "a key could not be derived",
             ReadError::NotFound => "the source does not hold the shard or blob",
+            ReadError::Backend(_) => "the backend failed",
         })
     }
 }
@@ -65,6 +70,7 @@ impl Error for ReadError {
             ReadError::Zstd(error) => Some(error),
             ReadError::Key(error) => Some(error),
             ReadError::NotFound => None,
+            ReadError::Backend(error) => Some(error),
         }
     }
 }
@@ -72,6 +78,16 @@ impl Error for ReadError {
 impl From<FormatError> for ReadError {
     fn from(error: FormatError) -> Self {
         ReadError::Format(error)
+    }
+}
+
+/// A missing file is [`ReadError::NotFound`], apart from every other backend failure.
+impl From<BackendError> for ReadError {
+    fn from(error: BackendError) -> Self {
+        match error {
+            BackendError::NotFound => ReadError::NotFound,
+            other => ReadError::Backend(other),
+        }
     }
 }
 
@@ -107,6 +123,21 @@ mod tests {
     use crypthix_crypto::random::RandomError;
 
     use super::*;
+
+    #[test]
+    fn a_missing_file_is_apart_from_other_backend_failures() {
+        assert_eq!(ReadError::from(BackendError::NotFound), ReadError::NotFound);
+        assert_eq!(
+            ReadError::from(BackendError::Unavailable),
+            ReadError::Backend(BackendError::Unavailable)
+        );
+        let error = ReadError::Backend(BackendError::RateLimited);
+        assert_eq!(error.to_string(), "the backend failed");
+        assert_eq!(
+            error.source().map(ToString::to_string),
+            Some(BackendError::RateLimited.to_string())
+        );
+    }
 
     #[test]
     fn display_names_the_kind_and_source_is_the_cause() {

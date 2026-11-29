@@ -1,0 +1,280 @@
+//! What a writer may put in an index: parents, files with entries below them, removal (F-015).
+//!
+//! FS-96: an index a writer makes holds a directory entry for every proper ancestor of every
+//! entry, so a file never has entries below it, and a directory entry is removed only when
+//! nothing remains below it (a directory with contents goes with all of its entries in one
+//! change, and a rename is the removal of the old paths and the entries of the new ones, with
+//! the same file entries, in one change). Readers do not check these rules.
+
+use std::collections::{BTreeMap, HashSet};
+
+use crypthix_types::format_error::FormatError;
+
+use crate::error::{ReadError, WriteError};
+use crate::index::{EntryKind, IndexEntry};
+use crate::table::BlobRef;
+use crate::tree::{NodeSource, RebuildError, TreeReader};
+
+/// The proper ancestors of `path`, shortest first: `a/b/c` has `a` and `a/b`.
+fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'/')
+        .map(|(at, _)| &path[..at])
+}
+
+/// Checks the entries of a whole index, in path order, as a builder takes them: every ancestor
+/// of an entry must be a directory entry that came before it. Returns `Path` for the first
+/// entry that breaks it.
+#[derive(Default)]
+pub(crate) struct BuildCheck {
+    directories: HashSet<Vec<u8>>,
+}
+
+impl BuildCheck {
+    pub(crate) fn check(&mut self, entry: &IndexEntry) -> Result<(), FormatError> {
+        let path = entry.path().as_bytes();
+        if let Some(parent) = ancestors(path).last()
+            && !self.directories.contains(parent)
+        {
+            return Err(FormatError::Path);
+        }
+        if matches!(entry.kind(), EntryKind::Directory) {
+            self.directories.insert(path.to_vec());
+        }
+        Ok(())
+    }
+}
+
+type Changes = BTreeMap<Vec<u8>, Option<IndexEntry>>;
+
+/// Whether `path` is a directory once `changes` are applied to `old`.
+fn is_directory<S: NodeSource<BlobRef>>(
+    old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
+    changes: &Changes,
+    path: &[u8],
+) -> Result<bool, ReadError> {
+    let entry = match changes.get(path) {
+        Some(change) => change.clone(),
+        None => old.get(path)?,
+    };
+    Ok(entry.is_some_and(|entry| matches!(entry.kind(), EntryKind::Directory)))
+}
+
+/// Whether any entry below `directory` is left once `changes` are applied to `old`.
+fn survivors_below<S: NodeSource<BlobRef>>(
+    old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
+    changes: &Changes,
+    directory: &[u8],
+) -> Result<bool, ReadError> {
+    let mut prefix = directory.to_vec();
+    prefix.push(b'/');
+    let added = changes
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .any(|(_, change)| change.is_some());
+    if added {
+        return Ok(true);
+    }
+    for entry in old.iter_from(&prefix) {
+        let entry = entry?;
+        let key = entry.path().as_bytes();
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        // An entry below that is changed is either counted above (put) or gone (removed).
+        if !changes.contains_key(key) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks that applying `changes` to `old` leaves every changed path with a directory for each
+/// ancestor, and nothing below a path that is gone or is not a directory.
+pub(crate) fn check_changes<S: NodeSource<BlobRef>>(
+    old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
+    changes: &Changes,
+) -> Result<(), RebuildError> {
+    for (path, change) in changes {
+        let leaves_directory =
+            matches!(change, Some(entry) if matches!(entry.kind(), EntryKind::Directory));
+        if change.is_some() {
+            for ancestor in ancestors(path) {
+                if !is_directory(old, changes, ancestor)? {
+                    return Err(WriteError::Format(FormatError::Path).into());
+                }
+            }
+        }
+        if !leaves_directory && survivors_below(old, changes, path)? {
+            return Err(WriteError::Format(FormatError::Path).into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::seal_meta_blob;
+    use crate::error::WriteError;
+    use crate::index::test_support::{build, dir, file, index_key, link, path, reader, ring};
+    use crate::index::{IndexChanges, build_index, rebuild_index};
+    use crate::tree::test_support::Store;
+
+    fn built(entries: &[IndexEntry]) -> (Store, crate::tree::TreeRoot<BlobRef>) {
+        let store = Store::default();
+        let root = build(&store, entries, 4096);
+        (store, root)
+    }
+
+    fn apply(
+        old: &[IndexEntry],
+        edit: impl FnOnce(&mut IndexChanges),
+    ) -> Result<(), crate::tree::RebuildError> {
+        let (store, root) = built(old);
+        let keys = ring();
+        let mut tree = reader(&store, root, &keys, 4096);
+        let mut changes = IndexChanges::new();
+        edit(&mut changes);
+        let key = index_key();
+        rebuild_index(&mut tree, changes, |_, cbor| {
+            Ok(store.put(seal_meta_blob(&key, cbor)?))
+        })
+        .map(|_| ())
+    }
+
+    fn refused(result: Result<(), crate::tree::RebuildError>) {
+        assert_eq!(
+            result,
+            Err(crate::tree::RebuildError::Write(WriteError::Format(
+                FormatError::Path
+            )))
+        );
+    }
+
+    #[test]
+    fn a_built_index_needs_every_parent_as_a_directory_before_its_children() {
+        let ok = vec![
+            dir("a"),
+            dir("a/b"),
+            file("a/b/c", 1),
+            file("a-x", 2),
+            file("z", 3),
+        ];
+        let mut sorted = ok.clone();
+        sorted.sort_by(|x, y| crate::tree::TreeEntry::key(x).cmp(&crate::tree::TreeEntry::key(y)));
+        assert!(build_index(sorted, &index_key()).is_ok());
+        for bad in [
+            vec![file("a/b", 1)],
+            vec![dir("a"), file("a/b/c", 1)],
+            vec![file("a", 1), file("a/b", 2)],
+            vec![link("a", b"t"), file("a/b", 2)],
+        ] {
+            assert_eq!(
+                build_index(bad, &index_key()).map(|_| ()),
+                Err(WriteError::Format(FormatError::Path))
+            );
+        }
+        assert!(build_index(Vec::new(), &index_key()).is_ok());
+    }
+
+    #[test]
+    fn a_new_path_needs_its_parents_in_the_index_or_the_same_change() {
+        refused(apply(&[], |c| c.put(file("a/b", 1))));
+        refused(apply(&[dir("a")], |c| c.put(file("a/b/c", 1))));
+        assert!(apply(&[dir("a")], |c| c.put(file("a/b", 1))).is_ok());
+        assert!(
+            apply(&[], |c| {
+                c.put(dir("a"));
+                c.put(dir("a/b"));
+                c.put(file("a/b/c", 1));
+            })
+            .is_ok()
+        );
+        // A parent removed in the same change does not count.
+        refused(apply(&[dir("a")], |c| {
+            c.remove(&path("a"));
+            c.put(file("a/b", 1));
+        }));
+    }
+
+    #[test]
+    fn a_file_or_link_has_no_entries_below_it() {
+        refused(apply(&[file("f", 1)], |c| c.put(file("f/g", 2))));
+        refused(apply(&[link("l", b"t")], |c| c.put(file("l/g", 2))));
+        // A directory becoming a file while entries stay below it.
+        refused(apply(&[dir("d"), file("d/x", 1)], |c| c.put(file("d", 2))));
+        // A file becoming a directory is fine; so is a directory with nothing below becoming a file.
+        assert!(apply(&[file("f", 1)], |c| c.put(dir("f"))).is_ok());
+        assert!(apply(&[dir("d")], |c| c.put(file("d", 2))).is_ok());
+        // Replacing the file and adding below it in one change.
+        assert!(
+            apply(&[file("f", 1)], |c| {
+                c.put(dir("f"));
+                c.put(file("f/g", 2));
+            })
+            .is_ok()
+        );
+        refused(apply(&[], |c| {
+            c.put(file("f", 1));
+            c.put(file("f/g", 2));
+        }));
+    }
+
+    #[test]
+    fn a_directory_is_removed_only_with_everything_below_it() {
+        let old = [
+            dir("d"),
+            dir("d/e"),
+            file("d/e/f", 1),
+            file("d/g", 2),
+            file("z", 3),
+        ];
+        refused(apply(&old, |c| c.remove(&path("d"))));
+        refused(apply(&old, |c| {
+            c.remove(&path("d"));
+            c.remove(&path("d/g"));
+        }));
+        assert!(
+            apply(&old, |c| {
+                for p in ["d", "d/e", "d/e/f", "d/g"] {
+                    c.remove(&path(p));
+                }
+            })
+            .is_ok()
+        );
+        // A file with nothing below it goes alone; a sibling named like a prefix is not below.
+        assert!(
+            apply(&[dir("a"), file("a-b", 1), file("a/c", 2)], |c| c
+                .remove(&path("a-b")))
+            .is_ok()
+        );
+        refused(apply(&[dir("a"), file("a/c", 2)], |c| c.remove(&path("a"))));
+    }
+
+    #[test]
+    fn a_rename_of_a_directory_is_its_removal_and_the_same_entries_elsewhere() {
+        let old = [dir("d"), file("d/f", 1), dir("e")];
+        assert!(
+            apply(&old, |c| {
+                c.remove(&path("d"));
+                c.remove(&path("d/f"));
+                c.put(dir("e/d"));
+                c.put(file("e/d/f", 1));
+            })
+            .is_ok()
+        );
+        // Forgetting the new directory's own entry, or a new parent, is refused.
+        refused(apply(&old, |c| {
+            c.remove(&path("d"));
+            c.remove(&path("d/f"));
+            c.put(file("e/d/f", 1));
+        }));
+        refused(apply(&old, |c| {
+            c.remove(&path("d"));
+            c.remove(&path("d/f"));
+            c.put(dir("x/d"));
+        }));
+    }
+}

@@ -232,6 +232,12 @@ impl EpochKeyring {
         }
     }
 
+    /// The vault the keys are for.
+    #[must_use]
+    pub const fn vault_id(&self) -> &VaultId {
+        &self.vault_id
+    }
+
     /// Adds an epoch.
     ///
     /// # Errors

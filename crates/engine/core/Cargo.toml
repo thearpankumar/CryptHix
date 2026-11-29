@@ -31,6 +31,7 @@ vectors = []
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 crypthix-crypto = { workspace = true, features = ["vectors"] }
+crypthix-testkit.workspace = true
 fastcdc = "5.0.0"
 proptest = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }

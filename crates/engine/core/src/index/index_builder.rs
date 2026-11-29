@@ -2,6 +2,9 @@
 
 use crate::blob::{MetaKey, SealedMeta};
 use crate::error::WriteError;
+use crypthix_types::format_error::FormatError;
+
+use crate::index::writer_rules::{BuildCheck, check_changes};
 use crate::index::{IndexChanges, IndexEntry, IndexRoot};
 use crate::table::BlobRef;
 use crate::tree::{NodeSource, RebuildError, TreeReader, rebuild, write_sealed_tree};
@@ -26,7 +29,22 @@ pub fn build_index(
     entries: impl IntoIterator<Item = IndexEntry>,
     key: &MetaKey,
 ) -> Result<(Vec<SealedMeta>, IndexRoot), WriteError> {
-    let (blobs, root) = write_sealed_tree(entries, key)?;
+    let mut check = BuildCheck::default();
+    let mut refused: Option<FormatError> = None;
+    // The checked entries end at the first one that breaks a rule of FS-96.
+    let checked = entries
+        .into_iter()
+        .map_while(|entry| match check.check(&entry) {
+            Ok(()) => Some(entry),
+            Err(error) => {
+                refused = Some(error);
+                None
+            }
+        });
+    let (blobs, root) = write_sealed_tree(checked, key)?;
+    if let Some(error) = refused {
+        return Err(error.into());
+    }
     Ok((blobs, root.into()))
 }
 
@@ -48,6 +66,7 @@ where
     S: NodeSource<BlobRef>,
     P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
 {
+    check_changes(old, &changes.changes)?;
     Ok(rebuild(old, changes.changes, place)?.into())
 }
 
@@ -103,9 +122,9 @@ mod tests {
     #[test]
     fn paths_out_of_order_or_repeated_are_refused() {
         for entries in [
-            vec![file("b", 1), file("a", 2)],
-            vec![file("a", 1), file("a", 2)],
-            vec![file("a/b", 1), file("a", 2)],
+            vec![dir("b"), dir("a")],
+            vec![dir("a"), dir("a")],
+            vec![dir("a"), dir("a/b"), dir("a")],
         ] {
             let result = build_index(entries, &index_key());
             assert_eq!(
@@ -241,17 +260,28 @@ mod tests {
         use crate::table::test_support::{bstr, map, uint};
         use crate::tree::MAX_NODE_BYTES;
 
-        /// A path of exactly 4,096 bytes: 17 components of 240 bytes, the first one numbered so
+        /// The 16 directories above every long path: components of 240 bytes.
+        fn parents() -> Vec<IndexEntry> {
+            let component = "a".repeat(240);
+            (1..=16)
+                .map(|depth| dir(&vec![component.as_str(); depth].join("/")))
+                .collect()
+        }
+
+        /// A path of exactly 4,096 bytes: 16 shared components of 240 bytes (the entries of
+        /// `parents`, which a writer must have, FS-96) and a last one of 240 bytes, numbered so
         /// that paths increase with `n`.
         fn long_path(n: u32) -> String {
             let first = format!("{n:06}");
-            let head = format!("{first}{}", "a".repeat(240 - first.len()));
-            let rest = "b".repeat(240);
-            let mut parts = vec![head];
-            parts.extend(std::iter::repeat_n(rest, 16));
-            let path = parts.join("/");
+            let last = format!("{first}{}", "b".repeat(240 - first.len()));
+            let path = format!("{}/{last}", vec!["a".repeat(240); 16].join("/"));
             assert_eq!(path.len(), 4096);
             path
+        }
+
+        /// `entries` after their parents, in path order.
+        fn with_parents(entries: impl IntoIterator<Item = IndexEntry>) -> Vec<IndexEntry> {
+            parents().into_iter().chain(entries).collect()
         }
 
         fn target() -> Vec<u8> {
@@ -294,25 +324,25 @@ mod tests {
 
         #[test]
         fn four_thousand_ninety_six_entries_with_the_longest_paths_build_and_read_back() {
-            let entries: Vec<IndexEntry> = (0..4096).map(fat_file).collect();
+            let entries = with_parents((0..4096).map(fat_file));
             assert!(builds_and_reads_back(&entries) > 2);
         }
 
         #[test]
         fn four_thousand_ninety_six_links_with_the_longest_paths_and_targets_build() {
-            let entries: Vec<IndexEntry> = (0..4096).map(|n| fat_link(n, false)).collect();
+            let entries = with_parents((0..4096).map(|n| fat_link(n, false)));
             assert!(builds_and_reads_back(&entries) > 4);
         }
 
         #[test]
         fn the_largest_entries_with_the_most_unknown_keys_build_and_read_back() {
-            let entries: Vec<IndexEntry> = (0..4096).map(|n| fat_link(n, true)).collect();
+            let entries = with_parents((0..4096).map(|n| fat_link(n, true)));
             builds_and_reads_back(&entries);
         }
 
         #[test]
         fn a_rebuild_of_the_largest_entries_is_the_index_of_the_new_content() {
-            let old: Vec<IndexEntry> = (0..4096).map(|n| fat_link(n * 2, false)).collect();
+            let old = with_parents((0..4096).map(|n| fat_link(n * 2, false)));
             let store = Store::default();
             let (blobs, root) = build_index(old.clone(), &index_key()).expect("builds");
             for blob in blobs {

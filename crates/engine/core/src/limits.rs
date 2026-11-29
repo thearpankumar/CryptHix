@@ -54,6 +54,9 @@ const _: () = {
 pub const MIN_SIZE_CLASS: u8 = 18;
 /// The largest size class, 2^24 = 16 MiB (FS-59).
 pub const MAX_SIZE_CLASS: u8 = 24;
+/// The largest shard file of Phase 1: the preamble, the sealed shard header and a stripe of
+/// one whole pack of the largest size class (FS-61, FS-62).
+pub const MAX_SHARD_FILE_LEN: u64 = 188 + (1 << MAX_SIZE_CLASS);
 /// The smallest sealed header, 4 KiB (FS-60).
 pub const MIN_HEADER_LEN: u64 = 4096;
 /// The smallest length of a sealed blob in a pack: the CX-AEAD overhead (FS-60).

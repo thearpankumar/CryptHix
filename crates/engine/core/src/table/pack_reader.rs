@@ -3,24 +3,42 @@
 use crypthix_types::format_error::FormatError;
 
 use crate::error::ReadError;
-use crate::pack::{LocKey, PackEntry, PackKeys, open_pack_header};
+use crate::pack::{LocKey, PackEntry, PackKeys, VerifiedPack, open_pack_header};
 use crate::shard::{ShardExpect, open_shard};
-use crate::table::{EpochKeyring, PackRecord, ShardSource};
+use crate::table::{CachedPack, EpochKeyring, PackCache, PackCacheKey, PackRecord, ShardSource};
 
 /// Opens packs through their records: the pack key from the record's wrap, the shard against
 /// its ID and the record, the pack against `pack_hash`, the header against the record, and the
-/// blob's entry against the reference (FS-58, FS-62 to FS-64, T-47). A pack is fetched, hashed
-/// and opened for every blob read, and nothing is kept: caching opened packs changes this API
-/// and is part 7's work (the write and read path), where the cache has an owner and a size.
+/// blob's entry against the reference (FS-58, FS-62 to FS-64, T-47). Without a cache a pack is
+/// fetched, hashed and opened for every blob read; with one ([`with_cache`](Self::with_cache))
+/// a pack that passed every check is kept, within the cache's byte bound, and later reads of it
+/// repeat only the pack-key unwrap, so a keyring that cannot open the pack gets nothing from the
+/// cache (F-014).
 pub struct PackReader<'keys, S> {
     keys: &'keys EpochKeyring,
     shards: S,
+    cache: Option<&'keys PackCache>,
 }
 
 impl<'keys, S: ShardSource> PackReader<'keys, S> {
     /// A reader that finds the pack keys' epochs in `keys` and the shards in `shards`.
     pub const fn new(keys: &'keys EpochKeyring, shards: S) -> Self {
-        Self { keys, shards }
+        Self {
+            keys,
+            shards,
+            cache: None,
+        }
+    }
+
+    /// A reader that keeps the packs it verified in `cache` and answers later reads of them
+    /// from it (F-014). A cache is only ever offered by a caller that may be answered from one:
+    /// the read-back of FS-88 never gets it.
+    pub const fn with_cache(keys: &'keys EpochKeyring, shards: S, cache: &'keys PackCache) -> Self {
+        Self {
+            keys,
+            shards,
+            cache: Some(cache),
+        }
     }
 
     /// The sealed blob `loc_key` in the pack `record` names.
@@ -59,6 +77,18 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
         let epoch_keys = self.keys.get(record.wrap_epoch)?;
         let pack_key = epoch_keys.unwrap_pack_key(&record.pack_id, &record.wrap)?;
         let keys = PackKeys::derive(&pack_key, *epoch_keys.vault_id(), record.pack_id)?;
+        let cache_key = PackCacheKey::new(epoch_keys.vault_id(), record);
+        // The unwrap above ran for this keyring whatever the cache holds, so a pack kept under
+        // one keyring is never handed to another.
+        if let Some(hit) = self.cache.and_then(|cache| {
+            cache.with(&cache_key, |kept| {
+                let entry = pick(&kept.entries, loc_key, at)?;
+                let pack = VerifiedPack::new(&kept.file[kept.pack_start..], kept.size_class);
+                Ok(pack.blob(&entry)?.to_vec())
+            })
+        }) {
+            return hit;
+        }
         let file = self.shards.shard(&shard_id)?;
         let expect = ShardExpect::new(
             shard_id,
@@ -69,19 +99,48 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
             record.pack_hash,
         );
         let pack = open_shard(&keys, &expect, &file)?;
-        let mut found: Option<PackEntry> = None;
-        for entry in open_pack_header(&keys, record.pack_kind, &pack)? {
-            // A key listed twice is ambiguous: neither entry is trusted.
-            if entry.loc_key() == loc_key && found.replace(entry).is_some() {
-                return Err(FormatError::Binding.into());
-            }
+        let entries: Vec<PackEntry> = open_pack_header(&keys, record.pack_kind, &pack)?.collect();
+        let found = pick(&entries, loc_key, at).and_then(|entry| {
+            pack.blob(&entry)
+                .map(<[u8]>::to_vec)
+                .map_err(ReadError::from)
+        });
+        // Every check of the pack passed, whether or not the blob asked for is in it.
+        if let Some(cache) = self.cache {
+            let size_class = pack.size_class();
+            let pack_start = file.len() - pack.as_bytes().len();
+            cache.insert(
+                cache_key,
+                CachedPack {
+                    file,
+                    pack_start,
+                    size_class,
+                    entries,
+                },
+            );
         }
-        let entry = found.ok_or(FormatError::Binding)?;
-        if at.is_some_and(|at| at != (entry.offset(), entry.length())) {
+        found
+    }
+}
+
+/// The one entry for `loc_key`, which must be at `at` if that is given. A key listed twice is
+/// ambiguous: neither entry is trusted.
+fn pick(
+    entries: &[PackEntry],
+    loc_key: &LocKey,
+    at: Option<(u64, u64)>,
+) -> Result<PackEntry, ReadError> {
+    let mut found: Option<&PackEntry> = None;
+    for entry in entries {
+        if entry.loc_key() == loc_key && found.replace(entry).is_some() {
             return Err(FormatError::Binding.into());
         }
-        Ok(pack.blob(&entry)?.to_vec())
     }
+    let entry = found.ok_or(FormatError::Binding)?;
+    if at.is_some_and(|at| at != (entry.offset(), entry.length())) {
+        return Err(FormatError::Binding.into());
+    }
+    Ok(entry.clone())
 }
 
 #[cfg(test)]
@@ -124,6 +183,160 @@ mod tests {
 
     const fn format(error: FormatError) -> Result<Vec<u8>, ReadError> {
         Err(ReadError::Format(error))
+    }
+
+    mod cached {
+        use super::*;
+        use crate::table::test_support::{epoch, pack_id};
+
+        fn setup() -> (PackFix, EpochKeyring) {
+            (make_pack(3, 1, PackKind::Meta, &blobs()), ring())
+        }
+
+        #[test]
+        fn a_verified_pack_is_fetched_and_hashed_once() {
+            let (pack, ring) = setup();
+            let shards = Shards::new(&[&pack]);
+            let cache = PackCache::default();
+            let reader = PackReader::with_cache(&ring, shards.source(), &cache);
+            for n in [1, 2, 3, 2, 1] {
+                let wanted = [
+                    (1, vec![0xa1; 100]),
+                    (2, vec![0xa2; 300]),
+                    (3, vec![0xa3; 72]),
+                ];
+                assert_eq!(
+                    reader.blob(&pack.record, &meta_key(n), None),
+                    Ok(wanted[usize::from(n) - 1].1.clone())
+                );
+            }
+            assert_eq!(shards.reads.get(), 1);
+            assert_eq!((cache.stats().hits, cache.stats().misses), (4, 1));
+        }
+
+        #[test]
+        fn a_reader_without_a_cache_fetches_every_time() {
+            let (pack, ring) = setup();
+            let shards = Shards::new(&[&pack]);
+            let reader = PackReader::new(&ring, shards.source());
+            for _ in 0..3 {
+                reader
+                    .blob(&pack.record, &meta_key(1), None)
+                    .expect("reads");
+            }
+            assert_eq!(shards.reads.get(), 3);
+        }
+
+        #[test]
+        fn a_warm_cache_is_not_answered_to_a_keyring_that_cannot_open_the_pack() {
+            let (pack, ring) = setup();
+            let shards = Shards::new(&[&pack]);
+            let cache = PackCache::default();
+            PackReader::with_cache(&ring, shards.source(), &cache)
+                .blob(&pack.record, &meta_key(1), None)
+                .expect("reads");
+            // A keyring that holds epoch 2 under another KEK cannot unwrap the pack key.
+            let mut other = EpochKeyring::new(crate::table::epoch_keys_tests::vault());
+            other
+                .insert(
+                    crate::table::EpochKeys::derive(
+                        &KdfKey::from_bytes([0x77; 32]).expect("non-zero"),
+                        crate::table::epoch_keys_tests::vault(),
+                        epoch(2),
+                    )
+                    .expect("derives"),
+                )
+                .expect("inserts");
+            let result = PackReader::with_cache(&other, shards.source(), &cache).blob(
+                &pack.record,
+                &meta_key(1),
+                None,
+            );
+            assert!(matches!(result, Err(ReadError::Format(_))), "{result:?}");
+            let empty = EpochKeyring::new(crate::table::epoch_keys_tests::vault());
+            assert_eq!(
+                PackReader::with_cache(&empty, shards.source(), &cache).blob(
+                    &pack.record,
+                    &meta_key(1),
+                    None
+                ),
+                format(FormatError::MissingKey)
+            );
+        }
+
+        #[test]
+        fn a_pack_that_failed_a_check_is_never_kept() {
+            let (pack, ring) = setup();
+            let mut broken = PackFix {
+                record: pack.record.clone(),
+                shard: pack.shard.clone(),
+            };
+            let last = broken.shard.len() - 1;
+            broken.shard[last] ^= 1;
+            let cache = PackCache::default();
+            let shards = Shards::new(&[&broken]);
+            let reader = PackReader::with_cache(&ring, shards.source(), &cache);
+            assert_eq!(
+                reader.blob(&pack.record, &meta_key(1), None),
+                format(FormatError::ShardHash)
+            );
+            assert!(cache.is_empty());
+            // A header that names the wrong blob is a check too: Binding, nothing kept.
+            let good = Shards::new(&[&pack]);
+            let reader = PackReader::with_cache(&ring, good.source(), &cache);
+            assert_eq!(
+                reader.blob(&pack.record, &meta_key(9), None),
+                format(FormatError::Binding)
+            );
+            // The pack itself verified, so it is kept; a wrong entry is still Binding from it.
+            assert_eq!(cache.len(), 1);
+            assert_eq!(
+                reader.blob(&pack.record, &meta_key(9), None),
+                format(FormatError::Binding)
+            );
+            assert_eq!(
+                reader.blob(&pack.record, &meta_key(2), Some((99, 300))),
+                format(FormatError::Binding)
+            );
+            assert_eq!(good.reads.get(), 1);
+        }
+
+        #[test]
+        fn a_changed_record_is_not_answered_from_a_pack_kept_for_another() {
+            let (pack, ring) = setup();
+            let shards = Shards::new(&[&pack]);
+            let cache = PackCache::default();
+            let reader = PackReader::with_cache(&ring, shards.source(), &cache);
+            reader
+                .blob(&pack.record, &meta_key(1), None)
+                .expect("reads");
+            let mut other = pack.record.clone();
+            other.pack_hash = crate::table::test_support::hash(5);
+            assert_eq!(
+                reader.blob(&other, &meta_key(1), None),
+                format(FormatError::ShardHash)
+            );
+            let mut moved = pack.record.clone();
+            moved.pack_id = pack_id(4);
+            assert!(reader.blob(&moved, &meta_key(1), None).is_err());
+            assert_eq!(cache.len(), 1);
+        }
+
+        #[test]
+        fn a_pack_over_the_bound_is_read_and_not_kept() {
+            let (pack, ring) = setup();
+            let shards = Shards::new(&[&pack]);
+            let cache = PackCache::new(1000);
+            let reader = PackReader::with_cache(&ring, shards.source(), &cache);
+            for _ in 0..2 {
+                assert_eq!(
+                    reader.blob(&pack.record, &meta_key(3), None),
+                    Ok(vec![0xa3; 72])
+                );
+            }
+            assert!(cache.is_empty());
+            assert_eq!(shards.reads.get(), 2);
+        }
     }
 
     #[test]
