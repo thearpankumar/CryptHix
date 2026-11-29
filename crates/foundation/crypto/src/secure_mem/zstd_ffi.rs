@@ -81,10 +81,8 @@ pub(super) fn custom_mem() -> CustomMem {
     }
 }
 
-/// Refuses any libzstd but the pinned one, before anything else is called into it.
-pub(super) fn check_version() -> Result<(), ZstdFailure> {
-    // SAFETY: a pure function with no arguments.
-    let linked = unsafe { zstd_sys::ZSTD_versionNumber() };
+/// The version rule for a linked version number: only the pinned one passes.
+fn check_linked(linked: u32) -> Result<(), ZstdFailure> {
     if linked == zstd_sys::ZSTD_VERSION_NUMBER {
         Ok(())
     } else {
@@ -118,7 +116,23 @@ impl<T> Owned<T> {
         create: unsafe extern "C" fn(CustomMem) -> *mut T,
         free: unsafe extern "C" fn(*mut T) -> usize,
     ) -> Result<Self, ZstdFailure> {
-        check_version()?;
+        // SAFETY: a pure function with no arguments; the caller's promise about `create` and
+        // `free` is passed on.
+        unsafe { Self::new_linked(zstd_sys::ZSTD_versionNumber(), create, free) }
+    }
+
+    /// [`new`](Self::new) for a given linked version number: a seam, so a test can show that
+    /// no context is made when the version is not the pinned one.
+    ///
+    /// # Safety
+    ///
+    /// As [`new`](Self::new).
+    unsafe fn new_linked(
+        linked: u32,
+        create: unsafe extern "C" fn(CustomMem) -> *mut T,
+        free: unsafe extern "C" fn(*mut T) -> usize,
+    ) -> Result<Self, ZstdFailure> {
+        check_linked(linked)?;
         let generation = fork_generation::current();
         // SAFETY: the callbacks are sound for any call libzstd makes (`zstd_block`), match the
         // declared signatures, and need no state, so `opaque` null and no lifetime to keep; the
@@ -185,6 +199,40 @@ mod tests {
     const HEADER: &str = include_str!(env!("CRYPTHIX_ZSTD_HEADER"));
 
     /// The declarations above are what the vendored header of libzstd 1.5.7 says, line for line.
+    /// `Owned::new` refuses every version but the pinned one before it makes a context (F-021):
+    /// the seam takes the linked version, nothing is allocated for another one, and the pinned
+    /// one still works.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn a_context_is_made_only_for_the_pinned_version() {
+        use crate::secure_mem::zstd_probe;
+        let pinned = zstd_sys::ZSTD_VERSION_NUMBER;
+        for other in [0, pinned - 1, pinned + 1, 10_506, 10_508, 10_600, u32::MAX] {
+            // SAFETY: the matching constructor and destructor of libzstd.
+            let made = unsafe {
+                Owned::<zstd_sys::ZSTD_CCtx>::new_linked(
+                    other,
+                    ZSTD_createCCtx_advanced,
+                    zstd_sys::ZSTD_freeCCtx,
+                )
+            };
+            assert!(
+                matches!(made, Err(ZstdFailure::Version(found)) if found == other),
+                "version {other}"
+            );
+            assert_eq!(zstd_probe::live_blocks().len(), 0, "nothing was allocated");
+        }
+        // SAFETY: as above.
+        let made = unsafe {
+            Owned::<zstd_sys::ZSTD_CCtx>::new_linked(
+                pinned,
+                ZSTD_createCCtx_advanced,
+                zstd_sys::ZSTD_freeCCtx,
+            )
+        };
+        assert!(made.is_ok());
+    }
+
     #[test]
     fn the_declarations_are_the_ones_of_the_vendored_header() {
         for line in [
@@ -204,7 +252,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "calls into libzstd")]
     fn the_pinned_version_is_linked() {
-        assert_eq!(check_version(), Ok(()));
+        // SAFETY: a pure function with no arguments.
+        let linked = unsafe { zstd_sys::ZSTD_versionNumber() };
+        assert_eq!(check_linked(linked), Ok(()));
     }
 
     #[test]

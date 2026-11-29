@@ -367,6 +367,25 @@ mod tests {
         assert_eq!(zstd_probe::frees_and_unwiped().1, 0);
     }
 
+    /// A failed `compress2` ends the session (F-021): a parameter libzstd refuses mid-frame
+    /// (`stage_wrong`) can be set right after, and the next frame is still right.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn a_failed_compress_ends_the_session_so_a_parameter_can_be_set() {
+        let mut cctx = ZstdCctx::new().expect("context");
+        fs53(&mut cctx);
+        let chunk = text(100_000);
+        let mut too_small = vec![0u8; 10];
+        assert!(cctx.compress2(&mut too_small, &chunk).is_err());
+        assert_eq!(
+            cctx.set_parameter(ZstdCParameter::WindowLog(19)),
+            Ok(()),
+            "the session was reset, so the window can change"
+        );
+        assert_eq!(cctx.set_parameter(ZstdCParameter::WindowLog(20)), Ok(()));
+        assert_eq!(ours(&mut cctx, &chunk), reference(&chunk, true));
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "calls into libzstd")]
     fn contexts_move_between_threads_and_work_on_many_at_once() {
