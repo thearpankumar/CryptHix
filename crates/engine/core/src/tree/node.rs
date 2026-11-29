@@ -1,6 +1,7 @@
 //! One node of a tree: its CBOR form and every check a reader makes on it.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
@@ -9,8 +10,9 @@ use crypthix_types::format_error::FormatError;
 use crate::tree::MAX_FANOUT;
 use crate::tree::{TreeEntry, TreeRef};
 
-/// A child entry of an inner node: `{-1 first key, -2 reference, -3 leaf count}`.
-#[derive(Clone, Debug)]
+/// A child entry of an inner node: `{-1 first key, -2 reference, -3 leaf count}`. Its `Debug`
+/// leaves the first key out, which in the path index is a path (M-39).
+#[derive(Clone)]
 pub(crate) struct Child<R> {
     /// The first key of the child node.
     pub(crate) first_key: Vec<u8>,
@@ -18,6 +20,15 @@ pub(crate) struct Child<R> {
     pub(crate) reference: R,
     /// The number of entries below it.
     pub(crate) count: u64,
+}
+
+impl<R: fmt::Debug> fmt::Debug for Child<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Child")
+            .field("reference", &self.reference)
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a node holds.
@@ -140,6 +151,7 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
         for item in items {
             let mut fields = item?.map()?;
             let first_key = fields.required(-1)?.bytes()?.to_vec();
+            E::check_child_key(&first_key)?;
             let reference = R::read(fields.required(-2)?)?;
             let count = fields.required(-3)?.uint()?;
             fields.finish()?;
@@ -447,5 +459,38 @@ mod tests {
             ),
         ]);
         assert_eq!(N::decode(&bad_child, 1, 4096).map(|n| n.count), schema);
+    }
+
+    #[test]
+    fn a_child_first_key_is_checked_by_the_entry_type() {
+        use crate::index::IndexEntry;
+
+        let child = |first: &[u8]| inner_cbor(1, &[(first.to_vec(), blob_ref(1), 5)]);
+        let read = |first: &[u8]| {
+            Node::<IndexEntry, BlobRef>::decode(&child(first), 1, 4096).map(|node| node.count)
+        };
+        assert_eq!(read(b"a/b"), Ok(5));
+        for bad in [&b""[..], b"/a", b"a/", b"a//b", b"a/../b", b"a\0b"] {
+            assert_eq!(read(bad), Err(FormatError::Path), "{bad:?}");
+        }
+        assert_eq!(read(&[b'a'; 255]), Ok(5));
+        assert_eq!(read(&[b'a'; 256]), Err(FormatError::Path));
+        // Other trees accept any first key.
+        assert!(N::decode(&child(b""), 1, 4096).is_ok());
+    }
+
+    #[test]
+    fn debug_of_a_node_leaves_out_the_first_keys() {
+        let node = N::decode(
+            &inner_cbor(1, &[(b"SECRET".to_vec(), blob_ref(1), 5)]),
+            1,
+            4096,
+        )
+        .expect("decodes");
+        let text = format!("{node:?}");
+        assert!(
+            !text.contains("SECRET") && !text.contains("83, 69"),
+            "{text}"
+        );
     }
 }

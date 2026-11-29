@@ -17,6 +17,19 @@ pub trait TreeEntry: Sized {
     /// bytes lends it, so a lookup does not allocate once per comparison.
     fn key(&self) -> Cow<'_, [u8]>;
 
+    /// Checks a key that a node holds as the first key of a child, which the child's own first
+    /// entry repeats. A tree whose keys have rules of their own (the path index: FS-71) applies
+    /// them here, so a path is checked wherever it is read, also where it is only a child's
+    /// first key. The default accepts any bytes.
+    ///
+    /// # Errors
+    ///
+    /// The [`FormatError`] of the rule the key breaks.
+    fn check_child_key(key: &[u8]) -> Result<(), FormatError> {
+        let _ = key;
+        Ok(())
+    }
+
     /// Writes the entry as one CBOR item.
     ///
     /// # Errors

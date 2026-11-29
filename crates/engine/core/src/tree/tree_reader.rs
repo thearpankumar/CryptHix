@@ -48,6 +48,8 @@ pub struct TreeIter<'reader, 'keys, E, R, S> {
     stack: Vec<Frame<E, R>>,
     started: bool,
     failed: bool,
+    /// Where the walk starts, until the first step has gone down to it.
+    lower: Option<Vec<u8>>,
 }
 
 impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, S> {
@@ -132,7 +134,15 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
             stack: Vec::new(),
             started: false,
             failed: false,
+            lower: None,
         }
+    }
+
+    /// Entries from the first key at or above `key`, in key order.
+    pub fn iter_from(&mut self, key: &[u8]) -> TreeIter<'_, 'keys, E, R, S> {
+        let mut walk = self.iter();
+        walk.seek(key);
+        walk
     }
 
     /// The number of entries the root commits to. This is the count of the root reference the
@@ -182,6 +192,28 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
 }
 
 impl<E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeIter<'_, '_, E, R, S> {
+    /// Moves the iterator to the first key at or above `key`.
+    ///
+    /// Nothing is read until the next step. It then reads one node per level down to `key` and
+    /// checks each like a walk does; the siblings before it are not read. Memory is the nodes
+    /// of one path and, above each, the children of its parent: at most 16 levels of at most
+    /// 4,096 entries, whatever the size of the tree.
+    pub fn seek(&mut self, key: &[u8]) {
+        self.stack.clear();
+        self.started = false;
+        self.failed = false;
+        self.lower = Some(key.to_vec());
+    }
+
+    /// The entry with `key`, without moving the iterator.
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeReader::get`].
+    pub fn lookup(&mut self, key: &[u8]) -> Result<Option<E>, ReadError> {
+        self.reader.get(key)
+    }
+
     fn frame(node: Node<E, R>, level: u8, hi: Option<Vec<u8>>) -> Frame<E, R> {
         let items = match node.body {
             Body::Leaf(entries) => Items::Leaf(entries.into_iter()),
@@ -190,13 +222,67 @@ impl<E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeIter<'_, '_, E, R, S> {
         Frame { level, hi, items }
     }
 
+    /// Pushes the frames from `node` (at `level`, the root) down to the first entry at or
+    /// above the lower bound, or only the root's if there is none.
+    fn descend(&mut self, mut node: Node<E, R>, mut level: u8) -> Result<(), ReadError> {
+        let Some(lower) = self.lower.take() else {
+            self.stack.push(Self::frame(node, level, None));
+            return Ok(());
+        };
+        let mut hi: Option<Vec<u8>> = None;
+        loop {
+            match node.body {
+                Body::Leaf(mut entries) => {
+                    let skip =
+                        entries.partition_point(|entry| entry.key().as_ref() < lower.as_slice());
+                    entries.drain(..skip);
+                    self.stack.push(Frame {
+                        level,
+                        hi,
+                        items: Items::Leaf(entries.into_iter()),
+                    });
+                    return Ok(());
+                }
+                Body::Inner(children) => {
+                    let at = children
+                        .partition_point(|child| child.first_key.as_slice() <= lower.as_slice())
+                        .saturating_sub(1);
+                    let child = children.get(at).ok_or(FormatError::Merkle)?;
+                    let (reference, first, count) = (
+                        child.reference.clone(),
+                        child.first_key.clone(),
+                        child.count,
+                    );
+                    let child_hi = children
+                        .get(at + 1)
+                        .map(|sibling| sibling.first_key.clone())
+                        .or_else(|| hi.clone());
+                    self.stack.push(Frame {
+                        level,
+                        hi,
+                        items: Items::Inner(children, at + 1),
+                    });
+                    level -= 1;
+                    node = self.reader.load(
+                        &reference,
+                        level,
+                        Some(&first),
+                        child_hi.as_deref(),
+                        count,
+                    )?;
+                    hi = child_hi;
+                }
+            }
+        }
+    }
+
     fn step(&mut self) -> Result<Option<E>, ReadError> {
         if !self.started {
             self.started = true;
             let root = self.reader.root.reference.clone();
             let (level, count) = (self.reader.root.level, self.reader.root.count);
             let node = self.reader.load(&root, level, None, None, count)?;
-            self.stack.push(Self::frame(node, level, None));
+            self.descend(node, level)?;
         }
         while let Some(frame) = self.stack.last_mut() {
             match &mut frame.items {
@@ -604,6 +690,112 @@ mod tests {
                 model.get(&probe).copied()
             );
         }
+    }
+
+    /// Builds a tree of `model` with a narrow fan-out and stores its nodes.
+    fn narrow(store: &Store, model: &BTreeMap<u32, Item>, fanout: usize) -> TreeRoot<BlobRef> {
+        let mut blobs = Vec::new();
+        let mut writer = crate::tree::TreeWriter::with_fanout(
+            |_: u8, bytes: &[u8]| {
+                let sealed =
+                    crate::blob::seal_meta_blob(&crate::tree::test_support::node_key(), bytes)?;
+                let reference =
+                    BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(2)));
+                blobs.push(sealed);
+                Ok(reference)
+            },
+            fanout,
+        );
+        for entry in model.values() {
+            writer.push(*entry).expect("pushes");
+        }
+        let root = writer.finish().expect("finishes");
+        for blob in blobs {
+            store.put(blob);
+        }
+        root
+    }
+
+    #[test]
+    fn iteration_from_a_key_is_the_model_from_that_key_and_reads_only_what_it_needs() {
+        let keys = ring();
+        for (count, fanout) in [(0u32, 3usize), (1, 3), (5, 3), (300, 3), (200, 4)] {
+            let model: BTreeMap<u32, Item> =
+                (0..count).map(|i| (i * 7 + 3, item(i * 7 + 3))).collect();
+            let store = Store::default();
+            let root = narrow(&store, &model, fanout);
+            let mut tree =
+                TreeReader::<Item, _, _>::with_fanout(root, &keys, store.source(), fanout)
+                    .expect("opens");
+            for start in (0..count * 7 + 12).step_by(1) {
+                let got: Vec<u32> = tree
+                    .iter_from(&key_bytes(start))
+                    .map(|entry| entry.expect("reads").key)
+                    .collect();
+                let want: Vec<u32> = model.range(start..).map(|(key, _)| *key).collect();
+                assert_eq!(got, want, "{count} entries from {start}");
+            }
+        }
+        // A start near the end reads one node per level and the nodes after it, not the tree.
+        let model: BTreeMap<u32, Item> = (0..400).map(|i| (i, item(i))).collect();
+        let store = Store::default();
+        let root = narrow(&store, &model, 4);
+        let levels = usize::from(root.level) + 1;
+        let mut tree = TreeReader::with_fanout(root, &keys, store.source(), 4).expect("opens");
+        store.fetches.set(0);
+        let first = tree.iter_from(&key_bytes(398)).next();
+        assert_eq!(first, Some(Ok(item(398))));
+        assert_eq!(store.fetches.get(), levels);
+    }
+
+    #[test]
+    fn a_seek_moves_an_iterator_and_a_lookup_does_not_disturb_it() {
+        let keys = ring();
+        let model: BTreeMap<u32, Item> = (0..100).map(|i| (i * 2, item(i * 2))).collect();
+        let store = Store::default();
+        let root = narrow(&store, &model, 3);
+        let mut tree = TreeReader::with_fanout(root, &keys, store.source(), 3).expect("opens");
+        let mut walk = tree.iter();
+        assert_eq!(walk.next(), Some(Ok(item(0))));
+        assert_eq!(walk.next(), Some(Ok(item(2))));
+        assert_eq!(walk.lookup(&key_bytes(100)), Ok(Some(item(100))));
+        assert_eq!(walk.lookup(&key_bytes(101)), Ok(None));
+        assert_eq!(
+            walk.next(),
+            Some(Ok(item(4))),
+            "a lookup leaves the position"
+        );
+        walk.seek(&key_bytes(151));
+        assert_eq!(walk.next(), Some(Ok(item(152))));
+        walk.seek(&key_bytes(0));
+        assert_eq!(walk.next(), Some(Ok(item(0))), "a seek can go back");
+        walk.seek(&key_bytes(1000));
+        assert_eq!(walk.next(), None);
+    }
+
+    #[test]
+    fn a_seek_checks_the_nodes_it_reads_like_a_walk() {
+        let keys = ring();
+        let store = Store::default();
+        let left = leaf(&store, &[1, 2, 3]);
+        let right = leaf(&store, &[10, 11]);
+        // The right leaf says 3 entries below it, but holds 2.
+        let bad = root_of(&store, 1, &[left.clone(), (right.0.clone(), right.1, 3)]);
+        let mut tree = reader(&store, bad, &keys).expect("opens");
+        assert_eq!(tree.iter_from(&key_bytes(10)).next(), Some(Err(MERKLE)));
+        assert_eq!(tree.iter_from(&key_bytes(2)).next(), Some(Ok(item(2))));
+        // A start below every key of a tree whose first child starts higher is read from the first.
+        let first_high = root_of(&store, 1, std::slice::from_ref(&right));
+        let mut tree = reader(&store, first_high, &keys).expect("opens");
+        assert_eq!(tree.iter_from(&key_bytes(0)).next(), Some(Ok(item(10))));
+        // The leaf the seek lands in is held to the hash too.
+        let good = root_of(&store, 1, &[left.clone(), right.clone()]);
+        store.tamper(&right.1, |bytes| bytes[40] ^= 1);
+        let mut tree = reader(&store, good, &keys).expect("opens");
+        assert_eq!(
+            tree.iter_from(&key_bytes(10)).next(),
+            Some(Err(ReadError::Format(FormatError::Binding)))
+        );
     }
 
     mod model {
