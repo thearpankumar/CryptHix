@@ -230,4 +230,121 @@ mod tests {
             )))
         );
     }
+
+    /// F-016: entries as large as the format allows no longer make a node too big to seal.
+    mod worst_case {
+        use std::collections::BTreeMap;
+
+        use super::*;
+        use crate::index::IndexPath;
+        use crate::table::test_support::{bstr, map, uint};
+        use crate::tree::MAX_NODE_BYTES;
+
+        /// A path of exactly 4,096 bytes: 17 components of 240 bytes, the first one numbered so
+        /// that paths increase with `n`.
+        fn long_path(n: u32) -> String {
+            let first = format!("{n:06}");
+            let head = format!("{first}{}", "a".repeat(240 - first.len()));
+            let rest = "b".repeat(240);
+            let mut parts = vec![head];
+            parts.extend(std::iter::repeat_n(rest, 16));
+            let path = parts.join("/");
+            assert_eq!(path.len(), 4096);
+            path
+        }
+
+        fn target() -> Vec<u8> {
+            vec![b't'; 4096]
+        }
+
+        /// An entry of the largest size a symlink can take, with `unknown` bytes of unknown keys.
+        fn fat_link(n: u32, unknown: bool) -> IndexEntry {
+            let mut fields = vec![
+                (-1, bstr(long_path(n).as_bytes())),
+                (-2, uint(3)),
+                (-7, bstr(&target())),
+            ];
+            if unknown {
+                // Key 1 and a byte string: 1 + 3 + 1020 = 1,024 bytes.
+                fields.insert(0, (1, bstr(&[0xCD; 1020])));
+            }
+            IndexEntry::decode(&map(&fields)).expect("valid")
+        }
+
+        fn fat_file(n: u32) -> IndexEntry {
+            file(&long_path(n), 1)
+        }
+
+        /// Builds the index of `entries`, checks every node and reads the entries back.
+        fn builds_and_reads_back(entries: &[IndexEntry]) -> usize {
+            let (blobs, root) = build_index(entries.to_vec(), &index_key()).expect("builds");
+            assert_eq!(root.leaf_count, entries.len() as u64);
+            let store = Store::default();
+            for blob in &blobs {
+                assert!(blob.sealed().len() <= MAX_NODE_BYTES + 72);
+            }
+            for blob in blobs.iter().cloned() {
+                store.put(blob);
+            }
+            let nodes = blobs.len();
+            assert_eq!(read_all(&store, root), entries);
+            nodes
+        }
+
+        #[test]
+        fn four_thousand_ninety_six_entries_with_the_longest_paths_build_and_read_back() {
+            let entries: Vec<IndexEntry> = (0..4096).map(fat_file).collect();
+            assert!(builds_and_reads_back(&entries) > 2);
+        }
+
+        #[test]
+        fn four_thousand_ninety_six_links_with_the_longest_paths_and_targets_build() {
+            let entries: Vec<IndexEntry> = (0..4096).map(|n| fat_link(n, false)).collect();
+            assert!(builds_and_reads_back(&entries) > 4);
+        }
+
+        #[test]
+        fn the_largest_entries_with_the_most_unknown_keys_build_and_read_back() {
+            let entries: Vec<IndexEntry> = (0..4096).map(|n| fat_link(n, true)).collect();
+            builds_and_reads_back(&entries);
+        }
+
+        #[test]
+        fn a_rebuild_of_the_largest_entries_is_the_index_of_the_new_content() {
+            let old: Vec<IndexEntry> = (0..4096).map(|n| fat_link(n * 2, false)).collect();
+            let store = Store::default();
+            let (blobs, root) = build_index(old.clone(), &index_key()).expect("builds");
+            for blob in blobs {
+                store.put(blob);
+            }
+            let keys = ring();
+            let mut tree = reader(&store, root.into(), &keys, 4096);
+            let mut changes = IndexChanges::new();
+            changes.put(fat_link(1, true));
+            changes.put(fat_file(8191));
+            changes.remove(&IndexPath::try_new(long_path(100).as_bytes()).expect("path"));
+            let mut placed: Vec<Vec<u8>> = Vec::new();
+            let new_root = rebuild_index(&mut tree, changes, |_, cbor| {
+                placed.push(cbor.to_vec());
+                Ok(store.put(seal_meta_blob(&index_key(), cbor)?))
+            })
+            .expect("a rebuild never fails because of sizes");
+            let mut expected: BTreeMap<Vec<u8>, IndexEntry> = model(&old);
+            expected.insert(long_path(1).into_bytes(), fat_link(1, true));
+            expected.insert(long_path(8191).into_bytes(), fat_file(8191));
+            expected.remove(long_path(100).as_bytes());
+            let expected: Vec<IndexEntry> = expected.into_values().collect();
+            let mut fresh: Vec<Vec<u8>> = Vec::new();
+            let (blobs, fresh_root) = build_index(expected.clone(), &index_key()).expect("builds");
+            assert_eq!(fresh_root.leaf_count, new_root.leaf_count);
+            assert_eq!(fresh_root.level, new_root.level);
+            for blob in &blobs {
+                fresh.push(blob.sealed().to_vec());
+            }
+            assert_eq!(placed.len(), fresh.len(), "the same nodes");
+            assert_eq!(read_all(&store, new_root), expected);
+            // Every placed node is in the bound.
+            assert!(placed.iter().all(|node| node.len() <= MAX_NODE_BYTES));
+        }
+    }
 }

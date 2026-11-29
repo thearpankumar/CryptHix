@@ -7,7 +7,7 @@ use std::fmt;
 use crypthix_types::format_error::FormatError;
 
 use crate::error::{ReadError, WriteError};
-use crate::tree::{MAX_FANOUT, NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter};
+use crate::tree::{NodeLimits, NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter};
 
 /// Why a tree could not be rebuilt.
 #[non_exhaustive]
@@ -76,15 +76,32 @@ where
     S: NodeSource<R>,
     P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
 {
-    rebuild_with_fanout(old, changes, place, MAX_FANOUT)
+    rebuild_with_limits(old, changes, place, NodeLimits::FORMAT_0)
 }
 
 /// [`rebuild`] with a narrower fan-out, to test deep trees without millions of entries.
+#[cfg(test)]
 pub(crate) fn rebuild_with_fanout<E, R, S, P>(
     old: &mut TreeReader<'_, E, R, S>,
     changes: BTreeMap<Vec<u8>, Option<E>>,
     place: P,
     fanout: usize,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+{
+    rebuild_with_limits(old, changes, place, NodeLimits::with_fanout(fanout))
+}
+
+/// [`rebuild`] with both bounds of a node given, to test size splits with small nodes.
+pub(crate) fn rebuild_with_limits<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    place: P,
+    limits: NodeLimits,
 ) -> Result<TreeRoot<R>, RebuildError>
 where
     E: TreeEntry,
@@ -99,7 +116,7 @@ where
     }) {
         return Err(WriteError::Format(FormatError::Schema).into());
     }
-    let mut writer = TreeWriter::with_fanout(place, fanout);
+    let mut writer = TreeWriter::with_limits(place, limits);
     let mut changes = changes.into_iter().peekable();
     for entry in old.iter() {
         let entry = entry?;
@@ -297,6 +314,195 @@ mod tests {
                 prop_assert_eq!(new_root.count, model.len() as u64);
                 prop_assert_eq!(new_root, fresh_root);
                 prop_assert_eq!(placed, fresh);
+            }
+        }
+    }
+
+    mod sizes {
+        use proptest::collection::btree_map;
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::tree::test_support::{Fat, model_widths, ref_cbor};
+
+        type Shape = (usize, usize);
+
+        /// The key's length depends on the key alone (4 to 39 bytes), so a replacement of an
+        /// entry has the old entry's key.
+        fn fat(key: u32, (_, pad): Shape) -> Fat {
+            Fat::new(key, 4 + key as usize % 36, pad)
+        }
+
+        /// Nodes of the entries, with references that depend on placement order only.
+        fn build(entries: &BTreeMap<u32, Fat>, limits: NodeLimits) -> (Placed, TreeRoot<BlobRef>) {
+            let mut placed: Placed = Vec::new();
+            let mut writer = TreeWriter::with_limits(
+                |level: u8, bytes: &[u8]| {
+                    placed.push((level, bytes.to_vec()));
+                    Ok(fake_ref(placed.len()))
+                },
+                limits,
+            );
+            for entry in entries.values() {
+                writer
+                    .push(entry.clone())
+                    .expect("no valid entry is refused");
+            }
+            let root = writer.finish().expect("finishes");
+            (placed, root)
+        }
+
+        /// Seals the tree of `old` and rebuilds it with `changes` applied.
+        fn rebuilt(
+            old: &BTreeMap<u32, Fat>,
+            changes: &BTreeMap<u32, Option<Fat>>,
+            limits: NodeLimits,
+        ) -> (Placed, TreeRoot<BlobRef>) {
+            let keys = ring();
+            let store = Store::default();
+            let mut writer = TreeWriter::with_limits(
+                |_: u8, bytes: &[u8]| {
+                    let sealed = seal_meta_blob(&node_key(), bytes)?;
+                    Ok(store.put(sealed))
+                },
+                limits,
+            );
+            for entry in old.values() {
+                writer.push(entry.clone()).expect("pushes");
+            }
+            let old_root = writer.finish().expect("finishes");
+            let mut reader =
+                TreeReader::<Fat, _, _>::with_limits(old_root, &keys, store.source(), limits)
+                    .expect("opens");
+            let by_key: BTreeMap<Vec<u8>, Option<Fat>> = changes
+                .iter()
+                .map(|(key, change)| {
+                    let at = match (change, old.get(key)) {
+                        (Some(entry), _) | (None, Some(entry)) => entry.key.clone(),
+                        (None, None) => fat(*key, (4, 0)).key,
+                    };
+                    (at, change.clone())
+                })
+                .collect();
+            let mut placed: Placed = Vec::new();
+            let root = rebuild_with_limits(
+                &mut reader,
+                by_key,
+                |level: u8, bytes: &[u8]| {
+                    placed.push((level, bytes.to_vec()));
+                    Ok(fake_ref(placed.len()))
+                },
+                limits,
+            )
+            .expect("rebuilds");
+            (placed, root)
+        }
+
+        fn apply(
+            old: &BTreeMap<u32, Fat>,
+            changes: &BTreeMap<u32, Option<Fat>>,
+        ) -> BTreeMap<u32, Fat> {
+            let mut model = old.clone();
+            for (key, change) in changes {
+                match change {
+                    Some(entry) => model.insert(*key, entry.clone()),
+                    None => model.remove(key),
+                };
+            }
+            model
+        }
+
+        /// Bounds that hold two of the largest entries and children these tests make.
+        fn limits(fanout: usize, slack: usize) -> NodeLimits {
+            // An entry: key up to 40 bytes, padding up to 250. A child: the key, a reference and
+            // a count of up to 9 bytes.
+            let entry = Fat::new(0, 40, 250).encoded_len();
+            let child = 1 + (1 + 2 + 40) + (1 + ref_cbor(&fake_ref(1)).len()) + 10;
+            NodeLimits {
+                fanout,
+                max_bytes: 4 + 3 + 2 * entry.max(child) + slack,
+            }
+        }
+
+        proptest! {
+            /// Mixed sizes and small bounds: a built tree has the nodes of the simple model of
+            /// the rule, every node reads back, a rebuilt tree equals the fresh one whatever
+            /// the changes and whether they come at once or one by one in reverse, and no
+            /// entry is refused.
+            #[test]
+            fn build_and_rebuild_give_the_nodes_of_the_model(
+                old in btree_map(0u32..200, (4usize..40, 0usize..250), 0..60),
+                changes in btree_map(0u32..220, proptest::option::of((4usize..40, 0usize..250)), 0..30),
+                fanout in prop_oneof![Just(2usize), Just(3), Just(7), Just(4096)],
+                slack in 0usize..500,
+            ) {
+                let limits = limits(fanout, slack);
+                let old: BTreeMap<u32, Fat> = old.into_iter().map(|(k, s)| (k, fat(k, s))).collect();
+                let changes: BTreeMap<u32, Option<Fat>> = changes
+                    .into_iter()
+                    .map(|(k, s)| (k, s.map(|s| fat(k, s))))
+                    .collect();
+                let (nodes, root) = build(&old, limits);
+                let ref_len = ref_cbor(&fake_ref(1)).len();
+                let entries: Vec<Fat> = old.values().cloned().collect();
+                let widths = model_widths(&entries, ref_len, limits.fanout, limits.max_bytes);
+                let top = usize::from(root.level);
+                prop_assert_eq!(widths.len(), top + 1);
+                for (level, expected) in widths.iter().enumerate() {
+                    let actual: Vec<usize> = nodes
+                        .iter()
+                        .filter(|(l, _)| usize::from(*l) == level)
+                        .map(|(l, bytes)| {
+                            assert!(bytes.len() <= limits.max_bytes);
+                            let node = crate::tree::node::Node::<Fat, BlobRef>::decode_with(bytes, *l, limits)
+                                .expect("reads back");
+                            match node.body {
+                                crate::tree::node::Body::Leaf(e) => e.len(),
+                                crate::tree::node::Body::Inner(c) => c.len(),
+                            }
+                        })
+                        .collect();
+                    prop_assert_eq!(&actual, expected);
+                }
+                let model = apply(&old, &changes);
+                let fresh = build(&model, limits);
+                prop_assert_eq!(rebuilt(&old, &changes, limits), fresh.clone());
+                // Changes one at a time, last key first (the first few, to stay fast): each
+                // step is the tree of its content, whatever the steps before it were.
+                let mut current = old.clone();
+                for (key, change) in changes.iter().rev().take(4) {
+                    let one: BTreeMap<u32, Option<Fat>> = [(*key, change.clone())].into();
+                    let next = apply(&current, &one);
+                    prop_assert_eq!(rebuilt(&current, &one, limits), build(&next, limits));
+                    current = next;
+                }
+            }
+        }
+
+        #[test]
+        fn a_rebuild_that_removes_most_entries_merges_the_small_leaves() {
+            let limits = limits(4096, 0);
+            let old: BTreeMap<u32, Fat> = (0..400).map(|k| (k, fat(k, (0, 150)))).collect();
+            let changes: BTreeMap<u32, Option<Fat>> = (0..400)
+                .filter(|k| k % 10 != 0)
+                .map(|k| (k, None))
+                .collect();
+            let (before, _) = build(&old, limits);
+            let (after, root) = rebuilt(&old, &changes, limits);
+            let fresh = build(&apply(&old, &changes), limits);
+            assert_eq!((after.clone(), root), fresh);
+            assert!(
+                after.len() < before.len() / 4,
+                "leaves are merged, not kept small"
+            );
+            // Every leaf but the last is as full as the rule allows.
+            let leaves: Vec<usize> = after
+                .iter()
+                .filter(|(l, _)| *l == 0)
+                .map(|(_, b)| b.len())
+                .collect();
+            for len in &leaves[..leaves.len() - 1] {
+                assert!(*len + fat(0, (0, 150)).encoded_len() > limits.max_bytes);
             }
         }
     }

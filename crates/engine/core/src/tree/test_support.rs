@@ -91,6 +91,14 @@ impl Store {
         reference
     }
 
+    /// Stores `bytes` as they are, under a reference that matches them.
+    pub(crate) fn put_raw(&self, n: u8, bytes: Vec<u8>) -> BlobRef {
+        let id = BlobId::try_from_bytes([n; 32]).expect("non-zero");
+        let reference = BlobRef::to_sealed(id, &bytes, Some(epoch(2)));
+        self.blobs.borrow_mut().insert(id, bytes);
+        reference
+    }
+
     /// Seals `cbor` as a key-table node and stores it.
     pub(crate) fn seal(&self, cbor: &[u8]) -> BlobRef {
         self.put(seal_meta_blob(&node_key(), cbor).expect("seals"))
@@ -193,4 +201,128 @@ pub(crate) fn build(store: &Store, keys: impl IntoIterator<Item = u32>) -> TreeR
         store.put(blob);
     }
     root
+}
+
+/// `{-1 key (any length), -2 padding}`: an entry whose encoded size a test chooses, sealed as
+/// key-table nodes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Fat {
+    pub(crate) key: Vec<u8>,
+    pub(crate) pad: usize,
+}
+
+impl Fat {
+    /// An entry whose key is `n` in four bytes then `0xAA` up to `key_len` bytes (at least 4),
+    /// so keys of increasing `n` increase.
+    pub(crate) fn new(n: u32, key_len: usize, pad: usize) -> Self {
+        let mut key = n.to_be_bytes().to_vec();
+        key.resize(key_len.max(4), 0xAA);
+        Self { key, pad }
+    }
+
+    /// The bytes of its CBOR, worked out by hand: map head, key -1, a byte string, key -2, a
+    /// byte string.
+    pub(crate) fn encoded_len(&self) -> usize {
+        1 + 1 + bstr_len(self.key.len()) + 1 + bstr_len(self.pad)
+    }
+}
+
+/// The bytes of a CBOR byte string of `n` bytes.
+pub(crate) fn bstr_len(n: usize) -> usize {
+    n + head_len(n)
+}
+
+/// The bytes of a CBOR head with argument `n` (up to 2^32 − 1 here).
+pub(crate) fn head_len(n: usize) -> usize {
+    match n {
+        0..=23 => 1,
+        24..=255 => 2,
+        256..=65_535 => 3,
+        _ => 5,
+    }
+}
+
+impl TreeEntry for Fat {
+    const KIND: MetaKind = MetaKind::KeyTable;
+
+    fn key(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&self.key)
+    }
+
+    fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
+        encoder.map(|map| {
+            map.entry(-1, |e| {
+                e.bytes(&self.key);
+                Ok(())
+            })?;
+            map.entry(-2, |e| {
+                e.bytes(&vec![0u8; self.pad]);
+                Ok(())
+            })
+        })
+    }
+
+    fn read(item: Decoder<'_>) -> Result<Self, FormatError> {
+        let mut map = item.map()?;
+        let key = map.required(-1)?.bytes()?.to_vec();
+        let pad = map.required(-2)?.bytes()?.len();
+        map.finish()?;
+        Ok(Self { key, pad })
+    }
+}
+
+/// The widths of the nodes of each level (leaves first) that the rule of section 10.5 gives for
+/// `entries`, worked out from the sizes alone and independently of the writer: take the next
+/// entry unless the node would pass `fanout` entries or `max_bytes` (the 4 bytes of the map and
+/// the level and the array head included). A child is its first key, a reference of
+/// `ref_len` bytes and a count.
+pub(crate) fn model_widths(
+    entries: &[Fat],
+    ref_len: usize,
+    fanout: usize,
+    max_bytes: usize,
+) -> Vec<Vec<usize>> {
+    let group = |sizes: &[usize]| -> Vec<usize> {
+        let mut widths = Vec::new();
+        let (mut n, mut bytes) = (0usize, 0usize);
+        for size in sizes {
+            if n > 0 && (n + 1 > fanout || 4 + head_len(n + 1) + bytes + size > max_bytes) {
+                widths.push(n);
+                (n, bytes) = (0, 0);
+            }
+            n += 1;
+            bytes += size;
+        }
+        widths.push(n);
+        widths
+    };
+    let mut sizes: Vec<usize> = entries.iter().map(Fat::encoded_len).collect();
+    let mut keys: Vec<usize> = entries.iter().map(|e| e.key.len()).collect();
+    let mut counts: Vec<u64> = vec![1; entries.len()];
+    let mut levels = Vec::new();
+    loop {
+        let widths = group(&sizes);
+        let done = widths.len() == 1;
+        levels.push(widths.clone());
+        if done {
+            return levels;
+        }
+        let (mut next_keys, mut next_counts) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        for width in widths {
+            next_keys.push(keys[at]);
+            next_counts.push(counts[at..at + width].iter().sum::<u64>());
+            at += width;
+        }
+        keys = next_keys;
+        counts = next_counts;
+        sizes = keys
+            .iter()
+            .zip(&counts)
+            .map(|(key, count)| {
+                let count = usize::try_from(*count).expect("small");
+                1 + (1 + bstr_len(*key)) + (1 + ref_len) + (1 + head_len(count))
+            })
+            .collect();
+    }
 }

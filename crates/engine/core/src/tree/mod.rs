@@ -28,7 +28,8 @@ mod tree_ref;
 mod tree_root;
 mod tree_writer;
 
-pub use limits::{MAX_DEPTH, MAX_FANOUT};
+pub(crate) use limits::NodeLimits;
+pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES};
 #[cfg(feature = "vectors")]
 pub use node::node_count;
 pub use node_source::NodeSource;

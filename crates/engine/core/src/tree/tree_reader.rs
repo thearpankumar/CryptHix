@@ -3,13 +3,14 @@
 use std::marker::PhantomData;
 use std::vec;
 
+use crypthix_crypto::cx_aead::OVERHEAD;
 use crypthix_types::format_error::FormatError;
 
 use crate::blob::open_meta_blob;
 use crate::error::ReadError;
 use crate::table::EpochKeyring;
 use crate::tree::node::{Body, Child, Node};
-use crate::tree::{MAX_DEPTH, MAX_FANOUT, NodeSource, TreeEntry, TreeRef, TreeRoot};
+use crate::tree::{MAX_DEPTH, NodeLimits, NodeSource, TreeEntry, TreeRef, TreeRoot};
 
 /// Reads a tree through a source of sealed nodes, checking every node it reads (FS-72).
 ///
@@ -24,7 +25,7 @@ pub struct TreeReader<'keys, E, R, S> {
     root: TreeRoot<R>,
     keys: &'keys EpochKeyring,
     source: S,
-    fanout: usize,
+    limits: NodeLimits,
     marker: PhantomData<E>,
 }
 
@@ -60,15 +61,26 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
     /// [`FormatError::Limit`] if the root is at a level of 16 or more: the tree would be over
     /// 16 levels deep (FS-11). It is refused before the source is asked for anything.
     pub fn new(root: TreeRoot<R>, keys: &'keys EpochKeyring, source: S) -> Result<Self, ReadError> {
-        Self::with_fanout(root, keys, source, MAX_FANOUT)
+        Self::with_limits(root, keys, source, NodeLimits::FORMAT_0)
     }
 
     /// A reader with a narrower fan-out, for the tests of deep trees.
+    #[cfg(test)]
     pub(crate) fn with_fanout(
         root: TreeRoot<R>,
         keys: &'keys EpochKeyring,
         source: S,
         fanout: usize,
+    ) -> Result<Self, ReadError> {
+        Self::with_limits(root, keys, source, NodeLimits::with_fanout(fanout))
+    }
+
+    /// A reader with both bounds of a node given, for the tests of size splits.
+    pub(crate) fn with_limits(
+        root: TreeRoot<R>,
+        keys: &'keys EpochKeyring,
+        source: S,
+        limits: NodeLimits,
     ) -> Result<Self, ReadError> {
         if root.level >= MAX_DEPTH {
             return Err(FormatError::Limit.into());
@@ -77,7 +89,7 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
             root,
             keys,
             source,
-            fanout,
+            limits,
             marker: PhantomData,
         })
     }
@@ -177,8 +189,13 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         if !blob.matches(&sealed) {
             return Err(FormatError::Binding.into());
         }
+        // The size bound, from the length alone, after the hash and before anything is
+        // decrypted: a seal adds `OVERHEAD` bytes to the plaintext.
+        if sealed.len() > self.limits.max_bytes.saturating_add(OVERHEAD) {
+            return Err(FormatError::Limit.into());
+        }
         let plaintext = open_meta_blob(key, &blob.blob_id, &sealed)?;
-        let node = Node::<E, R>::decode(plaintext.as_slice(), level, self.fanout)?;
+        let node = Node::<E, R>::decode_with(plaintext.as_slice(), level, self.limits)?;
         let first_ok = first.is_none_or(|first| node.first_key().as_deref() == Some(first));
         let last_ok = match (hi, node.last_key()) {
             (Some(hi), Some(last)) => &*last < hi,
@@ -608,6 +625,41 @@ mod tests {
         let reference = other.put(sealed);
         let mut tree = reader(&other, TreeRoot::new(reference, 0, 1), &keys).expect("opens");
         assert_eq!(all(&mut tree), Err(ReadError::Format(FormatError::Decrypt)));
+    }
+
+    #[test]
+    fn a_sealed_node_over_the_size_bound_is_limit_before_it_is_decrypted() {
+        use crypthix_crypto::cx_aead::OVERHEAD;
+
+        let keys = ring();
+        let store = Store::default();
+        let limits = NodeLimits {
+            fanout: 4096,
+            max_bytes: 200,
+        };
+        let read = |reference: BlobRef| {
+            let source = store.source();
+            let mut tree = TreeReader::<Item, _, _>::with_limits(
+                TreeRoot::new(reference, 0, 1),
+                &keys,
+                source,
+                limits,
+            )
+            .expect("opens");
+            tree.get(&key_bytes(1))
+        };
+        // One byte over: Limit, though the bytes are not even a valid seal.
+        let over = store.put_raw(1, vec![7; 200 + OVERHEAD + 1]);
+        assert_eq!(read(over), Err(ReadError::Format(FormatError::Limit)));
+        // Exactly at the bound the size is fine and the seal is what fails.
+        let at = store.put_raw(2, vec![7; 200 + OVERHEAD]);
+        assert_eq!(read(at), Err(ReadError::Format(FormatError::Decrypt)));
+        // The hash is checked first: a wrong hash on an oversize blob is `Binding`.
+        let wrong = BlobRef {
+            blob_hash: blob_ref(9).blob_hash,
+            ..store.put_raw(3, vec![7; 5000])
+        };
+        assert_eq!(read(wrong), Err(ReadError::Format(FormatError::Binding)));
     }
 
     #[test]

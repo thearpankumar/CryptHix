@@ -6,9 +6,7 @@ use std::fmt;
 use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 
-#[cfg(feature = "vectors")]
-use crate::tree::MAX_FANOUT;
-use crate::tree::{TreeEntry, TreeRef};
+use crate::tree::{NodeLimits, TreeEntry, TreeRef};
 
 /// A child entry of an inner node: `{-1 first key, -2 reference, -3 leaf count}`. Its `Debug`
 /// leaves the first key out, which in the path index is a path (M-39).
@@ -67,6 +65,21 @@ pub(crate) fn encode_leaf<E: TreeEntry>(entries: &[E]) -> Result<Vec<u8>, Format
     })
 }
 
+/// Writes one child of an inner node.
+fn write_child<R: TreeRef>(e: &mut Encoder, child: &Child<R>) -> Result<(), FormatError> {
+    e.map(|map| {
+        map.entry(-1, |e| {
+            e.bytes(&child.first_key);
+            Ok(())
+        })?;
+        map.entry(-2, |e| child.reference.write(e))?;
+        map.entry(-3, |e| {
+            e.uint(child.count);
+            Ok(())
+        })
+    })
+}
+
 /// The CBOR of an inner node.
 pub(crate) fn encode_inner<R: TreeRef>(
     level: u8,
@@ -74,20 +87,36 @@ pub(crate) fn encode_inner<R: TreeRef>(
 ) -> Result<Vec<u8>, FormatError> {
     encode_node(level, |e| {
         for child in children {
-            e.map(|map| {
-                map.entry(-1, |e| {
-                    e.bytes(&child.first_key);
-                    Ok(())
-                })?;
-                map.entry(-2, |e| child.reference.write(e))?;
-                map.entry(-3, |e| {
-                    e.uint(child.count);
-                    Ok(())
-                })
-            })?;
+            write_child(e, child)?;
         }
         Ok(())
     })
+}
+
+/// The bytes of one entry's CBOR, which is the same wherever it sits in a node.
+pub(crate) fn entry_len<E: TreeEntry>(entry: &E) -> Result<usize, FormatError> {
+    let mut encoder = Encoder::new();
+    entry.write(&mut encoder)?;
+    Ok(encoder.finish(&Limits::FORMAT_0)?.len())
+}
+
+/// The bytes of one child's CBOR.
+pub(crate) fn child_len<R: TreeRef>(child: &Child<R>) -> Result<usize, FormatError> {
+    let mut encoder = Encoder::new();
+    write_child(&mut encoder, child)?;
+    Ok(encoder.finish(&Limits::FORMAT_0)?.len())
+}
+
+/// The bytes of a node of `count` items that take `items` bytes together: the map head, key -1
+/// and the level (one byte each, since a level is at most 15), key -2, and the array head,
+/// which grows with `count` (1 byte up to 23 items, 2 up to 255, 3 up to 65,535).
+pub(crate) const fn node_len(count: usize, items: usize) -> usize {
+    let head = match count {
+        0..=23 => 1,
+        24..=255 => 2,
+        _ => 3,
+    };
+    4 + head + items
 }
 
 /// `{-1 level, -2 [items]}`.
@@ -108,7 +137,8 @@ fn encode_node(
 
 impl<E: TreeEntry, R: TreeRef> Node<E, R> {
     /// Reads a node that must be at `level`, with at most `fanout` entries. The checks run in
-    /// this order and the first failure is the error (FS-93): the CBOR and the schema of
+    /// this order and the first failure is the error (FS-93): the length against the size
+    /// bound (`Limit`), the CBOR and the schema of
     /// `{-1 level, -2 items}`, the level (`Merkle`), the width before any item is read
     /// (`Limit`), then each item in turn and the order of keys (`Merkle`), the child counts
     /// (`Merkle`).
@@ -116,7 +146,22 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
     /// # Errors
     ///
     /// The [`FormatError`] of the first failing check above.
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8], level: u8, fanout: usize) -> Result<Self, FormatError> {
+        Self::decode_with(bytes, level, NodeLimits::with_fanout(fanout))
+    }
+
+    /// [`decode`](Self::decode) with both bounds of a node given.
+    pub(crate) fn decode_with(
+        bytes: &[u8],
+        level: u8,
+        limits: NodeLimits,
+    ) -> Result<Self, FormatError> {
+        // The size comes first, from the length alone, before anything is parsed or allocated.
+        if bytes.len() > limits.max_bytes {
+            return Err(FormatError::Limit);
+        }
+        let fanout = limits.fanout;
         let document = Document::parse(bytes, &Limits::FORMAT_0)?;
         let mut map = document.root().map()?;
         let declared = map.required(-1)?.uint()?;
@@ -208,7 +253,7 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
 /// The [`FormatError`] of the first failing check.
 #[cfg(feature = "vectors")]
 pub fn node_count<E: TreeEntry, R: TreeRef>(bytes: &[u8], level: u8) -> Result<u64, FormatError> {
-    Ok(Node::<E, R>::decode(bytes, level, MAX_FANOUT)?.count)
+    Ok(Node::<E, R>::decode_with(bytes, level, NodeLimits::FORMAT_0)?.count)
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use crypthix_types::cbor::{Decoder, Document, Encoder, Limits, MapReader, OwnedRawItem};
+use crypthix_types::cbor::{
+    Decoder, Document, Encoder, Limits, MapReader, OwnedRawItem, SAFE_TO_COPY_MAX,
+};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::ObjectId;
 
@@ -11,6 +13,11 @@ use crate::blob::{MetaKind, ObjectClass};
 use crate::index::{FileEntry, IndexPath, SymlinkTarget, validate_path};
 use crate::table::ManifestRef;
 use crate::tree::TreeEntry;
+
+/// Most bytes of unknown keys one entry may carry (format spec FS-20, 10.5): the sum, over the
+/// kept keys (0 to 4,095), of the encoded key and the encoded value. The same on read and on
+/// write.
+pub const MAX_UNKNOWN_BYTES: usize = 1024;
 
 /// What an entry stands for.
 #[non_exhaustive]
@@ -97,8 +104,16 @@ impl IndexEntry {
     ///
     /// # Errors
     ///
-    /// [`FormatError::Limit`] if it nests deeper than format 0 allows.
+    /// [`FormatError::Limit`] if it nests deeper than format 0 allows or its unknown keys take
+    /// more than [`MAX_UNKNOWN_BYTES`].
     pub fn write_map(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
+        let kept = self
+            .unknown
+            .iter()
+            .map(|(key, item)| (*key, item.as_raw().as_bytes().len()));
+        if unknown_len(kept) > MAX_UNKNOWN_BYTES {
+            return Err(FormatError::Limit);
+        }
         encoder.map(|map| {
             for (key, item) in &self.unknown {
                 map.raw_entry(*key, item.as_raw());
@@ -153,6 +168,15 @@ impl IndexEntry {
     /// As above.
     pub fn read_map(item: Decoder<'_>) -> Result<Self, FormatError> {
         let mut map = item.map()?;
+        // The unknown keys that are kept (0 to 4,095) sort before every known key, so their
+        // cap is the first rule an entry can break (FS-93).
+        let kept = map
+            .iter()
+            .filter(|(key, _)| (0..=SAFE_TO_COPY_MAX).contains(key))
+            .map(|(key, value)| (key, value.raw().as_bytes().len()));
+        if unknown_len(kept) > MAX_UNKNOWN_BYTES {
+            return Err(FormatError::Limit);
+        }
         let path = IndexPath::try_new(map.required(-1)?.bytes()?)?;
         let kind = match map.required(-2)?.uint()? {
             1 => 1,
@@ -211,6 +235,19 @@ impl IndexEntry {
     }
 }
 
+/// The bytes the unknown keys `(key, value length)` take: each key as a CBOR unsigned integer
+/// (1 byte up to 23, 2 up to 255, 3 above) and its encoded value.
+fn unknown_len(entries: impl Iterator<Item = (i32, usize)>) -> usize {
+    entries.fold(0usize, |total, (key, value)| {
+        let head = match key {
+            0..=23 => 1,
+            24..=255 => 2,
+            _ => 3,
+        };
+        total.saturating_add(head).saturating_add(value)
+    })
+}
+
 /// The value of key `key`: required if `wanted`, and a `Schema` error if present when not.
 fn field<'a, T>(
     map: &mut MapReader<'a>,
@@ -253,7 +290,7 @@ mod tests {
     use super::*;
     use crate::blob::ObjectClass;
     use crate::table::ManifestRef;
-    use crate::table::test_support::{bstr, map, uint, with, without};
+    use crate::table::test_support::{array, bstr, map, uint, with, without};
 
     type Fields = Vec<(i64, Vec<u8>)>;
 
@@ -491,6 +528,80 @@ mod tests {
         }
         let entry = decode(&with(&dir_fields(), 5, bstr(b"SECRET"))).expect("reads");
         assert!(!format!("{entry:?}").contains("SECRET"));
+    }
+
+    /// An unknown key 1 with a byte string, so that the key and value take `total` bytes.
+    fn unknown_of(total: usize) -> (i64, Vec<u8>) {
+        let head = |n: usize| {
+            if n < 24 {
+                1
+            } else if n < 256 {
+                2
+            } else {
+                3
+            }
+        };
+        let n = (2..total)
+            .rev()
+            .find(|n| 1 + n + head(*n) == total)
+            .expect("a size");
+        (1, bstr(&vec![0xAB; n]))
+    }
+
+    #[test]
+    fn the_unknown_keys_of_an_entry_are_capped_at_the_exact_value() {
+        for fields in [file_fields(), dir_fields(), link_fields()] {
+            let (key, value) = unknown_of(MAX_UNKNOWN_BYTES);
+            let at = with(&fields, key, value);
+            let entry = decode(&at).expect("1,024 bytes of unknown keys are read");
+            assert_eq!(encoded(&entry), map(&at), "and written back as they came");
+            let (key, value) = unknown_of(MAX_UNKNOWN_BYTES + 1);
+            assert_eq!(
+                decode(&with(&fields, key, value)).map(|_| ()),
+                Err(FormatError::Limit),
+                "one byte more is Limit"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cap_counts_every_kept_key_and_its_whole_value() {
+        // Many small keys: 0 to 23 take 2 bytes each, 24 to 255 three, 256 up four.
+        let mut fields = file_fields();
+        let mut total = 0;
+        for key in [0i64, 23, 24, 255, 256, 4095] {
+            fields = with(&fields, key, uint(1));
+            total += if key < 24 {
+                2
+            } else if key < 256 {
+                3
+            } else {
+                4
+            };
+        }
+        assert!(total < MAX_UNKNOWN_BYTES);
+        assert!(decode(&fields).is_ok());
+        // A nested value counts whole.
+        let nested = array(&[bstr(&[1; 600]), bstr(&[2; 600])]);
+        assert_eq!(
+            decode(&with(&file_fields(), 7, nested)).map(|_| ()),
+            Err(FormatError::Limit)
+        );
+        // Keys that are dropped on rewrite (4,096 and above, negative GREASE) do not count.
+        let big = bstr(&[3; 5000]);
+        for key in [4096, 0x1a1a, -0x0a0a] {
+            let entry = decode(&with(&file_fields(), key, big.clone())).expect("reads");
+            assert_eq!(encoded(&entry), map(&file_fields()), "key {key} is dropped");
+        }
+    }
+
+    #[test]
+    fn the_cap_comes_before_the_path_in_key_order() {
+        // Unknown keys 0 to 4,095 sort before the known (negative) keys, so a path error does
+        // not hide a cap error (FS-93).
+        let (key, value) = unknown_of(MAX_UNKNOWN_BYTES + 1);
+        let both = with(&with(&file_fields(), -1, bstr(b"a//b")), key, value);
+        assert_eq!(decode(&both).map(|_| ()), Err(FormatError::Limit));
     }
 
     #[test]
