@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use crypthix_crypto::secure_mem::MemError;
+use crypthix_crypto::secure_mem::{MemError, ZstdFailure};
 
 /// A fault to inject.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,22 +69,22 @@ pub(crate) fn allocation() -> Result<(), MemError> {
 }
 
 /// The result of `ZSTD_compress2`, or the injected [`Fault::Compress`] error in its place.
-pub(crate) fn compress(result: Result<usize, usize>) -> Result<usize, usize> {
+pub(crate) fn compress(result: Result<usize, ZstdFailure>) -> Result<usize, ZstdFailure> {
     FAULT.with(|fault| match fault.get() {
         Some(Fault::Compress(code)) => {
             fault.set(None);
-            Err(code)
+            Err(ZstdFailure::Code(code))
         }
         _ => result,
     })
 }
 
 /// The result of `ZSTD_DCtx_reset`, or the injected [`Fault::Reset`] error in its place.
-pub(crate) fn reset(result: Result<usize, usize>) -> Result<usize, usize> {
+pub(crate) fn reset(result: Result<(), ZstdFailure>) -> Result<(), ZstdFailure> {
     FAULT.with(|fault| match fault.get() {
         Some(Fault::Reset(code)) => {
             fault.set(None);
-            Err(code)
+            Err(ZstdFailure::Code(code))
         }
         _ => result,
     })
@@ -109,14 +109,14 @@ mod tests {
     #[test]
     fn zstd_faults_replace_only_their_own_call() {
         let _guard = inject(Fault::Compress(7));
-        assert_eq!(reset(Ok(0)), Ok(0), "a compress fault leaves reset alone");
+        assert_eq!(reset(Ok(())), Ok(()), "a compress fault leaves reset alone");
         assert_eq!(allocation(), Ok(()));
-        assert_eq!(compress(Ok(5)), Err(7));
+        assert_eq!(compress(Ok(5)), Err(ZstdFailure::Code(7)));
         assert_eq!(compress(Ok(5)), Ok(5));
         let _guard = inject(Fault::Reset(9));
         assert_eq!(compress(Ok(5)), Ok(5));
-        assert_eq!(reset(Ok(0)), Err(9));
-        assert_eq!(reset(Ok(0)), Ok(0));
+        assert_eq!(reset(Ok(())), Err(ZstdFailure::Code(9)));
+        assert_eq!(reset(Ok(())), Ok(()));
     }
 
     #[test]

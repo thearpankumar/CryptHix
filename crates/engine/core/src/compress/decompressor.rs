@@ -2,9 +2,8 @@
 
 use std::fmt;
 
-use crypthix_crypto::secure_mem::SecretBuf;
+use crypthix_crypto::secure_mem::{SecretBuf, ZstdDParameter, ZstdDctx, ZstdFailure};
 use crypthix_types::format_error::FormatError;
-use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, ResetDirective};
 
 use crate::compress::CompressError;
 use crate::compress::frame_check;
@@ -17,7 +16,7 @@ use crate::limits::{MAX_PLAIN_LEN, WINDOW_LOG};
 /// The context is made at the first frame that gets past the `plain_len` cap, after the
 /// version check, so a reader that only meets raw chunks never calls into libzstd.
 pub struct Decompressor {
-    dctx: Option<DCtx<'static>>,
+    dctx: Option<ZstdDctx>,
 }
 
 impl Decompressor {
@@ -43,10 +42,11 @@ impl Decompressor {
     /// # Errors
     ///
     /// - [`ReadError::Format`] with `Decompress` as above.
-    /// - [`ReadError::Memory`] if protected memory cannot be allocated for the output.
+    /// - [`ReadError::Memory`] if protected memory cannot be allocated for the output or for
+    ///   zstd's own memory (its context, made at the first frame, and the buffers it may make for
+    ///   a stream); never reported as a zstd or format error.
     /// - [`ReadError::Zstd`] with [`CompressError::Version`] if the linked libzstd is not the
-    ///   version FS-53 pins; otherwise if zstd cannot make, set up or reset the context, or
-    ///   runs out of memory while decoding (it allocates its stream buffers on first use).
+    ///   version FS-53 pins; otherwise if zstd cannot set up or reset the context.
     pub fn decode(&mut self, frame: &[u8], plain_len: u64) -> Result<SecretBuf, ReadError> {
         if plain_len > MAX_PLAIN_LEN {
             return Err(FormatError::Decompress.into());
@@ -58,10 +58,10 @@ impl Decompressor {
         frame_check::frame_check(frame, plain_len)?;
         let len = usize::try_from(plain_len).map_err(|_| FormatError::Decompress)?;
         // A failed call leaves the context unusable until it is reset (zstd.h).
-        let reset = dctx.reset(ResetDirective::SessionOnly);
+        let reset = dctx.reset_session();
         #[cfg(test)]
         let reset = crate::fault::reset(reset);
-        reset.map_err(|code| ReadError::Zstd(CompressError::from_code(code)))?;
+        reset?;
         #[cfg(test)]
         crate::fault::allocation()?;
         let mut plain = SecretBuf::try_zeroed(len)?;
@@ -83,48 +83,46 @@ impl Default for Decompressor {
 
 /// A decompression context with the window capped at 1 MiB, made only once `linked` reports
 /// the libzstd version FS-53 pins: no other call into libzstd comes before that check.
-fn context(linked: impl FnOnce() -> u32) -> Result<DCtx<'static>, ReadError> {
+fn context(linked: impl FnOnce() -> u32) -> Result<ZstdDctx, ReadError> {
     CompressError::check_version(linked()).map_err(ReadError::Zstd)?;
-    let mut dctx = DCtx::try_create().ok_or(ReadError::Zstd(CompressError::Context))?;
-    dctx.set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
-        .map_err(|code| ReadError::Zstd(CompressError::from_code(code)))?;
+    let mut dctx = ZstdDctx::new()?;
+    dctx.set_parameter(ZstdDParameter::WindowLogMax(WINDOW_LOG))?;
     Ok(dctx)
 }
 
 /// Runs the streaming decoder until the frame ends, and returns how much it wrote.
-fn stream(dctx: &mut DCtx<'static>, frame: &[u8], out: &mut [u8]) -> Result<usize, ReadError> {
+fn stream(dctx: &mut ZstdDctx, frame: &[u8], out: &mut [u8]) -> Result<usize, ReadError> {
     let fail = ReadError::Format(FormatError::Decompress);
-    let mut output = OutBuffer::around(out);
-    let mut input = InBuffer::around(frame);
+    let (mut in_pos, mut out_pos) = (0, 0);
     loop {
-        let before = (input.pos(), output.pos());
+        let before = (in_pos, out_pos);
         let hint = dctx
-            .decompress_stream(&mut output, &mut input)
+            .decompress_stream(out, &mut out_pos, frame, &mut in_pos)
             .map_err(stream_error)?;
         if hint == 0 {
             break;
         }
         // No progress: the input ended inside the frame, or the output is full and the
         // frame has more to give.
-        if (input.pos(), output.pos()) == before {
+        if (in_pos, out_pos) == before {
             return Err(fail);
         }
     }
     // Defence in depth: frame_check found the frame to end exactly at `frame.len()`, and zstd
     // stops at the end of a frame, so this cannot fail today.
-    if input.pos() != frame.len() {
+    if in_pos != frame.len() {
         return Err(fail);
     }
-    Ok(output.pos())
+    Ok(out_pos)
 }
 
-/// What a failed `ZSTD_decompressStream` means: running out of memory is the reader's own
-/// trouble, so it must not look like tampering; anything else is the frame's fault.
-fn stream_error(code: usize) -> ReadError {
-    if CompressError::is_allocation_failure(code) {
-        ReadError::Zstd(CompressError::from_code(code))
-    } else {
-        FormatError::Decompress.into()
+/// What a failed `ZSTD_decompressStream` means: running out of protected memory is the reader's
+/// own trouble (`Memory`), so it must not look like tampering; any other code is the frame's
+/// fault.
+fn stream_error(failure: ZstdFailure) -> ReadError {
+    match failure {
+        ZstdFailure::Code(_) => FormatError::Decompress.into(),
+        other => other.into(),
     }
 }
 
@@ -300,14 +298,16 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "calls into libzstd")]
     fn running_out_of_memory_while_decoding_is_not_tampering() {
-        let allocation = 0usize.wrapping_sub(64);
-        assert!(matches!(
-            stream_error(allocation),
-            ReadError::Zstd(CompressError::Zstd(_))
-        ));
+        assert_eq!(
+            stream_error(ZstdFailure::Memory(MemError::MapFailed)),
+            ReadError::Memory(MemError::MapFailed)
+        );
         // ZSTD_error_corruption_detected and ZSTD_error_dstSize_tooSmall.
         for code in [0usize.wrapping_sub(20), 0usize.wrapping_sub(70)] {
-            assert_eq!(stream_error(code), FormatError::Decompress.into());
+            assert_eq!(
+                stream_error(ZstdFailure::Code(code)),
+                FormatError::Decompress.into()
+            );
         }
     }
 
@@ -570,5 +570,74 @@ mod tests {
         let mut out = vec![0u8; usize::try_from(plain_len).ok()?];
         let written = zstd_safe::decompress(&mut out[..], frame).ok()?;
         (written == out.len()).then_some(out)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn zstd_gets_its_working_memory_from_protected_memory_only() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let data = text(300_000);
+        let mut decompressor = Decompressor::new();
+        assert_eq!(
+            decode_with(&mut decompressor, &frame_of(&data, &[]), 300_000),
+            Ok(data)
+        );
+        assert_ne!(zstd_probe::live_blocks().len(), 0);
+        drop(decompressor);
+        assert_eq!(zstd_probe::live_blocks().len(), 0, "nothing leaks");
+    }
+
+    fn decode_with(
+        decompressor: &mut Decompressor,
+        frame: &[u8],
+        plain_len: u64,
+    ) -> Result<Vec<u8>, ReadError> {
+        decompressor
+            .decode(frame, plain_len)
+            .map(|plain| plain.to_vec())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn each_zstd_allocation_failing_in_turn_is_the_memory_error_and_leaks_nothing() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let data = text(300_000);
+        let frame = frame_of(&data, &[]);
+        let mut after = 0;
+        loop {
+            let guard = zstd_probe::fail_allocation(after);
+            let outcome = decode_with(&mut Decompressor::new(), &frame, 300_000);
+            let failed = zstd_probe::failures();
+            drop(guard);
+            assert_eq!(zstd_probe::live_blocks().len(), 0, "leak after {after}");
+            if failed == 0 {
+                assert_eq!(outcome, Ok(data));
+                break;
+            }
+            assert_eq!(
+                outcome,
+                Err(ReadError::Memory(MemError::MapFailed)),
+                "allocation {after}: never a zstd error or a format error"
+            );
+            after += 1;
+        }
+        assert!(after >= 1, "at least the context");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn a_decompressor_whose_context_failed_decodes_the_next_frame() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let data = text(300_000);
+        let frame = frame_of(&data, &[]);
+        let mut decompressor = Decompressor::new();
+        {
+            let _guard = zstd_probe::fail_allocation(0);
+            assert_eq!(
+                decode_with(&mut decompressor, &frame, 300_000),
+                Err(ReadError::Memory(MemError::MapFailed))
+            );
+        }
+        assert_eq!(decode_with(&mut decompressor, &frame, 300_000), Ok(data));
     }
 }

@@ -3,8 +3,9 @@
 use std::error::Error;
 use std::fmt;
 
-use zstd_safe::zstd_sys::ZSTD_ErrorCode;
+use crypthix_crypto::secure_mem::ZstdFailure;
 
+use crate::error::{ReadError, WriteError};
 use crate::limits::ZSTD_VERSION;
 
 /// zstd failed for a reason of its own, not because of the input's format.
@@ -12,7 +13,9 @@ use crate::limits::ZSTD_VERSION;
 #[must_use]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CompressError {
-    /// zstd could not allocate a context.
+    /// zstd could not make a context. Not returned since zstd's memory comes from protected
+    /// memory: a context that cannot be allocated is the `Memory` kind of
+    /// [`WriteError`] and [`ReadError`], never this.
     Context,
     /// zstd returned an error; its name from `ZSTD_getErrorName`.
     Zstd(&'static str),
@@ -28,11 +31,18 @@ impl CompressError {
         CompressError::Zstd(zstd_safe::get_error_name(code))
     }
 
-    /// Whether zstd's `code` is `ZSTD_error_memory_allocation`: zstd ran out of memory, which
-    /// says nothing about the input.
-    pub(crate) fn is_allocation_failure(code: usize) -> bool {
-        // zstd returns an error as the negated `ZSTD_ErrorCode`, as a `size_t`.
-        code == (ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize).wrapping_neg()
+    /// What a failed call into libzstd that was not a lack of memory means: its error name, or the
+    /// version that is linked. `Memory` is never this: it is the `Memory` kind of the callers'
+    /// errors (see the `From` impls below).
+    pub(crate) fn from_failure(failure: ZstdFailure) -> Self {
+        match failure {
+            ZstdFailure::Code(code) => Self::from_code(code),
+            ZstdFailure::Version(linked) => CompressError::Version(linked),
+            ZstdFailure::Position => CompressError::Zstd("a buffer position past its end"),
+            // Callers map it to their `Memory` kind first; if one did not, this is still the
+            // truth about it and not a verdict on the data.
+            ZstdFailure::Memory(_) | _ => CompressError::Context,
+        }
     }
 
     /// Checks that the `linked` libzstd version is the one FS-53 pins.
@@ -60,6 +70,26 @@ impl fmt::Display for CompressError {
 
 impl Error for CompressError {}
 
+/// Running out of protected memory is the `Memory` kind, never a zstd error (R-26).
+impl From<ZstdFailure> for WriteError {
+    fn from(failure: ZstdFailure) -> Self {
+        match failure {
+            ZstdFailure::Memory(error) => WriteError::Memory(error),
+            other => WriteError::Zstd(CompressError::from_failure(other)),
+        }
+    }
+}
+
+/// As for [`WriteError`]: running out of protected memory is `Memory`, not a verdict on the frame.
+impl From<ZstdFailure> for ReadError {
+    fn from(failure: ZstdFailure) -> Self {
+        match failure {
+            ZstdFailure::Memory(error) => ReadError::Memory(error),
+            other => ReadError::Zstd(CompressError::from_failure(other)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,14 +111,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_allocation_code_is_an_allocation_failure() {
-        // ZSTD_error_memory_allocation is 64 and pinned since zstd 1.3.1 (zstd_errors.h).
-        assert!(CompressError::is_allocation_failure(
-            0usize.wrapping_sub(64)
-        ));
-        for code in [0, 64, 0usize.wrapping_sub(20), 0usize.wrapping_sub(70)] {
-            assert!(!CompressError::is_allocation_failure(code), "{code}");
-        }
+    fn a_lack_of_memory_is_the_memory_kind_and_nothing_else_is() {
+        use crypthix_crypto::secure_mem::MemError;
+        let memory = ZstdFailure::Memory(MemError::MapFailed);
+        assert_eq!(
+            WriteError::from(memory),
+            WriteError::Memory(MemError::MapFailed)
+        );
+        assert_eq!(
+            ReadError::from(memory),
+            ReadError::Memory(MemError::MapFailed)
+        );
+        let code = 0usize.wrapping_sub(70);
+        assert_eq!(
+            WriteError::from(ZstdFailure::Code(code)),
+            WriteError::Zstd(CompressError::from_code(code))
+        );
+        assert_eq!(
+            ReadError::from(ZstdFailure::Version(10_508)),
+            ReadError::Zstd(CompressError::Version(10_508))
+        );
     }
 
     #[test]

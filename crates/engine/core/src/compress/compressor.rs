@@ -2,9 +2,8 @@
 
 use std::fmt;
 
-use crypthix_crypto::secure_mem::SecretBuf;
+use crypthix_crypto::secure_mem::{SecretBuf, ZstdCParameter, ZstdCctx};
 use crypthix_types::format_error::FormatError;
-use zstd_safe::{CCtx, CParameter};
 
 use crate::blob::ObjectClass;
 use crate::compress::{self, CompressError};
@@ -20,7 +19,7 @@ use crate::limits::{MAX_CHUNK, WINDOW_LOG, ZSTD_LEVEL};
 /// ([`keep_compressed`](compress::keep_compressed)); otherwise, and always for the secret
 /// class, the chunk is stored raw.
 pub struct Compressor {
-    cctx: CCtx<'static>,
+    cctx: ZstdCctx,
     /// Large enough for the frame of a maximum chunk. The part zstd is given, the bound of the
     /// chunk, is wiped after each use.
     scratch: SecretBuf,
@@ -33,21 +32,24 @@ impl Compressor {
     ///
     /// - [`WriteError::Zstd`] with [`CompressError::Version`] if the linked libzstd is not
     ///   the version FS-53 pins, as its output could then differ from the test vectors.
-    /// - [`WriteError::Zstd`] if zstd cannot make the context or refuses a parameter.
-    /// - [`WriteError::Memory`] if protected memory cannot be allocated for the scratch buffer.
+    /// - [`WriteError::Zstd`] if zstd refuses a parameter.
+    /// - [`WriteError::Memory`] if protected memory cannot be allocated for zstd's context or the
+    ///   scratch buffer.
     pub fn new() -> Result<Self, WriteError> {
         CompressError::check_version(zstd_safe::version_number())?;
-        let mut cctx = CCtx::try_create().ok_or(CompressError::Context)?;
+        // Every parameter the zstd-safe constructor set: the context is built by the same libzstd
+        // code (`ZSTD_createCCtx` is `ZSTD_createCCtx_advanced` with no allocator), so these are
+        // all that differs from libzstd's defaults, the stored compression level included.
+        let mut cctx = ZstdCctx::new()?;
         let parameters = [
-            CParameter::CompressionLevel(ZSTD_LEVEL),
-            CParameter::ContentSizeFlag(true),
-            CParameter::ChecksumFlag(false),
-            CParameter::DictIdFlag(false),
-            CParameter::WindowLog(WINDOW_LOG),
+            ZstdCParameter::CompressionLevel(ZSTD_LEVEL),
+            ZstdCParameter::ContentSizeFlag(true),
+            ZstdCParameter::ChecksumFlag(false),
+            ZstdCParameter::DictIdFlag(false),
+            ZstdCParameter::WindowLog(WINDOW_LOG),
         ];
         for parameter in parameters {
-            cctx.set_parameter(parameter)
-                .map_err(CompressError::from_code)?;
+            cctx.set_parameter(parameter)?;
         }
         #[cfg(test)]
         crate::fault::allocation()?;
@@ -62,7 +64,8 @@ impl Compressor {
     ///
     /// - [`WriteError::Format`] with `Limit` if `chunk` is longer than 1 MiB.
     /// - [`WriteError::Zstd`] if zstd fails. The chunk is then not stored raw instead.
-    /// - [`WriteError::Memory`] if protected memory cannot be allocated for the inner plaintext.
+    /// - [`WriteError::Memory`] if protected memory cannot be allocated for the inner plaintext or
+    ///   for zstd's workspace (a failed allocation is never reported as a zstd or format error).
     pub fn encode_chunk(
         &mut self,
         chunk: &[u8],
@@ -97,7 +100,7 @@ impl Compressor {
                 Some(_) => inner::encode_inner(Comp::Raw, chunk),
                 None => Err(CompressError::Zstd("frame longer than its buffer").into()),
             },
-            Err(code) => Err(CompressError::from_code(code).into()),
+            Err(failure) => Err(failure.into()),
         };
         // libzstd writes past the length it returns: its bit streams flush whole words, 3 to 7
         // bytes past the frame, and the tests below see up to 53 for some chunks. It never
@@ -118,6 +121,7 @@ impl fmt::Debug for Compressor {
 #[cfg(test)]
 mod tests {
     use crypthix_crypto::secure_mem::MemError;
+    use zstd_safe::{CCtx, CParameter};
 
     use super::*;
     use crate::compress::frame_check;
@@ -403,6 +407,71 @@ mod tests {
                 "the inner plaintext"
             );
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn zstd_gets_its_working_memory_from_protected_memory_only() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let mut compressor = Compressor::new().expect("context");
+        compressor
+            .encode_chunk(&text(100_000), ObjectClass::Ordinary)
+            .expect("encodes");
+        // The context and its workspace, both made by the protected allocator (R-26).
+        assert!(zstd_probe::live_blocks().len() >= 2);
+        drop(compressor);
+        assert_eq!(zstd_probe::live_blocks().len(), 0, "nothing leaks");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn each_zstd_allocation_failing_in_turn_is_the_memory_error_and_leaks_nothing() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let chunk = text(70_000);
+        let mut after = 0;
+        loop {
+            let guard = zstd_probe::fail_allocation(after);
+            let outcome = Compressor::new()
+                .and_then(|mut compressor| compressor.encode_chunk(&chunk, ObjectClass::Ordinary));
+            let failed = zstd_probe::failures();
+            drop(guard);
+            assert_eq!(zstd_probe::live_blocks().len(), 0, "leak after {after}");
+            if failed == 0 {
+                assert!(outcome.is_ok());
+                break;
+            }
+            assert_eq!(
+                outcome.map(|_| ()),
+                Err(WriteError::Memory(MemError::MapFailed)),
+                "allocation {after}: never a zstd error, a format error or a raw chunk"
+            );
+            after += 1;
+        }
+        assert!(after >= 2, "the context and its workspace: {after}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn a_compressor_whose_workspace_failed_works_on_the_next_chunk() {
+        use crypthix_crypto::secure_mem::zstd_probe;
+        let mut compressor = Compressor::new().expect("context");
+        let chunk = text(70_000);
+        {
+            let _guard = zstd_probe::fail_allocation(0);
+            assert_eq!(
+                compressor
+                    .encode_chunk(&chunk, ObjectClass::Ordinary)
+                    .map(|_| ()),
+                Err(WriteError::Memory(MemError::MapFailed))
+            );
+        }
+        let inner = compressor
+            .encode_chunk(&chunk, ObjectClass::Ordinary)
+            .expect("the next call works");
+        assert_eq!(
+            inner::decode_inner(&inner).map(|view| view.comp()),
+            Ok(Comp::Zstd)
+        );
     }
 
     #[test]
