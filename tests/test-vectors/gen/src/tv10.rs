@@ -1022,23 +1022,23 @@ fn kt_entry_fields_n(n: u8) -> Fields {
 
 /// A key-table node that was sealed: its blob ID, the sealed bytes and what a parent says of it.
 #[derive(Clone)]
-struct Sealed {
-    id: [u8; 32],
-    bytes: Vec<u8>,
-    first_key: Vec<u8>,
-    count: u64,
+pub(crate) struct Sealed {
+    pub(crate) id: [u8; 32],
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) first_key: Vec<u8>,
+    pub(crate) count: u64,
 }
 
 impl Sealed {
-    fn hash(&self) -> [u8; 32] {
+    pub(crate) fn hash(&self) -> [u8; 32] {
         cx::h(labels::full("hash", "blob"), &self.bytes)
     }
 
-    fn child(&self) -> Vec<u8> {
+    pub(crate) fn child(&self) -> Vec<u8> {
         self.child_with(&self.first_key, self.count)
     }
 
-    fn child_with(&self, first_key: &[u8], count: u64) -> Vec<u8> {
+    pub(crate) fn child_with(&self, first_key: &[u8], count: u64) -> Vec<u8> {
         map(&[
             (-1, bstr(first_key)),
             (-2, self.reference(Some(2))),
@@ -1046,7 +1046,7 @@ impl Sealed {
         ])
     }
 
-    fn reference(&self, epoch: Option<u64>) -> Vec<u8> {
+    pub(crate) fn reference(&self, epoch: Option<u64>) -> Vec<u8> {
         let mut fields: Fields = vec![(-1, bstr(&self.id)), (-2, bstr(&self.hash()))];
         if let Some(epoch) = epoch {
             fields.push((-3, uint(epoch)));
@@ -1055,16 +1055,21 @@ impl Sealed {
     }
 }
 
-struct Forest {
-    kek: [u8; 32],
-    vault: [u8; 16],
+pub(crate) struct Forest {
+    pub(crate) kek: [u8; 32],
+    pub(crate) vault: [u8; 16],
     stream: Stream,
     blobs: Vec<Sealed>,
 }
 
 impl Forest {
     fn new(seed: &[u8; 32]) -> Self {
-        let mut stream = Stream::new(seed, "tree-read");
+        Self::labelled(seed, "tree-read")
+    }
+
+    /// A forest whose keys and blob IDs come from the stream `label` of `seed`.
+    pub(crate) fn labelled(seed: &[u8; 32], label: &str) -> Self {
+        let mut stream = Stream::new(seed, label);
         Self {
             kek: stream.bytes(),
             vault: stream.bytes(),
@@ -1074,7 +1079,7 @@ impl Forest {
     }
 
     /// Seals `cbor` as a node of `kind` under `epoch` and keeps it.
-    fn seal_as(
+    pub(crate) fn seal_as(
         &mut self,
         cbor: &[u8],
         kind: u8,

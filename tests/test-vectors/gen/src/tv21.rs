@@ -1,12 +1,23 @@
-//! TV-21: the path rules of FS-71. The index tree and the entries of FS-72 and FS-73 are later
-//! groups of this file (the `IndexTree` and entry groups of the encrypt pipeline's fourth part).
+//! TV-21: the path index (format spec 12, FS-70 to FS-73).
 //!
-//! Paths are byte strings. A short path is `path` in hex; a long one is `pathPattern` repeated to
-//! `pathLength` bytes. The expected result comes from reading FS-71 once more here, as a rule per
-//! component, never from `crypthix-core`.
+//! Five groups. `Path` holds the path rules of FS-71: a short path is `path` in hex, a long one
+//! is `pathPattern` repeated to `pathLength` bytes, and the expected result comes from reading
+//! FS-71 once more here, as a rule per component, never from `crypthix-core`. `EntryParse` is
+//! the leaf entry of FS-73 (`cbor`, with the `kind`, `path` and `target` it must read as).
+//! `NodeParse` is one index node on its own (the `kind` is `index`). `IndexTree` is a tree of
+//! sealed index nodes read from the root reference down, by lookup (`get`), listing of a
+//! directory's children (`children`), walk of everything below a directory (`walk`) or
+//! iteration of all (`iterate`); the sealing, the CBOR and the expected listings are this
+//! crate's own, with the model of a sorted map for the listings. `ManifestCheck` is the check
+//! of a file entry against its opened manifest (FS-65, FS-73).
 
 use crate::test_case::{Input, TestCase};
+use crate::tv21_index::{entry_tests, index_notes, manifest_tests, node_tests, tree_tests};
 use crate::vector_set::VectorSet;
+
+fn seed() -> [u8; 32] {
+    *blake3::hash(b"crypthix-vector-gen TV-21").as_bytes()
+}
 
 fn case(comment: &'static str, flags: &[&'static str], path: &[u8], ok: bool) -> TestCase {
     let expect = if ok { "Ok" } else { "Path" };
@@ -105,67 +116,76 @@ fn tests() -> Vec<TestCase> {
 #[allow(clippy::too_many_lines, reason = "one table of notes")]
 fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
     vec![
-        ("Normal", &["FS-71", "M-39"], "a path that keeps every rule"),
+        ("Normal", &["FS-71", "M-37"], "a path that keeps every rule"),
         (
             "ComponentLimit",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "a component of at most 255 bytes",
         ),
         (
             "BytesNotCharacters",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "limits count bytes, not characters",
         ),
         (
             "EveryByte",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "no byte but NUL and the slash is refused: no normalisation or character filter is applied",
         ),
         (
             "TotalLimit",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "a path of at most 4,096 bytes",
         ),
         (
             "EmptyComponent",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "no empty component, which covers the empty path, a leading slash and a doubled slash",
         ),
         (
             "Absolute",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "paths are relative to the vault root",
         ),
-        ("TrailingSlash", &["FS-71", "T-59"], "no trailing slash"),
-        ("DotComponent", &["FS-71", "T-59"], "no `.` component"),
-        ("DotDotComponent", &["FS-71", "T-59"], "no `..` component"),
+        ("TrailingSlash", &["FS-71", "T-83"], "no trailing slash"),
+        ("DotComponent", &["FS-71", "T-83"], "no `.` component"),
+        ("DotDotComponent", &["FS-71", "T-83"], "no `..` component"),
         (
             "NotDots",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "names that only look like dot components are valid",
         ),
-        ("Nul", &["FS-71", "T-59"], "no NUL byte anywhere"),
+        ("Nul", &["FS-71", "T-83"], "no NUL byte anywhere"),
         (
             "OrdinaryBytes",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "every other byte is allowed: a path is bytes, never text",
         ),
         (
             "NoNormalisation",
-            &["FS-71", "T-59"],
+            &["FS-71", "T-83"],
             "no Unicode normalisation: two byte strings are two paths",
         ),
     ]
 }
 
 pub(crate) fn set() -> VectorSet {
+    let seed = seed();
+    let mut notes = notes();
+    notes.extend(index_notes());
     VectorSet {
         file: "tv-21-path-index.json",
         set: "TV-21",
         structure: "path-index",
-        seed: None,
+        seed: Some(seed),
         extra: Vec::new(),
-        notes: notes(),
-        groups: vec![("Path", tests())],
+        notes,
+        groups: vec![
+            ("Path", tests()),
+            ("EntryParse", entry_tests()),
+            ("NodeParse", node_tests()),
+            ("IndexTree", tree_tests(&seed)),
+            ("ManifestCheck", manifest_tests()),
+        ],
     }
 }

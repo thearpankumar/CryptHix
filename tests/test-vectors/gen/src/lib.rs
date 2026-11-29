@@ -29,6 +29,7 @@ mod tv12;
 mod tv13;
 mod tv17;
 mod tv21;
+mod tv21_index;
 mod vector_set;
 mod zstd_frame;
 

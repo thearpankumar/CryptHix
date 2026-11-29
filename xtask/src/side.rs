@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 21] = [
+const FUZZ_TARGETS: [FuzzTarget; 23] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -118,6 +118,18 @@ const FUZZ_TARGETS: [FuzzTarget; 21] = [
         dictionary: None,
         // A path is valid up to 4,096 bytes (FS-71); the fuzzer must be able to make 4,097.
         max_len: 5 * 1024,
+    },
+    FuzzTarget {
+        name: "index_entry",
+        dictionary: None,
+        // An entry with a path of 4,096 bytes (FS-71) and a symlink target of 4,097 bytes (FS-73)
+        // is a little over 8 KiB.
+        max_len: 9 * 1024,
+    },
+    FuzzTarget {
+        name: "index_read",
+        dictionary: None,
+        max_len: 256,
     },
     FuzzTarget {
         name: "table_structure",

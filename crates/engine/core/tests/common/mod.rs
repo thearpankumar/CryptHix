@@ -146,3 +146,15 @@ pub(crate) fn input_ints(test: &Value, key: &str) -> Vec<u64> {
         .map(|value| value.as_u64().expect("an integer"))
         .collect()
 }
+
+/// Whether a generated test has an expected output named `key`.
+pub(crate) fn has_output(test: &Value, key: &str) -> bool {
+    test.get(key).is_some()
+}
+
+/// An expected text output of a generated test.
+pub(crate) fn text_output<'a>(test: &'a Value, key: &str) -> &'a str {
+    test[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("text output {key}"))
+}

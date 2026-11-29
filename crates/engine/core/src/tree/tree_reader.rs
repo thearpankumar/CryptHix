@@ -104,10 +104,10 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
                     return Ok(found.ok().map(|index| entries.swap_remove(index)));
                 }
                 Body::Inner(children) => {
+                    // A key below the first child's first key goes to the first child too: the
+                    // miss is shown by reading it, never assumed from the parent's claim.
                     let after = children.partition_point(|child| child.first_key.as_slice() <= key);
-                    let Some(index) = after.checked_sub(1) else {
-                        return Ok(None);
-                    };
+                    let index = after.saturating_sub(1);
                     let child = &children[index];
                     let next_hi = children
                         .get(index + 1)
@@ -771,6 +771,29 @@ mod tests {
         assert_eq!(walk.next(), Some(Ok(item(0))), "a seek can go back");
         walk.seek(&key_bytes(1000));
         assert_eq!(walk.next(), None);
+    }
+
+    #[test]
+    fn a_miss_below_the_first_key_is_proven_by_reading_the_first_child() {
+        let keys = ring();
+        let store = Store::default();
+        let left = leaf(&store, &[1, 2]);
+        let right = leaf(&store, &[10, 11]);
+        // The root says its first child starts at 5, but that child holds 1 and 2.
+        let lying = root_of(&store, 1, &[(key_bytes(5), left.1, 2), right.clone()]);
+        let mut tree = reader(&store, lying, &keys).expect("opens");
+        assert_eq!(
+            tree.get(&key_bytes(0)),
+            Err(MERKLE),
+            "a miss is not assumed"
+        );
+        assert_eq!(tree.get(&key_bytes(1)), Err(MERKLE));
+        // An honest root: the same lookup reads the first leaf and finds nothing.
+        let honest = root_of(&store, 1, &[left.clone(), right]);
+        let mut tree = reader(&store, honest, &keys).expect("opens");
+        store.fetches.set(0);
+        assert_eq!(tree.get(&key_bytes(0)), Ok(None));
+        assert_eq!(store.fetches.get(), 2);
     }
 
     #[test]

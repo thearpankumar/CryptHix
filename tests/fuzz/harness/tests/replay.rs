@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 20] = [
+const MIN_SEEDS: [(&str, usize); 22] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -46,9 +46,14 @@ const MIN_SEEDS: [(&str, usize); 20] = [
     ("shard_open", 54),
     ("manifest_open", 75),
     ("index_path", 37),
-    // TV-10: the structures of 10.5, the nodes of a tree and eight edits of a sealed tree.
+    // TV-21: the leaf entries, and ten edits of a sealed index tree read by lookup, listing and
+    // walk.
+    ("index_entry", 88),
+    ("index_read", 10),
+    // TV-10: the structures of 10.5, the nodes of a tree (and TV-21's index nodes) and eight
+    // edits of a sealed tree.
     ("table_structure", 162),
-    ("tree_node", 34),
+    ("tree_node", 64),
     ("tree_read", 8),
     // Eight edits of a pack table and a location tree: references, records and shards.
     ("table_load", 8),
@@ -422,4 +427,40 @@ fn index_path_at_its_limits() {
     ] {
         target("index_path")(path);
     }
+}
+
+#[test]
+fn index_entry_on_inputs_that_open() {
+    use crypthix_core::blob::ObjectClass;
+    use crypthix_core::index::{FileEntry, IndexEntry, IndexPath};
+    use crypthix_core::table::ManifestRef;
+    use crypthix_crypto::hash::Hash32;
+    use crypthix_types::cbor::{Document, Encoder, Limits};
+    use crypthix_types::id::{BlobId, DekId, ObjectId};
+
+    fn accepts_entry(bytes: &[u8]) -> bool {
+        target("index_entry")(bytes);
+        Document::parse(bytes, &Limits::FORMAT_0)
+            .and_then(|document| IndexEntry::read_map(document.root()))
+            .is_ok()
+    }
+
+    let manifest = ManifestRef::new(
+        BlobId::try_from_bytes([4; 32]).expect("non-zero"),
+        Hash32::try_from_bytes([5; 32]).expect("non-zero"),
+        DekId::try_from_bytes([6; 16]).expect("non-zero"),
+    );
+    let file = FileEntry::new(
+        ObjectId::try_from_bytes([3; 16]).expect("non-zero"),
+        2,
+        manifest,
+        ObjectClass::Ordinary,
+    )
+    .expect("valid");
+    let entry = IndexEntry::file(IndexPath::try_new(b"docs/a.txt").expect("valid"), file);
+    let mut encoder = Encoder::new();
+    entry.write_map(&mut encoder).expect("writes");
+    let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
+    // Every bit of an entry: most flips break a rule, some give another valid entry.
+    base_and_flips("index entry", &bytes, 0..bytes.len() * 8, accepts_entry);
 }

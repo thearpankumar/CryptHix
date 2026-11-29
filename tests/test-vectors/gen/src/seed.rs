@@ -39,6 +39,11 @@ pub enum SeedTarget {
     Manifest,
     /// The `index_path` target's input: a path.
     Path,
+    /// The `index_entry` target's input: the CBOR of a leaf entry.
+    IndexEntry,
+    /// The `index_read` target's input: a mode byte, a two-byte pick and edits of four bytes
+    /// (blob, two bytes of position, value to xor).
+    IndexRead,
     /// The `table_structure` target's input: a selector byte, then the CBOR of the structure.
     TableStructure,
     /// The `tree_node` target's input: a kind byte, a level byte, then the CBOR of the node.
@@ -75,6 +80,8 @@ impl SeedTarget {
             SeedTarget::TableLoad => &["table_load"],
             SeedTarget::Manifest => &["manifest_open"],
             SeedTarget::Path => &["index_path"],
+            SeedTarget::IndexEntry => &["index_entry"],
+            SeedTarget::IndexRead => &["index_read"],
         }
     }
 }
@@ -229,6 +236,13 @@ fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Opti
             _ => None,
         })
     };
+    if named("structure") == Some("index-entry") {
+        return Some(Seed {
+            target: SeedTarget::IndexEntry,
+            name: format!("{prefix}-{:04}-entry", index + 1),
+            bytes: cbor.to_vec(),
+        });
+    }
     if let Some(structure) = named("structure") {
         let selector = [
             "blob-ref",
@@ -246,7 +260,7 @@ fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Opti
             bytes: [&[u8::try_from(selector).ok()?][..], cbor].concat(),
         });
     }
-    let kind = ["key-table", "location", "pack-table"]
+    let kind = ["key-table", "location", "pack-table", "index"]
         .iter()
         .position(|name| Some(*name) == named("kind"))?;
     let level = u8::try_from(int_input(test, "level")?).ok()?;
@@ -282,6 +296,68 @@ const TABLE_LOADS: [(&str, &[u8]); 8] = [
     ("shard-bytes", &[3, 1, 0x00, 0x90, 1]),
 ];
 
+/// The `index_read` seeds: a mode, a pick and edits of a blob byte.
+const INDEX_READS: [(&str, &[u8]); 10] = [
+    ("walk", &[0, 0, 0]),
+    ("get-first", &[1, 0, 0]),
+    ("get-missing", &[1, 0x10, 0x00]),
+    ("children-root", &[2, 0, 0]),
+    ("children-a", &[2, 0, 1]),
+    ("walk-a", &[3, 0, 1]),
+    ("walk-edit-root", &[0, 0, 0, 2, 0, 30, 1]),
+    ("walk-edit-leaf", &[0, 0, 0, 0, 0x01, 0x00, 0x80]),
+    ("get-edit-leaf", &[1, 0, 5, 0, 0, 40, 4]),
+    ("children-edit-twice", &[2, 0, 0, 1, 0, 9, 1, 1, 0, 9, 1]),
+];
+
+/// The seeds that no vector gives: edits of sealed trees, configs, signed messages and ID texts.
+fn fixed_seeds() -> Vec<Seed> {
+    let mut out = Vec::new();
+    for (name, bytes) in TREE_READS {
+        out.push(Seed {
+            target: SeedTarget::TreeRead,
+            name: format!("tv-10-tree-{name}"),
+            bytes: bytes.to_vec(),
+        });
+    }
+    for (name, bytes) in INDEX_READS {
+        out.push(Seed {
+            target: SeedTarget::IndexRead,
+            name: format!("tv-21-read-{name}"),
+            bytes: bytes.to_vec(),
+        });
+    }
+    for (name, bytes) in TABLE_LOADS {
+        out.push(Seed {
+            target: SeedTarget::TableLoad,
+            name: format!("tv-10-load-{name}"),
+            bytes: bytes.to_vec(),
+        });
+    }
+    for (name, text) in CONFIGS {
+        out.push(Seed {
+            target: SeedTarget::Config,
+            name: format!("config-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    for (name, hex) in SIGNED {
+        out.push(Seed {
+            target: SeedTarget::Signed,
+            name: format!("signed-{name}"),
+            bytes: crate::pre::h(hex),
+        });
+    }
+    for (name, text) in ID_TEXTS {
+        out.push(Seed {
+            target: SeedTarget::IdText,
+            name: format!("id-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    out
+}
+
 /// Every vector input that a fuzz target can start from, plus a few configs, ID texts and
 /// signed messages.
 #[must_use]
@@ -306,7 +382,7 @@ pub fn seeds() -> Vec<Seed> {
                             });
                         }
                         // The structures and nodes of TV-10 also seed their own targets.
-                        if set.set == "TV-10" {
+                        if set.set == "TV-10" || set.set == "TV-21" {
                             out.extend(table_seeds(prefix, index, test, bytes));
                         }
                         // The CBOR targets take at most 4,096 bytes; an 8 KiB header is for
@@ -356,41 +432,7 @@ pub fn seeds() -> Vec<Seed> {
             }
         }
     }
-    for (name, bytes) in TREE_READS {
-        out.push(Seed {
-            target: SeedTarget::TreeRead,
-            name: format!("tv-10-tree-{name}"),
-            bytes: bytes.to_vec(),
-        });
-    }
-    for (name, bytes) in TABLE_LOADS {
-        out.push(Seed {
-            target: SeedTarget::TableLoad,
-            name: format!("tv-10-load-{name}"),
-            bytes: bytes.to_vec(),
-        });
-    }
-    for (name, text) in CONFIGS {
-        out.push(Seed {
-            target: SeedTarget::Config,
-            name: format!("config-{name}"),
-            bytes: text.as_bytes().to_vec(),
-        });
-    }
-    for (name, hex) in SIGNED {
-        out.push(Seed {
-            target: SeedTarget::Signed,
-            name: format!("signed-{name}"),
-            bytes: crate::pre::h(hex),
-        });
-    }
-    for (name, text) in ID_TEXTS {
-        out.push(Seed {
-            target: SeedTarget::IdText,
-            name: format!("id-{name}"),
-            bytes: text.as_bytes().to_vec(),
-        });
-    }
+    out.extend(fixed_seeds());
     out
 }
 

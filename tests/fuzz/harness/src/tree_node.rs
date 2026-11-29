@@ -15,7 +15,8 @@ use crate::oracle::{OracleLimits, accepts};
 /// The most entries below a node of level 0: the format's fan-out.
 const FANOUT: u64 = 4096;
 
-/// Reads `data` as a node: its first byte picks the kind (key table, location, pack table), its
+/// Reads `data` as a node: its first byte picks the kind (key table, location, pack table, path
+/// index), its
 /// second the level, modulo 17, and the rest is the node's CBOR. A node that reads is also made
 /// the root of a tree, with the right count and with one more.
 ///
@@ -29,10 +30,11 @@ pub fn tree_node(data: &[u8]) {
         return;
     };
     let level = level % 17;
-    match kind % 3 {
+    match kind % 4 {
         0 => run::<crypthix_core::table::KeyEntry, BlobRef>(rest, level),
         1 => run::<LocationEntry, LocatedRef>(rest, level),
-        _ => run::<PackRecord, LocatedRef>(rest, level),
+        2 => run::<PackRecord, LocatedRef>(rest, level),
+        _ => run::<crypthix_core::index::IndexEntry, BlobRef>(rest, level),
     }
 }
 

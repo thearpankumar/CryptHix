@@ -138,6 +138,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "index_entry"
+path = "fuzz_targets/index_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_read"
+path = "fuzz_targets/index_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "table_structure"
 path = "fuzz_targets/table_structure.rs"
 test = false
