@@ -1008,7 +1008,7 @@ The vision names compliance teams as users ([vision 3](project-vision.md#3-who-i
 **Identity and injection**
 
 - [pidfd and PID reuse (LWN)](https://lwn.net/Articles/789316/) · [PR_SET_NAME](https://man7.org/linux/man-pages/man2/pr_set_name.2const.html) · [PR_SET_CHILD_SUBREAPER](https://man7.org/linux/man-pages/man2/pr_set_child_subreaper.2const.html) · [Yama](https://docs.kernel.org/admin-guide/LSM/Yama.html)
-- [Infostealers bypass Chrome App-Bound Encryption (SpyCloud)](https://spycloud.com/blog/infostealers-bypass-new-chrome-security-feature) · [VoidStealer (Kaspersky)](https://www.kaspersky.co.za/blog/chrome-application-bound-encryption-bypass-voidstealer/36097/)
+- [Infostealers bypass Chrome App-Bound Encryption (SpyCloud)](https://spycloud.com/blog/infostealers-bypass-new-chrome-security-feature) · [VoidStealer (Gen Digital)](https://www.gendigital.com/blog/insights/research/voidstealer-abe-bypass)
 
 **AI agents and supply chain**
 
