@@ -7,18 +7,19 @@
 //! the settings that do it behind Cargo's back, but neither looks at what a build actually did.
 //! This check does: it asks `cargo check` for `crypthix-core`'s build, takes `zstd-sys`'s
 //! `build-script-executed` message, and reads both what Cargo reports it will pass to rustc and
-//! the build script's own `output` file next to its `OUT_DIR`. Each must link only
+//! the build script's own output, `run/stdout` next to its `OUT_DIR`. Each must link only
 //! `static=zstd` and search only inside that `OUT_DIR`, where the build script put the library
-//! it compiled with `cc`. A system library through pkg-config adds a `/usr` (or `/opt`, Homebrew,
+//! it compiled with `cc`, or, with MSVC, in the ATL/MFC folder `cc` adds, if that holds no zstd
+//! library. A system library through pkg-config adds a `/usr` (or `/opt`, Homebrew,
 //! vcpkg) search path and a dynamic `zstd`; a `links` override skips the build script, so there
-//! is no `output` file. Either fails.
+//! is no such file. Either fails.
 //!
 //! `cargo check` runs build scripts, and reuses the run of an earlier `cargo build` or `cargo
 //! test` with the same profile, so after a test run the check costs a second.
 
 use std::fs;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use cargo_metadata::Message;
@@ -97,8 +98,8 @@ pub(crate) fn check(args: &[String]) -> Result<(), String> {
             )
             .collect();
         problems.extend(link_problems("cargo", &reported, out_dir));
-        // The build script writes `output` beside its OUT_DIR; a links override runs none.
-        let output = out_dir.with_file_name("output");
+        // Cargo writes the build script's output beside its OUT_DIR; a links override runs none.
+        let output = build_script_output(out_dir);
         match fs::read_to_string(&output) {
             Ok(text) => {
                 let source = output.display().to_string();
@@ -129,6 +130,24 @@ pub(crate) fn check(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Where Cargo, from 1.100, keeps the output of the build script that filled `out_dir`:
+/// `run/stdout` beside it. The layout is internal to Cargo; if it moves, the check fails.
+fn build_script_output(out_dir: &Path) -> PathBuf {
+    out_dir.with_file_name("run").join("stdout")
+}
+
+/// Whether `path` is Visual Studio's ATL/MFC library folder, which the `cc` crate adds to the
+/// search path of every MSVC build (`atlmfc/lib`, or an architecture folder in it), and holds no
+/// zstd library that could be linked in place of the vendored one. A folder that cannot be
+/// checked does not count.
+fn is_harmless_atl_mfc(path: &Path) -> bool {
+    let folder = Path::new("atlmfc/lib");
+    (path.ends_with(folder) || path.parent().is_some_and(|parent| parent.ends_with(folder)))
+        && ["zstd.lib", "libzstd.a"]
+            .iter()
+            .all(|library| matches!(path.join(library).try_exists(), Ok(false)))
+}
+
 /// The link directives in a build script's output: lines `cargo:KEY=VALUE` or `cargo::KEY=VALUE`.
 /// Other lines (the `cc` crate's own logging) are ignored.
 fn directives(output: &str) -> Vec<Directive> {
@@ -151,8 +170,8 @@ fn directives(output: &str) -> Vec<Directive> {
 }
 
 /// What is wrong with a set of link directives: a library other than `static=zstd`, no
-/// `static=zstd` at all, a search path outside `out_dir` (or none inside it), or any linker
-/// argument or flag.
+/// `static=zstd` at all, a search path outside `out_dir` other than a harmless ATL/MFC folder
+/// (or none inside `out_dir`), or any linker argument or flag.
 fn link_problems(source: &str, directives: &[Directive], out_dir: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let mut static_zstd = false;
@@ -171,7 +190,7 @@ fn link_problems(source: &str, directives: &[Directive], out_dir: &Path) -> Vec<
                 };
                 if Path::new(path).starts_with(out_dir) {
                     searches_out_dir = true;
-                } else {
+                } else if !is_harmless_atl_mfc(Path::new(path)) {
                     problems.push(format!(
                         "{source} searches {path} for libraries, outside zstd-sys's OUT_DIR {}",
                         out_dir.display()
@@ -199,7 +218,7 @@ fn link_problems(source: &str, directives: &[Directive], out_dir: &Path) -> Vec<
 mod tests {
     use super::*;
 
-    const OUT_DIR: &str = "/repo/target/debug/build/zstd-sys-0123/out";
+    const OUT_DIR: &str = "/repo/target/debug/build/zstd-sys/0123/out";
 
     /// The output of a real `zstd-sys` 2.1.2 build, shortened.
     fn vendored() -> String {
@@ -263,6 +282,47 @@ mod tests {
         }
         let bare = format!("{}cargo:rustc-link-search=/usr/local/lib\n", vendored());
         assert_eq!(problems(&bare).len(), 1, "a search path without a kind");
+    }
+
+    #[test]
+    fn the_atl_mfc_search_path_cc_adds_for_msvc_passes() {
+        for path in ["C:/VC/Tools/MSVC/14.51/atlmfc/lib/x64", "C:/VC/atlmfc/lib"] {
+            let output = format!("cargo:rustc-link-search=native={path}\n{}", vendored());
+            assert_eq!(problems(&output), Vec::<String>::new(), "{path}");
+        }
+        for path in ["C:/VC/lib/x64", "C:/atlmfc/lib/x64/deeper"] {
+            let output = format!("cargo:rustc-link-search=native={path}\n{}", vendored());
+            assert_eq!(problems(&output).len(), 1, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_atl_mfc_search_path_that_holds_a_zstd_library_fails() {
+        for library in ["zstd.lib", "libzstd.a"] {
+            let root = std::env::temp_dir().join(format!(
+                "crypthix-zstd-link-{}-{library}",
+                std::process::id()
+            ));
+            let dir = root.join("atlmfc").join("lib").join("x64");
+            fs::create_dir_all(&dir).expect("create the search folder");
+            fs::write(dir.join(library), b"").expect("create the library");
+            let output = format!(
+                "cargo:rustc-link-search=native={}\n{}",
+                dir.display(),
+                vendored()
+            );
+            let found = problems(&output);
+            fs::remove_dir_all(&root).expect("remove the search folder");
+            assert_eq!(found.len(), 1, "{library}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn the_build_script_output_is_in_the_run_folder_beside_out_dir() {
+        assert_eq!(
+            build_script_output(Path::new("/t/build/zstd-sys/0123/out")),
+            Path::new("/t/build/zstd-sys/0123/run/stdout")
+        );
     }
 
     #[test]
