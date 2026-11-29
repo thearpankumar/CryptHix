@@ -1,0 +1,230 @@
+//! What a root is checked against: the config, the certificate, the device set and the active
+//! epoch, which the key hierarchy (E6) verifies. This crate cannot check those files, so each
+//! comes in as a type that only its `from_verified` constructor makes, whose documentation says
+//! what the caller owes, as [`ManifestSigner`](crate::manifest::ManifestSigner) does.
+
+use std::fmt;
+
+use crypthix_crypto::hash::Hash32;
+use crypthix_crypto::key::KdfKey;
+use crypthix_crypto::sign::VerifyingKey;
+use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, VaultId};
+use crypthix_types::registry::{Features, FormatVersion, SuiteId};
+
+/// Bit 0 of a certificate's `capabilities`: the device may sign roots (13.2).
+pub const CAPABILITY_SIGN_ROOT: u64 = 1 << 0;
+
+/// The facts of a vault config that a root is checked against (13.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ConfigFacts {
+    /// The config's `vault_id`.
+    pub vault_id: VaultId,
+    /// `H(hash/file, config file)`, which every root names.
+    pub config_hash: Hash32,
+    /// The config's `format_version`.
+    pub format_version: FormatVersion,
+    /// The config's `min_format_version`.
+    pub min_format_version: u16,
+    /// The config's `suite_id`.
+    pub suite_id: SuiteId,
+    /// The config's `features`.
+    pub features: Features,
+    /// `min_device_set.seq`.
+    pub min_device_set_seq: DeviceSetSeq,
+    /// `min_device_set.hash`.
+    pub min_device_set_hash: Hash32,
+}
+
+/// A vault config whose signature, `vault_id` (FS-02) and sequence (FS-74) the key hierarchy
+/// checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VerifiedConfig(ConfigFacts);
+
+impl VerifiedConfig {
+    /// The config that `facts` describe.
+    ///
+    /// The caller MUST have verified the config file: its envelope signature against the
+    /// master key, `vault_id` against `master_pk` and `vault_nonce` (FS-02), and its sequence
+    /// against the device state (FS-74), and `facts` must be what that file says, with
+    /// `config_hash` the hash of the file's bytes. Nothing in the type system shows that this
+    /// happened.
+    #[must_use]
+    pub const fn from_verified(facts: ConfigFacts) -> Self {
+        Self(facts)
+    }
+
+    pub(crate) const fn facts(&self) -> &ConfigFacts {
+        &self.0
+    }
+}
+
+/// Whether a device may sign, in a device set (13.3).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeviceStatus {
+    /// Status 1.
+    Active,
+    /// Status 2.
+    Revoked,
+}
+
+/// One entry of a device set: `{device_id, cert_hash, status}`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeviceSetEntry {
+    /// The device.
+    pub device_id: DeviceId,
+    /// `H(hash/file, certificate file)`.
+    pub cert_hash: Hash32,
+    /// Its status.
+    pub status: DeviceStatus,
+}
+
+/// The facts of a device set that a root is checked against (13.3).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceSetFacts {
+    /// The set's `vault_id`.
+    pub vault_id: VaultId,
+    /// The set's `device_set_seq`.
+    pub seq: DeviceSetSeq,
+    /// `H(hash/file, device set file)`, which every root names.
+    pub hash: Hash32,
+    /// The entries.
+    pub devices: Vec<DeviceSetEntry>,
+}
+
+/// A device set whose master-key signature the key hierarchy checked.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VerifiedDeviceSet(DeviceSetFacts);
+
+impl VerifiedDeviceSet {
+    /// The device set that `facts` describe.
+    ///
+    /// The caller MUST have verified the device set file's envelope signature against the master
+    /// key (FS-13, FS-77), and `facts` must be what that file says, with `hash` the hash of the
+    /// file's bytes.
+    #[must_use]
+    pub const fn from_verified(facts: DeviceSetFacts) -> Self {
+        Self(facts)
+    }
+
+    pub(crate) const fn facts(&self) -> &DeviceSetFacts {
+        &self.0
+    }
+}
+
+/// A device certificate that passed FS-75: both signatures, a `sig_pk` that is not weak.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VerifiedCertificate {
+    key: VerifyingKey,
+    vault_id: VaultId,
+    device_id: DeviceId,
+    cert_hash: Hash32,
+    capabilities: u64,
+}
+
+impl VerifiedCertificate {
+    /// The certificate with these contents. `key` is its `sig_pk`, so it is not weak by its
+    /// type.
+    ///
+    /// The caller MUST have verified the certificate file (FS-75: the master key's signature
+    /// and the device's proof of possession over fields -1 to -7) and be giving the newest
+    /// `cert_seq` of the device (FS-76); `cert_hash` is the hash of the file's bytes. Whether the
+    /// certificate is of this vault, holds `sign-root` and is the one the device set names is
+    /// checked here, against each root.
+    #[must_use]
+    pub const fn from_verified(
+        key: VerifyingKey,
+        vault_id: VaultId,
+        device_id: DeviceId,
+        cert_hash: Hash32,
+        capabilities: u64,
+    ) -> Self {
+        Self {
+            key,
+            vault_id,
+            device_id,
+            cert_hash,
+            capabilities,
+        }
+    }
+
+    pub(crate) const fn key(&self) -> &VerifyingKey {
+        &self.key
+    }
+
+    pub(crate) const fn vault_id(&self) -> &VaultId {
+        &self.vault_id
+    }
+
+    pub(crate) const fn device_id(&self) -> &DeviceId {
+        &self.device_id
+    }
+
+    pub(crate) const fn cert_hash(&self) -> &Hash32 {
+        &self.cert_hash
+    }
+
+    pub(crate) const fn capabilities(&self) -> u64 {
+        self.capabilities
+    }
+}
+
+/// The active epoch: its number, the hash of its key file and its KEK, from which the root's
+/// seal key comes (`K_root_s`, FS-38).
+pub struct ActiveEpoch<'kek> {
+    epoch: Epoch,
+    file_hash: Hash32,
+    kek: &'kek KdfKey,
+}
+
+impl<'kek> ActiveEpoch<'kek> {
+    /// The active epoch.
+    ///
+    /// The caller MUST have verified the epoch key file (its wrap opened under the keyring key
+    /// and its fields matched the AAD) and `kek` is the KEK it holds; `file_hash` is the hash
+    /// of the file's bytes.
+    #[must_use]
+    pub const fn from_verified(epoch: Epoch, file_hash: Hash32, kek: &'kek KdfKey) -> Self {
+        Self {
+            epoch,
+            file_hash,
+            kek,
+        }
+    }
+
+    /// The epoch number.
+    #[must_use]
+    pub const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub(crate) const fn file_hash(&self) -> &Hash32 {
+        &self.file_hash
+    }
+
+    pub(crate) const fn kek(&self) -> &KdfKey {
+        self.kek
+    }
+}
+
+/// Prints no key.
+impl fmt::Debug for ActiveEpoch<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveEpoch")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything a root is checked against.
+#[derive(Clone, Copy, Debug)]
+pub struct RootInputs<'inputs> {
+    /// The config the root names.
+    pub config: &'inputs VerifiedConfig,
+    /// The device set the root names.
+    pub device_set: &'inputs VerifiedDeviceSet,
+    /// The certificates the signer is looked up in, by the key ID of their `sig_pk`.
+    pub certificates: &'inputs [VerifiedCertificate],
+    /// The active epoch.
+    pub active_epoch: &'inputs ActiveEpoch<'inputs>,
+}

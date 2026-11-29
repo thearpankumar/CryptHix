@@ -97,6 +97,7 @@ pub mod limits;
 pub mod manifest;
 pub mod pack;
 pub mod pad;
+pub mod root;
 pub mod shard;
 pub mod table;
 #[cfg(test)]
