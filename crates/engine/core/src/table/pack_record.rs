@@ -1,5 +1,7 @@
 //! A pack record of the pack table (FS-58, `pack-record` of section 10.5).
 
+use std::borrow::Cow;
+
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
@@ -157,8 +159,8 @@ impl PackRecord {
 impl TreeEntry for PackRecord {
     const KIND: MetaKind = MetaKind::PackTable;
 
-    fn key(&self) -> Vec<u8> {
-        self.pack_seq.to_be_bytes().to_vec()
+    fn key(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.pack_seq.to_be_bytes().to_vec())
     }
 
     fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
@@ -208,7 +210,7 @@ mod tests {
         original.write(&mut encoder).expect("writes");
         let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
         assert_eq!(PackRecord::decode(&bytes), Ok(original.clone()));
-        assert_eq!(TreeEntry::key(&original), [0, 0, 0, 0, 0, 0, 1, 44]);
+        assert_eq!(&*TreeEntry::key(&original), &[0, 0, 0, 0, 0, 0, 1, 44]);
         let parsed = decode(&record_entries()).expect("the sample entries are valid");
         assert_eq!((parsed.k, parsed.m, parsed.size_class), (1, 0, 18));
         assert_eq!(parsed.pack_kind, PackKind::Meta);

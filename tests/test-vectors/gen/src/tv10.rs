@@ -2,11 +2,12 @@
 //!
 //! Every byte comes from this crate's own reading of the format spec: the CBOR from [`cbor`], the
 //! keys, AADs, nonces and seals from [`cx`], the packs and shards from the TV-11 and TV-12
-//! builders. Six groups: `StructureParse` (the CDDL of `ref`, `manifest-ref`, `pack-record`,
+//! builders. Seven groups: `StructureParse` (the CDDL of `ref`, `manifest-ref`, `pack-record`,
 //! `located-ref` and the leaves of the key table and the location tree), `NodeParse` (one tree
 //! node on its own: level, width, key order, child counts), `TreeRead` (small trees of sealed
 //! nodes from the root reference down), `PackResolve` (a blob out of a real pack through its
-//! record, FS-58), `InlineRecord` (a located ref's pack record against the pack table's) and
+//! record, FS-58), `InlineRecord` (a located ref's pack record against the pack table's), `LocatedTree` (a
+//! location tree and a pack table read end to end through located refs and real packs) and
 //! `DekWrapOpen` (a key-table entry's DEK wrap, FS-50).
 
 use crypthix_crypto::test_rng::Stream;
@@ -2108,6 +2109,448 @@ fn table_tests() -> Vec<TestCase> {
 }
 
 // ----------------------------------------------------------------------------------------------
+// Trees reached through located refs
+
+/// A meta pack of class 18, its shard in parts, its record, and where each blob lies.
+struct Packed {
+    ctx: PackCtx,
+    pack: Pack,
+    header: Vec<u8>,
+    preamble: Vec<u8>,
+    sealed_header: Vec<u8>,
+    shard_id: [u8; 32],
+    record: Fields,
+    at: Vec<(u64, u64)>,
+}
+
+/// Packs `blobs` (location key and sealed bytes) into one meta pack of class 18 with the pack
+/// key wrapped under `kek` at epoch 2, and the one shard that holds it.
+fn packed(
+    stream: &mut Stream,
+    kek: &[u8; 32],
+    ctx: &PackCtx,
+    blobs: &[(Vec<u8>, Vec<u8>)],
+    seq: u64,
+) -> Packed {
+    let pack = Pack {
+        ctx: ctx.clone(),
+        body: blobs.iter().flat_map(|(_, bytes)| bytes.clone()).collect(),
+        locs: blobs.iter().map(|(loc, _)| loc.clone()).collect(),
+        lens: blobs.iter().map(|(_, bytes)| bytes.len() as u64).collect(),
+    };
+    let entries = pack.entries();
+    let at = entries.iter().map(|e| (e.offset, e.length)).collect();
+    let (rand, wrap_rand): ([u8; 32], [u8; 32]) = (stream.bytes(), stream.bytes());
+    let header = pack.header(&ctx.pack_id, 2, &entries, &rand);
+    let bytes = pack.bytes(&header);
+    let preamble = pre::pre(0x08, u32::try_from(168 + bytes.len()).expect("fits"));
+    let shard_header = tv12::Header {
+        pack_id: ctx.pack_id,
+        index: 0,
+        k: 1,
+        m: 0,
+        size_class: 18,
+        pack_len: 1 << 18,
+        stripe_len: 1 << 18,
+        pack_hash: tv12::pack_hash(&bytes),
+        reserved: [0; 36],
+    };
+    let sealed_header = tv12::Shard::seal(ctx, &preamble[..16], 0, &shard_header.bytes());
+    let file = [preamble.clone(), sealed_header.clone(), bytes.clone()].concat();
+    let wrap_key = cx::kdf(
+        kek,
+        None,
+        labels::full("kdf", "pack-key-wrap"),
+        &[&ctx.vault_id[..], &2u32.to_be_bytes()].concat(),
+    );
+    let wrap_aad = cx::aad(
+        labels::full("aad", "pack-key-wrap"),
+        &[&ctx.vault_id, &ctx.pack_id, &2u32.to_be_bytes()],
+    );
+    let wrap_nonce = cx::hedged_nonce(&wrap_key, &wrap_aad, &ctx.pack_key, &wrap_rand);
+    let wrap = cx::seal(&wrap_key, &wrap_aad, &ctx.pack_key, &wrap_nonce);
+    let record = vec![
+        (-1, bstr(&ctx.pack_id)),
+        (-2, uint(seq)),
+        (-3, uint(18)),
+        (-4, uint(1)),
+        (-5, uint(0)),
+        (-6, array(&[bstr(&tv12::shard_id(&file))])),
+        (-7, bstr(&tv12::pack_hash(&bytes))),
+        (-8, uint(2)),
+        (-9, bstr(&wrap)),
+        (-10, uint(2)),
+    ];
+    Packed {
+        ctx: ctx.clone(),
+        pack,
+        header,
+        preamble,
+        sealed_header,
+        shard_id: tv12::shard_id(&file),
+        record,
+        at,
+    }
+}
+
+/// A located ref: the reference to `node`, the pack record it names and where the blob lies.
+fn located_ref(node: &Sealed, epoch: Option<u64>, record: &Fields, at: (u64, u64)) -> Vec<u8> {
+    map(&[
+        (-1, node.reference(epoch)),
+        (-2, map(record)),
+        (-3, uint(at.0)),
+        (-4, uint(at.1)),
+    ])
+}
+
+/// What a located tree is read from: the packs that hold its nodes, its root and, for a location
+/// tree, the pack table's records and the key to look up.
+struct Load<'a> {
+    kind: &'static str,
+    kek: &'a [u8; 32],
+    packs: Vec<&'a Packed>,
+    root: Vec<u8>,
+    level: u64,
+    count: u64,
+    records: Vec<Fields>,
+    lookup: Option<Vec<u8>>,
+}
+
+/// A list of byte strings as two inputs: all of them joined, and their lengths.
+fn parts(
+    inputs: &mut Vec<(&'static str, Input)>,
+    name: &'static str,
+    lens: &'static str,
+    items: &[Vec<u8>],
+) {
+    inputs.push((name, Input::Bytes(items.concat())));
+    inputs.push((
+        lens,
+        Input::Ints(items.iter().map(|i| int(i.len())).collect()),
+    ));
+}
+
+fn load_case(
+    comment: &'static str,
+    flag: &'static str,
+    load: &Load<'_>,
+    expect: &'static str,
+    output: Option<Vec<u8>>,
+) -> TestCase {
+    let packs = &load.packs;
+    let mut inputs = vec![
+        ("kek", Input::bytes(load.kek)),
+        ("vaultId", Input::bytes(&packs[0].ctx.vault_id)),
+        ("heldEpochs", Input::Ints(vec![2])),
+        ("kind", Input::text(load.kind)),
+        ("root", Input::Bytes(load.root.clone())),
+        (
+            "rootLevel",
+            Input::Int(i64::try_from(load.level).expect("small")),
+        ),
+        ("rootCount", Input::text(&load.count.to_string())),
+    ];
+    let each =
+        |f: &dyn Fn(&Packed) -> Vec<u8>| -> Vec<Vec<u8>> { packs.iter().map(|p| f(p)).collect() };
+    parts(
+        &mut inputs,
+        "shardIds",
+        "shardIdLens",
+        &each(&|p| p.shard_id.to_vec()),
+    );
+    parts(
+        &mut inputs,
+        "preambles",
+        "preambleLens",
+        &each(&|p| p.preamble.clone()),
+    );
+    parts(
+        &mut inputs,
+        "sealedShardHeaders",
+        "sealedShardHeaderLens",
+        &each(&|p| p.sealed_header.clone()),
+    );
+    parts(
+        &mut inputs,
+        "bodies",
+        "bodyLens",
+        &each(&|p| p.pack.body.clone()),
+    );
+    parts(
+        &mut inputs,
+        "headers",
+        "headerLens",
+        &each(&|p| p.header.clone()),
+    );
+    if let Some(key) = &load.lookup {
+        let encoded: Vec<Vec<u8>> = load.records.iter().map(|r| map(r)).collect();
+        parts(&mut inputs, "records", "recordLens", &encoded);
+        inputs.push(("locKey", Input::Bytes(key.clone())));
+    }
+    let case = TestCase::new(comment, &[flag], expect, inputs);
+    match output {
+        Some(bytes) => case.with_outputs(vec![(
+            if load.lookup.is_some() {
+                "pack"
+            } else {
+                "packIds"
+            },
+            Input::Bytes(bytes),
+        )]),
+        None => case,
+    }
+}
+
+/// A pack table of two leaves in pack `a` and a root in pack `r`, as the vault root would name
+/// it: the root's located ref carries `r`'s record, and the root node's located refs carry `a`'s
+/// record, with `tweak` applied to the second one. The second leaf holds `last`.
+struct TableTree {
+    a: Packed,
+    r: Packed,
+    root: Vec<u8>,
+}
+
+fn table_tree(
+    forest: &mut Forest,
+    stream: &mut Stream,
+    ctxs: (&PackCtx, &PackCtx),
+    first: &[Fields],
+    last: &[Fields],
+    tweak: Option<(i64, Vec<u8>)>,
+) -> TableTree {
+    let loc = |node: &Sealed| [&[6u8][..], &node.id].concat();
+    let key = |n: u64| n.to_be_bytes().to_vec();
+    let leaf1 = forest.seal_as(
+        &leaf_of(&first.iter().map(|r| map(r)).collect::<Vec<_>>()),
+        6,
+        2,
+        &key(1),
+        first.len() as u64,
+    );
+    let leaf2 = forest.seal_as(
+        &leaf_of(&last.iter().map(|r| map(r)).collect::<Vec<_>>()),
+        6,
+        2,
+        &key(3),
+        last.len() as u64,
+    );
+    let a = packed(
+        stream,
+        &forest.kek,
+        ctxs.0,
+        &[
+            (loc(&leaf1), leaf1.bytes.clone()),
+            (loc(&leaf2), leaf2.bytes.clone()),
+        ],
+        9,
+    );
+    let second = match tweak {
+        Some((field, value)) => with(&a.record, field, value),
+        None => a.record.clone(),
+    };
+    let children = [
+        map(&[
+            (-1, bstr(&leaf1.first_key)),
+            (-2, located_ref(&leaf1, Some(2), &a.record, a.at[0])),
+            (-3, uint(leaf1.count)),
+        ]),
+        map(&[
+            (-1, bstr(&leaf2.first_key)),
+            (-2, located_ref(&leaf2, Some(2), &second, a.at[1])),
+            (-3, uint(leaf2.count)),
+        ]),
+    ];
+    let node = forest.seal_as(
+        &inner_of(1, &children),
+        6,
+        2,
+        &key(1),
+        leaf1.count + leaf2.count,
+    );
+    let r = packed(
+        stream,
+        &forest.kek,
+        ctxs.1,
+        &[(loc(&node), node.bytes.clone())],
+        10,
+    );
+    let root = located_ref(&node, Some(2), &r.record, r.at[0]);
+    TableTree { a, r, root }
+}
+
+/// The load of a pack table whose root and packs are `tree`'s.
+fn table_load<'a>(kek: &'a [u8; 32], tree: &'a TableTree, count: u64) -> Load<'a> {
+    Load {
+        kind: "pack-table",
+        kek,
+        packs: vec![&tree.r, &tree.a],
+        root: tree.root.clone(),
+        level: 1,
+        count,
+        records: Vec::new(),
+        lookup: None,
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn located_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut stream = Stream::new(seed, "located-tree");
+    let kek: [u8; 32] = stream.bytes();
+    let ctx = PackCtx::draw(&mut stream);
+    let mut forest = Forest {
+        kek,
+        vault: ctx.vault_id,
+        stream: Stream::new(seed, "located-nodes"),
+        blobs: Vec::new(),
+    };
+    let mut tests = Vec::new();
+
+    // A location tree of one leaf, in a pack the table lists; its second blob is in another.
+    let other = record_fields(0x33, 3);
+    let (k1, k2) = (
+        [&[2u8][..], &[0x11; 32]].concat(),
+        [&[3u8][..], &[0x22; 32]].concat(),
+    );
+    let entries = [
+        map(&[(-1, bstr(&k1)), (-2, bstr(&ctx.pack_id))]),
+        map(&[(-1, bstr(&k2)), (-2, b(0x33, 16))]),
+    ];
+    let leaf = forest.seal_as(&leaf_of(&entries), 5, 2, &k1, 2);
+    let loc_key = [&[5u8][..], &leaf.id].concat();
+    let pack = packed(&mut stream, &kek, &ctx, &[(loc_key, leaf.bytes.clone())], 2);
+    let at = pack.at[0];
+    let listed = pack.record.clone();
+    let base = || Load {
+        kind: "location",
+        kek: &kek,
+        packs: vec![&pack],
+        root: located_ref(&leaf, Some(2), &listed, at),
+        level: 0,
+        count: 2,
+        records: vec![listed.clone(), other.clone()],
+        lookup: Some(k1.clone()),
+    };
+    tests.push(load_case(
+        "a blob found through a located ref that agrees with the pack table",
+        "LocatedRead",
+        &base(),
+        "Ok",
+        Some(ctx.pack_id.to_vec()),
+    ));
+    let mut second = base();
+    second.lookup = Some(k2.clone());
+    tests.push(load_case(
+        "the second blob is in another pack",
+        "LocatedRead",
+        &second,
+        "Ok",
+        Some(vec![0x33; 16]),
+    ));
+    let mut missing = base();
+    missing.lookup = Some([&[2u8][..], &[0x99; 32]].concat());
+    tests.push(load_case(
+        "a blob the location tree does not list",
+        "MissingKey",
+        &missing,
+        "MissingKey",
+        None,
+    ));
+    let mut moved = base();
+    moved.records = vec![with(&listed, -2, uint(1)), other.clone()];
+    tests.push(load_case(
+        "the pack table's record of the pack differs from the located ref's",
+        "InlineRecord",
+        &moved,
+        "Binding",
+        None,
+    ));
+    let mut unlisted = base();
+    unlisted.records = vec![other.clone()];
+    tests.push(load_case(
+        "the pack table does not list the pack the located ref names",
+        "InlineRecord",
+        &unlisted,
+        "MissingKey",
+        None,
+    ));
+    let mut no_epoch = base();
+    no_epoch.root = located_ref(&leaf, None, &listed, at);
+    tests.push(load_case(
+        "a located ref whose reference has no epoch",
+        "LocatedRead",
+        &no_epoch,
+        "Schema",
+        None,
+    ));
+    let mut offset = base();
+    offset.root = located_ref(&leaf, Some(2), &listed, (at.0 + 1, at.1));
+    tests.push(load_case(
+        "a located ref whose offset is not the header's",
+        "InlineRecord",
+        &offset,
+        "Binding",
+        None,
+    ));
+
+    // A pack table of two leaves and a root, in two packs that the table does not list.
+    let records: Vec<Fields> = (0x41..=0x43u8)
+        .map(|n| record_fields(n, u64::from(n - 0x40)))
+        .collect();
+    let (ctx_a, mut ctx_r) = (PackCtx::draw(&mut stream), PackCtx::draw(&mut stream));
+    forest.vault = ctx_a.vault_id;
+    ctx_r.vault_id = ctx_a.vault_id;
+    let ids: Vec<u8> = (0x41..=0x43u8).flat_map(|n| vec![n; 16]).collect();
+    let good = table_tree(
+        &mut forest,
+        &mut stream,
+        (&ctx_a, &ctx_r),
+        &records[..2],
+        &records[2..],
+        None,
+    );
+    tests.push(load_case(
+        "a pack table read through located refs",
+        "PackTable",
+        &table_load(&kek, &good, 3),
+        "Ok",
+        Some(ids),
+    ));
+    let disagree = table_tree(
+        &mut forest,
+        &mut stream,
+        (&ctx_a, &ctx_r),
+        &records[..2],
+        &records[2..],
+        Some((-2, uint(10))),
+    );
+    tests.push(load_case(
+        "two located refs of one tree disagree about the pack that holds their nodes",
+        "InlineRecord",
+        &table_load(&kek, &disagree, 3),
+        "Binding",
+        None,
+    ));
+    let mut listed_a = record_fields(1, 4);
+    listed_a = with(&listed_a, -1, bstr(&ctx_a.pack_id));
+    let lists = table_tree(
+        &mut forest,
+        &mut stream,
+        (&ctx_a, &ctx_r),
+        &records[..2],
+        &[records[2].clone(), listed_a],
+        None,
+    );
+    tests.push(load_case(
+        "the pack table lists the pack of its own nodes with a record that differs from theirs",
+        "InlineRecord",
+        &table_load(&kek, &lists, 4),
+        "Binding",
+        None,
+    ));
+    tests
+}
+
+// ----------------------------------------------------------------------------------------------
 // DEK wraps
 
 #[allow(clippy::too_many_lines, reason = "one table of cases")]
@@ -2455,6 +2898,11 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "the pack table is in pack_seq order with every pack_id once",
         ),
         (
+            "LocatedRead",
+            &["FS-58", "FS-72", "T-86", "T-47"],
+            "a location tree or pack table is read through located refs, each carrying the pack record of the pack that holds its node",
+        ),
+        (
             "DekWrap",
             &["FS-50", "FS-58", "M-8", "T-35"],
             "a DEK wrap opens only for its object, DEK ID, salt and epoch",
@@ -2477,6 +2925,7 @@ pub(crate) fn set() -> VectorSet {
             ("TreeRead", tree_tests(&seed)),
             ("PackResolve", resolve_tests(&seed)),
             ("InlineRecord", table_tests()),
+            ("LocatedTree", located_tests(&seed)),
             ("DekWrapOpen", dek_tests(&seed)),
         ],
     }

@@ -13,6 +13,12 @@ use crate::tree::{NodeSource, TreeReader};
 /// through the pack table to a record, and the record opens the pack, whose header gives the
 /// offset (FS-58). [`read`](Self::read) does the same for any `loc_key`, so a data blob or a
 /// manifest is found the same way.
+///
+/// Cost: nothing is cached, so one node read opens one pack (up to 16 MiB fetched and hashed)
+/// for the location tree's nodes on the way to its pack ID, plus the node's own pack. A lookup
+/// in a key table of depth `d` over a location tree of depth `l` therefore opens about
+/// `d × (l + 1)` packs. That is bounded by the depth limit of 16 for each tree (T-39) but is
+/// real work for a backend that serves slowly: part 7 caches opened packs and verified nodes.
 pub struct IndirectSource<'tree, 'keys, S, L> {
     packs: PackReader<'keys, S>,
     kind: MetaKind,

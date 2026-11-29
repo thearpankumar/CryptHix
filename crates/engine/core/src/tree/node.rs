@@ -1,5 +1,7 @@
 //! One node of a tree: its CBOR form and every check a reader makes on it.
 
+use std::borrow::Cow;
+
 use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 
@@ -119,14 +121,11 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
         }
         if level == 0 {
             let mut entries: Vec<E> = Vec::with_capacity(items.len());
-            let mut previous: Option<Vec<u8>> = None;
             for item in items {
                 let entry = E::read(item?)?;
-                let key = entry.key();
-                if previous.as_ref().is_some_and(|last| *last >= key) {
+                if entries.last().is_some_and(|last| last.key() >= entry.key()) {
                     return Err(FormatError::Merkle);
                 }
-                previous = Some(key);
                 entries.push(entry);
             }
             let count = entries.len() as u64;
@@ -167,19 +166,23 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
     }
 
     /// The first key of the node, or `None` for an empty leaf.
-    pub(crate) fn first_key(&self) -> Option<Vec<u8>> {
+    pub(crate) fn first_key(&self) -> Option<Cow<'_, [u8]>> {
         match &self.body {
             Body::Leaf(entries) => entries.first().map(TreeEntry::key),
-            Body::Inner(children) => children.first().map(|child| child.first_key.clone()),
+            Body::Inner(children) => children
+                .first()
+                .map(|child| Cow::Borrowed(child.first_key.as_slice())),
         }
     }
 
     /// The last key of a leaf, or the first key of the last child of an inner node: the
     /// largest key the node shows without reading a child.
-    pub(crate) fn last_key(&self) -> Option<Vec<u8>> {
+    pub(crate) fn last_key(&self) -> Option<Cow<'_, [u8]>> {
         match &self.body {
             Body::Leaf(entries) => entries.last().map(TreeEntry::key),
-            Body::Inner(children) => children.last().map(|child| child.first_key.clone()),
+            Body::Inner(children) => children
+                .last()
+                .map(|child| Cow::Borrowed(child.first_key.as_slice())),
         }
     }
 }
@@ -234,14 +237,14 @@ mod tests {
         assert_eq!(bytes, leaf_cbor(&[3, 9, 20]));
         let node = N::decode(&bytes, 0, 4096).expect("decodes");
         assert_eq!(node.count, 3);
-        assert_eq!(node.first_key(), Some(key_bytes(3)));
-        assert_eq!(node.last_key(), Some(key_bytes(20)));
+        assert_eq!(node.first_key().as_deref(), Some(key_bytes(3).as_slice()));
+        assert_eq!(node.last_key().as_deref(), Some(key_bytes(20).as_slice()));
         match node.body {
             Body::Leaf(read) => assert_eq!(read, entries),
             Body::Inner(_) => panic!("a level-0 node is a leaf"),
         }
         let empty = N::decode(&leaf_cbor(&[]), 0, 4096).expect("an empty leaf decodes");
-        assert_eq!((empty.count, empty.first_key()), (0, None));
+        assert_eq!((empty.count, empty.first_key().is_none()), (0, true));
     }
 
     #[test]
@@ -259,8 +262,8 @@ mod tests {
         assert_eq!(bytes, inner_cbor(1, &specs));
         let node = N::decode(&bytes, 1, 4096).expect("decodes");
         assert_eq!(node.count, 15);
-        assert_eq!(node.first_key(), Some(key_bytes(10)));
-        assert_eq!(node.last_key(), Some(key_bytes(30)));
+        assert_eq!(node.first_key().as_deref(), Some(key_bytes(10).as_slice()));
+        assert_eq!(node.last_key().as_deref(), Some(key_bytes(30).as_slice()));
     }
 
     #[test]

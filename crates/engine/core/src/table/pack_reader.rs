@@ -9,8 +9,9 @@ use crate::table::{EpochKeyring, PackRecord, ShardSource};
 
 /// Opens packs through their records: the pack key from the record's wrap, the shard against
 /// its ID and the record, the pack against `pack_hash`, the header against the record, and the
-/// blob's entry against the reference (FS-58, FS-62 to FS-64, T-47). A pack is opened for every
-/// blob read; keeping opened packs is the caller's choice (part 7).
+/// blob's entry against the reference (FS-58, FS-62 to FS-64, T-47). A pack is fetched, hashed
+/// and opened for every blob read, and nothing is kept: caching opened packs changes this API
+/// and is part 7's work (the write and read path), where the cache has an owner and a size.
 pub struct PackReader<'keys, S> {
     keys: &'keys EpochKeyring,
     shards: S,

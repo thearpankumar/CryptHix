@@ -64,7 +64,7 @@ where
     ///   that includes the entry.
     /// - Any error of `place`.
     pub fn push(&mut self, entry: E) -> Result<(), WriteError> {
-        let key = entry.key();
+        let key: Vec<u8> = entry.key().into_owned();
         if self.previous.as_ref().is_some_and(|last| *last >= key) {
             return Err(FormatError::Merkle.into());
         }
@@ -107,7 +107,9 @@ where
         let entries = std::mem::take(&mut self.leaf);
         let bytes = encode_leaf(&entries)?;
         Node::<E, R>::decode(&bytes, 0, self.fanout)?;
-        let first_key = entries.first().map_or_else(Vec::new, TreeEntry::key);
+        let first_key = entries
+            .first()
+            .map_or_else(Vec::new, |entry| entry.key().into_owned());
         let reference = (self.place)(0, &bytes)?;
         let count = entries.len() as u64;
         self.add_child(

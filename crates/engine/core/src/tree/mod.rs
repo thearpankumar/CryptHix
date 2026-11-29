@@ -16,6 +16,7 @@
 //! width is known, a level falls by exactly one per step, so no loop is possible, and a key
 //! range is handed down so a node shared by two parents cannot repeat keys.
 
+mod limits;
 mod node;
 mod node_source;
 mod rebuild;
@@ -27,6 +28,7 @@ mod tree_ref;
 mod tree_root;
 mod tree_writer;
 
+pub use limits::{MAX_DEPTH, MAX_FANOUT};
 #[cfg(feature = "vectors")]
 pub use node::node_count;
 pub use node_source::NodeSource;
@@ -36,8 +38,3 @@ pub use tree_reader::{TreeIter, TreeReader};
 pub use tree_ref::TreeRef;
 pub use tree_root::TreeRoot;
 pub use tree_writer::{TreeWriter, write_sealed_tree};
-
-/// Most entries (or children) in one node, FS-11.
-pub const MAX_FANOUT: usize = 4096;
-/// Deepest tree: the root's level is at most 15, FS-11.
-pub const MAX_DEPTH: u8 = 16;

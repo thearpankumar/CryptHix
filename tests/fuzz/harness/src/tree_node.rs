@@ -83,7 +83,7 @@ fn run<E: TreeEntry, R: TreeRef + FromBlob>(cbor: &[u8], level: u8) {
         for entry in tree.iter() {
             match entry {
                 Ok(entry) => {
-                    let key = entry.key();
+                    let key = entry.key().into_owned();
                     assert!(
                         previous.as_ref().is_none_or(|last| *last < key),
                         "keys out of order"

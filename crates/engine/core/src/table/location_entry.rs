@@ -1,12 +1,16 @@
 //! A leaf of the location tree (format spec 10.5).
 
+use std::borrow::Cow;
+
 use crypthix_types::cbor::{Decoder, Encoder};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::PackId;
 
 use crate::blob::MetaKind;
+use crate::error::ReadError;
 use crate::pack::LocKey;
-use crate::tree::TreeEntry;
+use crate::table::LocatedRef;
+use crate::tree::{NodeSource, TreeEntry, TreeReader};
 
 /// `{-1 loc_key, -2 pack_id}`: which pack holds a blob. The tree is sorted by `loc_key`, which is
 /// `0x01 ‖ object_id ‖ blob_id` (49 bytes) for a data blob and `kind ‖ blob_id` (33 bytes) for a
@@ -56,8 +60,8 @@ impl LocationEntry {
 impl TreeEntry for LocationEntry {
     const KIND: MetaKind = MetaKind::Location;
 
-    fn key(&self) -> Vec<u8> {
-        self.loc_key.as_bytes().to_vec()
+    fn key(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self.loc_key.as_bytes())
     }
 
     fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
@@ -66,6 +70,20 @@ impl TreeEntry for LocationEntry {
 
     fn read(item: Decoder<'_>) -> Result<Self, FormatError> {
         Self::read_map(item)
+    }
+}
+
+/// Lookups in a location tree, a tree of [`LocationEntry`] sorted by `loc_key` whose nodes are
+/// reached by [`LocatedRef`]s.
+impl<S: NodeSource<LocatedRef>> TreeReader<'_, LocationEntry, LocatedRef, S> {
+    /// The pack that holds the blob `loc_key`.
+    ///
+    /// # Errors
+    ///
+    /// `MissingKey` if the tree has no such blob, and the errors of the tree reader.
+    pub fn pack_of(&mut self, loc_key: &LocKey) -> Result<PackId, ReadError> {
+        let entry = self.get(loc_key.as_bytes())?;
+        Ok(entry.ok_or(FormatError::MissingKey)?.pack_id)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Helpers the tests of the tree share: a small entry type, a keyring, an in-memory store of
 //! sealed nodes and builders of hostile nodes.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -32,8 +33,8 @@ pub(crate) fn item(key: u32) -> Item {
 impl TreeEntry for Item {
     const KIND: MetaKind = MetaKind::KeyTable;
 
-    fn key(&self) -> Vec<u8> {
-        self.key.to_be_bytes().to_vec()
+    fn key(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.key.to_be_bytes().to_vec())
     }
 
     fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {

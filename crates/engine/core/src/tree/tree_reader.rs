@@ -98,7 +98,7 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         loop {
             match node.body {
                 Body::Leaf(mut entries) => {
-                    let found = entries.binary_search_by(|entry| entry.key().as_slice().cmp(key));
+                    let found = entries.binary_search_by(|entry| entry.key().as_ref().cmp(key));
                     return Ok(found.ok().map(|index| entries.swap_remove(index)));
                 }
                 Body::Inner(children) => {
@@ -135,12 +135,16 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         }
     }
 
-    /// The number of entries the root commits to.
+    /// The number of entries the root commits to. This is the count of the root reference the
+    /// reader was given: it is checked against the root node only when a node is read, so a
+    /// caller that sizes a buffer from it before reading trusts the root's claim, which is
+    /// authentic only through the signed vault root.
     pub const fn len(&self) -> u64 {
         self.root.count
     }
 
-    /// Whether the tree has no entries.
+    /// Whether the root claims no entries (unchecked until a node is read, as for
+    /// [`len`](Self::len)).
     pub const fn is_empty(&self) -> bool {
         self.root.count == 0
     }
@@ -167,7 +171,7 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         let node = Node::<E, R>::decode(plaintext.as_slice(), level, self.fanout)?;
         let first_ok = first.is_none_or(|first| node.first_key().as_deref() == Some(first));
         let last_ok = match (hi, node.last_key()) {
-            (Some(hi), Some(last)) => last.as_slice() < hi,
+            (Some(hi), Some(last)) => &*last < hi,
             _ => true,
         };
         if node.count != count || !first_ok || !last_ok {
@@ -572,13 +576,12 @@ mod tests {
         let model: BTreeMap<u32, Item> = (0..300).map(|i| (i * 7, item(i * 7))).collect();
         let mut blobs = Vec::new();
         let mut writer = crate::tree::TreeWriter::with_fanout(
-            |level: u8, bytes: &[u8]| {
+            |_: u8, bytes: &[u8]| {
                 let sealed =
                     crate::blob::seal_meta_blob(&crate::tree::test_support::node_key(), bytes)?;
                 let reference =
                     BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(2)));
                 blobs.push(sealed);
-                let _ = level;
                 Ok(reference)
             },
             3,

@@ -46,6 +46,9 @@ pub enum SeedTarget {
     /// The `tree_read` target's input: a mode byte, a two-byte key number and edits of four
     /// bytes (blob, two bytes of position, value to xor).
     TreeRead,
+    /// The `table_load` target's input: a mode byte and edits of four bytes (selector, two bytes
+    /// of position, value to xor).
+    TableLoad,
 }
 
 impl SeedTarget {
@@ -69,6 +72,7 @@ impl SeedTarget {
             SeedTarget::TableStructure => &["table_structure"],
             SeedTarget::TreeNode => &["tree_node"],
             SeedTarget::TreeRead => &["tree_read"],
+            SeedTarget::TableLoad => &["table_load"],
             SeedTarget::Manifest => &["manifest_open"],
             SeedTarget::Path => &["index_path"],
         }
@@ -265,6 +269,19 @@ const TREE_READS: [(&str, &[u8]); 8] = [
     ("list-edit-twice", &[0, 0, 0, 0, 0, 9, 1, 0, 0, 9, 1]),
 ];
 
+/// The `table_load` seeds: a mode and edits of the located ref of the pack table's root (0) or
+/// of the location tree's (1), of a record (2) or of a shard file (3).
+const TABLE_LOADS: [(&str, &[u8]); 8] = [
+    ("intact", &[0]),
+    ("table-root-offset", &[0, 0, 0, 0xc0, 1]),
+    ("table-root-record", &[0, 0, 0, 0x40, 1]),
+    ("location-root-hash", &[1, 0, 0, 0x30, 1]),
+    ("location-root-record", &[1, 0, 0, 0xa0, 1]),
+    ("record-sequence", &[2, 0, 0, 0x14, 1]),
+    ("record-wrap", &[2, 0, 0, 0x60, 1]),
+    ("shard-bytes", &[3, 1, 0x00, 0x90, 1]),
+];
+
 /// Every vector input that a fuzz target can start from, plus a few configs, ID texts and
 /// signed messages.
 #[must_use]
@@ -343,6 +360,13 @@ pub fn seeds() -> Vec<Seed> {
         out.push(Seed {
             target: SeedTarget::TreeRead,
             name: format!("tv-10-tree-{name}"),
+            bytes: bytes.to_vec(),
+        });
+    }
+    for (name, bytes) in TABLE_LOADS {
+        out.push(Seed {
+            target: SeedTarget::TableLoad,
+            name: format!("tv-10-load-{name}"),
             bytes: bytes.to_vec(),
         });
     }

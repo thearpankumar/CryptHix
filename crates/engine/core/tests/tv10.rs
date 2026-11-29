@@ -1,6 +1,6 @@
 //! Runs TV-10: the storage tables and references of FS-58 (format spec 10.5).
 //!
-//! Six groups. `StructureParse` reads one structure from its CBOR. `NodeParse` reads one tree
+//! Seven groups. `StructureParse` reads one structure from its CBOR. `NodeParse` reads one tree
 //! node on its own; a node of the `location-sequence` pattern has `count` entries, entry `i`
 //! (from 1) being the location key `0x02 ‖ 24 zero bytes ‖ u64be(i)` and the pack `[0x11; 16]`.
 //! `TreeRead` gives a tree of sealed key-table nodes (`blobs`, cut by `blobLens`, with their IDs
@@ -9,18 +9,23 @@
 //! `sealedShardHeader`: the pack is `body ‖ zeros ‖ header ‖ u32be(len(header))`, the shard file
 //! `preamble ‖ sealedShardHeader ‖ pack`, which a test may damage (`flipAt`, `flipBy`).
 //! `InlineRecord` builds a pack table from `records` and checks a located ref's `inline` record
-//! against it or only builds it. `DekWrapOpen` opens the DEK of a key-table `entry`.
+//! against it or only builds it. `LocatedTree` reads a location tree (`kind` `location`, with the
+//! pack table's `records` and a `locKey` to look up) or a pack table (`pack-table`) from the
+//! `root` located ref, level and count, through the meta packs given as parts (`shardIds`,
+//! `preambles`, `sealedShardHeaders`, `bodies` and `headers`, each cut by its `...Lens`; a pack
+//! is built as in `PackResolve`). `DekWrapOpen` opens the DEK of a key-table `entry`.
 
 #[allow(dead_code, reason = "each runner uses part of the shared helpers")]
 mod common;
 
 use std::collections::HashMap;
 
+use crypthix_core::blob::MetaKind;
 use crypthix_core::error::ReadError;
 use crypthix_core::pack::LocKey;
 use crypthix_core::table::{
-    BlobRef, EpochKeyring, EpochKeys, KeyEntry, LocatedRef, LocationEntry, ManifestRef, PackReader,
-    PackRecord, PackTable,
+    BlobRef, EpochKeyring, EpochKeys, KeyEntry, LocatedRef, LocatedSource, LocationEntry,
+    ManifestRef, PackReader, PackRecord, PackTable,
 };
 use crypthix_core::tree::{TreeReader, TreeRoot, node_count};
 use crypthix_crypto::hash::Hash32;
@@ -35,12 +40,13 @@ use common::{VectorSet, comment, expect, usize_of};
 const FILE: &str = "crypthix/v0/tv-10-tables.json";
 
 /// The groups of TV-10 and their sizes.
-const GROUPS: [(&str, usize); 6] = [
+const GROUPS: [(&str, usize); 7] = [
     ("StructureParse", 162),
     ("NodeParse", 36),
     ("TreeRead", 34),
     ("PackResolve", 19),
     ("InlineRecord", 11),
+    ("LocatedTree", 10),
     ("DekWrapOpen", 12),
 ];
 
@@ -197,7 +203,7 @@ fn tree(test: &Value) {
         let mut keys = Vec::new();
         for entry in reader.iter() {
             use crypthix_core::tree::TreeEntry as _;
-            keys.extend(entry.map_err(name)?.key());
+            keys.extend_from_slice(&entry.map_err(name)?.key());
         }
         Ok((keys, false))
     })();
@@ -272,6 +278,79 @@ fn table(test: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The parts of `name`, cut by `lens`.
+fn cut(test: &Value, name: &str, lens: &str) -> Vec<Vec<u8>> {
+    let all = common::input(test, name);
+    let mut rest = all.as_slice();
+    let parts: Vec<Vec<u8>> = common::input_ints(test, lens)
+        .iter()
+        .map(|len| {
+            let (part, tail) = rest.split_at(usize_of(*len));
+            rest = tail;
+            part.to_vec()
+        })
+        .collect();
+    assert!(rest.is_empty(), "{name} fills {lens} exactly");
+    parts
+}
+
+fn located(test: &Value) -> Result<Vec<u8>, &'static str> {
+    let ring = ring(test, &common::input_ints(test, "heldEpochs"));
+    let ids = cut(test, "shardIds", "shardIdLens");
+    let preambles = cut(test, "preambles", "preambleLens");
+    let sealed = cut(test, "sealedShardHeaders", "sealedShardHeaderLens");
+    let bodies = cut(test, "bodies", "bodyLens");
+    let headers = cut(test, "headers", "headerLens");
+    let mut files: HashMap<ShardId, Vec<u8>> = HashMap::new();
+    for index in 0..ids.len() {
+        let mut pack = bodies[index].clone();
+        pack.resize((1 << 18) - 4 - headers[index].len(), 0);
+        pack.extend_from_slice(&headers[index]);
+        pack.extend_from_slice(
+            &u32::try_from(headers[index].len())
+                .expect("small")
+                .to_be_bytes(),
+        );
+        let file = [preambles[index].clone(), sealed[index].clone(), pack].concat();
+        let id: [u8; 32] = ids[index].clone().try_into().expect("32 bytes");
+        files.insert(ShardId::try_from_bytes(id).expect("non-zero"), file);
+    }
+    let shards = |id: &ShardId| files.get(id).cloned().ok_or(ReadError::NotFound);
+    let reference = LocatedRef::decode(&common::input(test, "root")).map_err(format_name)?;
+    let root = TreeRoot::new(
+        reference,
+        u8::try_from(common::int(test, "rootLevel")).expect("small"),
+        common::text(test, "rootCount")
+            .parse()
+            .expect("a decimal count"),
+    );
+    if common::text(test, "kind") == "pack-table" {
+        let table = PackTable::load(root, &ring, shards).map_err(name)?;
+        return Ok(table
+            .iter()
+            .flat_map(|r| r.pack_id.as_bytes().to_vec())
+            .collect());
+    }
+    let table = PackTable::from_records(
+        cut(test, "records", "recordLens")
+            .iter()
+            .map(|bytes| PackRecord::decode(bytes).expect("the records of a table are valid"))
+            .collect(),
+    )
+    .map_err(format_name)?;
+    let source = LocatedSource::new(
+        PackReader::new(&ring, shards),
+        MetaKind::Location,
+        Some(&table),
+    );
+    let mut tree =
+        TreeReader::<LocationEntry, LocatedRef, _>::new(root, &ring, source).map_err(name)?;
+    let loc_key = LocKey::from_bytes(&common::input(test, "locKey")).map_err(format_name)?;
+    tree.pack_of(&loc_key)
+        .map(|pack| pack.as_bytes().to_vec())
+        .map_err(name)
+}
+
 fn dek(test: &Value) -> Result<[u8; 32], &'static str> {
     let ring = ring(test, &common::input_ints(test, "heldEpochs"));
     let bytes = common::input(test, "entry");
@@ -306,6 +385,14 @@ fn storage_tables() {
                     assert_eq!(*blob, common::output(test, "blob"), "{}", comment(test));
                 }),
                 "InlineRecord" => check(test, table(test), |()| {}),
+                "LocatedTree" => check(test, located(test), |found| {
+                    let key = if common::text(test, "kind") == "pack-table" {
+                        "packIds"
+                    } else {
+                        "pack"
+                    };
+                    assert_eq!(*found, common::output(test, key), "{}", comment(test));
+                }),
                 "DekWrapOpen" => check(test, dek(test), |key| {
                     assert_eq!(
                         key.to_vec(),

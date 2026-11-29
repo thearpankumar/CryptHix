@@ -7,8 +7,7 @@ use std::fmt;
 use crypthix_types::format_error::FormatError;
 
 use crate::error::{ReadError, WriteError};
-use crate::tree::TreeWriter;
-use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
+use crate::tree::{MAX_FANOUT, NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter};
 
 /// Why a tree could not be rebuilt.
 #[non_exhaustive]
@@ -77,17 +76,34 @@ where
     S: NodeSource<R>,
     P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
 {
-    if changes
-        .iter()
-        .any(|(key, change)| change.as_ref().is_some_and(|entry| entry.key() != *key))
-    {
+    rebuild_with_fanout(old, changes, place, MAX_FANOUT)
+}
+
+/// [`rebuild`] with a narrower fan-out, to test deep trees without millions of entries.
+pub(crate) fn rebuild_with_fanout<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    place: P,
+    fanout: usize,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+{
+    if changes.iter().any(|(key, change)| {
+        change
+            .as_ref()
+            .is_some_and(|entry| entry.key().as_ref() != key.as_slice())
+    }) {
         return Err(WriteError::Format(FormatError::Schema).into());
     }
-    let mut writer = TreeWriter::new(place);
+    let mut writer = TreeWriter::with_fanout(place, fanout);
     let mut changes = changes.into_iter().peekable();
     for entry in old.iter() {
         let entry = entry?;
-        let key = entry.key();
+        let key: Vec<u8> = entry.key().into_owned();
         while let Some((_, change)) = changes.next_if(|(changed, _)| *changed < key) {
             if let Some(added) = change {
                 writer.push(added)?;
@@ -205,6 +221,84 @@ mod tests {
         assert_eq!(placed, fresh);
         assert_eq!(root, fresh_root);
         assert_eq!(model.len() as u64, root.count);
+    }
+
+    mod model {
+        use proptest::collection::{btree_map, btree_set};
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            /// A tree rebuilt from random changes, at any narrow fan-out, has the entries
+            /// and the node bytes of a tree built from the model (a sorted map) with the
+            /// same changes applied.
+            #[test]
+            fn a_rebuilt_tree_is_the_tree_of_the_model(
+                old in btree_set(0u32..300, 0..120),
+                changes in btree_map(0u32..320, proptest::option::of(0u8..255), 0..60),
+                fanout in prop_oneof![Just(2usize), Just(3), Just(5), Just(16)],
+            ) {
+                let keys = ring();
+                let store = Store::default();
+                let mut blobs = Vec::new();
+                let mut writer = TreeWriter::with_fanout(
+                    |_: u8, bytes: &[u8]| {
+                        let sealed = seal_meta_blob(&node_key(), bytes)?;
+                        let reference =
+                            BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(2)));
+                        blobs.push(sealed);
+                        Ok(reference)
+                    },
+                    fanout,
+                );
+                for key in &old {
+                    writer.push(item(*key)).expect("pushes");
+                }
+                let old_root = writer.finish().expect("finishes");
+                for blob in blobs {
+                    store.put(blob);
+                }
+                let mut model: BTreeMap<u32, Item> = old.iter().map(|k| (*k, item(*k))).collect();
+                let mut by_key: BTreeMap<Vec<u8>, Option<Item>> = BTreeMap::new();
+                for (key, change) in &changes {
+                    let change = change.map(|value| Item { key: *key, value });
+                    match change {
+                        Some(entry) => model.insert(*key, entry),
+                        None => model.remove(key),
+                    };
+                    by_key.insert(key_bytes(*key), change);
+                }
+                let mut reader =
+                    TreeReader::with_fanout(old_root, &keys, store.source(), fanout).expect("opens");
+                let mut placed: Placed = Vec::new();
+                let new_root = rebuild_with_fanout(
+                    &mut reader,
+                    by_key,
+                    |level: u8, bytes: &[u8]| {
+                        placed.push((level, bytes.to_vec()));
+                        Ok(fake_ref(placed.len()))
+                    },
+                    fanout,
+                )
+                .expect("rebuilds");
+                let mut fresh: Placed = Vec::new();
+                let mut fresh_writer = TreeWriter::with_fanout(
+                    |level: u8, bytes: &[u8]| {
+                        fresh.push((level, bytes.to_vec()));
+                        Ok(fake_ref(fresh.len()))
+                    },
+                    fanout,
+                );
+                for entry in model.values() {
+                    fresh_writer.push(*entry).expect("pushes");
+                }
+                let fresh_root = fresh_writer.finish().expect("finishes");
+                prop_assert_eq!(new_root.count, model.len() as u64);
+                prop_assert_eq!(new_root, fresh_root);
+                prop_assert_eq!(placed, fresh);
+            }
+        }
     }
 
     #[test]

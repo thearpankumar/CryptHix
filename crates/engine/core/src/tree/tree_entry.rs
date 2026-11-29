@@ -1,5 +1,7 @@
 //! What a leaf of a tree holds.
 
+use std::borrow::Cow;
+
 use crypthix_types::cbor::{Decoder, Encoder};
 use crypthix_types::format_error::FormatError;
 
@@ -11,8 +13,9 @@ pub trait TreeEntry: Sized {
     /// The kind of meta blob the tree's nodes are.
     const KIND: MetaKind;
 
-    /// The sort key: nodes are ordered bytewise by it, strictly.
-    fn key(&self) -> Vec<u8>;
+    /// The sort key: nodes are ordered bytewise by it, strictly. An entry that holds its key as
+    /// bytes lends it, so a lookup does not allocate once per comparison.
+    fn key(&self) -> Cow<'_, [u8]>;
 
     /// Writes the entry as one CBOR item.
     ///

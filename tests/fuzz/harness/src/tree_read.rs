@@ -44,7 +44,7 @@ fn fixture() -> &'static Fixture {
         let key = MetaKey::derive(&kek, MetaContext::new(vault, MetaKind::KeyTable, epoch))
             .expect("derives");
         let entries: Vec<KeyEntry> = (0..4097).map(entry).collect();
-        let keys = entries.iter().map(TreeEntry::key).collect();
+        let keys = entries.iter().map(|e| e.key().into_owned()).collect();
         let (blobs, root) = write_sealed_tree(entries, &key).expect("builds");
         assert_eq!(blobs.len(), 3);
         let blobs = blobs
@@ -110,7 +110,8 @@ pub fn tree_read(data: &[u8]) {
                     !changed.iter().any(|c| *c),
                     "a changed blob was read as it was"
                 );
-                let keys: BTreeSet<Vec<u8>> = entries.iter().map(TreeEntry::key).collect();
+                let keys: BTreeSet<Vec<u8>> =
+                    entries.iter().map(|e| e.key().into_owned()).collect();
                 assert_eq!(keys, fixture.keys);
             }
             Err(error) => {
@@ -121,7 +122,7 @@ pub fn tree_read(data: &[u8]) {
         assert!(fetches.get() <= 3, "{} fetches", fetches.get());
     } else {
         let wanted = entry(u32::from(pick) % 4200);
-        let key = wanted.key();
+        let key = wanted.key().into_owned();
         match tree.get(&key) {
             Ok(found) => assert_eq!(found.is_some(), fixture.keys.contains(&key)),
             Err(error) => {

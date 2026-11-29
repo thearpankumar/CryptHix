@@ -157,3 +157,10 @@ path = "fuzz_targets/tree_read.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "table_load"
+path = "fuzz_targets/table_load.rs"
+test = false
+doc = false
+bench = false
