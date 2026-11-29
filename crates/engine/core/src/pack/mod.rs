@@ -32,3 +32,6 @@ pub const MAX_SIZE_CLASS: u8 = 24;
 pub const MIN_HEADER_LEN: u64 = 4096;
 /// The smallest length of a sealed blob in a pack: the CX-AEAD overhead (FS-60).
 pub const MIN_BLOB_LEN: u64 = 72;
+
+#[cfg(test)]
+pub(crate) use build_pack::{assemble, tests as test_support};

@@ -77,5 +77,6 @@ pub mod inner;
 pub mod limits;
 pub mod pack;
 pub mod pad;
+pub mod shard;
 #[cfg(test)]
 mod test_data;

@@ -57,12 +57,10 @@ impl PackKeys {
         &self.header
     }
 
-    #[expect(dead_code, reason = "used by the shard header")]
     pub(crate) const fn shard_header_key(&self) -> &SealKey {
         &self.shard_header
     }
 
-    #[expect(dead_code, reason = "used by the shard header")]
     pub(crate) const fn shard_nonce_key(&self) -> &ShardNonceKey {
         &self.shard_nonce
     }

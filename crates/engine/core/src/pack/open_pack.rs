@@ -119,8 +119,8 @@ mod tests {
     use crypthix_types::id::{PackId, VaultId};
 
     use super::*;
-    use crate::pack::build_pack::assemble;
-    use crate::pack::build_pack::tests::{data_key, keys};
+    use crate::pack::assemble;
+    use crate::pack::test_support::{data_key, keys};
     use crate::pack::{BuiltPack, build_pack};
 
     const CLASS: u8 = 18;
