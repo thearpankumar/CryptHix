@@ -16,3 +16,9 @@ timeout = 30
 # A 429 means the site is up but limiting how fast we ask (sentinelone.com does this to CI runners),
 # not that the link is dead, so it counts as reachable alongside lychee's default success codes.
 accept = ["100..=103", "200..=299", "429"]
+
+# GitHub answers 503 to CI runners that fetch many file pages at once, which the API token does
+# not cover, so ask it slowly. A 503 still counts as a failure.
+[hosts."github.com"]
+concurrency = 1
+request_interval = "2s"
