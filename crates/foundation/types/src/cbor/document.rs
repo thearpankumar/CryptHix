@@ -41,6 +41,21 @@ impl<'a> Document<'a> {
         Ok(Self { bytes })
     }
 
+    /// Checks that `bytes` starts with one CBOR item and returns it with the bytes after it,
+    /// which the caller checks (for example that they are all zero, FS-60).
+    ///
+    /// The rules and their order are those of [`parse`](Self::parse); the limits count the
+    /// bytes after the item as bytes left.
+    ///
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse), except that bytes after the item are not an error.
+    pub fn parse_prefix(bytes: &'a [u8], limits: &Limits) -> Result<(Self, &'a [u8]), FormatError> {
+        let len = validate::item_len(bytes, limits)?;
+        let (item, rest) = bytes.split_at(len);
+        Ok((Self { bytes: item }, rest))
+    }
+
     /// A decoder positioned on the top-level item.
     #[must_use]
     pub const fn root(&self) -> Decoder<'a> {
@@ -51,5 +66,34 @@ impl<'a> Document<'a> {
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prefix_item_comes_with_the_rest() {
+        // {-1: h'0000'} then three more bytes: the item ends in zero bytes, as the padding does.
+        let bytes = [0xa1, 0x20, 0x42, 0, 0, 0, 7, 0];
+        let (document, rest) = Document::parse_prefix(&bytes, &Limits::FORMAT_0).expect("an item");
+        assert_eq!(document.as_bytes(), &bytes[..5]);
+        assert_eq!(rest, &bytes[5..]);
+        assert_eq!(
+            Document::parse(&bytes, &Limits::FORMAT_0).map(|_| ()),
+            Err(FormatError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn a_prefix_that_is_not_an_item_is_still_an_error() {
+        // A head cut short, a non-canonical head and an empty input.
+        for bytes in [&[0x19, 1][..], &[0x18, 5, 0], &[]] {
+            assert!(
+                Document::parse_prefix(bytes, &Limits::FORMAT_0).is_err(),
+                "{bytes:?}"
+            );
+        }
     }
 }

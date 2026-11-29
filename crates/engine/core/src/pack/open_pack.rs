@@ -27,10 +27,8 @@ use crate::pack::{
 /// the one CBOR item (`Padding`), the CBOR (`NonCanonical`, `Schema`, `Limit` and the like),
 /// that the header names this pack and kind (`Binding`), then every entry's bounds (`Layout`).
 ///
-/// The header's padding is found by dropping trailing zero bytes. The last atom of the header
-/// is a blob length and just before it an offset, `uint`s that are one zero byte each when 0,
-/// so the item is also tried with one and with two more zero bytes; no other atom of the header
-/// ends in a zero byte.
+/// The header is one CBOR item followed by zero bytes: the item is decoded first, whatever its
+/// last bytes are, and only then is the rest required to be zero.
 ///
 /// # Errors
 ///
@@ -68,26 +66,12 @@ pub fn open_pack_header(
         .field(keys.pack_id().as_bytes())
         .u8(kind.code());
     let plaintext = cx_aead::open(keys.header_key(), &aad, sealed)?;
-    let bytes = plaintext.as_slice();
-    let used = bytes
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .map_or(0, |last| last + 1);
-    let parse = |end: usize| {
-        Document::parse(&bytes[..end], &Limits::FORMAT_0).map_err(|error| match error {
-            // A non-zero byte after the item is not part of any item: it is bad padding.
-            FormatError::TrailingBytes => FormatError::Padding,
-            other => other,
-        })
-    };
-    let document = match parse(used) {
-        Ok(document) => document,
-        Err(error) => (1..=2)
-            .map(|extra| used + extra)
-            .take_while(|end| *end <= bytes.len())
-            .find_map(|end| parse(end).ok())
-            .ok_or(error)?,
-    };
+    // One CBOR item, then only zero bytes (FS-60). The item is read whole first, so a length
+    // or an unknown field that ends in zero bytes is never mistaken for padding.
+    let (document, padding) = Document::parse_prefix(plaintext.as_slice(), &Limits::FORMAT_0)?;
+    if padding.iter().any(|byte| *byte != 0) {
+        return Err(FormatError::Padding.into());
+    }
     let mut map = document.root().map()?;
     let pack_id = PackId::try_from_bytes(map.required(-1)?.bytes_exact::<16>()?)?;
     let pack_kind = map.required(-2)?.uint()?;

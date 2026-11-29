@@ -30,6 +30,16 @@ struct Frame {
 /// tag or simple value (`NonCanonical`), then the map-key rules (`Schema`), then the value's own
 /// rules and limits.
 pub(crate) fn document(input: &[u8], limits: &Limits) -> Result<(), FormatError> {
+    if item_len(input, limits)? == input.len() {
+        Ok(())
+    } else {
+        Err(FormatError::TrailingBytes)
+    }
+}
+
+/// Checks that `input` starts with one CBOR item as [`document`] does, and returns its length.
+/// The bytes after the item are not looked at, but count as bytes left for the limits.
+pub(crate) fn item_len(input: &[u8], limits: &Limits) -> Result<usize, FormatError> {
     if input.len() > limits.max_document_len() {
         return Err(FormatError::Limit);
     }
@@ -122,11 +132,7 @@ pub(crate) fn document(input: &[u8], limits: &Limits) -> Result<(), FormatError>
             break;
         }
     }
-    if position == input.len() {
-        Ok(())
-    } else {
-        Err(FormatError::TrailingBytes)
-    }
+    Ok(position)
 }
 
 /// Records that an item filled a slot of the innermost container, and checks key order.

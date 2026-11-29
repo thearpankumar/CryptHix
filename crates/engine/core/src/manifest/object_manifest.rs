@@ -101,7 +101,8 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// - [`FormatError::Schema`] for `object_version` 0 or more chunks than `u32::MAX`.
+    /// - [`FormatError::ZeroValue`] for `object_version` 0 (FS-04), [`FormatError::Schema`] for
+    ///   more chunks than `u32::MAX`.
     /// - [`FormatError::Rollback`] unless `prev_manifest_hash` is null exactly at version 1.
     /// - [`FormatError::Limit`] if a chunk length does not fit the tree's `u32`, or the body
     ///   breaks the CBOR limits.
@@ -109,7 +110,10 @@ impl Manifest {
     ///   `plain_len`.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         let count = self.chunks.len() as u64;
-        if count > u64::from(u32::MAX) || self.object_version == 0 {
+        if self.object_version == 0 {
+            return Err(FormatError::ZeroValue);
+        }
+        if count > u64::from(u32::MAX) {
             return Err(FormatError::Schema);
         }
         self.check_chain_fields()?;
@@ -140,8 +144,8 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// The [`FormatError`] of the CBOR rules or the schema; `Schema` also for version 0 and a
-    /// count over `u32::MAX`.
+    /// The [`FormatError`] of the CBOR rules or the schema; `ZeroValue` for version 0 (FS-04) and
+    /// `Schema` for a count over `u32::MAX`.
     pub(crate) fn parse(body: &[u8]) -> Result<ParsedManifest, FormatError> {
         let document = Document::parse(body, &Limits::FORMAT_0)?;
         let mut map = document.root().map()?;
@@ -188,7 +192,11 @@ impl Manifest {
         // an unknown negative key is `UnknownCritical`.
         map.finish()?;
 
-        if chunk_count > u64::from(u32::MAX) || object_version == 0 {
+        // FS-04: a counter of 0 is `ZeroValue`; a count that does not fit 32 bits is `Schema`.
+        if object_version == 0 {
+            return Err(FormatError::ZeroValue);
+        }
+        if chunk_count > u64::from(u32::MAX) {
             return Err(FormatError::Schema);
         }
         Ok(ParsedManifest {
@@ -514,8 +522,11 @@ pub(crate) mod tests {
     fn version_and_chain_fields_must_agree() {
         let mut zero = manifest(1);
         zero.object_version = 0;
-        assert_eq!(Manifest::decode(&broken(&zero)), Err(FormatError::Schema));
-        assert_eq!(zero.encode(), Err(FormatError::Schema));
+        assert_eq!(
+            Manifest::decode(&broken(&zero)),
+            Err(FormatError::ZeroValue)
+        );
+        assert_eq!(zero.encode(), Err(FormatError::ZeroValue));
         let mut first_with_prev = manifest(1);
         first_with_prev.prev_manifest_hash = Some(Hash32::try_from_bytes(id(9)).expect("non-zero"));
         assert_eq!(
