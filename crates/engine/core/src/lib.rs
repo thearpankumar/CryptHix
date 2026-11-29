@@ -92,5 +92,6 @@ pub mod manifest;
 pub mod pack;
 pub mod pad;
 pub mod shard;
+pub mod table;
 #[cfg(test)]
 mod test_data;

@@ -1,0 +1,313 @@
+//! A pack record of the pack table (FS-58, `pack-record` of section 10.5).
+
+use crypthix_crypto::hash::Hash32;
+use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{Epoch, PackId, ShardId};
+
+use crate::pack::{MAX_SIZE_CLASS, MIN_SIZE_CLASS, PackKind};
+use crate::table::blob_ref::read_epoch;
+
+/// Everything the pack table knows about one pack: its ID and insertion order, its size class,
+/// the erasure parameters, the shards that hold it, the hash of the whole pack, and the pack key
+/// wrapped under an epoch (section 9.7).
+///
+/// A reader keeps only the keys it knows: unknown non-critical keys are ignored and are not
+/// written back, since FS-90 lets a writer drop them from tree nodes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PackRecord {
+    /// The pack's random ID, unique in the pack table.
+    pub pack_id: PackId,
+    /// Insertion order, from 1; the table's sort key.
+    pub pack_seq: u64,
+    /// `log2` of the pack length, 18 to 24.
+    pub size_class: u8,
+    /// Data shards, 1 to 255.
+    pub k: u8,
+    /// Parity shards, 0 to 254, with `k + m <= 255`.
+    pub m: u8,
+    /// The shard IDs, in shard index order; `k + m` of them.
+    pub shard_ids: Vec<ShardId>,
+    /// `H(hash/pack, pack)`.
+    pub pack_hash: Hash32,
+    /// The epoch whose `K_pkwrap_e` wraps the pack key.
+    pub wrap_epoch: Epoch,
+    /// The 104-byte pack-key wrap (section 9.7).
+    pub wrap: [u8; 104],
+    /// Data or meta blobs.
+    pub pack_kind: PackKind,
+}
+
+impl PackRecord {
+    /// Writes the map.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Limit`] if it nests deeper than format 0 allows.
+    pub fn write(&self, encoder: &mut Encoder) -> Result<(), FormatError> {
+        encoder.map(|map| {
+            map.entry(-1, |e| {
+                e.bytes(self.pack_id.as_bytes());
+                Ok(())
+            })?;
+            map.entry(-2, |e| {
+                e.uint(self.pack_seq);
+                Ok(())
+            })?;
+            map.entry(-3, |e| {
+                e.uint(u64::from(self.size_class));
+                Ok(())
+            })?;
+            map.entry(-4, |e| {
+                e.uint(u64::from(self.k));
+                Ok(())
+            })?;
+            map.entry(-5, |e| {
+                e.uint(u64::from(self.m));
+                Ok(())
+            })?;
+            map.entry(-6, |e| {
+                e.array(|e| {
+                    for id in &self.shard_ids {
+                        e.bytes(id.as_bytes());
+                    }
+                    Ok(())
+                })
+            })?;
+            map.entry(-7, |e| {
+                e.bytes(self.pack_hash.as_bytes());
+                Ok(())
+            })?;
+            map.entry(-8, |e| {
+                e.uint(u64::from(self.wrap_epoch.get()));
+                Ok(())
+            })?;
+            map.entry(-9, |e| {
+                e.bytes(&self.wrap);
+                Ok(())
+            })?;
+            map.entry(-10, |e| {
+                e.uint(u64::from(self.pack_kind.code()));
+                Ok(())
+            })
+        })
+    }
+
+    /// Reads the map. The checks run in key order and the first failure is the error (FS-93).
+    ///
+    /// # Errors
+    ///
+    /// `Schema` for a missing key, a wrong type or size, or a value outside its range
+    /// (`size_class` 18 to 24, `k` 1 to 255, `m` 0 to 254, `pack_kind` 1 or 2, epochs of 32
+    /// bits); `ZeroValue` for an all-zero ID or hash, a `pack_seq` or epoch of 0 (FS-03,
+    /// FS-04); `Layout` if `k + m` is over 255 or `shard_ids` does not hold `k + m` IDs,
+    /// decided before any ID is read; `UnknownCritical` (FS-20).
+    pub fn read(item: Decoder<'_>) -> Result<Self, FormatError> {
+        let mut map = item.map()?;
+        let pack_id = PackId::try_from_bytes(map.required(-1)?.bytes_exact()?)?;
+        let pack_seq = map.required(-2)?.uint()?;
+        if pack_seq == 0 {
+            return Err(FormatError::ZeroValue);
+        }
+        let size_class = ranged(map.required(-3)?, MIN_SIZE_CLASS, MAX_SIZE_CLASS)?;
+        let k = ranged(map.required(-4)?, 1, 255)?;
+        let m = ranged(map.required(-5)?, 0, 254)?;
+        let ids = map.required(-6)?.array()?;
+        // `k + m` IDs, decided from the head of the array before one is read or stored.
+        if u16::from(k) + u16::from(m) > 255 || ids.len() != usize::from(k) + usize::from(m) {
+            return Err(FormatError::Layout);
+        }
+        let shard_ids = ids
+            .map(|id| ShardId::try_from_bytes(id?.bytes_exact()?))
+            .collect::<Result<Vec<ShardId>, FormatError>>()?;
+        let pack_hash = Hash32::try_from_bytes(map.required(-7)?.bytes_exact()?)?;
+        let wrap_epoch = read_epoch(map.required(-8)?)?;
+        let wrap = map.required(-9)?.bytes_exact()?;
+        let pack_kind = u8::try_from(map.required(-10)?.uint()?)
+            .ok()
+            .and_then(PackKind::from_code)
+            .ok_or(FormatError::Schema)?;
+        map.finish()?;
+        Ok(Self {
+            pack_id,
+            pack_seq,
+            size_class,
+            k,
+            m,
+            shard_ids,
+            pack_hash,
+            wrap_epoch,
+            wrap,
+            pack_kind,
+        })
+    }
+
+    /// The record in a document of its own.
+    ///
+    /// # Errors
+    ///
+    /// Any error of [`Document::parse`] or [`PackRecord::read`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        Self::read(Document::parse(bytes, &Limits::FORMAT_0)?.root())
+    }
+
+    /// The tree key of this record in the pack table: `u64be(pack_seq)`.
+    #[must_use]
+    pub fn key(&self) -> [u8; 8] {
+        self.pack_seq.to_be_bytes()
+    }
+}
+
+/// A `u8` in `low..=high`; anything else is `Schema`.
+fn ranged(item: Decoder<'_>, low: u8, high: u8) -> Result<u8, FormatError> {
+    u8::try_from(item.uint()?)
+        .ok()
+        .filter(|value| (low..=high).contains(value))
+        .ok_or(FormatError::Schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::test_support::{
+        array, bstr, map, record, record_entries, uint, with, without,
+    };
+
+    fn decode(entries: &[(i64, Vec<u8>)]) -> Result<PackRecord, FormatError> {
+        PackRecord::decode(&map(entries))
+    }
+
+    fn ok(entries: &[(i64, Vec<u8>)]) -> bool {
+        decode(entries).is_ok()
+    }
+
+    fn ids(n: usize) -> Vec<u8> {
+        array(
+            &(0..n)
+                .map(|i| bstr(&[u8::try_from(i % 250).expect("small") + 1; 32]))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn a_record_round_trips_and_the_key_is_the_sequence() {
+        let original = record(7, 300);
+        let mut encoder = Encoder::new();
+        original.write(&mut encoder).expect("writes");
+        let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
+        assert_eq!(PackRecord::decode(&bytes), Ok(original.clone()));
+        assert_eq!(original.key(), [0, 0, 0, 0, 0, 0, 1, 44]);
+        let parsed = decode(&record_entries()).expect("the sample entries are valid");
+        assert_eq!((parsed.k, parsed.m, parsed.size_class), (1, 0, 18));
+        assert_eq!(parsed.pack_kind, PackKind::Meta);
+        assert_eq!(parsed.pack_seq, 1);
+    }
+
+    #[test]
+    fn every_range_is_checked_at_its_edges() {
+        let schema = Err(FormatError::Schema);
+        let at = |key: i64, value: u64| decode(&with(&record_entries(), key, uint(value)));
+        assert_eq!(at(-3, 17), schema);
+        assert!(at(-3, 18).is_ok() && at(-3, 24).is_ok());
+        assert_eq!(at(-3, 25), schema);
+        assert_eq!(at(-4, 0), schema);
+        assert_eq!(at(-4, 256), schema);
+        assert_eq!(at(-5, 255), schema);
+        assert_eq!(at(-10, 0), schema);
+        assert_eq!(at(-10, 3), schema);
+        assert_eq!(at(-2, 0), Err(FormatError::ZeroValue));
+        assert!(at(-2, u64::MAX).is_ok());
+        assert_eq!(at(-8, 0), Err(FormatError::ZeroValue));
+        assert_eq!(at(-8, 1 << 32), schema);
+        assert!(at(-8, u64::from(u32::MAX)).is_ok());
+        assert_eq!(decode(&with(&record_entries(), -3, bstr(&[18]))), schema);
+    }
+
+    #[test]
+    fn k_plus_m_and_the_shard_list_are_consistent() {
+        let layout = Err(FormatError::Layout);
+        let shape = |k: u64, m: u64, shards: usize| {
+            let mut entries = with(&record_entries(), -4, uint(k));
+            entries = with(&entries, -5, uint(m));
+            decode(&with(&entries, -6, ids(shards)))
+        };
+        assert!(shape(1, 0, 1).is_ok());
+        assert!(shape(2, 1, 3).is_ok());
+        assert!(shape(255, 0, 255).is_ok());
+        assert!(shape(1, 254, 255).is_ok());
+        assert_eq!(shape(255, 1, 256), layout);
+        assert_eq!(shape(2, 254, 256), layout);
+        assert_eq!(shape(1, 0, 0), layout);
+        assert_eq!(shape(1, 0, 2), layout);
+        assert_eq!(shape(2, 1, 2), layout);
+        // A list far over 255 is refused from its head, before any ID is read.
+        assert_eq!(shape(1, 0, 1000), layout);
+    }
+
+    #[test]
+    fn sizes_and_zero_values_are_checked() {
+        let schema = Err(FormatError::Schema);
+        let zero = Err(FormatError::ZeroValue);
+        assert!(ok(&record_entries()));
+        for key in [-1, -2, -3, -4, -5, -6, -7, -8, -9, -10] {
+            assert_eq!(
+                decode(&without(&record_entries(), key)),
+                schema,
+                "missing {key}"
+            );
+        }
+        assert_eq!(decode(&with(&record_entries(), -1, bstr(&[7; 15]))), schema);
+        assert_eq!(decode(&with(&record_entries(), -1, bstr(&[0; 16]))), zero);
+        assert_eq!(decode(&with(&record_entries(), -7, bstr(&[0; 32]))), zero);
+        assert_eq!(decode(&with(&record_entries(), -7, bstr(&[1; 31]))), schema);
+        assert_eq!(
+            decode(&with(&record_entries(), -6, array(&[bstr(&[0; 32])]))),
+            zero
+        );
+        assert_eq!(
+            decode(&with(&record_entries(), -6, array(&[bstr(&[1; 31])]))),
+            schema
+        );
+        assert_eq!(decode(&with(&record_entries(), -6, bstr(&[1; 32]))), schema);
+        assert_eq!(
+            decode(&with(&record_entries(), -9, bstr(&[1; 103]))),
+            schema
+        );
+        assert_eq!(
+            decode(&with(&record_entries(), -9, bstr(&[1; 105]))),
+            schema
+        );
+    }
+
+    #[test]
+    fn the_first_failing_key_decides() {
+        let mut entries = with(&record_entries(), -3, uint(99));
+        entries = with(&entries, -2, uint(0));
+        assert_eq!(
+            decode(&entries),
+            Err(FormatError::ZeroValue),
+            "-2 comes before -3"
+        );
+        entries = with(&entries, -2, uint(5));
+        assert_eq!(decode(&entries), Err(FormatError::Schema));
+    }
+
+    #[test]
+    fn unknown_keys_follow_fs_20() {
+        assert_eq!(
+            decode(&with(&record_entries(), -11, uint(1))),
+            Err(FormatError::UnknownCritical)
+        );
+        assert!(ok(&with(&record_entries(), 1, uint(1))));
+        assert!(ok(&with(&record_entries(), 4096, bstr(b"x"))));
+        assert!(ok(&with(&record_entries(), 0x2a2a, uint(1))));
+        // A dropped unknown key does not come back: the rewrite is the known fields only.
+        let parsed = decode(&with(&record_entries(), 1, uint(1))).expect("valid");
+        let mut encoder = Encoder::new();
+        parsed.write(&mut encoder).expect("writes");
+        assert_eq!(
+            encoder.finish(&Limits::FORMAT_0),
+            Ok(map(&record_entries()))
+        );
+    }
+}
