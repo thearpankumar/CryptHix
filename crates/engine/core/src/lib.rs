@@ -1,11 +1,11 @@
 //! Write and read pipeline: chunk, compress, pad, encrypt, hash and sign.
 //!
 //! This crate holds the data path, in the fixed order of FS-51: chunk → compress → pad →
-//! encrypt → pack → shard. Manifests, packs, the storage tables, the path index and the signed
-//! vault root are here; the whole write and read path comes later in the same item. The crate stays a
-//! pure library: keys and verified certificates come in as typed inputs from the key hierarchy
-//! (E6). Nothing here stores anything yet; the write and read path, which will go through the
-//! `Backend` trait of `crypthix-types`, comes later in the same item.
+//! encrypt → pack → shard. Manifests, packs, the storage tables, the path index, the signed vault
+//! root and the whole write and read path over the `Backend` trait of `crypthix-types` are here.
+//! The crate stays a pure library: keys, signers, verified certificates and the last accepted
+//! root come in as typed inputs from the key hierarchy (E6) and the local storage item, which
+//! add real files, locking and garbage collection.
 //!
 //! - [`chunk`]: FastCDC 2020 with a secret per-vault gear table, 64 KiB / 256 KiB / 1 MiB, for
 //!   ordinary objects, and fixed 1 MiB chunks for secret-class objects (FS-52), over memory
@@ -49,6 +49,14 @@
 //! chunkers have been attacked from observed chunk sizes; Padmé only coarsens those sizes and
 //! packs hide them (T-84).
 //!
+//! - [`write`]: [`Writer::commit`](write::Writer::commit), the write path in the order of FS-87
+//!   with the read-after-write check of FS-88 and chunk reuse, from a source of plaintext bytes to
+//!   a signed root put with `IfAbsent`;
+//! - [`read`]: [`VaultReader`](read::VaultReader) and [`ObjectRead`](read::ObjectRead), the read
+//!   path from the trees of a verified root to one authentic chunk at a time, complete and
+//!   trusted as a whole only when [`finish`](read::ObjectRead::finish) has checked
+//!   `plaintext_mac`.
+//!
 //! Errors are [`WriteError`](error::WriteError) and [`ReadError`](error::ReadError). A blob
 //! that does not match what refers to it is always a
 //! [`FormatError`](crypthix_types::format_error::FormatError), the first failing check of
@@ -90,6 +98,122 @@
 //!     let opened = opener.open(&mut decompressor, sealed.entry(), sealed.sealed())?;
 //!     assert_eq!(opened.as_slice(), chunk);
 //! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A complete write and read: a vault with one device and one epoch (every verified input a key
+//! hierarchy would make is built by hand here), one commit of a file, the root opened as a reader
+//! opens it, and the file read back whole and checked.
+//!
+//! ```
+//! use std::io::Cursor;
+//!
+//! use crypthix_core::blob::ObjectClass;
+//! use crypthix_core::chunk::GearTable;
+//! use crypthix_core::index::{EntryKind, IndexPath};
+//! use crypthix_core::manifest::ManifestSigner;
+//! use crypthix_core::read::{TreeRoots, VaultReader};
+//! use crypthix_core::root::{
+//!     ActiveEpoch, ConfigFacts, DeviceSetEntry, DeviceSetFacts, DeviceStatus, EpochEntry,
+//!     EpochState, LastAccepted, ParsedRoot, RootInputs, VerifiedCertificate, VerifiedConfig,
+//!     VerifiedDeviceSet,
+//! };
+//! use crypthix_core::table::{EpochKeyring, EpochKeys};
+//! use crypthix_core::write::{
+//!     Base, Change, CommitOutcome, CommitParams, RootExtras, Writer, WriterLimits,
+//! };
+//! use crypthix_crypto::hash::Hash32;
+//! use crypthix_crypto::key::KdfKey;
+//! use crypthix_crypto::sign::SigningKey;
+//! use crypthix_testkit::MemoryBackend;
+//! use crypthix_types::backend::ReadMode;
+//! use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, KeyringGen, VaultId};
+//! use crypthix_types::registry::{Features, FormatVersion, SuiteId};
+//!
+//! // The vault's identity and the device that writes: inputs of the key hierarchy (E6).
+//! let hash = |n: u8| Hash32::try_from_bytes([n; 32]);
+//! let vault_id = VaultId::try_from_bytes([1; 16])?;
+//! let device_id = DeviceId::try_from_bytes([8; 16])?;
+//! let signer = SigningKey::from_seed(&[8; 32])?;
+//! let epoch = Epoch::try_new(2)?;
+//! let kek = KdfKey::from_bytes([5; 32])?;
+//! let mut ring = EpochKeyring::new(vault_id);
+//! ring.insert(EpochKeys::derive(&kek, vault_id, epoch)?)?;
+//! let config = VerifiedConfig::from_verified(ConfigFacts {
+//!     vault_id,
+//!     config_hash: hash(5)?,
+//!     format_version: FormatVersion::V0,
+//!     min_format_version: 0,
+//!     suite_id: SuiteId::SUITE_0001,
+//!     features: Features::EMPTY,
+//!     min_device_set_seq: DeviceSetSeq::try_new(1)?,
+//!     min_device_set_hash: hash(0x31)?,
+//! });
+//! let device_set = VerifiedDeviceSet::from_verified(DeviceSetFacts {
+//!     vault_id,
+//!     seq: DeviceSetSeq::try_new(6)?,
+//!     hash: hash(7)?,
+//!     devices: vec![DeviceSetEntry { device_id, cert_hash: hash(9)?, status: DeviceStatus::Active }],
+//! });
+//! let certificates = [VerifiedCertificate::from_verified(
+//!     signer.verifying_key(), vault_id, device_id, hash(9)?, 0b11,
+//! )];
+//! let active = ActiveEpoch::from_verified(epoch, hash(12)?, &kek);
+//! let inputs = RootInputs {
+//!     config: &config,
+//!     device_set: &device_set,
+//!     certificates: &certificates,
+//!     active_epoch: &active,
+//! };
+//!
+//! // Write: one file, as a stream, into a backend. The root is put last, with `IfAbsent`.
+//! let gear = GearTable::derive(&KdfKey::from_bytes([7; 32])?, &vault_id)?;
+//! let backend = MemoryBackend::new();
+//! let file = b"the contents of a file ".repeat(50_000);
+//! let params = CommitParams {
+//!     inputs,
+//!     signer: &signer,
+//!     device_id,
+//!     other_signers: &[],
+//!     extras: RootExtras {
+//!         epochs: vec![EpochEntry { epoch, file_hash: hash(12)?, state: EpochState::Active }],
+//!         keyring_gen: KeyringGen::try_new(1)?,
+//!         gc_candidates: None,
+//!         device_names: Vec::new(),
+//!         superseded_share_sets: Vec::new(),
+//!     },
+//!     min_format_version: 0,
+//!     features: Features::EMPTY,
+//!     now: 1_700_000_000,
+//! };
+//! let writer = Writer::new(&backend, &ring, &gear, WriterLimits::DEFAULT);
+//! let change = Change::PutFile {
+//!     path: IndexPath::try_new(b"docs/notes.txt")?,
+//!     class: ObjectClass::Ordinary,
+//!     source: Box::new(Cursor::new(file.clone())),
+//! };
+//! let CommitOutcome::Committed(root_file) = writer.commit(Base::Empty, vec![change], &params)?
+//! else {
+//!     panic!("a first commit cannot lose a race");
+//! };
+//!
+//! // Read: verify and open the root (FS-79), look up the path, read the file chunk by chunk and
+//! // finish, which checks `plaintext_mac`. Only then is the file complete.
+//! let opened = ParsedRoot::parse(root_file.bytes(), &config)?
+//!     .verify(&params.inputs, &LastAccepted::Nothing)?
+//!     .open(&active)?;
+//! let reader = VaultReader::open(&backend, &ring, TreeRoots::from(&opened), ReadMode::Cached, None)?;
+//! let entry = reader.entry(b"docs/notes.txt")?.expect("the file is in the index");
+//! let EntryKind::File(file_entry) = entry.kind() else { panic!("a file") };
+//! let verifying = signer.verifying_key();
+//! let mut read = reader.open_file(file_entry, &[ManifestSigner::from_verified(&verifying, device_id)])?;
+//! let mut contents = Vec::new();
+//! while let Some(chunk) = read.next_chunk()? {
+//!     contents.extend_from_slice(chunk.as_slice());
+//! }
+//! let complete = read.finish()?;
+//! assert_eq!(complete.plaintext_len, file.len() as u64);
+//! assert_eq!(contents, file);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 

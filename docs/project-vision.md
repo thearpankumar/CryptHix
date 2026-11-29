@@ -897,6 +897,7 @@ Dates are estimates, not commitments.
 - **Much of the protection is access control.** Encryption adds safety for stolen disks, backups and cloud sync, plus rotation and verifiable history.
 - **Re-encryption costs I/O.** Rotating 1 TB of data keys means reading and writing 1 TB; rate budgets keep it in the background.
 - **FUSE adds overhead**, and secret classes use direct I/O with no page cache. FUSE passthrough (Linux 6.9+) would help, but it needs a plaintext backing file, so CryptHix never uses it ([threat model M-1](threat-model.md#111-new-mitigations-design-requirements)).
+- **One object has a size limit.** A version's manifest holds the whole chunk list and must fit one blob in one 16 MiB pack, so an object is at most 212,313 chunks: about 52 GiB at the 256 KiB average chunk size (13 GiB of 64 KiB chunks, 207 GiB of 1 MiB chunks). A larger write fails with `Limit` before it stores more than it must; raising the limit needs a format change ([format spec 2.2](format-spec.md#22-limits-of-format-0-in-phase-1)).
 - **Metadata leaks remain**: number of shards, commits and devices, timing, which device signed each commit, and approximate sizes ([format spec 2.1](format-spec.md#21-what-a-backend-learns)).
 - **Deleting a file is not erasure** until the deletion horizon has passed; changing a passphrase does not revoke the old one ([format spec 2.2](format-spec.md#22-limits-of-format-0-in-phase-1)).
 - **Unaudited crypto is experimental.** No production use before the 1.0 audit.

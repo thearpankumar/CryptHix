@@ -58,7 +58,11 @@ impl From<WriteError> for RebuildError {
 /// the same nodes, whatever the history (section 10.5). Memory is that of one pass of the
 /// reader and the writer, never the whole tree. The old tree is checked as it is read (FS-72),
 /// so a damaged old tree stops the rebuild with the reader's error. The cost is one pass over
-/// the whole tree; reusing the nodes before the first change is part 7's work.
+/// the whole tree, and every node of the new tree is sealed and stored again. Reusing the
+/// unchanged nodes was weighed in part 7 and left out: a reused blob must not be a garbage
+/// collection candidate (FS-91, which the local storage item implements), and the reader gives
+/// no node-level access yet. The result would be the same tree, so it can be added without a
+/// format change.
 ///
 /// # Errors
 ///
