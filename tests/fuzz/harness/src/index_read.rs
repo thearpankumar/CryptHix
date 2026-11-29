@@ -20,7 +20,8 @@ use crypthix_types::id::{BlobId, DekId, Epoch, ObjectId, VaultId};
 /// The directories a listing or walk may ask for, by pick.
 const DIRECTORIES: [&str; 8] = ["", "a", "a/b", "big", "zz", "a-b", "a/b/c", "b"];
 
-/// A tree of 4,110 entries: two leaves of 4,096 and 14 and a root, sealed.
+/// A tree of 4,110 entries, sealed: cut at keyed boundaries (FS-95) into about 80 nodes in two or
+/// three levels.
 struct Fixture {
     ring: EpochKeyring,
     blobs: Vec<(BlobId, Vec<u8>)>,
@@ -147,7 +148,6 @@ pub fn index_read(data: &[u8]) {
         .collect();
     let outcome: Result<(), ReadError>;
     let limit;
-
     match mode % 4 {
         0 | 3 => {
             let walk_all = mode % 4 == 0;

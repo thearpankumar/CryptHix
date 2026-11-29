@@ -46,6 +46,10 @@ name = "inner"
 harness = false
 
 [[test]]
+name = "split_epoch"
+required-features = ["vectors"]
+
+[[test]]
 name = "tv07"
 required-features = ["vectors"]
 

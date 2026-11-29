@@ -172,6 +172,26 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         rule(4, 1),
         true,
     );
+    // Natural and forced cuts in one tree: a forced cut does not reset the count.
+    add(
+        "3,000 ordinary files with the fan-out lowered to 20: forced cuts by count fall between the keyed ones, in the leaves and above",
+        "SplitMixed",
+        3000,
+        (100, -1, 0),
+        Bounds { fanout: 20, ..REAL },
+        true,
+    );
+    add(
+        "2,000 ordinary files with the size bound lowered to 3,000 bytes: forced cuts by size among keyed ones, in the inner levels too",
+        "SplitMixed",
+        2000,
+        (100, -1, 0),
+        Bounds {
+            max_bytes: 3000,
+            ..REAL
+        },
+        true,
+    );
     // No natural cut: the bounds alone.
     add(
         "4,096 ordinary files with no natural cut fit one node",

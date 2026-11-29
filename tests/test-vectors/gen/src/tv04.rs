@@ -152,6 +152,7 @@ fn derived_key_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         derived("K_split_e of the key table (kind 0x04)", "MacKey", &i.kek, None, "tree-split-key", &cat(&[&ve, &[0x04]])),
         derived("K_split_e of the location tree (kind 0x05)", "MacKey", &i.kek, None, "tree-split-key", &cat(&[&ve, &[0x05]])),
         derived("K_split_e of the pack table (kind 0x06)", "MacKey", &i.kek, None, "tree-split-key", &cat(&[&ve, &[0x06]])),
+        derived("K_split_e of the GC-candidate tree (kind 0x08)", "MacKey", &i.kek, None, "tree-split-key", &cat(&[&ve, &[0x08]])),
         derived("K_root_s", "SealKey", &i.kek_active, None, "root-seal", &cat(&[v, &root_seq])),
         derived("K_man, salted with dek_salt", "SealKey", &i.dek, Some(&i.dek_salt), "manifest-key", &vod),
         derived("K_chunk, salted with dek_salt", "SealKey", &i.dek, Some(&i.dek_salt), "chunk-key", &vod),

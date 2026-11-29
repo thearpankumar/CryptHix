@@ -12,7 +12,9 @@ use crate::blob::{MetaContext, MetaKind};
 
 /// `K_split_e` of one kind of tree in one epoch of one vault: a MAC key, used for nothing but
 /// the keyed word of an item. A writer asks it for one word per item, and the item is a candidate to
-/// end its node if the word has its top bits zero (FS-95). A reader never needs it.
+/// end its node if the word has its top bits zero (FS-95). A reader never uses it: it checks no
+/// cut. A holder of an epoch's keys derives it with the others all the same, a slot of the key
+/// pool and about 0.4 µs a tree (`measure_tests`), so a pure reader pays that and no mapping.
 pub struct SplitKey {
     key: MacKey,
     kind: MetaKind,
@@ -76,10 +78,10 @@ impl SplitKey {
             Some(Force::Never) => return u64::MAX,
             None => {}
         }
-        let mut input = Vec::with_capacity(key.len() + 1);
-        input.push(level);
-        input.extend_from_slice(key);
-        u64::from_be_bytes(mac::mac(&self.key, &input).prefix::<8>())
+        // The level byte and then the key, fed to the MAC in parts: no copy of the key.
+        let mut word = mac::Mac::new(&self.key);
+        word.update(&[level]).update(key);
+        u64::from_be_bytes(word.finalize().prefix::<8>())
     }
 
     /// A key that forces every word, for tests of the bounds.
@@ -119,22 +121,33 @@ mod tests {
 
     #[test]
     fn the_word_is_the_mac_under_the_registered_label_and_context() {
-        let split = SplitKey::derive(&kek(), &context(MetaKind::Index, 2, 1)).expect("derives");
-        let mut ctx = vec![1u8; 16];
-        ctx.extend_from_slice(&2u32.to_be_bytes());
-        ctx.push(0x03);
-        let key: MacKey = kdf::kdf(
-            &kek(),
-            None,
-            MacKeyLabel::TreeSplitKey,
-            &KdfContext::from_bytes(ctx),
-        )
-        .expect("derives");
-        let mut input = vec![4u8];
-        input.extend_from_slice(b"some/path");
-        let expected = u64::from_be_bytes(mac::mac(&key, &input).prefix::<8>());
-        assert_eq!(split.word(4, b"some/path"), expected);
-        assert_ne!(expected, 0);
+        // Every tree of FS-95 item 6 has its own kind byte in the context: 0x03 index, 0x04 key
+        // table, 0x05 location, 0x06 pack table and 0x08 GC candidates.
+        let kinds = [
+            (MetaKind::Index, 0x03u8),
+            (MetaKind::KeyTable, 0x04),
+            (MetaKind::Location, 0x05),
+            (MetaKind::PackTable, 0x06),
+            (MetaKind::GcCandidate, 0x08),
+        ];
+        for (kind, code) in kinds {
+            let split = SplitKey::derive(&kek(), &context(kind, 2, 1)).expect("derives");
+            let mut ctx = vec![1u8; 16];
+            ctx.extend_from_slice(&2u32.to_be_bytes());
+            ctx.push(code);
+            let key: MacKey = kdf::kdf(
+                &kek(),
+                None,
+                MacKeyLabel::TreeSplitKey,
+                &KdfContext::from_bytes(ctx),
+            )
+            .expect("derives");
+            let mut input = vec![4u8];
+            input.extend_from_slice(b"some/path");
+            let expected = u64::from_be_bytes(mac::mac(&key, &input).prefix::<8>());
+            assert_eq!(split.word(4, b"some/path"), expected, "{kind:?}");
+            assert_ne!(expected, 0);
+        }
     }
 
     #[test]

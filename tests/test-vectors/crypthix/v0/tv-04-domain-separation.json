@@ -1242,6 +1242,21 @@
         },
         {
           "tcId": 93,
+          "comment": "K_split_e of the GC-candidate tree (kind 0x08)",
+          "flags": [
+            "DerivedKey"
+          ],
+          "inputs": {
+            "ikm": "1ab2f8a62a94c1d28d1bd6a0b6d25870e9c851b3ab7575e08ac5f479591c494e",
+            "label": "crypthix/v0/kdf/tree-split-key",
+            "context": "c6c1b9ef2d3f86ed0210a48eacae07440000000308",
+            "keyType": "MacKey"
+          },
+          "expect": "Ok",
+          "key": "362fe9c337f477d69b70615085500f7b8aa12588a8296d6ecf3b6db3a6e061be"
+        },
+        {
+          "tcId": 94,
           "comment": "K_root_s",
           "flags": [
             "DerivedKey"
@@ -1256,7 +1271,7 @@
           "key": "08db19ecb0b0ba895e93c020053363c2c4c1431daa30fab094fe01fab7b27e05"
         },
         {
-          "tcId": 94,
+          "tcId": 95,
           "comment": "K_man, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1272,7 +1287,7 @@
           "key": "c0b0eb9ad21a00af098300202cffb7a5d2248caf0c2fb74df163ac329a4787d9"
         },
         {
-          "tcId": 95,
+          "tcId": 96,
           "comment": "K_chunk, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1288,7 +1303,7 @@
           "key": "dbb88dd89acffee229cd5ad170f4cd8dc218460be52e1a4954c7107ef50a163e"
         },
         {
-          "tcId": 96,
+          "tcId": 97,
           "comment": "K_blobid, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1304,7 +1319,7 @@
           "key": "2a3f081493a2fc04a95cf23ab5352f02494b5a5efd34e892c5b2d2421e516481"
         },
         {
-          "tcId": 97,
+          "tcId": 98,
           "comment": "K_ptmac, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1320,7 +1335,7 @@
           "key": "7c2624d5ef15fceeadfedb345522a91753b0a3bcf96ad60ab03701004a96b65d"
         },
         {
-          "tcId": 98,
+          "tcId": 99,
           "comment": "K_ph",
           "flags": [
             "DerivedKey"
@@ -1335,7 +1350,7 @@
           "key": "8af6b1dd0bb7017e4b0477644dfac13ac1a40923ba77800e020aeaeeee5a0cd6"
         },
         {
-          "tcId": 99,
+          "tcId": 100,
           "comment": "K_sh",
           "flags": [
             "DerivedKey"
@@ -1350,7 +1365,7 @@
           "key": "738c3e2afffd530fada4a1a5218367a305e631cc4dc714f3005c7da87b68d2d0"
         },
         {
-          "tcId": 100,
+          "tcId": 101,
           "comment": "K_shn",
           "flags": [
             "DerivedKey"
@@ -1370,7 +1385,7 @@
       "type": "Mac",
       "tests": [
         {
-          "tcId": 101,
+          "tcId": 102,
           "comment": "MAC over the empty input",
           "flags": [
             "Mac"
@@ -1383,7 +1398,7 @@
           "mac": "ae43372cfc6b658a82387045424e092945855f12b4d89c98c9683b6e01a680e3"
         },
         {
-          "tcId": 102,
+          "tcId": 103,
           "comment": "MAC over a chunk",
           "flags": [
             "Mac"
@@ -1396,7 +1411,7 @@
           "mac": "1cdb5eed7261f380c9f94d9accec91e0d3f052ae7959ed2a8a148d12f7e4898a"
         },
         {
-          "tcId": 103,
+          "tcId": 104,
           "comment": "the 2,048-byte gear table",
           "flags": [
             "GearTable"
@@ -1413,7 +1428,7 @@
       "type": "ZeroValue",
       "tests": [
         {
-          "tcId": 104,
+          "tcId": 105,
           "comment": "an all-zero key",
           "flags": [
             "ZeroValue"
@@ -1425,7 +1440,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 105,
+          "tcId": 106,
           "comment": "a key with one non-zero byte",
           "flags": [
             "ZeroValue"
@@ -1437,7 +1452,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 106,
+          "tcId": 107,
           "comment": "an all-zero object ID",
           "flags": [
             "ZeroValue"
@@ -1449,7 +1464,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 107,
+          "tcId": 108,
           "comment": "an all-zero hash",
           "flags": [
             "ZeroValue"
@@ -1461,7 +1476,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 108,
+          "tcId": 109,
           "comment": "epoch 0",
           "flags": [
             "ZeroValue"
@@ -1473,7 +1488,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 109,
+          "tcId": 110,
           "comment": "root_seq 0",
           "flags": [
             "ZeroValue"
@@ -1485,7 +1500,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 110,
+          "tcId": 111,
           "comment": "epoch 1, the first",
           "flags": [
             "ZeroValue"
@@ -1499,5 +1514,5 @@
       ]
     }
   ],
-  "numberOfTests": 110
+  "numberOfTests": 111
 }

@@ -308,3 +308,45 @@ fn measure_node_costs() {
         );
     }
 }
+
+/// What the split key costs a holder of an epoch's keys that never writes: `EpochKeys::derive`
+/// derives four of them with the other keys of the epoch (FS-95 item 6). Prints the time of one
+/// derivation of all the keys of an epoch with and of the four split keys alone, and the share.
+#[test]
+#[ignore = "a measurement: run with --release --ignored --nocapture"]
+fn the_split_keys_cost_of_an_epoch() {
+    use std::time::Instant;
+
+    use crate::blob::{MetaContext, MetaKind};
+    use crate::table::EpochKeys;
+    use crate::table::epoch_keys_tests::{kek, vault};
+
+    let rounds = 2000;
+    let kek = kek(5);
+    let epoch = epoch(2);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(EpochKeys::derive(&kek, vault(), epoch).expect("derives"));
+    }
+    let whole = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..rounds {
+        for kind in [
+            MetaKind::Index,
+            MetaKind::KeyTable,
+            MetaKind::Location,
+            MetaKind::PackTable,
+        ] {
+            std::hint::black_box(
+                SplitKey::derive(&kek, &MetaContext::new(vault(), kind, epoch)).expect("derives"),
+            );
+        }
+    }
+    let split = start.elapsed();
+    println!(
+        "EpochKeys::derive {:.1} us, of which the four split keys {:.1} us ({:.0} %)",
+        whole.as_secs_f64() * 1e6 / f64::from(rounds),
+        split.as_secs_f64() * 1e6 / f64::from(rounds),
+        100.0 * split.as_secs_f64() / whole.as_secs_f64()
+    );
+}

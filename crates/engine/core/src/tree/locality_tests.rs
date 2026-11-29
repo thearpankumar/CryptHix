@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
 
 use crate::blob::{Force, SplitKey};
 use crate::table::BlobRef;
@@ -277,15 +278,16 @@ proptest! {
                 *nodes <= bound,
                 "level {level}: {nodes} nodes differ, bound {bound}, change {change:?}"
             );
-            // Each differing node is at most the size of the largest node of the new tree.
-            let largest = new.nodes[level].iter().map(Vec::len).max().unwrap_or(0);
-            prop_assert!(*bytes <= nodes * largest);
+            // The bytes of the differing nodes are bounded by the nodes of the touched run
+            // (`check_change` below), and no node is above the hard bound whatever the keys are.
+            prop_assert!(*bytes <= nodes * crate::tree::MAX_NODE_BYTES);
             let old_gone = old.nodes.get(level).map_or(0, |o| {
                 let have: BTreeSet<&Vec<u8>> = new.nodes[level].iter().collect();
                 o.iter().filter(|b| !have.contains(*b)).count()
             });
             changed = (*nodes).max(old_gone);
         }
+        check_change(&entries, &change, limits)?;
     }
 }
 
@@ -364,73 +366,238 @@ fn a_key_with_no_candidate_loses_locality_and_the_real_key_keeps_it() {
     assert!(differing(&old, &new)[0].0 <= 4);
 }
 
-proptest! {
+/// What a change touches at one level (FS-95 item 7): the run of items from the natural cut
+/// before the first changed item to the first natural cut after the last one that a window
+/// reaches, and the natural cuts themselves, worked out from the keyed words alone.
+struct Touch {
+    /// The first item of the touched run and the one after its last.
+    start: usize,
+    end: usize,
+    /// The index (in the new level) after which each natural cut falls.
+    cuts: Vec<usize>,
+    /// The first unchanged item after the change, in the new level.
+    changed_end: usize,
+}
 
-    /// With nodes that the size bound often cuts (a forced cut), a change still leaves every node
-    /// of the stretches it does not touch as it was: a stretch is the run of items between two
-    /// natural cuts, which are decided by the keys alone, and each stretch is cut by the bounds
-    /// from an empty node, so a forced cut moves boundaries only inside its own stretch. The
-    /// nodes after the change agree again from the first node start that both trees share at
-    /// least `min_items` items after the last changed one (the resync of part 7d).
-    #[test]
-    fn forced_cuts_stay_inside_their_stretch_and_the_starts_meet_again(
-        n in 60usize..600,
-        pad in proptest::collection::vec(60usize..400, 1..6),
-        at in 0usize..600,
-        kind in 0usize..3,
-    ) {
-        let limits = NodeLimits { fanout: 64, max_bytes: 1500, min_items: 2, target_shift: 3 };
-        let entries = content(n, &pad);
-        let at = at % n;
-        let change = match kind {
-            0 => Change { at, remove: 0, put: vec![Fat::new(u32::try_from(2 * at).expect("small"), 12, pad[0])] },
-            1 => Change { at, remove: 1, put: Vec::new() },
-            _ => Change { at, remove: 1, put: vec![Fat::new(u32::try_from(2 * at + 1).expect("small"), 12, pad[0] + 5)] },
-        };
-        let after = apply(&entries, &change);
-        let (old, new) = (build(&entries, limits, split()), build(&after, limits, split()));
-        for level in 0..new.nodes.len() {
-            let (old_items, new_items) = (items(&old, &entries, level), items(&new, &after, level));
-            let (prefix, suffix) = common_ends(&old_items, &new_items);
-            let keys = item_keys(&new, &after, level);
-            let lvl = u8::try_from(level).expect("small");
-            let cuts = natural_cuts(&keys, lvl, limits, split());
-            // The new items from `first` to `last` (exclusive) are the changed ones, and a natural
-            // cut decided at item `i` looks back `min_items - 1` items, so cuts from `first` to
-            // `last + min_items - 1` can differ.
-            let first = prefix.saturating_sub(1);
-            let last = new_items.len() - suffix + limits.min_items;
-            // Stretch boundaries: the stretches that hold an item of [first, last).
-            let stretch_start = cuts.iter().rev().find(|c| **c < first).map_or(0, |c| c + 1);
-            let stretch_end = cuts.iter().find(|c| **c + 1 >= last).map_or(keys.len(), |c| c + 1);
-            // Every node of the new level outside [stretch_start, stretch_end) is in the old tree.
-            let had: BTreeSet<&Vec<u8>> = old.nodes.get(level).into_iter().flatten().collect();
-            let mut at_item = 0;
-            for (bytes, width) in new.nodes[level].iter().zip(&new.widths[level]) {
-                let (from, to) = (at_item, at_item + width);
-                at_item = to;
-                if to <= stretch_start || from >= stretch_end {
-                    prop_assert!(had.contains(bytes), "level {level}: a node outside the touched stretches is new (items {from}..{to}, stretches {stretch_start}..{stretch_end}, change {change:?})");
-                }
+fn touch(
+    old_items: &[Vec<u8>],
+    new_items: &[Vec<u8>],
+    keys: &[Vec<u8>],
+    level: usize,
+    limits: NodeLimits,
+) -> Touch {
+    let (prefix, suffix) = common_ends(old_items, new_items);
+    let cuts = natural_cuts(keys, u8::try_from(level).expect("small"), limits, split());
+    // A natural cut decided at item `i` looks back `min_items - 1` items, so cuts from `first` to
+    // `last + min_items - 1` can differ.
+    let first = prefix.saturating_sub(1);
+    let last = new_items.len() - suffix + limits.min_items;
+    Touch {
+        start: cuts.iter().rev().find(|c| **c < first).map_or(0, |c| c + 1),
+        end: cuts
+            .iter()
+            .find(|c| **c + 1 >= last)
+            .map_or(keys.len(), |c| c + 1),
+        cuts,
+        changed_end: new_items.len() - suffix,
+    }
+}
+
+/// The index of the first item of each node of a level, from the nodes' widths.
+fn start_indices(widths: &[usize]) -> Vec<usize> {
+    let mut at = 0;
+    widths
+        .iter()
+        .map(|width| {
+            let start = at;
+            at += width;
+            start
+        })
+        .collect()
+}
+
+/// The checks of one change of the content under `limits`, whose bounds the change's nodes often
+/// reach (a forced cut): every node outside the touched run is in the old tree; the number of
+/// nodes that differ, and their bytes, stay under what the touched run holds, which the rule
+/// bounds (at the leaves: by the natural cuts inside it, its items over the fan-out and its bytes
+/// over the node size less the largest entry); and the node starts meet again after the change
+/// whenever a natural cut falls `min_items - 1` items or more after it.
+fn check_change(entries: &[Fat], change: &Change, limits: NodeLimits) -> Result<(), TestCaseError> {
+    let after = apply(entries, change);
+    let (old, new) = (
+        build(entries, limits, split()),
+        build(&after, limits, split()),
+    );
+    let largest = after.iter().map(Fat::encoded_len).max().unwrap_or(0);
+    for level in 0..new.nodes.len() {
+        let (old_items, new_items) = (items(&old, entries, level), items(&new, &after, level));
+        let keys = item_keys(&new, &after, level);
+        let t = touch(&old_items, &new_items, &keys, level, limits);
+        let had: BTreeSet<&Vec<u8>> = old.nodes.get(level).into_iter().flatten().collect();
+        let (mut differing, mut differing_bytes) = (0usize, 0usize);
+        let (mut overlapping, mut overlapping_bytes) = (0usize, 0usize);
+        for ((bytes, width), from) in new.nodes[level]
+            .iter()
+            .zip(&new.widths[level])
+            .zip(start_indices(&new.widths[level]))
+        {
+            let inside = from < t.end && from + width > t.start;
+            if inside {
+                overlapping += 1;
+                overlapping_bytes += bytes.len();
             }
-            // The starts meet again: from the first start that both trees have, at least
-            // `min_items` items after the last changed item, the start lists are the same.
-            let (old_starts, new_starts) = (starts(&old, level), starts(&new, level));
-            let new_start_index: Vec<usize> = {
-                let mut v = Vec::new();
-                let mut s = 0;
-                for w in &new.widths[level] { v.push(s); s += w; }
-                v
-            };
-            let changed_end = new_items.len() - suffix;
-            let meeting = new_starts.iter().zip(&new_start_index).find(|(start, index)| {
-                **index >= changed_end + limits.min_items && old_starts.contains(*start)
-            });
-            if let Some((start, _)) = meeting {
-                let old_tail: Vec<&Vec<u8>> = old_starts.iter().skip_while(|s| *s != start).collect();
-                let new_tail: Vec<&Vec<u8>> = new_starts.iter().skip_while(|s| *s != start).collect();
-                prop_assert_eq!(old_tail, new_tail, "the starts after the meeting point are the same");
+            if !had.contains(bytes) {
+                differing += 1;
+                differing_bytes += bytes.len();
+                prop_assert!(
+                    inside,
+                    "level {level}: a node outside the touched run is new (items {from}..{}, run {}..{}, change {change:?})",
+                    from + width,
+                    t.start,
+                    t.end
+                );
             }
         }
+        prop_assert!(differing <= overlapping && differing_bytes <= overlapping_bytes);
+        if level == 0 {
+            // The nodes of the run: those a natural cut closed (the cuts inside it) and the last,
+            // and those a forced cut closed, each holding the fan-out of items or more than the
+            // bound less the array and the largest entry in bytes.
+            let run = &after[t.start..t.end];
+            let bytes: usize = run.iter().map(Fat::encoded_len).sum();
+            let natural = t
+                .cuts
+                .iter()
+                .filter(|c| **c >= t.start && **c < t.end)
+                .count();
+            let forced = run.len() / limits.fanout + bytes / (limits.max_bytes - 7 - largest);
+            prop_assert!(
+                overlapping <= natural + 1 + forced,
+                "{overlapping} nodes in a run of {} items and {bytes} bytes, bound {} (change {change:?})",
+                run.len(),
+                natural + 1 + forced
+            );
+        }
+        // The starts meet again: from the first start that both trees have, at least
+        // `min_items` items after the last changed one, the start lists are the same; and such
+        // a start exists whenever a natural cut falls late enough, since the window of that cut
+        // holds only unchanged items and so both trees cut there.
+        let (old_starts, new_starts) = (starts(&old, level), starts(&new, level));
+        let meeting = new_starts
+            .iter()
+            .zip(start_indices(&new.widths[level]))
+            .find(|(start, index)| {
+                *index >= t.changed_end + limits.min_items && old_starts.contains(start)
+            });
+        let late_cut = t
+            .cuts
+            .iter()
+            .any(|c| *c + 1 >= t.changed_end + limits.min_items && *c + 1 < keys.len());
+        if late_cut {
+            prop_assert!(
+                meeting.is_some(),
+                "level {level}: a natural cut falls {} items after the change and the starts never meet (change {change:?})",
+                limits.min_items
+            );
+        }
+        if let Some((start, _)) = meeting {
+            let old_tail: Vec<&Vec<u8>> = old_starts.iter().skip_while(|s| *s != start).collect();
+            let new_tail: Vec<&Vec<u8>> = new_starts.iter().skip_while(|s| *s != start).collect();
+            prop_assert_eq!(
+                old_tail,
+                new_tail,
+                "the starts after the meeting point are the same"
+            );
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+
+    /// With nodes that the size and count bounds often cut (a forced cut) and the minimum and
+    /// share of candidates of the format, a change of up to 12 entries (insert, remove or
+    /// replace, at the front, middle, end or anywhere) leaves every node of the runs it does not
+    /// touch as it was, and the number and bytes of nodes that differ stay under what the touched
+    /// run holds (`check_change`).
+    #[test]
+    fn forced_cuts_stay_inside_their_run_and_the_starts_meet_again(
+        n in 100usize..1500,
+        pad in proptest::collection::vec(60usize..400, 1..6),
+        (place, any, kind, range, pad_to) in (0usize..4, 0usize..100_000, 0usize..3, 1usize..13, 0usize..400),
+        small in 0usize..2,
+    ) {
+        let limits = if small == 0 {
+            NodeLimits { fanout: 64, max_bytes: 1500, min_items: 2, target_shift: 3 }
+        } else {
+            NodeLimits { fanout: 64, max_bytes: 1500, min_items: 16, target_shift: 5 }
+        };
+        let entries = content(n, &pad);
+        let change = change_from(n, place, any, kind, range, pad_to);
+        check_change(&entries, &change, limits)?;
+    }
+}
+
+#[test]
+fn a_value_or_its_size_never_moves_a_natural_boundary() {
+    // The same keys with every value replaced by another of another size: every node starts at
+    // the same key, level by level, since a natural boundary depends on the keys alone
+    // (FS-95 item 7) and nothing is near the bounds.
+    let limits = NodeLimits::FORMAT_0;
+    let (small, large) = (content(2500, &[10]), content(2500, &[300, 5, 90]));
+    let (one, two) = (
+        build(&small, limits, split()),
+        build(&large, limits, split()),
+    );
+    assert!(one.nodes.len() >= 2, "{} levels", one.nodes.len());
+    assert_eq!(one.nodes.len(), two.nodes.len());
+    for level in 0..one.nodes.len() {
+        assert_eq!(starts(&one, level), starts(&two, level), "level {level}");
+        assert_eq!(one.widths[level], two.widths[level], "level {level}");
+    }
+}
+
+#[test]
+fn another_epoch_cuts_the_same_content_differently() {
+    // The key of each tree changes with the epoch (FS-95 item 6), so a writer that cut under
+    // epoch 3 with the key of epoch 2 would make nodes that no rebuild under epoch 3 gives.
+    use crate::blob::{MetaContext, MetaKind};
+    use crate::table::epoch_keys_tests::{kek, vault};
+    let key_of = |e: u32| {
+        SplitKey::derive(
+            &kek(5),
+            &MetaContext::new(vault(), MetaKind::KeyTable, epoch(e)),
+        )
+        .expect("derives")
+    };
+    let entries = content(2500, &[40]);
+    let limits = NodeLimits::FORMAT_0;
+    let (two, again, three) = (
+        build(&entries, limits, &key_of(2)),
+        build(&entries, limits, &key_of(2)),
+        build(&entries, limits, &key_of(3)),
+    );
+    assert_eq!(two.widths, again.widths, "one epoch, one tree");
+    assert_ne!(two.widths[0], three.widths[0], "another epoch, other cuts");
+    assert_eq!(
+        two.widths[0].iter().sum::<usize>(),
+        three.widths[0].iter().sum::<usize>()
+    );
+}
+
+#[test]
+fn only_the_last_node_of_a_level_can_hold_one_child() {
+    // With no natural cut and a fan-out of 16, nodes close after 16 items. 257 entries are 16
+    // leaves of 16 and a leaf of 1; their 17 children are a node of 16 and a node of 1: a short
+    // tail may hold a single child, and only the tail of a level can (FS-95 item 5).
+    let entries = content(257, &[40]);
+    let built = build(&entries, NodeLimits::with_fanout(16), forced(Force::Never));
+    let mut leaves = vec![16usize; 16];
+    leaves.push(1);
+    assert_eq!(built.widths, vec![leaves, vec![16, 1], vec![2]]);
+    for level in &built.widths {
+        let (tail, rest) = level.split_last().expect("a node");
+        assert!(rest.iter().all(|width| *width >= 16), "{level:?}");
+        assert!(*tail >= 1);
     }
 }

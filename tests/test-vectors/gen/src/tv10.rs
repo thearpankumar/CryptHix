@@ -2939,6 +2939,11 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "the count of items runs from the last candidate and not from the last cut, so a cut is decided by the items around it and an edit moves only the cuts near it",
         ),
         (
+            "SplitMixed",
+            &["FS-58", "FS-72", "FS-11", "FS-95", "M-50", "T-98"],
+            "a forced cut (the count or the size bound) and a natural cut in one level: a forced cut does not reset the count of items since the last candidate, so each natural cut is still decided by the items around it, and a node ends at whichever comes first",
+        ),
+        (
             "SplitByCount",
             &["FS-58", "FS-72", "FS-11", "T-86"],
             "with no natural cut a node takes the next entry unless it would pass 4,096 entries (a forced cut): the last node takes the remainder",

@@ -80,8 +80,12 @@ where
     /// - Any error of `place`.
     pub fn push(&mut self, entry: E) -> Result<(), WriteError> {
         self.check_kind()?;
-        let key: Vec<u8> = entry.key().into_owned();
-        if self.previous.as_ref().is_some_and(|last| *last >= key) {
+        let key = entry.key();
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|last| last.as_slice() >= key.as_ref())
+        {
             return Err(FormatError::Merkle.into());
         }
         let len = entry_len(&entry)?;
@@ -93,7 +97,15 @@ where
             return Err(FormatError::Limit.into());
         }
         let word = self.split.word(0, &key);
-        self.previous = Some(key);
+        // One buffer for the last key, reused for every entry.
+        match &mut self.previous {
+            Some(last) => {
+                last.clear();
+                last.extend_from_slice(&key);
+            }
+            None => self.previous = Some(key.to_vec()),
+        }
+        drop(key);
         self.leaf.add(entry, len, word, self.limits);
         Ok(())
     }

@@ -46,7 +46,7 @@ const GROUPS: [(&str, usize); 7] = [
     ("Path", 37),
     ("EntryParse", 115),
     ("NodeParse", 36),
-    ("Split", 22),
+    ("Split", 24),
     ("IndexTree", 87),
     ("ManifestCheck", 9),
     ("RootParse", 32),

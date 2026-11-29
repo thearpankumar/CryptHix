@@ -21,7 +21,7 @@ use common::VectorSet;
 const GROUPS: [(&str, usize); 5] = [
     ("LabelPrefix", 66),
     ("Hash", 5),
-    ("DerivedKey", 29),
+    ("DerivedKey", 30),
     ("Mac", 3),
     ("ZeroValue", 7),
 ];

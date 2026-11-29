@@ -49,7 +49,7 @@ const FILE: &str = "crypthix/v0/tv-10-tables.json";
 const GROUPS: [(&str, usize); 8] = [
     ("StructureParse", 163),
     ("NodeParse", 46),
-    ("Split", 15),
+    ("Split", 19),
     ("TreeRead", 39),
     ("PackResolve", 19),
     ("InlineRecord", 11),
