@@ -205,7 +205,9 @@ impl Drop for Region {
         // Test seam: the freed memory cannot be read once it is unmapped or deallocated, so
         // tests see it here, after the wipe and just before the free.
         #[cfg(test)]
-        tests::WIPED_AT_FREE.set(Some(bytes.iter().all(|byte| *byte == 0)));
+        // A region may be freed while its thread's locals are being destroyed.
+        let _ = tests::WIPED_AT_FREE
+            .try_with(|wiped| wiped.set(Some(bytes.iter().all(|byte| *byte == 0))));
         match self.backing {
             #[cfg(all(target_os = "linux", not(miri)))]
             Backing::Mapped {
@@ -221,7 +223,7 @@ impl Drop for Region {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
 
     use super::*;
@@ -229,7 +231,7 @@ mod tests {
     std::thread_local! {
         /// Set by each `Region` this thread drops, just before its memory is freed: whether
         /// every data byte was zero by then. `None` until a region is freed.
-        pub(super) static WIPED_AT_FREE: Cell<Option<bool>> = const { Cell::new(None) };
+        pub(crate) static WIPED_AT_FREE: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     fn pages(count: usize) -> NonZeroUsize {

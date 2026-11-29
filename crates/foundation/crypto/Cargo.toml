@@ -23,6 +23,11 @@ hkdf = "0.13.0"
 sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }
 zeroize = "1.9.1"
+# Only for libzstd's symbols and its opaque types, so the protected-memory allocator and the
+# contexts that use it (secure_mem::zstd_*) link the same static, vendored libzstd that
+# crypthix-core builds through zstd-safe. No feature: the `experimental` one, which binds the
+# functions that take a ZSTD_customMem, stays banned (deny.toml); they are declared by hand.
+zstd-sys = { version = "2.1.2", default-features = false }
 
 [lints]
 workspace = true
@@ -81,3 +86,7 @@ required-features = ["vectors"]
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2.191", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "mm", "fs", "process", "param"] }
+
+[[test]]
+name = "zstd_memory_linux"
+required-features = ["vectors"]

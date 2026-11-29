@@ -117,6 +117,13 @@ mod region;
 mod secret_buf;
 mod secret_vec;
 mod status;
+mod zstd_block;
+mod zstd_cctx;
+mod zstd_dctx;
+mod zstd_failure;
+mod zstd_ffi;
+#[cfg(any(test, feature = "vectors"))]
+pub mod zstd_probe;
 
 pub use config::Config;
 pub use fallback::Fallback;
@@ -128,3 +135,6 @@ pub use mem_error::MemError;
 pub use secret_buf::SecretBuf;
 pub(crate) use secret_vec::SecretVec;
 pub use status::Status;
+pub use zstd_cctx::{ZstdCParameter, ZstdCctx};
+pub use zstd_dctx::{ZstdDParameter, ZstdDctx};
+pub use zstd_failure::ZstdFailure;

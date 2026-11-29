@@ -93,7 +93,7 @@ deny = [
     # have one home. fastcdc is only the differential oracle of core's own chunker, in tests;
     # the vector generator and the fuzz harness build and check frames independently.
     { crate = "zstd-safe", wrappers = ["crypthix-core", "crypthix-vector-gen", "crypthix-fuzz-harness"], reason = "compression lives in crypthix-core (FS-53, T-40)" },
-    { crate = "zstd-sys", wrappers = ["zstd-safe"], reason = "reached only through zstd-safe" },
+    { crate = "zstd-sys", wrappers = ["zstd-safe", "crypthix-crypto"], reason = "reached through zstd-safe, and by crypthix-crypto for the symbols of libzstd that its protected-memory allocator and contexts call (R-26)" },
     { crate = "zstd", reason = "compression lives in crypthix-core, through zstd-safe (FS-53, T-40)" },
     { crate = "fastcdc", wrappers = ["crypthix-core", "crypthix-fuzz-harness"], reason = "test oracle only; core has its own keyed chunker (FS-52)" },
     # Keys and plaintext live in crypthix-crypto::secure_mem (O1, T-31), so no second allocator

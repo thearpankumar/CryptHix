@@ -11,3 +11,5 @@ mod region;
 
 pub(crate) use refusal::Refusal;
 pub(crate) use region::Region;
+#[cfg(test)]
+pub(crate) use region::tests::WIPED_AT_FREE;

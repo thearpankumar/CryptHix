@@ -21,6 +21,7 @@ binary_id(crypthix-crypto::secure_mem_linux) & (
     | test(=a_secret_arena_refused_at_fault_time_falls_back_to_locked)
     | test(=secret_memory_accounting_model)
 )
+| (binary_id(crypthix-crypto::zstd_memory_linux) & test(=a_small_context_is_locked_when_the_limit_has_room))
 """
 threads-required = "num-test-threads"
 
@@ -45,6 +46,7 @@ regions_are_wiped_before_they_are_freed\
     | test(=a_reserve_larger_than_the_default_is_kept_from_buffers)
     | test(=a_secret_arena_refused_at_fault_time_falls_back_to_locked)
 ))
+| (binary_id(crypthix-crypto::zstd_memory_linux) & test(=a_small_context_is_locked_when_the_limit_has_room))
 """
 success-output = "final"
 

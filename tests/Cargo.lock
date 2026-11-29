@@ -260,6 +260,7 @@ dependencies = [
  "sha2",
  "subtle",
  "zeroize",
+ "zstd-sys",
 ]
 
 [[package]]
