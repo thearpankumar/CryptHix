@@ -6,10 +6,12 @@ mod vault;
 use std::collections::BTreeMap;
 
 use crypthix_core::blob::ObjectClass;
+use crypthix_core::error::WriteError;
 use crypthix_core::root::LastAccepted;
 use crypthix_core::write::{Base, Change};
 use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::ReadMode;
+use crypthix_types::format_error::FormatError;
 use proptest::prelude::*;
 use vault::{TestVault, committed, noise, path, put_owned};
 
@@ -47,6 +49,51 @@ fn bytes(len: usize, kind: u8, seed: u64) -> Vec<u8> {
     }
 }
 
+fn class_of(secret: bool) -> ObjectClass {
+    if secret {
+        ObjectClass::Secret
+    } else {
+        ObjectClass::Ordinary
+    }
+}
+
+fn changes_of(ops: &[Op]) -> Vec<Change<'static>> {
+    ops.iter()
+        .map(|op| match *op {
+            Op::Put {
+                name,
+                class,
+                len,
+                kind,
+                seed,
+            } => put_owned(NAMES[name], class_of(class), bytes(len, kind, seed)),
+            Op::Remove { name } => Change::Remove(path(NAMES[name])),
+        })
+        .collect()
+}
+
+/// `ops` with the `Remove` that FS-96 rule 8 asks for before every put that changes the class of
+/// a committed file. A path removed earlier in the commit has no committed file to continue.
+fn with_class_changes_made_explicit(ops: &[Op], committed: &BTreeMap<usize, bool>) -> Vec<Op> {
+    let mut continued = committed.clone();
+    let mut explicit = Vec::new();
+    for op in ops {
+        match *op {
+            Op::Put { name, class, .. } => {
+                if continued.get(&name).is_some_and(|held| *held != class) {
+                    explicit.push(Op::Remove { name });
+                    continued.remove(&name);
+                }
+            }
+            Op::Remove { name } => {
+                continued.remove(&name);
+            }
+        }
+        explicit.push(op.clone());
+    }
+    explicit
+}
+
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         3 => (0..NAMES.len(), any::<bool>(), prop::sample::select(EDGES.to_vec()), any::<u8>(), any::<u64>())
@@ -74,30 +121,38 @@ proptest! {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();
         let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut classes: BTreeMap<usize, bool> = BTreeMap::new();
         let mut current = None;
         for ops in commits {
-            let mut changes: Vec<Change<'static>> = Vec::new();
+            let base = || current.as_ref().map_or(Base::Empty, Base::After);
+            let explicit = with_class_changes_made_explicit(&ops, &classes);
+            if explicit.len() != ops.len() {
+                // A put that changes the class of a committed file without a `Remove` is refused.
+                let refused = vault.commit_to(&backend, base(), changes_of(&ops));
+                prop_assert!(
+                    matches!(refused, Err(WriteError::Format(FormatError::Path))),
+                    "a class change without a Remove was not refused with Path"
+                );
+            }
+            let file = committed(
+                vault
+                    .commit_to(&backend, base(), changes_of(&explicit))
+                    .expect("commits"),
+            );
             let mut staged = model.clone();
-            for op in ops {
-                match op {
+            for op in &explicit {
+                match *op {
+                    // The names never nest a file below a file, so every put is allowed.
                     Op::Put { name, class, len, kind, seed } => {
-                        let name = NAMES[name];
-                        let class = if class { ObjectClass::Secret } else { ObjectClass::Ordinary };
-                        let content = bytes(len, kind, seed);
-                        // A file path used as a directory above is refused: only paths whose
-                        // parents are directories are put (the names above never nest a file).
-                        staged.insert(name.to_owned(), content.clone());
-                        changes.push(put_owned(name, class, content));
+                        staged.insert(NAMES[name].to_owned(), bytes(len, kind, seed));
+                        classes.insert(name, class);
                     }
                     Op::Remove { name } => {
-                        let name = NAMES[name];
-                        staged.remove(name);
-                        changes.push(Change::Remove(path(name)));
+                        staged.remove(NAMES[name]);
+                        classes.remove(&name);
                     }
                 }
             }
-            let base = current.as_ref().map_or(Base::Empty, Base::After);
-            let file = committed(vault.commit_to(&backend, base, changes).expect("commits"));
             let root = vault.open_root(&file, &LastAccepted::Nothing);
             model = staged;
             for (name, content) in &model {
