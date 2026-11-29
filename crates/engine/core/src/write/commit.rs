@@ -8,7 +8,7 @@ use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::sign::SigningKey;
 use crypthix_types::backend::{Backend, BackendError, ByteRange, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, Epoch, KeyringGen};
+use crypthix_types::id::{DeviceId, Epoch, KeyringGen, ObjectId};
 use crypthix_types::registry::Features;
 use crypthix_types::store_key::StoreKey;
 
@@ -52,9 +52,11 @@ impl From<RebuildError> for WriteError {
 #[non_exhaustive]
 pub enum Change<'a> {
     /// A file: a new object, or the next version of the file already at the path (of the same
-    /// class), read from `source` as a stream. A path put more than once in one commit is one
-    /// new object with the content of the last put: a version made in the same commit is not
-    /// continued (FS-96 rule 7).
+    /// class), read from `source` as a stream. A previous version that is missing, does not
+    /// verify or was signed by a device that is not among the signers fails the commit; replacing
+    /// it on purpose is a `Remove` and then a `PutFile`. A path put more than once in one commit
+    /// is one new version with the content of the last put, which continues what the path held
+    /// before the commit (FS-96 rules 7 and 8).
     PutFile {
         /// Where the file goes.
         path: IndexPath,
@@ -285,8 +287,16 @@ impl<'a> Writer<'a> {
         // 1. chunk, compress, pad, seal, pack; data packs written and read back.
         let mut overlay = Overlay::new(base_reader.as_ref());
         let mut written = Vec::new();
+        let mut origins = Vec::new();
         for change in changes {
-            apply(&ctx, &mut state, &mut overlay, &mut written, change)?;
+            apply(
+                &ctx,
+                &mut state,
+                &mut overlay,
+                &mut written,
+                &mut origins,
+                change,
+            )?;
         }
         state.data.flush(&ctx.store, &mut state.out)?;
         // 2. seal the changed nodes of the index and the key table, then write the meta packs.
@@ -624,11 +634,15 @@ impl<'r> Overlay<'r> {
     }
 }
 
+/// An object ID and a version.
+type Version = (ObjectId, u64);
+
 fn apply(
     ctx: &Ctx<'_>,
     state: &mut State<'_>,
     overlay: &mut Overlay<'_>,
     written: &mut Vec<FileEntry>,
+    origins: &mut Vec<(Version, Option<FileEntry>)>,
     change: Change<'_>,
 ) -> Result<(), WriteError> {
     match change {
@@ -643,24 +657,34 @@ fn apply(
                 Some(EntryKind::File(file)) => Some(*file),
                 _ => None,
             };
-            // A version of this commit is never continued: the path then holds a new object,
-            // and the one this commit made before is dropped (its key, and its check at the end;
-            // the blobs it stored stay in their packs, unreferenced).
+            // A version made in this commit is never continued; the put replaces it. It is
+            // dropped (its key, and its check at the end; the blobs it stored stay in their
+            // packs, unreferenced) and the new version continues what the path held before the
+            // commit, if that is a file of the same class (FS-96 rule 7), so no put drops the
+            // history of a committed version; a class change is the caller's explicit act.
             let made_here = current.filter(|file| {
                 written.iter().any(|done| {
                     (done.object_id, done.object_version) == (file.object_id, file.object_version)
                 })
             });
-            if let Some(file) = made_here {
-                state.key_entries.remove(&KeyEntry::key_of(
-                    &file.object_id,
-                    &file.manifest_ref.dek_id,
-                ));
-                written.retain(|done| {
-                    (done.object_id, done.object_version) != (file.object_id, file.object_version)
-                });
-            }
-            let existing = current.filter(|file| made_here.is_none() && file.class == class);
+            let predecessor = match made_here {
+                Some(file) => {
+                    state.key_entries.remove(&KeyEntry::key_of(
+                        &file.object_id,
+                        &file.manifest_ref.dek_id,
+                    ));
+                    written.retain(|done| {
+                        (done.object_id, done.object_version)
+                            != (file.object_id, file.object_version)
+                    });
+                    let at = origins
+                        .iter()
+                        .position(|(key, _)| *key == (file.object_id, file.object_version));
+                    at.and_then(|at| origins.remove(at).1)
+                }
+                None => current,
+            };
+            let existing = predecessor.filter(|file| file.class == class);
             let (file, key_entry) = put_object(ctx, state, existing.as_ref(), class, &mut source)?;
             if let Some(entry) = key_entry {
                 state.key_entries.insert(
@@ -669,6 +693,7 @@ fn apply(
                 );
             }
             written.push(file);
+            origins.push(((file.object_id, file.object_version), predecessor));
             overlay.put(IndexEntry::file(path, file));
         }
         Change::MakeDirectory(path) => {

@@ -6,6 +6,7 @@ mod vault;
 
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::error::WriteError;
+use crypthix_core::index::EntryKind;
 use crypthix_core::root::LastAccepted;
 use crypthix_core::table::BlobRef;
 use crypthix_core::tree::TreeRoot;
@@ -372,8 +373,24 @@ fn no_chunk_is_reused_while_the_root_names_garbage_collection_candidates() {
     );
 }
 
+/// A second device that the first device's reader does not list as a signer.
+fn other_device() -> TestVault {
+    let mut other = TestVault::new();
+    other.signer = SigningKey::from_seed(&[9; 32]).expect("seed");
+    other.device_id = DeviceId::try_from_bytes([9; 16]).expect("non-zero");
+    other.certificates = vec![crypthix_core::root::VerifiedCertificate::from_verified(
+        other.signer.verifying_key(),
+        other.vault_id,
+        other.device_id,
+        hash(9),
+        0b11,
+    )];
+    other.set.devices[0].device_id = other.device_id;
+    other
+}
+
 #[test]
-fn a_previous_version_that_does_not_verify_is_not_continued_or_reused() {
+fn a_previous_version_no_signer_vouches_for_fails_the_commit_and_stores_nothing() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
     let mut content = noise(3 * 1024 * 1024, 11);
@@ -387,47 +404,225 @@ fn a_previous_version_that_does_not_verify_is_not_continued_or_reused() {
             .expect("commits"),
     );
     let root1 = vault.open_root(&first, &LastAccepted::Nothing);
-    let old = vault.manifest_of(&backend, &root1, "f");
-    // A second device, whose manifests the first device's reader does not list as a signer.
-    let mut other = TestVault::new();
-    other.signer = SigningKey::from_seed(&[9; 32]).expect("seed");
-    other.device_id = DeviceId::try_from_bytes([9; 16]).expect("non-zero");
-    other.certificates = vec![crypthix_core::root::VerifiedCertificate::from_verified(
-        other.signer.verifying_key(),
-        other.vault_id,
-        other.device_id,
-        hash(9),
-        0b11,
-    )];
-    other.set.devices[0].device_id = other.device_id;
+    let other = other_device();
     content[10] ^= 1;
-    let second = committed(
-        other
+    let before = backend.files();
+    let result = other.commit_to(
+        &backend,
+        Base::After(&root1),
+        vec![put("f", ObjectClass::Ordinary, &content)],
+    );
+    assert!(
+        matches!(result, Err(WriteError::Format(_))),
+        "F-024: history is never dropped silently: {:?}",
+        result.map(|_| ())
+    );
+    assert_eq!(backend.files(), before, "no shard is written for it");
+}
+
+#[test]
+fn replacing_a_file_on_purpose_is_a_remove_then_a_put_and_reuses_nothing() {
+    let vault = TestVault::new();
+    let content = noise(3 * 1024 * 1024, 11);
+    let other = other_device();
+    let mut changed = content.clone();
+    changed[10] ^= 1;
+    for in_one_commit in [true, false] {
+        let backend = MemoryBackend::new();
+        let first = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![put("f", ObjectClass::Ordinary, &content)],
+                )
+                .expect("commits"),
+        );
+        let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+        let old = vault.manifest_of(&backend, &root1, "f");
+        let remove = || Change::Remove(path("f"));
+        let again = || put("f", ObjectClass::Ordinary, &changed);
+        let second = if in_one_commit {
+            committed(
+                other
+                    .commit_to(&backend, Base::After(&root1), vec![remove(), again()])
+                    .expect(
+                        "an explicit replacement commits, even for a signer no one vouches for",
+                    ),
+            )
+        } else {
+            let gone = committed(
+                other
+                    .commit_to(&backend, Base::After(&root1), vec![remove()])
+                    .expect("removes"),
+            );
+            let gone = other.open_root(&gone, &LastAccepted::Nothing);
+            committed(
+                other
+                    .commit_to(&backend, Base::After(&gone), vec![again()])
+                    .expect("commits"),
+            )
+        };
+        let root2 = other.open_root(&second, &LastAccepted::Nothing);
+        let new = other.manifest_of(&backend, &root2, "f");
+        assert_ne!(new.object_id, old.object_id, "a new object, no chain");
+        assert_eq!((new.object_version, new.prev_manifest_hash), (1, None));
+        let shared = new
+            .chunks
+            .iter()
+            .filter(|c| old.chunks.iter().any(|o| o.blob_id == c.blob_id))
+            .count();
+        assert_eq!(shared, 0, "nothing of the old version is reused");
+        assert_eq!(
+            other
+                .read_file(&backend, &root2, "f", ReadMode::Uncached, None)
+                .expect("reads"),
+            changed
+        );
+    }
+}
+
+#[test]
+fn a_previous_manifest_that_is_missing_or_damaged_never_starts_a_new_object_silently() {
+    // F-024: every lie of the store, at every read of the second commit, either fails the
+    // commit or leaves the file chained to its committed version, never a new object.
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let content = noise(300_000, 12);
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put_owned("f", ObjectClass::Ordinary, content.clone())],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    let old = vault.manifest_of(&backend, &root1, "f");
+    let again = || vec![put_owned("f", ObjectClass::Ordinary, content.clone())];
+    let clean = Tampered::new(MemoryBackend::from_files(backend.files()), None);
+    committed(
+        vault
+            .commit_to(&clean, Base::After(&root1), again())
+            .expect("commits"),
+    );
+    let (mut format, mut missing) = (0, 0);
+    for lie in [Lie::Flip, Lie::Short, Lie::Empty, Lie::Missing, Lie::Stale] {
+        for n in 0..clean.gets() {
+            let tampered =
+                Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
+            match vault.commit_to(&tampered, Base::After(&root1), again()) {
+                Ok(outcome) => {
+                    let root = vault.open_root(&committed(outcome), &LastAccepted::Nothing);
+                    let new = vault.manifest_of(tampered.inner(), &root, "f");
+                    assert_eq!(new.object_id, old.object_id, "{lie:?} at read {n}");
+                    assert_eq!(new.object_version, 2, "{lie:?} at read {n}");
+                }
+                Err(WriteError::Format(_)) => format += 1,
+                Err(WriteError::ReadBack) => {}
+                Err(WriteError::Backend(_)) => missing += 1,
+                Err(other) => panic!("{lie:?} at read {n}: {other:?}"),
+            }
+        }
+    }
+    assert!(
+        format > 0 && missing > 0,
+        "damaged {format}, missing {missing}"
+    );
+}
+
+#[test]
+fn a_path_put_twice_continues_the_committed_version_of_a_file_in_the_base() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let base = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![
+                    put("f", ObjectClass::Ordinary, &noise(100_000, 1)),
+                    put("g", ObjectClass::Ordinary, &noise(100_000, 2)),
+                    put("h", ObjectClass::Ordinary, &noise(100_000, 3)),
+                ],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&base, &LastAccepted::Nothing);
+    let (c1, c2, c3) = (noise(120_000, 4), noise(130_000, 5), noise(140_000, 6));
+    let root = committed(
+        vault
             .commit_to(
                 &backend,
                 Base::After(&root1),
-                vec![put("f", ObjectClass::Ordinary, &content)],
+                vec![
+                    put("f", ObjectClass::Ordinary, &c1),
+                    put("f", ObjectClass::Ordinary, &c2),
+                    Change::Rename {
+                        from: path("g"),
+                        to: path("g2"),
+                    },
+                    put("g2", ObjectClass::Ordinary, &c1),
+                    put("g2", ObjectClass::Ordinary, &c3),
+                    // A class change is the caller's explicit act: a new object. The last put
+                    // decides, so one back to the committed class continues the history.
+                    put("h", ObjectClass::Secret, &c1),
+                    put("h", ObjectClass::Ordinary, &c2),
+                    put("n", ObjectClass::Ordinary, &c1),
+                    put("n", ObjectClass::Ordinary, &c2),
+                    put("s", ObjectClass::Ordinary, &c1),
+                ],
             )
-            .expect("a previous version no signer vouches for does not stop the commit"),
+            .expect("commits"),
     );
-    let root2 = other.open_root(&second, &LastAccepted::Nothing);
-    let new = other.manifest_of(&backend, &root2, "f");
-    assert_ne!(new.object_id, old.object_id, "a new object, no chain");
-    assert_eq!((new.object_version, new.prev_manifest_hash), (1, None));
-    let shared = new
-        .chunks
-        .iter()
-        .filter(|c| old.chunks.iter().any(|o| o.blob_id == c.blob_id))
-        .count();
-    assert_eq!(
-        shared, 0,
-        "nothing reused from a version that did not verify"
+    let root2 = vault.open_root(&root, &LastAccepted::Nothing);
+    for (name, was, content) in [("f", "f", &c2), ("g2", "g", &c3), ("h", "h", &c2)] {
+        let old = vault.manifest_of(&backend, &root1, was);
+        let new = vault.manifest_of(&backend, &root2, name);
+        let EntryKind::File(old_entry) = vault
+            .entry_of(&backend, &root1, was)
+            .expect("there")
+            .kind()
+            .clone()
+        else {
+            panic!("a file")
+        };
+        assert_eq!(new.object_id, old.object_id, "{name} continues its object");
+        assert_eq!(new.object_version, old.object_version + 1, "{name}");
+        assert_eq!(
+            new.prev_manifest_hash,
+            Some(old_entry.manifest_ref.blob_hash),
+            "{name} chains to the committed manifest"
+        );
+        assert_eq!(
+            &vault
+                .read_file(&backend, &root2, name, ReadMode::Uncached, None)
+                .expect("reads"),
+            content
+        );
+    }
+    let n = vault.manifest_of(&backend, &root2, "n");
+    assert_eq!((n.object_version, n.prev_manifest_hash), (1, None));
+    // The last put of a file in the base that changes its class starts a new object.
+    let again = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::After(&root2),
+                vec![
+                    put("f", ObjectClass::Ordinary, &c1),
+                    put("f", ObjectClass::Secret, &c3),
+                ],
+            )
+            .expect("commits"),
     );
+    let root3 = vault.open_root(&again, &LastAccepted::Nothing);
+    let f = vault.manifest_of(&backend, &root3, "f");
     assert_eq!(
-        other
-            .read_file(&backend, &root2, "f", ReadMode::Uncached, None)
-            .expect("reads"),
-        content
+        (f.object_version, f.class),
+        (1, ObjectClass::Secret),
+        "a class change: a new object"
     );
 }
 

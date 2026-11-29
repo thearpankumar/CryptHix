@@ -85,29 +85,24 @@ struct Identity {
 fn identity(ctx: &Ctx<'_>, existing: Option<&FileEntry>) -> Result<Identity, WriteError> {
     if let (Some(file), Some(base)) = (existing, ctx.base) {
         let dek = base.dek(&file.object_id, &file.manifest_ref.dek_id)?;
-        // The previous manifest is opened with every check. A version that fails a check, or
-        // that the store does not hold, is not continued: the file becomes a new object, so a
-        // chain never runs through a manifest that did not verify and nothing is reused from
-        // it. A failing backend or memory is the commit's failure and is never hidden.
-        match base.open_file(file, ctx.signers) {
-            Ok(read) => {
-                return Ok(Identity {
-                    object_id: file.object_id,
-                    dek_id: file.manifest_ref.dek_id,
-                    dek: dek.key,
-                    salt: dek.salt,
-                    version: file
-                        .object_version
-                        .checked_add(1)
-                        .ok_or(FormatError::Limit)?,
-                    prev_hash: Some(file.manifest_ref.blob_hash),
-                    key_entry: None,
-                    previous: Some(read.manifest().clone()),
-                });
-            }
-            Err(ReadError::Format(_) | ReadError::NotFound) => {}
-            Err(error) => return Err(error.into()),
-        }
+        // The previous manifest is opened with every check. A version that fails a check, that
+        // the store does not hold or whose author is not a signer given is the commit's failure
+        // (F-024): the history is never dropped silently. Replacing a file on purpose is a
+        // `Remove` and then a `PutFile` of the path, which makes a new object.
+        let read = base.open_file(file, ctx.signers)?;
+        return Ok(Identity {
+            object_id: file.object_id,
+            dek_id: file.manifest_ref.dek_id,
+            dek: dek.key,
+            salt: dek.salt,
+            version: file
+                .object_version
+                .checked_add(1)
+                .ok_or(FormatError::Limit)?,
+            prev_hash: Some(file.manifest_ref.blob_hash),
+            key_entry: None,
+            previous: Some(read.manifest().clone()),
+        });
     }
     let object_id = ObjectId::try_from_bytes(random::bytes::<16>()?)?;
     let dek_id = DekId::try_from_bytes(random::bytes::<16>()?)?;
