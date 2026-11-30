@@ -128,8 +128,8 @@ fn a_small_commit_stores_two_meta_packs_whatever_the_depth_and_the_place() {
                 "{files} files: level {deepest}"
             );
             let stored = stored_since(&vault, &scratch, &before, &new);
-            // Every commit still writes every node of every tree (part 7d2 edits paths), so
-            // what grows is the volume: the shared meta pack's class, never the count.
+            // A commit writes the nodes its change touches (part 7d2): one shared meta pack and
+            // one for the pack table, whatever the vault.
             assert_eq!(stored.meta.len(), 1, "{files} files, {name}: {stored:?}");
             assert_eq!(stored.table.len(), 1, "{files} files, {name}: {stored:?}");
             assert_eq!(stored.data.len(), 1, "{files} files, {name}: {stored:?}");
@@ -186,4 +186,36 @@ fn a_vault_past_one_pack_commits_with_its_trees_across_many_packs() {
             .expect("reads");
         assert_eq!(read, vec![7, 8], "{name}");
     }
+}
+
+/// The point of part 7d2: the classes of the packs a small commit stores no longer follow the
+/// size of the vault (before, a commit wrote every node of the four trees, and at 2,500 files
+/// the shared meta pack was of a larger class than at 100).
+#[test]
+fn a_small_commit_stores_the_same_packs_in_a_small_vault_and_in_a_large_one() {
+    let mut seen: Vec<Stored> = Vec::new();
+    for files in [100, 2_500] {
+        let (vault, backend, root) = vault_of(files);
+        let base = vault.open_root(&root, &LastAccepted::Nothing);
+        let before = shards(&backend);
+        let new = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::After(&base),
+                    vec![put("d08/added", ObjectClass::Ordinary, b"new")],
+                )
+                .expect("commits"),
+        );
+        seen.push(stored_since(&vault, &backend, &before, &new));
+    }
+    assert_eq!(seen[0], seen[1], "{seen:?}");
+    assert!(
+        seen[1]
+            .meta
+            .iter()
+            .chain(&seen[1].table)
+            .all(|class| *class == 18),
+        "the nodes of one commit fit the smallest class: {seen:?}"
+    );
 }
