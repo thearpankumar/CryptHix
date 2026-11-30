@@ -345,6 +345,9 @@ impl<'w> MetaPacks<'w> {
             },
         )?;
         let record = out.records.last().cloned().ok_or(WriteError::Sequence)?;
+        // `write_pack` pushes the record of the pack it was given the ID of, last, so this cannot
+        // differ; it guards the pairing of a pack and its record, which every full reference and
+        // the pack table rest on.
         if record.pack_id != group.pack_id {
             return Err(WriteError::Sequence);
         }

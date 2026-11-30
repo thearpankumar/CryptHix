@@ -670,7 +670,14 @@ mod tests {
     /// children that lie in the pack against the pack as it was read.
     #[test]
     fn the_read_back_of_a_pack_refuses_a_node_whose_short_child_is_not_as_it_says() {
-        for lie in ["offset", "length", "hash", "id", "after"] {
+        for lie in [
+            "offset",
+            "length",
+            "hash",
+            "hash of the same blob",
+            "id",
+            "after",
+        ] {
             let ring = ring();
             let backend = MemoryBackend::new();
             let store = PackStore {
@@ -703,6 +710,13 @@ mod tests {
                 "offset" => liar.offset -= 1,
                 "length" => liar.length -= 1,
                 "hash" => liar.reference = a.reference,
+                "hash of the same blob" => {
+                    liar.reference = BlobRef::new(
+                        b.reference.blob_id,
+                        a.reference.blob_hash,
+                        b.reference.epoch,
+                    );
+                }
                 "id" => {
                     liar.reference = BlobRef::new(
                         a.reference.blob_id,
@@ -748,5 +762,50 @@ mod tests {
             };
             assert_eq!(result.map(|_| ()), Err(expected), "{lie}");
         }
+    }
+
+    /// The placer stores a parent exactly where it decided before the bytes were fixed: bytes
+    /// that are not the ones it was asked about, and so do not fit there, are refused.
+    #[test]
+    fn a_parent_is_stored_where_it_was_decided_or_not_at_all() {
+        let ring = ring();
+        let backend = MemoryBackend::new();
+        let store = PackStore {
+            backend: &backend,
+            ring: &ring,
+            epoch: epoch(2),
+        };
+        let mut out = outputs();
+        let mut meta = meta(&ring, 18);
+        let key = ring
+            .get(epoch(2))
+            .expect("epoch")
+            .meta_key(MetaKind::Location)
+            .expect("key");
+        let mut placer = LocatedPlacer::new(
+            &store,
+            &mut out,
+            &mut meta,
+            MetaKind::Location,
+            key,
+            epoch(2),
+        );
+        let a = placer.place_leaf(&[7; 300]).expect("places");
+        let b = placer.place_leaf(&[8; 400]).expect("places");
+        placer.encode_inner(1, &children(&a, &b)).expect("encodes");
+        assert!(
+            placer.parent.is_some_and(|slot| slot.pack_id == a.pack_id),
+            "joins"
+        );
+        // Bytes far larger than the ones encoded do not fit the pack: they would land elsewhere.
+        assert_eq!(
+            placer.place_inner(1, &vec![1; 300_000]).map(|_| ()),
+            Err(WriteError::Sequence)
+        );
+        // With nothing decided, nothing is stored.
+        assert_eq!(
+            placer.place_inner(1, &[1; 100]).map(|_| ()),
+            Err(WriteError::Sequence)
+        );
     }
 }

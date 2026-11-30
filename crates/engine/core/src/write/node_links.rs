@@ -98,6 +98,10 @@ fn check<E: TreeEntry>(
             .position(|(id, ..)| *id == reference.reference.blob_id)
             .ok_or(WriteError::ReadBack)?;
         let (_, sealed, start) = siblings[at];
+        // `at >= index` cannot be reached for a node that decoded: blobs lie in the order they
+        // are listed, so a child at a lower offset than its node has a lower index, and
+        // `read_child` refused any child that does not end before the node's offset (`Layout`).
+        // It stays as a second guard for the pack as read.
         if at >= index
             || start != reference.offset
             || sealed.len() as u64 != reference.length
