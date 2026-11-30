@@ -528,12 +528,13 @@ fn big_vault(vault: &TestVault) -> (MemoryBackend, OpenedRoot) {
 /// kind of lie on every read it makes. It fails before the root is put, or it commits a root that
 /// reads right; the old root stays valid and complete either way (every tree node read, every
 /// file read).
-#[test]
-fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
+fn lies_on_every_read_of_an_editing_commit(
+    vault: &TestVault,
+    backend: &MemoryBackend,
+    root1: &OpenedRoot,
+) {
     /// The reads every run makes (measured: 11 or 12).
     const EVERY_RUN: u64 = 9;
-    let vault = TestVault::new();
-    let (backend, root1) = big_vault(&vault);
     let second = || {
         vec![
             put_owned("d03/new", ObjectClass::Ordinary, noise(3_000, 9)),
@@ -549,7 +550,7 @@ fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
             let clean = Tampered::new(MemoryBackend::from_files(backend.files()), None);
             committed(
                 vault
-                    .commit_to(&clean, Base::After(&root1), second())
+                    .commit_to(&clean, Base::After(root1), second())
                     .expect("commits"),
             );
             clean.gets()
@@ -567,7 +568,7 @@ fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
         let reader = VaultReader::open(
             store,
             &vault.ring,
-            TreeRoots::from(&root1),
+            TreeRoots::from(root1),
             ReadMode::Uncached,
             None,
         )
@@ -576,14 +577,15 @@ fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
         for n in [0usize, 150, 299] {
             let name = format!("d{:02}/f{n:04}", n % 7);
             let read = vault
-                .read_file(store, &root1, &name, ReadMode::Uncached, None)
+                .read_file(store, root1, &name, ReadMode::Uncached, None)
                 .expect("the old files read");
             assert_eq!(read, name.as_bytes());
         }
     };
+    let roots_before = roots_in(backend);
     for_each_lie(most, |lie, n| {
         let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
-        let outcome = vault.commit_to(&liar, Base::After(&root1), second());
+        let outcome = vault.commit_to(&liar, Base::After(root1), second());
         if n < EVERY_RUN {
             ensure!(liar.applied(), "{lie:?} at read {n}");
         }
@@ -593,8 +595,8 @@ fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
             Err(error) => {
                 let stored = roots_in(liar.inner());
                 ensure!(
-                    stored == 1
-                        || (stored == 2
+                    stored == roots_before
+                        || (stored == roots_before + 1
                             && matches!(error, WriteError::ReadBack | WriteError::Backend(_))),
                     "{lie:?} at {n}: {stored} roots, {error:?}"
                 );
@@ -611,4 +613,48 @@ fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
         old_is_whole(liar.inner());
         Ok(())
     });
+}
+
+#[test]
+fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
+    let vault = TestVault::new();
+    let (backend, root1) = big_vault(&vault);
+    lies_on_every_read_of_an_editing_commit(&vault, &backend, &root1);
+}
+
+/// The same commit on a root that names garbage-collection candidates, which it reads (the tree
+/// of kind 0x08, through the location tree and the pack table) before it writes anything: a lie
+/// on any of those reads, or on any later one, is caught or leaves a root that reads right.
+#[cfg(feature = "vectors")]
+#[test]
+fn every_lie_on_every_read_of_a_commit_that_reads_candidates_is_caught() {
+    use crypthix_core::table::CandidateEntry;
+    let vault = TestVault::new();
+    let (backend, root1) = big_vault(&vault);
+    // A list of 40 shards, among them the first shard of every pack of the vault (live ones too).
+    let mut entries: Vec<CandidateEntry> = (1..=40u8)
+        .map(|n| CandidateEntry {
+            shard_id: crypthix_types::id::ShardId::try_from_bytes([n; 32]).expect("non-zero"),
+            marked_at_seq: 2,
+            marked_at_time: 1_700_000_000,
+        })
+        .collect();
+    entries.extend(
+        vault
+            .pack_records(&backend, &root1)
+            .iter()
+            .map(|record| CandidateEntry {
+                shard_id: record.shard_ids[0],
+                marked_at_seq: 2,
+                marked_at_time: 1_700_000_000,
+            }),
+    );
+    let marked = committed(
+        vault
+            .commit_marked(&backend, Base::After(&root1), vec![], &entries)
+            .expect("commits"),
+    );
+    let root2 = vault.open_root(&marked, &LastAccepted::Nothing);
+    assert!(root2.gc_candidates().is_some(), "the root names the list");
+    lies_on_every_read_of_an_editing_commit(&vault, &backend, &root2);
 }

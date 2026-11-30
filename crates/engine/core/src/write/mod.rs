@@ -2,6 +2,8 @@
 
 mod blob_placer;
 #[cfg(all(test, feature = "vectors"))]
+mod candidate_history_tests;
+#[cfg(all(test, feature = "vectors"))]
 mod candidate_tests;
 mod commit;
 #[cfg(test)]

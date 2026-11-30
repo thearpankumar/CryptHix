@@ -327,3 +327,88 @@ fn a_later_commit_that_edits_and_keeps_nodes_crashed_at_every_step() {
     };
     crash_every_step(&scenario);
 }
+
+/// A commit on a root that names garbage-collection candidates, which it reads (the candidate
+/// tree, through the location tree and the pack table) and whose gate then stores again every
+/// node in a candidate pack: crashed after every operation, the old root (with its list) stays
+/// whole and the commit can be run again.
+#[cfg(feature = "vectors")]
+#[test]
+fn a_commit_that_reads_candidates_crashed_at_every_step() {
+    use crypthix_core::table::CandidateEntry;
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let names: Vec<String> = (0..120).map(|n| format!("d{:02}/f{n:04}", n % 7)).collect();
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                names
+                    .iter()
+                    .map(|name| put_owned(name, ObjectClass::Ordinary, name.as_bytes().to_vec()))
+                    .collect(),
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    // Every pack of the first commit is a candidate, and so are shards of nothing.
+    let mut entries: Vec<CandidateEntry> = (1..=20u8)
+        .map(|n| CandidateEntry {
+            shard_id: crypthix_types::id::ShardId::try_from_bytes([n; 32]).expect("non-zero"),
+            marked_at_seq: 2,
+            marked_at_time: 1_700_000_000,
+        })
+        .collect();
+    entries.extend(
+        vault
+            .pack_records(&backend, &root1)
+            .iter()
+            .map(|record| CandidateEntry {
+                shard_id: record.shard_ids[0],
+                marked_at_seq: 2,
+                marked_at_time: 1_700_000_000,
+            }),
+    );
+    let marked = committed(
+        vault
+            .commit_marked(&backend, Base::After(&root1), vec![], &entries)
+            .expect("commits"),
+    );
+    let root2 = vault.open_root(&marked, &LastAccepted::Nothing);
+    let before: Files = names
+        .iter()
+        .map(|name| (name.clone(), name.clone().into_bytes()))
+        .collect();
+    let changes = || {
+        vec![
+            put_owned("d03/new", ObjectClass::Ordinary, content(50, 20_000)),
+            Change::Remove(vault::path("d00/f0000")),
+        ]
+    };
+    let mut after = before.clone();
+    after.insert("d03/new".to_owned(), content(50, 20_000));
+    after.remove("d00/f0000");
+    let setup = || MemoryBackend::from_files(backend.files());
+    let workload =
+        |b: &dyn Backend| run(&|b| vault.commit_to(b, Base::After(&root2), changes()), b);
+    let total = for_each_crash_point_reads_vary(setup, workload, |point, survivor| {
+        let state = if vault
+            .current(survivor)
+            .is_some_and(|root| root.accepted().root_seq() != root2.accepted().root_seq())
+        {
+            &after
+        } else {
+            &before
+        };
+        check_state(&vault, survivor, state).map_err(|m| format!("at {point:?}: {m}"))?;
+        // The commit can be run again on whatever root is current, which names the list.
+        let current = vault.current(survivor).expect("a root");
+        match vault.commit_to(survivor, Base::After(&current), changes()) {
+            Ok(CommitOutcome::Committed(_)) => Ok(()),
+            other => Err(format!("running the commit again: {other:?}")),
+        }
+    })
+    .expect("every crash point is safe");
+    assert!(total > 5, "{total} operations");
+}
