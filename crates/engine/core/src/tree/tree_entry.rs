@@ -30,6 +30,13 @@ pub trait TreeEntry: Sized {
         Ok(())
     }
 
+    /// Test seam: lets an armed fault change an entry of a new leaf an edit writes
+    /// (`tree::fault`). Nothing in a production build.
+    #[cfg(test)]
+    fn alter_kept(entries: &mut [Self]) {
+        let _ = entries;
+    }
+
     /// Writes the entry as one CBOR item.
     ///
     /// # Errors

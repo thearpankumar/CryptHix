@@ -96,9 +96,13 @@ fn walk(
     let mut base_reader = reader(base, &keys, &e.store);
     let mut finder = BaseNodes::new(&mut base_reader);
     let mut new_reader = reader(root, &keys, &e.store);
-    new_reader.walk_new(new, active, root == base, &mut |level, child| {
-        finder.says(level, child)
-    })
+    new_reader.walk_new(
+        new,
+        active,
+        root == base,
+        &mut |level, child| finder.says(level, child),
+        &mut |_| Ok(()),
+    )
 }
 
 #[test]
@@ -141,9 +145,13 @@ fn a_node_that_is_neither_new_nor_in_the_base_tree_is_refused() {
     let mut base_reader = reader(&other, &keys, &other_store);
     let mut finder = BaseNodes::new(&mut base_reader);
     let mut new_reader = reader(&e.new_root, &keys, &e.store);
-    let walked = new_reader.walk_new(&e.new, epoch(2), false, &mut |level, child| {
-        finder.says(level, child)
-    });
+    let walked = new_reader.walk_new(
+        &e.new,
+        epoch(2),
+        false,
+        &mut |level, child| finder.says(level, child),
+        &mut |_| Ok(()),
+    );
     assert!(matches!(
         walked,
         Err(ReadError::Format(FormatError::Binding))
@@ -428,9 +436,13 @@ fn a_kept_root_is_refused_for_each_field_that_is_wrong() {
     let mut new_reader = reader(&foreign, &keys, &other_store);
     let mut base_reader = reader(&e.base, &keys, &e.store);
     let mut finder = BaseNodes::new(&mut base_reader);
-    let walked = new_reader.walk_new(&HashSet::new(), epoch(2), false, &mut |level, child| {
-        finder.says(level, child)
-    });
+    let walked = new_reader.walk_new(
+        &HashSet::new(),
+        epoch(2),
+        false,
+        &mut |level, child| finder.says(level, child),
+        &mut |_| Ok(()),
+    );
     assert!(
         matches!(walked, Err(ReadError::Format(FormatError::Binding))),
         "reference"

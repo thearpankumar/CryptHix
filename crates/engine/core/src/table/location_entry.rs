@@ -60,6 +60,11 @@ impl LocationEntry {
 impl TreeEntry for LocationEntry {
     const KIND: MetaKind = MetaKind::Location;
 
+    #[cfg(test)]
+    fn alter_kept(entries: &mut [Self]) {
+        crate::tree::fault::alter_kept(entries);
+    }
+
     fn key(&self) -> Cow<'_, [u8]> {
         Cow::Borrowed(self.loc_key.as_bytes())
     }

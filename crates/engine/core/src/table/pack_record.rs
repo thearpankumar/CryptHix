@@ -159,6 +159,11 @@ impl PackRecord {
 impl TreeEntry for PackRecord {
     const KIND: MetaKind = MetaKind::PackTable;
 
+    #[cfg(test)]
+    fn alter_kept(entries: &mut [Self]) {
+        crate::tree::fault::alter_kept(entries);
+    }
+
     fn key(&self) -> Cow<'_, [u8]> {
         Cow::Owned(self.pack_seq.to_be_bytes().to_vec())
     }

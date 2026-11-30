@@ -10,6 +10,7 @@ use crate::blob::MetaKind;
 use crate::error::ReadError;
 use crate::index::IndexEntry;
 use crate::read::VaultReader;
+use crate::read::verify_changes::check_leaf;
 use crate::table::{IndirectSource, KeyEntry, LocatedSource, LocationEntry, PackRecord};
 use crate::tree::TreeReader;
 use crate::tree::edit::BaseNodes;
@@ -105,12 +106,39 @@ impl VaultReader<'_> {
                     base.ring,
                     base_source,
                 )?;
+                // A second reader of the base tree answers the lookups of the leaf check.
+                let mut look_locations = base.location_tree()?;
+                let look_source = IndirectSource::new(
+                    base.packs(),
+                    MetaKind::Index,
+                    &mut look_locations,
+                    &base.table,
+                );
+                let mut looking = TreeReader::<IndexEntry, _, _>::new(
+                    base.roots.index.into(),
+                    base.ring,
+                    look_source,
+                )?;
+                let mut looked = None;
+                let mut in_base = |key: &[u8], entry: &IndexEntry| {
+                    looking.lookup(key, &mut looked, |found| found == Some(entry))
+                };
                 let mut finder = BaseNodes::new(&mut base_tree);
-                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
-                    finder.says(level, child)
-                })?
+                tree.walk_new(
+                    &new,
+                    written.active,
+                    unchanged,
+                    &mut |level, child| finder.says(level, child),
+                    &mut |entries| check_leaf(entries, written.index, &mut in_base),
+                )?
             }
-            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+            None => tree.walk_new(
+                &new,
+                written.active,
+                false,
+                &mut |_, _| Ok(None),
+                &mut |entries| check_leaf(entries, written.index, &mut |_, _| Ok(false)),
+            )?,
         };
         all_reached(&new, &reached)
     }
@@ -145,12 +173,38 @@ impl VaultReader<'_> {
                     base.ring,
                     base_source,
                 )?;
+                let mut look_locations = base.location_tree()?;
+                let look_source = IndirectSource::new(
+                    base.packs(),
+                    MetaKind::KeyTable,
+                    &mut look_locations,
+                    &base.table,
+                );
+                let mut looking = TreeReader::<KeyEntry, _, _>::new(
+                    base.roots.key_table.clone(),
+                    base.ring,
+                    look_source,
+                )?;
+                let mut looked = None;
+                let mut in_base = |key: &[u8], entry: &KeyEntry| {
+                    looking.lookup(key, &mut looked, |found| found == Some(entry))
+                };
                 let mut finder = BaseNodes::new(&mut base_tree);
-                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
-                    finder.says(level, child)
-                })?
+                tree.walk_new(
+                    &new,
+                    written.active,
+                    unchanged,
+                    &mut |level, child| finder.says(level, child),
+                    &mut |entries| check_leaf(entries, written.key_table, &mut in_base),
+                )?
             }
-            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+            None => tree.walk_new(
+                &new,
+                written.active,
+                false,
+                &mut |_, _| Ok(None),
+                &mut |entries| check_leaf(entries, written.key_table, &mut |_, _| Ok(false)),
+            )?,
         };
         all_reached(&new, &reached)
     }
@@ -166,16 +220,33 @@ impl VaultReader<'_> {
         let reached = match base {
             Some(base) => {
                 let mut base_tree = base.location_tree()?;
+                let mut looking = base.location_tree()?;
+                let mut looked = None;
+                let mut in_base = |key: &[u8], entry: &LocationEntry| {
+                    looking.lookup(key, &mut looked, |found| found == Some(entry))
+                };
                 let mut finder = BaseNodes::new(&mut base_tree);
-                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
-                    let says = finder.says(level, child)?;
-                    if says.is_some() {
-                        self.check_kept_record(&child.reference)?;
-                    }
-                    Ok(says)
-                })?
+                tree.walk_new(
+                    &new,
+                    written.active,
+                    unchanged,
+                    &mut |level, child| {
+                        let says = finder.says(level, child)?;
+                        if says.is_some() {
+                            self.check_kept_record(&child.reference)?;
+                        }
+                        Ok(says)
+                    },
+                    &mut |entries| check_leaf(entries, written.locations, &mut in_base),
+                )?
             }
-            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+            None => tree.walk_new(
+                &new,
+                written.active,
+                false,
+                &mut |_, _| Ok(None),
+                &mut |entries| check_leaf(entries, written.locations, &mut |_, _| Ok(false)),
+            )?,
         };
         all_reached(&new, &reached)
     }
@@ -196,6 +267,12 @@ impl VaultReader<'_> {
         written: &Written<'_>,
     ) -> Result<(), ReadError> {
         let new = written.of(MetaKind::PackTable);
+        // The new records, keyed as the tree keys them.
+        let changes: BTreeMap<Vec<u8>, Option<PackRecord>> = written
+            .records
+            .iter()
+            .map(|record| (record.pack_seq.to_be_bytes().to_vec(), Some(record.clone())))
+            .collect();
         let source = LocatedSource::new(self.packs(), MetaKind::PackTable, None);
         let mut tree =
             TreeReader::<PackRecord, _, _>::new(self.roots.pack_table.clone(), self.ring, source)?;
@@ -209,11 +286,25 @@ impl VaultReader<'_> {
                     base_source,
                 )?;
                 let mut finder = BaseNodes::new(&mut base_tree);
-                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
-                    finder.says(level, child)
-                })?
+                // The base table is in memory: a record is the base's if the table holds it.
+                let mut in_base = |_: &[u8], record: &PackRecord| {
+                    Ok(base.table.record(&record.pack_id) == Some(record))
+                };
+                tree.walk_new(
+                    &new,
+                    written.active,
+                    unchanged,
+                    &mut |level, child| finder.says(level, child),
+                    &mut |entries| check_leaf(entries, &changes, &mut in_base),
+                )?
             }
-            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+            None => tree.walk_new(
+                &new,
+                written.active,
+                false,
+                &mut |_, _| Ok(None),
+                &mut |entries| check_leaf(entries, &changes, &mut |_, _| Ok(false)),
+            )?,
         };
         all_reached(&new, &reached)
     }
@@ -410,6 +501,10 @@ mod tests {
     /// A kept child of the location tree carries its pack's record, which must be the new pack
     /// table's: a table that has another record for that pack stops the check.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one commit, its two readers and every wrong record"
+    )]
     fn a_kept_located_child_with_another_record_than_the_new_pack_table_is_refused() {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();
@@ -474,7 +569,22 @@ mod tests {
             .iter()
             .map(|id| (crate::blob::MetaKind::Location.code(), *id))
             .collect();
-        let (locations, records) = (BTreeMap::new(), Vec::new());
+        // The new location entries: every entry of the new tree that the base tree lacks.
+        let in_base: HashSet<Vec<u8>> = base
+            .location_tree()
+            .expect("opens")
+            .iter()
+            .map(|entry| entry.expect("reads").loc_key.as_bytes().to_vec())
+            .collect();
+        let locations: BTreeMap<Vec<u8>, Option<LocationEntry>> = next
+            .location_tree()
+            .expect("opens")
+            .iter()
+            .map(|entry| entry.expect("reads"))
+            .filter(|entry| !in_base.contains(entry.loc_key.as_bytes()))
+            .map(|entry| (entry.loc_key.as_bytes().to_vec(), Some(entry)))
+            .collect();
+        let records = Vec::new();
         let (index, key_table) = (BTreeMap::new(), BTreeMap::new());
         let written = Written {
             nodes: &nodes,

@@ -19,6 +19,35 @@ use crate::read::{TreeRoots, VaultReader};
 use crate::table::{BlobRef, IndirectSource, KeyEntry};
 use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 
+/// Whether the base tree holds exactly this entry under this key.
+pub(crate) type InBase<'a, E> = dyn FnMut(&[u8], &E) -> Result<bool, ReadError> + 'a;
+
+/// Checks the entries of one new leaf (FS-88): each must equal the commit's own change under its
+/// key, if there is one, else the entry under that key in the verified base tree; an entry whose
+/// key the changes remove, or that neither holds, is `Binding`. `in_base` says whether the base
+/// tree holds exactly the entry under its key (no base: never).
+pub(crate) fn check_leaf<E>(
+    entries: &[E],
+    changes: &BTreeMap<Vec<u8>, Option<E>>,
+    in_base: &mut InBase<'_, E>,
+) -> Result<(), ReadError>
+where
+    E: TreeEntry + PartialEq,
+{
+    for entry in entries {
+        let key = entry.key();
+        let holds = match changes.get(key.as_ref()) {
+            Some(Some(wanted)) => wanted == entry,
+            Some(None) => false,
+            None => in_base(key.as_ref(), entry)?,
+        };
+        if !holds {
+            return Err(FormatError::Binding.into());
+        }
+    }
+    Ok(())
+}
+
 /// Looks every change up in the new tree and compares the whole entry with what was meant (the
 /// removed ones must be gone), and works out the count the new tree must have: the base count,
 /// plus one for each key the changes add that the verified base tree does not hold, less one for
@@ -60,11 +89,10 @@ impl VaultReader<'_> {
     /// new root's count is the base root's plus the keys the changes add less the keys they remove.
     /// The cost is the changes' lookups in the new and in the base tree, each a path of nodes.
     ///
-    /// What it cannot catch: an entry the edit changed that no change names (a value replaced
-    /// in place, which moves no count). Every node the commit wrote is read by the walk and the
-    /// walk checks structure, not that an untouched entry kept its value; a full read against
-    /// the base (`verify_trees` in a scrub, and the tests, which run it after every commit) is
-    /// what shows that.
+    /// An entry the edit changed that no change names is caught by the walk, which compares each
+    /// entry of a new leaf with the changes and the base tree (`check_leaf`). What no check of
+    /// the commit can catch: the bytes of a kept node, which `verify_trees` (a scrub, and the
+    /// tests, which run it after every commit) reads.
     ///
     /// # Errors
     ///

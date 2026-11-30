@@ -179,6 +179,33 @@ fn an_edit_that_loses_replaces_adds_or_keeps_the_old_root_stops_the_commit_in_ev
     });
 }
 
+/// An entry that no change names and that the edit alters in place (the first entry of an old
+/// leaf it re-cuts) keeps every count and every lookup of the changes right: only a check of
+/// each entry of a new leaf against the changes and the base tree stops it (FS-88).
+#[test]
+fn an_entry_no_change_names_that_the_edit_alters_stops_the_commit_in_every_tree() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let (backend, root) = history(&vault);
+        let before = roots_stored(&backend);
+        for kind in TREES {
+            fault::disarm();
+            fault::arm(kind, Fault::AlterKept);
+            let backend = backend.clone();
+            let result = vault.commit_to(&backend, Base::After(&root), changes());
+            let fired = !fault::is_armed(kind, Fault::AlterKept);
+            fault::disarm();
+            assert!(fired, "{kind:?}: the edit carried no old entry over");
+            assert!(
+                matches!(result, Err(WriteError::Format(_))),
+                "{kind:?}: {:?}",
+                result.map(|_| ())
+            );
+            assert_eq!(roots_stored(&backend), before, "{kind:?}: a root was put");
+        }
+    });
+}
+
 /// An edit that stores nodes and then meets a node it may not keep falls back to a rebuild: the
 /// commit still succeeds, through the real final check, for each tree.
 #[test]

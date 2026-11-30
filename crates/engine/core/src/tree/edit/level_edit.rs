@@ -538,6 +538,8 @@ where
                     Item::Kid { .. } => return Err(WriteError::Format(FormatError::Merkle).into()),
                 }
             }
+            #[cfg(test)]
+            E::alter_kept(&mut entries);
             let bytes = write_err(encode_leaf(&entries))?;
             let first_key = entries
                 .first()

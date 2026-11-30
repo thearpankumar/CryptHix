@@ -24,11 +24,16 @@ pub(crate) type BaseSays = Option<Option<Vec<u8>>>;
 /// What the base tree is asked about a child.
 pub(crate) type BaseFinder<'a, R> = dyn FnMut(u8, &Child<R>) -> Result<BaseSays, ReadError> + 'a;
 
+/// What the final check says of the entries of one new leaf (each must be the commit's change
+/// under its key, or the base tree's entry under it).
+pub(crate) type LeafCheck<'a, E> = dyn FnMut(&[E]) -> Result<(), ReadError> + 'a;
+
 /// What a walk holds besides the node it is at.
-struct Walk<'a, R> {
+struct Walk<'a, E, R> {
     new: &'a HashSet<BlobId>,
     active: Epoch,
     base: &'a mut BaseFinder<'a, R>,
+    leaf: &'a mut LeafCheck<'a, E>,
     reached: HashSet<BlobId>,
 }
 
@@ -71,12 +76,14 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
         active: Epoch,
         unchanged: bool,
         base: &'a mut BaseFinder<'a, R>,
+        leaf: &'a mut LeafCheck<'a, E>,
     ) -> Result<HashSet<BlobId>, ReadError> {
         let root = self.root().clone();
         let mut walk = Walk {
             new,
             active,
             base,
+            leaf,
             reached: HashSet::new(),
         };
         if new.contains(&root.reference.blob().blob_id) {
@@ -108,7 +115,7 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
     fn check_kept_root(
         &mut self,
         root: &TreeRoot<R>,
-        walk: &mut Walk<'_, R>,
+        walk: &mut Walk<'_, E, R>,
     ) -> Result<(), ReadError> {
         if root.reference.blob().epoch != Some(walk.active) {
             return Err(FormatError::Binding.into());
@@ -138,14 +145,21 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
         level: u8,
         (first, hi): (Option<&[u8]>, Option<&[u8]>),
         count: u64,
-        walk: &mut Walk<'_, R>,
+        walk: &mut Walk<'_, E, R>,
     ) -> Result<(), ReadError> {
         let node = self.load(reference, level, first, hi, count)?;
         // A node listed twice would repeat keys, which `load` refuses against the parent's key
         // range, so no check for it is needed here.
         walk.reached.insert(reference.blob().blob_id);
-        let Body::Inner(children) = &node.body else {
-            return Ok(());
+        let children = match &node.body {
+            Body::Leaf(entries) => {
+                // Every entry of a new leaf is the commit's change under its key or the base
+                // tree's entry under it (FS-88): an entry no change names that was altered, or
+                // swapped for another, or invented while another was dropped, is refused here.
+                (walk.leaf)(entries)?;
+                return Ok(());
+            }
+            Body::Inner(children) => children,
         };
         for (index, child) in children.iter().enumerate() {
             let child_hi = children

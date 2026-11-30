@@ -265,6 +265,11 @@ fn field<'a, T>(
 impl TreeEntry for IndexEntry {
     const KIND: MetaKind = MetaKind::Index;
 
+    #[cfg(test)]
+    fn alter_kept(entries: &mut [Self]) {
+        crate::tree::fault::alter_kept(entries);
+    }
+
     fn key(&self) -> Cow<'_, [u8]> {
         Cow::Borrowed(self.path.as_bytes())
     }

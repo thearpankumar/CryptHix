@@ -29,6 +29,9 @@ pub(crate) enum Fault {
     RefuseKeep,
     /// The first new pack record carries a sequence number the table already has.
     StaleSeq,
+    /// The first entry of the first new leaf an edit writes is written as another entry under
+    /// its key: when no change names it, it is an entry carried over from the old leaf (a value changed in place: no count moves).
+    AlterKept,
 }
 
 thread_local! {
@@ -191,5 +194,15 @@ pub(crate) fn tamper<E: Tamper>(
             let extra = entry.extra();
             changes.insert(key_of(&extra), Some(extra));
         }
+    }
+}
+
+/// The entries of a new leaf an edit writes, as an armed fault leaves them: the first is
+/// replaced by another entry under its key.
+pub(crate) fn alter_kept<E: Tamper>(entries: &mut [E]) {
+    if let Some(first) = entries.first().cloned()
+        && fires(E::KIND, Fault::AlterKept)
+    {
+        entries[0] = first.replaced();
     }
 }

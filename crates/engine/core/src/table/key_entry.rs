@@ -96,6 +96,11 @@ impl KeyEntry {
 impl TreeEntry for KeyEntry {
     const KIND: MetaKind = MetaKind::KeyTable;
 
+    #[cfg(test)]
+    fn alter_kept(entries: &mut [Self]) {
+        crate::tree::fault::alter_kept(entries);
+    }
+
     fn key(&self) -> Cow<'_, [u8]> {
         Cow::Owned(Self::key_of(&self.object_id, &self.dek_id))
     }
