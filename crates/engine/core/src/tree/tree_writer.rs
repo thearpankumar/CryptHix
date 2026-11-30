@@ -7,34 +7,40 @@ use crypthix_types::format_error::FormatError;
 use crate::blob::{MetaKey, SealedMeta, SplitKey, seal_meta_blob};
 use crate::error::WriteError;
 use crate::table::BlobRef;
-use crate::tree::node::{Child, Node, child_len, encode_inner, encode_leaf, entry_len};
+use crate::tree::node::{Child, Node, child_len_with, encode_leaf, entry_len};
 use crate::tree::open_node::OpenNode;
-use crate::tree::{MAX_DEPTH, NodeLimits, TreeEntry, TreeRef, TreeRoot};
+use crate::tree::{MAX_DEPTH, NodeLimits, NodePlacer, TreeEntry, TreeRef, TreeRoot};
 
 /// Builds a tree from entries pushed in strictly increasing key order, one level at a time. Each
-/// level is cut into nodes by the rule of FS-95 (`split_rule`): a
-/// node ends at a key-dependent boundary once it holds a minimum, and at the bounds of 4,096
-/// items and [`MAX_NODE_BYTES`](crate::tree::MAX_NODE_BYTES) bytes of CBOR, the array head
-/// included, whatever the keys are. The same rule cuts the inner nodes from the children below,
-/// by each child's first key. A node's start carries no state, so the rule is a function of the
-/// sorted content and the key and no history shows in the nodes (section 10.5).
+/// level is cut into nodes by the rule of FS-95 (`split_rule`): a node ends at a natural cut,
+/// the item whose keyed word makes it a candidate, if at least 16 items have passed since the
+/// previous candidate, and at the bounds of 4,096 items and
+/// [`MAX_NODE_BYTES`](crate::tree::MAX_NODE_BYTES) bytes of CBOR, the array head included,
+/// whatever the keys are. The same rule cuts the inner nodes from the children below, by each
+/// child's first key. A node's start carries no state except one number, the count of items
+/// since the last candidate, which is 0 at the start of a level and after a natural cut and
+/// otherwise follows from the 15 items before (FS-95 item 9), so the cuts are a function of the
+/// sorted content and the key and no history shows in the nodes (section 10.5). A child counts
+/// at the size its placer gives ([`NodePlacer::cut_len`]), which never depends on where the
+/// child was stored.
 ///
-/// Memory is one pending node per level (at most 16 of at most 2 MiB, FS-95), whatever the number of
-/// entries. Every node is read back with the reader's own checks before it is handed to
-/// `place`, so a writer refuses what a reader would reject.
+/// Memory is one pending node per level (at most 16 of at most 2 MiB, FS-95), whatever the
+/// number of entries, and what the placer holds. Every node is read back with the reader's own
+/// checks before it is handed to the placer, so a writer refuses what a reader would reject.
 ///
-/// `place` stores one finished node, given its level and its CBOR, and returns the reference to
-/// it: for the key table and the path index, a [`BlobRef`] to a sealed blob
-/// ([`write_sealed_tree`]); for the location tree and the pack table, a `LocatedRef` once the
-/// node is packed, since a parent needs its children's locations.
-pub struct TreeWriter<'key, E, R, P> {
-    place: P,
+/// The `placer` stores one finished node and says what a parent keeps of it. A plain function
+/// from a node's level and CBOR to a [`BlobRef`] is one ([`write_sealed_tree`]): the key table
+/// and the path index. For the location tree and the pack table the placer decides where a
+/// parent lies before the parent is encoded, since a child that shares its parent's pack is
+/// written in the short form, and returns the full reference to the root (`NodePlacer`).
+pub struct TreeWriter<'key, E, R, P: NodePlacer> {
+    placer: P,
     split: &'key SplitKey,
     limits: NodeLimits,
     /// The pending entries of level 0.
     leaf: OpenNode<E>,
     /// `inner[i]` holds the pending children of nodes at level `i + 1`.
-    inner: Vec<OpenNode<Child<R>>>,
+    inner: Vec<OpenNode<Child<P::Handle>>>,
     /// The last key pushed.
     previous: Option<Vec<u8>>,
     marker: PhantomData<R>,
@@ -42,24 +48,24 @@ pub struct TreeWriter<'key, E, R, P> {
 
 impl<'key, E: TreeEntry, R: TreeRef, P> TreeWriter<'key, E, R, P>
 where
-    P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+    P: NodePlacer<Ref = R>,
 {
-    /// A writer that hands each finished node to `place` and cuts nodes with `split`, which must
+    /// A writer that hands each finished node to `placer` and cuts nodes with `split`, which must
     /// be the key of the entries' tree (`Binding` at the first push otherwise).
-    pub const fn new(place: P, split: &'key SplitKey) -> Self {
-        Self::with_limits(place, split, NodeLimits::FORMAT_0)
+    pub const fn new(placer: P, split: &'key SplitKey) -> Self {
+        Self::with_limits(placer, split, NodeLimits::FORMAT_0)
     }
 
     /// A writer with a narrower fan-out, to test deep trees without millions of entries.
     #[cfg(test)]
-    pub(crate) const fn with_fanout(place: P, split: &'key SplitKey, fanout: usize) -> Self {
-        Self::with_limits(place, split, NodeLimits::with_fanout(fanout))
+    pub(crate) const fn with_fanout(placer: P, split: &'key SplitKey, fanout: usize) -> Self {
+        Self::with_limits(placer, split, NodeLimits::with_fanout(fanout))
     }
 
     /// A writer with the bounds and parameters of a node given, to test with small nodes.
-    pub(crate) const fn with_limits(place: P, split: &'key SplitKey, limits: NodeLimits) -> Self {
+    pub(crate) const fn with_limits(placer: P, split: &'key SplitKey, limits: NodeLimits) -> Self {
         Self {
-            place,
+            placer,
             split,
             limits,
             leaf: OpenNode::new(),
@@ -77,7 +83,7 @@ where
     ///   `Binding` if the split key is that of another kind of tree, with `Limit` if the tree
     ///   would pass 16 levels or the entry alone does not fit a node, or the error a reader
     ///   would give for a node that includes the entry.
-    /// - Any error of `place`.
+    /// - Any error of the placer.
     pub fn push(&mut self, entry: E) -> Result<(), WriteError> {
         self.check_kind()?;
         let key = entry.key();
@@ -129,7 +135,8 @@ where
             let count = self.leaf.len() as u64;
             let bytes = encode_leaf(self.leaf.items())?;
             Node::<E, R>::decode_with(&bytes, 0, self.limits)?;
-            let reference = (self.place)(0, &bytes)?;
+            let handle = self.placer.place_leaf(&bytes)?;
+            let reference = self.placer.finish_root(handle)?;
             return Ok(TreeRoot::new(reference, 0, count));
         }
         self.flush_leaf()?;
@@ -143,7 +150,8 @@ where
         }
         let children = self.inner[index].take();
         let level = u8::try_from(index + 1).map_err(|_| FormatError::Limit)?;
-        let (reference, count) = self.place_inner(level, &children)?;
+        let (handle, count) = self.place_inner(level, &children)?;
+        let reference = self.placer.finish_root(handle)?;
         Ok(TreeRoot::new(reference, level, count))
     }
 
@@ -154,7 +162,7 @@ where
         let first_key = entries
             .first()
             .map_or_else(Vec::new, |entry| entry.key().into_owned());
-        let reference = (self.place)(0, &bytes)?;
+        let reference = self.placer.place_leaf(&bytes)?;
         let count = entries.len() as u64;
         self.add_child(
             0,
@@ -183,22 +191,34 @@ where
         )
     }
 
-    /// Checks and places an inner node, and returns its reference and leaf count.
-    fn place_inner(&mut self, level: u8, children: &[Child<R>]) -> Result<(R, u64), WriteError> {
+    /// Encodes, checks and places an inner node, and returns its handle and leaf count. The
+    /// placer encodes it, since where the node lies decides the form of its children's
+    /// references; the bytes are checked as a reader of the node at that place would check
+    /// them, and stored exactly as checked.
+    fn place_inner(
+        &mut self,
+        level: u8,
+        children: &[Child<P::Handle>],
+    ) -> Result<(P::Handle, u64), WriteError> {
         if level >= MAX_DEPTH {
             return Err(FormatError::Limit.into());
         }
-        let bytes = encode_inner(level, children)?;
-        let node = Node::<E, R>::decode_with(&bytes, level, self.limits)?;
-        Ok(((self.place)(level, &bytes)?, node.count))
+        let bytes = self.placer.encode_inner(level, children)?;
+        let stub = self.placer.parent_stub();
+        let node = Node::<E, R>::decode_under(&bytes, level, self.limits, stub.as_ref())?;
+        Ok((self.placer.place_inner(level, &bytes)?, node.count))
     }
 
     /// Adds a child of a node at level `index` to the pending node at level `index + 1`.
-    fn add_child(&mut self, index: usize, child: Child<R>) -> Result<(), WriteError> {
+    fn add_child(&mut self, index: usize, child: Child<P::Handle>) -> Result<(), WriteError> {
         if self.inner.len() == index {
             self.inner.push(OpenNode::new());
         }
-        let len = child_len(&child)?;
+        let len = child_len_with(
+            child.first_key.len(),
+            child.count,
+            self.placer.cut_len(&child.reference)?,
+        )?;
         if self.inner[index].cut_before(len, self.limits) {
             self.flush_inner(index)?;
         }
@@ -480,6 +500,80 @@ mod tests {
             merkle,
             "across a node boundary"
         );
+        // F-028: a key that goes back across a node boundary, above the first key of the
+        // previous node and not above its last, passes the check inside each node and the
+        // order of the children above, so only `push`'s own check refuses it.
+        for keys in [&[1u32, 2, 3, 4, 3][..], &[1, 2, 3, 4, 2], &[1, 2, 3, 4, 1]] {
+            let mut writer =
+                TreeWriter::with_fanout(|_level: u8, _bytes: &[u8]| Ok(fake(1)), split(), 4);
+            let mut result = Ok(());
+            for key in keys {
+                result = result.and(writer.push(item(*key)));
+            }
+            assert_eq!(result, merkle, "{keys:?} refused at the push");
+        }
+    }
+
+    /// An entry that writes what its own reader refuses (F-028: the leaf is read back through
+    /// the reader's checks before it is placed).
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    struct Odd(u32);
+
+    impl crate::tree::TreeEntry for Odd {
+        const KIND: crate::blob::MetaKind = crate::blob::MetaKind::KeyTable;
+
+        fn key(&self) -> std::borrow::Cow<'_, [u8]> {
+            std::borrow::Cow::Owned(self.0.to_be_bytes().to_vec())
+        }
+
+        fn write(&self, encoder: &mut crypthix_types::cbor::Encoder) -> Result<(), FormatError> {
+            encoder.map(|map| {
+                map.entry(-1, |e| {
+                    e.bytes(&self.0.to_be_bytes());
+                    Ok(())
+                })?;
+                map.entry(-2, |e| {
+                    e.uint(300);
+                    Ok(())
+                })
+            })
+        }
+
+        fn read(item: crypthix_types::cbor::Decoder<'_>) -> Result<Self, FormatError> {
+            let mut map = item.map()?;
+            let key = u32::from_be_bytes(map.required(-1)?.bytes_exact()?);
+            if map.required(-2)?.uint()? > 255 {
+                return Err(FormatError::Schema);
+            }
+            map.finish()?;
+            Ok(Self(key))
+        }
+    }
+
+    #[test]
+    fn a_leaf_the_reader_would_refuse_is_never_placed() {
+        for many in [1u32, 40] {
+            let mut placed = 0usize;
+            let mut writer = TreeWriter::with_fanout(
+                |_level: u8, _bytes: &[u8]| {
+                    placed += 1;
+                    Ok(fake(1))
+                },
+                split(),
+                4,
+            );
+            let mut result = Ok(());
+            for key in 1..=many {
+                result = result.and(writer.push(Odd(key)));
+            }
+            let result = result.and_then(|()| writer.finish().map(|_| ()));
+            assert_eq!(
+                result,
+                Err(WriteError::Format(FormatError::Schema)),
+                "{many}"
+            );
+            assert_eq!(placed, 0, "{many} entries: nothing placed");
+        }
     }
 
     mod size {
@@ -572,6 +666,26 @@ mod tests {
                 fat_write(&big, limits).map(|_| ()),
                 Err(WriteError::Format(FormatError::Limit))
             );
+        }
+
+        #[test]
+        fn a_child_that_does_not_fit_an_empty_inner_node_is_refused_when_it_is_added() {
+            // A leaf of these entries fits 60 bytes, a child (a key and a reference of about 80
+            // bytes) does not: the refusal comes at the push that closes the first leaf, not
+            // later at finish (FS-95 item 1 says a valid child always fits, so this is the
+            // guard for a limit that is too small for the references it is given).
+            let limits = NodeLimits::sized(4096, 60);
+            let mut writer =
+                TreeWriter::with_limits(|_level: u8, _bytes: &[u8]| Ok(fake(1)), split(), limits);
+            let mut failed_at = None;
+            for key in 1..=12u32 {
+                if let Err(error) = writer.push(item(key)) {
+                    assert_eq!(error, WriteError::Format(FormatError::Limit));
+                    failed_at = Some(key);
+                    break;
+                }
+            }
+            assert!(failed_at.is_some(), "refused while pushing, before finish");
         }
 
         #[test]

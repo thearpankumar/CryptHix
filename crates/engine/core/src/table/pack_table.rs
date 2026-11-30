@@ -8,7 +8,7 @@ use crypthix_types::id::PackId;
 use crate::blob::{MetaKind, SplitKey};
 use crate::error::{ReadError, WriteError};
 use crate::table::{EpochKeyring, LocatedRef, LocatedSource, PackReader, PackRecord, ShardSource};
-use crate::tree::{NodeSource, TreeReader, TreeRoot, TreeWriter};
+use crate::tree::{NodePlacer, NodeSource, TreeReader, TreeRoot, TreeWriter};
 
 /// The records of the pack table, read whole and checked: in `pack_seq` order (the tree's key
 /// order), with every `pack_id` once (FS-58). The table is read whole because a pack is found
@@ -95,7 +95,7 @@ impl PackTable {
     /// The errors of [`TreeWriter`] and of `place`.
     pub fn write<P>(&self, place: P, split: &SplitKey) -> Result<TreeRoot<LocatedRef>, WriteError>
     where
-        P: FnMut(u8, &[u8]) -> Result<LocatedRef, WriteError>,
+        P: NodePlacer<Ref = LocatedRef>,
     {
         let mut writer = TreeWriter::new(place, split);
         for record in &self.records {

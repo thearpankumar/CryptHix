@@ -16,7 +16,7 @@ use crate::table::{
     BackendShards, BlobRef, Dek, EpochKeyring, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
     LocationEntry, PackCache, PackReader, PackTable,
 };
-use crate::tree::{RebuildError, TreeReader, TreeRoot};
+use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
 
 /// Reads from the trees of one root: the path index, the key table, the location tree and the
 /// pack table, through a backend that is not trusted. Every node, pack and shard is checked as
@@ -277,7 +277,7 @@ impl<'a> VaultReader<'a> {
         split: &SplitKey,
     ) -> Result<TreeRoot<LocatedRef>, RebuildError>
     where
-        P: FnMut(u8, &[u8]) -> Result<LocatedRef, WriteError>,
+        P: NodePlacer<Ref = LocatedRef>,
     {
         let mut locations = self.location_tree()?;
         crate::tree::rebuild(&mut locations, changes, place, split)

@@ -8,7 +8,9 @@ use crypthix_types::format_error::FormatError;
 
 use crate::blob::SplitKey;
 use crate::error::{ReadError, WriteError};
-use crate::tree::{NodeLimits, NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter};
+use crate::tree::{
+    NodeLimits, NodePlacer, NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter,
+};
 
 /// Why a tree could not be rebuilt.
 #[non_exhaustive]
@@ -80,7 +82,7 @@ where
     E: TreeEntry,
     R: TreeRef,
     S: NodeSource<R>,
-    P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+    P: NodePlacer<Ref = R>,
 {
     rebuild_with_limits(old, changes, place, split, NodeLimits::FORMAT_0)
 }
@@ -98,7 +100,7 @@ where
     E: TreeEntry,
     R: TreeRef,
     S: NodeSource<R>,
-    P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+    P: NodePlacer<Ref = R>,
 {
     rebuild_with_limits(old, changes, place, split, NodeLimits::with_fanout(fanout))
 }
@@ -115,7 +117,7 @@ where
     E: TreeEntry,
     R: TreeRef,
     S: NodeSource<R>,
-    P: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+    P: NodePlacer<Ref = R>,
 {
     if changes.iter().any(|(key, change)| {
         change

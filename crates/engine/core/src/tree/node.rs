@@ -11,10 +11,11 @@ use crate::tree::{NodeLimits, TreeEntry, TreeRef};
 /// A child entry of an inner node: `{-1 first key, -2 reference, -3 leaf count}`. Its `Debug`
 /// leaves the first key out, which in the path index is a path (M-39).
 #[derive(Clone)]
-pub(crate) struct Child<R> {
+pub struct Child<R> {
     /// The first key of the child node.
     pub(crate) first_key: Vec<u8>,
-    /// The child node.
+    /// The child node: a reference, or what a [`NodePlacer`](crate::tree::NodePlacer) keeps
+    /// of one.
     pub(crate) reference: R,
     /// The number of entries below it.
     pub(crate) count: u64,
@@ -101,6 +102,7 @@ pub(crate) fn entry_len<E: TreeEntry>(entry: &E) -> Result<usize, FormatError> {
 }
 
 /// The bytes of one child's CBOR.
+#[cfg(test)]
 pub(crate) fn child_len<R: TreeRef>(child: &Child<R>) -> Result<usize, FormatError> {
     child_len_with(
         child.first_key.len(),

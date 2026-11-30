@@ -26,6 +26,7 @@ mod locality_tests;
 #[cfg(test)]
 mod measure_tests;
 mod node;
+mod node_placer;
 mod node_source;
 mod open_node;
 mod rebuild;
@@ -42,8 +43,10 @@ mod tree_writer;
 
 pub(crate) use limits::NodeLimits;
 pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES, MIN_NODE_ITEMS, TARGET_SHIFT};
+pub use node::Child;
 #[cfg(feature = "vectors")]
 pub use node::node_count;
+pub use node_placer::NodePlacer;
 pub use node_source::NodeSource;
 pub use rebuild::{RebuildError, rebuild};
 pub use tree_entry::TreeEntry;
