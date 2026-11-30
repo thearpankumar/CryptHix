@@ -49,6 +49,12 @@ struct World {
 /// packs) and a file of 3 MiB; `listed` makes the last one a marking commit whose list names
 /// shards that no pack holds.
 fn world(listed: bool) -> World {
+    world_marked_at(listed.then_some(14))
+}
+
+/// As [`world`], with the marking commit at `round`: the commits after it carry the list over
+/// and edit the trees, so their nodes lie in several packs.
+fn world_marked_at(marked: Option<u8>) -> World {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();
@@ -70,7 +76,7 @@ fn world(listed: bool) -> World {
                     noise(3 * 1024 * 1024, 4),
                 ));
             }
-            let marking = listed && round == 14;
+            let marking = marked == Some(round);
             let (base, last) = root
                 .as_ref()
                 .map_or((Base::Empty, LastAccepted::Nothing), |r| {
@@ -320,4 +326,239 @@ fn the_pack_table_of_a_commit_that_marks_is_the_old_records_and_the_new_ones_wri
         0,
         "every node of the table is written again"
     );
+}
+
+/// The packs of the nodes of the index of `root`: (level, blob ID, the first key, the shards of
+/// the pack, the blob IDs of its children).
+struct Shape {
+    level: u8,
+    id: BlobId,
+    shards: Vec<ShardId>,
+    children: Vec<BlobId>,
+}
+
+fn index_shape(world: &World) -> Vec<Shape> {
+    use crate::table::IndirectSource;
+    use crate::tree::TreeReader;
+    use crate::tree::node::Body;
+    let reader = VaultReader::open(
+        &world.backend,
+        &world.vault.ring,
+        TreeRoots::from(&world.root),
+        crypthix_types::backend::ReadMode::Uncached,
+        None,
+    )
+    .expect("opens");
+    let mut places = reader.location_tree().expect("opens");
+    let source = IndirectSource::new(
+        reader.packs(),
+        crate::blob::MetaKind::Index,
+        &mut places,
+        reader.pack_table(),
+    );
+    let mut tree = TreeReader::<crate::index::IndexEntry, _, _>::new(
+        reader.roots.index.into(),
+        reader.ring,
+        source,
+    )
+    .expect("opens");
+    let root = tree.root().clone();
+    let mut found = Vec::new();
+    let mut level = vec![(root.reference, None::<Vec<u8>>, root.count)];
+    for at in (0..=root.level).rev() {
+        let mut next = Vec::new();
+        for (reference, first, count) in level {
+            let node = tree
+                .load(&reference, at, first.as_deref(), None, count)
+                .expect("loads");
+            let mut children = Vec::new();
+            if let Body::Inner(inner) = node.body {
+                for child in inner {
+                    children.push(child.reference.blob_id);
+                    next.push((child.reference, Some(child.first_key), child.count));
+                }
+            }
+            found.push((at, reference.blob_id, children));
+        }
+        level = next;
+    }
+    found
+        .into_iter()
+        .map(|(level, id, children)| {
+            let key = crate::pack::LocKey::meta(0x03, &id).expect("a key");
+            let pack = reader
+                .location_tree()
+                .expect("opens")
+                .pack_of(&key)
+                .expect("located");
+            Shape {
+                level,
+                id,
+                shards: reader
+                    .pack_table()
+                    .record(&pack)
+                    .expect("listed")
+                    .shard_ids
+                    .clone(),
+                children,
+            }
+        })
+        .collect()
+}
+
+/// Where the commit's check ends (FS-91, FS-88): a node it keeps is checked, the nodes below it
+/// are not. The top of a subtree lies in a safe pack and a node below it in a listed one: the
+/// commit keeps the subtree and the new root still references the listed pack. This is the
+/// documented limit; only a sweep that proves each candidate unreferenced, with the commits kept
+/// out, makes it safe. If this test starts to fail because the commit now reaches the lower
+/// node, FS-91, the threat model and the backlog text must change with it.
+#[test]
+fn the_commit_checks_a_kept_node_but_not_the_nodes_below_it() {
+    let world = world_marked_at(Some(3));
+    let shape = index_shape(&world);
+    let top = shape.iter().map(|node| node.level).max().expect("nodes");
+    assert!(
+        top >= 2,
+        "the index has {top} levels: too small for the test"
+    );
+    let root = shape.iter().find(|node| node.level == top).expect("a root");
+    let by_id = |id: &BlobId| shape.iter().find(|node| node.id == *id).expect("a node");
+    // A node K of level 1 that is not the last of its level (the added file goes to the end)
+    // and not in the root's pack, with a child C in a pack that is neither K's nor the root's.
+    let last = shape
+        .iter()
+        .rfind(|node| node.level == 1)
+        .expect("a level")
+        .id;
+    let (k, c) = shape
+        .iter()
+        .filter(|node| node.level == 1 && node.id != last && node.shards != root.shards)
+        .find_map(|k| {
+            k.children
+                .iter()
+                .map(by_id)
+                .find(|c| c.shards != k.shards && c.shards != root.shards)
+                .map(|c| (k, c))
+        })
+        .expect("a node whose child lies in another pack");
+    let commit = |listed: &[ShardId]| {
+        crate::tree::fault::with_extra_candidates(listed.to_vec(), || one_more_file(&world))
+            .expect("commits")
+    };
+    // The child's pack is listed: the commit keeps K (its own pack is safe) and never looks at C.
+    let new = commit(&c.shards);
+    let now = nodes(&world, &new.0, &new.1);
+    assert!(now[0].contains(&k.id), "K is kept");
+    assert!(
+        now[0].contains(&c.id),
+        "C, below K and in a listed pack, is still referenced by the new root"
+    );
+    // The same for a tree the commit does not change: its old root is kept (it is checked, and
+    // lies in a safe pack) and the node below it is not looked at.
+    let unchanged = crate::tree::fault::with_extra_candidates(c.shards.clone(), || {
+        on_copy(&world, |scratch| {
+            world.vault.commit_to(
+                scratch,
+                Base::After(&world.root),
+                vec![Change::Remove(path("not/there"))],
+            )
+        })
+    })
+    .expect("commits");
+    assert_eq!(
+        unchanged.0.index(),
+        world.root.index(),
+        "the index is unchanged"
+    );
+    assert!(nodes(&world, &unchanged.0, &unchanged.1)[0].contains(&c.id));
+    // K's own pack is listed: K is a link the commit checks, so it is stored again, and so is C.
+    let new = commit(&k.shards);
+    let now = nodes(&world, &new.0, &new.1);
+    assert!(
+        !now[0].contains(&k.id),
+        "K is not kept when its pack is listed"
+    );
+    assert!(!now[0].contains(&c.id), "nor is the node below it");
+}
+
+#[test]
+fn a_marking_commit_never_writes_a_list_longer_than_the_reader_accepts() {
+    use crypthix_types::format_error::FormatError;
+    let limits = crate::write::WriterLimits {
+        candidate_entries: 5,
+        ..crate::write::WriterLimits::DEFAULT
+    };
+    let vault = TestVault::new().with_limits(limits);
+    let backend = MemoryBackend::new();
+    let refused = vault.commit_marked(
+        &backend,
+        Base::Empty,
+        vec![put_owned("a", ObjectClass::Ordinary, b"x".to_vec())],
+        &marks(6),
+    );
+    assert!(
+        matches!(refused, Err(WriteError::Format(FormatError::Limit))),
+        "{:?}",
+        refused.map(|_| ())
+    );
+    assert!(backend.files().is_empty(), "nothing was stored");
+    // Exactly the limit is written, and the next commit carries it over and reads it.
+    let first = committed(
+        vault
+            .commit_marked(
+                &backend,
+                Base::Empty,
+                vec![put_owned("a", ObjectClass::Ordinary, b"x".to_vec())],
+                &marks(5),
+            )
+            .expect("the limit itself is accepted"),
+    );
+    let root = vault.open_root(&first, &LastAccepted::Nothing);
+    let next = vault.commit_to(
+        &backend,
+        Base::After(&root),
+        vec![put_owned("b", ObjectClass::Ordinary, b"y".to_vec())],
+    );
+    assert!(next.is_ok(), "{:?}", next.map(|_| ()));
+}
+
+#[test]
+fn a_vault_whose_root_lists_more_than_the_limit_recovers_by_a_marking_commit() {
+    use crypthix_types::format_error::FormatError;
+    // A root that lists 8 candidates (a faulty or hostile device signed it), read by a writer
+    // that accepts 5: every ordinary commit is refused with `Limit` and stays refused.
+    let mut vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let file = |name: &str| vec![put_owned(name, ObjectClass::Ordinary, b"x".to_vec())];
+    let first = committed(
+        vault
+            .commit_marked(&backend, Base::Empty, file("a"), &marks(8))
+            .expect("commits"),
+    );
+    let root = vault.open_root(&first, &LastAccepted::Nothing);
+    vault.limits.candidate_entries = 5;
+    let refused = vault.commit_to(&backend, Base::After(&root), file("b"));
+    assert!(
+        matches!(refused, Err(WriteError::Format(FormatError::Limit))),
+        "{:?}",
+        refused.map(|_| ())
+    );
+    // The way out checks nothing less: a marking commit never reads the old list, writes a list
+    // within the limit (or none, which drops the old list: its shards stay stored and are marked
+    // again by a later mark) and rewrites every tree whole.
+    for replacement in [marks(2), Vec::new()] {
+        let scratch = MemoryBackend::from_files(backend.files());
+        let next = committed(
+            vault
+                .commit_marked(&scratch, Base::After(&root), file("b"), &replacement)
+                .expect("a marking commit gets out"),
+        );
+        let next = vault.open_root(&next, &LastAccepted::Root(root.accepted()));
+        assert_eq!(
+            next.gc_candidates().map_or(0, |tree| tree.count),
+            replacement.len() as u64
+        );
+        let after = vault.commit_to(&scratch, Base::After(&next), file("c"));
+        assert!(after.is_ok(), "ordinary commits work again");
+    }
 }

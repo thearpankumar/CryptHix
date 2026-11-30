@@ -268,6 +268,11 @@ impl<'a> Writer<'a> {
         if !self.limits.is_valid() {
             return Err(FormatError::Limit.into());
         }
+        // A list longer than a reader accepts would stop every later commit (FS-91): the marking
+        // step writes at most `candidate_entries`, and what does not fit waits for a later mark.
+        if candidates.is_some_and(|list| list.len() as u64 > self.limits.candidate_entries) {
+            return Err(FormatError::Limit.into());
+        }
         let epoch = params.inputs.active_epoch.epoch();
         let verifying = params.signer.verifying_key();
         let own = ManifestSigner::from_verified(&verifying, params.device_id);
