@@ -9,11 +9,11 @@ use crypthix_crypto::sign::VerifyingKey;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, DeviceId, Epoch, PackId};
 
-use crate::blob::{MetaKind, open_meta_blob};
+use crate::blob::{BlobContext, MetaKind, open_meta_blob};
 use crate::error::WriteError;
 use crate::manifest::{Manifest, ManifestKeys, ManifestSigner, open_manifest};
 use crate::pack::{LocKey, PackKind};
-use crate::table::{EpochKeyring, LocationEntry, PackRecord};
+use crate::table::{EpochKeyring, KeyEntry, LocationEntry, PackRecord};
 use crate::write::limits::{WriterLimits, fits};
 use crate::write::node_links::{PackView, check_links};
 use crate::write::pack_store::{Outputs, PackStore, new_pack_id};
@@ -36,8 +36,12 @@ pub(crate) enum Expect {
     Manifest(Box<ManifestCheck>),
 }
 
+/// What a held manifest is checked with at read-back. The object's DEK is held wrapped under the
+/// active epoch (a ciphertext, as in the key table) and opened again for the check, so a commit
+/// holds no protected key slot for each manifest it holds: the pool of keys is not what limits
+/// the number of objects in a commit (T-31, FS-87).
 pub(crate) struct ManifestCheck {
-    pub(crate) keys: ManifestKeys,
+    pub(crate) wrapped: KeyEntry,
     pub(crate) version: u64,
     pub(crate) manifest: Manifest,
 }
@@ -321,13 +325,21 @@ impl<'w> MetaPacks<'w> {
                         check_links(*kind, *level, opened.as_slice(), &view, index)
                     }
                     Expect::Manifest(check) => {
-                        let opened = open_manifest(
-                            &check.keys,
-                            &signer,
-                            check.version,
-                            &blob.blob_id,
-                            read,
+                        let dek = ring
+                            .get(check.wrapped.wrap_epoch)?
+                            .unwrap_dek(&check.wrapped)?;
+                        let keys = ManifestKeys::derive(
+                            &dek,
+                            &check.wrapped.dek_salt,
+                            BlobContext::new(
+                                *ring.vault_id(),
+                                check.wrapped.object_id,
+                                check.wrapped.dek_id,
+                            ),
                         )?;
+                        drop(dek);
+                        let opened =
+                            open_manifest(&keys, &signer, check.version, &blob.blob_id, read)?;
                         if opened == check.manifest {
                             Ok(())
                         } else {

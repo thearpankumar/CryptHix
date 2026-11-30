@@ -384,7 +384,12 @@ pub(crate) fn put_object(
     let written = write_chunks(ctx, state, &id, class, source)?;
     let context = BlobContext::new(ctx.vault_id, id.object_id, id.dek_id);
     let manifest_keys = ManifestKeys::derive(&id.dek, &id.salt, context)?;
-    let check_keys = ManifestKeys::derive(&id.dek, &id.salt, context)?;
+    // Held wrapped until the manifest's pack is read back (see `ManifestCheck`).
+    let wrapped =
+        ctx.store
+            .ring
+            .get(ctx.store.epoch)?
+            .wrap_dek(id.object_id, id.dek_id, id.salt, &id.dek)?;
     let manifest = Manifest {
         vault_id: ctx.vault_id,
         object_id: id.object_id,
@@ -418,7 +423,7 @@ pub(crate) fn put_object(
             blob_id: *envelope.blob_id(),
             sealed: envelope.sealed().to_vec(),
             expect: Expect::Manifest(Box::new(ManifestCheck {
-                keys: check_keys,
+                wrapped,
                 version: id.version,
                 manifest,
             })),
