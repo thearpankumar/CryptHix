@@ -27,6 +27,8 @@ pub(crate) enum Fault {
     PhantomNode,
     /// The edit meets a node it may not keep after it stored one.
     RefuseKeep,
+    /// The first new pack record carries a sequence number the table already has.
+    StaleSeq,
 }
 
 thread_local! {
@@ -60,6 +62,11 @@ pub(crate) fn fires(kind: MetaKind, fault: Fault) -> bool {
 /// Whether `fault` is still armed for `kind` (it did not fire).
 pub(crate) fn is_armed(kind: MetaKind, fault: Fault) -> bool {
     ARMED.with(|armed| armed.borrow().contains(&(kind, fault)))
+}
+
+/// An edit starts: it has stored no node yet.
+pub(crate) fn start_edit() {
+    PLACED.with(|placed| placed.set(0));
 }
 
 /// A node was handed to the placer.

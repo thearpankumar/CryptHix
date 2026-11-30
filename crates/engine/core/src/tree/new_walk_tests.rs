@@ -349,15 +349,35 @@ fn shrunk(keep: u32) -> Edited {
     edited(300, &changes)
 }
 
+/// Shrunk trees whose root is a node of the base tree (an old node that came out as it was),
+/// by the number of entries kept: a leaf, an inner node, a chain of levels that went at once.
+fn kept_roots() -> Vec<(u32, Edited)> {
+    let found: Vec<(u32, Edited)> = (1..300u32)
+        .map(|keep| (keep, shrunk(keep)))
+        .filter(|(_, e)| {
+            e.new_root.level < e.base.level && !e.new.contains(&e.new_root.reference.blob_id)
+        })
+        .collect();
+    assert!(
+        found.iter().any(|(_, e)| e.new_root.level == 0),
+        "a kept leaf"
+    );
+    assert!(
+        found.iter().any(|(_, e)| e.new_root.level >= 1),
+        "a kept inner node"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(_, e)| e.base.level - e.new_root.level >= 2),
+        "several levels gone at once"
+    );
+    found
+}
+
 #[test]
 fn a_kept_lower_node_of_the_base_tree_is_accepted_as_the_new_root() {
-    // Removals that leave one kept leaf, a kept inner node, and a chain of levels that go at once.
-    for keep in [3u32, 12, 40, 100] {
-        let e = shrunk(keep);
-        assert!(
-            e.new_root.level < e.base.level,
-            "keep {keep}: the tree shrank"
-        );
+    for (keep, e) in kept_roots() {
         let reached = walk(&e, &e.new_root, &e.new, &e.base, epoch(2));
         assert_eq!(reached, Ok(e.new.clone()), "keep {keep}");
     }
@@ -365,9 +385,11 @@ fn a_kept_lower_node_of_the_base_tree_is_accepted_as_the_new_root() {
 
 #[test]
 fn a_kept_root_is_refused_for_each_field_that_is_wrong() {
-    let e = shrunk(40);
+    let (_, e) = kept_roots()
+        .into_iter()
+        .find(|(_, e)| e.new_root.level >= 1)
+        .expect("a kept inner node");
     let root = e.new_root.clone();
-    assert!(root.level >= 1, "a kept inner node");
     let refused = |wrong: &TreeRoot<BlobRef>, active: Epoch| {
         walk(&e, wrong, &e.new, &e.base, active).is_err()
     };
@@ -396,10 +418,6 @@ fn a_kept_root_is_refused_for_each_field_that_is_wrong() {
         ),
         "level below"
     );
-    // The reference of another node of the base tree (a sibling), with its own level and count:
-    // it is a base node, but not the one that holds the keys the commit means to keep... it IS a
-    // node of the base tree, so it is accepted by the link rule; only the content rules of the
-    // changes (verify_changes) can refuse it.
     // A reference that is not in the base tree at all: a node of another tree.
     let other_store = Store::default();
     let other = build(&other_store, (0..300).map(|k| k * 2 + 1), split());
@@ -415,8 +433,7 @@ fn a_kept_root_is_refused_for_each_field_that_is_wrong() {
         matches!(walked, Err(ReadError::Format(FormatError::Binding))),
         "reference"
     );
-    // A root that is a base node but names the old root's own place is the base root, which is
-    // accepted only as "unchanged".
+    // The base root itself is accepted only as "unchanged".
     assert!(walk(&e, &e.base, &HashSet::new(), &e.base, epoch(2)).is_ok());
 }
 
@@ -645,4 +662,47 @@ fn a_kept_node_listed_twice_and_an_empty_leaf_are_refused() {
         walk(&e, &root, &new, &e.base, epoch(2)).is_err(),
         "empty leaf"
     );
+}
+
+/// A node of the base tree with one child (the tail of a level can have one) is no root: a root has
+/// two children or more, and the root of the tree it makes is the node below it.
+#[test]
+fn a_kept_root_with_one_child_is_refused() {
+    use crate::tree::node::Body;
+    let mut refused = 0;
+    for count in 1u32..400 {
+        let e = edited(count, &[]);
+        let keys = ring();
+        let mut r = reader(&e.base, &keys, &e.store);
+        let (mut reference, mut level, mut first, mut total) = (
+            e.base.reference,
+            e.base.level,
+            None::<Vec<u8>>,
+            e.base.count,
+        );
+        loop {
+            let node = r
+                .load(&reference, level, first.as_deref(), None, total)
+                .expect("loads");
+            let Body::Inner(children) = node.body else {
+                break;
+            };
+            if children.len() == 1 && first.is_some() {
+                let claim = TreeRoot::new(reference, level, total);
+                assert!(
+                    matches!(
+                        walk(&e, &claim, &HashSet::new(), &e.base, epoch(2)),
+                        Err(ReadError::Format(FormatError::Merkle))
+                    ),
+                    "count {count}, level {level}"
+                );
+                refused += 1;
+                break;
+            }
+            let last = children.last().expect("a child").clone();
+            (reference, level, first, total) =
+                (last.reference, level - 1, Some(last.first_key), last.count);
+        }
+    }
+    assert!(refused > 0, "a tree with a node of one child was found");
 }

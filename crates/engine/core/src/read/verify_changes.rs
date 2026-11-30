@@ -326,7 +326,10 @@ mod tests {
     /// Two commits (the second adds, replaces and removes), and the check over the second's
     /// changes after `tamper` altered them. With `first` the base is none and the changes are
     /// the first commit's.
-    fn check(first: bool, tamper: impl FnOnce(&mut Lists)) -> Result<(), ReadError> {
+    fn check(
+        first: bool,
+        tamper: impl FnOnce(&mut Lists, &VaultReader<'_>),
+    ) -> Result<(), ReadError> {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();
         let one = committed(
@@ -367,10 +370,10 @@ mod tests {
             )
             .expect("opens")
         };
-        let (base, new) = (open(&root1), open(&root2));
-        let base = (!first).then_some(&base);
+        let (old, new) = (open(&root1), open(&root2));
+        let base = (!first).then_some(&old);
         let mut changes = lists(base, &new);
-        tamper(&mut changes);
+        tamper(&mut changes, &old);
         let nodes = HashSet::new();
         new.verify_changes(
             base,
@@ -390,8 +393,8 @@ mod tests {
 
     #[test]
     fn the_changes_a_commit_made_pass_with_and_without_a_base() {
-        assert_eq!(check(false, |_| {}), Ok(()));
-        assert_eq!(check(true, |_| {}), Ok(()));
+        assert_eq!(check(false, |_, _| {}), Ok(()));
+        assert_eq!(check(true, |_, _| {}), Ok(()));
     }
 
     #[test]
@@ -400,33 +403,33 @@ mod tests {
         // only, see below), a removal, in each tree: dropping one from the list moves the count
         // the changes give away from the root's.
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 l.index.remove(b"d".as_slice());
             }),
             MERKLE
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 l.index.remove(b"b".as_slice());
             }),
             MERKLE
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 let key = l.key_table.keys().next().expect("one").clone();
                 l.key_table.remove(&key);
             }),
             MERKLE
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 let key = l.locations.keys().next().expect("one").clone();
                 l.locations.remove(&key);
             }),
             MERKLE
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 l.records.pop();
             }),
             MERKLE
@@ -437,14 +440,14 @@ mod tests {
     fn an_entry_that_is_not_as_meant_is_refused_in_every_tree() {
         // The new tree holds another entry under the key (a replaced or repeated entry).
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 let entry = l.index[b"a".as_slice()].clone();
                 l.index.insert(b"d".to_vec(), entry);
             }),
             BINDING
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 let key = l.key_table.keys().next().expect("one").clone();
                 let mut entry = l.key_table[&key].expect("some");
                 entry.dek_salt = [0x44; 32];
@@ -453,7 +456,7 @@ mod tests {
             BINDING
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 let key = l.locations.keys().next().expect("one").clone();
                 let mut entry = l.locations[&key].clone().expect("some");
                 entry.pack_id = PackId::try_from_bytes([0x77; 16]).expect("non-zero");
@@ -462,7 +465,7 @@ mod tests {
             BINDING
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 l.records[0].pack_hash = crate::test_vault::hash(0xee);
             }),
             BINDING
@@ -473,21 +476,21 @@ mod tests {
     fn a_removal_that_is_not_done_and_an_entry_that_is_not_there_are_refused() {
         // Claims that an entry that stays was removed.
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 l.index.insert(b"c".to_vec(), None);
             }),
             BINDING
         );
         // Claims that an entry that is not there was added.
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 let entry = l.index[b"d".as_slice()].clone();
                 l.index.insert(b"zz".to_vec(), entry);
             }),
             BINDING
         );
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 let mut record = l.records[0].clone();
                 record.pack_id = PackId::try_from_bytes([0x55; 16]).expect("non-zero");
                 l.records.push(record);
@@ -497,9 +500,20 @@ mod tests {
     }
 
     #[test]
+    fn a_new_record_of_a_pack_the_base_table_lists_is_refused() {
+        assert_eq!(
+            check(false, |l, base| {
+                l.records
+                    .push(base.table.iter().next().cloned().expect("a record"));
+            }),
+            BINDING
+        );
+    }
+
+    #[test]
     fn a_new_entry_that_the_list_calls_removed_is_refused() {
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 l.index.insert(b"d".to_vec(), None);
             }),
             BINDING
@@ -510,7 +524,7 @@ mod tests {
     fn changes_that_change_nothing_are_checked_and_leave_the_count_alone() {
         // A removal of a missing key and an entry put as it is: nothing is added or removed.
         assert_eq!(
-            check(false, |l| {
+            check(false, |l, _| {
                 l.index.insert(b"missing".to_vec(), None);
                 let same = l.index[b"d".as_slice()].clone();
                 l.index.insert(b"d".to_vec(), same);

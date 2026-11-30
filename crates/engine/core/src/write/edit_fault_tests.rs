@@ -219,3 +219,21 @@ fn after_a_fall_back_a_lost_node_and_a_lost_change_are_still_caught() {
         }
     });
 }
+
+/// A pack record that does not follow the table in sequence is a writer error, not `Binding`
+/// (which means tampering), and nothing is put.
+#[test]
+fn a_pack_record_that_does_not_follow_the_table_is_a_writer_error_and_stops_the_commit() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let (backend, root) = history(&vault);
+        let before = roots_stored(&backend);
+        fault::disarm();
+        fault::arm(MetaKind::PackTable, Fault::StaleSeq);
+        let backend = backend.clone();
+        let result = vault.commit_to(&backend, Base::After(&root), changes());
+        fault::disarm();
+        assert!(matches!(result, Err(WriteError::PackTable)), "{result:?}");
+        assert_eq!(roots_stored(&backend), before);
+    });
+}

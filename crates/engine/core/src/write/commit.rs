@@ -558,19 +558,25 @@ impl<'a> Writer<'a> {
         };
         // The new records come after every old one, each pack once (FS-58); the tree takes them
         // at its right edge.
+        #[cfg(test)]
+        let new_records = {
+            let mut by_seq: BTreeMap<Vec<u8>, Option<PackRecord>> = new_records
+                .into_iter()
+                .map(|record| (record.pack_seq.to_be_bytes().to_vec(), Some(record)))
+                .collect();
+            fault::tamper(&mut by_seq, |record: &PackRecord| {
+                record.pack_seq.to_be_bytes().to_vec()
+            });
+            let mut records = by_seq.into_values().flatten().collect::<Vec<PackRecord>>();
+            if fault::fires(MetaKind::PackTable, Fault::StaleSeq)
+                && let Some(first) = records.first_mut()
+            {
+                first.pack_seq = 1;
+            }
+            records
+        };
         check_new_records(base.pack_table(), &new_records)?;
         if ctx.reuse_previous {
-            #[cfg(test)]
-            let new_records = {
-                let mut by_seq: BTreeMap<Vec<u8>, Option<PackRecord>> = new_records
-                    .into_iter()
-                    .map(|record| (record.pack_seq.to_be_bytes().to_vec(), Some(record)))
-                    .collect();
-                fault::tamper(&mut by_seq, |record: &PackRecord| {
-                    record.pack_seq.to_be_bytes().to_vec()
-                });
-                by_seq.into_values().flatten().collect::<Vec<PackRecord>>()
-            };
             let root =
                 base.edit_pack_table(new_records, place, key.split_key(), Reuse::Nodes(epoch))?;
             #[cfg(test)]

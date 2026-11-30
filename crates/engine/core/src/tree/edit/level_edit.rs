@@ -96,6 +96,8 @@ where
         limits: NodeLimits,
         active: Epoch,
     ) -> Self {
+        #[cfg(test)]
+        crate::tree::fault::start_edit();
         Self {
             old,
             placer,

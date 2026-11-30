@@ -90,27 +90,18 @@ where
         }
         if let Some(nodes) = out.whole {
             match nodes.as_slice() {
-                // Every entry was removed: the empty tree is one empty leaf.
-                [] => {
-                    if root.count == 0 {
-                        return Ok(EditOutcome::Unchanged);
-                    }
-                    return Ok(EditOutcome::Changed(editor.empty_root()?));
-                }
+                // Every entry was removed: the empty tree is one empty leaf. The tree held entries,
+                // since every change that is left changes it and an empty tree has none to remove.
+                [] => return Ok(EditOutcome::Changed(editor.empty_root()?)),
                 // The level is one old node that came out the same. At the old root's level it
-                // is the old root and nothing changed; below it, the levels above are gone and
-                // the node is the new root (or the lowest node under it that has two children).
+                // is the old root (the only node there) and nothing changed; below it, the levels
+                // above are gone and the node is the new root (or the lowest node under it that
+                // has two children).
                 [(_, Some(rec))] => {
                     if level < root.level {
                         return Ok(EditOutcome::Changed(editor.kept_root(level, rec.clone())?));
                     }
-                    if level == root.level
-                        && rec.count == root.count
-                        && rec.reference.blob() == root.reference.blob()
-                    {
-                        return Ok(EditOutcome::Unchanged);
-                    }
-                    return Err(WriteError::Format(FormatError::Merkle).into());
+                    return Ok(EditOutcome::Unchanged);
                 }
                 // The level is one new node: the root.
                 [(node, None)] => {
@@ -119,9 +110,10 @@ where
                 _ => {}
             }
         }
-        if out.next.is_empty() {
-            return Ok(EditOutcome::Unchanged);
-        }
+        // `next` is not empty here. Every change of level 0 that is left changes a leaf, so a
+        // leaf is dropped or a new one added; each level above gets that as changes, and a node
+        // with a child dropped or added differs from every old node. Were it empty the loop would
+        // end at `MAX_DEPTH` with `Limit`, and never answer that nothing changed.
         changes = out.next;
         level += 1;
     }

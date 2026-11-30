@@ -402,3 +402,53 @@ fn a_run_of_lookups_reads_each_leaf_once_and_answers_as_get_does() {
         assert_eq!(a, b);
     }
 }
+
+/// Where no cut is natural (every cut forced), a region starts at the front of the level and
+/// re-cuts every node up to the change; the nodes that come out as they were are kept, so the
+/// edit still writes the path of the change and not the nodes it passed.
+#[test]
+fn nodes_a_region_cuts_again_that_come_out_the_same_are_not_written() {
+    use crate::blob::Force;
+    let store = Store::default();
+    let key = crate::tree::test_support::forced(Force::Never);
+    let mut builder = TreeWriter::with_limits(
+        |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&node_key(), cbor)?)),
+        key,
+        SMALL,
+    );
+    for n in 0..600u32 {
+        builder.push(item(n * 4)).expect("pushes");
+    }
+    let root = builder.finish().expect("finishes");
+    let keys = ring();
+    let writes = Cell::new(0usize);
+    let mut reader =
+        TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), SMALL)
+            .expect("opens");
+    let changes = BTreeMap::from([(
+        2_396u32.to_be_bytes().to_vec(),
+        Some(Item {
+            key: 2_396,
+            value: 9,
+        }),
+    )]);
+    let outcome = edit_tree(
+        &mut reader,
+        changes,
+        |_level: u8, cbor: &[u8]| {
+            writes.set(writes.get() + 1);
+            Ok(store.put(seal_meta_blob(&node_key(), cbor)?))
+        },
+        key,
+        SMALL,
+        crate::table::test_support::epoch(2),
+    )
+    .expect("edits");
+    assert!(matches!(outcome, EditOutcome::Changed(_)));
+    let depth = usize::from(root.level) + 1;
+    assert!(
+        writes.get() <= 2 * depth,
+        "{} writes in a tree of {depth} levels",
+        writes.get()
+    );
+}

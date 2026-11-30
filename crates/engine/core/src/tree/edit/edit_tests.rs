@@ -960,3 +960,124 @@ mod properties {
         }
     }
 }
+
+/// A split key made for another kind of tree is refused by the edit (`Binding`), before any
+/// node is read or written.
+#[test]
+fn a_split_key_of_another_kind_of_tree_is_binding() {
+    let other = crate::blob::MetaKey::derive(
+        &crate::table::epoch_keys_tests::kek(5),
+        crate::blob::MetaContext::new(
+            crate::table::epoch_keys_tests::vault(),
+            crate::blob::MetaKind::Index,
+            crate::table::test_support::epoch(2),
+        ),
+    )
+    .expect("derives");
+    let other: &'static crate::blob::MetaKey = Box::leak(Box::new(other));
+    let fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..30).map(|k| k * 2));
+    let keys = ring();
+    let mut reader = TreeReader::<Item, _, _>::with_limits(
+        fixture.root.clone(),
+        &keys,
+        fixture.store.source(),
+        SMALL,
+    )
+    .expect("opens");
+    let fetches = fixture.store.fetches.get();
+    let refused = edit_tree(
+        &mut reader,
+        BTreeMap::from([(Item::make(5, 1).key().into_owned(), Some(Item::make(5, 1)))]),
+        placer(&fixture.store),
+        other.split_key(),
+        SMALL,
+        crate::table::test_support::epoch(2),
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::tree::RebuildError::Write(WriteError::Format(
+            crypthix_types::format_error::FormatError::Binding
+        )))
+    ));
+    assert_eq!(fixture.store.fetches.get(), fetches, "nothing was read");
+}
+
+/// A kept node that has one child (the tail of a level can) is not the root: the lowest node
+/// under it that has two children, or a leaf, is.
+#[test]
+fn a_kept_node_with_one_child_gives_the_root_to_the_node_below_it() {
+    use crate::tree::node::Body;
+    let mut checked = 0;
+    for count in 1u32..400 {
+        let fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..count).map(|k| k * 2));
+        let keys = ring();
+        let mut reader = TreeReader::<Item, _, _>::with_limits(
+            fixture.root.clone(),
+            &keys,
+            fixture.store.source(),
+            SMALL,
+        )
+        .expect("opens");
+        // The right edge of the tree: (level, first key, reference, count) of each node.
+        let mut edge = Vec::new();
+        let (mut reference, mut level, mut first, mut total) = (
+            fixture.root.reference,
+            fixture.root.level,
+            None::<Vec<u8>>,
+            fixture.root.count,
+        );
+        loop {
+            let node = reader
+                .load(&reference, level, first.as_deref(), None, total)
+                .expect("loads");
+            edge.push((
+                level,
+                first.clone(),
+                reference,
+                total,
+                matches!(&node.body, Body::Inner(c) if c.len() == 1),
+            ));
+            let Body::Inner(children) = node.body else {
+                break;
+            };
+            let last = children.last().expect("a child").clone();
+            (reference, level, first, total) =
+                (last.reference, level - 1, Some(last.first_key), last.count);
+        }
+        let Some(at) = edge.iter().position(|(level, .., one)| *one && *level > 0) else {
+            continue;
+        };
+        // The expected root: follow the single children from `at` down.
+        let end = edge[at..]
+            .iter()
+            .position(|(.., one)| !*one)
+            .map_or(edge.len() - 1, |n| at + n);
+        let (want_level, _, want_ref, want_count, _) = &edge[end];
+        let (level, first, reference, total, _) = &edge[at];
+        let mut levels = super::old_levels::OldLevels::new(&mut reader, fixture.root.clone());
+        let mut editor = super::level_edit::LevelEditor::new(
+            &mut levels,
+            placer(&fixture.store),
+            split(),
+            SMALL,
+            crate::table::test_support::epoch(2),
+        );
+        let rec = super::old_levels::Rec {
+            first_key: first.clone().unwrap_or_default(),
+            reference: *reference,
+            count: *total,
+            hi: None,
+        };
+        let root = editor.kept_root(*level, rec).expect("a root");
+        assert_eq!(
+            (root.level, root.reference, root.count),
+            (*want_level, *want_ref, *want_count)
+        );
+        assert!(
+            root.level < *level,
+            "the node with one child is not the root"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "a tree with a node of one child was found");
+}
