@@ -294,6 +294,62 @@ mod tests {
         );
     }
 
+    /// The roots of a second commit are checked against the first as a base, with nothing marked
+    /// new: a tree whose root changed is refused, and a tree whose root is the base's is not.
+    #[test]
+    fn a_root_that_is_neither_new_nor_the_base_roots_is_refused_in_every_tree() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let first = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![put("a", ObjectClass::Ordinary, &noise(3000, 1))],
+                )
+                .expect("commits"),
+        );
+        let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+        let second = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::After(&root1),
+                    vec![put("b", ObjectClass::Ordinary, &noise(3000, 2))],
+                )
+                .expect("commits"),
+        );
+        let root2 = vault.open_root(&second, &LastAccepted::Nothing);
+        let open = |root: &crate::root::OpenedRoot| {
+            VaultReader::open(
+                &backend,
+                &vault.ring,
+                TreeRoots::from(root),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens")
+        };
+        let (base, next) = (open(&root1), open(&root2));
+        let (nodes, locations, records) = (HashSet::new(), BTreeMap::new(), Vec::new());
+        let written = Written {
+            nodes: &nodes,
+            locations: &locations,
+            records: &records,
+            active: vault.epoch,
+        };
+        // Every tree of the second root differs from the first's, and nothing is new.
+        let binding = Err(ReadError::Format(FormatError::Binding));
+        assert_eq!(next.verify_new_index(Some(&base), &written), binding);
+        assert_eq!(next.verify_new_key_table(Some(&base), &written), binding);
+        assert_eq!(next.verify_new_locations(Some(&base), &written), binding);
+        assert_eq!(next.verify_new_pack_table(Some(&base), &written), binding);
+        // The same root as its own base: nothing changed, nothing to read.
+        assert_eq!(next.verify_new(Some(&next), &written), Ok(()));
+        // With no base every node must be new.
+        assert_eq!(next.verify_new_index(None, &written), binding);
+    }
+
     #[test]
     fn every_new_location_entry_and_pack_record_is_found_as_written() {
         assert!(check(|_, _| {}).is_ok());
