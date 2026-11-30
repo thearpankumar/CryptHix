@@ -12,7 +12,9 @@ use crate::tree::NodeSource;
 /// It opens the pack the record names and returns the blob the header lists at that place
 /// ([`PackReader::blob`]); the tree reader then checks the blob's hash. With a [`PackTable`]
 /// (to read the location tree) it also requires the inline record to equal the table's record
-/// of that pack (`Binding`, `MissingKey` for a pack the table does not list).
+/// of that pack (`Binding`, `MissingKey` for a pack the table does not list). The reference it
+/// is given is always the full, resolved form: a child in the short form of FS-58 was resolved
+/// against its node's reference by the tree reader, which never passes the short form on.
 pub struct LocatedSource<'keys, 'table, S> {
     packs: PackReader<'keys, S>,
     kind: MetaKind,
