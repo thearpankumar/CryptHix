@@ -37,8 +37,9 @@ where
     S: NodeSource<R>,
 {
     let mut expected = base_count;
+    let mut leaf = None;
     for (key, wanted) in changes {
-        if new.get(key)?.as_ref() != wanted.as_ref() {
+        if !new.lookup(key, &mut leaf, |found| found == wanted.as_ref())? {
             return Err(FormatError::Binding.into());
         }
         match (wanted.is_some(), was_there(key)?) {
@@ -107,9 +108,10 @@ impl VaultReader<'_> {
         );
         let mut old =
             TreeReader::<IndexEntry, _, _>::new(base.roots.index.into(), base.ring, base_source)?;
+        let mut old_leaf = None;
         check_tree(
             &mut new,
-            &mut |key| Ok(old.get(key)?.is_some()),
+            &mut |key| old.lookup(key, &mut old_leaf, |found| found.is_some()),
             written.index,
             base.roots.index.leaf_count,
             new_count,
@@ -152,9 +154,10 @@ impl VaultReader<'_> {
             base.ring,
             base_source,
         )?;
+        let mut old_leaf = None;
         check_tree(
             &mut new,
-            &mut |key| Ok(old.get(key)?.is_some()),
+            &mut |key| old.lookup(key, &mut old_leaf, |found| found.is_some()),
             written.key_table,
             base.roots.key_table.count,
             new_count,
@@ -178,9 +181,10 @@ impl VaultReader<'_> {
             );
         };
         let mut old = base.location_tree()?;
+        let mut old_leaf = None;
         check_tree(
             &mut new,
-            &mut |key| Ok(old.get(key)?.is_some()),
+            &mut |key| old.lookup(key, &mut old_leaf, |found| found.is_some()),
             written.locations,
             base.roots.location.count,
             new_count,

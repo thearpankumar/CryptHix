@@ -356,3 +356,49 @@ fn a_change_of_a_whole_level_holds_a_few_old_nodes_and_not_the_level() {
         editor.peak_olds
     );
 }
+
+/// A run of lookups in key order reads each leaf once and answers as `get` does, in any order,
+/// for keys that are there, between two, below the first and past the last.
+#[test]
+fn a_run_of_lookups_reads_each_leaf_once_and_answers_as_get_does() {
+    let store = Store::default();
+    let count = 2_000u32;
+    let root = built_with(&store, count, SMALL);
+    let keys = ring();
+    let mut reader =
+        TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), SMALL)
+            .expect("opens");
+    let asked: Vec<u32> = (0..count * 4 + 8).step_by(2).collect();
+    let before = store.fetches.get();
+    let mut leaf = None;
+    let mut answers = Vec::new();
+    for key in &asked {
+        let found = reader
+            .lookup(&key.to_be_bytes(), &mut leaf, |entry| entry.map(|e| e.key))
+            .expect("looks up");
+        answers.push(found);
+    }
+    let fetches = store.fetches.get() - before;
+    let wanted: Vec<Option<u32>> = asked
+        .iter()
+        .map(|k| (k % 4 == 0 && *k < count * 4).then_some(*k))
+        .collect();
+    assert_eq!(answers, wanted);
+    // 4,000 lookups of 2,000 entries in about 500 leaves: the path of each leaf, once, where a
+    // `get` for each key reads a whole path every time.
+    let depth = usize::from(root.level) + 1;
+    assert!(
+        fetches * 8 < asked.len() * depth,
+        "{fetches} node reads for {} lookups in a tree of {depth} levels",
+        asked.len()
+    );
+    // Any order gives the same answers as `get`.
+    let mut leaf = None;
+    for key in asked.iter().rev().step_by(37) {
+        let a = reader
+            .lookup(&key.to_be_bytes(), &mut leaf, |e| e.map(|e| e.key))
+            .expect("looks up");
+        let b = reader.get(&key.to_be_bytes()).expect("gets").map(|e| e.key);
+        assert_eq!(a, b);
+    }
+}

@@ -43,6 +43,10 @@ enum Items<E, R> {
     Inner(Vec<Child<R>>, usize),
 }
 
+/// A leaf with the range of keys it covers: the entries, its first key as its parent lists it,
+/// and the first key of the node after it.
+pub(crate) type LeafRange<E> = (Vec<E>, Vec<u8>, Option<Vec<u8>>);
+
 /// Entries in key order, each node read and checked as the walk reaches it. It stops after its
 /// first error.
 pub struct TreeIter<'reader, 'keys, E, R, S> {
@@ -106,16 +110,23 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
     ///
     /// On Linux, in a child forked without `exec` after a key was made.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<E>, ReadError> {
+        let (mut entries, ..) = self.find_leaf(key)?;
+        let found = entries.binary_search_by(|entry| entry.key().as_ref().cmp(key));
+        Ok(found.ok().map(|index| entries.swap_remove(index)))
+    }
+
+    /// The leaf that holds `key` if the tree holds it, with the range of keys the leaf covers:
+    /// its first key as its parent lists it (empty for a root that is a leaf) and the first key
+    /// of the node after it, if there is one.
+    fn find_leaf(&mut self, key: &[u8]) -> Result<LeafRange<E>, ReadError> {
         let mut level = self.root.level;
         let root = self.root.reference.clone();
         let mut node = self.load(&root, level, None, None, self.root.count)?;
         let mut hi: Option<Vec<u8>> = None;
+        let mut lo: Vec<u8> = Vec::new();
         loop {
             match node.body {
-                Body::Leaf(mut entries) => {
-                    let found = entries.binary_search_by(|entry| entry.key().as_ref().cmp(key));
-                    return Ok(found.ok().map(|index| entries.swap_remove(index)));
-                }
+                Body::Leaf(entries) => return Ok((entries, lo, hi)),
                 Body::Inner(children) => {
                     // A key below the first child's first key goes to the first child too: the
                     // miss is shown by reading it, never assumed from the parent's claim.
@@ -134,10 +145,31 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
                         next_hi.as_deref(),
                         child.count,
                     )?;
+                    lo.clone_from(&child.first_key);
                     hi = next_hi;
                 }
             }
         }
+    }
+
+    /// Looks `key` up as [`get`](Self::get) does and hands what it found to `use_it`, keeping
+    /// the leaf it read in `cache`: a run of lookups in key order reads each leaf once, so
+    /// looking up `n` changes costs the leaves they lie in and not `n` paths.
+    pub(crate) fn lookup<T>(
+        &mut self,
+        key: &[u8],
+        cache: &mut Option<LeafRange<E>>,
+        use_it: impl FnOnce(Option<&E>) -> T,
+    ) -> Result<T, ReadError> {
+        let hit = cache.as_ref().is_some_and(|(_, lo, hi)| {
+            lo.as_slice() <= key && hi.as_deref().is_none_or(|hi| key < hi)
+        });
+        if !hit {
+            *cache = Some(self.find_leaf(key)?);
+        }
+        let (entries, ..) = cache.as_ref().ok_or(FormatError::Merkle)?;
+        let found = entries.binary_search_by(|entry| entry.key().as_ref().cmp(key));
+        Ok(use_it(found.ok().map(|index| &entries[index])))
     }
 
     /// The root this reader was given.
