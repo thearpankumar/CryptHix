@@ -477,6 +477,56 @@ mod tests {
         );
     }
 
+    /// A first commit has no base: every entry of the new trees is a change, and each is still
+    /// looked up and compared, the count being the number of the changes.
+    #[test]
+    fn with_no_base_each_entry_is_still_looked_up_and_counted() {
+        // An entry dropped from the list: the count of the new root is more than the changes.
+        assert_eq!(
+            check(true, |l, _| {
+                l.index.remove(b"d".as_slice());
+            }),
+            MERKLE
+        );
+        assert_eq!(
+            check(true, |l, _| {
+                let key = l.key_table.keys().next().expect("one").clone();
+                l.key_table.remove(&key);
+            }),
+            MERKLE
+        );
+        assert_eq!(
+            check(true, |l, _| {
+                let key = l.locations.keys().next().expect("one").clone();
+                l.locations.remove(&key);
+            }),
+            MERKLE
+        );
+        // An entry that is not as meant, and a removal of one that is there.
+        assert_eq!(
+            check(true, |l, _| {
+                let entry = l.index[b"a".as_slice()].clone();
+                l.index.insert(b"d".to_vec(), entry);
+            }),
+            BINDING
+        );
+        assert_eq!(
+            check(true, |l, _| {
+                let key = l.key_table.keys().next().expect("one").clone();
+                let mut entry = l.key_table[&key].expect("some");
+                entry.dek_salt = [0x44; 32];
+                l.key_table.insert(key, Some(entry));
+            }),
+            BINDING
+        );
+        assert_eq!(
+            check(true, |l, _| {
+                l.index.insert(b"c".to_vec(), None);
+            }),
+            BINDING
+        );
+    }
+
     #[test]
     fn a_new_record_of_a_pack_the_base_table_lists_is_refused() {
         assert_eq!(
