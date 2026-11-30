@@ -278,3 +278,81 @@ fn every_kind_of_change_reads_and_writes_what_it_covers_and_the_depth() {
         }
     }
 }
+
+/// The cache of old nodes is bounded in bytes of node CBOR, not in nodes: a bound of two nodes'
+/// bytes holds no more, a node over the bound is read and not kept, and what fits is not read
+/// again.
+#[test]
+fn the_cache_of_old_nodes_is_bounded_in_bytes() {
+    let store = Store::default();
+    let root = built_with(&store, 2_000, SMALL);
+    let keys = ring();
+    let read_twice = |limit: usize| {
+        let mut reader =
+            TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), SMALL)
+                .expect("opens");
+        let mut levels =
+            super::old_levels::OldLevels::with_cache_limit(&mut reader, root.clone(), limit);
+        let mut peak = 0;
+        for key in [0u32, 4_000, 7_996, 0, 4_000, 7_996] {
+            let rec = levels.descend(0, &key.to_be_bytes()).expect("descends");
+            levels.node(0, &rec).expect("reads");
+            peak = peak.max(levels.cached_bytes);
+        }
+        (levels.reads, peak)
+    };
+    let (roomy_reads, _) = read_twice(1 << 20);
+    let (tight_reads, tight_peak) = read_twice(300);
+    let (none_reads, none_peak) = read_twice(0);
+    assert!(
+        tight_reads > roomy_reads,
+        "{tight_reads} reads against {roomy_reads}"
+    );
+    assert!(
+        tight_peak <= 300,
+        "{tight_peak} bytes cached under a bound of 300"
+    );
+    assert_eq!(none_peak, 0, "nothing is kept under a bound of 0");
+    assert!(none_reads >= tight_reads);
+}
+
+/// A change of every entry of a level holds the old nodes of one emitted node at a time and not
+/// the level (the records of the nodes it replaces are kept, a few hundred bytes each).
+#[test]
+fn a_change_of_a_whole_level_holds_a_few_old_nodes_and_not_the_level() {
+    let store = Store::default();
+    let count = 2_000u32;
+    let root = built_with(&store, count, SMALL);
+    let keys = ring();
+    let mut reader =
+        TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), SMALL)
+            .expect("opens");
+    let mut levels = super::old_levels::OldLevels::new(&mut reader, root.clone());
+    let mut editor = super::level_edit::LevelEditor::new(
+        &mut levels,
+        |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&node_key(), cbor)?)),
+        split(),
+        SMALL,
+        crate::table::test_support::epoch(2),
+    );
+    let changes: BTreeMap<Vec<u8>, Option<super::level_edit::Item<Item, BlobRef, BlobRef>>> = (0
+        ..count)
+        .map(|n| {
+            (
+                (n * 4).to_be_bytes().to_vec(),
+                Some(super::level_edit::Item::Entry(Item {
+                    key: n * 4,
+                    value: 77,
+                })),
+            )
+        })
+        .collect();
+    let out = editor.edit_level(0, changes).expect("edits");
+    let nodes = out.whole.map_or(0, |whole| whole.len());
+    assert!(nodes > 100, "a level of {nodes} nodes");
+    assert!(
+        editor.peak_olds <= 4,
+        "{} old nodes held at once",
+        editor.peak_olds
+    );
+}

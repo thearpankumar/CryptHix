@@ -509,6 +509,112 @@ mod tests {
         assert!(next.verify_new_locations(Some(&base), &written).is_err());
     }
 
+    /// Two commits of 300 files (the second adds one) and a reader of each.
+    fn two_commits() -> (
+        TestVault,
+        MemoryBackend,
+        crate::root::OpenedRoot,
+        crate::root::OpenedRoot,
+    ) {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let names: Vec<String> = (0..300).map(|n| format!("d{:02}/f{n:04}", n % 7)).collect();
+        let changes = names
+            .iter()
+            .map(|n| put(n, ObjectClass::Ordinary, n.as_bytes()))
+            .collect();
+        let first = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+        let more = vec![put("d03/new", ObjectClass::Ordinary, b"new")];
+        let second = committed(
+            vault
+                .commit_to(&backend, Base::After(&root1), more)
+                .expect("commits"),
+        );
+        let root2 = vault.open_root(&second, &LastAccepted::Nothing);
+        (vault, backend, root1, root2)
+    }
+
+    /// A kept lower node as the root of the new location tree: its record must be the new pack
+    /// table's, and a root of another tree or kind is no node of the base tree at all.
+    #[test]
+    fn a_kept_root_is_refused_for_a_wrong_record_tree_or_kind() {
+        use crate::tree::TreeRoot;
+        let (vault, backend, root1, root2) = two_commits();
+        let open = |root: &crate::root::OpenedRoot| {
+            VaultReader::open(
+                &backend,
+                &vault.ring,
+                TreeRoots::from(root),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens")
+        };
+        let (base, mut next) = (open(&root1), open(&root2));
+        let node = {
+            let mut tree = base.location_tree().expect("opens");
+            let root = base.roots.location.clone();
+            let top = tree
+                .load(&root.reference, root.level, None, None, root.count)
+                .expect("loads");
+            match top.body {
+                crate::tree::node::Body::Inner(children) => children[0].clone(),
+                crate::tree::node::Body::Leaf(_) => panic!("a tree of several nodes"),
+            }
+        };
+        next.roots.location = TreeRoot::new(
+            node.reference.clone(),
+            base.roots.location.level - 1,
+            node.count,
+        );
+        let (nodes, locations, records) = (HashSet::new(), BTreeMap::new(), Vec::new());
+        let (index, key_table) = (BTreeMap::new(), BTreeMap::new());
+        let written = Written {
+            nodes: &nodes,
+            index: &index,
+            key_table: &key_table,
+            locations: &locations,
+            records: &records,
+            active: vault.epoch,
+        };
+        // The record the new table holds: the kept node is accepted as the root.
+        assert_eq!(next.verify_new_locations(Some(&base), &written), Ok(()));
+        // Another record for its pack in the new table.
+        let wanted = node.reference.record.pack_id;
+        let altered: Vec<PackRecord> = next
+            .table
+            .iter()
+            .cloned()
+            .map(|mut record| {
+                if record.pack_id == wanted {
+                    record.pack_hash = crate::test_vault::hash(0xee);
+                }
+                record
+            })
+            .collect();
+        let table = std::mem::replace(
+            &mut next.table,
+            crate::table::PackTable::from_records(altered).expect("a table"),
+        );
+        assert_eq!(
+            next.verify_new_locations(Some(&base), &written),
+            Err(ReadError::Format(FormatError::Binding)),
+            "record"
+        );
+        next.table = table;
+        // A node of the key table as the root of the index (another tree, another kind).
+        next.roots.index = next.roots.key_table.clone().into();
+        assert!(
+            next.verify_new_index(Some(&base), &written).is_err(),
+            "tree and kind"
+        );
+    }
+
     #[test]
     fn every_new_location_entry_and_pack_record_is_found_as_written() {
         assert!(check(|_, _| {}).is_ok());

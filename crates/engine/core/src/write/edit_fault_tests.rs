@@ -10,11 +10,14 @@ use crypthix_types::store_key::StoreKey;
 
 use crate::blob::{MetaKind, ObjectClass};
 use crate::error::WriteError;
+use crate::read::{TreeRoots, VaultReader};
 use crate::root::{LastAccepted, OpenedRoot};
 use crate::test_vault::{TestVault, committed, path, put_owned};
 use crate::tree::NodeLimits;
 use crate::tree::fault::{self, Fault};
+use crate::write::cost_tests::all_nodes;
 use crate::write::{Base, Change};
+use crypthix_types::backend::ReadMode;
 
 const SMALL: NodeLimits = NodeLimits {
     fanout: 6,
@@ -161,6 +164,37 @@ fn a_commit_succeeds_when_the_edit_falls_back_after_it_stored_nodes() {
             let file = committed(result.unwrap_or_else(|error| panic!("{kind:?}: {error:?}")));
             let now = vault.open_root(&file, &LastAccepted::Nothing);
             assert_eq!(paths(&vault, &backend, &now), expected(), "{kind:?}");
+            // The nodes of the abandoned attempt got no location entry: the new entries of the
+            // kind are exactly the new nodes of the tree.
+            if let Some(at) = [MetaKind::Index, MetaKind::KeyTable]
+                .iter()
+                .position(|k| *k == kind)
+            {
+                let (before, after) = (
+                    all_nodes(&vault, &backend, &root),
+                    all_nodes(&vault, &backend, &now),
+                );
+                let entries = |root: &OpenedRoot| {
+                    let reader = VaultReader::open(
+                        &backend,
+                        &vault.ring,
+                        TreeRoots::from(root),
+                        ReadMode::Uncached,
+                        None,
+                    )
+                    .expect("opens");
+                    let located: Vec<_> = reader.location_tree().expect("opens").iter().collect();
+                    located
+                        .into_iter()
+                        .filter(|e| e.as_ref().expect("reads").loc_key.as_bytes()[0] == kind.code())
+                        .count()
+                };
+                assert_eq!(
+                    entries(&now) - entries(&root),
+                    after[at].difference(&before[at]).count(),
+                    "{kind:?}: an entry for a node no tree has"
+                );
+            }
         }
     });
 }

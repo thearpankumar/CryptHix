@@ -77,6 +77,9 @@ pub(super) struct LevelEditor<'o, 'r, 'k, E, R, S, P: NodePlacer> {
     split: &'o SplitKey,
     limits: NodeLimits,
     active: Epoch,
+    /// The most old nodes a region held at once (what a test reads to show that a change of a
+    /// whole level holds a few nodes and not the level).
+    pub(super) peak_olds: usize,
 }
 
 impl<'o, 'r, 'k, E, R, S, P> LevelEditor<'o, 'r, 'k, E, R, S, P>
@@ -99,6 +102,7 @@ where
             split,
             limits,
             active,
+            peak_olds: 0,
         }
     }
 
@@ -358,6 +362,7 @@ where
             }
             first_node = false;
             olds.insert(rec.first_key.clone(), (rec.clone(), Rc::clone(&node)));
+            self.peak_olds = self.peak_olds.max(olds.len());
             old_recs.push(rec.clone());
             for item in items {
                 let key = Self::item_key(&item);

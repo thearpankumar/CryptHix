@@ -37,7 +37,9 @@ pub(super) struct OldLevels<'r, 'k, E, R, S> {
     cache: Cache<E, R>,
     order: VecDeque<(u8, Vec<u8>)>,
     /// The bytes of the nodes in the cache.
-    cached_bytes: usize,
+    pub(super) cached_bytes: usize,
+    /// The most bytes the cache holds.
+    cache_limit: usize,
     root_rec: Option<Rec<R>>,
     /// Nodes read from the source (a node read again after leaving the cache counts again).
     pub(super) reads: usize,
@@ -45,12 +47,22 @@ pub(super) struct OldLevels<'r, 'k, E, R, S> {
 
 impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R, S> {
     pub(super) fn new(reader: &'r mut TreeReader<'k, E, R, S>, root: TreeRoot<R>) -> Self {
+        Self::with_cache_limit(reader, root, CACHE_BYTES)
+    }
+
+    /// [`new`](Self::new) with the cache's bound given, in bytes of node CBOR.
+    pub(super) fn with_cache_limit(
+        reader: &'r mut TreeReader<'k, E, R, S>,
+        root: TreeRoot<R>,
+        cache_limit: usize,
+    ) -> Self {
         Self {
             reader,
             root,
             cache: HashMap::new(),
             order: VecDeque::new(),
             cached_bytes: 0,
+            cache_limit,
             root_rec: None,
             reads: 0,
         }
@@ -78,10 +90,10 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
             rec.count,
         )?);
         self.reads += 1;
-        if node.plain_len > CACHE_BYTES {
+        if node.plain_len > self.cache_limit {
             return Ok(node);
         }
-        while self.cached_bytes + node.plain_len > CACHE_BYTES
+        while self.cached_bytes + node.plain_len > self.cache_limit
             && let Some(oldest) = self.order.pop_front()
         {
             if let Some(gone) = self.cache.remove(&oldest) {
