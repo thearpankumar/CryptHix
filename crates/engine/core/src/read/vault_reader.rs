@@ -280,7 +280,7 @@ impl<'a> VaultReader<'a> {
         );
         let mut keys =
             TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
-        reuse.apply(&mut keys, changes, place, split, &|node, set| {
+        reuse.apply(&mut keys, changes, place, split, |node: &_, set: &_| {
             self.node_pack_has_candidate(set, MetaKind::KeyTable, node)
         })
     }
@@ -308,7 +308,7 @@ impl<'a> VaultReader<'a> {
             self.ring,
             source,
         )?;
-        reuse.apply(&mut table, changes, place, split, &|node, set| {
+        reuse.apply(&mut table, changes, place, split, |node: &_, set: &_| {
             Ok(located_has_candidate(node, set))
         })
     }
@@ -325,9 +325,13 @@ impl<'a> VaultReader<'a> {
         P: NodePlacer<Ref = LocatedRef>,
     {
         let mut locations = self.location_tree()?;
-        reuse.apply(&mut locations, changes, place, split, &|node, set| {
-            Ok(located_has_candidate(node, set))
-        })
+        reuse.apply(
+            &mut locations,
+            changes,
+            place,
+            split,
+            |node: &_, set: &_| Ok(located_has_candidate(node, set)),
+        )
     }
 
     /// Whether the blob `loc_key` lies in a pack with a candidate shard: its pack from the

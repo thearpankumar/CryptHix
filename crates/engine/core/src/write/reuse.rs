@@ -4,15 +4,15 @@ use std::collections::BTreeMap;
 
 use crypthix_types::id::Epoch;
 
+use crypthix_types::format_error::FormatError;
+
 use crate::blob::SplitKey;
 use crate::error::{ReadError, WriteError};
 use crate::pack::LocKey;
 use crate::read::{CandidateSet, VaultReader};
 use crate::table::{BlobRef, PackRecord};
-use crate::tree::edit_avoiding;
 use crate::tree::{
-    NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot,
-    TreeRoot as Root,
+    NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot, edit_avoiding,
 };
 use crate::write::limits::WriterLimits;
 
@@ -32,19 +32,20 @@ pub(crate) enum Reuse<'g> {
 impl Reuse<'_> {
     /// Edits or rebuilds `old`; `avoid` says, for the tree's kind of reference, whether the node
     /// it names lies in a pack with a candidate shard.
-    pub(crate) fn apply<E, R, S, P>(
+    pub(crate) fn apply<E, R, S, P, F>(
         self,
         old: &mut TreeReader<'_, E, R, S>,
         changes: BTreeMap<Vec<u8>, Option<E>>,
         place: P,
         split: &SplitKey,
-        avoid: &dyn Fn(&R, &CandidateSet) -> Result<bool, ReadError>,
+        avoid: F,
     ) -> Result<TreeRoot<R>, RebuildError>
     where
         E: TreeEntry + Clone,
         R: TreeRef,
         S: NodeSource<R>,
         P: NodePlacer<Ref = R>,
+        F: Fn(&R, &CandidateSet) -> Result<bool, ReadError>,
     {
         match self {
             Reuse::Nodes(active) => crate::tree::edit(old, changes, place, split, active),
@@ -87,19 +88,28 @@ impl Gate {
     /// The error of reading the candidate tree.
     pub(crate) fn decide(
         base: Option<&VaultReader<'_>>,
-        base_list: Option<&Root<BlobRef>>,
-        new_list: Option<&Root<BlobRef>>,
+        base_list: Option<&TreeRoot<BlobRef>>,
+        new_list: Option<&TreeRoot<BlobRef>>,
         marking: bool,
         limits: &WriterLimits,
     ) -> Result<Self, WriteError> {
         // A tree of no entries holds no candidate, whatever it names.
-        let named = |list: Option<&Root<BlobRef>>| list.filter(|tree| tree.count > 0).cloned();
+        let named = |list: Option<&TreeRoot<BlobRef>>| list.filter(|tree| tree.count > 0).cloned();
         let (base_list, new_list) = (named(base_list), named(new_list));
         match (base_list, new_list, base) {
             (None, None, _) if !marking => Ok(Gate::Open),
             (Some(old), Some(new), Some(reader)) if old == new && !marking => Ok(Gate::Candidates(
                 reader.candidates(Some(&old), limits.candidate_entries)?,
             )),
+            // A list the commit did not write and the base does not hold must still be readable
+            // (its nodes verified, within the bound): a root that names one nobody can read would
+            // make every later commit fail, and a writer refuses what a reader rejects (FS-95).
+            (_, Some(new), Some(reader)) if !marking => {
+                reader.candidates(Some(&new), limits.candidate_entries)?;
+                Ok(Gate::Closed)
+            }
+            // With no base there is no node to read, so the list names nothing that exists.
+            (_, Some(_), None) if !marking => Err(FormatError::MissingKey.into()),
             _ => Ok(Gate::Closed),
         }
     }

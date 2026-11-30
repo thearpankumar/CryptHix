@@ -116,6 +116,31 @@ fn a_panic_in_a_worker_fails_the_test() {
 }
 
 #[test]
+fn the_lowest_panicking_point_is_the_one_reported_on_every_run() {
+    for _ in 0..20 {
+        // Point 7 panics slowly and point 19 at once, so a join in thread order or a report of
+        // whichever panics first names 19.
+        let outcome = std::panic::catch_unwind(|| {
+            let _ = for_each_crash_point(setup, workload, |point, _| {
+                if point.after == 7 {
+                    thread::sleep(Duration::from_millis(40));
+                    panic!("seven panics");
+                }
+                assert!(point.after != 19, "nineteen panics");
+                Ok(())
+            });
+        });
+        let payload = outcome.expect_err("two points panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .expect("a text payload");
+        assert!(message.contains("seven panics"), "{message}");
+    }
+}
+
+#[test]
 fn a_workload_that_does_not_repeat_is_still_found() {
     let runs = AtomicU64::new(0);
     let wobbly = |backend: &dyn Backend| {

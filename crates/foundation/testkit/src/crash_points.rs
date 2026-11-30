@@ -1,5 +1,6 @@
 //! Runs a workload once per crash point and checks what a restart would find (M-44).
 
+use std::any::Any;
 use std::error::Error;
 use std::fmt;
 use std::panic;
@@ -250,16 +251,23 @@ fn worker_count(points: u64) -> usize {
     available.min(MAX_WORKERS).min(wanted).max(1)
 }
 
-/// Names the crash point a worker was running if it panics, since a panic in a scoped thread
-/// reaches the test only as "a scoped thread panicked".
-struct CaseGuard(u64);
+/// Records the case a worker was running if it panics: names it on standard error (a panic in a
+/// scoped thread reaches the test only as "a scoped thread panicked"), keeps it for the join so
+/// the lowest panicking case is the one reported, and stops higher cases from starting.
+struct CaseGuard<'a> {
+    case: u64,
+    slot: &'a AtomicU64,
+    lowest_failure: &'a AtomicU64,
+}
 
-impl Drop for CaseGuard {
+impl Drop for CaseGuard<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
+            self.slot.store(self.case, Ordering::SeqCst);
+            self.lowest_failure.fetch_min(self.case, Ordering::SeqCst);
             #[expect(clippy::print_stderr, reason = "names the case of a panicking worker")]
             {
-                eprintln!("crash point {} panicked", self.0);
+                eprintln!("crash point {} panicked", self.case);
             }
         }
     }
@@ -269,18 +277,25 @@ impl Drop for CaseGuard {
 /// returns the failure of the lowest failing point (so the same one on every run, whichever
 /// thread finishes first). Workers take points in order, so when the lowest failure is known
 /// every lower point has been started, and the workers stop taking points above it. A panic in
-/// a worker propagates when the scope ends and fails the test.
+/// a worker fails the test with the message of the lowest panicking point, whichever thread ran
+/// it, and counts as a failure at its point for the points above it.
 fn run_points<E: Send>(last: u64, one: impl Fn(u64) -> Result<(), E> + Sync) -> Result<(), E> {
     let next = AtomicU64::new(0);
     let lowest_failure = AtomicU64::new(u64::MAX);
     let failure: Mutex<Option<(u64, E)>> = Mutex::new(None);
-    let worker = || {
+    let workers = worker_count(last.saturating_add(1));
+    let panicked_at: Vec<AtomicU64> = (0..workers).map(|_| AtomicU64::new(u64::MAX)).collect();
+    let worker = |slot: &AtomicU64| {
         loop {
             let after = next.fetch_add(1, Ordering::SeqCst);
             if after > last || after > lowest_failure.load(Ordering::SeqCst) {
                 return;
             }
-            let _guard = CaseGuard(after);
+            let _guard = CaseGuard {
+                case: after,
+                slot,
+                lowest_failure: &lowest_failure,
+            };
             if let Err(error) = one(after) {
                 let mut slot = failure.lock().expect("no worker panics holding the lock");
                 if slot.as_ref().is_none_or(|(at, _)| after < *at) {
@@ -290,17 +305,26 @@ fn run_points<E: Send>(last: u64, one: impl Fn(u64) -> Result<(), E> + Sync) -> 
             }
         }
     };
-    thread::scope(|scope| {
-        let handles: Vec<_> = (0..worker_count(last.saturating_add(1)))
-            .map(|_| scope.spawn(worker))
+    let panics = thread::scope(|scope| {
+        let handles: Vec<_> = panicked_at
+            .iter()
+            .map(|slot| scope.spawn(|| worker(slot)))
             .collect();
-        for handle in handles {
-            // A worker's own panic message, not the scope's "a scoped thread panicked".
+        let mut lowest_panic: Option<(u64, Box<dyn Any + Send>)> = None;
+        for (handle, slot) in handles.into_iter().zip(&panicked_at) {
             if let Err(payload) = handle.join() {
-                panic::resume_unwind(payload);
+                let case = slot.load(Ordering::SeqCst);
+                if lowest_panic.as_ref().is_none_or(|(at, _)| case < *at) {
+                    lowest_panic = Some((case, payload));
+                }
             }
         }
+        lowest_panic
     });
+    if let Some((_, payload)) = panics {
+        // The worker's own message, not the scope's "a scoped thread panicked".
+        panic::resume_unwind(payload);
+    }
     match failure
         .into_inner()
         .expect("no worker panics holding the lock")

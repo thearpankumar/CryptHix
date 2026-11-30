@@ -246,6 +246,7 @@ impl<'a> Writer<'a> {
     /// # Errors
     ///
     /// As [`commit`](Self::commit).
+    #[cfg(feature = "vectors")]
     pub fn commit_with_candidates<'c>(
         &self,
         base: Base<'_>,
@@ -261,10 +262,6 @@ impl<'a> Writer<'a> {
         base: Base<'_>,
         changes: impl IntoIterator<Item = Change<'c>>,
         params: &CommitParams<'_>,
-        #[cfg_attr(
-            not(test),
-            allow(unused_variables, reason = "only a test writes candidates")
-        )]
         candidates: Option<&[crate::table::CandidateEntry]>,
     ) -> Result<CommitOutcome, WriteError> {
         if !self.limits.is_valid() {
@@ -498,10 +495,6 @@ impl<'a> Writer<'a> {
 
     /// The candidate tree the new root names: the one a test asked to be written, else the one the
     /// caller's extras carry.
-    #[cfg_attr(
-        not(test),
-        allow(unused_variables, reason = "only a test writes candidates")
-    )]
     fn candidate_root(
         &self,
         ctx: &Ctx<'_>,

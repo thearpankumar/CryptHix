@@ -159,6 +159,7 @@ impl TestVault {
     }
 
     /// Like [`commit_to`](Self::commit_to), and the root names a candidate tree of `entries`.
+    #[cfg(feature = "vectors")]
     pub(crate) fn commit_marked(
         &self,
         backend: &dyn Backend,
@@ -170,6 +171,7 @@ impl TestVault {
     }
 
     /// [`commit_marked`](Self::commit_marked) with the root's extras edited first.
+    #[cfg(feature = "vectors")]
     pub(crate) fn commit_marked_with(
         &self,
         backend: &dyn Backend,

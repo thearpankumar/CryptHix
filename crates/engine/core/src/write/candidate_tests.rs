@@ -768,15 +768,10 @@ fn a_list_over_the_bound_is_limit_before_any_node_is_read() {
 
 #[test]
 fn a_commit_that_changes_the_list_keeps_the_safe_rule_and_reuses_nothing() {
-    // The new root names another list than the base root: it is not read here, so nothing is
-    // reused: no node of any tree is kept.
+    // The new root drops the list of the base root: the marks of the base are not carried, so
+    // nothing is reused (the safe rule): no node of any tree is kept.
     let world = hostile(|shards| vec![shards.data]);
     let scratch = MemoryBackend::from_files(world.backend.files());
-    let other = {
-        let mut other = world.h.gc_candidates().expect("names a tree").clone();
-        other.count += 1;
-        other
-    };
     let file = committed(NodeLimits::writing_with(SMALL, || {
         world
             .vault
@@ -784,7 +779,7 @@ fn a_commit_that_changes_the_list_keeps_the_safe_rule_and_reuses_nothing() {
                 &scratch,
                 Base::After(&world.h),
                 vec![put_owned("zz/new", ObjectClass::Ordinary, b"new".to_vec())],
-                |extras| extras.gc_candidates = Some(other),
+                |extras| extras.gc_candidates = None,
             )
             .expect("commits")
     }));
@@ -798,4 +793,41 @@ fn a_commit_that_changes_the_list_keeps_the_safe_rule_and_reuses_nothing() {
             "tree {tree}"
         );
     }
+}
+
+#[test]
+fn a_new_list_that_cannot_be_read_is_an_exact_error_before_any_shard_is_written() {
+    // A root that names a list nobody can read would make every later commit fail: the writer
+    // reads a list it did not write, and refuses what a reader rejects.
+    let world = hostile(|shards| vec![shards.data]);
+    let attempt = |edit: &dyn Fn(&mut crate::write::RootExtras), base: Base<'_>| {
+        let scratch = MemoryBackend::from_files(world.backend.files());
+        let result = world.vault.commit_with(
+            &scratch,
+            base,
+            vec![put_owned("zz/new", ObjectClass::Ordinary, b"new".to_vec())],
+            |extras| edit(extras),
+        );
+        (result, scratch.files() == world.backend.files())
+    };
+    // The count of the list is not what its tree holds: `Merkle`.
+    let wrong_count = |extras: &mut crate::write::RootExtras| {
+        let mut list = world.h.gc_candidates().expect("names a tree").clone();
+        list.count += 1;
+        extras.gc_candidates = Some(list);
+    };
+    let (result, untouched) = attempt(&wrong_count, Base::After(&world.h));
+    assert!(
+        matches!(result, Err(WriteError::Format(FormatError::Merkle))),
+        "{:?}",
+        result.map(|_| ())
+    );
+    assert!(untouched, "no shard was written");
+    // A list on a first commit names nothing that exists: `MissingKey`.
+    let (result, _) = attempt(&wrong_count, Base::Empty);
+    assert!(
+        matches!(result, Err(WriteError::Format(FormatError::MissingKey))),
+        "{:?}",
+        result.map(|_| ())
+    );
 }
