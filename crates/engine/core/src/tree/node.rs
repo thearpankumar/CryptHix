@@ -45,6 +45,9 @@ pub(crate) struct Node<E, R> {
     pub(crate) body: Body<E, R>,
     /// The entries below it.
     pub(crate) count: u64,
+    /// The bytes of the node's CBOR, which a cache of decoded nodes counts (the decoded form is
+    /// of the same order, a few times at most).
+    pub(crate) plain_len: usize,
 }
 
 /// The most entries a node at `level` can hold below it: `fanout^(level + 1)`, or `u64::MAX`
@@ -264,6 +267,7 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
             return Ok(Self {
                 body: Body::Leaf(entries),
                 count,
+                plain_len: bytes.len(),
             });
         }
         let most = capacity(fanout, level - 1);
@@ -295,6 +299,7 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
         Ok(Self {
             body: Body::Inner(children),
             count: total,
+            plain_len: bytes.len(),
         })
     }
 

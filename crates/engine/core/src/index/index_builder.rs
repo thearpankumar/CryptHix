@@ -9,7 +9,9 @@ use crate::error::WriteError;
 use crate::index::writer_rules::{BuildCheck, check_changes};
 use crate::index::{IndexChanges, IndexEntry, IndexRoot};
 use crate::table::BlobRef;
-use crate::tree::{NodeSource, RebuildError, TreeReader, edit, rebuild, write_sealed_tree};
+use crate::tree::{
+    NodePlacer, NodeSource, RebuildError, TreeReader, edit, rebuild, write_sealed_tree,
+};
 
 /// Builds the index of `entries`, which must come in strictly increasing path order, and seals
 /// every node under `key` (the key of kind 0x03 of an epoch). The blobs and the root come back;
@@ -68,7 +70,7 @@ pub fn rebuild_index<S, P>(
 ) -> Result<IndexRoot, RebuildError>
 where
     S: NodeSource<BlobRef>,
-    P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
+    P: NodePlacer<Ref = BlobRef>,
 {
     check_changes(old, &changes.changes)?;
     Ok(rebuild(old, changes.changes, place, split)?.into())
@@ -91,7 +93,7 @@ pub fn edit_index<S, P>(
 ) -> Result<IndexRoot, RebuildError>
 where
     S: NodeSource<BlobRef>,
-    P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
+    P: NodePlacer<Ref = BlobRef>,
 {
     check_changes(old, &changes.changes)?;
     Ok(edit(old, changes.changes, place, split, active)?.into())
@@ -188,7 +190,7 @@ mod tests {
         let new_root = rebuild_index(
             &mut tree,
             changes,
-            |_, cbor| {
+            |_level: u8, cbor: &[u8]| {
                 let sealed = seal_meta_blob(&key, cbor)?;
                 let reference = store.put(sealed);
                 placed.push(reference);
@@ -237,7 +239,7 @@ mod tests {
         let new_root = rebuild_index(
             &mut tree,
             changes,
-            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&key, cbor)?)),
             key.split_key(),
         )
         .expect("rebuilds");
@@ -269,7 +271,7 @@ mod tests {
         let new_root = rebuild_index(
             &mut tree,
             changes,
-            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&key, cbor)?)),
             key.split_key(),
         )
         .expect("rebuilds");
@@ -283,7 +285,7 @@ mod tests {
         let result = rebuild_index(
             &mut tree,
             IndexChanges::new(),
-            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&key, cbor)?)),
             key.split_key(),
         );
         assert_eq!(
@@ -402,7 +404,7 @@ mod tests {
             let new_root = rebuild_index(
                 &mut tree,
                 changes,
-                |_, cbor| {
+                |_level: u8, cbor: &[u8]| {
                     placed.push(cbor.to_vec());
                     Ok(store.put(seal_meta_blob(&index_key(), cbor)?))
                 },

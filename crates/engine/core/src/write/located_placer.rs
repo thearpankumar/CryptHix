@@ -73,10 +73,12 @@ pub(crate) struct LocatedPlacer<'a, 's, 'w> {
     epoch: Epoch,
     /// Where the node being encoded will lie.
     parent: Option<Slot>,
+    /// Where the log of stored nodes stood when this placer was made.
+    mark: usize,
 }
 
 impl<'a, 's, 'w> LocatedPlacer<'a, 's, 'w> {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         store: &'a PackStore<'s>,
         out: &'a mut Outputs,
         meta: &'a mut MetaPacks<'w>,
@@ -84,6 +86,7 @@ impl<'a, 's, 'w> LocatedPlacer<'a, 's, 'w> {
         key: &'a MetaKey,
         epoch: Epoch,
     ) -> Self {
+        let mark = out.nodes.mark();
         Self {
             store,
             out,
@@ -92,6 +95,7 @@ impl<'a, 's, 'w> LocatedPlacer<'a, 's, 'w> {
             key,
             epoch,
             parent: None,
+            mark,
         }
     }
 
@@ -227,6 +231,10 @@ impl NodePlacer for LocatedPlacer<'_, '_, '_> {
         Ok(placed)
     }
 
+    fn abandon(&mut self) {
+        self.out.nodes.abandon_since(self.mark);
+    }
+
     fn finish_root(&mut self, handle: PlacedRef) -> Result<LocatedRef, WriteError> {
         self.meta.flush(self.store, self.out)?;
         // A kept root has its record; one this commit stored has it now, its pack being written.
@@ -274,7 +282,7 @@ mod tests {
         Outputs {
             records: Vec::new(),
             locations: BTreeMap::new(),
-            nodes: std::collections::HashSet::new(),
+            nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
         }
     }

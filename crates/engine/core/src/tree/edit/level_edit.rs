@@ -1,7 +1,7 @@
 //! The edit of one level: the old nodes the changes touch are cut again from a place where the
 //! cut rule has no memory, up to the first node start where the new cuts meet the old ones.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::iter::Peekable;
 use std::rc::Rc;
 
@@ -45,6 +45,15 @@ pub(super) struct LevelOut<E, R, H> {
     pub(super) lone: Option<Item<E, R, H>>,
 }
 
+/// What a region has done so far: the node it has open, the items passed since its last change,
+/// and whether it changed anything.
+#[derive(Clone, Copy)]
+struct Run<'a, E, R, H> {
+    open: &'a OpenNode<Item<E, R, H>>,
+    since_change: usize,
+    touched: bool,
+}
+
 /// A node of the new level: placed, or an old node that came out the same (`kept`, as its parent
 /// in the old tree shows it).
 struct Emitted<R, H> {
@@ -52,8 +61,11 @@ struct Emitted<R, H> {
     kept: Option<Rec<R>>,
 }
 
-/// The old nodes a region read, by first key.
-type Olds<E, R> = HashMap<Vec<u8>, (Rec<R>, Rc<Node<E, R>>)>;
+/// The old nodes a region read and has not finished with, by first key: a node is dropped once
+/// a node that starts at its first key or after has been emitted, since no later node of the
+/// region can equal it. A region that changes a whole level so holds the nodes of one emitted
+/// node and not the level.
+type Olds<E, R> = BTreeMap<Vec<u8>, (Rec<R>, Rc<Node<E, R>>)>;
 
 fn write_err<T>(result: Result<T, impl Into<WriteError>>) -> Result<T, RebuildError> {
     result.map_err(|error| RebuildError::Write(error.into()))
@@ -88,6 +100,38 @@ where
             limits,
             active,
         }
+    }
+
+    /// The changes of level 0 that change something. A change that changes nothing (a removal of
+    /// a key the tree does not hold, an entry equal to the one there, byte for byte) is found
+    /// from the leaf that would hold the key, read through the reader's checks, and dropped, so
+    /// it costs the nodes of its own path and never starts a region that would run on to the
+    /// end of the level looking for old cuts.
+    pub(super) fn real_changes(
+        &mut self,
+        changes: BTreeMap<Vec<u8>, Option<E>>,
+    ) -> Result<BTreeMap<Vec<u8>, Option<E>>, RebuildError> {
+        let mut real = BTreeMap::new();
+        for (key, change) in changes {
+            let rec = self.old.descend(0, &key)?;
+            let node = self.old.node(0, &rec)?;
+            let Body::Leaf(entries) = &node.body else {
+                return Err(WriteError::Format(FormatError::Merkle).into());
+            };
+            let found = entries.binary_search_by(|entry| entry.key().as_ref().cmp(key.as_slice()));
+            let same = match (&change, found) {
+                (None, Err(_)) => true,
+                (Some(new), Ok(at)) => {
+                    write_err(encode_leaf(std::slice::from_ref(new)))?
+                        == write_err(encode_leaf(std::slice::from_ref(&entries[at])))?
+                }
+                _ => false,
+            };
+            if !same {
+                real.insert(key, change);
+            }
+        }
+        Ok(real)
     }
 
     /// Applies `changes` to the nodes of `level`.
@@ -132,14 +176,14 @@ where
                         .collect(),
                 );
             }
-            let kept: Vec<&[u8]> = region
+            let kept: HashSet<&[u8]> = region
                 .emitted
                 .iter()
                 .filter(|e| e.kept.is_some())
                 .map(|e| e.child.first_key.as_slice())
                 .collect();
             for rec in &region.olds {
-                if !kept.contains(&rec.first_key.as_slice()) {
+                if !kept.contains(rec.first_key.as_slice()) {
                     next.insert(rec.first_key.clone(), None);
                 }
             }
@@ -245,6 +289,10 @@ where
     /// What a new parent keeps of a node of the old tree, which must name the active epoch:
     /// a node cut under another epoch's key is not reused (FS-95 item 6).
     fn keep(&self, reference: &R) -> Result<P::Handle, RebuildError> {
+        #[cfg(test)]
+        if crate::tree::fault::refuse_keep(E::KIND) {
+            return Err(RebuildError::OtherEpoch);
+        }
         if reference.blob().epoch != Some(self.active) {
             return Err(RebuildError::OtherEpoch);
         }
@@ -282,7 +330,7 @@ where
     ) -> Result<Region<E, R, P::Handle>, RebuildError> {
         let mut open: OpenNode<Item<E, R, P::Handle>> = OpenNode::new();
         let mut emitted: Vec<Emitted<R, P::Handle>> = Vec::new();
-        let mut olds: Olds<E, R> = HashMap::new();
+        let mut olds: Olds<E, R> = BTreeMap::new();
         let mut old_recs: Vec<Rec<R>> = Vec::new();
         let mut since_change = 0usize;
         let mut touched = false;
@@ -293,7 +341,17 @@ where
             let node = self.old.node(level, &rec)?;
             let items = self.old_items(&node)?;
             if !first_node
-                && self.meets_old(level, &rec, &items, &open, since_change, touched, changes)?
+                && self.meets_old(
+                    level,
+                    &rec,
+                    &items,
+                    &Run {
+                        open: &open,
+                        since_change,
+                        touched,
+                    },
+                    changes,
+                )?
             {
                 exhausted = false;
                 break;
@@ -305,7 +363,7 @@ where
                 let key = Self::item_key(&item);
                 while changes.peek().is_some_and(|(k, _)| *k < key) {
                     if let Some((_, Some(added))) = changes.next() {
-                        self.push(level, &mut open, &mut emitted, &olds, added)?;
+                        self.push(level, &mut open, &mut emitted, &mut olds, added)?;
                         since_change = 0;
                         touched = true;
                     }
@@ -313,13 +371,13 @@ where
                 if changes.peek().is_some_and(|(k, _)| *k == key) {
                     if let Some((_, replacement)) = changes.next() {
                         if let Some(replacement) = replacement {
-                            self.push(level, &mut open, &mut emitted, &olds, replacement)?;
+                            self.push(level, &mut open, &mut emitted, &mut olds, replacement)?;
                         }
                         since_change = 0;
                         touched = true;
                     }
                 } else {
-                    self.push(level, &mut open, &mut emitted, &olds, item)?;
+                    self.push(level, &mut open, &mut emitted, &mut olds, item)?;
                     since_change = since_change.saturating_add(1);
                 }
             }
@@ -328,7 +386,7 @@ where
         if exhausted {
             for (_, change) in changes.by_ref() {
                 if let Some(added) = change {
-                    self.push(level, &mut open, &mut emitted, &olds, added)?;
+                    self.push(level, &mut open, &mut emitted, &mut olds, added)?;
                 }
             }
         }
@@ -362,17 +420,19 @@ where
     ///   node's first item would not fit it;
     /// - the next change's own region starts after this node, so the two regions do not share a
     ///   node.
-    #[allow(clippy::too_many_arguments)]
     fn meets_old(
         &mut self,
         level: u8,
         rec: &Rec<R>,
         items: &[Item<E, R, P::Handle>],
-        open: &OpenNode<Item<E, R, P::Handle>>,
-        since_change: usize,
-        touched: bool,
+        run: &Run<'_, E, R, P::Handle>,
         changes: &mut Pending<E, R, P::Handle>,
     ) -> Result<bool, RebuildError> {
+        let Run {
+            open,
+            since_change,
+            touched,
+        } = *run;
         if !touched || since_change < self.limits.min_items {
             return Ok(false);
         }
@@ -405,13 +465,18 @@ where
         level: u8,
         open: &mut OpenNode<Item<E, R, P::Handle>>,
         emitted: &mut Vec<Emitted<R, P::Handle>>,
-        olds: &Olds<E, R>,
+        olds: &mut Olds<E, R>,
         item: Item<E, R, P::Handle>,
     ) -> Result<(), RebuildError> {
         let len = self.item_len(&item)?;
         if open.cut_before(len, self.limits) {
             let items = open.take();
-            emitted.push(self.emit(level, items, olds)?);
+            let node = self.emit(level, items, olds)?;
+            // No later node starts at or before this one's first key.
+            let mut after = node.child.first_key.clone();
+            after.push(0);
+            *olds = olds.split_off(&after);
+            emitted.push(node);
         }
         if !open.fits(len, self.limits) {
             return Err(WriteError::Format(FormatError::Limit).into());
@@ -448,6 +513,8 @@ where
             }
             write_err(Node::<E, R>::decode_with(&bytes, 0, self.limits))?;
             let count = entries.len() as u64;
+            #[cfg(test)]
+            crate::tree::fault::note_placed();
             let reference = write_err(self.placer.place_leaf(&bytes))?;
             return Ok(Emitted {
                 child: Child {
@@ -494,6 +561,8 @@ where
             self.limits,
             stub.as_ref(),
         ))?;
+        #[cfg(test)]
+        crate::tree::fault::note_placed();
         let reference = write_err(self.placer.place_inner(level, &bytes))?;
         Ok(Emitted {
             child: Child {

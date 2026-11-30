@@ -97,8 +97,9 @@ where
             Ok(EditOutcome::Unchanged) => return Ok(old.root().clone()),
             Ok(EditOutcome::Changed(root)) => return Ok(root),
             // A node below the root still names another epoch (a re-seal part way, FS-90): the
-            // nodes the failed attempt stored are unreferenced and the tree is rebuilt whole.
-            Err(RebuildError::OtherEpoch) => {}
+            // nodes the failed attempt stored belong to no tree, and the placer is told so
+            // before the tree is rebuilt whole.
+            Err(RebuildError::OtherEpoch) => place.abandon(),
             Err(error) => return Err(error),
         }
     }

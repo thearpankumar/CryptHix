@@ -455,7 +455,7 @@ fn a_changed_index_replaces_the_old_one_and_reads_back_through_the_same_tables()
     let new_index = rebuild_index(
         &mut old,
         changes,
-        |_, cbor| {
+        |_level: u8, cbor: &[u8]| {
             let blob = seal_meta_blob(&key, cbor)?;
             let reference = BlobRef::to_sealed(*blob.blob_id(), blob.sealed(), Some(epoch()));
             written.insert(*blob.blob_id(), blob.into_sealed());

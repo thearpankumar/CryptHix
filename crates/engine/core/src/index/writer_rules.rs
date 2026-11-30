@@ -141,7 +141,7 @@ mod tests {
         rebuild_index(
             &mut tree,
             changes,
-            |_, cbor| Ok(store.put(seal_meta_blob(&key, cbor)?)),
+            |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&key, cbor)?)),
             key.split_key(),
         )
         .map(|_| ())

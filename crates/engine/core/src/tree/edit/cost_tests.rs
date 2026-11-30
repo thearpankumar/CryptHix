@@ -12,10 +12,14 @@ use crate::tree::{NodeLimits, TreeReader, TreeRoot, TreeWriter};
 const LIMITS: NodeLimits = NodeLimits::FORMAT_0;
 
 fn built(store: &Store, count: u32) -> TreeRoot<BlobRef> {
+    built_with(store, count, LIMITS)
+}
+
+fn built_with(store: &Store, count: u32, limits: NodeLimits) -> TreeRoot<BlobRef> {
     let mut writer = TreeWriter::with_limits(
         |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&node_key(), cbor)?)),
         split(),
-        LIMITS,
+        limits,
     );
     for key in 0..count {
         writer.push(item(key * 4)).expect("pushes");
@@ -31,11 +35,20 @@ struct Cost {
 }
 
 fn cost_of(store: &Store, root: &TreeRoot<BlobRef>, changes: &[(u32, Option<u8>)]) -> Cost {
+    cost_with(store, root, changes, LIMITS)
+}
+
+fn cost_with(
+    store: &Store,
+    root: &TreeRoot<BlobRef>,
+    changes: &[(u32, Option<u8>)],
+    limits: NodeLimits,
+) -> Cost {
     let keys = ring();
     let writes = Cell::new(0usize);
     let before = store.fetches.get();
     let mut reader =
-        TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), LIMITS)
+        TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), limits)
             .expect("opens");
     let by_key: BTreeMap<Vec<u8>, Option<Item>> = changes
         .iter()
@@ -54,7 +67,7 @@ fn cost_of(store: &Store, root: &TreeRoot<BlobRef>, changes: &[(u32, Option<u8>)
             Ok(store.put(seal_meta_blob(&node_key(), cbor)?))
         },
         split(),
-        LIMITS,
+        limits,
         crate::table::test_support::epoch(2),
     )
     .expect("edits");
@@ -132,4 +145,136 @@ fn a_change_that_changes_nothing_reads_its_path_and_writes_nothing() {
     let same = cost_of(&store, &root, &[(400, Some(item(400).value))]);
     // Key 400 is entry 100 of the tree, and this is the entry it has: nothing changes.
     assert_eq!(same.writes, 0);
+}
+
+/// Small nodes (at most 6 items, a natural cut at 1 in 4 after 3), so that 200, 2,000 and 20,000
+/// entries make trees of 3 to 7 levels.
+const SMALL: NodeLimits = NodeLimits {
+    fanout: 6,
+    max_bytes: 1 << 21,
+    min_items: 3,
+    target_shift: 2,
+};
+
+/// A key of the tree (`entry * 4`) at the front, in the middle and at the end, and keys that are
+/// not there: below every key, between two, past the last.
+fn places(count: u32) -> [u32; 3] {
+    [0, (count / 2) * 4, (count - 1) * 4]
+}
+
+/// A change that changes nothing, alone, reads the nodes of its own path and nothing else: the
+/// tree is not read to the end of a level, whatever its size, and nothing is written.
+#[test]
+fn a_change_that_changes_nothing_reads_exactly_its_path() {
+    for count in [200u32, 2_000, 20_000] {
+        let store = Store::default();
+        let root = built_with(&store, count, SMALL);
+        let depth = usize::from(root.level) + 1;
+        for place in places(count) {
+            // A removal of a key that is not there (between two entries), and an entry put as it is.
+            for change in [(place + 1, None), (place, Some(item(place).value))] {
+                let cost = cost_with(&store, &root, &[change], SMALL);
+                assert_eq!(cost.writes, 0, "{count} entries, key {place}");
+                assert_eq!(
+                    cost.fetches, depth,
+                    "{count} entries ({depth} levels), key {place}: node reads"
+                );
+            }
+        }
+        // Past the last key and below the first.
+        for key in [count * 4 + 7, u32::MAX] {
+            let cost = cost_with(&store, &root, &[(key, None)], SMALL);
+            assert_eq!(
+                (cost.writes, cost.fetches),
+                (0, depth),
+                "{count} entries, key {key}"
+            );
+        }
+    }
+}
+
+/// Changes that change nothing beside a real change cost their own paths and no more.
+#[test]
+fn changes_that_change_nothing_beside_a_real_change_cost_one_path_each() {
+    for count in [200u32, 2_000, 20_000] {
+        let store = Store::default();
+        let root = built_with(&store, count, SMALL);
+        let depth = usize::from(root.level) + 1;
+        for real_at in places(count) {
+            let real = cost_with(&store, &root, &[(real_at, Some(250))], SMALL);
+            for noop_at in places(count) {
+                for noop in [(noop_at + 1, None), (noop_at, Some(item(noop_at).value))] {
+                    if noop.0 == real_at {
+                        continue;
+                    }
+                    let mixed = cost_with(&store, &root, &[(real_at, Some(250)), noop], SMALL);
+                    assert_eq!(mixed.writes, real.writes, "{count} entries");
+                    assert!(
+                        mixed.fetches <= real.fetches + depth,
+                        "{count} entries ({depth} levels): real change at {real_at} reads {}, \
+                         with a no-op at {noop_at} {}",
+                        real.fetches,
+                        mixed.fetches
+                    );
+                }
+            }
+        }
+    }
+}
+
+type Changes = Vec<(u32, Option<u8>)>;
+
+/// Every kind of change (a value, an insert, a removal, a run of each) reads and writes at most
+/// its own path, a few neighbours at each level and, for a run of `r` changes, the nodes the run
+/// covers (at most `r` leaves, and one parent per `min_items` of them above): never the level.
+#[test]
+fn every_kind_of_change_reads_and_writes_what_it_covers_and_the_depth() {
+    let store = Store::default();
+    let count = 20_000u32;
+    let root = built_with(&store, count, SMALL);
+    let depth = usize::from(root.level) + 1;
+    for at in places(count) {
+        for run in [1u32, 10, 100] {
+            let keys = |step: u32, offset: u32| -> Vec<u32> {
+                (0..run)
+                    .map(|n| at.saturating_add(n * step + offset))
+                    .collect()
+            };
+            let kinds: [(&str, Changes); 4] = [
+                (
+                    "values",
+                    keys(4, 0).into_iter().map(|k| (k, Some(250))).collect(),
+                ),
+                (
+                    "inserts",
+                    keys(4, 1).into_iter().map(|k| (k, Some(1))).collect(),
+                ),
+                (
+                    "removals",
+                    keys(4, 0).into_iter().map(|k| (k, None)).collect(),
+                ),
+                (
+                    "mixed",
+                    keys(2, 0)
+                        .into_iter()
+                        .map(|k| (k, (k % 4 == 0).then_some(9)))
+                        .collect(),
+                ),
+            ];
+            for (kind, changes) in kinds {
+                let r = usize::try_from(run).expect("small");
+                let cost = cost_with(&store, &root, &changes, SMALL);
+                assert!(
+                    cost.fetches <= 6 * depth + 3 * r,
+                    "{kind} x{run} at {at}: {} reads, depth {depth}",
+                    cost.fetches
+                );
+                assert!(
+                    cost.writes <= 3 * depth + 2 * r,
+                    "{kind} x{run} at {at}: {} writes, depth {depth}",
+                    cost.writes
+                );
+            }
+        }
+    }
 }

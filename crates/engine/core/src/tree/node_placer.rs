@@ -72,6 +72,11 @@ pub trait NodePlacer: sealed::Sealed {
     /// Whatever stops the node being stored.
     fn place_inner(&mut self, level: u8, cbor: &[u8]) -> Result<Self::Handle, WriteError>;
 
+    /// Called when an edit gives up after it stored nodes and the tree is built whole instead:
+    /// everything this placer stored so far belongs to no tree. A placer that keeps a record of
+    /// what it stored says so here; the default keeps none.
+    fn abandon(&mut self) {}
+
     /// The reference to the root of the tree: the full form, which a root file or any place
     /// outside a node must carry.
     ///
@@ -170,6 +175,10 @@ impl<P: NodePlacer> NodePlacer for Lent<'_, P> {
 
     fn place_inner(&mut self, level: u8, cbor: &[u8]) -> Result<Self::Handle, WriteError> {
         self.0.place_inner(level, cbor)
+    }
+
+    fn abandon(&mut self) {
+        self.0.abandon();
     }
 
     fn finish_root(&mut self, handle: Self::Handle) -> Result<Self::Ref, WriteError> {

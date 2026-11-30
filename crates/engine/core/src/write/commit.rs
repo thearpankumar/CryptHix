@@ -3,8 +3,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use crypthix_crypto::hash;
-use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::sign::SigningKey;
 use crypthix_types::backend::{Backend, BackendError, ByteRange, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
@@ -12,7 +10,7 @@ use crypthix_types::id::{DeviceId, Epoch, KeyringGen, ObjectId};
 use crypthix_types::registry::Features;
 use crypthix_types::store_key::StoreKey;
 
-use crate::blob::{MetaKey, MetaKind, ObjectClass, seal_meta_blob};
+use crate::blob::{MetaKind, ObjectClass};
 use crate::chunk::GearTable;
 use crate::compress::Compressor;
 use crate::error::{ReadError, WriteError};
@@ -20,8 +18,7 @@ use crate::index::{
     BuildCheck, EntryKind, FileEntry, IndexChanges, IndexEntry, IndexPath, IndexRoot, SymlinkTarget,
 };
 use crate::manifest::ManifestSigner;
-use crate::pack::LocKey;
-use crate::read::{Reuse, TreeRoots, VaultReader, Written};
+use crate::read::{TreeRoots, VaultReader, Written};
 use crate::root::{
     DeviceName, EpochEntry, OpenedRoot, Predecessor, RootContent, RootDraft, RootInputs,
     SealedRoot, SupersededShareSet, seal_root,
@@ -29,13 +26,17 @@ use crate::root::{
 use crate::table::{
     BlobRef, EpochKeyring, KeyEntry, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable,
 };
+#[cfg(test)]
+use crate::tree::fault::{self, Fault};
 use crate::tree::{RebuildError, TreeRoot, TreeWriter};
+use crate::write::blob_placer::BlobPlacer;
 use crate::write::data_packs::DataPacks;
 use crate::write::limits::WriterLimits;
 use crate::write::located_placer::LocatedPlacer;
-use crate::write::meta_packs::{Expect, MetaPacks, PackBlob};
+use crate::write::meta_packs::MetaPacks;
 use crate::write::object_writer::{Ctx, State, put_object};
 use crate::write::pack_store::{Outputs, PackStore};
+use crate::write::reuse::Reuse;
 
 impl From<RebuildError> for WriteError {
     fn from(error: RebuildError) -> Self {
@@ -275,7 +276,7 @@ impl<'a> Writer<'a> {
             out: Outputs {
                 records: Vec::new(),
                 locations: BTreeMap::new(),
-                nodes: std::collections::HashSet::new(),
+                nodes: crate::write::pack_store::StoredNodes::default(),
                 next_seq,
             },
             data: DataPacks::new(self.limits),
@@ -328,6 +329,7 @@ impl<'a> Writer<'a> {
         let key_root = self.write_key_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         // 3. the location tree, whose nodes join the pack being filled and which writes it, and
         // the pack table, which needs every pack written so far.
+        state.out.forget_abandoned_locations()?;
         let new_locations = state.out.locations.clone();
         let location = self.write_locations(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         let new_records = state.out.records.clone();
@@ -340,7 +342,7 @@ impl<'a> Writer<'a> {
         };
         // 4. read everything new back through the real read code, uncached.
         let stored = Written {
-            nodes: &state.out.nodes,
+            nodes: state.out.nodes.stored(),
             index: &overlay.changes,
             key_table: &key_changes,
             locations: &new_locations,
@@ -395,18 +397,37 @@ impl<'a> Writer<'a> {
     ) -> Result<IndexRoot, WriteError> {
         let key = self.ring.get(epoch)?.meta_key(MetaKind::Index)?;
         let State { out, meta, .. } = state;
-        let place = |_level: u8, cbor: &[u8]| {
-            place_blob(&ctx.store, out, meta, MetaKind::Index, key, epoch, cbor)
-        };
+        let place = BlobPlacer::new(&ctx.store, out, meta, MetaKind::Index, key, epoch);
         if let Some(base) = ctx.base {
+            #[cfg(test)]
+            let tampered = {
+                let mut tampered = overlay.changes.clone();
+                fault::tamper(&mut tampered, |entry: &IndexEntry| {
+                    entry.path().as_bytes().to_vec()
+                });
+                tampered
+            };
+            #[cfg(test)]
+            let wanted = &tampered;
+            #[cfg(not(test))]
+            let wanted = &overlay.changes;
             let mut changes = IndexChanges::new();
-            for (path, change) in &overlay.changes {
+            for (path, change) in wanted {
                 match change {
                     Some(entry) => changes.put(entry.clone()),
                     None => changes.remove(&IndexPath::try_new(path)?),
                 }
             }
-            return Ok(base.edit_index(changes, place, key.split_key(), reuse_of(ctx, epoch))?);
+            let root = base.edit_index(changes, place, key.split_key(), reuse_of(ctx, epoch))?;
+            #[cfg(test)]
+            let root = if fault::fires(MetaKind::Index, Fault::OldRoot) {
+                base.roots.index
+            } else {
+                root
+            };
+            #[cfg(test)]
+            phantom(MetaKind::Index, &mut state.out);
+            return Ok(root);
         }
         let mut check = BuildCheck::default();
         let mut writer = TreeWriter::new(place, key.split_key());
@@ -426,17 +447,28 @@ impl<'a> Writer<'a> {
     ) -> Result<TreeRoot<BlobRef>, WriteError> {
         let key = self.ring.get(epoch)?.meta_key(MetaKind::KeyTable)?;
         let changes = std::mem::take(&mut state.key_entries);
-        let State { out, meta, .. } = state;
-        let place = |_level: u8, cbor: &[u8]| {
-            place_blob(&ctx.store, out, meta, MetaKind::KeyTable, key, epoch, cbor)
+        #[cfg(test)]
+        let changes = {
+            let mut changes = changes;
+            fault::tamper(&mut changes, |entry: &KeyEntry| {
+                KeyEntry::key_of(&entry.object_id, &entry.dek_id)
+            });
+            changes
         };
+        let State { out, meta, .. } = state;
+        let place = BlobPlacer::new(&ctx.store, out, meta, MetaKind::KeyTable, key, epoch);
         if let Some(base) = base {
-            return Ok(base.edit_key_table(
-                changes,
-                place,
-                key.split_key(),
-                reuse_of(ctx, epoch),
-            )?);
+            let root =
+                base.edit_key_table(changes, place, key.split_key(), reuse_of(ctx, epoch))?;
+            #[cfg(test)]
+            let root = if fault::fires(MetaKind::KeyTable, Fault::OldRoot) {
+                base.roots.key_table.clone()
+            } else {
+                root
+            };
+            #[cfg(test)]
+            phantom(MetaKind::KeyTable, out);
+            return Ok(root);
         }
         let mut writer = TreeWriter::new(place, key.split_key());
         for entry in changes.into_values().flatten() {
@@ -454,6 +486,14 @@ impl<'a> Writer<'a> {
     ) -> Result<TreeRoot<LocatedRef>, WriteError> {
         let changes: BTreeMap<Vec<u8>, Option<LocationEntry>> =
             std::mem::take(&mut state.out.locations);
+        #[cfg(test)]
+        let changes = {
+            let mut changes = changes;
+            fault::tamper(&mut changes, |entry: &LocationEntry| {
+                entry.loc_key.as_bytes().to_vec()
+            });
+            changes
+        };
         let key = self.ring.get(epoch)?.meta_key(MetaKind::Location)?;
         let split = key.split_key();
         // The nodes of the location tree join the pack the manifests, index nodes and key-table
@@ -463,6 +503,14 @@ impl<'a> Writer<'a> {
         let place = LocatedPlacer::new(&ctx.store, out, meta, MetaKind::Location, key, epoch);
         if let Some(base) = base {
             let root = base.edit_locations(changes, place, split, reuse_of(ctx, epoch))?;
+            #[cfg(test)]
+            let root = if fault::fires(MetaKind::Location, Fault::OldRoot) {
+                base.roots.location.clone()
+            } else {
+                root
+            };
+            #[cfg(test)]
+            phantom(MetaKind::Location, &mut *out);
             // A tree that comes out unchanged never reaches `finish_root`, which writes the pack
             // the manifests and nodes are in: write it here, so nothing is left unwritten.
             meta.flush(&ctx.store, out)?;
@@ -504,38 +552,43 @@ impl<'a> Writer<'a> {
             epoch,
         );
         let Some(base) = base else {
-            return PackTable::from_records(new_records)?.write(place, key.split_key());
+            return PackTable::from_records(new_records)
+                .map_err(|_| WriteError::PackTable)?
+                .write(place, key.split_key());
         };
         // The new records come after every old one, each pack once (FS-58); the tree takes them
         // at its right edge.
-        let last = base
-            .pack_table()
-            .iter()
-            .map(|r| r.pack_seq)
-            .max()
-            .unwrap_or(0);
-        if new_records
-            .first()
-            .is_some_and(|record| record.pack_seq <= last)
-            || new_records
-                .iter()
-                .any(|record| base.pack_table().record(&record.pack_id).is_some())
-        {
-            return Err(FormatError::Binding.into());
-        }
-        PackTable::from_records(new_records.clone())?;
+        check_new_records(base.pack_table(), &new_records)?;
         if ctx.reuse_previous {
-            return Ok(base.edit_pack_table(
-                new_records,
-                place,
-                key.split_key(),
-                Reuse::Nodes(epoch),
-            )?);
+            #[cfg(test)]
+            let new_records = {
+                let mut by_seq: BTreeMap<Vec<u8>, Option<PackRecord>> = new_records
+                    .into_iter()
+                    .map(|record| (record.pack_seq.to_be_bytes().to_vec(), Some(record)))
+                    .collect();
+                fault::tamper(&mut by_seq, |record: &PackRecord| {
+                    record.pack_seq.to_be_bytes().to_vec()
+                });
+                by_seq.into_values().flatten().collect::<Vec<PackRecord>>()
+            };
+            let root =
+                base.edit_pack_table(new_records, place, key.split_key(), Reuse::Nodes(epoch))?;
+            #[cfg(test)]
+            let root = if fault::fires(MetaKind::PackTable, Fault::OldRoot) {
+                base.roots.pack_table.clone()
+            } else {
+                root
+            };
+            #[cfg(test)]
+            phantom(MetaKind::PackTable, &mut state.out);
+            return Ok(root);
         }
         // Kept nodes are off (the root names candidates): the whole table is written again.
         let mut records: Vec<PackRecord> = base.pack_table().iter().cloned().collect();
         records.extend(new_records);
-        PackTable::from_records(records)?.write(place, key.split_key())
+        PackTable::from_records(records)
+            .map_err(|_| WriteError::PackTable)?
+            .write(place, key.split_key())
     }
 
     /// The final check, from the medium and uncached: every node the commit wrote, every link
@@ -594,34 +647,28 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Seals a node, holds it for a meta pack and returns the reference.
-fn place_blob(
-    store: &PackStore<'_>,
-    out: &mut Outputs,
-    meta: &mut MetaPacks<'_>,
-    kind: MetaKind,
-    key: &MetaKey,
-    epoch: Epoch,
-    cbor: &[u8],
-) -> Result<BlobRef, WriteError> {
-    let sealed = seal_meta_blob(key, cbor)?;
-    let blob_id = *sealed.blob_id();
-    let reference = BlobRef::to_sealed(blob_id, sealed.sealed(), Some(epoch));
-    meta.add(
-        store,
-        out,
-        PackBlob {
-            loc_key: LocKey::meta(kind.code(), &blob_id)?,
-            blob_id,
-            sealed: sealed.into_sealed(),
-            expect: Expect::Node {
-                kind,
-                plain_hash: hash::hash(HashLabel::Blob, cbor),
-            },
-        },
-        true,
-    )?;
-    Ok(reference)
+/// The records a commit adds to a pack table that lists `base`: each follows every old record in
+/// `pack_seq` and in the order given, and names a pack the table does not list (FS-58).
+fn check_new_records(base: &PackTable, new: &[PackRecord]) -> Result<(), WriteError> {
+    let last = base.iter().map(|record| record.pack_seq).max().unwrap_or(0);
+    let mut floor = last;
+    for record in new {
+        if record.pack_seq <= floor || base.record(&record.pack_id).is_some() {
+            return Err(WriteError::PackTable);
+        }
+        floor = record.pack_seq;
+    }
+    PackTable::from_records(new.to_vec()).map_err(|_| WriteError::PackTable)?;
+    Ok(())
+}
+
+/// A node recorded as stored that no link reaches, when the fault is armed (tests only).
+#[cfg(test)]
+fn phantom(kind: MetaKind, out: &mut Outputs) {
+    if fault::fires(kind, Fault::PhantomNode) {
+        let id = crypthix_types::id::BlobId::try_from_bytes([0xdd; 32]).expect("non-zero");
+        out.nodes.insert((kind.code(), id));
+    }
 }
 
 /// The index as the changes so far leave it: the base's entries, edited.
@@ -830,4 +877,45 @@ fn rename(overlay: &mut Overlay<'_>, from: &IndexPath, to: &IndexPath) -> Result
         overlay.remove(entry.path().as_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_new_records;
+    use crate::error::WriteError;
+    use crate::table::PackTable;
+    use crate::table::test_support::record;
+
+    #[test]
+    fn records_to_add_must_follow_the_table_in_sequence_and_name_new_packs() {
+        let base = PackTable::from_records(vec![record(1, 1), record(2, 2)]).expect("a table");
+        assert_eq!(check_new_records(&base, &[]), Ok(()));
+        assert_eq!(
+            check_new_records(&base, &[record(3, 3), record(4, 4)]),
+            Ok(())
+        );
+        // A sequence number that does not follow every old one.
+        assert_eq!(
+            check_new_records(&base, &[record(3, 2)]),
+            Err(WriteError::PackTable)
+        );
+        assert_eq!(
+            check_new_records(&base, &[record(3, 1)]),
+            Err(WriteError::PackTable)
+        );
+        // Records out of order or repeated among themselves.
+        assert_eq!(
+            check_new_records(&base, &[record(4, 4), record(3, 3)]),
+            Err(WriteError::PackTable)
+        );
+        assert_eq!(
+            check_new_records(&base, &[record(3, 3), record(3, 4)]),
+            Err(WriteError::PackTable)
+        );
+        // A pack the table already lists.
+        assert_eq!(
+            check_new_records(&base, &[record(2, 3)]),
+            Err(WriteError::PackTable)
+        );
+    }
 }

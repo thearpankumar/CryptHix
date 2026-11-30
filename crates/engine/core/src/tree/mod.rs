@@ -21,6 +21,8 @@
 //! range is handed down so a node shared by two parents cannot repeat keys.
 
 pub(crate) mod edit;
+#[cfg(test)]
+pub(crate) mod fault;
 mod limits;
 #[cfg(test)]
 mod locality_tests;

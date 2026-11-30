@@ -70,6 +70,11 @@ where
     let root = old.root().clone();
     let mut levels = OldLevels::new(old, root.clone());
     let mut editor = LevelEditor::new(&mut levels, placer, split, limits, active);
+    // Every change that remains changes the tree, so no region starts for nothing.
+    let changes = editor.real_changes(changes)?;
+    if changes.is_empty() {
+        return Ok(EditOutcome::Unchanged);
+    }
     let mut changes: Changes<E, R, P::Handle> = changes
         .into_iter()
         .map(|(key, change)| (key, change.map(Item::Entry)))

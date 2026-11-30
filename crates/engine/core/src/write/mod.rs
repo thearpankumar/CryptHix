@@ -1,7 +1,10 @@
 //! The write path: from a source of plaintext to a committed root (FS-87, FS-88).
 
+mod blob_placer;
 mod commit;
 mod data_packs;
+#[cfg(test)]
+mod edit_fault_tests;
 mod limits;
 mod located_placer;
 #[cfg(test)]
@@ -10,6 +13,9 @@ mod meta_packs;
 mod node_links;
 mod object_writer;
 mod pack_store;
+mod reuse;
+
+pub(crate) use reuse::Reuse;
 
 pub use limits::WriterLimits;
 

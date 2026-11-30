@@ -20,9 +20,68 @@ use crate::table::{BackendShards, EpochKeyring, LocationEntry, PackCache, PackRe
 pub(crate) struct Outputs {
     pub(crate) records: Vec<PackRecord>,
     pub(crate) locations: BTreeMap<Vec<u8>, Option<LocationEntry>>,
-    /// The tree nodes this commit stored, by kind code and blob ID: what its final check reads.
-    pub(crate) nodes: std::collections::HashSet<(u8, BlobId)>,
+    /// The tree nodes this commit stored for its trees, by kind code and blob ID: what its final
+    /// check reads.
+    pub(crate) nodes: StoredNodes,
     pub(crate) next_seq: u64,
+}
+
+/// The tree nodes a commit stored, in the order it stored them, and the ones an edit gave up.
+///
+/// An edit that meets a node it may not keep stops and the tree is built whole again; the nodes
+/// it stored first belong to no tree. They are recorded exactly: the nodes stored since the
+/// placer was made (a mark of the log), which are the attempt's and nothing else, since one edit
+/// runs at a time and the rebuild starts after the mark is used. The final check compares the
+/// nodes stored for the new trees with the nodes it reaches, so a node lost by the rebuild is
+/// still stored, not abandoned, and is found.
+#[derive(Default)]
+pub(crate) struct StoredNodes {
+    set: std::collections::HashSet<(u8, BlobId)>,
+    log: Vec<(u8, BlobId)>,
+    abandoned: std::collections::HashSet<(u8, BlobId)>,
+}
+
+impl StoredNodes {
+    pub(crate) fn insert(&mut self, node: (u8, BlobId)) {
+        self.log.push(node);
+        self.set.insert(node);
+    }
+
+    /// Where the log is now.
+    pub(crate) fn mark(&self) -> usize {
+        self.log.len()
+    }
+
+    /// Everything stored since `mark` belongs to an edit that gave up.
+    pub(crate) fn abandon_since(&mut self, mark: usize) {
+        for node in self.log.split_off(mark) {
+            self.set.remove(&node);
+            self.abandoned.insert(node);
+        }
+    }
+
+    /// The nodes stored for the commit's trees.
+    pub(crate) const fn stored(&self) -> &std::collections::HashSet<(u8, BlobId)> {
+        &self.set
+    }
+
+    /// The nodes of edits that gave up.
+    pub(crate) const fn abandoned(&self) -> &std::collections::HashSet<(u8, BlobId)> {
+        &self.abandoned
+    }
+}
+
+impl Outputs {
+    /// Takes the location entries of the nodes that edits gave up out of the list, so the
+    /// location tree names no blob that no tree names (each is a blob in a pack, unreferenced,
+    /// until garbage collection). Entries a pack's write adds later are not used again.
+    pub(crate) fn forget_abandoned_locations(&mut self) -> Result<(), WriteError> {
+        for (kind, blob_id) in self.nodes.abandoned() {
+            let loc_key = LocKey::meta(*kind, blob_id)?;
+            self.locations.remove(loc_key.as_bytes());
+        }
+        Ok(())
+    }
 }
 
 /// A new random pack ID (FS-58: unique in the pack table, and known before the pack is built,
@@ -126,5 +185,67 @@ impl PackStore<'_> {
             verify(index, entry.offset(), &read)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crypthix_types::id::{BlobId, PackId};
+
+    use super::{Outputs, StoredNodes};
+    use crate::pack::LocKey;
+    use crate::table::LocationEntry;
+
+    fn id(n: u8) -> BlobId {
+        BlobId::try_from_bytes([n; 32]).expect("non-zero")
+    }
+
+    #[test]
+    fn nodes_stored_since_a_mark_are_abandoned_exactly_and_the_rest_stay() {
+        let mut nodes = StoredNodes::default();
+        nodes.insert((3, id(1)));
+        let mark = nodes.mark();
+        nodes.insert((3, id(2)));
+        nodes.insert((4, id(3)));
+        nodes.abandon_since(mark);
+        // What came after the attempt is stored again.
+        nodes.insert((3, id(4)));
+        assert_eq!(
+            nodes.stored(),
+            &std::collections::HashSet::from([(3, id(1)), (3, id(4))])
+        );
+        assert_eq!(
+            nodes.abandoned(),
+            &std::collections::HashSet::from([(3, id(2)), (4, id(3))])
+        );
+    }
+
+    #[test]
+    fn the_location_entries_of_abandoned_nodes_are_forgotten_and_others_stay() {
+        let mut out = Outputs {
+            records: Vec::new(),
+            locations: BTreeMap::new(),
+            nodes: StoredNodes::default(),
+            next_seq: 1,
+        };
+        let pack_id = PackId::try_from_bytes([9; 16]).expect("non-zero");
+        for n in [1u8, 2] {
+            let loc_key = LocKey::meta(3, &id(n)).expect("key");
+            out.locations.insert(
+                loc_key.as_bytes().to_vec(),
+                Some(LocationEntry { loc_key, pack_id }),
+            );
+        }
+        let mark = out.nodes.mark();
+        out.nodes.insert((3, id(2)));
+        out.nodes.abandon_since(mark);
+        out.forget_abandoned_locations().expect("forgets");
+        let kept: Vec<Vec<u8>> = out.locations.keys().cloned().collect();
+        assert_eq!(
+            kept,
+            vec![LocKey::meta(3, &id(1)).expect("key").as_bytes().to_vec()]
+        );
     }
 }

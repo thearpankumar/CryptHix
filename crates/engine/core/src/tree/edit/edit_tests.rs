@@ -459,6 +459,105 @@ fn a_change_that_changes_nothing_keeps_the_old_root_and_writes_nothing() {
     assert_eq!(fixture.store.len(), before);
 }
 
+/// An edit of `changes` over a tree of `count` entries with `limits`, with the error it gives.
+fn edit_error<E: Entry>(
+    limits: NodeLimits,
+    count: u32,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+) -> Option<crate::tree::RebuildError> {
+    let fixture: Fixture<E> = Fixture::new(limits, split(), (0..count).map(|k| k * 2));
+    let keys = ring();
+    let mut reader = TreeReader::<E, _, _>::with_limits(
+        fixture.root.clone(),
+        &keys,
+        fixture.store.source(),
+        limits,
+    )
+    .expect("opens");
+    edit_tree(
+        &mut reader,
+        changes,
+        placer(&fixture.store),
+        split(),
+        limits,
+        crate::table::test_support::epoch(2),
+    )
+    .err()
+}
+
+fn is_format(
+    error: Option<&crate::tree::RebuildError>,
+    wanted: crypthix_types::format_error::FormatError,
+) -> bool {
+    matches!(error, Some(crate::tree::RebuildError::Write(WriteError::Format(found))) if *found == wanted)
+}
+
+/// What the full rebuild checked on every entry it carried, and the edit still checks on the
+/// ones it writes: an entry under another key than the one it is listed under is `Schema`.
+#[test]
+fn an_added_entry_listed_under_another_key_is_schema_even_beside_a_change_that_changes_nothing() {
+    for count in [0u32, 5, 60] {
+        let wrong = BTreeMap::from([
+            (Item::make(7, 1).key().into_owned(), None),
+            (Item::make(9, 1).key().into_owned(), Some(Item::make(11, 1))),
+        ]);
+        let error = edit_error::<Item>(SMALL, count, wrong);
+        assert!(
+            is_format(
+                error.as_ref(),
+                crypthix_types::format_error::FormatError::Schema
+            ),
+            "{count} entries: {error:?}"
+        );
+    }
+}
+
+/// An entry that does not fit an empty node is `Limit` (FS-95 item 2), as the rebuild gave.
+#[test]
+fn an_entry_that_fits_no_node_is_limit() {
+    let limits = NodeLimits {
+        fanout: 40,
+        max_bytes: 300,
+        min_items: 3,
+        target_shift: 3,
+    };
+    for count in [0u32, 30] {
+        let huge = BTreeMap::from([(
+            Fat::new(1, 8, 400).key().into_owned(),
+            Some(Fat::new(1, 8, 400)),
+        )]);
+        let error = edit_error::<Fat>(limits, count, huge);
+        assert!(
+            is_format(
+                error.as_ref(),
+                crypthix_types::format_error::FormatError::Limit
+            ),
+            "{count} entries: {error:?}"
+        );
+    }
+}
+
+/// A tree of 2^16 entries in nodes of two has 16 levels and one entry more would need 17: `Limit`.
+#[test]
+fn a_tree_that_would_pass_sixteen_levels_is_limit() {
+    let limits = NodeLimits::sized(2, 1 << 21);
+    let all = |n: u32| -> BTreeMap<Vec<u8>, Option<Item>> {
+        (0..n)
+            .map(|k| (Item::make(k, 1).key().into_owned(), Some(Item::make(k, 1))))
+            .collect()
+    };
+    let fits = edit_error::<Item>(limits, 0, all(1 << 16));
+    assert!(fits.is_none(), "{fits:?}");
+    let error = edit_error::<Item>(limits, 0, all((1 << 16) + 1));
+    assert!(
+        is_format(
+            error.as_ref(),
+            crypthix_types::format_error::FormatError::Limit
+        ),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn a_node_of_another_epoch_is_never_kept_and_its_tree_is_rebuilt_whole() {
     let fixture: Fixture<Item> =

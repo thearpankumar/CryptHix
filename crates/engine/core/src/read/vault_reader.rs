@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DekId, Epoch, ObjectId};
+use crypthix_types::id::{DekId, ObjectId};
 
 use crate::blob::{MetaKind, SplitKey};
-use crate::error::{ReadError, WriteError};
+use crate::error::ReadError;
 use crate::index::{FileEntry, IndexChanges, IndexEntry, IndexRoot};
 use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
@@ -17,38 +17,7 @@ use crate::table::{
     LocationEntry, PackCache, PackReader, PackTable,
 };
 use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
-
-/// Whether an edit may keep nodes of the base root's own trees.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Reuse {
-    /// Keep a node of the base tree that names this (the active) epoch.
-    Nodes(Epoch),
-    /// Keep nothing: rebuild each tree whole and store every node again (FS-91: while the root
-    /// names garbage-collection candidates, a kept node could lie in a pack that is one).
-    Nothing,
-}
-
-impl Reuse {
-    /// Edits or rebuilds `old`.
-    fn apply<E, R, S, P>(
-        self,
-        old: &mut TreeReader<'_, E, R, S>,
-        changes: BTreeMap<Vec<u8>, Option<E>>,
-        place: P,
-        split: &SplitKey,
-    ) -> Result<TreeRoot<R>, RebuildError>
-    where
-        E: crate::tree::TreeEntry + Clone,
-        R: crate::tree::TreeRef,
-        S: crate::tree::NodeSource<R>,
-        P: NodePlacer<Ref = R>,
-    {
-        match self {
-            Reuse::Nodes(active) => crate::tree::edit(old, changes, place, split, active),
-            Reuse::Nothing => crate::tree::rebuild(old, changes, place, split),
-        }
-    }
-}
+use crate::write::Reuse;
 
 /// Reads from the trees of one root: the path index, the key table, the location tree and the
 /// pack table, through a backend that is not trusted. Every node, pack and shard is checked as
@@ -270,7 +239,7 @@ impl<'a> VaultReader<'a> {
         reuse: Reuse,
     ) -> Result<IndexRoot, RebuildError>
     where
-        P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
+        P: NodePlacer<Ref = BlobRef>,
     {
         let mut locations = self.location_tree()?;
         let source =
@@ -294,7 +263,7 @@ impl<'a> VaultReader<'a> {
         reuse: Reuse,
     ) -> Result<TreeRoot<BlobRef>, RebuildError>
     where
-        P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
+        P: NodePlacer<Ref = BlobRef>,
     {
         let mut locations = self.location_tree()?;
         let source = IndirectSource::new(

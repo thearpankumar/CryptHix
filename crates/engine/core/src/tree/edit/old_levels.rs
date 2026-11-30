@@ -8,10 +8,15 @@ use crate::error::ReadError;
 use crate::tree::node::{Body, Child, Node};
 use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 
-/// Most nodes kept between two reads of the same node. An edit reads the nodes of its paths and
-/// a few neighbours, so this is far above what a small edit needs, and it bounds the memory of a
-/// large one: a node dropped from the cache is read again.
-const CACHE_NODES: usize = 96;
+/// Most bytes of decoded nodes kept between two reads of the same node, counted as the bytes of
+/// each node's CBOR (a node is at most 2 MiB, FS-95): 8 MiB holds the paths and neighbours of a
+/// small edit many times over, and it bounds the memory of a large one, since a node dropped from
+/// the cache is read again. A node larger than the bound is read and not kept. Part 7e's cache
+/// of verified nodes replaces this one.
+const CACHE_BYTES: usize = 8 << 20;
+
+/// A node's record and the node itself.
+type Parent<E, R> = (Rec<R>, Rc<Node<E, R>>);
 
 type Cache<E, R> = HashMap<(u8, Vec<u8>), Rc<Node<E, R>>>;
 
@@ -31,6 +36,8 @@ pub(super) struct OldLevels<'r, 'k, E, R, S> {
     root: TreeRoot<R>,
     cache: Cache<E, R>,
     order: VecDeque<(u8, Vec<u8>)>,
+    /// The bytes of the nodes in the cache.
+    cached_bytes: usize,
     root_rec: Option<Rec<R>>,
     /// Nodes read from the source (a node read again after leaving the cache counts again).
     pub(super) reads: usize,
@@ -43,6 +50,7 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
             root,
             cache: HashMap::new(),
             order: VecDeque::new(),
+            cached_bytes: 0,
             root_rec: None,
             reads: 0,
         }
@@ -70,13 +78,21 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
             rec.count,
         )?);
         self.reads += 1;
-        if self.cache.len() >= CACHE_NODES
+        if node.plain_len > CACHE_BYTES {
+            return Ok(node);
+        }
+        while self.cached_bytes + node.plain_len > CACHE_BYTES
             && let Some(oldest) = self.order.pop_front()
         {
-            self.cache.remove(&oldest);
+            if let Some(gone) = self.cache.remove(&oldest) {
+                self.cached_bytes -= gone.plain_len;
+            }
         }
         self.order.push_back(key.clone());
-        self.cache.insert(key, Rc::clone(&node));
+        self.cached_bytes += node.plain_len;
+        if let Some(replaced) = self.cache.insert(key, Rc::clone(&node)) {
+            self.cached_bytes -= replaced.plain_len;
+        }
         Ok(node)
     }
 
@@ -127,10 +143,13 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
         if level >= self.root.level {
             return Ok(None);
         }
-        let (parent, children) = self.parent_of(level, rec)?;
-        let index = position(&children, rec);
+        let (parent, node) = self.parent_of(level, rec)?;
+        let Body::Inner(children) = &node.body else {
+            return Err(crypthix_types::format_error::FormatError::Merkle.into());
+        };
+        let index = position(children, rec);
         if index + 1 < children.len() {
-            return Ok(Some(child_rec(&children, index + 1, parent.hi.as_deref())));
+            return Ok(Some(child_rec(children, index + 1, parent.hi.as_deref())));
         }
         let Some(uncle) = self.next(level + 1, &parent)? else {
             return Ok(None);
@@ -147,10 +166,13 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
         if level >= self.root.level {
             return Ok(None);
         }
-        let (parent, children) = self.parent_of(level, rec)?;
-        let index = position(&children, rec);
+        let (parent, node) = self.parent_of(level, rec)?;
+        let Body::Inner(children) = &node.body else {
+            return Err(crypthix_types::format_error::FormatError::Merkle.into());
+        };
+        let index = position(children, rec);
         if index > 0 {
-            return Ok(Some(child_rec(&children, index - 1, Some(&rec.first_key))));
+            return Ok(Some(child_rec(children, index - 1, Some(&rec.first_key))));
         }
         let Some(uncle) = self.prev(level + 1, &parent)? else {
             return Ok(None);
@@ -166,14 +188,11 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
         )))
     }
 
-    /// The node at `level + 1` that lists `rec`, and its children.
-    fn parent_of(&mut self, level: u8, rec: &Rec<R>) -> Result<(Rec<R>, Vec<Child<R>>), ReadError> {
+    /// The node at `level + 1` that lists `rec`, and the node itself (shared, not copied).
+    fn parent_of(&mut self, level: u8, rec: &Rec<R>) -> Result<Parent<E, R>, ReadError> {
         let parent = self.descend(level + 1, &rec.first_key)?;
         let node = self.node(level + 1, &parent)?;
-        let Body::Inner(children) = &node.body else {
-            return Err(crypthix_types::format_error::FormatError::Merkle.into());
-        };
-        Ok((parent, children.clone()))
+        Ok((parent, node))
     }
 }
 
