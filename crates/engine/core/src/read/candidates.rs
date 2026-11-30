@@ -19,6 +19,12 @@ pub struct CandidateSet {
 }
 
 impl CandidateSet {
+    /// Lists `shard`, for the tests of the reuse rule.
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, shard: ShardId) {
+        self.shards.insert(shard);
+    }
+
     /// Whether `shard` is a candidate.
     #[must_use]
     pub fn contains(&self, shard: &ShardId) -> bool {

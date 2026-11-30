@@ -379,3 +379,28 @@ pub struct TreeCounts {
     /// Entries of the location tree.
     pub location: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use crypthix_types::id::ShardId;
+
+    use super::located_has_candidate;
+    use crate::read::CandidateSet;
+    use crate::table::test_support::located;
+
+    /// The nodes of the location tree and the pack table are told by the record their reference
+    /// carries, so the packs of the pack table's own nodes, which the table does not list, are
+    /// covered too.
+    #[test]
+    fn a_located_reference_is_a_candidate_when_a_shard_of_its_record_is_listed() {
+        let node = located(4);
+        let shard = node.record.shard_ids[0];
+        let mut set = CandidateSet::default();
+        assert!(!located_has_candidate(&node, &set));
+        set.insert_for_test(ShardId::try_from_bytes([9; 32]).expect("non-zero"));
+        assert!(!located_has_candidate(&node, &set));
+        set.insert_for_test(shard);
+        assert!(located_has_candidate(&node, &set));
+        assert!(!located_has_candidate(&located(5), &set));
+    }
+}

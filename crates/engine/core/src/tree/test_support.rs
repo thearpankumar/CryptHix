@@ -76,7 +76,7 @@ pub(crate) fn node_key() -> MetaKey {
 }
 
 /// Sealed nodes by blob ID, and how many were fetched.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Store {
     blobs: RefCell<HashMap<BlobId, Vec<u8>>>,
     pub(crate) fetches: Cell<usize>,

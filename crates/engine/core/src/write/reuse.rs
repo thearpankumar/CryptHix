@@ -137,3 +137,36 @@ impl Gate {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crypthix_types::id::ShardId;
+
+    use super::record_has_candidate;
+    use crate::read::CandidateSet;
+    use crate::table::test_support::record;
+
+    #[test]
+    fn one_candidate_shard_of_several_makes_the_pack_unusable() {
+        let mut two = record(1, 1);
+        two.k = 1;
+        two.m = 1;
+        two.shard_ids = vec![
+            ShardId::try_from_bytes([1; 32]).expect("non-zero"),
+            ShardId::try_from_bytes([2; 32]).expect("non-zero"),
+        ];
+        let listed = |shards: &[ShardId]| {
+            let mut set = CandidateSet::default();
+            for shard in shards {
+                set.insert_for_test(*shard);
+            }
+            set
+        };
+        assert!(record_has_candidate(&listed(&two.shard_ids[..1]), &two));
+        assert!(record_has_candidate(&listed(&two.shard_ids[1..]), &two));
+        assert!(record_has_candidate(&listed(&two.shard_ids), &two));
+        assert!(!record_has_candidate(&listed(&[]), &two));
+        let other = ShardId::try_from_bytes([3; 32]).expect("non-zero");
+        assert!(!record_has_candidate(&listed(&[other]), &two));
+    }
+}

@@ -339,6 +339,15 @@ fn content_of(root: &OpenedRoot) -> RootContent {
 
 /// `mark` chooses, from A's data and meta shards, the ones M lists (and others it makes up).
 fn hostile(mark: impl FnOnce(&Shards) -> Vec<crypthix_types::id::ShardId>) -> Hostile {
+    hostile_with(false, mark)
+}
+
+/// `again`: a second plain commit A2 (a few new files) follows A, so that the nodes of the path it
+/// rewrites lie in a pack of their own and the rest in A's; the list names A's pack.
+fn hostile_with(
+    again: bool,
+    mark: impl FnOnce(&Shards) -> Vec<crypthix_types::id::ShardId>,
+) -> Hostile {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();
@@ -362,6 +371,19 @@ fn hostile(mark: impl FnOnce(&Shards) -> Vec<crypthix_types::id::ShardId>) -> Ho
             &LastAccepted::Nothing,
         );
         let records = vault.pack_records(&backend, &a);
+        let a = if again {
+            let more: Vec<Change<'static>> = (0..3)
+                .map(|n| put_owned(&format!("d3/g{n}"), ObjectClass::Ordinary, vec![7; 50]))
+                .collect();
+            let file = committed(
+                vault
+                    .commit_to(&backend, Base::After(&a), more)
+                    .expect("commits"),
+            );
+            vault.open_root(&file, &LastAccepted::Root(a.accepted()))
+        } else {
+            a
+        };
         let first = |kind| {
             records
                 .iter()
@@ -625,4 +647,155 @@ fn a_list_that_cannot_be_read_or_is_too_long_is_an_exact_error_and_no_shard_is_w
         result.map(|_| ())
     );
     assert!(untouched, "no shard was written");
+}
+
+/// Where a node of a tree lies: whether its pack has a shard in `candidates`.
+fn node_is_in(
+    world: &Hostile,
+    store: &MemoryBackend,
+    root: &OpenedRoot,
+    kind: MetaKind,
+    id: &BlobId,
+    candidates: &[crypthix_types::id::ShardId],
+) -> bool {
+    let reader = VaultReader::open(
+        store,
+        &world.vault.ring,
+        TreeRoots::from(root),
+        ReadMode::Uncached,
+        None,
+    )
+    .expect("opens");
+    let key = crate::pack::LocKey::meta(kind.code(), id).expect("a key");
+    let pack_id = reader
+        .location_tree()
+        .expect("opens")
+        .pack_of(&key)
+        .expect("located");
+    let record = reader.pack_table().record(&pack_id).expect("listed");
+    record
+        .shard_ids
+        .iter()
+        .any(|shard| candidates.contains(shard))
+}
+
+#[test]
+fn a_node_below_the_root_in_a_candidate_pack_is_not_kept_though_the_root_is_in_another() {
+    // A2 rewrote the path to a few new files into a pack of its own, so the root of H's index
+    // is there and most leaves are in A's pack, which is the candidate.
+    let mut named = Vec::new();
+    let world = hostile_with(true, |shards| {
+        named = vec![shards.meta];
+        named.clone()
+    });
+    let old = nodes_in(&world, &world.h, &world.backend);
+    let in_candidate = |id: &BlobId| {
+        node_is_in(
+            &world,
+            &world.backend,
+            &world.h,
+            MetaKind::Index,
+            id,
+            &named,
+        )
+    };
+    let root_id = world.h.index().reference.blob_id;
+    assert!(
+        !in_candidate(&root_id),
+        "the root is not in the candidate pack"
+    );
+    let below: Vec<&BlobId> = old[0].iter().filter(|id| in_candidate(id)).collect();
+    assert!(
+        !below.is_empty(),
+        "some index node is in the candidate pack"
+    );
+    let new = commit_on_h(&world);
+    let now = nodes_in(&world, &new.0, &new.1);
+    for id in &below {
+        assert!(
+            !now[0].contains(id),
+            "a node of the candidate pack was kept"
+        );
+    }
+}
+
+#[test]
+fn the_old_root_of_a_tree_the_commit_does_not_change_is_not_kept_in_a_candidate_pack() {
+    // A directory is made: the index changes, the key table does not, so the key table's old
+    // root would be kept as it is, and it lies in A's pack, the candidate.
+    let world = hostile(|shards| vec![shards.meta]);
+    NodeLimits::writing_with(SMALL, || {
+        let scratch = MemoryBackend::from_files(world.backend.files());
+        let file = committed(
+            world
+                .vault
+                .commit_to(
+                    &scratch,
+                    Base::After(&world.h),
+                    vec![Change::MakeDirectory(path("zz"))],
+                )
+                .expect("commits"),
+        );
+        let now = world
+            .vault
+            .open_root(&file, &LastAccepted::Root(world.h.accepted()));
+        assert_ne!(
+            now.key_table(),
+            world.h.key_table(),
+            "the key table is written again"
+        );
+    });
+}
+
+#[test]
+fn a_list_over_the_bound_is_limit_before_any_node_is_read() {
+    // The tree the root names does not exist: only a check of the count before the read gives
+    // `Limit`; a read first would give `MissingKey`.
+    let (vault, backend, root) = marked(3);
+    let mut lying = root.gc_candidates().expect("names a tree").clone();
+    lying.reference.blob_id = BlobId::try_from_bytes([77; 32]).expect("non-zero");
+    lying.count = 10;
+    let reader = reader(&vault, &backend, &root);
+    assert_eq!(
+        format_of(reader.candidates(Some(&lying), 5)),
+        FormatError::Limit
+    );
+    assert_eq!(
+        format_of(reader.candidates(Some(&lying), 10)),
+        FormatError::MissingKey
+    );
+}
+
+#[test]
+fn a_commit_that_changes_the_list_keeps_the_safe_rule_and_reuses_nothing() {
+    // The new root names another list than the base root: it is not read here, so nothing is
+    // reused: no node of any tree is kept.
+    let world = hostile(|shards| vec![shards.data]);
+    let scratch = MemoryBackend::from_files(world.backend.files());
+    let other = {
+        let mut other = world.h.gc_candidates().expect("names a tree").clone();
+        other.count += 1;
+        other
+    };
+    let file = committed(NodeLimits::writing_with(SMALL, || {
+        world
+            .vault
+            .commit_with(
+                &scratch,
+                Base::After(&world.h),
+                vec![put_owned("zz/new", ObjectClass::Ordinary, b"new".to_vec())],
+                |extras| extras.gc_candidates = Some(other),
+            )
+            .expect("commits")
+    }));
+    let now = world
+        .vault
+        .open_root(&file, &LastAccepted::Root(world.h.accepted()));
+    for tree in 0..4 {
+        assert_eq!(
+            kept(&world, tree, &(now.clone(), scratch.clone())),
+            0,
+            "tree {tree}"
+        );
+    }
 }

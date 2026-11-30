@@ -115,6 +115,7 @@ impl Lcg {
 }
 
 /// A tree and the model it must equal.
+#[derive(Clone)]
 struct Fixture<E: Entry> {
     store: Store,
     model: BTreeMap<u32, E>,
@@ -263,15 +264,21 @@ fn edits_equal_a_build_in_a_deep_tree() {
 #[test]
 fn edits_equal_a_build_when_sizes_force_the_cuts() {
     // Entries of 25 to 120 bytes in nodes of 300: size cuts fall between natural ones.
-    for (shift, min_items) in [(3, 3), (0, 2)] {
-        let limits = NodeLimits {
-            fanout: 40,
-            max_bytes: 300,
-            min_items,
-            target_shift: shift,
-        };
-        for seed in 0..5 {
-            run::<Fat>(limits, split(), seed, 80, 260, 25);
+    // Candidates that a minimum of items suppresses, then a forced cut by size: the pairs of
+    // (candidate rate, minimum) and node sizes below make that happen in some node of every
+    // run, which `(3, 3)` and `(0, 2)` alone rarely did (the minimum was too small for a
+    // suppressed candidate to end a node that a size cut then closes).
+    for (shift, min_items) in [(3, 3), (0, 2), (1, 3), (1, 4), (2, 6), (3, 8), (0, 16)] {
+        for max_bytes in [300, 500] {
+            let limits = NodeLimits {
+                fanout: 40,
+                max_bytes,
+                min_items,
+                target_shift: shift,
+            };
+            for seed in 0..5 {
+                run::<Fat>(limits, split(), seed, 80, 260, 25);
+            }
         }
     }
     run::<Fat>(
@@ -1080,4 +1087,53 @@ fn a_kept_node_with_one_child_gives_the_root_to_the_node_below_it() {
         checked += 1;
     }
     assert!(checked > 0, "a tree with a node of one child was found");
+}
+
+/// A node can end in a candidate that the minimum of items suppressed and then in a forced cut by
+/// size, which depends on the size of the next item: an edit that shrinks or removes the first
+/// item after that cut must start its region earlier, at a node whose end the node alone does not
+/// prove natural (`ends_naturally`: the gap before the last candidate and the short node with no
+/// other candidate). Every one of the 60 entries of a tree of mixed sizes is removed and
+/// changed to the smallest size in turn, under seven candidate rates and minimums; each edit must equal a build from nothing. A random batch of changes (the test above)
+/// rarely changes exactly that item alone, which is why it missed both safeguards.
+#[test]
+fn the_first_item_after_a_forced_cut_that_shrinks_or_goes_is_edited_like_a_build() {
+    for (shift, min_items) in [
+        (0u32, 2usize),
+        (0, 16),
+        (1, 3),
+        (1, 4),
+        (2, 6),
+        (3, 3),
+        (3, 8),
+    ] {
+        for max_bytes in [300usize] {
+            let limits = NodeLimits {
+                fanout: 40,
+                max_bytes,
+                min_items,
+                target_shift: shift,
+            };
+            for pattern in 0..3u32 {
+                let sizes: BTreeMap<u32, Option<u8>> = (0..60u32)
+                    .map(|k| {
+                        let size = (k * 37 + pattern * 11) % 90;
+                        (k * 2, Some(u8::try_from(size).expect("below 90")))
+                    })
+                    .collect();
+                // The tree is built once for each set of sizes and copied for each edit.
+                let mut tree: Fixture<Fat> = Fixture::new(limits, split(), std::iter::empty());
+                tree.apply(&sizes, "the tree");
+                for key in 0..60u32 {
+                    for change in [None, Some(0u8)] {
+                        let mut fixture = tree.clone();
+                        let what = format!(
+                            "rate {shift} minimum {min_items} bytes {max_bytes} pattern {pattern} key {key} {change:?}"
+                        );
+                        fixture.apply(&BTreeMap::from([(key * 2, change)]), &what);
+                    }
+                }
+            }
+        }
+    }
 }
