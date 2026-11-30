@@ -1137,3 +1137,74 @@ fn the_first_item_after_a_forced_cut_that_shrinks_or_goes_is_edited_like_a_build
         }
     }
 }
+
+/// An entry of a key whose length depends on the key (4 to 43 bytes), so the children of the
+/// inner levels, which carry the first key of the node below, have sizes that change when an edit
+/// changes which entry starts a node.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Long(Fat);
+
+impl TreeEntry for Long {
+    const KIND: crate::blob::MetaKind = Fat::KIND;
+
+    fn key(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.0.key()
+    }
+
+    fn write(
+        &self,
+        encoder: &mut crypthix_types::cbor::Encoder,
+    ) -> Result<(), crypthix_types::format_error::FormatError> {
+        self.0.write(encoder)
+    }
+
+    fn read(
+        item: crypthix_types::cbor::Decoder<'_>,
+    ) -> Result<Self, crypthix_types::format_error::FormatError> {
+        Fat::read(item).map(Self)
+    }
+}
+
+impl Entry for Long {
+    fn make(key: u32, variant: u8) -> Self {
+        let key_len = 4 + usize::try_from(key.wrapping_mul(2_654_435_761) >> 27).expect("below 32");
+        Self(Fat::new(key, key_len, 10 + usize::from(variant % 20)))
+    }
+}
+
+/// The inner levels cut by size too: a child's size depends on its first key, so removing or
+/// inserting the entry that starts a node changes the size of the first item after a forced cut
+/// of the level above, which follows a candidate the minimum suppressed. As at the leaves, an
+/// edit must start before the node that ends there (`ends_naturally`) and equal a build.
+#[test]
+fn an_edit_that_changes_the_first_key_of_a_node_is_edited_like_a_build_in_the_inner_levels() {
+    // Rates, minimums and node sizes found by a sweep of the sizes: the first three catch a
+    // missing check of the gap before the last candidate, the last two (rate 1/16, minimum 16,
+    // where the one candidate of a short node is its last item) a short node taken for one that
+    // ends naturally.
+    for (shift, min_items, max_bytes) in [
+        (0u32, 2usize, 420usize),
+        (1, 4, 420),
+        (2, 6, 420),
+        (1, 8, 560),
+        (4, 16, 590),
+        (4, 16, 610),
+    ] {
+        let limits = NodeLimits {
+            fanout: 40,
+            max_bytes,
+            min_items,
+            target_shift: shift,
+        };
+        let tree: Fixture<Long> = Fixture::new(limits, split(), (0..110).map(|k| k * 3));
+        assert!(tree.root.level >= 2, "the tree has inner levels to cut");
+        for key in 0..110u32 {
+            let mut removed = tree.clone();
+            let what = format!("rate {shift} minimum {min_items} removed {key}");
+            removed.apply(&BTreeMap::from([(key * 3, None)]), &what);
+            let mut inserted = tree.clone();
+            let what = format!("rate {shift} minimum {min_items} inserted {key}");
+            inserted.apply(&BTreeMap::from([(key * 3 + 1, Some(1))]), &what);
+        }
+    }
+}
