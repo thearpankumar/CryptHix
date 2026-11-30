@@ -158,6 +158,55 @@ impl TestVault {
         self.commit_with(backend, base, changes, |_| {})
     }
 
+    /// Like [`commit_to`](Self::commit_to), and the root names a candidate tree of `entries`.
+    pub(crate) fn commit_marked(
+        &self,
+        backend: &dyn Backend,
+        base: Base<'_>,
+        changes: Vec<Change<'_>>,
+        entries: &[crypthix_core::table::CandidateEntry],
+    ) -> Result<CommitOutcome, WriteError> {
+        self.commit_marked_with(backend, base, changes, entries, |_| {})
+    }
+
+    /// [`commit_marked`](Self::commit_marked) with the root's extras edited first.
+    pub(crate) fn commit_marked_with(
+        &self,
+        backend: &dyn Backend,
+        base: Base<'_>,
+        changes: Vec<Change<'_>>,
+        entries: &[crypthix_core::table::CandidateEntry],
+        edit: impl FnOnce(&mut RootExtras),
+    ) -> Result<CommitOutcome, WriteError> {
+        let (config, set, active) = (
+            VerifiedConfig::from_verified(self.config),
+            VerifiedDeviceSet::from_verified(self.set.clone()),
+            ActiveEpoch::from_verified(self.epoch, hash(12), &self.kek),
+        );
+        let mut extras = match base {
+            Base::After(root) => RootExtras::of(root),
+            Base::Empty => Self::extras(),
+        };
+        edit(&mut extras);
+        let params = CommitParams {
+            inputs: RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &self.certificates,
+                active_epoch: &active,
+            },
+            signer: &self.signer,
+            device_id: self.device_id,
+            other_signers: &[],
+            extras,
+            min_format_version: 0,
+            features: Features::EMPTY,
+            now: 1_700_000_000,
+        };
+        Writer::new(backend, &self.ring, &self.gear, self.limits)
+            .commit_with_candidates(base, changes, &params, entries)
+    }
+
     /// Like [`commit_to`](Self::commit_to), with the root's extras edited first.
     pub(crate) fn commit_with(
         &self,

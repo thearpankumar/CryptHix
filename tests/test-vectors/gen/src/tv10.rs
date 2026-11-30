@@ -332,6 +332,17 @@ fn structure_tests() -> Vec<TestCase> {
         map(&with(&location_fields(), -1, bstr(&data_key))),
         "Ok",
     ));
+    tests.push(parse(
+        "location-entry",
+        "a meta key of kind 8, a garbage-collection candidate node, is located (v0.25)",
+        "LocKeyShape",
+        map(&with(
+            &location_fields(),
+            -1,
+            bstr(&[&[8u8][..], &[7; 32]].concat()),
+        )),
+        "Ok",
+    ));
     for (comment, key, expect) in [
         ("a 32-byte key", [&[2u8][..], &[7; 31]].concat(), "Schema"),
         ("a 34-byte key", [&[2u8][..], &[7; 33]].concat(), "Schema"),
@@ -346,8 +357,13 @@ fn structure_tests() -> Vec<TestCase> {
             "Schema",
         ),
         (
-            "a meta key of kind 8, which is not located",
-            [&[8u8][..], &[7; 32]].concat(),
+            "a meta key of kind 9",
+            [&[9u8][..], &[7; 32]].concat(),
+            "Schema",
+        ),
+        (
+            "a 49-byte key that starts with 8",
+            [&[8u8][..], &[7; 48]].concat(),
             "Schema",
         ),
         (

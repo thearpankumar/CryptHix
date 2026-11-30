@@ -1134,6 +1134,24 @@ fn open_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         ),
         (
             2,
+            "a location key of 33 bytes that starts with 0x09",
+            "Schema",
+            [&[9u8][..], id_a, id_a].concat(),
+        ),
+        (
+            1,
+            "a location key of 33 bytes that starts with 0x08 in a data pack",
+            "Schema",
+            [&[8u8][..], id_a, id_a].concat(),
+        ),
+        (
+            2,
+            "a location key of 49 bytes that starts with 0x08 in a meta pack",
+            "Schema",
+            [&[8u8][..], id_a, id_b].concat(),
+        ),
+        (
+            2,
             "a meta key whose blob ID is zero",
             "ZeroValue",
             [&[2u8][..], &[0; 32]].concat(),
@@ -1159,6 +1177,13 @@ fn open_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     };
     tests.push(Open::new(r, 2, &[edge(2, 0), edge(6, 1)], rand()).case(
         "meta keys of kind 0x02 and 0x06, the edges of the range",
+        "LocKeyShape",
+        "Ok",
+    ));
+    // Kind 0x08, a garbage-collection candidate node, is a meta kind since v0.25, and 0x07
+    // beside it is not.
+    tests.push(Open::new(r, 2, &[edge(6, 0), edge(8, 1)], rand()).case(
+        "a meta key of kind 0x08, a candidate node, in a meta pack",
         "LocKeyShape",
         "Ok",
     ));

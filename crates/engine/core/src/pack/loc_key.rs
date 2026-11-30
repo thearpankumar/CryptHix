@@ -4,9 +4,14 @@ use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, ObjectId};
 
 /// `0x01 ‖ object_id ‖ blob_id` (49 bytes) for a data blob, `kind ‖ blob_id` (33 bytes) for a
-/// meta blob of kind 0x02 to 0x06.
+/// meta blob of kind 0x02 to 0x06 or 0x08 (a garbage-collection candidate node, v0.25).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct LocKey(Vec<u8>);
+
+/// The kinds a 33-byte location key may name: 0x02 to 0x06 and 0x08 (v0.25).
+const fn is_meta_kind(kind: u8) -> bool {
+    matches!(kind, 0x02..=0x06 | 0x08)
+}
 
 impl LocKey {
     /// The key of a data blob.
@@ -19,13 +24,15 @@ impl LocKey {
         Self(bytes)
     }
 
-    /// The key of a meta blob of `kind`, 0x02 (manifest) to 0x06 (pack-table node).
+    /// The key of a meta blob of `kind`: 0x02 (manifest) to 0x06 (pack-table node), or 0x08 (a
+    /// garbage-collection candidate node). Never 0x07 (the reserved snapshot node) or an
+    /// unknown kind.
     ///
     /// # Errors
     ///
     /// [`FormatError::Schema`] for any other kind byte.
     pub fn meta(kind: u8, blob_id: &BlobId) -> Result<Self, FormatError> {
-        if !(0x02..=0x06).contains(&kind) {
+        if !is_meta_kind(kind) {
             return Err(FormatError::Schema);
         }
         let mut bytes = Vec::with_capacity(33);
@@ -44,7 +51,7 @@ impl LocKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
         let valid = match (bytes.len(), bytes.first()) {
             (49, Some(0x01)) => true,
-            (33, Some(kind)) => (0x02..=0x06).contains(kind),
+            (33, Some(kind)) => is_meta_kind(*kind),
             _ => false,
         };
         if !valid {
@@ -96,8 +103,30 @@ mod tests {
     }
 
     #[test]
+    fn a_gc_candidate_node_has_a_meta_key_and_the_reserved_and_unknown_kinds_do_not() {
+        let key = LocKey::meta(0x08, &blob_id()).expect("kind 0x08");
+        let mut expected = vec![8u8];
+        expected.extend_from_slice(&[7; 32]);
+        assert_eq!(key.as_bytes(), expected.as_slice());
+        assert_eq!(LocKey::from_bytes(&expected), Ok(key));
+        // 0x07 (snapshot node, reserved) and every byte above 0x08 stay refused.
+        for kind in 0x07..=0xffu8 {
+            let accepted = kind == 0x08;
+            assert_eq!(
+                LocKey::meta(kind, &blob_id()).is_ok(),
+                accepted,
+                "{kind:#x}"
+            );
+            let bytes = [&[kind][..], &[7; 32]].concat();
+            assert_eq!(LocKey::from_bytes(&bytes).is_ok(), accepted, "{kind:#x}");
+        }
+        // 0x08 has the 33-byte shape only; with an object ID it is not a key.
+        assert_eq!(LocKey::from_bytes(&[8; 49]), Err(FormatError::Schema));
+    }
+
+    #[test]
     fn other_kinds_and_shapes_are_schema_errors() {
-        for kind in [0x00, 0x01, 0x07, 0x08, 0xff] {
+        for kind in [0x00, 0x01, 0x07, 0x09, 0xff] {
             assert_eq!(LocKey::meta(kind, &blob_id()), Err(FormatError::Schema));
         }
         assert_eq!(LocKey::from_bytes(&[1; 33]), Err(FormatError::Schema));

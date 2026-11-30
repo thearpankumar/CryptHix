@@ -25,6 +25,7 @@ pub struct EpochKeys {
     key_table: MetaKey,
     location: MetaKey,
     pack_table: MetaKey,
+    gc_candidate: MetaKey,
     dek_wrap: SealKey,
     pack_key_wrap: SealKey,
 }
@@ -51,6 +52,7 @@ impl EpochKeys {
             key_table: meta(MetaKind::KeyTable)?,
             location: meta(MetaKind::Location)?,
             pack_table: meta(MetaKind::PackTable)?,
+            gc_candidate: meta(MetaKind::GcCandidate)?,
             dek_wrap: kdf::kdf(kek, None, SealKeyLabel::DekWrap, &context)?,
             pack_key_wrap: kdf::kdf(kek, None, SealKeyLabel::PackKeyWrap, &context)?,
         })
@@ -68,11 +70,12 @@ impl EpochKeys {
         self.epoch
     }
 
-    /// The key that seals nodes of `kind`: the index, key table, location tree or pack table.
+    /// The key that seals nodes of `kind`: the index, key table, location tree, pack table or
+    /// GC-candidate tree (whose seal key is the location tree's, 10.4).
     ///
     /// # Errors
     ///
-    /// [`FormatError::MissingKey`] for any other kind (a GC-candidate node has no key here yet),
+    /// [`FormatError::MissingKey`] for any other kind (a snapshot node, a manifest and anything unknown have no key here),
     /// never a stand-in key (FS-30).
     pub fn meta_key(&self, kind: MetaKind) -> Result<&MetaKey, FormatError> {
         match kind {
@@ -80,7 +83,7 @@ impl EpochKeys {
             MetaKind::KeyTable => Ok(&self.key_table),
             MetaKind::Location => Ok(&self.location),
             MetaKind::PackTable => Ok(&self.pack_table),
-            _ => Err(FormatError::MissingKey),
+            MetaKind::GcCandidate => Ok(&self.gc_candidate),
         }
     }
 
@@ -296,6 +299,7 @@ pub(crate) mod tests {
             MetaKind::KeyTable,
             MetaKind::Location,
             MetaKind::PackTable,
+            MetaKind::GcCandidate,
         ] {
             let derived = MetaKey::derive(&kek(5), MetaContext::new(vault(), kind, epoch(2)))
                 .expect("derives");
@@ -303,10 +307,18 @@ pub(crate) mod tests {
             assert_eq!(got.context(), derived.context());
             assert_eq!(got.seal_key().to_bytes(), derived.seal_key().to_bytes());
         }
+        // 10.4: kind 0x08 is sealed under K_loc_e, the location tree's key; what keeps a
+        // candidate node from a location node is the kind byte of the AAD (and the split key,
+        // which is of the kind).
+        let location = keys.meta_key(MetaKind::Location).expect("held");
+        let candidate = keys.meta_key(MetaKind::GcCandidate).expect("held");
         assert_eq!(
-            keys.meta_key(MetaKind::GcCandidate).map(|_| ()),
-            Err(FormatError::MissingKey)
+            candidate.seal_key().to_bytes(),
+            location.seal_key().to_bytes()
         );
+        assert_eq!(candidate.context().kind(), MetaKind::GcCandidate);
+        assert_eq!(candidate.split_key().kind(), MetaKind::GcCandidate);
+        assert_ne!(candidate.split_key().kind(), location.split_key().kind());
     }
 
     #[test]

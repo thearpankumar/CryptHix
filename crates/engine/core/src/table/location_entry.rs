@@ -126,11 +126,17 @@ mod tests {
         assert_eq!(decode(&without(&entries(), -1)), schema);
         assert_eq!(decode(&without(&entries(), -2)), schema);
         assert_eq!(decode(&with(&entries(), -1, bstr(&[2; 32]))), schema);
-        assert_eq!(
-            decode(&with(&entries(), -1, bstr(&[8; 33]))),
-            schema,
-            "kind 8 is not located"
+        assert!(
+            decode(&with(&entries(), -1, bstr(&[8; 33]))).is_ok(),
+            "kind 8, a candidate node, is located since v0.25"
         );
+        for kind in [0x07u8, 0x09, 0x00, 0x01] {
+            assert_eq!(
+                decode(&with(&entries(), -1, bstr(&[kind; 33]))),
+                schema,
+                "kind {kind:#x} is not located"
+            );
+        }
         assert_eq!(decode(&with(&entries(), -1, uint(1))), schema);
         assert_eq!(decode(&with(&entries(), -2, bstr(&[5; 17]))), schema);
         assert_eq!(

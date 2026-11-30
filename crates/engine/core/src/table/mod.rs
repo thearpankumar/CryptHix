@@ -10,6 +10,7 @@
 
 mod backend_shards;
 pub(crate) mod blob_ref;
+mod candidate_entry;
 mod dek;
 mod epoch_keys;
 mod indirect_source;
@@ -28,6 +29,7 @@ pub(crate) mod test_support;
 
 pub use backend_shards::BackendShards;
 pub use blob_ref::BlobRef;
+pub use candidate_entry::CandidateEntry;
 pub use dek::Dek;
 #[cfg(test)]
 pub(crate) use epoch_keys::tests as epoch_keys_tests;

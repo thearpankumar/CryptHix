@@ -240,6 +240,39 @@ impl<'a> Writer<'a> {
         changes: impl IntoIterator<Item = Change<'c>>,
         params: &CommitParams<'_>,
     ) -> Result<CommitOutcome, WriteError> {
+        self.commit_inner(base, changes, params, None)
+    }
+
+    /// [`commit`](Self::commit) that also writes a tree of `candidates` (kind 0x08 nodes, FS-95)
+    /// and names it in the root, in place of the caller's `extras.gc_candidates`: the way a test
+    /// or a generator makes a root that lists garbage-collection candidates. Which shards to mark
+    /// and when to sweep them is the local storage item's; nothing here decides that. An empty
+    /// list names no tree.
+    ///
+    /// # Errors
+    ///
+    /// As [`commit`](Self::commit).
+    pub fn commit_with_candidates<'c>(
+        &self,
+        base: Base<'_>,
+        changes: impl IntoIterator<Item = Change<'c>>,
+        params: &CommitParams<'_>,
+        candidates: &[crate::table::CandidateEntry],
+    ) -> Result<CommitOutcome, WriteError> {
+        self.commit_inner(base, changes, params, Some(candidates))
+    }
+
+    fn commit_inner<'c>(
+        &self,
+        base: Base<'_>,
+        changes: impl IntoIterator<Item = Change<'c>>,
+        params: &CommitParams<'_>,
+        #[cfg_attr(
+            not(test),
+            allow(unused_variables, reason = "only a test writes candidates")
+        )]
+        candidates: Option<&[crate::table::CandidateEntry]>,
+    ) -> Result<CommitOutcome, WriteError> {
         if !self.limits.is_valid() {
             return Err(FormatError::Limit.into());
         }
@@ -329,6 +362,7 @@ impl<'a> Writer<'a> {
         // What the key table is asked to hold, kept as it goes in for the final check.
         let key_changes = state.key_entries.clone();
         let key_root = self.write_key_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
+        let candidate_root = self.candidate_root(&ctx, &mut state, candidates, params, epoch)?;
         // 3. the location tree, whose nodes join the pack being filled and which writes it, and
         // the pack table, which needs every pack written so far.
         state.out.forget_abandoned_locations()?;
@@ -353,7 +387,7 @@ impl<'a> Writer<'a> {
         );
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
         // 5. seal and sign the root, and only then put it.
-        self.seal_and_put(base, roots, params)
+        self.seal_and_put(base, roots, params, candidate_root)
     }
 
     fn seal_and_put(
@@ -361,6 +395,7 @@ impl<'a> Writer<'a> {
         base: Base<'_>,
         roots: TreeRoots,
         params: &CommitParams<'_>,
+        candidate_root: Option<TreeRoot<BlobRef>>,
     ) -> Result<CommitOutcome, WriteError> {
         let draft = RootDraft {
             min_format_version: params.min_format_version,
@@ -373,7 +408,7 @@ impl<'a> Writer<'a> {
                 pack_table: roots.pack_table,
                 epochs: params.extras.epochs.clone(),
                 keyring_gen: params.extras.keyring_gen,
-                gc_candidates: params.extras.gc_candidates.clone(),
+                gc_candidates: candidate_root,
                 device_names: params.extras.device_names.clone(),
                 superseded_share_sets: params.extras.superseded_share_sets.clone(),
             },
@@ -451,6 +486,50 @@ impl<'a> Writer<'a> {
             writer.push(entry)?;
         }
         writer.finish()
+    }
+
+    /// The candidate tree the new root names: the one a test asked to be written, else the one the
+    /// caller's extras carry.
+    #[cfg_attr(
+        not(test),
+        allow(unused_variables, reason = "only a test writes candidates")
+    )]
+    fn candidate_root(
+        &self,
+        ctx: &Ctx<'_>,
+        state: &mut State<'_>,
+        candidates: Option<&[crate::table::CandidateEntry]>,
+        params: &CommitParams<'_>,
+        epoch: Epoch,
+    ) -> Result<Option<TreeRoot<BlobRef>>, WriteError> {
+        match candidates {
+            Some(entries) => self.write_candidates(ctx, state, entries, epoch),
+            None => Ok(params.extras.gc_candidates.clone()),
+        }
+    }
+
+    /// Writes the candidate tree of `entries` (sorted by shard ID, one entry each); `None` for
+    /// no entries, which a root names by leaving the field out.
+    fn write_candidates(
+        &self,
+        ctx: &Ctx<'_>,
+        state: &mut State<'_>,
+        entries: &[crate::table::CandidateEntry],
+        epoch: Epoch,
+    ) -> Result<Option<TreeRoot<BlobRef>>, WriteError> {
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let key = self.ring.get(epoch)?.meta_key(MetaKind::GcCandidate)?;
+        let State { out, meta, .. } = state;
+        let place = BlobPlacer::new(&ctx.store, out, meta, MetaKind::GcCandidate, key, epoch);
+        let mut sorted: Vec<_> = entries.to_vec();
+        sorted.sort_by_key(|entry| *entry.shard_id.as_bytes());
+        let mut writer = TreeWriter::new(place, key.split_key());
+        for entry in sorted {
+            writer.push(entry)?;
+        }
+        Ok(Some(writer.finish()?))
     }
 
     fn write_locations(

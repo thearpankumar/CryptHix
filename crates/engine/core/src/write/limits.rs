@@ -41,6 +41,12 @@ pub struct WriterLimits {
     /// the manifest of one version must fit one blob in one pack (format spec 2.2, F-010), about
     /// 212,000 chunks. A writer stops at the first chunk past it, before it stores more.
     pub manifest_budget: usize,
+    /// Candidates a root may name for this commit to read them (FS-91): a commit reads the whole
+    /// candidate tree of its base root before it writes a shard, at most `count × 53` bytes of
+    /// leaf CBOR and about a tenth as much above (an entry is at most 53 bytes, a child 130),
+    /// 17 MB at the default; a root that names more is refused with `Limit` before anything is
+    /// read.
+    pub candidate_entries: u64,
 }
 
 impl WriterLimits {
@@ -53,6 +59,7 @@ impl WriterLimits {
         objects_per_pack: 64,
         pending_meta_bytes: 128 * 1024 * 1024,
         manifest_budget: MANIFEST_CHUNK_LIST_BUDGET,
+        candidate_entries: 262_144,
     };
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.

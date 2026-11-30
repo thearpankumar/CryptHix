@@ -1,6 +1,8 @@
 //! The write path: from a source of plaintext to a committed root (FS-87, FS-88).
 
 mod blob_placer;
+#[cfg(test)]
+mod candidate_tests;
 mod commit;
 #[cfg(test)]
 mod cost_tests;

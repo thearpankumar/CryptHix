@@ -47,7 +47,7 @@ const FILE: &str = "crypthix/v0/tv-10-tables.json";
 
 /// The groups of TV-10 and their sizes.
 const GROUPS: [(&str, usize); 8] = [
-    ("StructureParse", 164),
+    ("StructureParse", 166),
     ("NodeParse", 71),
     ("Split", 19),
     ("TreeRead", 39),
