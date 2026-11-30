@@ -118,6 +118,15 @@ fn a_small_commit_stores_two_meta_packs_whatever_the_depth_and_the_place() {
                     )
                     .expect("commits"),
             );
+            let opened = vault.open_root(&new, &LastAccepted::Nothing);
+            let roots = crypthix_core::read::TreeRoots::from(&opened);
+            // 100 files: trees of 2 levels at most; 2,500: the index and the key table take 3.
+            let deepest = roots.index.level.max(roots.key_table.level);
+            assert_eq!(
+                deepest >= 2,
+                files == 2_500,
+                "{files} files: level {deepest}"
+            );
             let stored = stored_since(&vault, &scratch, &before, &new);
             // Every commit still writes every node of every tree (part 7d2 edits paths), so
             // what grows is the volume: the shared meta pack's class, never the count.
@@ -130,5 +139,51 @@ fn a_small_commit_stores_two_meta_packs_whatever_the_depth_and_the_place() {
     for pair in seen.chunks(3) {
         assert_eq!(pair[0], pair[1], "the place of the change shows nowhere");
         assert_eq!(pair[1], pair[2]);
+    }
+}
+
+/// With a small meta class the nodes of a commit fill several packs, so a pack fills between
+/// children and their parent inside a real commit: every reference still resolves (the commit
+/// reads its own trees back through the root before it puts it) and a reader finds every file.
+#[test]
+fn a_vault_past_one_pack_commits_with_its_trees_across_many_packs() {
+    use crypthix_core::write::WriterLimits;
+    let limits = WriterLimits {
+        meta_pack_class: 18,
+        ..WriterLimits::DEFAULT
+    };
+    let vault = TestVault::new().with_limits(limits);
+    let backend = MemoryBackend::new();
+    let changes: Vec<Change<'static>> = (0..1_200)
+        .map(|n| {
+            vault::put_owned(
+                &format!("d{:02}/f{n:05}", n % 13),
+                ObjectClass::Ordinary,
+                vec![7, 8],
+            )
+        })
+        .collect();
+    let before = shards(&backend);
+    let root = committed(
+        vault
+            .commit_to(&backend, Base::Empty, changes)
+            .expect("commits"),
+    );
+    let stored = stored_since(&vault, &backend, &before, &root);
+    assert!(stored.meta.len() > 2, "{stored:?}");
+    assert!(stored.meta.iter().all(|class| *class <= 18), "{stored:?}");
+    let opened = vault.open_root(&root, &LastAccepted::Nothing);
+    assert_eq!(vault.paths(&backend, &opened).len(), 1_200 + 13);
+    for name in ["d00/f00000", "d05/f00005", "d02/f00600", "d03/f01199"] {
+        let read = vault
+            .read_file(
+                &backend,
+                &opened,
+                name,
+                crypthix_types::backend::ReadMode::Uncached,
+                None,
+            )
+            .expect("reads");
+        assert_eq!(read, vec![7, 8], "{name}");
     }
 }
