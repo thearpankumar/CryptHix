@@ -219,3 +219,42 @@ fn a_small_commit_stores_the_same_packs_in_a_small_vault_and_in_a_large_one() {
         "the nodes of one commit fit the smallest class: {seen:?}"
     );
 }
+
+/// FS-91, part 7d2: nodes of the base root are kept only while the root names no garbage
+/// collection candidate, since the candidate tree cannot be read yet and a kept node could lie
+/// in a pack that is one. With a candidate named, every tree is written whole again.
+#[test]
+fn nodes_are_kept_only_while_the_root_names_no_garbage_collection_candidate() {
+    use crypthix_core::table::BlobRef;
+    use crypthix_core::tree::TreeRoot;
+    use crypthix_types::id::{BlobId, Epoch};
+    let (vault, backend, root) = vault_of(2_500);
+    let base = vault.open_root(&root, &LastAccepted::Nothing);
+    let mut seen: Vec<Stored> = Vec::new();
+    for candidates in [0u64, 1] {
+        let scratch = MemoryBackend::from_files(backend.files());
+        let before = shards(&scratch);
+        let new = committed(
+            vault
+                .commit_with(
+                    &scratch,
+                    Base::After(&base),
+                    vec![put("d08/added", ObjectClass::Ordinary, b"new")],
+                    |extras| {
+                        let reference = BlobRef::new(
+                            BlobId::try_from_bytes([6; 32]).expect("non-zero"),
+                            vault::hash(6),
+                            Some(Epoch::try_new(2).expect("non-zero")),
+                        );
+                        extras.gc_candidates = Some(TreeRoot::new(reference, 0, candidates));
+                    },
+                )
+                .expect("commits"),
+        );
+        let opened = vault.open_root(&new, &LastAccepted::Nothing);
+        assert_eq!(vault.paths(&scratch, &opened).len(), 2_500 + 17 + 1);
+        seen.push(stored_since(&vault, &scratch, &before, &new));
+    }
+    assert_eq!(seen[0].meta, [18], "{seen:?}");
+    assert!(seen[1].meta[0] > 18, "every node written again: {seen:?}");
+}

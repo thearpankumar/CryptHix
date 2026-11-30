@@ -374,3 +374,45 @@ fn a_node_of_another_epoch_is_never_kept_and_its_tree_is_rebuilt_whole() {
         "every node of the new tree is stored again"
     );
 }
+
+/// Changes in clusters, close enough that one run of the cut rule meets another, in trees whose
+/// natural cuts are far apart (at least 8 items) so a run ends only where the rule says.
+fn clustered<E: Entry>(limits: NodeLimits, seed: u64) {
+    let mut fixture: Fixture<E> = Fixture::new(limits, split(), (0..300).map(|k| k * 2));
+    let mut rng = Lcg(seed);
+    for batch in 0..20 {
+        let mut changes: BTreeMap<u32, Option<u8>> = BTreeMap::new();
+        for _ in 0..=rng.next(3) {
+            let centre = rng.next(620);
+            for _ in 0..=rng.next(7) {
+                let key = centre + rng.next(40);
+                let change = match rng.next(3) {
+                    0 => None,
+                    _ => Some(u8::try_from(rng.next(250)).expect("small")),
+                };
+                changes.insert(key, change);
+            }
+        }
+        fixture.apply(&changes, &format!("seed {seed} batch {batch}"));
+    }
+}
+
+#[test]
+fn clustered_edits_equal_a_build_from_nothing() {
+    let limits = NodeLimits {
+        fanout: 40,
+        max_bytes: 1 << 21,
+        min_items: 8,
+        target_shift: 2,
+    };
+    let forced_often = NodeLimits {
+        fanout: 12,
+        max_bytes: 1 << 21,
+        min_items: 8,
+        target_shift: 3,
+    };
+    for seed in 0..40 {
+        clustered::<Item>(limits, seed);
+        clustered::<Item>(forced_often, 1000 + seed);
+    }
+}
