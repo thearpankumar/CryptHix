@@ -73,6 +73,21 @@ pub(crate) enum Absent<'o> {
     SafeIfStored(&'o BTreeMap<Vec<u8>, Option<LocationEntry>>),
 }
 
+/// The list as a unit test's seam leaves it (the identity in a production build).
+#[cfg(test)]
+fn with_test_extras(mut set: CandidateSet) -> CandidateSet {
+    for shard in crate::tree::fault::extra_candidates() {
+        set.insert_for_test(shard);
+    }
+    set
+}
+
+/// The list as read.
+#[cfg(not(test))]
+const fn with_test_extras(set: CandidateSet) -> CandidateSet {
+    set
+}
+
 impl Absent<'_> {
     /// Whether the blob is avoided when the location tree has no entry for it.
     pub(crate) fn resolve(self, loc_key: &LocKey) -> Result<bool, ReadError> {
@@ -131,7 +146,7 @@ impl Gate {
         match (base_list, new_list, base) {
             (None, None, _) if !marking => Ok(Gate::Open),
             (Some(old), Some(new), Some(reader)) if old == new && !marking => Ok(Gate::Candidates(
-                reader.candidates(Some(&old), limits.candidate_entries)?,
+                with_test_extras(reader.candidates(Some(&old), limits.candidate_entries)?),
             )),
             // A list the commit did not write and the base does not hold must still be readable
             // (its nodes verified, within the bound): a root that names one nobody can read would

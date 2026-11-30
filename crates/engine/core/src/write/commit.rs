@@ -605,23 +605,17 @@ impl<'a> Writer<'a> {
         // at its right edge.
         let new_records = edit_hooks::faulted_records(new_records);
         check_new_records(base.pack_table(), &new_records)?;
-        if ctx.gate.reuses() {
-            let root =
-                base.edit_pack_table(new_records, place, key.split_key(), reuse_of(ctx, epoch))?;
-            let root = edit_hooks::after_edit(
-                MetaKind::PackTable,
-                &base.roots.pack_table,
-                root,
-                &mut state.out,
-            );
-            return Ok(root);
-        }
-        // Kept nodes are off (the root names candidates): the whole table is written again.
-        let mut records: Vec<PackRecord> = base.pack_table().iter().cloned().collect();
-        records.extend(new_records);
-        PackTable::from_records(records)
-            .map_err(WriteError::PackTable)?
-            .write(place, key.split_key())
+        // `reuse_of` is `Reuse::Nothing` when the gate is closed, and then the edit is a rebuild
+        // of the old records and the new ones: the whole table written again, as it must be when
+        // nothing of the base may be kept (FS-91).
+        let root =
+            base.edit_pack_table(new_records, place, key.split_key(), reuse_of(ctx, epoch))?;
+        Ok(edit_hooks::after_edit(
+            MetaKind::PackTable,
+            &base.roots.pack_table,
+            root,
+            &mut state.out,
+        ))
     }
 
     /// The final check, from the medium and uncached: every node the commit wrote, every link

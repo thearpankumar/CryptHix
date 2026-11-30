@@ -43,7 +43,26 @@ pub(crate) enum Fault {
 thread_local! {
     static ARMED: RefCell<Vec<(MetaKind, Fault)>> = const { RefCell::new(Vec::new()) };
     static HANDED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static EXTRA_CANDIDATES: RefCell<Vec<crypthix_types::id::ShardId>> = const { RefCell::new(Vec::new()) };
     static PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Shards that the next commits on this thread see as listed in the root's candidates, besides
+/// the list the root names: a seam that puts a hostile or wrong list in front of the gate of
+/// FS-91 (no honest sequence of commits makes a list name the pack of the nodes that locate it).
+pub(crate) fn extra_candidates() -> Vec<crypthix_types::id::ShardId> {
+    EXTRA_CANDIDATES.with(|extra| extra.borrow().clone())
+}
+
+/// Runs `body` with `shards` added to every candidate list a commit reads on this thread.
+pub(crate) fn with_extra_candidates<T>(
+    shards: Vec<crypthix_types::id::ShardId>,
+    body: impl FnOnce() -> T,
+) -> T {
+    let before = EXTRA_CANDIDATES.with(|extra| extra.replace(shards));
+    let result = body();
+    EXTRA_CANDIDATES.with(|extra| extra.replace(before));
+    result
 }
 
 /// What the commit last gave its final check, as the lengths of its lists: the index changes,
