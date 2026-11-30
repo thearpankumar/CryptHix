@@ -53,10 +53,11 @@ const MIN_SEEDS: [(&str, usize); 24] = [
     // TV-10: the structures of 10.5, the nodes of a tree (and TV-21's index nodes) and eight
     // edits of a sealed tree.
     ("table_structure", 163),
-    ("tree_node", 70),
+    ("tree_node", 100),
     ("tree_read", 8),
-    // Eight edits of a pack table and a location tree: references, records and shards.
-    ("table_load", 8),
+    // Eight edits of a pack table and a location tree: references, records and shards, and ten
+    // of a location tree with short children in the pack of its node (part 7d1).
+    ("table_load", 18),
     // The signed vault root: whole files, clear bodies with one rule broken each and sealed
     // plaintexts (the seeds of the generator's `root_seeds`).
     ("root_open", 85),

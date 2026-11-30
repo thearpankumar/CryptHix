@@ -28,6 +28,7 @@ mod root_open;
 mod shard_open;
 mod store_key;
 mod table_load;
+mod table_shared;
 mod table_structure;
 mod targets;
 mod tree_node;

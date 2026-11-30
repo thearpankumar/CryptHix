@@ -2611,20 +2611,43 @@ fn shared_table_tree(
     last: &[Fields],
     share: Share,
 ) -> SharedTree {
-    let loc = |node: &Sealed| [&[6u8][..], &node.id].concat();
-    let key = |n: u64| n.to_be_bytes().to_vec();
+    shared_tree(
+        forest,
+        stream,
+        ctx,
+        6,
+        &[1u64, 3].map(|n| n.to_be_bytes().to_vec()),
+        first,
+        last,
+        share,
+    )
+}
+
+/// A tree of blob kind `kind` whose two leaves (first keys `keys`) and root lie in one pack.
+#[allow(clippy::too_many_arguments, reason = "the parts of one fixture")]
+fn shared_tree(
+    forest: &mut Forest,
+    stream: &mut Stream,
+    ctx: &PackCtx,
+    kind: u8,
+    keys: &[Vec<u8>; 2],
+    first: &[Fields],
+    last: &[Fields],
+    share: Share,
+) -> SharedTree {
+    let loc = |node: &Sealed| [&[kind][..], &node.id].concat();
     let leaf1 = forest.seal_as(
         &leaf_of(&first.iter().map(|r| map(r)).collect::<Vec<_>>()),
-        6,
+        kind,
         2,
-        &key(1),
+        &keys[0],
         first.len() as u64,
     );
     let leaf2 = forest.seal_as(
         &leaf_of(&last.iter().map(|r| map(r)).collect::<Vec<_>>()),
-        6,
+        kind,
         2,
-        &key(3),
+        &keys[1],
         last.len() as u64,
     );
     let (l1, l2) = (leaf1.bytes.len() as u64, leaf2.bytes.len() as u64);
@@ -2670,9 +2693,9 @@ fn shared_table_tree(
         ];
         node = forest.seal_as(
             &inner_of(1, &children),
-            6,
+            kind,
             2,
-            &key(1),
+            &keys[0],
             leaf1.count + leaf2.count,
         );
         let len = node.bytes.len() as u64;
@@ -2901,6 +2924,38 @@ fn located_tests(seed: &[u8; 32]) -> Vec<TestCase> {
             None,
         ));
     }
+
+    // The same for a location tree: two leaves and the root in one pack that the table lists,
+    // the root's children short; the second entry names another pack.
+    let ctx_l = PackCtx::draw(&mut stream);
+    forest.vault = ctx_l.vault_id;
+    let shared_loc = shared_tree(
+        &mut forest,
+        &mut stream,
+        &ctx_l,
+        5,
+        &[k1.clone(), k2.clone()],
+        &[vec![(-1, bstr(&k1)), (-2, bstr(&ctx_l.pack_id))]],
+        &[vec![(-1, bstr(&k2)), (-2, b(0x33, 16))]],
+        Share::Good,
+    );
+    tests.push(load_case(
+        "a location tree whose leaves and root share one pack, the root's children in the short form",
+        "SharedPack",
+        &Load {
+            kind: "location",
+            kek: &kek,
+            packs: vec![&shared_loc.pack],
+            root: shared_loc.root.clone(),
+            level: 1,
+            count: 2,
+            // The table lists packs in `pack_seq` order: the shared pack is number 9.
+            records: vec![shared_loc.pack.record.clone(), record_fields(0x33, 10)],
+            lookup: Some(k2.clone()),
+        },
+        "Ok",
+        Some(vec![0x33; 16]),
+    ));
     tests
 }
 
@@ -3505,6 +3560,18 @@ fn short_node_tests() -> Vec<TestCase> {
                 (-4, uint(200)),
             ])),
             "NonCanonical",
+            None,
+        ));
+    }
+    // A leaf holds entries and no references: a short ref where an entry is.
+    for kind in [loc, pt] {
+        tests.push(node(
+            kind,
+            "a leaf whose entry is a short located ref",
+            "ShortRef",
+            0,
+            leaf_of(&[map(&short_fields(0, 200))]),
+            "Schema",
             None,
         ));
     }

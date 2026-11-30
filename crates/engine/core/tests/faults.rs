@@ -65,7 +65,9 @@ fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
     let reads = clean.gets();
     // Part 7d1: the nodes of a commit share packs, so a small commit has one data pack, one meta
     // pack that holds the manifests and the nodes of three trees, and the pack table's own pack.
-    assert!(reads >= 7, "{reads} reads");
+    // Exactly 7 reads (measured): pinned, so that a dropped read-back or final-check read
+    // fails here instead of passing a lower bound.
+    assert_eq!(reads, 7, "reads of a small commit");
     for lie in ALL_LIES {
         for n in 0..reads {
             let (outcome, applied, backend) = first_commit_with(&vault, n, lie);

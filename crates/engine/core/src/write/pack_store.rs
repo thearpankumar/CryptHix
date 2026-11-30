@@ -40,7 +40,7 @@ impl PackStore<'_> {
     /// Builds a pack of `blobs` with a new random key, puts its shard, reads the shard back
     /// bypassing every cache and through the real read code (`PackReader`: the pack-key wrap,
     /// shard hash, pack hash, header and every entry), checks that each blob read is the one
-    /// written, and calls `verify` on each so the caller can open it (FS-88). On success the
+    /// written, and calls `verify` on each, with the offset the pack's header gives it, so the caller can open it (FS-88). On success the
     /// pack's record and locations are added to `out`. The pack gets `pack_id` if given (a meta
     /// pack is opened, and its blobs located, before it is built) and a new random one otherwise.
     ///
@@ -58,7 +58,7 @@ impl PackStore<'_> {
         blobs: &[(LocKey, &[u8])],
         out: &mut Outputs,
         pack_id: Option<PackId>,
-        mut verify: impl FnMut(usize, &[u8]) -> Result<(), WriteError>,
+        mut verify: impl FnMut(usize, u64, &[u8]) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
         let pack_key = KdfKey::random()?;
         let pack_id = match pack_id {
@@ -111,7 +111,7 @@ impl PackStore<'_> {
         record: &PackRecord,
         entries: &[PackEntry],
         blobs: &[(LocKey, &[u8])],
-        verify: &mut impl FnMut(usize, &[u8]) -> Result<(), WriteError>,
+        verify: &mut impl FnMut(usize, u64, &[u8]) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
         let local = PackCache::new(1usize << crate::limits::MAX_SIZE_CLASS << 1);
         let shards = BackendShards::new(self.backend, ReadMode::Uncached);
@@ -121,7 +121,7 @@ impl PackStore<'_> {
             if read.as_slice() != *written {
                 return Err(WriteError::ReadBack);
             }
-            verify(index, &read)?;
+            verify(index, entry.offset(), &read)?;
         }
         Ok(())
     }

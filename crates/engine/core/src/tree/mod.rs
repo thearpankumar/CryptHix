@@ -47,7 +47,10 @@ pub use node::Child;
 #[cfg(feature = "vectors")]
 pub use node::node_count;
 pub use node_placer::NodePlacer;
+pub(crate) use node_placer::sealed;
 pub use node_source::NodeSource;
+#[cfg(test)]
+pub(crate) use rebuild::rebuild_with_limits;
 pub use rebuild::{RebuildError, rebuild};
 pub use tree_entry::TreeEntry;
 pub use tree_reader::{TreeIter, TreeReader};

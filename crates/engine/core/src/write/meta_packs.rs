@@ -15,7 +15,7 @@ use crate::manifest::{Manifest, ManifestKeys, ManifestSigner, open_manifest};
 use crate::pack::{LocKey, PackKind};
 use crate::table::{EpochKeyring, LocationEntry, PackRecord};
 use crate::write::limits::{WriterLimits, fits};
-use crate::write::node_links::check_links;
+use crate::write::node_links::{PackView, check_links};
 use crate::write::pack_store::{Outputs, PackStore, new_pack_id};
 
 /// What a blob must open as when it is read back.
@@ -104,12 +104,9 @@ pub(crate) struct MetaPacks<'w> {
     author: VerifyingKey,
     device_id: DeviceId,
     deferred: bool,
-    /// The records of the packs this instance has written.
-    written: BTreeMap<PackId, PackRecord>,
-    /// The most blobs and bytes held at once in packs that are not written: a test reads it to
-    /// show the memory of a build is a pack, never the tree.
-    #[cfg(test)]
-    pub(crate) peak_held: usize,
+    /// Where the records of the packs this instance has written lie in `Outputs::records`
+    /// (which holds them, so they are not copied here).
+    written: BTreeMap<PackId, usize>,
 }
 
 impl<'w> MetaPacks<'w> {
@@ -130,8 +127,6 @@ impl<'w> MetaPacks<'w> {
             device_id,
             deferred: true,
             written: BTreeMap::new(),
-            #[cfg(test)]
-            peak_held: 0,
         }
     }
 
@@ -188,11 +183,6 @@ impl<'w> MetaPacks<'w> {
             sealed: blob.sealed,
             expect: blob.expect,
         });
-        #[cfg(test)]
-        {
-            let held: usize = self.groups.iter().map(|g| g.bytes).sum();
-            self.peak_held = self.peak_held.max(held);
-        }
         if !self.deferred {
             while self.groups.len() > 1 {
                 self.write_front(store, out)?;
@@ -214,7 +204,15 @@ impl<'w> MetaPacks<'w> {
         })
     }
 
-    /// The pack being filled and where its next blob would go, if one is open and not empty.
+    /// The sealed bytes held in packs that are not written yet: a test samples it to show that
+    /// the memory of a build is a pack and never the tree.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.groups.iter().map(|group| group.bytes).sum()
+    }
+
+    /// The pack being filled, which may still be empty (right after
+    /// [`close_open`](Self::close_open)), and where its next blob would go.
     pub(crate) fn open_slot(&self) -> Option<Slot> {
         self.groups.back().map(|group| Slot {
             pack_id: group.pack_id,
@@ -242,9 +240,15 @@ impl<'w> MetaPacks<'w> {
         Ok(slot)
     }
 
-    /// The record of a pack this instance has written.
-    pub(crate) fn record_of(&self, pack_id: &PackId) -> Option<&PackRecord> {
-        self.written.get(pack_id)
+    /// The record of a pack this instance has written, found in `out`, where it was pushed.
+    pub(crate) fn record_of<'o>(
+        &self,
+        out: &'o Outputs,
+        pack_id: &PackId,
+    ) -> Option<&'o PackRecord> {
+        self.written
+            .get(pack_id)
+            .and_then(|at| out.records.get(*at))
     }
 
     /// Writes everything pending, in packs of the limit's class.
@@ -273,15 +277,10 @@ impl<'w> MetaPacks<'w> {
             .iter()
             .map(|p| (p.loc_key.clone(), p.sealed.as_slice()))
             .collect();
-        let offsets: Vec<u64> = group
-            .blobs
-            .iter()
-            .scan(0u64, |at, p| {
-                let here = *at;
-                *at += p.sealed.len() as u64;
-                Some(here)
-            })
-            .collect();
+        let view = PackView::new(
+            group.pack_id,
+            group.blobs.iter().map(|p| (p.blob_id, p.sealed.as_slice())),
+        );
         let (ring, epoch) = (self.ring, self.epoch);
         let signer = ManifestSigner::from_verified(&self.author, self.device_id);
         store.write_pack(
@@ -289,7 +288,12 @@ impl<'w> MetaPacks<'w> {
             &blobs,
             out,
             Some(group.pack_id),
-            |index, read| {
+            |index, at, read| {
+                // The offset the pack's own header gives is the one the placer computed, which
+                // every short reference of a node in this pack was written with.
+                if view.offset(index) != Some(at) {
+                    return Err(WriteError::ReadBack);
+                }
                 let blob = &group.blobs[index];
                 match &blob.expect {
                     Expect::Node { kind, plain_hash } => {
@@ -311,21 +315,7 @@ impl<'w> MetaPacks<'w> {
                         if hash::hash(HashLabel::Blob, opened.as_slice()) != *plain_hash {
                             return Err(WriteError::ReadBack);
                         }
-                        let siblings: Vec<(BlobId, &[u8], u64)> = group
-                            .blobs
-                            .iter()
-                            .zip(&offsets)
-                            .map(|(p, at)| (p.blob_id, p.sealed.as_slice(), *at))
-                            .collect();
-                        check_links(
-                            *kind,
-                            *level,
-                            opened.as_slice(),
-                            group.pack_id,
-                            offsets[index],
-                            index,
-                            &siblings,
-                        )
+                        check_links(*kind, *level, opened.as_slice(), &view, index)
                     }
                     Expect::Manifest(check) => {
                         let opened = open_manifest(
@@ -344,14 +334,18 @@ impl<'w> MetaPacks<'w> {
                 }
             },
         )?;
-        let record = out.records.last().cloned().ok_or(WriteError::Sequence)?;
+        let at = out
+            .records
+            .len()
+            .checked_sub(1)
+            .ok_or(WriteError::Sequence)?;
         // `write_pack` pushes the record of the pack it was given the ID of, last, so this cannot
         // differ; it guards the pairing of a pack and its record, which every full reference and
         // the pack table rest on.
-        if record.pack_id != group.pack_id {
+        if out.records[at].pack_id != group.pack_id {
             return Err(WriteError::Sequence);
         }
-        self.written.insert(group.pack_id, record);
+        self.written.insert(group.pack_id, at);
         Ok(())
     }
 }

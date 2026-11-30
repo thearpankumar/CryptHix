@@ -16,7 +16,11 @@ use crate::tree::node::{Child, encode_inner};
 /// the pack is final, so which form a parent holds, and so its bytes, is decided when the parent
 /// is encoded and not when its child is stored: the handle says where the child lies and the
 /// placer encodes the parent.
-pub trait NodePlacer {
+///
+/// The trait is sealed: the placers are the closure form and the crate's own (the location tree
+/// and the pack table, which decide placement), since [`Child`] has no accessors outside the
+/// crate and an implementation elsewhere could not read what it is given.
+pub trait NodePlacer: sealed::Sealed {
     /// The reference that commits to a tree: what the root holds, and in a node what a child
     /// resolves to when it is read.
     type Ref: TreeRef;
@@ -71,6 +75,22 @@ pub trait NodePlacer {
     ///
     /// Whatever stops the root's pack being final.
     fn finish_root(&mut self, handle: Self::Handle) -> Result<Self::Ref, WriteError>;
+}
+
+/// The private supertrait that keeps [`NodePlacer`] to this crate's placers.
+pub(crate) mod sealed {
+    use crate::error::WriteError;
+    use crate::tree::TreeRef;
+
+    /// Implemented for closure placers and the crate's own placers only.
+    pub trait Sealed {}
+
+    impl<R, F> Sealed for F
+    where
+        R: TreeRef,
+        F: FnMut(u8, &[u8]) -> Result<R, WriteError>,
+    {
+    }
 }
 
 impl<R, F> NodePlacer for F

@@ -158,7 +158,7 @@ impl DataPacks {
         let arena = self.arena.as_ref().map_or(&[][..], SecretBuf::as_slice);
         let (pending, objects) = (&self.pending, &self.objects);
         let decompressor = &mut self.decompressor;
-        let result = store.write_pack(PackKind::Data, &blobs, out, None, |index, read| {
+        let result = store.write_pack(PackKind::Data, &blobs, out, None, |index, _at, read| {
             let blob = &pending[index];
             let ctx = &objects[blob.object];
             let opener = ObjectOpener::new(&ctx.keys, ctx.class, ctx.kind_count);

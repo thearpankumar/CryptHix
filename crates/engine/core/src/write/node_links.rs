@@ -1,5 +1,7 @@
 //! The check of a node and the children that lie in its own pack (FS-88).
 
+use std::collections::BTreeMap;
+
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, Epoch, PackId, ShardId};
@@ -17,24 +19,42 @@ use crate::tree::{NodeLimits, TreeEntry};
 /// its parent). The rest of the record is never read from it; the class is the largest, so no
 /// body bound refuses a child that the real pack, a class this size or smaller, would accept.
 pub(crate) fn stub_located(pack_id: PackId, offset: u64) -> Result<LocatedRef, FormatError> {
+    stub_located_with(pack_id, offset, 1)
+}
+
+/// A stub whose record lists `shards` shard IDs (1 to 255): what the cut rule counts for a child
+/// in a pack of that many shards (FS-95 item 2 counts the record as it is). The format 0 writer
+/// makes one shard (k = 1, m = 0, [`WRITER_SHARDS`]); a kept child's record says its own.
+pub(crate) fn stub_located_with(
+    pack_id: PackId,
+    offset: u64,
+    shards: usize,
+) -> Result<LocatedRef, FormatError> {
     let filler = Hash32::try_from_bytes([1; 32])?;
     Ok(LocatedRef::new(
         BlobRef::new(BlobId::try_from_bytes([1; 32])?, filler, None),
-        stub_record(pack_id)?,
+        stub_record(pack_id, shards)?,
         offset,
         crate::pack::MIN_BLOB_LEN,
     ))
 }
 
-/// The record of a stub (see [`stub_located`]) with one shard, as the format 0 writer makes.
-pub(crate) fn stub_record(pack_id: PackId) -> Result<PackRecord, FormatError> {
+/// How many shards the format 0 writer makes of a pack (k = 1, m = 0, FS-61).
+pub(crate) const WRITER_SHARDS: usize = 1;
+
+/// The record of a stub (see [`stub_located`]) with `shards` shards (k = 1 and m the rest).
+pub(crate) fn stub_record(pack_id: PackId, shards: usize) -> Result<PackRecord, FormatError> {
+    let m = u8::try_from(shards.saturating_sub(1)).map_err(|_| FormatError::Limit)?;
+    if m > 254 {
+        return Err(FormatError::Limit);
+    }
     Ok(PackRecord {
         pack_id,
         pack_seq: 1,
         size_class: crate::pack::MAX_SIZE_CLASS,
         k: 1,
-        m: 0,
-        shard_ids: vec![ShardId::try_from_bytes([1; 32])?],
+        m,
+        shard_ids: vec![ShardId::try_from_bytes([1; 32])?; shards.max(1)],
         pack_hash: Hash32::try_from_bytes([1; 32])?,
         wrap_epoch: Epoch::try_new(1)?,
         wrap: [0; 104],
@@ -42,11 +62,49 @@ pub(crate) fn stub_record(pack_id: PackId) -> Result<PackRecord, FormatError> {
     })
 }
 
-/// Checks the node `plain` of the pack `pack_id`, which `siblings` are the blobs of (ID, sealed
-/// bytes, offset) and where the node is blob number `index` at `offset`: every child whose
-/// reference resolves into this pack must be a blob of it, before the node, at the offset and
-/// length the reference names, whose bytes hash to the reference's `blob_hash`. Children in
-/// other packs are checked by the read through the new root.
+/// The blobs of the pack being checked, in order, with the offset each lies at, and where each
+/// blob ID is: built once for a pack, so checking its nodes costs a lookup per child.
+pub(crate) struct PackView<'p> {
+    pack_id: PackId,
+    blobs: Vec<(BlobId, &'p [u8], u64)>,
+    index_of: BTreeMap<BlobId, usize>,
+}
+
+impl<'p> PackView<'p> {
+    /// The view of `pack_id` holding the sealed blobs `blobs`, laid end to end from offset 0.
+    pub(crate) fn new(pack_id: PackId, blobs: impl Iterator<Item = (BlobId, &'p [u8])>) -> Self {
+        let mut at = 0u64;
+        let blobs: Vec<(BlobId, &[u8], u64)> = blobs
+            .map(|(id, sealed)| {
+                let start = at;
+                at += sealed.len() as u64;
+                (id, sealed, start)
+            })
+            .collect();
+        let index_of = blobs
+            .iter()
+            .enumerate()
+            .map(|(index, (id, ..))| (*id, index))
+            .collect();
+        Self {
+            pack_id,
+            blobs,
+            index_of,
+        }
+    }
+
+    /// The offset blob number `index` lies at.
+    pub(crate) fn offset(&self, index: usize) -> Option<u64> {
+        self.blobs.get(index).map(|(.., at)| *at)
+    }
+}
+
+/// Checks the node `plain`, blob number `index` of `view`: every child whose reference resolves
+/// into this pack must be a blob of it, before the node, at the offset and length the reference
+/// names, whose bytes hash to the reference's `blob_hash`. The blobs of the view are the bytes
+/// the writer holds; each was compared with the pack as read back, at the offset its header
+/// gives, before this node was (a child lies before its parent), so they are the stored bytes.
+/// Children in other packs are checked by the read through the new root.
 ///
 /// # Errors
 ///
@@ -56,16 +114,12 @@ pub(crate) fn check_links(
     kind: MetaKind,
     level: u8,
     plain: &[u8],
-    pack_id: PackId,
-    offset: u64,
+    view: &PackView<'_>,
     index: usize,
-    siblings: &[(BlobId, &[u8], u64)],
 ) -> Result<(), WriteError> {
     match kind {
-        MetaKind::Location => {
-            check::<LocationEntry>(level, plain, pack_id, offset, index, siblings)
-        }
-        MetaKind::PackTable => check::<PackRecord>(level, plain, pack_id, offset, index, siblings),
+        MetaKind::Location => check::<LocationEntry>(level, plain, view, index),
+        MetaKind::PackTable => check::<PackRecord>(level, plain, view, index),
         _ => Ok(()),
     }
 }
@@ -73,16 +127,15 @@ pub(crate) fn check_links(
 fn check<E: TreeEntry>(
     level: u8,
     plain: &[u8],
-    pack_id: PackId,
-    offset: u64,
+    view: &PackView<'_>,
     index: usize,
-    siblings: &[(BlobId, &[u8], u64)],
 ) -> Result<(), WriteError> {
     if level == 0 {
         // A leaf holds entries and no references.
         return Ok(());
     }
-    let parent = stub_located(pack_id, offset)?;
+    let offset = view.offset(index).ok_or(WriteError::Sequence)?;
+    let parent = stub_located(view.pack_id, offset)?;
     let node =
         Node::<E, LocatedRef>::decode_under(plain, level, NodeLimits::FORMAT_0, Some(&parent))?;
     let Body::Inner(children) = node.body else {
@@ -90,14 +143,14 @@ fn check<E: TreeEntry>(
     };
     for child in children {
         let reference = &child.reference;
-        if reference.record.pack_id != pack_id {
+        if reference.record.pack_id != view.pack_id {
             continue;
         }
-        let at = siblings
-            .iter()
-            .position(|(id, ..)| *id == reference.reference.blob_id)
+        let at = *view
+            .index_of
+            .get(&reference.reference.blob_id)
             .ok_or(WriteError::ReadBack)?;
-        let (_, sealed, start) = siblings[at];
+        let (_, sealed, start) = view.blobs[at];
         // `at >= index` cannot be reached for a node that decoded: blobs lie in the order they
         // are listed, so a child at a lower offset than its node has a lower index, and
         // `read_child` refused any child that does not end before the node's offset (`Layout`).

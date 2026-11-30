@@ -466,6 +466,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_short_located_ref_in_the_root_location_or_pack_table_field_is_a_schema_error() {
+        // FS-58: the short form names a blob in the pack of the node that holds it, and a
+        // root holds none: it needs the full record, whichever tree it commits to.
+        let short = |n: u8| {
+            let full = located(n);
+            cbor(&|e| crate::table::write_short(&full.reference, full.offset, full.length, e))
+        };
+        for key in [-3, -4] {
+            let mut bad = with(&entries(), key, tree_root(short(3), 0, 7));
+            assert_eq!(
+                read(&bad),
+                Err(FormatError::Schema),
+                "key {key}: a short ref in the root"
+            );
+            // The same root with the full form reads (the control).
+            bad = with(
+                &entries(),
+                key,
+                tree_root(cbor(&|e| located(3).write(e)), 0, 7),
+            );
+            assert!(read(&bad).is_ok(), "key {key}");
+        }
+    }
+
+    #[test]
     fn content_encodes_to_the_padded_map_and_reads_back() {
         let plain = content().to_plaintext(Features::EMPTY).expect("writes");
         assert_eq!(plain, padded(&map(&entries())));

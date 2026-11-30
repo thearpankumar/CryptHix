@@ -33,20 +33,24 @@ struct Fixture {
     wanted: Vec<(LocKey, PackId)>,
 }
 
-fn id16(n: u8) -> PackId {
+pub(crate) fn id16(n: u8) -> PackId {
     PackId::try_from_bytes([n; 16]).expect("non-zero")
 }
 
-fn pack_of(
+pub(crate) fn pack_of(
     n: u8,
     seq: u64,
     kind: PackKind,
-    blob: (LocKey, Vec<u8>),
+    blobs: &[(LocKey, Vec<u8>)],
     ring: &EpochKeys,
 ) -> (PackRecord, Vec<u8>) {
     let pack_key = KdfKey::from_bytes([n; 32]).expect("non-zero key");
     let keys = PackKeys::derive(&pack_key, *ring.vault_id(), id16(n)).expect("derives");
-    let pack = build_pack(&keys, kind, &[(blob.0, blob.1.as_slice())]).expect("builds");
+    let listed: Vec<(LocKey, &[u8])> = blobs
+        .iter()
+        .map(|(key, bytes)| (key.clone(), bytes.as_slice()))
+        .collect();
+    let pack = build_pack(&keys, kind, &listed).expect("builds");
     let shard = build_shard(&keys, &pack).expect("builds");
     let record = PackRecord {
         pack_id: id16(n),
@@ -64,7 +68,7 @@ fn pack_of(
 }
 
 /// One node of `entries` sealed under `key`, as the root of a tree of one leaf.
-fn one_node<E: TreeEntry>(entries: Vec<E>, key: &MetaKey) -> (BlobRef, Vec<u8>, u64) {
+pub(crate) fn one_node<E: TreeEntry>(entries: Vec<E>, key: &MetaKey) -> (BlobRef, Vec<u8>, u64) {
     let mut placed: Option<(Vec<u8>, u64)> = None;
     let mut writer = TreeWriter::new(
         |_: u8, cbor: &[u8]| {
@@ -84,6 +88,16 @@ fn one_node<E: TreeEntry>(entries: Vec<E>, key: &MetaKey) -> (BlobRef, Vec<u8>, 
     let root = writer.finish().expect("finishes");
     let (sealed, length) = placed.expect("one node");
     (root.reference, sealed, length)
+}
+
+/// A pack record, for a reference whose record is never read.
+pub(crate) fn sample_record() -> PackRecord {
+    fixture().records[0].clone()
+}
+
+/// The keyring of the fixture, which every table fixture of this target is sealed under.
+pub(crate) fn ring() -> &'static EpochKeyring {
+    &fixture().ring
 }
 
 fn fixture() -> &'static Fixture {
@@ -118,21 +132,21 @@ fn fixture() -> &'static Fixture {
             2,
             2,
             PackKind::Meta,
-            (
+            &[(
                 LocKey::meta(MetaKind::Location.code(), &loc_ref.blob_id).expect("kind"),
                 loc_sealed,
-            ),
+            )],
             &epoch_keys,
         );
         let (record_c, _) = pack_of(
             3,
             3,
             PackKind::Meta,
-            (
+            &[(
                 LocKey::meta(0x02, &BlobId::try_from_bytes([9; 32]).expect("non-zero"))
                     .expect("kind"),
                 vec![9; 100],
-            ),
+            )],
             &epoch_keys,
         );
         let records = vec![record_b.clone(), record_c];
@@ -147,10 +161,10 @@ fn fixture() -> &'static Fixture {
             1,
             1,
             PackKind::Meta,
-            (
+            &[(
                 LocKey::meta(MetaKind::PackTable.code(), &table_ref.blob_id).expect("kind"),
                 table_sealed,
-            ),
+            )],
             &epoch_keys,
         );
         let table_root = TreeRoot::new(
@@ -175,7 +189,7 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-fn encode(write: impl FnOnce(&mut Encoder) -> Result<(), FormatError>) -> Vec<u8> {
+pub(crate) fn encode(write: impl FnOnce(&mut Encoder) -> Result<(), FormatError>) -> Vec<u8> {
     let mut encoder = Encoder::new();
     write(&mut encoder).expect("writes");
     encoder.finish(&Limits::FORMAT_0).expect("one item")
@@ -183,7 +197,7 @@ fn encode(write: impl FnOnce(&mut Encoder) -> Result<(), FormatError>) -> Vec<u8
 
 /// `bytes` with the edits applied: each is four bytes, a selector, a two-byte position (taken
 /// modulo the length) and a value to xor into the byte there.
-fn edited(bytes: &[u8], edits: &[u8]) -> Vec<u8> {
+pub(crate) fn edited(bytes: &[u8], edits: &[u8]) -> Vec<u8> {
     let mut out = bytes.to_vec();
     let (chunks, _) = edits.as_chunks::<4>();
     for edit in chunks {
@@ -195,7 +209,7 @@ fn edited(bytes: &[u8], edits: &[u8]) -> Vec<u8> {
 
 /// What a read of hostile references may fail with: the cross-checks and the shard and seal
 /// checks they reach, never a parser or sequence error.
-fn allowed(error: ReadError) -> bool {
+pub(crate) fn allowed(error: ReadError) -> bool {
     match error {
         ReadError::NotFound => true,
         ReadError::Format(error) => matches!(
@@ -245,10 +259,36 @@ fn read_locations(
         .collect()
 }
 
+/// Mode 3: one shard file edited, which must fail its name or hash checks.
+fn shard_edit(edits: &[u8], expected: &[PackId]) {
+    let fixture = fixture();
+    let mut files = fixture.shards.clone();
+    let which = fixture.shard_ids[usize::from(edits[0] % 2)];
+    let original = files[&which].clone();
+    let changed = edited(&original, &edits[..4]);
+    files.insert(which, changed.clone());
+    let read = read_table(fixture.table_root.clone(), &files)
+        .and_then(|table| read_locations(fixture.location_root.clone(), &table, &files));
+    match read {
+        Ok(found) => {
+            assert_eq!(changed, original, "an edited shard read");
+            assert_eq!(found, expected);
+        }
+        Err(error) => {
+            assert!(allowed(error), "{error:?}");
+            assert_ne!(changed, original, "an intact shard failed: {error:?}");
+        }
+    }
+}
+
 /// The input is a mode byte and edits of four bytes (a selector, a two-byte position and a value
 /// to xor in). Mode 0 edits the located ref of the pack table's root, mode 1 that of the location
 /// tree's root, mode 2 the pack table's record of the pack that holds the location node, and
-/// mode 3 a shard file (the selector picks the pack table's pack or the location tree's).
+/// mode 3 a shard file (the selector picks the pack table's pack or the location tree's). Modes 4
+/// to 7 read a location tree with an inner root whose children are short references into the
+/// pack that holds the node (`table_shared`): mode 4 edits the parent's CBOR before it is
+/// sealed (a hostile writer with a signing key), mode 5 the root's located ref, mode 6 swaps two
+/// shard files and mode 7 lays the parent before or between its children.
 ///
 /// # Panics
 ///
@@ -274,10 +314,13 @@ pub fn table_load(data: &[u8]) {
         ),
         Ok(expected.clone())
     );
+    // The tree with short children reads as built; the edits below damage it.
+    crate::table_shared::intact();
     if edits.len() < 4 {
         return;
     }
-    match mode % 4 {
+    match mode % 8 {
+        4..=7 => crate::table_shared::edited(mode % 8, edits),
         0 => {
             let bytes = encode(|e| fixture.table_root.reference.write(e));
             let Ok(reference) = LocatedRef::decode(&edited(&bytes, edits)) else {
@@ -333,24 +376,7 @@ pub fn table_load(data: &[u8]) {
                 }
             }
         }
-        _ => {
-            let mut files = fixture.shards.clone();
-            let which = fixture.shard_ids[usize::from(edits[0] % 2)];
-            let original = files[&which].clone();
-            let changed = edited(&original, &edits[..4]);
-            files.insert(which, changed.clone());
-            let read = read_table(fixture.table_root.clone(), &files)
-                .and_then(|table| read_locations(fixture.location_root.clone(), &table, &files));
-            match read {
-                Ok(found) => {
-                    assert_eq!(changed, original, "an edited shard read");
-                    assert_eq!(found, expected);
-                }
-                Err(error) => {
-                    assert!(allowed(error), "{error:?}");
-                    assert_ne!(changed, original, "an intact shard failed: {error:?}");
-                }
-            }
-        }
+        3 => shard_edit(edits, &expected),
+        _ => {}
     }
 }

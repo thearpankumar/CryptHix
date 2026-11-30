@@ -293,8 +293,11 @@ const TREE_READS: [(&str, &[u8]); 8] = [
 ];
 
 /// The `table_load` seeds: a mode and edits of the located ref of the pack table's root (0) or
-/// of the location tree's (1), of a record (2) or of a shard file (3).
-const TABLE_LOADS: [(&str, &[u8]); 8] = [
+/// of the location tree's (1), of a record (2) or of a shard file (3); modes 4 to 7 read a
+/// location tree whose inner root has short children in its own pack: the parent's CBOR edited
+/// and sealed again (4), the root's located ref edited (5), two shards swapped (6) and the parent
+/// laid before (selector 0) or between (1) its children (7).
+const TABLE_LOADS: [(&str, &[u8]); 18] = [
     ("intact", &[0]),
     ("table-root-offset", &[0, 0, 0, 0xc0, 1]),
     ("table-root-record", &[0, 0, 0, 0x40, 1]),
@@ -303,6 +306,16 @@ const TABLE_LOADS: [(&str, &[u8]); 8] = [
     ("record-sequence", &[2, 0, 0, 0x14, 1]),
     ("record-wrap", &[2, 0, 0, 0x60, 1]),
     ("shard-bytes", &[3, 1, 0x00, 0x90, 1]),
+    ("shared-unchanged", &[4, 0, 0, 0, 0]),
+    ("shared-parent-key", &[4, 0, 0, 10, 1]),
+    ("shared-parent-hash", &[4, 0, 0, 40, 1]),
+    ("shared-parent-offset", &[4, 0, 0, 0x60, 1]),
+    ("shared-parent-count", &[4, 0, 0, 0x90, 4]),
+    ("shared-root-offset", &[5, 0, 0, 0xc0, 1]),
+    ("shared-root-hash", &[5, 0, 0, 0x30, 1]),
+    ("shared-swap", &[6, 0, 0, 0, 0]),
+    ("shared-parent-first", &[7, 0, 0, 0, 0]),
+    ("shared-parent-between", &[7, 1, 0, 0, 0]),
 ];
 
 /// The `index_read` seeds: a mode, a pick and edits of a blob byte.
