@@ -11,4 +11,5 @@ pub(crate) const MANIFEST_LOC_KIND: u8 = 0x02;
 pub use chunk_limits::{MAX_SEALED_CHUNK_LEN, MIN_SEALED_CHUNK_LEN, check_chunk_lengths};
 pub use object_read::{ChunkPlaintext, ObjectRead, ReadComplete};
 pub use tree_roots::TreeRoots;
+pub(crate) use vault_reader::Reuse;
 pub use vault_reader::{TreeCounts, VaultReader};

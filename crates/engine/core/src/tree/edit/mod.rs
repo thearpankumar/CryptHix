@@ -1,0 +1,66 @@
+//! Editing a tree in place of rebuilding it (format spec FS-95 items 7 to 9, part 7d2).
+//!
+//! An edit applies sorted changes to a tree and writes only the nodes the changes touch and their
+//! paths to the root. The result is exactly the tree of a build from nothing of the same content
+//! under the same key: the same cuts at every level. One implementation serves all five trees.
+
+#[cfg(test)]
+mod cost_tests;
+#[cfg(test)]
+mod edit_tests;
+mod edit_tree;
+mod level_edit;
+mod old_levels;
+
+pub(crate) use edit_tree::{EditOutcome, edit_tree};
+
+use std::collections::BTreeMap;
+
+use crypthix_types::id::Epoch;
+
+use crate::blob::SplitKey;
+use crate::tree::{
+    NodeLimits, NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot,
+};
+
+/// Applies `changes` to the tree of `old` and returns its root: `Some(entry)` adds or replaces
+/// the entry under that key, `None` removes it (a key that is not there is ignored). Only the
+/// nodes the changes touch are read and stored, with their paths to the root, and nodes that come
+/// out as they were are kept by their old reference; the result is the tree that
+/// [`TreeWriter`](crate::tree::TreeWriter) builds from nothing for the same content under
+/// `split` (FS-95 item 9). If nothing changes, the old root is returned and `place` is never
+/// called. [`rebuild`](crate::tree::rebuild) is the full rebuild, for a re-seal under another
+/// epoch's key (FS-90) and for tests.
+///
+/// `active` is the epoch of the key that writes: nodes of the old tree are kept only if they name
+/// it, and a tree whose root names another epoch is rebuilt whole.
+///
+/// # Errors
+///
+/// [`RebuildError::OtherEpoch`] if a node below the root names another epoch,
+/// [`RebuildError::Read`] for the first error of an old node it reads, [`RebuildError::Write`]
+/// for an error of `place`, `Schema` if an added entry's key is not the one it is listed under
+/// and `Binding` if `split` is another kind's key.
+pub fn edit<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    place: P,
+    split: &SplitKey,
+    active: Epoch,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry + Clone,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: NodePlacer<Ref = R>,
+{
+    // A tree whose root names another epoch was cut under another key: it is rebuilt whole, the
+    // first commit after a rotation (FS-90), and every node of it is stored again.
+    if old.root().reference.blob().epoch != Some(active) {
+        return crate::tree::rebuild(old, changes, place, split);
+    }
+    match edit_tree(old, changes, place, split, NodeLimits::FORMAT_0, active)? {
+        EditOutcome::Unchanged => Ok(old.root().clone()),
+        EditOutcome::Changed(root) => Ok(root),
+    }
+}

@@ -21,7 +21,7 @@ use crate::index::{
 };
 use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
-use crate::read::{TreeRoots, VaultReader};
+use crate::read::{Reuse, TreeRoots, VaultReader};
 use crate::root::{
     DeviceName, EpochEntry, OpenedRoot, Predecessor, RootContent, RootDraft, RootInputs,
     SealedRoot, SupersededShareSet, seal_root,
@@ -42,7 +42,18 @@ impl From<RebuildError> for WriteError {
         match error {
             RebuildError::Read(error) => error.into(),
             RebuildError::Write(error) => error,
+            RebuildError::OtherEpoch => FormatError::Binding.into(),
         }
+    }
+}
+
+/// What a commit may keep of the base root's trees: nodes that name the active epoch, unless the
+/// root names garbage-collection candidates (FS-91).
+fn reuse_of(ctx: &Ctx<'_>, epoch: Epoch) -> Reuse {
+    if ctx.reuse_previous {
+        Reuse::Nodes(epoch)
+    } else {
+        Reuse::Nothing
     }
 }
 
@@ -376,7 +387,7 @@ impl<'a> Writer<'a> {
                     None => changes.remove(&IndexPath::try_new(path)?),
                 }
             }
-            return Ok(base.rebuild_index(changes, place, key.split_key())?);
+            return Ok(base.edit_index(changes, place, key.split_key(), reuse_of(ctx, epoch))?);
         }
         let mut check = BuildCheck::default();
         let mut writer = TreeWriter::new(place, key.split_key());
@@ -401,7 +412,12 @@ impl<'a> Writer<'a> {
             place_blob(&ctx.store, out, meta, MetaKind::KeyTable, key, epoch, cbor)
         };
         if let Some(base) = base {
-            return Ok(base.rebuild_key_table(changes, place, key.split_key())?);
+            return Ok(base.edit_key_table(
+                changes,
+                place,
+                key.split_key(),
+                reuse_of(ctx, epoch),
+            )?);
         }
         let mut writer = TreeWriter::new(place, key.split_key());
         for entry in changes.into_values().flatten() {
@@ -427,7 +443,11 @@ impl<'a> Writer<'a> {
         let State { out, meta, .. } = state;
         let place = LocatedPlacer::new(&ctx.store, out, meta, MetaKind::Location, key, epoch);
         if let Some(base) = base {
-            return Ok(base.rebuild_locations(changes, place, split)?);
+            let root = base.edit_locations(changes, place, split, reuse_of(ctx, epoch))?;
+            // A tree that comes out unchanged never reaches `finish_root`, which writes the pack
+            // the manifests and nodes are in: write it here, so nothing is left unwritten.
+            meta.flush(&ctx.store, out)?;
+            return Ok(root);
         }
         let mut writer = TreeWriter::new(place, split);
         for entry in changes.into_values().flatten() {
@@ -443,11 +463,6 @@ impl<'a> Writer<'a> {
         base: Option<&VaultReader<'_>>,
         epoch: Epoch,
     ) -> Result<TreeRoot<LocatedRef>, WriteError> {
-        let mut records: Vec<PackRecord> = base.map_or_else(Vec::new, |reader| {
-            reader.pack_table().iter().cloned().collect()
-        });
-        records.append(&mut state.out.records);
-        let table = PackTable::from_records(records)?;
         let key = self.ring.get(epoch)?.meta_key(MetaKind::PackTable)?;
         // The pack table lists the record of every pack that holds a located blob, so its own
         // nodes cannot lie in one of them (their hash would depend on a table that holds it):
@@ -460,6 +475,7 @@ impl<'a> Writer<'a> {
             ctx.device_id,
         );
         own.release();
+        let new_records: Vec<PackRecord> = std::mem::take(&mut state.out.records);
         let place = LocatedPlacer::new(
             &ctx.store,
             &mut state.out,
@@ -468,7 +484,39 @@ impl<'a> Writer<'a> {
             key,
             epoch,
         );
-        table.write(place, key.split_key())
+        let Some(base) = base else {
+            return PackTable::from_records(new_records)?.write(place, key.split_key());
+        };
+        // The new records come after every old one, each pack once (FS-58); the tree takes them
+        // at its right edge.
+        let last = base
+            .pack_table()
+            .iter()
+            .map(|r| r.pack_seq)
+            .max()
+            .unwrap_or(0);
+        if new_records
+            .first()
+            .is_some_and(|record| record.pack_seq <= last)
+            || new_records
+                .iter()
+                .any(|record| base.pack_table().record(&record.pack_id).is_some())
+        {
+            return Err(FormatError::Binding.into());
+        }
+        PackTable::from_records(new_records.clone())?;
+        if ctx.reuse_previous {
+            return Ok(base.edit_pack_table(
+                new_records,
+                place,
+                key.split_key(),
+                Reuse::Nodes(epoch),
+            )?);
+        }
+        // Kept nodes are off (the root names candidates): the whole table is written again.
+        let mut records: Vec<PackRecord> = base.pack_table().iter().cloned().collect();
+        records.extend(new_records);
+        PackTable::from_records(records)?.write(place, key.split_key())
     }
 
     /// Reads the new trees as a reader of the new root would, from the medium: every node,

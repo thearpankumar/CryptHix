@@ -173,6 +173,7 @@ mod tests {
 
     use super::*;
     use crate::pack::{LocKey, PackKeys, PackKind, build_pack};
+    use crate::table::BlobRef;
 
     #[test]
     fn the_offsets_of_a_view_are_those_the_pack_builder_gives_its_entries() {
@@ -207,5 +208,98 @@ mod tests {
             assert_eq!(view.offset(index), Some(entry.offset()), "blob {index}");
         }
         assert_eq!(view.offset(sizes.len()), None);
+    }
+
+    /// A view of a pack with two blobs, 100 and 60 bytes, the second the parent's place.
+    fn view_of(pack_id: PackId) -> (PackView<'static>, Vec<u8>) {
+        static FIRST: [u8; 100] = [7; 100];
+        static SECOND: [u8; 90] = [8; 90];
+        let view = PackView::new(
+            pack_id,
+            [
+                (BlobId::try_from_bytes([1; 32]).expect("id"), &FIRST[..]),
+                (BlobId::try_from_bytes([2; 32]).expect("id"), &SECOND[..]),
+            ]
+            .into_iter(),
+        );
+        (view, FIRST.to_vec())
+    }
+
+    /// An inner node whose one child names `blob` at `offset` and `length` in `pack_id`, with the
+    /// hash of `sealed`.
+    fn node_with_child(
+        pack_id: PackId,
+        blob: u8,
+        sealed: &[u8],
+        offset: u64,
+        length: u64,
+    ) -> Vec<u8> {
+        let mut record = crate::table::test_support::record(1, 1);
+        record.pack_id = pack_id;
+        let reference = LocatedRef::new(
+            BlobRef::to_sealed(
+                BlobId::try_from_bytes([blob; 32]).expect("id"),
+                sealed,
+                Some(crate::table::test_support::epoch(2)),
+            ),
+            record,
+            offset,
+            length,
+        );
+        crate::tree::node::encode_inner(
+            1,
+            &[crate::tree::Child {
+                first_key: vec![1],
+                reference,
+                count: 1,
+            }],
+        )
+        .expect("encodes")
+    }
+
+    #[test]
+    fn a_child_in_this_pack_must_be_one_of_its_blobs_at_its_place_with_its_hash() {
+        // F-031: the lie that the read-back test used (an ID that is in the pack) is a different
+        // check from a child that names this pack but is not one of its blobs.
+        let pack_id = PackId::try_from_bytes([4; 16]).expect("non-zero");
+        let (view, first) = view_of(pack_id);
+        for kind in [MetaKind::Location, MetaKind::PackTable] {
+            let ok = node_with_child(pack_id, 1, &first, 0, 100);
+            check_links(kind, 1, &ok, &view, 1).expect("a good child passes");
+            for (what, plain) in [
+                (
+                    "a blob that is not in the pack",
+                    node_with_child(pack_id, 9, &first, 0, 100),
+                ),
+                (
+                    "the wrong offset",
+                    node_with_child(pack_id, 1, &first, 1, 100),
+                ),
+                (
+                    "the wrong length",
+                    node_with_child(pack_id, 1, &first, 0, 99),
+                ),
+                (
+                    "the wrong hash",
+                    node_with_child(pack_id, 1, &[0; 100], 0, 100),
+                ),
+                (
+                    "the node itself",
+                    node_with_child(pack_id, 2, &first, 100, 90),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        check_links(kind, 1, &plain, &view, 1),
+                        Err(WriteError::ReadBack | WriteError::Format(_))
+                    ),
+                    "{kind:?}: {what}"
+                );
+            }
+            // A child in another pack is the final read's to check, not this one's.
+            let other = PackId::try_from_bytes([5; 16]).expect("non-zero");
+            let elsewhere = node_with_child(other, 9, &first, 0, 100);
+            check_links(kind, 1, &elsewhere, &view, 1).expect("left to the read through the root");
+        }
     }
 }

@@ -20,6 +20,7 @@
 //! width is known, a level falls by exactly one per step, so no loop is possible, and a key
 //! range is handed down so a node shared by two parents cannot repeat keys.
 
+mod edit;
 mod limits;
 #[cfg(test)]
 mod locality_tests;
@@ -41,6 +42,7 @@ mod tree_ref;
 mod tree_root;
 mod tree_writer;
 
+pub use edit::edit;
 pub(crate) use limits::NodeLimits;
 pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES, MIN_NODE_ITEMS, TARGET_SHIFT};
 pub use node::Child;

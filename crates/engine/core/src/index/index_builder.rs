@@ -6,8 +6,10 @@ use crypthix_types::format_error::FormatError;
 
 use crate::index::writer_rules::{BuildCheck, check_changes};
 use crate::index::{IndexChanges, IndexEntry, IndexRoot};
+use crypthix_types::id::Epoch;
+
 use crate::table::BlobRef;
-use crate::tree::{NodeSource, RebuildError, TreeReader, rebuild, write_sealed_tree};
+use crate::tree::{NodeSource, RebuildError, TreeReader, edit, rebuild, write_sealed_tree};
 
 /// Builds the index of `entries`, which must come in strictly increasing path order, and seals
 /// every node under `key` (the key of kind 0x03 of an epoch). The blobs and the root come back;
@@ -70,6 +72,29 @@ where
 {
     check_changes(old, &changes.changes)?;
     Ok(rebuild(old, changes.changes, place, split)?.into())
+}
+
+/// Applies `changes` to the index of `old`, writing only the nodes they touch (see
+/// [`edit`](crate::tree::edit)), after the checks of [`rebuild_index`]: the writer rules of
+/// FS-96 for every changed path (`Path`).
+///
+/// # Errors
+///
+/// [`RebuildError::Read`] for the first error of the old index, [`RebuildError::Write`] for an
+/// error of the writer or of `place`.
+pub fn edit_index<S, P>(
+    old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
+    changes: IndexChanges,
+    place: P,
+    split: &SplitKey,
+    active: Epoch,
+) -> Result<IndexRoot, RebuildError>
+where
+    S: NodeSource<BlobRef>,
+    P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
+{
+    check_changes(old, &changes.changes)?;
+    Ok(edit(old, changes.changes, place, split, active)?.into())
 }
 
 #[cfg(test)]

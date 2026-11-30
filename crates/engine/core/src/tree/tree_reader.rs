@@ -140,6 +140,11 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         }
     }
 
+    /// The root this reader was given.
+    pub(crate) const fn root(&self) -> &TreeRoot<R> {
+        &self.root
+    }
+
     /// Every entry in key order.
     pub fn iter(&mut self) -> TreeIter<'_, 'keys, E, R, S> {
         TreeIter {
@@ -174,7 +179,7 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
 
     /// Fetches, checks and decodes one node, which must be at `level`, hold `count` entries,
     /// start at `first` (if given) and hold only keys below `hi` (if given).
-    fn load(
+    pub(crate) fn load(
         &mut self,
         reference: &R,
         level: u8,

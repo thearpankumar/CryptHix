@@ -35,6 +35,10 @@ pub trait NodePlacer: sealed::Sealed {
     /// [`FormatError::Limit`] if it nests too deep.
     fn cut_len(&self, handle: &Self::Handle) -> Result<usize, FormatError>;
 
+    /// The handle of a node of the base root's own verified tree that a new parent keeps as it
+    /// is (part 7d2): the reference as a reader resolved it, in its full form.
+    fn kept(&self, reference: &Self::Ref) -> Self::Handle;
+
     /// Stores a leaf and returns its handle.
     ///
     /// # Errors
@@ -103,6 +107,10 @@ where
 
     fn cut_len(&self, handle: &R) -> Result<usize, FormatError> {
         handle.cut_len()
+    }
+
+    fn kept(&self, reference: &R) -> R {
+        reference.clone()
     }
 
     fn place_leaf(&mut self, cbor: &[u8]) -> Result<R, WriteError> {

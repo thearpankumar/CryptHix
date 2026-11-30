@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DekId, ObjectId};
+use crypthix_types::id::{DekId, Epoch, ObjectId};
 
 use crate::blob::{MetaKind, SplitKey};
 use crate::error::{ReadError, WriteError};
@@ -17,6 +17,38 @@ use crate::table::{
     LocationEntry, PackCache, PackReader, PackTable,
 };
 use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
+
+/// Whether an edit may keep nodes of the base root's own trees.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Reuse {
+    /// Keep a node of the base tree that names this (the active) epoch.
+    Nodes(Epoch),
+    /// Keep nothing: rebuild each tree whole and store every node again (FS-91: while the root
+    /// names garbage-collection candidates, a kept node could lie in a pack that is one).
+    Nothing,
+}
+
+impl Reuse {
+    /// Edits or rebuilds `old`.
+    fn apply<E, R, S, P>(
+        self,
+        old: &mut TreeReader<'_, E, R, S>,
+        changes: BTreeMap<Vec<u8>, Option<E>>,
+        place: P,
+        split: &SplitKey,
+    ) -> Result<TreeRoot<R>, RebuildError>
+    where
+        E: crate::tree::TreeEntry + Clone,
+        R: crate::tree::TreeRef,
+        S: crate::tree::NodeSource<R>,
+        P: NodePlacer<Ref = R>,
+    {
+        match self {
+            Reuse::Nodes(active) => crate::tree::edit(old, changes, place, split, active),
+            Reuse::Nothing => crate::tree::rebuild(old, changes, place, split),
+        }
+    }
+}
 
 /// Reads from the trees of one root: the path index, the key table, the location tree and the
 /// pack table, through a backend that is not trusted. Every node, pack and shard is checked as
@@ -229,12 +261,13 @@ impl<'a> VaultReader<'a> {
         Ok(counts)
     }
 
-    /// Rebuilds the path index with `changes`, handing each new node to `place`.
-    pub(crate) fn rebuild_index<P>(
+    /// Edits the path index with `changes`, handing each new node to `place`.
+    pub(crate) fn edit_index<P>(
         &self,
         changes: IndexChanges,
         place: P,
         split: &SplitKey,
+        reuse: Reuse,
     ) -> Result<IndexRoot, RebuildError>
     where
         P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
@@ -244,15 +277,21 @@ impl<'a> VaultReader<'a> {
             IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
         let mut index =
             TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
-        crate::index::rebuild_index(&mut index, changes, place, split)
+        match reuse {
+            Reuse::Nodes(active) => {
+                crate::index::edit_index(&mut index, changes, place, split, active)
+            }
+            Reuse::Nothing => crate::index::rebuild_index(&mut index, changes, place, split),
+        }
     }
 
-    /// Rebuilds the key table with `changes`.
-    pub(crate) fn rebuild_key_table<P>(
+    /// Edits the key table with `changes`.
+    pub(crate) fn edit_key_table<P>(
         &self,
         changes: BTreeMap<Vec<u8>, Option<KeyEntry>>,
         place: P,
         split: &SplitKey,
+        reuse: Reuse,
     ) -> Result<TreeRoot<BlobRef>, RebuildError>
     where
         P: FnMut(u8, &[u8]) -> Result<BlobRef, WriteError>,
@@ -266,21 +305,48 @@ impl<'a> VaultReader<'a> {
         );
         let mut keys =
             TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
-        crate::tree::rebuild(&mut keys, changes, place, split)
+        reuse.apply(&mut keys, changes, place, split)
     }
 
-    /// Rebuilds the location tree with `changes`.
-    pub(crate) fn rebuild_locations<P>(
+    /// Edits the pack table: adds `records` (new packs, in `pack_seq` order after every record
+    /// of the table) with only the nodes of its right edge written. The nodes go to `place`,
+    /// which must not put them in a pack the table lists.
+    pub(crate) fn edit_pack_table<P>(
+        &self,
+        records: Vec<crate::table::PackRecord>,
+        place: P,
+        split: &SplitKey,
+        reuse: Reuse,
+    ) -> Result<TreeRoot<LocatedRef>, RebuildError>
+    where
+        P: NodePlacer<Ref = LocatedRef>,
+    {
+        let changes: BTreeMap<Vec<u8>, Option<crate::table::PackRecord>> = records
+            .into_iter()
+            .map(|record| (record.pack_seq.to_be_bytes().to_vec(), Some(record)))
+            .collect();
+        let source = LocatedSource::new(self.packs(), MetaKind::PackTable, None);
+        let mut table = TreeReader::<crate::table::PackRecord, _, _>::new(
+            self.roots.pack_table.clone(),
+            self.ring,
+            source,
+        )?;
+        reuse.apply(&mut table, changes, place, split)
+    }
+
+    /// Edits the location tree with `changes`.
+    pub(crate) fn edit_locations<P>(
         &self,
         changes: BTreeMap<Vec<u8>, Option<LocationEntry>>,
         place: P,
         split: &SplitKey,
+        reuse: Reuse,
     ) -> Result<TreeRoot<LocatedRef>, RebuildError>
     where
         P: NodePlacer<Ref = LocatedRef>,
     {
         let mut locations = self.location_tree()?;
-        crate::tree::rebuild(&mut locations, changes, place, split)
+        reuse.apply(&mut locations, changes, place, split)
     }
 }
 

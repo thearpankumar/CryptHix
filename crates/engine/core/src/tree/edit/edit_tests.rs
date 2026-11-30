@@ -1,0 +1,376 @@
+//! The edit against a sorted-map model and against a build from nothing.
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+
+use super::{EditOutcome, edit_tree};
+use crate::blob::{Force, SplitKey, seal_meta_blob};
+use crate::error::WriteError;
+use crate::table::BlobRef;
+use crate::tree::node::Body;
+use crate::tree::test_support::{Fat, Item, Store, forced, item, node_key, ring, split};
+use crate::tree::{NodeLimits, TreeEntry, TreeReader, TreeRoot, TreeWriter};
+
+/// A small node: at most 6 items, natural cuts at 1 in 4 after at least 3 items.
+const SMALL: NodeLimits = NodeLimits {
+    fanout: 6,
+    max_bytes: 1 << 21,
+    min_items: 3,
+    target_shift: 2,
+};
+
+/// Entries the tests make from a number and a variant.
+trait Entry: TreeEntry + Clone + PartialEq + Debug {
+    fn make(key: u32, variant: u8) -> Self;
+}
+
+impl Entry for Item {
+    fn make(key: u32, variant: u8) -> Self {
+        Item {
+            key,
+            value: variant,
+        }
+    }
+}
+
+impl Entry for Fat {
+    fn make(key: u32, variant: u8) -> Self {
+        Fat::new(key, 8, 10 + usize::from(variant % 90))
+    }
+}
+
+/// What a tree looks like, apart from its references: per level the first key, count and width
+/// of every node, and the entries in order.
+type Shape<E> = (Vec<Vec<(Vec<u8>, u64, usize)>>, Vec<E>);
+
+fn placer(store: &Store) -> impl FnMut(u8, &[u8]) -> Result<BlobRef, WriteError> + '_ {
+    |_level, cbor| Ok(store.put(seal_meta_blob(&node_key(), cbor)?))
+}
+
+fn build<E: Entry>(
+    store: &Store,
+    limits: NodeLimits,
+    split: &SplitKey,
+    model: &BTreeMap<u32, E>,
+) -> TreeRoot<BlobRef> {
+    let mut writer = TreeWriter::with_limits(placer(store), split, limits);
+    for entry in model.values() {
+        writer.push(entry.clone()).expect("pushes");
+    }
+    writer.finish().expect("finishes")
+}
+
+fn shape<E: Entry>(store: &Store, root: &TreeRoot<BlobRef>, limits: NodeLimits) -> Shape<E> {
+    let keys = ring();
+    let mut reader =
+        TreeReader::<E, BlobRef, _>::with_limits(root.clone(), &keys, store.source(), limits)
+            .expect("opens");
+    let mut levels: Vec<Vec<(Vec<u8>, u64, usize)>> = Vec::new();
+    let mut current = vec![(root.reference, Vec::new(), root.count)];
+    let mut first = true;
+    for level in (0..=root.level).rev() {
+        let mut next = Vec::new();
+        let mut row = Vec::new();
+        for (reference, first_key, count) in &current {
+            let key = (!first).then_some(first_key.as_slice());
+            let node = reader
+                .load(reference, level, key, None, *count)
+                .expect("loads");
+            match node.body {
+                Body::Leaf(entries) => {
+                    row.push((
+                        entries
+                            .first()
+                            .map_or_else(Vec::new, |e| e.key().into_owned()),
+                        node.count,
+                        entries.len(),
+                    ));
+                }
+                Body::Inner(children) => {
+                    row.push((children[0].first_key.clone(), node.count, children.len()));
+                    for child in children {
+                        next.push((child.reference, child.first_key, child.count));
+                    }
+                }
+            }
+        }
+        first = false;
+        levels.push(row);
+        current = next;
+    }
+    let entries: Vec<E> = reader.iter().map(|e| e.expect("reads")).collect();
+    (levels, entries)
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, below: u32) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        u32::try_from((self.0 >> 33) % u64::from(below)).expect("small")
+    }
+}
+
+/// A tree and the model it must equal.
+struct Fixture<E: Entry> {
+    store: Store,
+    model: BTreeMap<u32, E>,
+    root: TreeRoot<BlobRef>,
+    limits: NodeLimits,
+    split: &'static SplitKey,
+}
+
+impl<E: Entry> Fixture<E> {
+    fn new(limits: NodeLimits, split: &'static SplitKey, keys: impl Iterator<Item = u32>) -> Self {
+        let store = Store::default();
+        let model: BTreeMap<u32, E> = keys.map(|k| (k, E::make(k, 1))).collect();
+        let root = build(&store, limits, split, &model);
+        Self {
+            store,
+            model,
+            root,
+            limits,
+            split,
+        }
+    }
+
+    /// Applies the changes to the model and to the tree by an edit, and checks the result.
+    fn apply(&mut self, changes: &BTreeMap<u32, Option<u8>>, what: &str) {
+        let mut by_key: BTreeMap<Vec<u8>, Option<E>> = BTreeMap::new();
+        for (key, change) in changes {
+            let entry = change.map(|variant| E::make(*key, variant));
+            match &entry {
+                Some(entry) => self.model.insert(*key, entry.clone()),
+                None => self.model.remove(key),
+            };
+            let bytes = E::make(*key, 0).key().into_owned();
+            by_key.insert(bytes, entry);
+        }
+        let keys = ring();
+        let mut reader =
+            TreeReader::with_limits(self.root.clone(), &keys, self.store.source(), self.limits)
+                .expect("opens");
+        match edit_tree(
+            &mut reader,
+            by_key,
+            placer(&self.store),
+            self.split,
+            self.limits,
+            crate::table::test_support::epoch(2),
+        )
+        .expect("edits")
+        {
+            EditOutcome::Unchanged => {}
+            EditOutcome::Changed(new) => self.root = new,
+        }
+        self.check(what);
+    }
+
+    /// The tree equals a build of the model: level, count, shape and entries.
+    fn check(&self, what: &str) {
+        let fresh_store = Store::default();
+        let fresh = build(&fresh_store, self.limits, self.split, &self.model);
+        assert_eq!(self.root.level, fresh.level, "{what}");
+        assert_eq!(self.root.count, fresh.count, "{what}");
+        let edited: Shape<E> = shape(&self.store, &self.root, self.limits);
+        let built: Shape<E> = shape(&fresh_store, &fresh, self.limits);
+        assert_eq!(edited, built, "{what}");
+        let wanted: Vec<E> = self.model.values().cloned().collect();
+        assert_eq!(edited.1, wanted, "{what}");
+    }
+}
+
+/// Random batches of inserts, removals and value changes.
+fn run<E: Entry>(
+    limits: NodeLimits,
+    split: &'static SplitKey,
+    seed: u64,
+    start: u32,
+    span: u32,
+    batches: usize,
+) {
+    let mut fixture: Fixture<E> = Fixture::new(limits, split, (0..start).map(|k| k * 2));
+    let mut rng = Lcg(seed);
+    for batch in 0..batches {
+        let mut changes: BTreeMap<u32, Option<u8>> = BTreeMap::new();
+        for _ in 0..=rng.next(5) {
+            let key = rng.next(span);
+            let change = match rng.next(3) {
+                0 => None,
+                _ => Some(u8::try_from(rng.next(250)).expect("small")),
+            };
+            changes.insert(key, change);
+        }
+        fixture.apply(&changes, &format!("seed {seed} batch {batch}"));
+    }
+}
+
+#[test]
+fn edits_equal_a_build_from_nothing_with_natural_cuts() {
+    for seed in 0..12 {
+        run::<Item>(SMALL, split(), seed, 60, 200, 25);
+    }
+}
+
+#[test]
+fn edits_equal_a_build_from_nothing_when_every_cut_is_forced() {
+    let limits = NodeLimits::sized(5, 1 << 21);
+    for seed in 0..6 {
+        run::<Item>(limits, split(), seed, 40, 120, 20);
+    }
+}
+
+#[test]
+fn edits_equal_a_build_when_every_item_or_none_is_a_candidate() {
+    for force in [Force::Always, Force::Never] {
+        for seed in 0..6 {
+            run::<Item>(SMALL, forced(force), seed, 40, 120, 20);
+        }
+    }
+}
+
+#[test]
+fn an_empty_tree_grows_and_a_tree_empties() {
+    run::<Item>(SMALL, split(), 99, 0, 30, 30);
+    run::<Item>(SMALL, split(), 98, 3, 8, 40);
+}
+
+#[test]
+fn edits_equal_a_build_in_a_deep_tree() {
+    let narrow = NodeLimits {
+        fanout: 4,
+        max_bytes: 1 << 21,
+        min_items: 2,
+        target_shift: 2,
+    };
+    for seed in 0..4 {
+        run::<Item>(narrow, split(), seed, 400, 1000, 25);
+    }
+}
+
+#[test]
+fn edits_equal_a_build_when_sizes_force_the_cuts() {
+    // Entries of 25 to 120 bytes in nodes of 300: size cuts fall between natural ones.
+    for (shift, min_items) in [(3, 3), (0, 2)] {
+        let limits = NodeLimits {
+            fanout: 40,
+            max_bytes: 300,
+            min_items,
+            target_shift: shift,
+        };
+        for seed in 0..5 {
+            run::<Fat>(limits, split(), seed, 80, 260, 25);
+        }
+    }
+    run::<Fat>(
+        NodeLimits::sized(40, 300),
+        forced(Force::Never),
+        7,
+        80,
+        260,
+        25,
+    );
+}
+
+#[test]
+fn ranges_the_front_the_end_and_everything_are_edited_like_single_entries() {
+    for limits in [SMALL, NodeLimits::sized(5, 1 << 21)] {
+        let mut fixture: Fixture<Item> = Fixture::new(limits, split(), (0..300).map(|k| k * 2));
+        let range = |from: u32, to: u32, change: Option<u8>| -> BTreeMap<u32, Option<u8>> {
+            (from..to).map(|k| (k, change)).collect()
+        };
+        fixture.apply(&range(0, 40, None), "front removed");
+        fixture.apply(&range(560, 700, None), "end removed");
+        fixture.apply(&range(200, 260, None), "middle removed");
+        fixture.apply(&range(0, 30, Some(5)), "front inserted");
+        fixture.apply(&range(900, 960, Some(5)), "end inserted");
+        fixture.apply(&range(300, 340, Some(9)), "middle values changed");
+        fixture.apply(&range(0, 2000, None), "everything removed");
+        fixture.apply(&range(10, 400, Some(1)), "grown again");
+        fixture.apply(&range(0, 2000, Some(2)), "everything replaced");
+    }
+}
+
+#[test]
+fn a_change_that_changes_nothing_keeps_the_old_root_and_writes_nothing() {
+    let mut fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..100).map(|k| k * 2));
+    let before = fixture.store.len();
+    let root = fixture.root.clone();
+    // The same entry again, a removal of a key that is not there.
+    let mut changes: BTreeMap<u32, Option<u8>> = BTreeMap::new();
+    changes.insert(40, Some(1));
+    changes.insert(41, None);
+    fixture.apply(&changes, "no change");
+    assert_eq!(fixture.root, root);
+    // Entries made with variant 1 equal the ones built, so the leaf came out the same.
+    assert_eq!(fixture.store.len(), before, "nothing was written");
+    fixture.apply(&BTreeMap::new(), "empty changes");
+    assert_eq!(fixture.store.len(), before);
+}
+
+#[test]
+fn a_node_of_another_epoch_is_never_kept_and_its_tree_is_rebuilt_whole() {
+    let fixture: Fixture<Item> =
+        Fixture::new(NodeLimits::FORMAT_0, split(), (0..3000).map(|k| k * 2));
+    let keys = ring();
+    let other = crate::table::test_support::epoch(3);
+    let change = |key: u32| -> BTreeMap<Vec<u8>, Option<Item>> {
+        BTreeMap::from([(key.to_be_bytes().to_vec(), Some(item(key)))])
+    };
+    // The edit itself refuses to keep a node of epoch 2 when epoch 3 is active. It may have
+    // stored nodes of lower levels by then: they are unreferenced, and the error stops the
+    // commit before any root is put.
+    let mut reader = TreeReader::with_limits(
+        fixture.root.clone(),
+        &keys,
+        fixture.store.source(),
+        NodeLimits::FORMAT_0,
+    )
+    .expect("opens");
+    let refused = edit_tree(
+        &mut reader,
+        change(7),
+        placer(&fixture.store),
+        split(),
+        NodeLimits::FORMAT_0,
+        other,
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::tree::RebuildError::OtherEpoch)
+    ));
+    let before = fixture.store.len();
+    // The public edit rebuilds the tree whole: every node of the new tree is stored again, and
+    // the tree is the tree of the new content.
+    let mut reader = TreeReader::with_limits(
+        fixture.root.clone(),
+        &keys,
+        fixture.store.source(),
+        NodeLimits::FORMAT_0,
+    )
+    .expect("opens");
+    let root = crate::tree::edit(
+        &mut reader,
+        change(7),
+        placer(&fixture.store),
+        split(),
+        other,
+    )
+    .expect("rebuilds");
+    let mut model = fixture.model.clone();
+    model.insert(7, item(7));
+    let fresh_store = Store::default();
+    let fresh = build(&fresh_store, NodeLimits::FORMAT_0, split(), &model);
+    assert_eq!(
+        shape::<Item>(&fixture.store, &root, NodeLimits::FORMAT_0),
+        shape::<Item>(&fresh_store, &fresh, NodeLimits::FORMAT_0)
+    );
+    assert_eq!(
+        fixture.store.len() - before,
+        fresh_store.len(),
+        "every node of the new tree is stored again"
+    );
+}

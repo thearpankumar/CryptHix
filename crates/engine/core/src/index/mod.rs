@@ -26,7 +26,7 @@ pub(crate) mod test_support;
 mod writer_rules;
 
 pub use file_entry::FileEntry;
-pub use index_builder::{build_index, rebuild_index};
+pub use index_builder::{build_index, edit_index, rebuild_index};
 pub use index_changes::IndexChanges;
 pub use index_entry::{EntryKind, IndexEntry, MAX_UNKNOWN_BYTES};
 pub use index_listing::{Children, ListedChild, Walk};

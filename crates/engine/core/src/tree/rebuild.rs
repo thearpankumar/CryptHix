@@ -21,6 +21,9 @@ pub enum RebuildError {
     Read(ReadError),
     /// The new tree could not be written.
     Write(WriteError),
+    /// A node the edit would keep names another epoch than the active one: the tree was cut
+    /// under another key and is rebuilt, never edited (FS-95 item 6, FS-90).
+    OtherEpoch,
 }
 
 impl fmt::Display for RebuildError {
@@ -28,6 +31,7 @@ impl fmt::Display for RebuildError {
         f.write_str(match self {
             RebuildError::Read(_) => "the old tree did not read",
             RebuildError::Write(_) => "the new tree could not be written",
+            RebuildError::OtherEpoch => "a node to keep names another epoch than the active one",
         })
     }
 }
@@ -37,6 +41,7 @@ impl Error for RebuildError {
         match self {
             RebuildError::Read(error) => Some(error),
             RebuildError::Write(error) => Some(error),
+            RebuildError::OtherEpoch => None,
         }
     }
 }

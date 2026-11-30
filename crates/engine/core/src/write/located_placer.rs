@@ -37,10 +37,6 @@ impl PlacedRef {
     /// a full reference (a child that its old parent wrote short was resolved with that parent's
     /// record). The new parent writes it short if the new parent lies in the same pack and full
     /// otherwise, with this record, which must equal the pack table's (FS-58).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the edits of part 7d2 call it; tested here")
-    )]
     pub(crate) fn kept(reference: LocatedRef) -> Self {
         Self {
             pack_id: reference.record.pack_id,
@@ -180,8 +176,17 @@ impl NodePlacer for LocatedPlacer<'_, '_, '_> {
     type Handle = PlacedRef;
 
     fn cut_len(&self, handle: &PlacedRef) -> Result<usize, FormatError> {
+        // A kept child counts by its own record, k and m included (F-030); a child this commit
+        // writes by the format 0 writer's pack, whose record has one shard.
+        if let Some(record) = &handle.kept {
+            return LocatedRef::new(handle.reference, record.clone(), 0, 0).cut_len();
+        }
         let stub = stub_located_with(handle.pack_id, 0, handle.shards())?;
         LocatedRef::new(handle.reference, stub.record, 0, 0).cut_len()
+    }
+
+    fn kept(&self, reference: &LocatedRef) -> PlacedRef {
+        PlacedRef::kept(reference.clone())
     }
 
     fn place_leaf(&mut self, cbor: &[u8]) -> Result<PlacedRef, WriteError> {
@@ -422,6 +427,41 @@ mod tests {
         full.offset = 1_000;
         full.length = 700;
         full
+    }
+
+    #[test]
+    fn a_kept_child_is_counted_by_the_length_of_its_own_record() {
+        // F-030: k = 30 and m = 30 are two bytes each, where a stub of k = 1 and m = n - 1
+        // counted one byte for k, so the placer was a byte short.
+        let ring = ring();
+        let backend = MemoryBackend::new();
+        let store = PackStore {
+            backend: &backend,
+            ring: &ring,
+            epoch: epoch(2),
+        };
+        let mut out = outputs();
+        let mut meta = meta(&ring, 18);
+        let key = ring
+            .get(epoch(2))
+            .expect("epoch")
+            .meta_key(MetaKind::Location)
+            .expect("key");
+        let placer = LocatedPlacer::new(
+            &store,
+            &mut out,
+            &mut meta,
+            MetaKind::Location,
+            key,
+            epoch(2),
+        );
+        let mut kept = kept_child(60);
+        kept.record.k = 30;
+        kept.record.m = 30;
+        let counted = placer
+            .cut_len(&PlacedRef::kept(kept.clone()))
+            .expect("counts");
+        assert_eq!(counted, kept.cut_len().expect("counts"));
     }
 
     #[test]
@@ -767,6 +807,9 @@ mod tests {
         type Handle = PlacedRef;
         fn cut_len(&self, h: &PlacedRef) -> Result<usize, FormatError> {
             self.inner.cut_len(h)
+        }
+        fn kept(&self, reference: &LocatedRef) -> PlacedRef {
+            self.inner.kept(reference)
         }
         fn place_leaf(&mut self, cbor: &[u8]) -> Result<PlacedRef, WriteError> {
             let placed = self.inner.place_leaf(cbor);
