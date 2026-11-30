@@ -11,7 +11,7 @@ mod memory_backend;
 mod op;
 
 pub use crash_points::{
-    CrashFailure, CrashPoint, for_each_crash_point, for_each_crash_point_reads_vary,
+    CrashFailure, CrashPoint, for_each_case, for_each_crash_point, for_each_crash_point_reads_vary,
     for_each_crash_point_shaped,
 };
 pub use fault::{Fault, ReadLie};

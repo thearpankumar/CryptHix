@@ -6,6 +6,7 @@
 //! shard it names is complete.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crypthix_testkit::{CrashFailure, Fault, FaultBackend, MemoryBackend, for_each_crash_point};
@@ -95,9 +96,9 @@ fn invariants(store: &MemoryBackend) -> Result<(), String> {
 
 #[test]
 fn every_crash_point_leaves_a_valid_root() {
-    let mut points = Vec::new();
+    let points = Mutex::new(Vec::new());
     let total = for_each_crash_point(setup, commit, |point, store| {
-        points.push(point.after);
+        points.lock().expect("not poisoned").push(point.after);
         if point.after == point.total && store.file(&root(2)).is_none() {
             return Err("a commit that ran to the end left no new root".to_owned());
         }
@@ -106,6 +107,8 @@ fn every_crash_point_leaves_a_valid_root() {
     .expect("the commit order is crash safe");
     // Three shard writes, three read-backs and the root.
     assert_eq!(total, 7);
+    let mut points = points.into_inner().expect("not poisoned");
+    points.sort_unstable();
     assert_eq!(points, (0..=7).collect::<Vec<_>>(), "k = 0 through N");
 }
 

@@ -2,6 +2,10 @@
 
 use std::error::Error;
 use std::fmt;
+use std::panic;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 use crypthix_types::backend::{Backend, BackendError};
 
@@ -74,9 +78,9 @@ impl Error for CrashFailure {}
 ///
 /// As [`for_each_crash_point`].
 pub fn for_each_crash_point_shaped<T>(
-    setup: impl Fn() -> MemoryBackend,
-    workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
-    check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
+    setup: impl Fn() -> MemoryBackend + Sync,
+    workload: impl Fn(&dyn Backend) -> Result<T, BackendError> + Sync,
+    check: impl Fn(CrashPoint, &MemoryBackend) -> Result<(), String> + Sync,
 ) -> Result<u64, CrashFailure> {
     drive(setup, workload, check, same_shape)
 }
@@ -96,9 +100,9 @@ pub fn for_each_crash_point_shaped<T>(
 /// As [`for_each_crash_point`], where a run is nondeterministic if its writes differ from the dry
 /// run's.
 pub fn for_each_crash_point_reads_vary<T>(
-    setup: impl Fn() -> MemoryBackend,
-    workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
-    mut check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
+    setup: impl Fn() -> MemoryBackend + Sync,
+    workload: impl Fn(&dyn Backend) -> Result<T, BackendError> + Sync,
+    check: impl Fn(CrashPoint, &MemoryBackend) -> Result<(), String> + Sync,
 ) -> Result<u64, CrashFailure> {
     /// Crash points past the dry run's count: a run may make a few more reads.
     const SLACK: u64 = 12;
@@ -113,7 +117,7 @@ pub fn for_each_crash_point_reads_vary<T>(
     let total = dry.ops();
     let log = dry.log();
     let dry_writes = writes(&log);
-    for after in 0..=total + SLACK {
+    run_points(total + SLACK, |after| {
         let backend = FaultBackend::new(setup(), Fault::CrashAfter(after));
         let _ = workload(&backend);
         let last = after
@@ -133,8 +137,8 @@ pub fn for_each_crash_point_reads_vary<T>(
             return Err(CrashFailure::Nondeterministic { point });
         }
         let survivor = backend.into_inner();
-        check(point, &survivor).map_err(|message| CrashFailure::Invariant { point, message })?;
-    }
+        check(point, &survivor).map_err(|message| CrashFailure::Invariant { point, message })
+    })?;
     Ok(total)
 }
 
@@ -169,25 +173,25 @@ fn same_shape(a: &Op, b: &Op) -> bool {
 /// from the dry run's, or [`CrashFailure::Invariant`] for the first crash point whose check
 /// fails.
 pub fn for_each_crash_point<T>(
-    setup: impl Fn() -> MemoryBackend,
-    workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
-    check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
+    setup: impl Fn() -> MemoryBackend + Sync,
+    workload: impl Fn(&dyn Backend) -> Result<T, BackendError> + Sync,
+    check: impl Fn(CrashPoint, &MemoryBackend) -> Result<(), String> + Sync,
 ) -> Result<u64, CrashFailure> {
     drive(setup, workload, check, |a, b| a == b)
 }
 
 fn drive<T>(
-    setup: impl Fn() -> MemoryBackend,
-    workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
-    mut check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
-    same_op: impl Fn(&Op, &Op) -> bool,
+    setup: impl Fn() -> MemoryBackend + Sync,
+    workload: impl Fn(&dyn Backend) -> Result<T, BackendError> + Sync,
+    check: impl Fn(CrashPoint, &MemoryBackend) -> Result<(), String> + Sync,
+    same_op: impl Fn(&Op, &Op) -> bool + Sync,
 ) -> Result<u64, CrashFailure> {
     let dry = FaultBackend::new(setup(), Fault::None);
     workload(&dry).map_err(CrashFailure::DryRun)?;
     let total = dry.ops();
     let log = dry.log();
 
-    for after in 0..=total {
+    run_points(total, |after| {
         let backend = FaultBackend::new(setup(), Fault::CrashAfter(after));
         // A crashed workload's result is meaningless; only the surviving files matter.
         let _ = workload(&backend);
@@ -210,7 +214,98 @@ fn drive<T>(
             return Err(CrashFailure::Nondeterministic { point });
         }
         let survivor = backend.into_inner();
-        check(point, &survivor).map_err(|message| CrashFailure::Invariant { point, message })?;
-    }
+        check(point, &survivor).map_err(|message| CrashFailure::Invariant { point, message })
+    })?;
     Ok(total)
+}
+
+/// Runs `one` for every case `0..cases` on several threads, each case once, and returns the
+/// error of the lowest failing case (the same on every run); `Ok` if none fails. A panic in
+/// `one` fails the caller with its own message. For the fault loops of other tests, whose cases
+/// are the cells of a table (a lie at a read, a damage to a shard).
+///
+/// # Errors
+///
+/// The error of the lowest case that fails.
+pub fn for_each_case<E: Send>(
+    cases: u64,
+    one: impl Fn(u64) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    match cases.checked_sub(1) {
+        Some(last) => run_points(last, one),
+        None => Ok(()),
+    }
+}
+
+/// The most threads that run crash points at once. Each holds a copy of the store and runs a
+/// whole workload, which for a commit maps protected buffers of its own, so the count is
+/// bounded whatever the machine offers: 8 workers of a commit hold at most 8 times its few MiB.
+const MAX_WORKERS: usize = 8;
+
+/// How many threads run `points` crash points: the machine's parallelism, at most
+/// [`MAX_WORKERS`] and never more than the points.
+fn worker_count(points: u64) -> usize {
+    let available = thread::available_parallelism().map_or(1, usize::from);
+    let wanted = usize::try_from(points).unwrap_or(usize::MAX);
+    available.min(MAX_WORKERS).min(wanted).max(1)
+}
+
+/// Names the crash point a worker was running if it panics, since a panic in a scoped thread
+/// reaches the test only as "a scoped thread panicked".
+struct CaseGuard(u64);
+
+impl Drop for CaseGuard {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            #[expect(clippy::print_stderr, reason = "names the case of a panicking worker")]
+            {
+                eprintln!("crash point {} panicked", self.0);
+            }
+        }
+    }
+}
+
+/// Runs `one` for every crash point `0..=last` on [`worker_count`] threads, each point once, and
+/// returns the failure of the lowest failing point (so the same one on every run, whichever
+/// thread finishes first). Workers take points in order, so when the lowest failure is known
+/// every lower point has been started, and the workers stop taking points above it. A panic in
+/// a worker propagates when the scope ends and fails the test.
+fn run_points<E: Send>(last: u64, one: impl Fn(u64) -> Result<(), E> + Sync) -> Result<(), E> {
+    let next = AtomicU64::new(0);
+    let lowest_failure = AtomicU64::new(u64::MAX);
+    let failure: Mutex<Option<(u64, E)>> = Mutex::new(None);
+    let worker = || {
+        loop {
+            let after = next.fetch_add(1, Ordering::SeqCst);
+            if after > last || after > lowest_failure.load(Ordering::SeqCst) {
+                return;
+            }
+            let _guard = CaseGuard(after);
+            if let Err(error) = one(after) {
+                let mut slot = failure.lock().expect("no worker panics holding the lock");
+                if slot.as_ref().is_none_or(|(at, _)| after < *at) {
+                    *slot = Some((after, error));
+                }
+                lowest_failure.fetch_min(after, Ordering::SeqCst);
+            }
+        }
+    };
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count(last.saturating_add(1)))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        for handle in handles {
+            // A worker's own panic message, not the scope's "a scoped thread panicked".
+            if let Err(payload) = handle.join() {
+                panic::resume_unwind(payload);
+            }
+        }
+    });
+    match failure
+        .into_inner()
+        .expect("no worker panics holding the lock")
+    {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
 }

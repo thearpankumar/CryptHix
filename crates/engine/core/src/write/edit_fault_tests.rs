@@ -245,51 +245,57 @@ fn a_commit_that_falls_back_after_storing_nodes_crashed_at_every_step() {
         let (backend, root) = history(&vault);
         let base_files = backend.files();
         let old_seq = root.accepted().root_seq();
+        // The limits and seams are per thread and the crash points run on several threads, so
+        // each run sets them for itself.
         let workload = |backend: &dyn Backend| {
-            fault::disarm();
-            for kind in TREES {
-                fault::arm(kind, Fault::RefuseKeep);
-            }
-            let result = vault.commit_to(backend, Base::After(&root), changes());
-            fault::disarm();
-            match result {
-                Ok(_) => Ok(()),
-                Err(WriteError::Backend(error)) => Err(error),
-                Err(_) => Err(BackendError::InvalidResponse),
-            }
+            NodeLimits::writing_with(SMALL, || {
+                fault::disarm();
+                for kind in TREES {
+                    fault::arm(kind, Fault::RefuseKeep);
+                }
+                let result = vault.commit_to(backend, Base::After(&root), changes());
+                fault::disarm();
+                match result {
+                    Ok(_) => Ok(()),
+                    Err(WriteError::Backend(error)) => Err(error),
+                    Err(_) => Err(BackendError::InvalidResponse),
+                }
+            })
         };
         let total = crypthix_testkit::for_each_crash_point_reads_vary(
             || MemoryBackend::from_files(base_files.clone()),
             workload,
             |point, survivor| {
-                let current = vault
-                    .current(survivor)
-                    .ok_or_else(|| format!("{point:?}: no root"))?;
-                let new = current.accepted().root_seq() != old_seq;
-                let reader = VaultReader::open(
-                    survivor,
-                    &vault.ring,
-                    TreeRoots::from(&current),
-                    ReadMode::Uncached,
-                    None,
-                )
-                .map_err(|error| format!("{point:?}: {error:?}"))?;
-                reader
-                    .verify_trees()
-                    .map_err(|error| format!("{point:?}: a tree does not read: {error:?}"))?;
-                let wanted = if new {
-                    expected()
-                } else {
-                    (0..60).map(name).collect()
-                };
-                if paths(&vault, survivor, &current) != wanted {
-                    return Err(format!("{point:?}: the files are not those of the root"));
-                }
-                fault::disarm();
-                match vault.commit_to(survivor, Base::After(&current), changes()) {
-                    Ok(_) => Ok(()),
-                    other => Err(format!("{point:?}: again: {other:?}")),
-                }
+                NodeLimits::writing_with(SMALL, || -> Result<(), String> {
+                    let current = vault
+                        .current(survivor)
+                        .ok_or_else(|| format!("{point:?}: no root"))?;
+                    let new = current.accepted().root_seq() != old_seq;
+                    let reader = VaultReader::open(
+                        survivor,
+                        &vault.ring,
+                        TreeRoots::from(&current),
+                        ReadMode::Uncached,
+                        None,
+                    )
+                    .map_err(|error| format!("{point:?}: {error:?}"))?;
+                    reader
+                        .verify_trees()
+                        .map_err(|error| format!("{point:?}: a tree does not read: {error:?}"))?;
+                    let wanted = if new {
+                        expected()
+                    } else {
+                        (0..60).map(name).collect()
+                    };
+                    if paths(&vault, survivor, &current) != wanted {
+                        return Err(format!("{point:?}: the files are not those of the root"));
+                    }
+                    fault::disarm();
+                    match vault.commit_to(survivor, Base::After(&current), changes()) {
+                        Ok(_) => Ok(()),
+                        other => Err(format!("{point:?}: again: {other:?}")),
+                    }
+                })
             },
         )
         .expect("every crash point is safe");

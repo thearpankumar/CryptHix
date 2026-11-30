@@ -1,7 +1,7 @@
 //! A crash driver for workloads whose number of reads changes from run to run (M-44).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crypthix_testkit::{
     CrashFailure, MemoryBackend, for_each_crash_point_reads_vary, for_each_crash_point_shaped,
@@ -38,20 +38,22 @@ fn varying(runs: &AtomicU64, swap: bool) -> impl Fn(&dyn Backend) -> Result<(), 
 #[test]
 fn a_workload_whose_reads_vary_is_crashed_at_every_write() {
     let runs = AtomicU64::new(0);
-    let mut seen_after_first_write = false;
+    let seen_after_first_write = AtomicBool::new(false);
     let total = for_each_crash_point_reads_vary(setup, varying(&runs, false), |_, survivor| {
         let files = survivor.files();
         // The second shard exists only if the first does.
         if files.contains_key(&shard(2)) && !files.contains_key(&shard(1)) {
             return Err("second write without the first".to_owned());
         }
-        seen_after_first_write |= files.contains_key(&shard(1)) && !files.contains_key(&shard(2));
+        if files.contains_key(&shard(1)) && !files.contains_key(&shard(2)) {
+            seen_after_first_write.store(true, Ordering::SeqCst);
+        }
         Ok(())
     })
     .expect("every crash point is safe");
     assert!(total >= 2);
     assert!(
-        seen_after_first_write,
+        seen_after_first_write.load(Ordering::SeqCst),
         "a crash between the two writes was checked"
     );
 }

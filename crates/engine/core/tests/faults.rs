@@ -9,7 +9,7 @@ use crypthix_core::read::{TreeRoots, VaultReader};
 use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::table::PackCache;
 use crypthix_core::write::{Base, CommitOutcome};
-use crypthix_testkit::{Fault, FaultBackend, MemoryBackend, OpKind};
+use crypthix_testkit::{Fault, FaultBackend, MemoryBackend, OpKind, for_each_case};
 use crypthix_types::backend::{BackendError, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::store_key::StoreKey;
@@ -52,6 +52,28 @@ fn first_commit_with(
     (outcome, applied, backend)
 }
 
+/// `assert!` for a case that runs on a worker thread: the error names the case and the first
+/// failing case in order is the one `for_each_case` reports.
+macro_rules! ensure {
+    ($cond:expr, $($message:tt)+) => {
+        if !$cond {
+            return Err(format!($($message)+));
+        }
+    };
+}
+
+/// Runs `body(lie, n)` for every lie and every read number below `reads`, each pair once, on
+/// several threads (the same cases as the two nested loops they replace), and fails with the
+/// first failing pair in the order of those loops.
+fn for_each_lie(reads: u64, body: impl Fn(Lie, u64) -> Result<(), String> + Sync) {
+    let cases = ALL_LIES.len() as u64 * reads;
+    for_each_case(cases, |case| {
+        let lie = ALL_LIES[usize::try_from(case / reads).expect("small")];
+        body(lie, case % reads)
+    })
+    .unwrap_or_else(|message| panic!("{message}"));
+}
+
 #[test]
 fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
     let vault = TestVault::new();
@@ -70,38 +92,36 @@ fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
     // Exactly 8 reads (measured): pinned, so that a dropped read-back or final-check read
     // fails here instead of passing a lower bound.
     assert_eq!(reads, 8, "reads of a small commit");
-    for lie in ALL_LIES {
-        for n in 0..reads {
-            let (outcome, applied, backend) = first_commit_with(&vault, n, lie);
-            assert!(applied, "{lie:?} at read {n}");
-            match outcome {
-                Err(error) => {
-                    assert!(
-                        matches!(
-                            error,
-                            WriteError::Format(_) | WriteError::Backend(_) | WriteError::ReadBack
-                        ),
-                        "{lie:?} at {n}: {error:?}"
+    for_each_lie(reads, |lie, n| {
+        let (outcome, applied, backend) = first_commit_with(&vault, n, lie);
+        ensure!(applied, "{lie:?} at read {n}");
+        match outcome {
+            Err(error) => {
+                ensure!(
+                    matches!(
+                        error,
+                        WriteError::Format(_) | WriteError::Backend(_) | WriteError::ReadBack
+                    ),
+                    "{lie:?} at {n}: {error:?}"
+                );
+                // The root read-back is the last read: a lie there is reported after the
+                // root was put, and the root file itself is intact.
+                if n + 1 < reads {
+                    ensure!(
+                        roots_in(backend.inner()) == 0,
+                        "{lie:?} at {n}: a root was put"
                     );
-                    // The root read-back is the last read: a lie there is reported after the
-                    // root was put, and the root file itself is intact.
-                    if n + 1 < reads {
-                        assert_eq!(
-                            roots_in(backend.inner()),
-                            0,
-                            "{lie:?} at {n}: a root was put"
-                        );
-                    } else {
-                        assert!(
-                            matches!(error, WriteError::ReadBack | WriteError::Backend(_)),
-                            "{error:?}"
-                        );
-                    }
+                } else {
+                    ensure!(
+                        matches!(error, WriteError::ReadBack | WriteError::Backend(_)),
+                        "{error:?}"
+                    );
                 }
-                Ok(other) => panic!("{lie:?} at read {n} was not noticed: {other:?}"),
+                Ok(())
             }
+            Ok(other) => Err(format!("{lie:?} at read {n} was not noticed: {other:?}")),
         }
-    }
+    });
 }
 
 #[test]
@@ -406,26 +426,29 @@ fn every_lie_on_a_commit_that_reuses_chunks_fails_or_reads_back_right() {
             .expect("commits"),
     );
     let reads = clean.gets();
-    for lie in ALL_LIES {
-        for n in 0..reads {
-            let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
-            match vault.commit_to(&liar, Base::After(&root1), second(&changed)) {
-                Err(_) => assert_eq!(
-                    roots_in(liar.inner()),
-                    1 + usize::from(n + 1 == reads),
-                    "{lie:?} at {n}"
-                ),
-                Ok(CommitOutcome::Committed(file)) => {
-                    let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
-                    let read = vault
-                        .read_file(liar.inner(), &root2, "d/big.bin", ReadMode::Uncached, None)
-                        .expect("a committed root reads");
-                    assert_eq!(read, changed, "{lie:?} at {n}");
-                }
-                Ok(other) => panic!("{lie:?} at {n}: {other:?}"),
+    for_each_lie(reads, |lie, n| {
+        let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
+        match vault.commit_to(&liar, Base::After(&root1), second(&changed)) {
+            Err(_) => {
+                let wanted = 1 + usize::from(n + 1 == reads);
+                let stored = roots_in(liar.inner());
+                ensure!(
+                    stored == wanted,
+                    "{lie:?} at {n}: {stored} roots, not {wanted}"
+                );
+                Ok(())
             }
+            Ok(CommitOutcome::Committed(file)) => {
+                let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
+                let read = vault
+                    .read_file(liar.inner(), &root2, "d/big.bin", ReadMode::Uncached, None)
+                    .map_err(|error| format!("{lie:?} at {n}: a committed root: {error:?}"))?;
+                ensure!(read == changed, "{lie:?} at {n}");
+                Ok(())
+            }
+            Ok(other) => Err(format!("{lie:?} at {n}: {other:?}")),
         }
-    }
+    });
 }
 
 #[test]
@@ -558,35 +581,34 @@ fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
             assert_eq!(read, name.as_bytes());
         }
     };
-    for lie in ALL_LIES {
-        for n in 0..most {
-            let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
-            let outcome = vault.commit_to(&liar, Base::After(&root1), second());
-            if n < EVERY_RUN {
-                assert!(liar.applied(), "{lie:?} at read {n}");
-            }
-            match outcome {
-                // Only a lie on the read-back of the root, the last read, is told after the root
-                // was put, and then the error says so.
-                Err(error) => {
-                    let stored = roots_in(liar.inner());
-                    assert!(
-                        stored == 1
-                            || (stored == 2
-                                && matches!(error, WriteError::ReadBack | WriteError::Backend(_))),
-                        "{lie:?} at {n}: {stored} roots, {error:?}"
-                    );
-                }
-                Ok(CommitOutcome::Committed(file)) => {
-                    let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
-                    let read = vault
-                        .read_file(liar.inner(), &root2, "d03/new", ReadMode::Uncached, None)
-                        .expect("a committed root reads");
-                    assert_eq!(read, noise(3_000, 9), "{lie:?} at {n}");
-                }
-                Ok(other) => panic!("{lie:?} at {n}: {other:?}"),
-            }
-            old_is_whole(liar.inner());
+    for_each_lie(most, |lie, n| {
+        let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
+        let outcome = vault.commit_to(&liar, Base::After(&root1), second());
+        if n < EVERY_RUN {
+            ensure!(liar.applied(), "{lie:?} at read {n}");
         }
-    }
+        match outcome {
+            // Only a lie on the read-back of the root, the last read, is told after the root
+            // was put, and then the error says so.
+            Err(error) => {
+                let stored = roots_in(liar.inner());
+                ensure!(
+                    stored == 1
+                        || (stored == 2
+                            && matches!(error, WriteError::ReadBack | WriteError::Backend(_))),
+                    "{lie:?} at {n}: {stored} roots, {error:?}"
+                );
+            }
+            Ok(CommitOutcome::Committed(file)) => {
+                let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
+                let read = vault
+                    .read_file(liar.inner(), &root2, "d03/new", ReadMode::Uncached, None)
+                    .map_err(|error| format!("{lie:?} at {n}: a committed root: {error:?}"))?;
+                ensure!(read == noise(3_000, 9), "{lie:?} at {n}");
+            }
+            Ok(other) => return Err(format!("{lie:?} at {n}: {other:?}")),
+        }
+        old_is_whole(liar.inner());
+        Ok(())
+    });
 }
