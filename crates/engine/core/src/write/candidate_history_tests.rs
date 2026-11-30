@@ -21,7 +21,7 @@ use crate::test_vault::{TestVault, committed, noise, path, put_owned};
 use crate::tree::node::Body;
 use crate::tree::{NodeLimits, NodeSource, TreeEntry, TreeReader, TreeRef};
 use crate::write::reuse::record_has_candidate;
-use crate::write::{Base, Change};
+use crate::write::{Absent, Base, Change};
 
 const SMALL: NodeLimits = NodeLimits {
     fanout: 6,
@@ -208,7 +208,7 @@ fn assert_changed_files_avoid_candidates(
             crate::pack::LocKey::meta(0x02, &file.manifest_ref.blob_id).expect("a key");
         assert!(
             !reader
-                .blob_pack_has_candidate(set, &manifest_key)
+                .blob_pack_has_candidate(set, &manifest_key, Absent::Error)
                 .expect("checks"),
             "{what}: the manifest of {name} lies in a candidate pack"
         );
@@ -216,7 +216,9 @@ fn assert_changed_files_avoid_candidates(
             for chunk in &vault.manifest_of(backend, root, name).chunks {
                 let key = crate::pack::LocKey::data(&file.object_id, &chunk.blob_id);
                 assert!(
-                    !reader.blob_pack_has_candidate(set, &key).expect("checks"),
+                    !reader
+                        .blob_pack_has_candidate(set, &key, Absent::Error)
+                        .expect("checks"),
                     "{what}: a chunk of {name} lies in a candidate pack"
                 );
             }
@@ -417,7 +419,7 @@ fn history(seed: u64, steps: usize) -> Tally {
                 .any(|chunk| {
                     let key = crate::pack::LocKey::data(&file.object_id, &chunk.blob_id);
                     reader
-                        .blob_pack_has_candidate(&base_set, &key)
+                        .blob_pack_has_candidate(&base_set, &key, Absent::Error)
                         .expect("checks")
                 });
             tally.data_in_candidate_packs += usize::from(in_list);

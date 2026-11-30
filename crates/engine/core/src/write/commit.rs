@@ -39,7 +39,7 @@ use crate::write::located_placer::LocatedPlacer;
 use crate::write::meta_packs::MetaPacks;
 use crate::write::object_writer::{Ctx, State, put_object};
 use crate::write::pack_store::{Outputs, PackStore};
-use crate::write::reuse::{Gate, Reuse};
+use crate::write::reuse::{Absent, Gate, Reuse};
 
 impl From<RebuildError> for WriteError {
     fn from(error: RebuildError) -> Self {
@@ -895,13 +895,14 @@ fn apply(
             }
             overlay.remove(path.as_bytes());
         }
-        Change::Rename { from, to } => rename(ctx, overlay, &from, &to)?,
+        Change::Rename { from, to } => rename(ctx, &state.out.locations, overlay, &from, &to)?,
     }
     Ok(())
 }
 
 fn rename(
     ctx: &Ctx<'_>,
+    stored: &BTreeMap<Vec<u8>, Option<LocationEntry>>,
     overlay: &mut Overlay<'_>,
     from: &IndexPath,
     to: &IndexPath,
@@ -924,7 +925,10 @@ fn rename(
         for entry in &moved {
             if let EntryKind::File(file) = entry.kind() {
                 let loc_key = LocKey::meta(MANIFEST_LOC_KIND, &file.manifest_ref.blob_id)?;
-                if ctx.gate.blob_avoided(base, &loc_key)? {
+                if ctx
+                    .gate
+                    .blob_avoided(base, &loc_key, Absent::SafeIfStored(stored))?
+                {
                     return Err(WriteError::Candidate);
                 }
             }

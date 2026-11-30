@@ -10,7 +10,7 @@ use crate::blob::SplitKey;
 use crate::error::{ReadError, WriteError};
 use crate::pack::LocKey;
 use crate::read::{CandidateSet, VaultReader};
-use crate::table::{BlobRef, PackRecord};
+use crate::table::{BlobRef, LocationEntry, PackRecord};
 use crate::tree::{
     NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot, edit_avoiding,
 };
@@ -55,6 +55,38 @@ impl Reuse<'_> {
             }
             Reuse::Nothing => crate::tree::rebuild(old, changes, place, split),
         }
+    }
+}
+
+/// What a caller makes of a blob the location tree does not hold (`Ok(None)`), told apart from
+/// every error of the lookup.
+#[derive(Clone, Copy)]
+pub(crate) enum Absent<'o> {
+    /// The blob belongs to the base root's trees (a kept node, a manifest the base lists): an
+    /// entry that is missing is damage, an exact error.
+    Error,
+    /// A blob of an earlier version that is offered for reuse: with no entry it is not reused
+    /// and the chunk is stored again.
+    Avoid,
+    /// A blob that this commit may have stored itself: safe, with no entry in the base, only if
+    /// the commit's own record of what it wrote holds exactly this blob.
+    SafeIfStored(&'o BTreeMap<Vec<u8>, Option<LocationEntry>>),
+}
+
+impl Absent<'_> {
+    /// Whether the blob is avoided when the location tree has no entry for it.
+    pub(crate) fn resolve(self, loc_key: &LocKey) -> Result<bool, ReadError> {
+        match self {
+            Absent::Avoid => Ok(true),
+            Absent::SafeIfStored(_) if self.stored(loc_key) => Ok(false),
+            Absent::Error | Absent::SafeIfStored(_) => Err(FormatError::Binding.into()),
+        }
+    }
+
+    /// Whether the commit's own record holds exactly this blob.
+    pub(crate) fn stored(self, loc_key: &LocKey) -> bool {
+        matches!(self, Absent::SafeIfStored(stored)
+            if matches!(stored.get(loc_key.as_bytes()), Some(Some(entry)) if entry.loc_key == *loc_key))
     }
 }
 
@@ -139,11 +171,13 @@ impl Gate {
         &self,
         base: &VaultReader<'_>,
         loc_key: &LocKey,
+        absent: Absent<'_>,
     ) -> Result<bool, ReadError> {
         match self {
             Gate::Open => Ok(false),
-            Gate::Closed => Ok(true),
-            Gate::Candidates(set) => base.blob_pack_has_candidate(set, loc_key),
+            // Nothing of the base is kept, but a blob this commit stored lies in a new pack.
+            Gate::Closed => Ok(!absent.stored(loc_key)),
+            Gate::Candidates(set) => base.blob_pack_has_candidate(set, loc_key, absent),
         }
     }
 }

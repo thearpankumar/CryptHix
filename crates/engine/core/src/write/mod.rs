@@ -14,6 +14,8 @@ mod edit_fault_tests;
 mod edit_hooks;
 mod limits;
 mod located_placer;
+#[cfg(all(test, feature = "vectors"))]
+mod lookup_error_tests;
 #[cfg(test)]
 mod lost_changes_tests;
 mod meta_packs;
@@ -22,7 +24,7 @@ mod object_writer;
 mod pack_store;
 mod reuse;
 
-pub(crate) use reuse::{Reuse, record_has_candidate};
+pub(crate) use reuse::{Absent, Reuse, record_has_candidate};
 
 pub use limits::WriterLimits;
 

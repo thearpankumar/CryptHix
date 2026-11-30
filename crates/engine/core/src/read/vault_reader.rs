@@ -17,8 +17,8 @@ use crate::table::{
     LocationEntry, PackCache, PackReader, PackTable,
 };
 use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
-use crate::write::Reuse;
 use crate::write::record_has_candidate;
+use crate::write::{Absent, Reuse};
 
 /// Reads from the trees of one root: the path index, the key table, the location tree and the
 /// pack table, through a backend that is not trusted. Every node, pack and shard is checked as
@@ -81,11 +81,21 @@ impl<'a> VaultReader<'a> {
     }
 
     /// The sealed blob `loc_key`: its pack from the location tree, the record from the pack
-    /// table, the blob from the pack, every check on the way.
-    pub(crate) fn read_blob(&self, loc_key: &LocKey, len: u64) -> Result<Vec<u8>, ReadError> {
-        let mut locations = self.location_tree()?;
-        IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table)
-            .read_of_len(loc_key, len)
+    /// table, the blob from the pack, every check on the way. `None` for a blob the location
+    /// tree does not hold or whose pack the table does not list (the base cannot give it); every
+    /// error, a missing key included, is passed on.
+    pub(crate) fn read_blob(
+        &self,
+        loc_key: &LocKey,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let Some(entry) = self.location_tree()?.get(loc_key.as_bytes())? else {
+            return Ok(None);
+        };
+        let Some(record) = self.table.record(&entry.pack_id) else {
+            return Ok(None);
+        };
+        self.packs().blob_of_len(record, loc_key, len).map(Some)
     }
 
     pub(crate) fn packs(&self) -> PackReader<'a, BackendShards<'a>> {
@@ -335,18 +345,27 @@ impl<'a> VaultReader<'a> {
     }
 
     /// Whether the blob `loc_key` lies in a pack with a candidate shard: its pack from the
-    /// location tree, the record from the pack table. A blob the location tree does not hold
-    /// was stored by the commit being made, in a pack that is new; a pack the table does not
-    /// list is treated as a candidate, since nothing is known about it.
+    /// location tree, the record from the pack table. A pack the table does not list is treated
+    /// as a candidate, since nothing is known about it.
+    ///
+    /// The lookup has three answers and they stay three: every error (a key the ring lacks, a
+    /// failed check, the backend) is passed on and is never "safe"; a blob the tree does not
+    /// hold (`Ok(None)`) means what `absent` says (see [`Absent`]); a blob it holds is told by
+    /// its pack's record.
+    ///
+    /// # Errors
+    ///
+    /// Any error of the lookup, and `Binding` for a blob that the base tree must hold and does
+    /// not (or that is not in the commit's own record, for [`Absent::SafeIfStored`]).
     pub(crate) fn blob_pack_has_candidate(
         &self,
         set: &CandidateSet,
         loc_key: &LocKey,
+        absent: Absent<'_>,
     ) -> Result<bool, ReadError> {
-        let pack_id = match self.location_tree()?.pack_of(loc_key) {
-            Ok(pack_id) => pack_id,
-            Err(ReadError::Format(FormatError::MissingKey)) => return Ok(false),
-            Err(error) => return Err(error),
+        let pack_id = match self.location_tree()?.get(loc_key.as_bytes())? {
+            Some(entry) => entry.pack_id,
+            None => return absent.resolve(loc_key),
         };
         Ok(self
             .table
@@ -361,7 +380,11 @@ impl<'a> VaultReader<'a> {
         kind: MetaKind,
         node: &BlobRef,
     ) -> Result<bool, ReadError> {
-        self.blob_pack_has_candidate(set, &LocKey::meta(kind.code(), &node.blob_id)?)
+        self.blob_pack_has_candidate(
+            set,
+            &LocKey::meta(kind.code(), &node.blob_id)?,
+            Absent::Error,
+        )
     }
 }
 

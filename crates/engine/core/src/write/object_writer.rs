@@ -28,7 +28,7 @@ use crate::write::data_packs::{DataPacks, NewBlob};
 use crate::write::limits::WriterLimits;
 use crate::write::meta_packs::{Expect, ManifestCheck, MetaPacks, PackBlob};
 use crate::write::pack_store::{Outputs, PackStore};
-use crate::write::reuse::Gate;
+use crate::write::reuse::{Absent, Gate};
 
 /// What stays the same for every object of a commit.
 pub(crate) struct Ctx<'w> {
@@ -178,15 +178,19 @@ fn reuse_holds(
     // A blob in a pack with a candidate shard is not reused: the chunk is stored again (FS-91).
     if ctx
         .gate
-        .blob_avoided(base, &LocKey::data(object_id, blob_id))?
+        .blob_avoided(base, &LocKey::data(object_id, blob_id), Absent::Avoid)?
     {
         return Ok(false);
     }
     let sealed = match base.read_blob(&LocKey::data(object_id, blob_id), known.ct_len) {
-        Ok(sealed) => sealed,
-        // A failed check, or a blob the store does not hold, means this chunk is written again;
-        // a failing backend or memory is the commit's failure, never hidden as "no reuse".
-        Err(ReadError::Format(_) | ReadError::NotFound) => return Ok(false),
+        Ok(Some(sealed)) => sealed,
+        // A blob the base cannot give, a failed check, or a shard the store does not hold means
+        // this chunk is written again; a key the ring lacks, a failing backend or memory is the
+        // commit's failure, never hidden as "no reuse".
+        Err(ReadError::Format(FormatError::MissingKey)) => {
+            return Err(FormatError::MissingKey.into());
+        }
+        Ok(None) | Err(ReadError::Format(_) | ReadError::NotFound) => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     if hash::hash(HashLabel::Blob, &sealed) != known.ct_hash {

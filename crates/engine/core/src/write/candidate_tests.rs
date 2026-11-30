@@ -69,7 +69,7 @@ fn a_candidate_tree_is_written_and_read_back_whole() {
 }
 
 /// A base root that names `count` candidates, its store and the vault.
-fn marked(count: u32) -> (TestVault, MemoryBackend, crate::root::OpenedRoot) {
+pub(super) fn marked(count: u32) -> (TestVault, MemoryBackend, crate::root::OpenedRoot) {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
     let file = committed(
@@ -81,7 +81,7 @@ fn marked(count: u32) -> (TestVault, MemoryBackend, crate::root::OpenedRoot) {
     (vault, backend, root)
 }
 
-fn reader<'a>(
+pub(super) fn reader<'a>(
     vault: &'a TestVault,
     backend: &'a MemoryBackend,
     root: &crate::root::OpenedRoot,
