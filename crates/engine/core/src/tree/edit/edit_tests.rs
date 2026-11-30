@@ -729,6 +729,58 @@ fn clustered_edits_equal_a_build_from_nothing() {
     }
 }
 
+/// Every tree of a small universe of keys edited into every other: all pairs of subsets of six
+/// keys, under limits that make three levels of them (narrow nodes, forced cuts only, every
+/// item or no item a candidate).
+#[test]
+fn every_subset_of_a_small_set_of_keys_is_edited_into_every_other() {
+    let narrow = NodeLimits {
+        fanout: 3,
+        max_bytes: 1 << 21,
+        min_items: 2,
+        target_shift: 1,
+    };
+    let sets: [(NodeLimits, &'static SplitKey); 4] = [
+        (narrow, split()),
+        (NodeLimits::sized(2, 1 << 21), split()),
+        (narrow, forced(Force::Always)),
+        (narrow, forced(Force::Never)),
+    ];
+    for (limits, key) in sets {
+        for from in 0u32..64 {
+            let keys = |mask: u32| {
+                (0..6u32)
+                    .filter(move |k| mask & (1 << k) != 0)
+                    .map(|k| k * 2)
+            };
+            for to in 0u32..64 {
+                let mut f: Fixture<Item> = Fixture::new(limits, key, keys(from));
+                let mut changes: BTreeMap<u32, Option<u8>> = BTreeMap::new();
+                for k in 0..6u32 {
+                    match (from & (1 << k) != 0, to & (1 << k) != 0) {
+                        (true, false) => {
+                            changes.insert(k * 2, None);
+                        }
+                        (false, true) => {
+                            changes.insert(k * 2, Some(1));
+                        }
+                        // Kept: written again as it is, half of the time.
+                        (true, true) if (from ^ to) & 1 == 0 => {
+                            changes.insert(k * 2, Some(1));
+                        }
+                        // Not there and not wanted: removed (a change that changes nothing).
+                        (false, false) if k % 2 == 0 => {
+                            changes.insert(k * 2, None);
+                        }
+                        _ => {}
+                    }
+                }
+                f.apply(&changes, &format!("{from:06b} -> {to:06b} {limits:?}"));
+            }
+        }
+    }
+}
+
 mod properties {
     //! Any sequence of edits, in any key order, equals a sorted map and a build from nothing.
 
@@ -781,6 +833,104 @@ mod properties {
         let mut fixture: Fixture<E> = Fixture::new(limits, split, (0..start).map(|k| k * 2));
         for (n, changes) in batches.iter().enumerate() {
             fixture.apply(changes, &format!("batch {n}"));
+        }
+    }
+
+    /// What a batch does to the tree as it stands, drawn from seeds: removes all but a prefix, a
+    /// suffix or a middle range at any length, changes nothing beside real changes, grows it
+    /// again, or changes a few entries at a place.
+    fn shaped(model: &BTreeMap<u32, Item>, kind: u8, a: u32, b: u32) -> BTreeMap<u32, Option<u8>> {
+        let keys: Vec<u32> = model.keys().copied().collect();
+        let mut changes: BTreeMap<u32, Option<u8>> = BTreeMap::new();
+        let keep = if keys.is_empty() {
+            0
+        } else {
+            usize::try_from(a).expect("small") % (keys.len() + 1)
+        };
+        let from = match kind % 6 {
+            0 => 0,
+            1 => keys.len() - keep,
+            _ => usize::try_from(b).expect("small") % (keys.len() - keep + 1),
+        };
+        match kind % 8 {
+            // All but a prefix, a suffix or a middle range.
+            0..=2 => {
+                for (at, key) in keys.iter().enumerate() {
+                    if at < from || at >= from + keep {
+                        changes.insert(*key, None);
+                    }
+                }
+                // A change that changes nothing beside them, in the first node or past the end.
+                match b % 3 {
+                    0 => {}
+                    1 => {
+                        if let Some(first) = keys.first() {
+                            changes.entry(*first).or_insert(Some(1));
+                        }
+                    }
+                    _ => {
+                        changes.insert(5000 + b % 7, None);
+                    }
+                }
+            }
+            // Grows: a run of new keys at a place.
+            3 | 4 => {
+                let start = a % 400;
+                for key in start..start + 1 + b % 60 {
+                    changes.insert(key * 2 + 1, Some(2));
+                }
+            }
+            // Changes that change nothing beside one real change.
+            5 => {
+                for key in keys.iter().take(1 + (b as usize) % 5) {
+                    changes.insert(*key, Some(1));
+                }
+                changes.insert(a % 300 * 2 + 1, None);
+                changes.insert(a % 300 * 2, Some(7));
+            }
+            // Everything removed, then it grows again in the next batch.
+            6 => {
+                for key in &keys {
+                    changes.insert(*key, None);
+                }
+            }
+            _ => {
+                for key in a % 100..a % 100 + 1 + b % 30 {
+                    changes.insert(key * 2, if b.is_multiple_of(2) { None } else { Some(3) });
+                }
+            }
+        }
+        changes
+    }
+
+    fn go_shaped(limits: NodeLimits, split: &'static SplitKey, start: u32, ops: &[(u8, u32, u32)]) {
+        let mut fixture: Fixture<Item> = Fixture::new(limits, split, (0..start).map(|k| k * 2));
+        for (n, (kind, a, b)) in ops.iter().enumerate() {
+            let changes = shaped(&fixture.model, *kind, *a, *b);
+            fixture.apply(&changes, &format!("shaped batch {n} ({kind} {a} {b})"));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases(24)))]
+
+        /// Shrinks by one level and by several, grows again, and puts changes that change nothing
+        /// beside real ones, in deep trees, under natural, forced and size cuts.
+        #[test]
+        fn shrinking_growing_and_empty_changes_equal_a_build_from_nothing(
+            pick in 0usize..6,
+            start in 0u32..220,
+            ops in prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..9),
+        ) {
+            let narrow = NodeLimits { fanout: 3, max_bytes: 1 << 21, min_items: 2, target_shift: 2 };
+            match pick {
+                0 => go_shaped(SMALL, split(), start, &ops),
+                1 => go_shaped(NodeLimits::sized(5, 1 << 21), split(), start, &ops),
+                2 => go_shaped(narrow, split(), start, &ops),
+                3 => go_shaped(SMALL, forced(Force::Always), start, &ops),
+                4 => go_shaped(SMALL, forced(Force::Never), start, &ops),
+                _ => go_shaped(NodeLimits::sized(2, 1 << 21), split(), start.min(120), &ops),
+            }
         }
     }
 
