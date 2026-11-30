@@ -11,13 +11,14 @@ use crate::error::ReadError;
 use crate::index::{FileEntry, IndexChanges, IndexEntry, IndexRoot};
 use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
-use crate::read::{ObjectRead, TreeRoots};
+use crate::read::{CandidateSet, ObjectRead, TreeRoots};
 use crate::table::{
     BackendShards, BlobRef, Dek, EpochKeyring, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
     LocationEntry, PackCache, PackReader, PackTable,
 };
 use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
 use crate::write::Reuse;
+use crate::write::record_has_candidate;
 
 /// Reads from the trees of one root: the path index, the key table, the location tree and the
 /// pack table, through a backend that is not trusted. Every node, pack and shard is checked as
@@ -236,7 +237,7 @@ impl<'a> VaultReader<'a> {
         changes: IndexChanges,
         place: P,
         split: &SplitKey,
-        reuse: Reuse,
+        reuse: Reuse<'_>,
     ) -> Result<IndexRoot, RebuildError>
     where
         P: NodePlacer<Ref = BlobRef>,
@@ -250,6 +251,11 @@ impl<'a> VaultReader<'a> {
             Reuse::Nodes(active) => {
                 crate::index::edit_index(&mut index, changes, place, split, active)
             }
+            Reuse::Avoiding(active, set) => {
+                let avoid =
+                    |node: &BlobRef| self.node_pack_has_candidate(set, MetaKind::Index, node);
+                crate::index::edit_index_avoiding(&mut index, changes, place, split, active, &avoid)
+            }
             Reuse::Nothing => crate::index::rebuild_index(&mut index, changes, place, split),
         }
     }
@@ -260,7 +266,7 @@ impl<'a> VaultReader<'a> {
         changes: BTreeMap<Vec<u8>, Option<KeyEntry>>,
         place: P,
         split: &SplitKey,
-        reuse: Reuse,
+        reuse: Reuse<'_>,
     ) -> Result<TreeRoot<BlobRef>, RebuildError>
     where
         P: NodePlacer<Ref = BlobRef>,
@@ -274,7 +280,9 @@ impl<'a> VaultReader<'a> {
         );
         let mut keys =
             TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
-        reuse.apply(&mut keys, changes, place, split)
+        reuse.apply(&mut keys, changes, place, split, &|node, set| {
+            self.node_pack_has_candidate(set, MetaKind::KeyTable, node)
+        })
     }
 
     /// Edits the pack table: adds `records` (new packs, in `pack_seq` order after every record
@@ -285,7 +293,7 @@ impl<'a> VaultReader<'a> {
         records: Vec<crate::table::PackRecord>,
         place: P,
         split: &SplitKey,
-        reuse: Reuse,
+        reuse: Reuse<'_>,
     ) -> Result<TreeRoot<LocatedRef>, RebuildError>
     where
         P: NodePlacer<Ref = LocatedRef>,
@@ -300,7 +308,9 @@ impl<'a> VaultReader<'a> {
             self.ring,
             source,
         )?;
-        reuse.apply(&mut table, changes, place, split)
+        reuse.apply(&mut table, changes, place, split, &|node, set| {
+            Ok(located_has_candidate(node, set))
+        })
     }
 
     /// Edits the location tree with `changes`.
@@ -309,14 +319,53 @@ impl<'a> VaultReader<'a> {
         changes: BTreeMap<Vec<u8>, Option<LocationEntry>>,
         place: P,
         split: &SplitKey,
-        reuse: Reuse,
+        reuse: Reuse<'_>,
     ) -> Result<TreeRoot<LocatedRef>, RebuildError>
     where
         P: NodePlacer<Ref = LocatedRef>,
     {
         let mut locations = self.location_tree()?;
-        reuse.apply(&mut locations, changes, place, split)
+        reuse.apply(&mut locations, changes, place, split, &|node, set| {
+            Ok(located_has_candidate(node, set))
+        })
     }
+
+    /// Whether the blob `loc_key` lies in a pack with a candidate shard: its pack from the
+    /// location tree, the record from the pack table. A blob the location tree does not hold
+    /// was stored by the commit being made, in a pack that is new; a pack the table does not
+    /// list is treated as a candidate, since nothing is known about it.
+    pub(crate) fn blob_pack_has_candidate(
+        &self,
+        set: &CandidateSet,
+        loc_key: &LocKey,
+    ) -> Result<bool, ReadError> {
+        let pack_id = match self.location_tree()?.pack_of(loc_key) {
+            Ok(pack_id) => pack_id,
+            Err(ReadError::Format(FormatError::MissingKey)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(self
+            .table
+            .record(&pack_id)
+            .is_none_or(|record| record_has_candidate(set, record)))
+    }
+
+    /// [`blob_pack_has_candidate`](Self::blob_pack_has_candidate) for a tree node of `kind`.
+    pub(crate) fn node_pack_has_candidate(
+        &self,
+        set: &CandidateSet,
+        kind: MetaKind,
+        node: &BlobRef,
+    ) -> Result<bool, ReadError> {
+        self.blob_pack_has_candidate(set, &LocKey::meta(kind.code(), &node.blob_id)?)
+    }
+}
+
+/// Whether the pack record a located reference carries has a candidate shard (the record is the
+/// pack table's, FS-58): the nodes of the pack table's own packs, which the table does not list,
+/// are told by their reference alone.
+fn located_has_candidate(node: &LocatedRef, set: &CandidateSet) -> bool {
+    record_has_candidate(set, &node.record)
 }
 
 /// How many entries each tree held when [`VaultReader::verify_trees`] read it.

@@ -20,7 +20,7 @@ mod object_writer;
 mod pack_store;
 mod reuse;
 
-pub(crate) use reuse::Reuse;
+pub(crate) use reuse::{Reuse, record_has_candidate};
 
 pub use limits::WriterLimits;
 

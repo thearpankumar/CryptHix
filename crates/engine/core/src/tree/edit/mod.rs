@@ -14,17 +14,24 @@ mod level_edit;
 mod old_levels;
 
 pub(crate) use base_nodes::BaseNodes;
-pub(crate) use edit_tree::{EditOutcome, edit_tree};
+#[cfg(test)]
+pub(crate) use edit_tree::edit_tree;
+pub(crate) use edit_tree::{EditOutcome, edit_tree_avoiding};
 
 use std::collections::BTreeMap;
 
 use crypthix_types::id::Epoch;
 
 use crate::blob::SplitKey;
+use crate::error::ReadError;
 use crate::tree::node_placer::Lent;
 use crate::tree::{
     NodeLimits, NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot,
 };
+
+/// Nodes the edit must not keep: `Ok(true)` for a reference that names a node in a pack that the
+/// root lists as a garbage-collection candidate (FS-91). An error is the read's.
+pub(crate) type Avoid<'a, R> = Option<&'a dyn Fn(&R) -> Result<bool, ReadError>>;
 
 /// Applies `changes` to the tree of `old` and returns its root: `Some(entry)` adds or replaces
 /// the entry under that key, `None` removes it (a key that is not there is ignored). Only the
@@ -67,6 +74,36 @@ where
     )
 }
 
+/// [`edit`] that keeps no node `avoid` names, the root included: such a tree is built whole.
+///
+/// # Errors
+///
+/// As [`edit`], and [`RebuildError::Read`] for an error of `avoid`.
+pub(crate) fn edit_avoiding<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    place: P,
+    split: &SplitKey,
+    active: Epoch,
+    avoid: Avoid<'_, R>,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry + Clone,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: NodePlacer<Ref = R>,
+{
+    edit_with_avoiding(
+        old,
+        changes,
+        place,
+        split,
+        NodeLimits::for_writing(),
+        active,
+        avoid,
+    )
+}
+
 /// [`edit`] with the bounds of a node given, to test deep trees with small nodes.
 pub(crate) fn edit_with<E, R, S, P>(
     old: &mut TreeReader<'_, E, R, S>,
@@ -82,17 +119,41 @@ where
     S: NodeSource<R>,
     P: NodePlacer<Ref = R>,
 {
+    edit_with_avoiding(old, changes, place, split, limits, active, None)
+}
+
+fn edit_with_avoiding<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    place: P,
+    split: &SplitKey,
+    limits: NodeLimits,
+    active: Epoch,
+    avoid: Avoid<'_, R>,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry + Clone,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: NodePlacer<Ref = R>,
+{
     let mut place = place;
+    // The old root itself is kept when nothing changes: a root in a candidate pack is not.
+    let root_avoided = match avoid {
+        Some(avoid) => avoid(&old.root().reference)?,
+        None => false,
+    };
     // A tree whose root names another epoch was cut under another key: it is rebuilt whole, the
     // first commit after a rotation (FS-90), and every node of it is stored again.
-    if old.root().reference.blob().epoch == Some(active) {
-        match edit_tree(
+    if !root_avoided && old.root().reference.blob().epoch == Some(active) {
+        match edit_tree_avoiding(
             old,
             changes.clone(),
             Lent(&mut place),
             split,
             limits,
             active,
+            avoid,
         ) {
             Ok(EditOutcome::Unchanged) => return Ok(old.root().clone()),
             Ok(EditOutcome::Changed(root)) => return Ok(root),

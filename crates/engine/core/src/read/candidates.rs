@@ -39,7 +39,7 @@ impl CandidateSet {
 }
 
 impl VaultReader<'_> {
-    /// Reads the candidate tree `root` names (`None`: no candidates, nothing is read), every node
+    /// Reads the candidate tree `root` names (`None` or a count of 0: no candidates, nothing is read), every node
     /// through the checks of every tree (hash before decryption, kind 0x08 and the epoch's key,
     /// level, first keys, counts, strictly increasing shard IDs, the depth), found through this
     /// reader's location tree and pack table. No entry is used before its node verified, and the
@@ -60,7 +60,9 @@ impl VaultReader<'_> {
         root: Option<&TreeRoot<BlobRef>>,
         max_entries: u64,
     ) -> Result<CandidateSet, ReadError> {
-        let Some(root) = root else {
+        // No tree, and a tree of no entries (the signed root commits to the count): no candidate,
+        // and the tree is not read, whatever it names.
+        let Some(root) = root.filter(|tree| tree.count > 0) else {
             return Ok(CandidateSet::default());
         };
         if root.count > max_entries {

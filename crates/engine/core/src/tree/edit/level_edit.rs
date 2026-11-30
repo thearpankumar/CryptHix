@@ -10,6 +10,7 @@ use crypthix_types::id::Epoch;
 
 use crate::blob::SplitKey;
 use crate::error::WriteError;
+use crate::tree::edit::Avoid;
 use crate::tree::edit::old_levels::{OldLevels, Rec, child_rec};
 use crate::tree::node::{Body, Child, Node, child_len_with, encode_leaf, entry_len};
 use crate::tree::open_node::OpenNode;
@@ -77,6 +78,9 @@ pub(super) struct LevelEditor<'o, 'r, 'k, E, R, S, P: NodePlacer> {
     split: &'o SplitKey,
     limits: NodeLimits,
     active: Epoch,
+    /// Nodes of the old tree that must not be kept for another reason than the epoch: they lie
+    /// in a pack that the root lists as a garbage-collection candidate (FS-91).
+    avoid: Avoid<'o, R>,
     /// The most old nodes a region held at once (what a test reads to show that a change of a
     /// whole level holds a few nodes and not the level).
     #[cfg(test)]
@@ -105,9 +109,16 @@ where
             split,
             limits,
             active,
+            avoid: None,
             #[cfg(test)]
             peak_olds: 0,
         }
+    }
+
+    /// Refuses to keep a node that `avoid` names: the edit gives up and the tree is built whole.
+    pub(super) fn avoiding(mut self, avoid: Avoid<'o, R>) -> Self {
+        self.avoid = avoid;
+        self
     }
 
     /// The changes of level 0 that change something. A change that changes nothing (a removal of
@@ -302,6 +313,11 @@ where
             return Err(RebuildError::OtherEpoch);
         }
         if reference.blob().epoch != Some(self.active) {
+            return Err(RebuildError::OtherEpoch);
+        }
+        if let Some(avoid) = self.avoid
+            && avoid(reference)?
+        {
             return Err(RebuildError::OtherEpoch);
         }
         Ok(self.placer.kept(reference))

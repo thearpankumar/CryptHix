@@ -48,6 +48,7 @@ mod tree_root;
 mod tree_writer;
 
 pub use edit::edit;
+pub(crate) use edit::edit_avoiding;
 pub(crate) use limits::NodeLimits;
 pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES, MIN_NODE_ITEMS, TARGET_SHIFT};
 pub use node::Child;

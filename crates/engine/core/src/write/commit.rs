@@ -19,7 +19,8 @@ use crate::index::{
     BuildCheck, EntryKind, FileEntry, IndexChanges, IndexEntry, IndexPath, IndexRoot, SymlinkTarget,
 };
 use crate::manifest::ManifestSigner;
-use crate::read::{TreeRoots, VaultReader, Written};
+use crate::pack::LocKey;
+use crate::read::{MANIFEST_LOC_KIND, TreeRoots, VaultReader, Written};
 use crate::root::{
     DeviceName, EpochEntry, OpenedRoot, Predecessor, RootContent, RootDraft, RootInputs,
     SealedRoot, SupersededShareSet, seal_root,
@@ -38,7 +39,7 @@ use crate::write::located_placer::LocatedPlacer;
 use crate::write::meta_packs::MetaPacks;
 use crate::write::object_writer::{Ctx, State, put_object};
 use crate::write::pack_store::{Outputs, PackStore};
-use crate::write::reuse::Reuse;
+use crate::write::reuse::{Gate, Reuse};
 
 impl From<RebuildError> for WriteError {
     fn from(error: RebuildError) -> Self {
@@ -50,19 +51,10 @@ impl From<RebuildError> for WriteError {
     }
 }
 
-/// Whether a candidate tree names no candidate.
-fn no_candidates(candidates: Option<&TreeRoot<BlobRef>>) -> bool {
-    candidates.is_none_or(|tree| tree.count == 0)
-}
-
-/// What a commit may keep of the base root's trees: nodes that name the active epoch, unless the
-/// root names garbage-collection candidates (FS-91).
-fn reuse_of(ctx: &Ctx<'_>, epoch: Epoch) -> Reuse {
-    if ctx.reuse_previous {
-        Reuse::Nodes(epoch)
-    } else {
-        Reuse::Nothing
-    }
+/// What a commit may keep of the base root's trees: nodes that name the active epoch and do not
+/// lie in a pack with a candidate shard (FS-91).
+fn reuse_of<'c>(ctx: &'c Ctx<'_>, epoch: Epoch) -> Reuse<'c> {
+    ctx.gate.nodes(epoch)
 }
 
 /// One change to the vault, applied in order. A path's parents are made as directories when
@@ -319,6 +311,7 @@ impl<'a> Writer<'a> {
             key_entries: BTreeMap::new(),
             compressor: Compressor::new()?,
         };
+        let gate = self.gate(base, base_reader.as_ref(), params, candidates.is_some())?;
         let ctx = Ctx {
             store,
             vault_id,
@@ -329,16 +322,7 @@ impl<'a> Writer<'a> {
             created_at: params.now,
             limits: self.limits,
             base: base_reader.as_ref(),
-            // FS-91: a blob whose pack is a garbage-collection candidate may only be reused by a
-            // commit that first removes the candidate, which this crate does not do yet (the
-            // local storage item adds the sweep). Until then nothing is reused from an earlier
-            // version, and no node is kept, while the verified base root or the root being
-            // written names any candidate. The base root's own candidates decide, not only the
-            // caller's extras, which a caller may build by hand.
-            reuse_previous: no_candidates(match base {
-                Base::After(root) => root.gc_candidates(),
-                Base::Empty => None,
-            }) && no_candidates(params.extras.gc_candidates.as_ref()),
+            gate,
         };
         // 1. chunk, compress, pad, seal, pack; data packs written and read back.
         let mut overlay = Overlay::new(base_reader.as_ref());
@@ -488,6 +472,28 @@ impl<'a> Writer<'a> {
         writer.finish()
     }
 
+    /// FS-91: what may be reused depends on the candidates of the base root, read here from
+    /// verified nodes and within a bound, before anything is written.
+    fn gate(
+        &self,
+        base: Base<'_>,
+        reader: Option<&VaultReader<'_>>,
+        params: &CommitParams<'_>,
+        marking: bool,
+    ) -> Result<Gate, WriteError> {
+        let base_list = match base {
+            Base::After(root) => root.gc_candidates(),
+            Base::Empty => None,
+        };
+        Gate::decide(
+            reader,
+            base_list,
+            params.extras.gc_candidates.as_ref(),
+            marking,
+            &self.limits,
+        )
+    }
+
     /// The candidate tree the new root names: the one a test asked to be written, else the one the
     /// caller's extras carry.
     #[cfg_attr(
@@ -603,9 +609,9 @@ impl<'a> Writer<'a> {
         // at its right edge.
         let new_records = edit_hooks::faulted_records(new_records);
         check_new_records(base.pack_table(), &new_records)?;
-        if ctx.reuse_previous {
+        if ctx.gate.reuses() {
             let root =
-                base.edit_pack_table(new_records, place, key.split_key(), Reuse::Nodes(epoch))?;
+                base.edit_pack_table(new_records, place, key.split_key(), reuse_of(ctx, epoch))?;
             let root = edit_hooks::after_edit(
                 MetaKind::PackTable,
                 &base.roots.pack_table,
@@ -893,12 +899,17 @@ fn apply(
             }
             overlay.remove(path.as_bytes());
         }
-        Change::Rename { from, to } => rename(overlay, &from, &to)?,
+        Change::Rename { from, to } => rename(ctx, overlay, &from, &to)?,
     }
     Ok(())
 }
 
-fn rename(overlay: &mut Overlay<'_>, from: &IndexPath, to: &IndexPath) -> Result<(), WriteError> {
+fn rename(
+    ctx: &Ctx<'_>,
+    overlay: &mut Overlay<'_>,
+    from: &IndexPath,
+    to: &IndexPath,
+) -> Result<(), WriteError> {
     let (old, new) = (from.as_bytes(), to.as_bytes());
     let inside = new.len() > old.len() && new.starts_with(old) && new[old.len()] == b'/';
     let Some(head) = overlay.get(old)? else {
@@ -910,6 +921,19 @@ fn rename(overlay: &mut Overlay<'_>, from: &IndexPath, to: &IndexPath) -> Result
     overlay.ensure_parents(new)?;
     let mut moved = vec![head];
     moved.extend(overlay.below(old)?);
+    // A renamed file keeps its manifest, which is not written again: if its pack has a candidate
+    // shard, the root would reference a pack that sweeping may delete (FS-91), and a manifest is
+    // not stored again here, so the commit is refused before any shard is written.
+    if let Some(base) = ctx.base {
+        for entry in &moved {
+            if let EntryKind::File(file) = entry.kind() {
+                let loc_key = LocKey::meta(MANIFEST_LOC_KIND, &file.manifest_ref.blob_id)?;
+                if ctx.gate.blob_avoided(base, &loc_key)? {
+                    return Err(WriteError::Candidate);
+                }
+            }
+        }
+    }
     for entry in &moved {
         let mut path = new.to_vec();
         path.extend_from_slice(&entry.path().as_bytes()[old.len()..]);

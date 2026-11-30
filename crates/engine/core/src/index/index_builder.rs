@@ -99,6 +99,27 @@ where
     Ok(edit(old, changes.changes, place, split, active)?.into())
 }
 
+/// [`edit_index`] that keeps no node `avoid` names (FS-91): such an index is built whole.
+///
+/// # Errors
+///
+/// As [`edit_index`], and [`RebuildError::Read`] for an error of `avoid`.
+pub(crate) fn edit_index_avoiding<S, P>(
+    old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
+    changes: IndexChanges,
+    place: P,
+    split: &SplitKey,
+    active: Epoch,
+    avoid: &dyn Fn(&BlobRef) -> Result<bool, crate::error::ReadError>,
+) -> Result<IndexRoot, RebuildError>
+where
+    S: NodeSource<BlobRef>,
+    P: NodePlacer<Ref = BlobRef>,
+{
+    check_changes(old, &changes.changes)?;
+    Ok(crate::tree::edit_avoiding(old, changes.changes, place, split, active, Some(avoid))?.into())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

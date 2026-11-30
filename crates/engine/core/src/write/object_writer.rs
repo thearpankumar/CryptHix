@@ -28,6 +28,7 @@ use crate::write::data_packs::{DataPacks, NewBlob};
 use crate::write::limits::WriterLimits;
 use crate::write::meta_packs::{Expect, ManifestCheck, MetaPacks, PackBlob};
 use crate::write::pack_store::{Outputs, PackStore};
+use crate::write::reuse::Gate;
 
 /// What stays the same for every object of a commit.
 pub(crate) struct Ctx<'w> {
@@ -41,9 +42,9 @@ pub(crate) struct Ctx<'w> {
     pub(crate) limits: WriterLimits,
     /// The reader of the base root for DEKs, previous manifests and reuse checks.
     pub(crate) base: Option<&'w VaultReader<'w>>,
-    /// Whether a chunk may reuse a blob of the previous version (FS-91: not while the root
-    /// names garbage-collection candidates).
-    pub(crate) reuse_previous: bool,
+    /// What may be reused of the base root (FS-91): a chunk of the previous version, a kept node,
+    /// a manifest a rename keeps.
+    pub(crate) gate: Gate,
 }
 
 /// What a commit builds up while objects are written.
@@ -174,6 +175,13 @@ fn reuse_holds(
         return Ok(false);
     };
     let (blob_id, known) = candidate;
+    // A blob in a pack with a candidate shard is not reused: the chunk is stored again (FS-91).
+    if ctx
+        .gate
+        .blob_avoided(base, &LocKey::data(object_id, blob_id))?
+    {
+        return Ok(false);
+    }
     let sealed = match base.read_blob(&LocKey::data(object_id, blob_id), known.ct_len) {
         Ok(sealed) => sealed,
         // A failed check, or a blob the store does not hold, means this chunk is written again;
@@ -268,7 +276,7 @@ fn write_chunks(
     class: ObjectClass,
     source: &mut dyn Read,
 ) -> Result<Chunked, WriteError> {
-    let known_previous = if ctx.reuse_previous {
+    let known_previous = if ctx.gate.reuses() {
         reusable(id.previous.as_ref(), id, class)
     } else {
         HashMap::new()

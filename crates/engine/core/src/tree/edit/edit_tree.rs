@@ -1,5 +1,6 @@
 //! The edit of one tree, level by level from the leaves up.
 
+use crate::tree::edit::Avoid;
 use std::collections::BTreeMap;
 
 use crypthix_types::format_error::FormatError;
@@ -40,6 +41,7 @@ pub(crate) enum EditOutcome<R> {
 /// [`RebuildError::Read`] for the first error of an old node it reads, and
 /// [`RebuildError::Write`] for an error of the placer, `Schema` if an added entry's key is not
 /// the one it is listed under and `Binding` if `split` is another kind's key.
+#[cfg(test)]
 pub(crate) fn edit_tree<E, R, S, P>(
     old: &mut TreeReader<'_, E, R, S>,
     changes: BTreeMap<Vec<u8>, Option<E>>,
@@ -47,6 +49,31 @@ pub(crate) fn edit_tree<E, R, S, P>(
     split: &SplitKey,
     limits: NodeLimits,
     active: Epoch,
+) -> Result<EditOutcome<R>, RebuildError>
+where
+    E: TreeEntry + Clone,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: NodePlacer<Ref = R>,
+{
+    edit_tree_avoiding(old, changes, placer, split, limits, active, None)
+}
+
+/// [`edit_tree`] that also refuses, like a node of another epoch, to keep a node `avoid` names
+/// (a node in a garbage-collection candidate pack, FS-91): the error is the same
+/// [`RebuildError::OtherEpoch`], which the caller answers by building the tree whole.
+///
+/// # Errors
+///
+/// As [`edit_tree`], and [`RebuildError::Read`] for an error of `avoid`.
+pub(crate) fn edit_tree_avoiding<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    placer: P,
+    split: &SplitKey,
+    limits: NodeLimits,
+    active: Epoch,
+    avoid: Avoid<'_, R>,
 ) -> Result<EditOutcome<R>, RebuildError>
 where
     E: TreeEntry + Clone,
@@ -69,7 +96,7 @@ where
     }
     let root = old.root().clone();
     let mut levels = OldLevels::new(old, root.clone());
-    let mut editor = LevelEditor::new(&mut levels, placer, split, limits, active);
+    let mut editor = LevelEditor::new(&mut levels, placer, split, limits, active).avoiding(avoid);
     // Every change that remains changes the tree, so no region starts for nothing.
     let changes = editor.real_changes(changes)?;
     if changes.is_empty() {

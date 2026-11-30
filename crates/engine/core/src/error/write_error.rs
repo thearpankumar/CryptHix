@@ -69,6 +69,12 @@ pub enum WriteError {
     /// was committed. The error says which rule: `Merkle` for a sequence number that does not
     /// follow, `Binding` for a pack listed twice.
     PackTable(FormatError),
+    /// The commit would reference a blob that lies in a pack the root lists as a
+    /// garbage-collection candidate and cannot store it again: a rename keeps the manifest of a
+    /// file (FS-91: a writer that reuses such a blob must first remove the candidate, or store it
+    /// again). Nothing was written; the candidate is the marker's to remove, or the file is put
+    /// again instead of renamed.
+    Candidate,
 }
 
 impl fmt::Display for WriteError {
@@ -85,6 +91,7 @@ impl fmt::Display for WriteError {
             WriteError::ReadBack => "the read-back did not match what was written",
             WriteError::Input(_) => "the source of the file could not be read",
             WriteError::PackTable(_) => "the pack records to add break a rule of the pack table",
+            WriteError::Candidate => "a blob to keep lies in a pack the root lists as a candidate",
         })
     }
 }
@@ -99,7 +106,10 @@ impl Error for WriteError {
             WriteError::Format(error) | WriteError::PackTable(error) => Some(error),
             WriteError::Key(error) => Some(error),
             WriteError::Backend(error) => Some(error),
-            WriteError::Sequence | WriteError::ReadBack | WriteError::Input(_) => None,
+            WriteError::Sequence
+            | WriteError::ReadBack
+            | WriteError::Input(_)
+            | WriteError::Candidate => None,
         }
     }
 }
