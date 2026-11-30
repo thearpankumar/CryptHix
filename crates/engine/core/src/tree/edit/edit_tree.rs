@@ -92,9 +92,23 @@ where
                     }
                     return Ok(EditOutcome::Changed(editor.empty_root()?));
                 }
-                // The level is one node: the root, or the old root as it was.
-                [(_, true)] => return Ok(EditOutcome::Unchanged),
-                [(node, false)] => {
+                // The level is one old node that came out the same. At the old root's level it
+                // is the old root and nothing changed; below it, the levels above are gone and
+                // the node is the new root (or the lowest node under it that has two children).
+                [(_, Some(rec))] => {
+                    if level < root.level {
+                        return Ok(EditOutcome::Changed(editor.kept_root(level, rec.clone())?));
+                    }
+                    if level == root.level
+                        && rec.count == root.count
+                        && rec.reference.blob() == root.reference.blob()
+                    {
+                        return Ok(EditOutcome::Unchanged);
+                    }
+                    return Err(WriteError::Format(FormatError::Merkle).into());
+                }
+                // The level is one new node: the root.
+                [(node, None)] => {
                     return Ok(EditOutcome::Changed(editor.root_of(level, node)?));
                 }
                 _ => {}

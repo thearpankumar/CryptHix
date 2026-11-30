@@ -323,6 +323,8 @@ impl<'a> Writer<'a> {
         state.meta.release();
         // 2. seal the changed nodes of the index and the key table, then write the meta packs.
         let index_root = self.write_index(&ctx, &mut state, &overlay, epoch)?;
+        // What the key table is asked to hold, kept as it goes in for the final check.
+        let key_changes = state.key_entries.clone();
         let key_root = self.write_key_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         // 3. the location tree, whose nodes join the pack being filled and which writes it, and
         // the pack table, which needs every pack written so far.
@@ -339,6 +341,8 @@ impl<'a> Writer<'a> {
         // 4. read everything new back through the real read code, uncached.
         let stored = Written {
             nodes: &state.out.nodes,
+            index: &overlay.changes,
+            key_table: &key_changes,
             locations: &new_locations,
             records: &new_records,
             active: epoch,

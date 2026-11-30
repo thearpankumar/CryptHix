@@ -52,8 +52,8 @@ where
 {
     /// A writer that hands each finished node to `placer` and cuts nodes with `split`, which must
     /// be the key of the entries' tree (`Binding` at the first push otherwise).
-    pub const fn new(placer: P, split: &'key SplitKey) -> Self {
-        Self::with_limits(placer, split, NodeLimits::FORMAT_0)
+    pub fn new(placer: P, split: &'key SplitKey) -> Self {
+        Self::with_limits(placer, split, NodeLimits::for_writing())
     }
 
     /// A writer with a narrower fan-out, to test deep trees without millions of entries.

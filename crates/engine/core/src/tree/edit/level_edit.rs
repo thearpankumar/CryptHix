@@ -29,23 +29,27 @@ pub(super) type Changes<E, R, H> = BTreeMap<Vec<u8>, Option<Item<E, R, H>>>;
 type Pending<E, R, H> =
     Peekable<std::collections::btree_map::IntoIter<Vec<u8>, Option<Item<E, R, H>>>>;
 
+/// The whole new level: each node and, for an old node that came out the same, its record.
+pub(super) type Whole<R, H> = Vec<(Child<H>, Option<Rec<R>>)>;
+
 /// What editing one level made.
 pub(super) struct LevelOut<E, R, H> {
     /// The changes of the level above: old nodes removed and new nodes added.
     pub(super) next: Changes<E, R, H>,
     /// The whole new level, when the edit covered all of it, with whether each node is an old
     /// node that came out the same.
-    pub(super) whole: Option<Vec<(Child<H>, bool)>>,
+    pub(super) whole: Option<Whole<R, H>>,
     /// The level would be one node with a single child, so the tree has no such node: the child
     /// of an old node that stays is the root instead (FS-95 item 5: a root has at least two
     /// children).
     pub(super) lone: Option<Item<E, R, H>>,
 }
 
-/// A node of the new level: placed, or an old node that came out the same.
-struct Emitted<H> {
+/// A node of the new level: placed, or an old node that came out the same (`kept`, as its parent
+/// in the old tree shows it).
+struct Emitted<R, H> {
     child: Child<H>,
-    kept: bool,
+    kept: Option<Rec<R>>,
 }
 
 /// The old nodes a region read, by first key.
@@ -95,7 +99,7 @@ where
         let mut changes = changes.into_iter().peekable();
         let mut next: Changes<E, R, P::Handle> = BTreeMap::new();
         let mut regions = 0usize;
-        let mut whole: Option<Vec<(Child<P::Handle>, bool)>> = None;
+        let mut whole: Option<Whole<R, P::Handle>> = None;
         let beyond = level > self.old.root_level();
         while let Some((first, _)) = changes.peek() {
             let first = first.clone();
@@ -124,14 +128,14 @@ where
                     region
                         .emitted
                         .iter()
-                        .map(|e| (e.child.clone(), e.kept))
+                        .map(|e| (e.child.clone(), e.kept.clone()))
                         .collect(),
                 );
             }
             let kept: Vec<&[u8]> = region
                 .emitted
                 .iter()
-                .filter(|e| e.kept)
+                .filter(|e| e.kept.is_some())
                 .map(|e| e.child.first_key.as_slice())
                 .collect();
             for rec in &region.olds {
@@ -140,7 +144,7 @@ where
                 }
             }
             for emitted in region.emitted {
-                if !emitted.kept {
+                if emitted.kept.is_none() {
                     next.insert(
                         emitted.child.first_key.clone(),
                         Some(Item::Kid {
@@ -277,7 +281,7 @@ where
         changes: &mut Pending<E, R, P::Handle>,
     ) -> Result<Region<E, R, P::Handle>, RebuildError> {
         let mut open: OpenNode<Item<E, R, P::Handle>> = OpenNode::new();
-        let mut emitted: Vec<Emitted<P::Handle>> = Vec::new();
+        let mut emitted: Vec<Emitted<R, P::Handle>> = Vec::new();
         let mut olds: Olds<E, R> = HashMap::new();
         let mut old_recs: Vec<Rec<R>> = Vec::new();
         let mut since_change = 0usize;
@@ -400,7 +404,7 @@ where
         &mut self,
         level: u8,
         open: &mut OpenNode<Item<E, R, P::Handle>>,
-        emitted: &mut Vec<Emitted<P::Handle>>,
+        emitted: &mut Vec<Emitted<R, P::Handle>>,
         olds: &Olds<E, R>,
         item: Item<E, R, P::Handle>,
     ) -> Result<(), RebuildError> {
@@ -423,7 +427,7 @@ where
         level: u8,
         items: Vec<Item<E, R, P::Handle>>,
         olds: &Olds<E, R>,
-    ) -> Result<Emitted<P::Handle>, RebuildError> {
+    ) -> Result<Emitted<R, P::Handle>, RebuildError> {
         if level == 0 {
             let mut entries: Vec<E> = Vec::with_capacity(items.len());
             for item in items {
@@ -451,7 +455,7 @@ where
                     reference,
                     count,
                 },
-                kept: false,
+                kept: None,
             });
         }
         let mut children: Vec<Child<P::Handle>> = Vec::with_capacity(items.len());
@@ -497,18 +501,18 @@ where
                 reference,
                 count: node.count,
             },
-            kept: false,
+            kept: None,
         })
     }
 
-    fn kept(&self, rec: &Rec<R>) -> Result<Emitted<P::Handle>, RebuildError> {
+    fn kept(&self, rec: &Rec<R>) -> Result<Emitted<R, P::Handle>, RebuildError> {
         Ok(Emitted {
             child: Child {
                 first_key: rec.first_key.clone(),
                 reference: self.keep(&rec.reference)?,
                 count: rec.count,
             },
-            kept: true,
+            kept: Some(rec.clone()),
         })
     }
 
@@ -537,13 +541,28 @@ where
         let Some(reference) = old else {
             return self.root_of(level, &child);
         };
+        self.kept_root(
+            level,
+            Rec {
+                first_key: child.first_key,
+                reference,
+                count: child.count,
+                hi: None,
+            },
+        )
+    }
+
+    /// The root when a node `rec` of the old tree at `level` is the whole new level: the node
+    /// itself, or the lowest node below it that is the only node of its level (a root has at
+    /// least two children, FS-95 item 5, so a node with one child is not a root and the child
+    /// is). The nodes below the one read here are read from the old tree.
+    pub(super) fn kept_root(
+        &mut self,
+        level: u8,
+        rec: Rec<R>,
+    ) -> Result<TreeRoot<R>, RebuildError> {
         let mut level = level;
-        let mut rec = Rec {
-            first_key: child.first_key,
-            reference,
-            count: child.count,
-            hi: None,
-        };
+        let mut rec = rec;
         while level > 0 {
             let node = self.old.node(level, &rec)?;
             match &node.body {
@@ -571,7 +590,7 @@ where
 
 /// What one region made.
 struct Region<E, R, H> {
-    emitted: Vec<Emitted<H>>,
+    emitted: Vec<Emitted<R, H>>,
     lone: Option<Item<E, R, H>>,
     olds: Vec<Rec<R>>,
     /// Whether the region ran to the end of the level.

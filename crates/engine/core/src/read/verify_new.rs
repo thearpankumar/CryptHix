@@ -18,6 +18,11 @@ use crate::tree::edit::BaseNodes;
 pub(crate) struct Written<'w> {
     /// The tree nodes: kind code and blob ID.
     pub(crate) nodes: &'w HashSet<(u8, BlobId)>,
+    /// What the commit meant to put into the path index (`None`: remove), as it gave it to the
+    /// tree edit and not as the edit returned it.
+    pub(crate) index: &'w BTreeMap<Vec<u8>, Option<IndexEntry>>,
+    /// The same for the key table.
+    pub(crate) key_table: &'w BTreeMap<Vec<u8>, Option<KeyEntry>>,
     /// Every new or changed location entry (`None`: removed).
     pub(crate) locations: &'w BTreeMap<Vec<u8>, Option<LocationEntry>>,
     /// Every new pack record.
@@ -66,7 +71,8 @@ impl VaultReader<'_> {
         self.verify_new_key_table(base, written)?;
         self.verify_new_locations(base, written)?;
         self.verify_new_pack_table(base, written)?;
-        self.verify_new_entries(written)
+        self.verify_new_entries(written)?;
+        self.verify_changes(base, written)
     }
 
     fn verify_new_index(
@@ -280,8 +286,11 @@ mod tests {
         let mut records: Vec<PackRecord> = reader.pack_table().iter().cloned().collect();
         change(&mut locations, &mut records);
         let nodes = HashSet::new();
+        let (index, key_table) = (BTreeMap::new(), BTreeMap::new());
         reader.verify_new_entries(&Written {
             nodes: &nodes,
+            index: &index,
+            key_table: &key_table,
             locations: &locations,
             records: &records,
             active: vault.epoch,
@@ -337,8 +346,11 @@ mod tests {
         };
         let (base, next) = (open(&root1), open(&root2));
         let (nodes, locations, records) = (HashSet::new(), BTreeMap::new(), Vec::new());
+        let (index, key_table) = (BTreeMap::new(), BTreeMap::new());
         let written = Written {
             nodes: &nodes,
+            index: &index,
+            key_table: &key_table,
             locations: &locations,
             records: &records,
             active: vault.epoch,
@@ -379,6 +391,19 @@ mod tests {
                     out,
                 );
             }
+        }
+    }
+
+    /// The reference of the first child of the base's location root.
+    fn first_child(base: &VaultReader<'_>) -> crate::table::LocatedRef {
+        let mut tree = base.location_tree().expect("opens");
+        let root = base.roots.location.clone();
+        let node = tree
+            .load(&root.reference, root.level, None, None, root.count)
+            .expect("loads");
+        match node.body {
+            crate::tree::node::Body::Inner(children) => children[0].reference.clone(),
+            crate::tree::node::Body::Leaf(_) => panic!("a tree of several nodes"),
         }
     }
 
@@ -427,7 +452,6 @@ mod tests {
             base.roots.location.level >= 1,
             "a location tree of several nodes"
         );
-        // The nodes of the new location tree that the base's does not have.
         let ids = |reader: &VaultReader<'_>| {
             let mut tree = reader.location_tree().expect("opens");
             let root = reader.roots.location.clone();
@@ -443,9 +467,7 @@ mod tests {
             out
         };
         let new: HashSet<_> = ids(&next).difference(&ids(&base)).copied().collect();
-        // The new entries have random keys, so each of the at most 8 of a one-file commit lands
-        // in a leaf of its own, and a change of a leaf changes its path: at level 1 that is at
-        // most 8 leaves and the root (measured: 4 of the 16 nodes of this tree).
+        // Random keys: each of at most 8 new entries lands in a leaf of its own (4 of 16 nodes).
         assert!(new.len() <= 9, "{} new location nodes", new.len());
         assert!(!new.is_empty());
         let nodes: HashSet<(u8, crypthix_types::id::BlobId)> = new
@@ -453,25 +475,18 @@ mod tests {
             .map(|id| (crate::blob::MetaKind::Location.code(), *id))
             .collect();
         let (locations, records) = (BTreeMap::new(), Vec::new());
+        let (index, key_table) = (BTreeMap::new(), BTreeMap::new());
         let written = Written {
             nodes: &nodes,
+            index: &index,
+            key_table: &key_table,
             locations: &locations,
             records: &records,
             active: vault.epoch,
         };
         assert_eq!(next.verify_new_locations(Some(&base), &written), Ok(()));
         // A child the base tree holds, with the record the new table has.
-        let kept = {
-            let mut tree = base.location_tree().expect("opens");
-            let root = base.roots.location.clone();
-            let node = tree
-                .load(&root.reference, root.level, None, None, root.count)
-                .expect("loads");
-            match node.body {
-                crate::tree::node::Body::Inner(children) => children[0].reference.clone(),
-                crate::tree::node::Body::Leaf(_) => panic!("a tree of several nodes"),
-            }
-        };
+        let kept = first_child(&base);
         assert_eq!(next.check_kept_record(&kept), Ok(()));
         // The new table holds another record for every pack of the base.
         let last = base.table.iter().map(|r| r.pack_seq).max().expect("packs");

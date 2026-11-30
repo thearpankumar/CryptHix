@@ -4,6 +4,8 @@ mod commit;
 mod data_packs;
 mod limits;
 mod located_placer;
+#[cfg(test)]
+mod lost_changes_tests;
 mod meta_packs;
 mod node_links;
 mod object_writer;

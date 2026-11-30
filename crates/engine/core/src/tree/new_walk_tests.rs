@@ -341,3 +341,192 @@ fn the_base_tree_says_yes_only_to_a_child_it_holds_exactly() {
     assert_eq!(finder.says(1, &child(1)).expect("asks"), None);
     assert_eq!(finder.says(5, &child(1)).expect("asks"), None);
 }
+
+/// The edit of a tree of 300 entries that removes every entry from `keep` on: the tree is the
+/// kept lower nodes of the base, and its root is one of them.
+fn shrunk(keep: u32) -> Edited {
+    let changes: Vec<(u32, Option<u8>)> = (keep..300).map(|k| (k * 2, None)).collect();
+    edited(300, &changes)
+}
+
+#[test]
+fn a_kept_lower_node_of_the_base_tree_is_accepted_as_the_new_root() {
+    // Removals that leave one kept leaf, a kept inner node, and a chain of levels that go at once.
+    for keep in [3u32, 12, 40, 100] {
+        let e = shrunk(keep);
+        assert!(
+            e.new_root.level < e.base.level,
+            "keep {keep}: the tree shrank"
+        );
+        let reached = walk(&e, &e.new_root, &e.new, &e.base, epoch(2));
+        assert_eq!(reached, Ok(e.new.clone()), "keep {keep}");
+    }
+}
+
+#[test]
+fn a_kept_root_is_refused_for_each_field_that_is_wrong() {
+    let e = shrunk(40);
+    let root = e.new_root.clone();
+    assert!(root.level >= 1, "a kept inner node");
+    let refused = |wrong: &TreeRoot<BlobRef>, active: Epoch| {
+        walk(&e, wrong, &e.new, &e.base, active).is_err()
+    };
+    assert!(!refused(&root, epoch(2)));
+    // Epoch.
+    assert!(refused(&root, epoch(3)), "epoch");
+    // Count and level, each alone.
+    assert!(
+        refused(
+            &TreeRoot::new(root.reference, root.level, root.count + 1),
+            epoch(2)
+        ),
+        "count"
+    );
+    assert!(
+        refused(
+            &TreeRoot::new(root.reference, root.level + 1, root.count),
+            epoch(2)
+        ),
+        "level"
+    );
+    assert!(
+        refused(
+            &TreeRoot::new(root.reference, root.level - 1, root.count),
+            epoch(2)
+        ),
+        "level below"
+    );
+    // The reference of another node of the base tree (a sibling), with its own level and count:
+    // it is a base node, but not the one that holds the keys the commit means to keep... it IS a
+    // node of the base tree, so it is accepted by the link rule; only the content rules of the
+    // changes (verify_changes) can refuse it.
+    // A reference that is not in the base tree at all: a node of another tree.
+    let other_store = Store::default();
+    let other = build(&other_store, (0..300).map(|k| k * 2 + 1), split());
+    let foreign = TreeRoot::new(other.reference, other.level, other.count);
+    let keys = ring();
+    let mut new_reader = reader(&foreign, &keys, &other_store);
+    let mut base_reader = reader(&e.base, &keys, &e.store);
+    let mut finder = BaseNodes::new(&mut base_reader);
+    let walked = new_reader.walk_new(&HashSet::new(), epoch(2), false, &mut |level, child| {
+        finder.says(level, child)
+    });
+    assert!(
+        matches!(walked, Err(ReadError::Format(FormatError::Binding))),
+        "reference"
+    );
+    // A root that is a base node but names the old root's own place is the base root, which is
+    // accepted only as "unchanged".
+    assert!(walk(&e, &e.base, &HashSet::new(), &e.base, epoch(2)).is_ok());
+}
+
+/// The first key of the last leaf under `node` and the last key it holds, down the right edge.
+fn right_edge(e: &Edited, reference: &BlobRef, level: u8, count: u64) -> (u32, u32) {
+    let keys = ring();
+    let mut r = reader(&e.base, &keys, &e.store);
+    let (mut reference, mut level, mut count) = (*reference, level, count);
+    let mut first: Option<Vec<u8>> = None;
+    loop {
+        let node = r
+            .load(&reference, level, first.as_deref(), None, count)
+            .expect("loads");
+        match node.body {
+            crate::tree::node::Body::Leaf(entries) => {
+                let first_key = entries.first().expect("a leaf").key;
+                let last_key = entries.last().expect("a leaf").key;
+                return (first_key, last_key);
+            }
+            crate::tree::node::Body::Inner(children) => {
+                let last = children.last().expect("a child").clone();
+                (reference, level, count, first) =
+                    (last.reference, level - 1, last.count, Some(last.first_key));
+            }
+        }
+    }
+}
+
+/// A chain of nodes from `level` down to a leaf, each with one child, holding one key.
+fn chain(e: &Edited, level: u8, key: u32) -> (BlobRef, Vec<u8>, Vec<BlobId>) {
+    let mut ids = Vec::new();
+    let mut reference = e.store.put(
+        seal_meta_blob(&node_key(), &crate::tree::test_support::leaf_cbor(&[key])).expect("seals"),
+    );
+    ids.push(reference.blob_id);
+    for at in 1..=level {
+        reference = e.store.put(
+            seal_meta_blob(
+                &node_key(),
+                &inner_cbor(u64::from(at), &[(key_bytes(key), reference, 1)]),
+            )
+            .expect("seals"),
+        );
+        ids.push(reference.blob_id);
+    }
+    (reference, key_bytes(key), ids)
+}
+
+/// A kept inner node of the base followed by a new node that starts inside its last leaf: the
+/// last leaf starts below the new bound and ends at or above it, found only down the right edge.
+#[test]
+fn a_kept_inner_node_whose_last_leaf_reaches_the_new_bound_is_refused_at_every_depth() {
+    let e = edited(300, &[]);
+    let keys = ring();
+    let mut found = 0;
+    for depth in 1..e.base.level {
+        // The children of the base root's level, at `depth` below the root's children.
+        let mut r = reader(&e.base, &keys, &e.store);
+        let root = r
+            .load(&e.base.reference, e.base.level, None, None, e.base.count)
+            .expect("loads");
+        let crate::tree::node::Body::Inner(top) = root.body else {
+            panic!("inner root")
+        };
+        // Pick a child at level `depth` (a child of the root has level root - 1; descend).
+        let mut spec = top[0].clone();
+        let mut at = e.base.level - 1;
+        while at > depth {
+            let node = r
+                .load(&spec.reference, at, Some(&spec.first_key), None, spec.count)
+                .expect("loads");
+            let crate::tree::node::Body::Inner(children) = node.body else {
+                panic!("inner")
+            };
+            spec = children[0].clone();
+            at -= 1;
+        }
+        let (last_first, last_last) = right_edge(&e, &spec.reference, depth, spec.count);
+        if last_last < last_first + 2 {
+            continue;
+        }
+        found += 1;
+        // The intruder starts between the last leaf's first key and its last key.
+        let inside = last_first + 1;
+        let (intruder, intruder_key, ids) = chain(&e, depth, inside);
+        let reference = e.store.put(
+            seal_meta_blob(
+                &node_key(),
+                &inner_cbor(
+                    u64::from(depth) + 1,
+                    &[
+                        (spec.first_key.clone(), spec.reference, spec.count),
+                        (intruder_key, intruder, 1),
+                    ],
+                ),
+            )
+            .expect("seals"),
+        );
+        let mut new: HashSet<BlobId> = ids.into_iter().collect();
+        new.insert(reference.blob_id);
+        // The hand-made tree's root is new, the kept node is the base's: only a read of the last
+        // leaf can show that it reaches the new bound.
+        let root = TreeRoot::new(reference, depth + 1, spec.count + 1);
+        // The base finder must find the kept node: it is the base's own node.
+        let walked = walk(&e, &root, &new, &e.base, epoch(2));
+        assert_eq!(
+            walked,
+            Err(ReadError::Format(FormatError::Merkle)),
+            "depth {depth}"
+        );
+    }
+    assert!(found >= 2, "two depths were tested, {found}");
+}

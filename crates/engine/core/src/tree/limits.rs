@@ -29,6 +29,11 @@ pub(crate) struct NodeLimits {
     pub(crate) target_shift: u32,
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRITING: std::cell::Cell<Option<NodeLimits>> = const { std::cell::Cell::new(None) };
+}
+
 impl NodeLimits {
     /// The limits of format 0.
     pub(crate) const FORMAT_0: Self = Self {
@@ -37,6 +42,30 @@ impl NodeLimits {
         min_items: MIN_NODE_ITEMS,
         target_shift: TARGET_SHIFT,
     };
+
+    /// The limits a writer cuts nodes with: the format's, and in unit tests the ones
+    /// [`writing_with`](Self::writing_with) set for this thread, so a whole commit can run with
+    /// small nodes and make deep trees without millions of files. Production code cannot reach the
+    /// override. Readers keep checking the format's hard bounds, which small nodes never pass.
+    #[cfg(not(test))]
+    pub(crate) const fn for_writing() -> Self {
+        Self::FORMAT_0
+    }
+
+    /// See the production form.
+    #[cfg(test)]
+    pub(crate) fn for_writing() -> Self {
+        WRITING.with(std::cell::Cell::get).unwrap_or(Self::FORMAT_0)
+    }
+
+    /// Runs `body` with the limits of every writer on this thread set to `limits`.
+    #[cfg(test)]
+    pub(crate) fn writing_with<T>(limits: Self, body: impl FnOnce() -> T) -> T {
+        let before = WRITING.with(|cell| cell.replace(Some(limits)));
+        let result = body();
+        WRITING.with(|cell| cell.set(before));
+        result
+    }
 
     /// Both hard bounds given, and no natural boundary before the node is full, to test size
     /// splits with small nodes.

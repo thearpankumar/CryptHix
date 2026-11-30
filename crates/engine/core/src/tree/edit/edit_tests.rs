@@ -139,6 +139,8 @@ impl<E: Entry> Fixture<E> {
 
     /// Applies the changes to the model and to the tree by an edit, and checks the result.
     fn apply(&mut self, changes: &BTreeMap<u32, Option<u8>>, what: &str) {
+        let before = self.model.clone();
+        let old_root = self.root.clone();
         let mut by_key: BTreeMap<Vec<u8>, Option<E>> = BTreeMap::new();
         for (key, change) in changes {
             let entry = change.map(|variant| E::make(*key, variant));
@@ -153,7 +155,7 @@ impl<E: Entry> Fixture<E> {
         let mut reader =
             TreeReader::with_limits(self.root.clone(), &keys, self.store.source(), self.limits)
                 .expect("opens");
-        match edit_tree(
+        let outcome = edit_tree(
             &mut reader,
             by_key,
             placer(&self.store),
@@ -161,9 +163,16 @@ impl<E: Entry> Fixture<E> {
             self.limits,
             crate::table::test_support::epoch(2),
         )
-        .expect("edits")
-        {
-            EditOutcome::Unchanged => {}
+        .expect("edits");
+        // Unchanged exactly when the new tree is the old tree: same content, same root.
+        let unchanged = matches!(outcome, EditOutcome::Unchanged);
+        assert_eq!(
+            unchanged,
+            before == self.model,
+            "{what}: Unchanged iff the content is the old content"
+        );
+        match outcome {
+            EditOutcome::Unchanged => assert_eq!(self.root, old_root, "{what}"),
             EditOutcome::Changed(new) => self.root = new,
         }
         self.check(what);
@@ -291,6 +300,145 @@ fn ranges_the_front_the_end_and_everything_are_edited_like_single_entries() {
         fixture.apply(&range(0, 2000, None), "everything removed");
         fixture.apply(&range(10, 400, Some(1)), "grown again");
         fixture.apply(&range(0, 2000, Some(2)), "everything replaced");
+    }
+}
+
+/// What goes beside a removal of a range: nothing, or a change that changes nothing, in or
+/// before the first node, in the last kept node and past the end.
+fn noop_beside(changes: &mut BTreeMap<u32, Option<u8>>, noop: u8, keep: u32) {
+    match noop {
+        0 => {}
+        // An entry written again as it is.
+        1 => {
+            changes.insert(0, Some(1));
+        }
+        // A key that is not there, between two entries of the first node.
+        2 => {
+            changes.insert(1, None);
+        }
+        // A missing key below every key (keys are even, so this is below the first entry's
+        // neighbour only when the tree starts at 0: use a key past the last).
+        3 => {
+            changes.insert(10_001, None);
+        }
+        // The last kept entry written again, and a missing key right after it.
+        4 => {
+            changes.insert((keep - 1) * 2, Some(1));
+            changes.insert(keep * 2 - 1, None);
+        }
+        // A real change that is undone by the removal range (insert then remove).
+        _ => {
+            changes.insert(keep * 2 + 1, Some(3));
+            changes.insert(keep * 2 + 1, None);
+        }
+    }
+}
+
+/// Every limit set the edit is tested under: natural cuts, forced cuts only, every item or no
+/// item a candidate, narrow nodes (deep trees).
+fn limit_sets() -> Vec<(NodeLimits, &'static SplitKey)> {
+    let narrow = NodeLimits {
+        fanout: 3,
+        max_bytes: 1 << 21,
+        min_items: 2,
+        target_shift: 2,
+    };
+    vec![
+        (SMALL, split()),
+        (NodeLimits::sized(5, 1 << 21), split()),
+        (SMALL, forced(Force::Always)),
+        (SMALL, forced(Force::Never)),
+        (narrow, split()),
+    ]
+}
+
+/// Removing all but a prefix, at every length, with a change that changes nothing beside it: the
+/// tree shrinks by one level or by several, and a kept node may become the root.
+#[test]
+fn removing_all_but_a_prefix_at_every_length_equals_a_build() {
+    for (limits, key) in limit_sets() {
+        for noop in 0..6u8 {
+            for keep in 1u32..=79 {
+                let mut f: Fixture<Item> = Fixture::new(limits, key, (0..80).map(|k| k * 2));
+                let mut changes: BTreeMap<u32, Option<u8>> =
+                    (keep..80).map(|k| (k * 2, None)).collect();
+                noop_beside(&mut changes, noop, keep);
+                f.apply(&changes, &format!("prefix {keep} noop {noop} {limits:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_all_but_a_suffix_at_every_length_equals_a_build() {
+    for (limits, key) in limit_sets() {
+        for noop in 0..3u8 {
+            for keep in 1u32..=79 {
+                let mut f: Fixture<Item> = Fixture::new(limits, key, (0..80).map(|k| k * 2));
+                let mut changes: BTreeMap<u32, Option<u8>> =
+                    (0..80 - keep).map(|k| (k * 2, None)).collect();
+                noop_beside(&mut changes, noop, 80 - keep);
+                f.apply(&changes, &format!("suffix {keep} noop {noop} {limits:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_all_but_a_middle_range_at_every_length_equals_a_build() {
+    for (limits, key) in limit_sets() {
+        for noop in 0..3u8 {
+            for from in [10u32, 31, 40] {
+                for len in 1u32..=(80 - from).min(30) {
+                    let mut f: Fixture<Item> = Fixture::new(limits, key, (0..80).map(|k| k * 2));
+                    let mut changes: BTreeMap<u32, Option<u8>> = (0..80)
+                        .filter(|k| *k < from || *k >= from + len)
+                        .map(|k| (k * 2, None))
+                        .collect();
+                    noop_beside(&mut changes, noop, from + 1);
+                    f.apply(
+                        &changes,
+                        &format!("middle {from}+{len} noop {noop} {limits:?}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A removal that shrinks the tree and a later edit that grows it again.
+#[test]
+fn a_tree_that_shrank_grows_again_and_equals_a_build() {
+    for (limits, key) in limit_sets() {
+        for keep in [1u32, 2, 5, 17, 40] {
+            let mut f: Fixture<Item> = Fixture::new(limits, key, (0..80).map(|k| k * 2));
+            let removal: BTreeMap<u32, Option<u8>> = (keep..80).map(|k| (k * 2, None)).collect();
+            f.apply(&removal, "shrunk");
+            let growth: BTreeMap<u32, Option<u8>> =
+                (0..120).map(|k| (k * 2 + 1, Some(2))).collect();
+            f.apply(&growth, "grown again");
+        }
+    }
+}
+
+/// A removal of keys that are not in the tree, alone, anywhere: the old root stands and
+/// nothing is written.
+#[test]
+fn removals_of_missing_keys_alone_return_the_old_root_and_write_nothing() {
+    for (limits, key) in limit_sets() {
+        let mut f: Fixture<Item> = Fixture::new(limits, key, (0..80).map(|k| k * 2));
+        let before = f.store.len();
+        for missing in [
+            vec![1u32],
+            vec![159],
+            vec![1, 3, 5, 159, 1000],
+            (0..80).map(|k| k * 2 + 1).collect(),
+        ] {
+            let changes: BTreeMap<u32, Option<u8>> =
+                missing.into_iter().map(|k| (k, None)).collect();
+            f.apply(&changes, "missing keys");
+            assert_eq!(f.store.len(), before, "nothing written");
+        }
     }
 }
 

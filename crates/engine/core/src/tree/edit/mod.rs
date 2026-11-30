@@ -57,7 +57,14 @@ where
     S: NodeSource<R>,
     P: NodePlacer<Ref = R>,
 {
-    edit_with(old, changes, place, split, NodeLimits::FORMAT_0, active)
+    edit_with(
+        old,
+        changes,
+        place,
+        split,
+        NodeLimits::for_writing(),
+        active,
+    )
 }
 
 /// [`edit`] with the bounds of a node given, to test deep trees with small nodes.

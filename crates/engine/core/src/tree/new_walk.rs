@@ -15,7 +15,7 @@ use crypthix_types::id::{BlobId, Epoch};
 
 use crate::error::ReadError;
 use crate::tree::node::{Body, Child};
-use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef};
+use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 
 /// What the base tree says of a node: the first key of the node after it (`Some(None)` for the
 /// last node of its level) if the base tree holds exactly this node, `None` if it does not.
@@ -33,6 +33,29 @@ struct Walk<'a, R> {
 }
 
 impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R, S> {
+    /// Reads `child` and, while a node has children, its last child, down to a leaf, each under
+    /// the upper bound `bound` (the last child of a node ends where the node does).
+    fn check_right_edge(
+        &mut self,
+        child: &Child<R>,
+        level: u8,
+        bound: &[u8],
+    ) -> Result<(), ReadError> {
+        let (mut reference, mut level) = (child.reference.clone(), level);
+        let (mut first_key, mut count) = (child.first_key.clone(), child.count);
+        loop {
+            let node = self.load(&reference, level, Some(&first_key), Some(bound), count)?;
+            let Body::Inner(children) = node.body else {
+                return Ok(());
+            };
+            let Some(last) = children.into_iter().next_back() else {
+                return Err(FormatError::Merkle.into());
+            };
+            (reference, first_key, count) = (last.reference, last.first_key, last.count);
+            level -= 1;
+        }
+    }
+
     /// Reads the nodes of the tree whose blob IDs are in `new`, checks every link to a node that
     /// is not, and returns the IDs it reached. `base` answers whether the verified base tree
     /// holds a child exactly (`level` is the child's level); `unchanged` says the root is the
@@ -65,9 +88,42 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
                 &mut walk,
             )?;
         } else if !unchanged {
-            return Err(FormatError::Binding.into());
+            self.check_kept_root(&root, &mut walk)?;
         }
         Ok(walk.reached)
+    }
+
+    /// A root that is not new and is not the base root: the edit shrank the tree to one of its
+    /// kept lower nodes. It is accepted only if it names the active epoch, loads under its
+    /// claimed level and count, is a node of the verified base tree with exactly that reference,
+    /// level, first key and count, and (for a root with children) lists at least two of them,
+    /// as every root does (FS-95 item 5). A kept node that had a successor in the base now has no
+    /// upper bound: its keys are below the successor's first key, which is the only bound a
+    /// root had to meet.
+    fn check_kept_root(
+        &mut self,
+        root: &TreeRoot<R>,
+        walk: &mut Walk<'_, R>,
+    ) -> Result<(), ReadError> {
+        if root.reference.blob().epoch != Some(walk.active) {
+            return Err(FormatError::Binding.into());
+        }
+        let node = self.load(&root.reference, root.level, None, None, root.count)?;
+        if matches!(&node.body, Body::Inner(children) if children.len() < 2) {
+            return Err(FormatError::Merkle.into());
+        }
+        let Some(first_key) = node.first_key() else {
+            return Err(FormatError::Merkle.into());
+        };
+        let child = Child {
+            first_key: first_key.into_owned(),
+            reference: root.reference.clone(),
+            count: root.count,
+        };
+        match (walk.base)(root.level, &child)? {
+            Some(_) => Ok(()),
+            None => Err(FormatError::Binding.into()),
+        }
     }
 
     /// One new node, with its first key and the bound above its keys as its parent gives them.
@@ -103,17 +159,14 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
                 return Err(FormatError::Binding.into());
             };
             // The base node holds keys below its own successor's first key. Where the new tree
-            // ends the node earlier, only its bytes show whether a key reaches the bound.
+            // ends the node earlier, only its bytes show whether a key reaches the bound, and
+            // the keys that could are those at the end of the node: down the right edge, to the
+            // leaf, each node is read under the same bound with its own first key, level and
+            // count.
             if let Some(bound) = child_hi
                 && base_hi.as_deref().is_none_or(|old| bound < old)
             {
-                self.load(
-                    &child.reference,
-                    child_level,
-                    Some(&child.first_key),
-                    Some(bound),
-                    child.count,
-                )?;
+                self.check_right_edge(child, child_level, bound)?;
             }
         }
         Ok(())

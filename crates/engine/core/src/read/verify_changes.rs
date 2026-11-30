@@ -1,0 +1,517 @@
+//! The final check of a commit against the changes it was asked to make (FS-88).
+//!
+//! The walk of [`verify_new`](super::verify_new) shows that the new trees are well formed and
+//! that every stored node is reached. It cannot show that a change was not lost: a tree that kept
+//! an entry it should have dropped, or dropped one it should have kept, is well formed. This check
+//! takes the changes the commit gave to the tree edits, as they went in, and looks each one up in
+//! the new tree from the medium, comparing the whole entry; and it works out the count the new
+//! root must have from the verified base root's count and the changes, with checked arithmetic.
+
+use std::collections::BTreeMap;
+
+use crypthix_types::format_error::FormatError;
+
+use crate::blob::MetaKind;
+use crate::error::ReadError;
+use crate::index::IndexEntry;
+use crate::read::VaultReader;
+use crate::read::verify_new::Written;
+use crate::table::{IndirectSource, KeyEntry};
+use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef};
+
+/// Looks every change up in the new tree and compares the whole entry with what was meant (the
+/// removed ones must be gone), and works out the count the new tree must have: the base count,
+/// plus one for each key the changes add that the verified base tree does not hold, less one for
+/// each key they remove that it does. The base tree decides what is added or removed, never the
+/// edit: a replaced entry or a removal of a missing key moves nothing.
+fn check_tree<E, R, S>(
+    new: &mut TreeReader<'_, E, R, S>,
+    was_there: &mut dyn FnMut(&[u8]) -> Result<bool, ReadError>,
+    changes: &BTreeMap<Vec<u8>, Option<E>>,
+    base_count: u64,
+    new_count: u64,
+) -> Result<(), ReadError>
+where
+    E: TreeEntry + PartialEq,
+    R: TreeRef,
+    S: NodeSource<R>,
+{
+    let mut expected = base_count;
+    for (key, wanted) in changes {
+        if new.get(key)?.as_ref() != wanted.as_ref() {
+            return Err(FormatError::Binding.into());
+        }
+        match (wanted.is_some(), was_there(key)?) {
+            (true, false) => expected = expected.checked_add(1).ok_or(FormatError::Merkle)?,
+            (false, true) => expected = expected.checked_sub(1).ok_or(FormatError::Merkle)?,
+            _ => {}
+        }
+    }
+    if expected == new_count {
+        Ok(())
+    } else {
+        Err(FormatError::Merkle.into())
+    }
+}
+
+impl VaultReader<'_> {
+    /// Checks that every change in `written` is in the new trees exactly as meant, and that each
+    /// new root's count is the base root's plus the keys the changes add less the keys they remove.
+    /// The cost is the changes' lookups in the new and in the base tree, each a path of nodes.
+    ///
+    /// What it cannot catch: an entry the edit changed that no change names (a value replaced
+    /// in place, which moves no count). Every node the commit wrote is read by the walk and the
+    /// walk checks structure, not that an untouched entry kept its value; a full read against
+    /// the base (`verify_trees` in a scrub, and the tests, which run it after every commit) is
+    /// what shows that.
+    ///
+    /// # Errors
+    ///
+    /// `Binding` for an entry that is not as meant (a change lost, an entry replaced, a removed
+    /// entry still there); `Merkle` for a count that is not the one the changes give.
+    pub(crate) fn verify_changes(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        self.verify_index_changes(base, written)?;
+        self.verify_key_table_changes(base, written)?;
+        self.verify_location_changes(base, written)?;
+        self.verify_pack_table_changes(base, written)
+    }
+
+    fn verify_index_changes(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let mut new_locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::Index,
+            &mut new_locations,
+            &self.table,
+        );
+        let mut new =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
+        let new_count = self.roots.index.leaf_count;
+        let Some(base) = base else {
+            return check_tree(&mut new, &mut |_| Ok(false), written.index, 0, new_count);
+        };
+        let mut base_locations = base.location_tree()?;
+        let base_source = IndirectSource::new(
+            base.packs(),
+            MetaKind::Index,
+            &mut base_locations,
+            &base.table,
+        );
+        let mut old =
+            TreeReader::<IndexEntry, _, _>::new(base.roots.index.into(), base.ring, base_source)?;
+        check_tree(
+            &mut new,
+            &mut |key| Ok(old.get(key)?.is_some()),
+            written.index,
+            base.roots.index.leaf_count,
+            new_count,
+        )
+    }
+
+    fn verify_key_table_changes(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let mut new_locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::KeyTable,
+            &mut new_locations,
+            &self.table,
+        );
+        let mut new =
+            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
+        let new_count = self.roots.key_table.count;
+        let Some(base) = base else {
+            return check_tree(
+                &mut new,
+                &mut |_| Ok(false),
+                written.key_table,
+                0,
+                new_count,
+            );
+        };
+        let mut base_locations = base.location_tree()?;
+        let base_source = IndirectSource::new(
+            base.packs(),
+            MetaKind::KeyTable,
+            &mut base_locations,
+            &base.table,
+        );
+        let mut old = TreeReader::<KeyEntry, _, _>::new(
+            base.roots.key_table.clone(),
+            base.ring,
+            base_source,
+        )?;
+        check_tree(
+            &mut new,
+            &mut |key| Ok(old.get(key)?.is_some()),
+            written.key_table,
+            base.roots.key_table.count,
+            new_count,
+        )
+    }
+
+    fn verify_location_changes(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let mut new = self.location_tree()?;
+        let new_count = self.roots.location.count;
+        let Some(base) = base else {
+            return check_tree(
+                &mut new,
+                &mut |_| Ok(false),
+                written.locations,
+                0,
+                new_count,
+            );
+        };
+        let mut old = base.location_tree()?;
+        check_tree(
+            &mut new,
+            &mut |key| Ok(old.get(key)?.is_some()),
+            written.locations,
+            base.roots.location.count,
+            new_count,
+        )
+    }
+
+    /// The pack table is read whole when a reader opens, with every node checked and the count
+    /// compared, so its records are looked up in memory: each new record must be in the new table
+    /// as written and must not be in the base's, and the count is the base's plus the new records.
+    fn verify_pack_table_changes(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let mut expected = base.map_or(0, |base| base.roots.pack_table.count);
+        for record in written.records {
+            if self.table.record(&record.pack_id) != Some(record) {
+                return Err(FormatError::Binding.into());
+            }
+            if base.is_some_and(|base| base.table.record(&record.pack_id).is_some()) {
+                return Err(FormatError::Binding.into());
+            }
+            expected = expected.checked_add(1).ok_or(FormatError::Merkle)?;
+        }
+        if expected == self.roots.pack_table.count {
+            Ok(())
+        } else {
+            Err(FormatError::Merkle.into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use crypthix_testkit::MemoryBackend;
+    use crypthix_types::backend::ReadMode;
+    use crypthix_types::format_error::FormatError;
+    use crypthix_types::id::PackId;
+
+    use crate::blob::{MetaKind, ObjectClass};
+    use crate::error::ReadError;
+    use crate::index::IndexEntry;
+    use crate::read::verify_new::Written;
+    use crate::read::{TreeRoots, VaultReader};
+    use crate::root::LastAccepted;
+    use crate::table::{IndirectSource, KeyEntry, LocationEntry, PackRecord};
+    use crate::test_vault::{TestVault, committed, noise, path, put};
+    use crate::tree::TreeReader;
+    use crate::write::{Base, Change};
+
+    /// The changes between two trees, as a commit would hand them to the edits.
+    struct Lists {
+        index: BTreeMap<Vec<u8>, Option<IndexEntry>>,
+        key_table: BTreeMap<Vec<u8>, Option<KeyEntry>>,
+        locations: BTreeMap<Vec<u8>, Option<LocationEntry>>,
+        records: Vec<PackRecord>,
+    }
+
+    fn diff<E: PartialEq + Clone>(
+        old: &BTreeMap<Vec<u8>, E>,
+        new: &BTreeMap<Vec<u8>, E>,
+    ) -> BTreeMap<Vec<u8>, Option<E>> {
+        let mut changes = BTreeMap::new();
+        for (key, entry) in new {
+            if old.get(key) != Some(entry) {
+                changes.insert(key.clone(), Some(entry.clone()));
+            }
+        }
+        for key in old.keys().filter(|key| !new.contains_key(*key)) {
+            changes.insert(key.clone(), None);
+        }
+        changes
+    }
+
+    fn indexed(reader: &VaultReader<'_>) -> BTreeMap<Vec<u8>, IndexEntry> {
+        reader
+            .below(b"")
+            .expect("walks")
+            .into_iter()
+            .map(|entry| (entry.path().as_bytes().to_vec(), entry))
+            .collect()
+    }
+
+    fn keyed(reader: &VaultReader<'_>) -> BTreeMap<Vec<u8>, KeyEntry> {
+        let mut locations = reader.location_tree().expect("opens");
+        let source = IndirectSource::new(
+            reader.packs(),
+            MetaKind::KeyTable,
+            &mut locations,
+            &reader.table,
+        );
+        TreeReader::<KeyEntry, _, _>::new(reader.roots.key_table.clone(), reader.ring, source)
+            .expect("opens")
+            .iter()
+            .map(|entry| {
+                let entry = entry.expect("reads");
+                (KeyEntry::key_of(&entry.object_id, &entry.dek_id), entry)
+            })
+            .collect()
+    }
+
+    fn located(reader: &VaultReader<'_>) -> BTreeMap<Vec<u8>, LocationEntry> {
+        reader
+            .location_tree()
+            .expect("opens")
+            .iter()
+            .map(|entry| {
+                let entry = entry.expect("reads");
+                (entry.loc_key.as_bytes().to_vec(), entry)
+            })
+            .collect()
+    }
+
+    fn lists(base: Option<&VaultReader<'_>>, new: &VaultReader<'_>) -> Lists {
+        let empty =
+            |_: Option<&VaultReader<'_>>| (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let (index, keys, locs) = base.map_or_else(
+            || empty(None),
+            |base| (indexed(base), keyed(base), located(base)),
+        );
+        let last = base.map_or(0, |base| {
+            base.table.iter().map(|r| r.pack_seq).max().unwrap_or(0)
+        });
+        Lists {
+            index: diff(&index, &indexed(new)),
+            key_table: diff(&keys, &keyed(new)),
+            locations: diff(&locs, &located(new)),
+            records: new
+                .table
+                .iter()
+                .filter(|record| record.pack_seq > last)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Two commits (the second adds, replaces and removes), and the check over the second's
+    /// changes after `tamper` altered them. With `first` the base is none and the changes are
+    /// the first commit's.
+    fn check(first: bool, tamper: impl FnOnce(&mut Lists)) -> Result<(), ReadError> {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let one = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![
+                        put("a", ObjectClass::Ordinary, &noise(3000, 1)),
+                        put("b", ObjectClass::Ordinary, &noise(3000, 2)),
+                        put("c", ObjectClass::Ordinary, &noise(3000, 3)),
+                    ],
+                )
+                .expect("commits"),
+        );
+        let root1 = vault.open_root(&one, &LastAccepted::Nothing);
+        let two = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::After(&root1),
+                    vec![
+                        Change::Remove(path("b")),
+                        put("d", ObjectClass::Ordinary, &noise(3000, 4)),
+                        put("a", ObjectClass::Ordinary, &noise(3000, 5)),
+                    ],
+                )
+                .expect("commits"),
+        );
+        let root2 = vault.open_root(&two, &LastAccepted::Nothing);
+        let open = |root: &crate::root::OpenedRoot| {
+            VaultReader::open(
+                &backend,
+                &vault.ring,
+                TreeRoots::from(root),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens")
+        };
+        let (base, new) = (open(&root1), open(&root2));
+        let base = (!first).then_some(&base);
+        let mut changes = lists(base, &new);
+        tamper(&mut changes);
+        let nodes = HashSet::new();
+        new.verify_changes(
+            base,
+            &Written {
+                nodes: &nodes,
+                index: &changes.index,
+                key_table: &changes.key_table,
+                locations: &changes.locations,
+                records: &changes.records,
+                active: vault.epoch,
+            },
+        )
+    }
+
+    const MERKLE: Result<(), ReadError> = Err(ReadError::Format(FormatError::Merkle));
+    const BINDING: Result<(), ReadError> = Err(ReadError::Format(FormatError::Binding));
+
+    #[test]
+    fn the_changes_a_commit_made_pass_with_and_without_a_base() {
+        assert_eq!(check(false, |_| {}), Ok(()));
+        assert_eq!(check(true, |_| {}), Ok(()));
+    }
+
+    #[test]
+    fn a_change_that_is_missing_from_the_list_leaves_a_count_that_does_not_add_up() {
+        // An added entry, a replaced one (no count change: found by lookup of its neighbours
+        // only, see below), a removal, in each tree: dropping one from the list moves the count
+        // the changes give away from the root's.
+        assert_eq!(
+            check(false, |l| {
+                l.index.remove(b"d".as_slice());
+            }),
+            MERKLE
+        );
+        assert_eq!(
+            check(false, |l| {
+                l.index.remove(b"b".as_slice());
+            }),
+            MERKLE
+        );
+        assert_eq!(
+            check(false, |l| {
+                let key = l.key_table.keys().next().expect("one").clone();
+                l.key_table.remove(&key);
+            }),
+            MERKLE
+        );
+        assert_eq!(
+            check(false, |l| {
+                let key = l.locations.keys().next().expect("one").clone();
+                l.locations.remove(&key);
+            }),
+            MERKLE
+        );
+        assert_eq!(
+            check(false, |l| {
+                l.records.pop();
+            }),
+            MERKLE
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_not_as_meant_is_refused_in_every_tree() {
+        // The new tree holds another entry under the key (a replaced or repeated entry).
+        assert_eq!(
+            check(false, |l| {
+                let entry = l.index[b"a".as_slice()].clone();
+                l.index.insert(b"d".to_vec(), entry);
+            }),
+            BINDING
+        );
+        assert_eq!(
+            check(false, |l| {
+                let key = l.key_table.keys().next().expect("one").clone();
+                let mut entry = l.key_table[&key].expect("some");
+                entry.dek_salt = [0x44; 32];
+                l.key_table.insert(key, Some(entry));
+            }),
+            BINDING
+        );
+        assert_eq!(
+            check(false, |l| {
+                let key = l.locations.keys().next().expect("one").clone();
+                let mut entry = l.locations[&key].clone().expect("some");
+                entry.pack_id = PackId::try_from_bytes([0x77; 16]).expect("non-zero");
+                l.locations.insert(key, Some(entry));
+            }),
+            BINDING
+        );
+        assert_eq!(
+            check(false, |l| {
+                l.records[0].pack_hash = crate::test_vault::hash(0xee);
+            }),
+            BINDING
+        );
+    }
+
+    #[test]
+    fn a_removal_that_is_not_done_and_an_entry_that_is_not_there_are_refused() {
+        // Claims that an entry that stays was removed.
+        assert_eq!(
+            check(false, |l| {
+                l.index.insert(b"c".to_vec(), None);
+            }),
+            BINDING
+        );
+        // Claims that an entry that is not there was added.
+        assert_eq!(
+            check(false, |l| {
+                let entry = l.index[b"d".as_slice()].clone();
+                l.index.insert(b"zz".to_vec(), entry);
+            }),
+            BINDING
+        );
+        assert_eq!(
+            check(false, |l| {
+                let mut record = l.records[0].clone();
+                record.pack_id = PackId::try_from_bytes([0x55; 16]).expect("non-zero");
+                l.records.push(record);
+            }),
+            BINDING
+        );
+    }
+
+    #[test]
+    fn a_new_entry_that_the_list_calls_removed_is_refused() {
+        assert_eq!(
+            check(false, |l| {
+                l.index.insert(b"d".to_vec(), None);
+            }),
+            BINDING
+        );
+    }
+
+    #[test]
+    fn changes_that_change_nothing_are_checked_and_leave_the_count_alone() {
+        // A removal of a missing key and an entry put as it is: nothing is added or removed.
+        assert_eq!(
+            check(false, |l| {
+                l.index.insert(b"missing".to_vec(), None);
+                let same = l.index[b"d".as_slice()].clone();
+                l.index.insert(b"d".to_vec(), same);
+            }),
+            Ok(())
+        );
+    }
+}

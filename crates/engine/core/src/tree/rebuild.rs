@@ -89,7 +89,7 @@ where
     S: NodeSource<R>,
     P: NodePlacer<Ref = R>,
 {
-    rebuild_with_limits(old, changes, place, split, NodeLimits::FORMAT_0)
+    rebuild_with_limits(old, changes, place, split, NodeLimits::for_writing())
 }
 
 /// [`rebuild`] with a narrower fan-out, to test deep trees without millions of entries.

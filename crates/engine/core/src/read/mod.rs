@@ -4,6 +4,7 @@ mod chunk_limits;
 mod object_read;
 mod tree_roots;
 mod vault_reader;
+mod verify_changes;
 mod verify_new;
 
 /// The blob kind of a manifest in a `loc_key` (FS-57, section 10.4).
