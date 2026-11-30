@@ -350,6 +350,131 @@ mod tests {
         assert_eq!(next.verify_new_index(None, &written), binding);
     }
 
+    /// Every node of a location tree, by blob ID.
+    fn node_ids<S: crate::tree::NodeSource<crate::table::LocatedRef>>(
+        tree: &mut crate::tree::TreeReader<'_, LocationEntry, crate::table::LocatedRef, S>,
+        reference: &crate::table::LocatedRef,
+        level: u8,
+        first: Option<&[u8]>,
+        count: u64,
+        out: &mut HashSet<crypthix_types::id::BlobId>,
+    ) {
+        let node = tree
+            .load(reference, level, first, None, count)
+            .expect("loads");
+        out.insert(reference.reference.blob_id);
+        if let crate::tree::node::Body::Inner(children) = node.body {
+            for child in children {
+                node_ids(
+                    tree,
+                    &child.reference,
+                    level - 1,
+                    Some(&child.first_key),
+                    child.count,
+                    out,
+                );
+            }
+        }
+    }
+
+    /// A kept child of the location tree carries its pack's record, which must be the new pack
+    /// table's: a table that has another record for that pack stops the check.
+    #[test]
+    fn a_kept_located_child_with_another_record_than_the_new_pack_table_is_refused() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let names: Vec<String> = (0..300).map(|n| format!("d{:02}/f{n:04}", n % 7)).collect();
+        let first = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    names
+                        .iter()
+                        .map(|n| put(n, ObjectClass::Ordinary, n.as_bytes()))
+                        .collect(),
+                )
+                .expect("commits"),
+        );
+        let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+        let second = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::After(&root1),
+                    vec![put("d03/new", ObjectClass::Ordinary, b"new")],
+                )
+                .expect("commits"),
+        );
+        let root2 = vault.open_root(&second, &LastAccepted::Nothing);
+        let open = |root: &crate::root::OpenedRoot| {
+            VaultReader::open(
+                &backend,
+                &vault.ring,
+                TreeRoots::from(root),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens")
+        };
+        let (base, mut next) = (open(&root1), open(&root2));
+        assert!(
+            base.roots.location.level >= 1,
+            "a location tree of several nodes"
+        );
+        // The nodes of the new location tree that the base's does not have.
+        let ids = |reader: &VaultReader<'_>| {
+            let mut tree = reader.location_tree().expect("opens");
+            let root = reader.roots.location.clone();
+            let mut out = HashSet::new();
+            node_ids(
+                &mut tree,
+                &root.reference,
+                root.level,
+                None,
+                root.count,
+                &mut out,
+            );
+            out
+        };
+        let new: HashSet<_> = ids(&next).difference(&ids(&base)).copied().collect();
+        // The new entries have random keys, so each of the at most 8 of a one-file commit lands
+        // in a leaf of its own, and a change of a leaf changes its path: at level 1 that is at
+        // most 8 leaves and the root (measured: 4 of the 16 nodes of this tree).
+        assert!(new.len() <= 9, "{} new location nodes", new.len());
+        assert!(!new.is_empty());
+        let nodes: HashSet<(u8, crypthix_types::id::BlobId)> = new
+            .iter()
+            .map(|id| (crate::blob::MetaKind::Location.code(), *id))
+            .collect();
+        let (locations, records) = (BTreeMap::new(), Vec::new());
+        let written = Written {
+            nodes: &nodes,
+            locations: &locations,
+            records: &records,
+            active: vault.epoch,
+        };
+        assert_eq!(next.verify_new_locations(Some(&base), &written), Ok(()));
+        // The new table holds another record for every pack of the base.
+        let last = base.table.iter().map(|r| r.pack_seq).max().expect("packs");
+        let records: Vec<PackRecord> = next
+            .table
+            .iter()
+            .cloned()
+            .map(|mut record| {
+                if record.pack_seq <= last {
+                    record.pack_hash = crate::test_vault::hash(0xee);
+                }
+                record
+            })
+            .collect();
+        next.table = crate::table::PackTable::from_records(records).expect("a table");
+        assert_eq!(
+            next.verify_new_locations(Some(&base), &written),
+            Err(ReadError::Format(FormatError::Binding))
+        );
+    }
+
     #[test]
     fn every_new_location_entry_and_pack_record_is_found_as_written() {
         assert!(check(|_, _| {}).is_ok());

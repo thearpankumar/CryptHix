@@ -292,3 +292,52 @@ fn a_new_key_inside_the_range_of_a_kept_node_is_found_by_reading_it() {
         "the kept leaf holds keys at and above the next first key"
     );
 }
+
+#[test]
+fn a_new_node_listed_twice_is_refused_by_the_key_order_of_its_parent() {
+    let (e, _) = level_one();
+    let leaf = e.store.put(
+        seal_meta_blob(&node_key(), &crate::tree::test_support::leaf_cbor(&[999])).expect("seals"),
+    );
+    let (root, mut new) = hand_made(&e, &[(key_bytes(999), leaf, 1), (key_bytes(999), leaf, 1)]);
+    new.insert(leaf.blob_id);
+    assert!(matches!(
+        walk(&e, &root, &new, &e.base, epoch(2)),
+        Err(ReadError::Format(FormatError::Merkle))
+    ));
+}
+
+#[test]
+fn the_base_tree_says_yes_only_to_a_child_it_holds_exactly() {
+    let (e, leaves) = level_one();
+    let keys = ring();
+    let mut base_reader = reader(&e.base, &keys, &e.store);
+    let mut finder = BaseNodes::new(&mut base_reader);
+    let child = |at: usize| crate::tree::Child {
+        first_key: leaves[at].0.clone(),
+        reference: leaves[at].1,
+        count: leaves[at].2,
+    };
+    // The node after it is the next child's first key, or none for the last.
+    assert_eq!(
+        finder.says(0, &child(0)).expect("asks"),
+        Some(Some(leaves[1].0.clone()))
+    );
+    assert_eq!(
+        finder.says(0, &child(leaves.len() - 1)).expect("asks"),
+        Some(None)
+    );
+    // Each field wrong in turn.
+    let mut other_count = child(1);
+    other_count.count += 1;
+    assert_eq!(finder.says(0, &other_count).expect("asks"), None);
+    let mut other_ref = child(1);
+    other_ref.reference = leaves[2].1;
+    assert_eq!(finder.says(0, &other_ref).expect("asks"), None);
+    let mut other_key = child(1);
+    other_key.first_key = leaves[2].0.clone();
+    assert_eq!(finder.says(0, &other_key).expect("asks"), None);
+    // The right child at the wrong level, and a level above the base's root.
+    assert_eq!(finder.says(1, &child(1)).expect("asks"), None);
+    assert_eq!(finder.says(5, &child(1)).expect("asks"), None);
+}

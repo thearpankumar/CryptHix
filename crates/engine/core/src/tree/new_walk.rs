@@ -41,8 +41,7 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
     /// # Errors
     ///
     /// The first failed check of a node it reads; `Binding` for a node that is neither new nor
-    /// exactly a node of the base tree, or that names another epoch than `active`; `Merkle` for
-    /// a new node that is reached twice.
+    /// exactly a node of the base tree, or that names another epoch than `active`.
     pub(crate) fn walk_new<'a>(
         &mut self,
         new: &'a HashSet<BlobId>,
@@ -81,9 +80,9 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
         walk: &mut Walk<'_, R>,
     ) -> Result<(), ReadError> {
         let node = self.load(reference, level, first, hi, count)?;
-        if !walk.reached.insert(reference.blob().blob_id) {
-            return Err(FormatError::Merkle.into());
-        }
+        // A node listed twice would repeat keys, which `load` refuses against the parent's key
+        // range, so no check for it is needed here.
+        walk.reached.insert(reference.blob().blob_id);
         let Body::Inner(children) = &node.body else {
             return Ok(());
         };
