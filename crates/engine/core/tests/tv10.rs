@@ -1,6 +1,14 @@
-//! Runs TV-10: the storage tables and references of FS-58 (format spec 10.5).
+//! Runs TV-10 and TV-22: the storage tables and references of FS-58 (format spec 10.5), the
+//! candidate entry and tree of FS-91 (v0.25) and trees read through packs and sealed nodes. TV-10
+//! holds `StructureParse`, `NodeParse`, `Split`, `Edit` and `DekWrapOpen`, TV-22 `TreeRead`,
+//! `PackResolve`, `InlineRecord` and `LocatedTree` (moved from TV-10 in part 7d4). `Edit` edits
+//! the candidate tree of the entries `2, 4, ..., 2 × count` by adding `adds` and removing
+//! `removes` and checks the shape of the result against the tree of a build of the entries left.
+//! A structure, node, split or tree of kind `gc-candidate` is the candidate tree's (pattern
+//! `gc-candidate-sequence`: entry `i` from 1 is the shard `24 zero bytes ‖ u64be(i)`, sequence 1,
+//! time 0).
 //!
-//! Eight groups. `StructureParse` reads one structure from its CBOR. `NodeParse` reads one tree
+//! Groups. `StructureParse` reads one structure from its CBOR. `NodeParse` reads one tree
 //! node on its own; a node of the `location-sequence` pattern has `count` entries, entry `i`
 //! (from 1) being the location key `0x02 ‖ 24 zero bytes ‖ u64be(i)` and the pack `[0x11; 16]`.
 //! `TreeRead` (also `junkLen`: the root names that many bytes of 0xAA, `SealedSize`) gives a tree

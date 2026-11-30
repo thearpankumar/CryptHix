@@ -9,11 +9,11 @@ use crypthix_types::id::{BlobId, Epoch};
 use crate::blob::MetaKind;
 use crate::error::ReadError;
 use crate::index::IndexEntry;
-use crate::read::VaultReader;
 use crate::read::verify_changes::check_leaf;
-use crate::table::{IndirectSource, KeyEntry, LocatedSource, LocationEntry, PackRecord};
-use crate::tree::TreeReader;
+use crate::read::{TreeRoots, VaultReader};
+use crate::table::{BlobRef, IndirectSource, KeyEntry, LocatedSource, LocationEntry, PackRecord};
 use crate::tree::edit::BaseNodes;
+use crate::tree::{TreeEntry, TreeReader, TreeRoot};
 
 /// What a commit stored, as it counted it while writing.
 pub(crate) struct Written<'w> {
@@ -80,66 +80,13 @@ impl VaultReader<'_> {
         base: Option<&VaultReader<'_>>,
         written: &Written<'_>,
     ) -> Result<(), ReadError> {
-        let new = written.of(MetaKind::Index);
-        let mut new_locations = self.location_tree()?;
-        let source = IndirectSource::new(
-            self.packs(),
+        self.verify_new_meta::<IndexEntry>(
+            base,
+            written,
             MetaKind::Index,
-            &mut new_locations,
-            &self.table,
-        );
-        let mut tree =
-            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
-        let unchanged = base.is_some_and(|base| base.roots.index == self.roots.index);
-        let reached = match base {
-            Some(base) => {
-                let mut base_locations = base.location_tree()?;
-                let base_source = IndirectSource::new(
-                    base.packs(),
-                    MetaKind::Index,
-                    &mut base_locations,
-                    &base.table,
-                );
-                let mut base_tree = TreeReader::<IndexEntry, _, _>::new(
-                    base.roots.index.into(),
-                    base.ring,
-                    base_source,
-                )?;
-                // A second reader of the base tree answers the lookups of the leaf check.
-                let mut look_locations = base.location_tree()?;
-                let look_source = IndirectSource::new(
-                    base.packs(),
-                    MetaKind::Index,
-                    &mut look_locations,
-                    &base.table,
-                );
-                let mut looking = TreeReader::<IndexEntry, _, _>::new(
-                    base.roots.index.into(),
-                    base.ring,
-                    look_source,
-                )?;
-                let mut looked = None;
-                let mut in_base = |key: &[u8], entry: &IndexEntry| {
-                    looking.lookup(key, &mut looked, |found| found == Some(entry))
-                };
-                let mut finder = BaseNodes::new(&mut base_tree);
-                tree.walk_new(
-                    &new,
-                    written.active,
-                    unchanged,
-                    &mut |level, child| finder.says(level, child),
-                    &mut |entries| check_leaf(entries, written.index, &mut in_base),
-                )?
-            }
-            None => tree.walk_new(
-                &new,
-                written.active,
-                false,
-                &mut |_, _| Ok(None),
-                &mut |entries| check_leaf(entries, written.index, &mut |_, _| Ok(false)),
-            )?,
-        };
-        all_reached(&new, &reached)
+            |roots| roots.index.into(),
+            written.index,
+        )
     }
 
     fn verify_new_key_table(
@@ -147,45 +94,49 @@ impl VaultReader<'_> {
         base: Option<&VaultReader<'_>>,
         written: &Written<'_>,
     ) -> Result<(), ReadError> {
-        let new = written.of(MetaKind::KeyTable);
-        let mut new_locations = self.location_tree()?;
-        let source = IndirectSource::new(
-            self.packs(),
+        self.verify_new_meta::<KeyEntry>(
+            base,
+            written,
             MetaKind::KeyTable,
-            &mut new_locations,
-            &self.table,
-        );
-        let mut tree =
-            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
-        let unchanged = base.is_some_and(|base| base.roots.key_table == self.roots.key_table);
+            |roots| roots.key_table.clone(),
+            written.key_table,
+        )
+    }
+
+    /// The walk of a tree whose nodes are found through the location tree and the pack table (the
+    /// path index and the key table), new and base, with `root_of` picking the tree's root and
+    /// `changes` the commit's own changes to it.
+    fn verify_new_meta<E>(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+        kind: MetaKind,
+        root_of: impl Fn(&TreeRoots) -> TreeRoot<BlobRef>,
+        changes: &BTreeMap<Vec<u8>, Option<E>>,
+    ) -> Result<(), ReadError>
+    where
+        E: TreeEntry + PartialEq,
+    {
+        let new = written.of(kind);
+        let mut new_locations = self.location_tree()?;
+        let source = IndirectSource::new(self.packs(), kind, &mut new_locations, &self.table);
+        let mut tree = TreeReader::<E, _, _>::new(root_of(&self.roots), self.ring, source)?;
+        let unchanged = base.is_some_and(|base| root_of(&base.roots) == root_of(&self.roots));
         let reached = match base {
             Some(base) => {
                 let mut base_locations = base.location_tree()?;
-                let base_source = IndirectSource::new(
-                    base.packs(),
-                    MetaKind::KeyTable,
-                    &mut base_locations,
-                    &base.table,
-                );
-                let mut base_tree = TreeReader::<KeyEntry, _, _>::new(
-                    base.roots.key_table.clone(),
-                    base.ring,
-                    base_source,
-                )?;
+                let base_source =
+                    IndirectSource::new(base.packs(), kind, &mut base_locations, &base.table);
+                let mut base_tree =
+                    TreeReader::<E, _, _>::new(root_of(&base.roots), base.ring, base_source)?;
+                // A second reader of the base tree answers the lookups of the leaf check.
                 let mut look_locations = base.location_tree()?;
-                let look_source = IndirectSource::new(
-                    base.packs(),
-                    MetaKind::KeyTable,
-                    &mut look_locations,
-                    &base.table,
-                );
-                let mut looking = TreeReader::<KeyEntry, _, _>::new(
-                    base.roots.key_table.clone(),
-                    base.ring,
-                    look_source,
-                )?;
+                let look_source =
+                    IndirectSource::new(base.packs(), kind, &mut look_locations, &base.table);
+                let mut looking =
+                    TreeReader::<E, _, _>::new(root_of(&base.roots), base.ring, look_source)?;
                 let mut looked = None;
-                let mut in_base = |key: &[u8], entry: &KeyEntry| {
+                let mut in_base = |key: &[u8], entry: &E| {
                     looking.lookup(key, &mut looked, |found| found == Some(entry))
                 };
                 let mut finder = BaseNodes::new(&mut base_tree);
@@ -194,7 +145,7 @@ impl VaultReader<'_> {
                     written.active,
                     unchanged,
                     &mut |level, child| finder.says(level, child),
-                    &mut |entries| check_leaf(entries, written.key_table, &mut in_base),
+                    &mut |entries| check_leaf(entries, changes, &mut in_base),
                 )?
             }
             None => tree.walk_new(
@@ -202,7 +153,7 @@ impl VaultReader<'_> {
                 written.active,
                 false,
                 &mut |_, _| Ok(None),
-                &mut |entries| check_leaf(entries, written.key_table, &mut |_, _| Ok(false)),
+                &mut |entries| check_leaf(entries, changes, &mut |_, _| Ok(false)),
             )?,
         };
         all_reached(&new, &reached)
