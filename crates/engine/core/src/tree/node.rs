@@ -67,6 +67,7 @@ pub(crate) fn encode_leaf<E: TreeEntry>(entries: &[E]) -> Result<Vec<u8>, Format
 }
 
 /// Writes one child of an inner node.
+#[cfg(test)]
 fn write_child<R: TreeRef>(e: &mut Encoder, child: &Child<R>) -> Result<(), FormatError> {
     e.map(|map| {
         map.entry(-1, |e| {
@@ -86,9 +87,30 @@ pub(crate) fn encode_inner<R: TreeRef>(
     level: u8,
     children: &[Child<R>],
 ) -> Result<Vec<u8>, FormatError> {
+    encode_inner_by(level, children, |e, _, child| child.reference.write(e))
+}
+
+/// The CBOR of an inner node whose children's references `write` writes, given each child and
+/// its position: a placer that writes a child in the short or the full form by where its
+/// parent lies.
+pub(crate) fn encode_inner_by<H>(
+    level: u8,
+    children: &[Child<H>],
+    mut write: impl FnMut(&mut Encoder, usize, &Child<H>) -> Result<(), FormatError>,
+) -> Result<Vec<u8>, FormatError> {
     encode_node(level, |e| {
-        for child in children {
-            write_child(e, child)?;
+        for (index, child) in children.iter().enumerate() {
+            e.map(|map| {
+                map.entry(-1, |e| {
+                    e.bytes(&child.first_key);
+                    Ok(())
+                })?;
+                map.entry(-2, |e| write(e, index, child))?;
+                map.entry(-3, |e| {
+                    e.uint(child.count);
+                    Ok(())
+                })
+            })?;
         }
         Ok(())
     })

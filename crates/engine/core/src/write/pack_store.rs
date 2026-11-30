@@ -23,6 +23,12 @@ pub(crate) struct Outputs {
     pub(crate) next_seq: u64,
 }
 
+/// A new random pack ID (FS-58: unique in the pack table, and known before the pack is built,
+/// which is what lets a location entry name a pack that is still being filled).
+pub(crate) fn new_pack_id() -> Result<PackId, WriteError> {
+    Ok(PackId::try_from_bytes(random::bytes::<16>()?)?)
+}
+
 /// Where packs go: the backend, the keys of the active epoch that wrap pack keys.
 pub(crate) struct PackStore<'w> {
     pub(crate) backend: &'w dyn Backend,
@@ -35,7 +41,8 @@ impl PackStore<'_> {
     /// bypassing every cache and through the real read code (`PackReader`: the pack-key wrap,
     /// shard hash, pack hash, header and every entry), checks that each blob read is the one
     /// written, and calls `verify` on each so the caller can open it (FS-88). On success the
-    /// pack's record and locations are added to `out`.
+    /// pack's record and locations are added to `out`. The pack gets `pack_id` if given (a meta
+    /// pack is opened, and its blobs located, before it is built) and a new random one otherwise.
     ///
     /// A put that answers [`AlreadyExists`](crypthix_types::backend::PutOutcome::AlreadyExists)
     /// is treated as a created one: the read-back is the check the backend contract asks for.
@@ -50,10 +57,14 @@ impl PackStore<'_> {
         kind: PackKind,
         blobs: &[(LocKey, &[u8])],
         out: &mut Outputs,
+        pack_id: Option<PackId>,
         mut verify: impl FnMut(usize, &[u8]) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
         let pack_key = KdfKey::random()?;
-        let pack_id = PackId::try_from_bytes(random::bytes::<16>()?)?;
+        let pack_id = match pack_id {
+            Some(id) => id,
+            None => new_pack_id()?,
+        };
         let keys = PackKeys::derive(&pack_key, *self.ring.vault_id(), pack_id)?;
         let pack = build_pack(&keys, kind, blobs)?;
         let shard = build_shard(&keys, &pack)?;

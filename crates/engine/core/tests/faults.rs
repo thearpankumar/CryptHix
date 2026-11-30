@@ -63,7 +63,9 @@ fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
             .expect("commits"),
     );
     let reads = clean.gets();
-    assert!(reads >= 8, "{reads} reads");
+    // Part 7d1: the nodes of a commit share packs, so a small commit has one data pack, one meta
+    // pack that holds the manifests and the nodes of three trees, and the pack table's own pack.
+    assert!(reads >= 7, "{reads} reads");
     for lie in ALL_LIES {
         for n in 0..reads {
             let (outcome, applied, backend) = first_commit_with(&vault, n, lie);
@@ -128,7 +130,8 @@ fn a_failed_put_at_any_step_leaves_no_root_and_the_old_one_current() {
         .filter(|(_, op)| op.kind == OpKind::Put)
         .map(|(i, _)| u64::try_from(i).expect("small"))
         .collect();
-    assert!(puts.len() >= 5);
+    // Data pack, shared meta pack, the pack table's pack, the root (part 7d1).
+    assert_eq!(puts.len(), 4);
     for (nth, index) in puts.iter().enumerate() {
         let is_last = nth + 1 == puts.len();
         let backend = FaultBackend::new(
@@ -241,7 +244,7 @@ fn damage_to_any_stored_shard_later_is_a_shard_hash_error_never_wrong_data() {
         .filter(|k| matches!(k, StoreKey::Shard(_)))
         .copied()
         .collect();
-    assert!(shards.len() >= 4, "{} shards", shards.len());
+    assert_eq!(shards.len(), 3, "data, shared meta and pack-table packs");
     for key in &shards {
         for damage in ["flip", "short", "empty"] {
             let mut stored = backend.files();

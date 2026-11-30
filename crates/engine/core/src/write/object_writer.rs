@@ -26,7 +26,7 @@ use crate::read::{MANIFEST_LOC_KIND, VaultReader, check_chunk_lengths};
 use crate::table::{BlobRef, KeyEntry, ManifestRef};
 use crate::write::data_packs::{DataPacks, NewBlob};
 use crate::write::limits::WriterLimits;
-use crate::write::meta_packs::{Expect, ManifestCheck, MetaPacks};
+use crate::write::meta_packs::{Expect, ManifestCheck, MetaPacks, PackBlob};
 use crate::write::pack_store::{Outputs, PackStore};
 
 /// What stays the same for every object of a commit.
@@ -401,14 +401,17 @@ pub(crate) fn put_object(
     state.meta.add(
         &ctx.store,
         &mut state.out,
-        LocKey::meta(MANIFEST_LOC_KIND, envelope.blob_id())?,
-        *envelope.blob_id(),
-        envelope.sealed().to_vec(),
-        Expect::Manifest(Box::new(ManifestCheck {
-            keys: check_keys,
-            version: id.version,
-            manifest,
-        })),
+        PackBlob {
+            loc_key: LocKey::meta(MANIFEST_LOC_KIND, envelope.blob_id())?,
+            blob_id: *envelope.blob_id(),
+            sealed: envelope.sealed().to_vec(),
+            expect: Expect::Manifest(Box::new(ManifestCheck {
+                keys: check_keys,
+                version: id.version,
+                manifest,
+            })),
+        },
+        true,
     )?;
     Ok((file, id.key_entry))
 }

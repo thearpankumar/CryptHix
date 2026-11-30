@@ -20,7 +20,7 @@ use crate::index::{
     BuildCheck, EntryKind, FileEntry, IndexChanges, IndexEntry, IndexPath, IndexRoot, SymlinkTarget,
 };
 use crate::manifest::ManifestSigner;
-use crate::pack::{LocKey, PackKind};
+use crate::pack::LocKey;
 use crate::read::{TreeRoots, VaultReader};
 use crate::root::{
     DeviceName, EpochEntry, OpenedRoot, Predecessor, RootContent, RootDraft, RootInputs,
@@ -32,7 +32,8 @@ use crate::table::{
 use crate::tree::{RebuildError, TreeRoot, TreeWriter};
 use crate::write::data_packs::DataPacks;
 use crate::write::limits::WriterLimits;
-use crate::write::meta_packs::{Expect, MetaPacks};
+use crate::write::located_placer::LocatedPlacer;
+use crate::write::meta_packs::{Expect, MetaPacks, PackBlob};
 use crate::write::object_writer::{Ctx, State, put_object};
 use crate::write::pack_store::{Outputs, PackStore};
 
@@ -195,10 +196,11 @@ impl<'a> Writer<'a> {
     ///    sealed and packed, its manifest signed and sealed (and held); data packs are written
     ///    as they fill, each read back from the store at once and compared with the plaintext
     ///    held (FS-88), then the last data pack.
-    /// 2. The changed nodes of the path index and of the key table are sealed, then every
-    ///    manifest and node is written as meta packs, each read back and opened.
-    /// 3. The location tree and then the pack table are built, each node in a pack of its own
-    ///    that is read back.
+    /// 2. The changed nodes of the path index and of the key table are sealed and, with the
+    ///    manifests, held in meta packs that are written as they fill, each read back and opened.
+    /// 3. The location tree is built into the pack being filled (a child in the same pack as
+    ///    its parent has the short reference) and the pack is written and read back; then the
+    ///    pack table, whose nodes go in packs of their own, since it lists every other pack.
     /// 4. The new trees are read from the store as a reader would, every node and every new
     ///    object, whole, with its `plaintext_mac` (FS-69).
     /// 5. Only then is the root sealed and signed and put with
@@ -304,8 +306,8 @@ impl<'a> Writer<'a> {
         // 2. seal the changed nodes of the index and the key table, then write the meta packs.
         let index_root = self.write_index(&ctx, &mut state, &overlay, epoch)?;
         let key_root = self.write_key_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
-        state.meta.flush(&ctx.store, &mut state.out)?;
-        // 3. the location tree and the pack table, which need every pack written so far.
+        // 3. the location tree, whose nodes join the pack being filled and which writes it, and
+        // the pack table, which needs every pack written so far.
         let location = self.write_locations(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         let pack_table = self.write_pack_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         let roots = TreeRoots {
@@ -408,37 +410,6 @@ impl<'a> Writer<'a> {
         writer.finish()
     }
 
-    /// Every node of the location tree and the pack table goes in a pack of its own, since a
-    /// parent's reference carries its child's pack record, which exists once the pack is final.
-    fn located_place<'s>(
-        &'s self,
-        ctx: &'s Ctx<'_>,
-        out: &'s mut Outputs,
-        kind: MetaKind,
-        epoch: Epoch,
-    ) -> Result<impl FnMut(u8, &[u8]) -> Result<LocatedRef, WriteError> + 's, WriteError> {
-        let key = self.ring.get(epoch)?.meta_key(kind)?;
-        Ok(move |_level: u8, cbor: &[u8]| {
-            let sealed = seal_meta_blob(key, cbor)?;
-            let blob_id = *sealed.blob_id();
-            let reference = BlobRef::to_sealed(blob_id, sealed.sealed(), Some(epoch));
-            let length = sealed.sealed().len() as u64;
-            let plain_hash = hash::hash(HashLabel::Blob, cbor);
-            let blobs = [(LocKey::meta(kind.code(), &blob_id)?, sealed.sealed())];
-            ctx.store
-                .write_pack(PackKind::Meta, &blobs, out, |_, read| {
-                    let opened = crate::blob::open_meta_blob(key, &blob_id, read)?;
-                    if hash::hash(HashLabel::Blob, opened.as_slice()) == plain_hash {
-                        Ok(())
-                    } else {
-                        Err(WriteError::ReadBack)
-                    }
-                })?;
-            let record: PackRecord = out.records.last().cloned().ok_or(WriteError::Sequence)?;
-            Ok(LocatedRef::new(reference, record, 0, length))
-        })
-    }
-
     fn write_locations(
         &self,
         ctx: &Ctx<'_>,
@@ -448,12 +419,13 @@ impl<'a> Writer<'a> {
     ) -> Result<TreeRoot<LocatedRef>, WriteError> {
         let changes: BTreeMap<Vec<u8>, Option<LocationEntry>> =
             std::mem::take(&mut state.out.locations);
-        let split = self
-            .ring
-            .get(epoch)?
-            .meta_key(MetaKind::Location)?
-            .split_key();
-        let place = self.located_place(ctx, &mut state.out, MetaKind::Location, epoch)?;
+        let key = self.ring.get(epoch)?.meta_key(MetaKind::Location)?;
+        let split = key.split_key();
+        // The nodes of the location tree join the pack the manifests, index nodes and key-table
+        // nodes are in: a location entry names only a pack's ID, which is known before the pack
+        // is built (FS-58). The pack is written when the tree's root is placed.
+        let State { out, meta, .. } = state;
+        let place = LocatedPlacer::new(&ctx.store, out, meta, MetaKind::Location, key, epoch);
         if let Some(base) = base {
             return Ok(base.rebuild_locations(changes, place, split)?);
         }
@@ -476,13 +448,27 @@ impl<'a> Writer<'a> {
         });
         records.append(&mut state.out.records);
         let table = PackTable::from_records(records)?;
-        let split = self
-            .ring
-            .get(epoch)?
-            .meta_key(MetaKind::PackTable)?
-            .split_key();
-        let place = self.located_place(ctx, &mut state.out, MetaKind::PackTable, epoch)?;
-        table.write(place, split)
+        let key = self.ring.get(epoch)?.meta_key(MetaKind::PackTable)?;
+        // The pack table lists the record of every pack that holds a located blob, so its own
+        // nodes cannot lie in one of them (their hash would depend on a table that holds it):
+        // they go through a second set of packs, which the table does not list.
+        let mut own = MetaPacks::new(
+            self.limits,
+            self.ring,
+            epoch,
+            ctx.signer.verifying_key(),
+            ctx.device_id,
+        );
+        own.release();
+        let place = LocatedPlacer::new(
+            &ctx.store,
+            &mut state.out,
+            &mut own,
+            MetaKind::PackTable,
+            key,
+            epoch,
+        );
+        table.write(place, key.split_key())
     }
 
     /// Reads the new trees as a reader of the new root would, from the medium: every node,
@@ -551,13 +537,16 @@ fn place_blob(
     meta.add(
         store,
         out,
-        LocKey::meta(kind.code(), &blob_id)?,
-        blob_id,
-        sealed.into_sealed(),
-        Expect::Node {
-            kind,
-            plain_hash: hash::hash(HashLabel::Blob, cbor),
+        PackBlob {
+            loc_key: LocKey::meta(kind.code(), &blob_id)?,
+            blob_id,
+            sealed: sealed.into_sealed(),
+            expect: Expect::Node {
+                kind,
+                plain_hash: hash::hash(HashLabel::Blob, cbor),
+            },
         },
+        true,
     )?;
     Ok(reference)
 }

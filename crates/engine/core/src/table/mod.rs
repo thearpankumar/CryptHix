@@ -35,6 +35,7 @@ pub use epoch_keys::{EpochKeyring, EpochKeys};
 pub use indirect_source::IndirectSource;
 pub use key_entry::KeyEntry;
 pub use located_ref::LocatedRef;
+pub(crate) use located_ref::write_short;
 pub use located_source::LocatedSource;
 pub use location_entry::LocationEntry;
 pub use manifest_ref::ManifestRef;

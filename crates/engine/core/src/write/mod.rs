@@ -3,7 +3,9 @@
 mod commit;
 mod data_packs;
 mod limits;
+mod located_placer;
 mod meta_packs;
+mod node_links;
 mod object_writer;
 mod pack_store;
 

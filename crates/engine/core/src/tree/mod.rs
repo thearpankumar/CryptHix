@@ -25,7 +25,7 @@ mod limits;
 mod locality_tests;
 #[cfg(test)]
 mod measure_tests;
-mod node;
+pub(crate) mod node;
 mod node_placer;
 mod node_source;
 mod open_node;
