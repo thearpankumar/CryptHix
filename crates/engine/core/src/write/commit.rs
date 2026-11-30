@@ -108,7 +108,9 @@ pub struct RootExtras {
     pub epochs: Vec<EpochEntry>,
     /// The keyring generation.
     pub keyring_gen: KeyringGen,
-    /// The garbage-collection candidates (FS-91), which this crate neither reads nor changes.
+    /// The garbage-collection candidates (FS-91): carried over from the base root, a commit reads
+    /// them to decide what it may reuse and does not change them (marking is the local storage
+    /// item's).
     pub gc_candidates: Option<TreeRoot<BlobRef>>,
     /// The device names.
     pub device_names: Vec<DeviceName>,
