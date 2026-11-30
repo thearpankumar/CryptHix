@@ -418,6 +418,8 @@ fn a_kept_root_is_refused_for_each_field_that_is_wrong() {
         ),
         "level below"
     );
+    // The first key is read from the loaded node (a root cannot name another), so a wrong first
+    // key can only be that of a node the base tree does not hold: the case below.
     // A reference that is not in the base tree at all: a node of another tree.
     let other_store = Store::default();
     let other = build(&other_store, (0..300).map(|k| k * 2 + 1), split());

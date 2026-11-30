@@ -42,6 +42,7 @@ pub(super) struct OldLevels<'r, 'k, E, R, S> {
     cache_limit: usize,
     root_rec: Option<Rec<R>>,
     /// Nodes read from the source (a node read again after leaving the cache counts again).
+    #[cfg(test)]
     pub(super) reads: usize,
 }
 
@@ -64,8 +65,17 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
             cached_bytes: 0,
             cache_limit,
             root_rec: None,
+            #[cfg(test)]
             reads: 0,
         }
+    }
+
+    /// The cache as counted: its entries, the entries in its eviction order, and the bytes its
+    /// nodes really hold (for tests: they must agree with `cached_bytes`).
+    #[cfg(test)]
+    pub(super) fn accounts(&self) -> (usize, usize, usize) {
+        let held = self.cache.values().map(|node| node.plain_len).sum();
+        (self.cache.len(), self.order.len(), held)
     }
 
     pub(super) const fn root_level(&self) -> u8 {
@@ -74,7 +84,15 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
 
     /// Reads (or takes from the cache) the node `rec` names at `level`.
     pub(super) fn node(&mut self, level: u8, rec: &Rec<R>) -> Result<Rc<Node<E, R>>, ReadError> {
-        let key = (level, rec.first_key.clone());
+        // One node lives at the root's level, whatever first key it is asked for with.
+        let key = (
+            level,
+            if level == self.root.level {
+                Vec::new()
+            } else {
+                rec.first_key.clone()
+            },
+        );
         if let Some(node) = self.cache.get(&key) {
             return Ok(Rc::clone(node));
         }
@@ -89,7 +107,10 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
             rec.hi.as_deref(),
             rec.count,
         )?);
-        self.reads += 1;
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         if node.plain_len > self.cache_limit {
             return Ok(node);
         }
@@ -123,11 +144,6 @@ impl<'r, 'k, E: TreeEntry, R: TreeRef, S: NodeSource<R>> OldLevels<'r, 'k, E, R,
         rec.first_key = node
             .first_key()
             .map_or_else(Vec::new, std::borrow::Cow::into_owned);
-        // The root is cached under the empty key it was read with: find it under its own too.
-        let level = self.root.level;
-        if let Some(root) = self.cache.get(&(level, Vec::new())).cloned() {
-            self.cache.insert((level, rec.first_key.clone()), root);
-        }
         self.root_rec = Some(rec.clone());
         Ok(rec)
     }

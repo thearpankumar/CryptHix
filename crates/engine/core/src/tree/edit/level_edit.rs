@@ -79,6 +79,7 @@ pub(super) struct LevelEditor<'o, 'r, 'k, E, R, S, P: NodePlacer> {
     active: Epoch,
     /// The most old nodes a region held at once (what a test reads to show that a change of a
     /// whole level holds a few nodes and not the level).
+    #[cfg(test)]
     pub(super) peak_olds: usize,
 }
 
@@ -104,6 +105,7 @@ where
             split,
             limits,
             active,
+            #[cfg(test)]
             peak_olds: 0,
         }
     }
@@ -364,7 +366,10 @@ where
             }
             first_node = false;
             olds.insert(rec.first_key.clone(), (rec.clone(), Rc::clone(&node)));
-            self.peak_olds = self.peak_olds.max(olds.len());
+            #[cfg(test)]
+            {
+                self.peak_olds = self.peak_olds.max(olds.len());
+            }
             old_recs.push(rec.clone());
             for item in items {
                 let key = Self::item_key(&item);
@@ -427,6 +432,15 @@ where
     ///   node's first item would not fit it;
     /// - the next change's own region starts after this node, so the two regions do not share a
     ///   node.
+    ///
+    /// The last condition alone keeps two regions from sharing a node; the first two (a change
+    /// made in the region, and none pending before the node) are implied by it and kept as cheap
+    /// guards. A region that has changed nothing started at a node before the change's own, so
+    /// the start of the next change's run is that node or an earlier one, and the last condition
+    /// refuses; a change pending before the node starts its run at or before the node, and it
+    /// refuses too. Dropping either guard would make a second region cut again nodes of the first
+    /// from their old content, which comes out as kept nodes: the same tree, the same nodes
+    /// written, the same reads (the cache of old nodes answers), so no test can tell them apart.
     fn meets_old(
         &mut self,
         level: u8,

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crypthix_testkit::MemoryBackend;
+use crypthix_testkit::{FaultBackend, MemoryBackend};
 use crypthix_types::store_key::StoreKey;
 
 use crate::blob::{MetaKind, ObjectClass};
@@ -17,7 +17,8 @@ use crate::tree::NodeLimits;
 use crate::tree::fault::{self, Fault};
 use crate::write::cost_tests::all_nodes;
 use crate::write::{Base, Change};
-use crypthix_types::backend::ReadMode;
+use crypthix_types::backend::{Backend, BackendError, ReadMode};
+use crypthix_types::format_error::FormatError;
 
 const SMALL: NodeLimits = NodeLimits {
     fanout: 6,
@@ -110,6 +111,40 @@ fn an_honest_commit_of_the_same_changes_passes() {
     });
 }
 
+/// The lists the commit hands to its final check are the commit's own: one index change for each
+/// change it applied (three new files, a replaced one and three removals), one key-table entry
+/// for each new object, a new location entry for each blob stored (at least a data blob, a
+/// manifest and a node of each of the index and the key table for each file) and a pack record
+/// for each pack it wrote but the pack table's own.
+#[test]
+fn the_commit_hands_its_final_check_the_changes_it_made() {
+    NodeLimits::writing_with(SMALL, || {
+        fault::disarm();
+        let vault = TestVault::new();
+        let (backend, root) = history(&vault);
+        let counting = FaultBackend::new(backend.clone(), crypthix_testkit::Fault::None);
+        let _ = committed(
+            vault
+                .commit_to(&counting, Base::After(&root), changes())
+                .expect("commits"),
+        );
+        let shards = counting
+            .log()
+            .iter()
+            .filter(|op| {
+                op.kind == crypthix_testkit::OpKind::Put
+                    && matches!(op.key, Some(StoreKey::Shard(_)))
+            })
+            .count();
+        let [index, key_table, locations, records] = fault::last_handover();
+        assert_eq!(index, 7, "index changes");
+        assert_eq!(key_table, 3, "key-table changes");
+        assert!(locations >= 3 * 2 + 2, "{locations} new location entries");
+        // The pack table lists every pack but the one of its own nodes (FS-58), here one.
+        assert_eq!(records + 1, shards, "pack records against shards stored");
+    });
+}
+
 /// Each fault in each tree: the commit fails, and no root is put.
 #[test]
 fn an_edit_that_loses_replaces_adds_or_keeps_the_old_root_stops_the_commit_in_every_tree() {
@@ -199,6 +234,69 @@ fn a_commit_succeeds_when_the_edit_falls_back_after_it_stored_nodes() {
     });
 }
 
+/// A commit whose edits fall back to a rebuild after they stored nodes, crashed after every
+/// operation: a restart finds the old root whole or the new one whole, never the nodes of the
+/// abandoned attempt named by anything, and the commit then runs again. (The vault of `history`
+/// has no node of another epoch, so the fall back is made by the seam.)
+#[test]
+fn a_commit_that_falls_back_after_storing_nodes_crashed_at_every_step() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let (backend, root) = history(&vault);
+        let base_files = backend.files();
+        let old_seq = root.accepted().root_seq();
+        let workload = |backend: &dyn Backend| {
+            fault::disarm();
+            for kind in TREES {
+                fault::arm(kind, Fault::RefuseKeep);
+            }
+            let result = vault.commit_to(backend, Base::After(&root), changes());
+            fault::disarm();
+            match result {
+                Ok(_) => Ok(()),
+                Err(WriteError::Backend(error)) => Err(error),
+                Err(_) => Err(BackendError::InvalidResponse),
+            }
+        };
+        let total = crypthix_testkit::for_each_crash_point_reads_vary(
+            || MemoryBackend::from_files(base_files.clone()),
+            workload,
+            |point, survivor| {
+                let current = vault
+                    .current(survivor)
+                    .ok_or_else(|| format!("{point:?}: no root"))?;
+                let new = current.accepted().root_seq() != old_seq;
+                let reader = VaultReader::open(
+                    survivor,
+                    &vault.ring,
+                    TreeRoots::from(&current),
+                    ReadMode::Uncached,
+                    None,
+                )
+                .map_err(|error| format!("{point:?}: {error:?}"))?;
+                reader
+                    .verify_trees()
+                    .map_err(|error| format!("{point:?}: a tree does not read: {error:?}"))?;
+                let wanted = if new {
+                    expected()
+                } else {
+                    (0..60).map(name).collect()
+                };
+                if paths(&vault, survivor, &current) != wanted {
+                    return Err(format!("{point:?}: the files are not those of the root"));
+                }
+                fault::disarm();
+                match vault.commit_to(survivor, Base::After(&current), changes()) {
+                    Ok(_) => Ok(()),
+                    other => Err(format!("{point:?}: again: {other:?}")),
+                }
+            },
+        )
+        .expect("every crash point is safe");
+        assert!(total > 5, "{total} operations");
+    });
+}
+
 /// After a fall back the check is as strict as ever: a node stored for the tree that no link
 /// reaches, and an edit that loses a change, still stop the commit.
 #[test]
@@ -233,7 +331,10 @@ fn a_pack_record_that_does_not_follow_the_table_is_a_writer_error_and_stops_the_
         let backend = backend.clone();
         let result = vault.commit_to(&backend, Base::After(&root), changes());
         fault::disarm();
-        assert!(matches!(result, Err(WriteError::PackTable)), "{result:?}");
+        assert!(
+            matches!(result, Err(WriteError::PackTable(FormatError::Merkle))),
+            "{result:?}"
+        );
         assert_eq!(roots_stored(&backend), before);
     });
 }

@@ -66,8 +66,9 @@ pub enum WriteError {
     /// The records a commit meant to add to the pack table break a rule of FS-58: a pack
     /// sequence number that does not follow every one already listed, or a pack listed twice.
     /// A bug of the writer, not tampering with what it read (`Binding` is for that); nothing
-    /// was committed.
-    PackTable,
+    /// was committed. The error says which rule: `Merkle` for a sequence number that does not
+    /// follow, `Binding` for a pack listed twice.
+    PackTable(FormatError),
 }
 
 impl fmt::Display for WriteError {
@@ -83,7 +84,7 @@ impl fmt::Display for WriteError {
             WriteError::Backend(_) => "the backend failed",
             WriteError::ReadBack => "the read-back did not match what was written",
             WriteError::Input(_) => "the source of the file could not be read",
-            WriteError::PackTable => "the pack records to add break a rule of the pack table",
+            WriteError::PackTable(_) => "the pack records to add break a rule of the pack table",
         })
     }
 }
@@ -95,13 +96,10 @@ impl Error for WriteError {
             WriteError::Random(error) => Some(error),
             WriteError::Seal(error) => Some(error),
             WriteError::Zstd(error) => Some(error),
-            WriteError::Format(error) => Some(error),
+            WriteError::Format(error) | WriteError::PackTable(error) => Some(error),
             WriteError::Key(error) => Some(error),
             WriteError::Backend(error) => Some(error),
-            WriteError::Sequence
-            | WriteError::ReadBack
-            | WriteError::Input(_)
-            | WriteError::PackTable => None,
+            WriteError::Sequence | WriteError::ReadBack | WriteError::Input(_) => None,
         }
     }
 }

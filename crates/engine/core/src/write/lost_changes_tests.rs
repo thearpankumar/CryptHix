@@ -369,8 +369,11 @@ mod history {
         });
     }
 
+    // About 2 s a case (a vault of 40 to 70 files and up to four commits, each read whole by the
+    // model check): 16 cases by default, 30 s for each test; `PROPTEST_CASES=128` and the
+    // scheduled job's 4096 go deeper.
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases(2)))]
+        #![proptest_config(ProptestConfig::with_cases(cases(16)))]
 
         /// Small nodes: trees of three or more levels from a few dozen files.
         #[test]

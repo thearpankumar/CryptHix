@@ -14,10 +14,10 @@ use crypthix_types::format_error::FormatError;
 use crate::blob::MetaKind;
 use crate::error::ReadError;
 use crate::index::IndexEntry;
-use crate::read::VaultReader;
 use crate::read::verify_new::Written;
-use crate::table::{IndirectSource, KeyEntry};
-use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef};
+use crate::read::{TreeRoots, VaultReader};
+use crate::table::{BlobRef, IndirectSource, KeyEntry};
+use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 
 /// Looks every change up in the new tree and compares the whole entry with what was meant (the
 /// removed ones must be gone), and works out the count the new tree must have: the base count,
@@ -86,35 +86,11 @@ impl VaultReader<'_> {
         base: Option<&VaultReader<'_>>,
         written: &Written<'_>,
     ) -> Result<(), ReadError> {
-        let mut new_locations = self.location_tree()?;
-        let source = IndirectSource::new(
-            self.packs(),
+        self.verify_meta_changes::<IndexEntry>(
+            base,
             MetaKind::Index,
-            &mut new_locations,
-            &self.table,
-        );
-        let mut new =
-            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
-        let new_count = self.roots.index.leaf_count;
-        let Some(base) = base else {
-            return check_tree(&mut new, &mut |_| Ok(false), written.index, 0, new_count);
-        };
-        let mut base_locations = base.location_tree()?;
-        let base_source = IndirectSource::new(
-            base.packs(),
-            MetaKind::Index,
-            &mut base_locations,
-            &base.table,
-        );
-        let mut old =
-            TreeReader::<IndexEntry, _, _>::new(base.roots.index.into(), base.ring, base_source)?;
-        let mut old_leaf = None;
-        check_tree(
-            &mut new,
-            &mut |key| old.lookup(key, &mut old_leaf, |found| found.is_some()),
+            |roots| roots.index.into(),
             written.index,
-            base.roots.index.leaf_count,
-            new_count,
         )
     }
 
@@ -123,43 +99,45 @@ impl VaultReader<'_> {
         base: Option<&VaultReader<'_>>,
         written: &Written<'_>,
     ) -> Result<(), ReadError> {
-        let mut new_locations = self.location_tree()?;
-        let source = IndirectSource::new(
-            self.packs(),
+        self.verify_meta_changes::<KeyEntry>(
+            base,
             MetaKind::KeyTable,
-            &mut new_locations,
-            &self.table,
-        );
-        let mut new =
-            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
-        let new_count = self.roots.key_table.count;
+            |roots| roots.key_table.clone(),
+            written.key_table,
+        )
+    }
+
+    /// The trees whose nodes are found through the location tree and the pack table (the path
+    /// index and the key table), new and base, with `root_of` picking the tree's root.
+    fn verify_meta_changes<E>(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        kind: MetaKind,
+        root_of: impl Fn(&TreeRoots) -> TreeRoot<BlobRef>,
+        changes: &BTreeMap<Vec<u8>, Option<E>>,
+    ) -> Result<(), ReadError>
+    where
+        E: TreeEntry + PartialEq,
+    {
+        let mut new_locations = self.location_tree()?;
+        let source = IndirectSource::new(self.packs(), kind, &mut new_locations, &self.table);
+        let new_root = root_of(&self.roots);
+        let new_count = new_root.count;
+        let mut new = TreeReader::<E, _, _>::new(new_root, self.ring, source)?;
         let Some(base) = base else {
-            return check_tree(
-                &mut new,
-                &mut |_| Ok(false),
-                written.key_table,
-                0,
-                new_count,
-            );
+            return check_tree(&mut new, &mut |_| Ok(false), changes, 0, new_count);
         };
         let mut base_locations = base.location_tree()?;
-        let base_source = IndirectSource::new(
-            base.packs(),
-            MetaKind::KeyTable,
-            &mut base_locations,
-            &base.table,
-        );
-        let mut old = TreeReader::<KeyEntry, _, _>::new(
-            base.roots.key_table.clone(),
-            base.ring,
-            base_source,
-        )?;
+        let base_source = IndirectSource::new(base.packs(), kind, &mut base_locations, &base.table);
+        let base_root = root_of(&base.roots);
+        let base_count = base_root.count;
+        let mut old = TreeReader::<E, _, _>::new(base_root, base.ring, base_source)?;
         let mut old_leaf = None;
         check_tree(
             &mut new,
             &mut |key| old.lookup(key, &mut old_leaf, |found| found.is_some()),
-            written.key_table,
-            base.roots.key_table.count,
+            changes,
+            base_count,
             new_count,
         )
     }

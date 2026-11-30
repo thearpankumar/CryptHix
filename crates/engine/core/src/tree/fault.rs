@@ -33,7 +33,19 @@ pub(crate) enum Fault {
 
 thread_local! {
     static ARMED: RefCell<Vec<(MetaKind, Fault)>> = const { RefCell::new(Vec::new()) };
+    static HANDED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     static PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What the commit last gave its final check, as the lengths of its lists: the index changes,
+/// the key-table changes, the new location entries and the new pack records.
+pub(crate) fn last_handover() -> [usize; 4] {
+    HANDED.with(std::cell::Cell::get)
+}
+
+/// The commit gave its final check lists of these lengths.
+pub(crate) fn note_handover(lens: [usize; 4]) {
+    HANDED.with(|handed| handed.set(lens));
 }
 
 /// Arms `fault` for the next edit of the tree of `kind` on this thread.

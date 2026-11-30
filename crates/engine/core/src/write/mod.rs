@@ -7,6 +7,7 @@ mod cost_tests;
 mod data_packs;
 #[cfg(test)]
 mod edit_fault_tests;
+mod edit_hooks;
 mod limits;
 mod located_placer;
 #[cfg(test)]

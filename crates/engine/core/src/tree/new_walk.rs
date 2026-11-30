@@ -100,6 +100,11 @@ impl<E: TreeEntry, R: TreeRef + PartialEq, S: NodeSource<R>> TreeReader<'_, E, R
     /// as every root does (FS-95 item 5). A kept node that had a successor in the base now has no
     /// upper bound: its keys are below the successor's first key, which is the only bound a
     /// root had to meet.
+    ///
+    /// The first key is read from the node itself, so a root cannot claim a wrong one: a node
+    /// that is not in the base tree under its own first key fails the lookup in the base tree
+    /// (the reference, level and count are compared with it too), which is the same refusal the
+    /// reference case gives.
     fn check_kept_root(
         &mut self,
         root: &TreeRoot<R>,

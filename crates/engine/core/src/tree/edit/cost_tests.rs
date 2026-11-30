@@ -316,6 +316,37 @@ fn the_cache_of_old_nodes_is_bounded_in_bytes() {
     assert!(none_reads >= tight_reads);
 }
 
+/// Every node in the cache is in the eviction order and in the byte count, the root included
+/// (a second entry for the root under its first key would outlive its eviction and hold up to
+/// 2 MiB beyond the bound).
+#[test]
+fn every_cached_node_is_counted_and_can_be_evicted() {
+    let store = Store::default();
+    let root = built_with(&store, 2_000, SMALL);
+    let keys = ring();
+    for limit in [0usize, 300, 1 << 20] {
+        let mut reader =
+            TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), SMALL)
+                .expect("opens");
+        let mut levels =
+            super::old_levels::OldLevels::with_cache_limit(&mut reader, root.clone(), limit);
+        for key in [0u32, 4_000, 7_996, 0, 4_000] {
+            let rec = levels.descend(0, &key.to_be_bytes()).expect("descends");
+            levels.node(0, &rec).expect("reads");
+            let (entries, ordered, held) = levels.accounts();
+            assert_eq!(
+                entries, ordered,
+                "limit {limit}: an entry outside the order"
+            );
+            assert_eq!(
+                held, levels.cached_bytes,
+                "limit {limit}: bytes not counted"
+            );
+            assert!(held <= limit, "limit {limit}: {held} bytes held");
+        }
+    }
+}
+
 /// A change of every entry of a level holds the old nodes of one emitted node at a time and not
 /// the level (the records of the nodes it replaces are kept, a few hundred bytes each).
 #[test]
