@@ -530,3 +530,119 @@ fn a_kept_inner_node_whose_last_leaf_reaches_the_new_bound_is_refused_at_every_d
     }
     assert!(found >= 2, "two depths were tested, {found}");
 }
+
+/// A new level-1 node over leaves that hold the given keys, and the IDs of everything it made.
+fn parent_of_leaves(e: &Edited, leaves: &[&[u32]]) -> (ChildSpec, Vec<BlobId>) {
+    let mut ids = Vec::new();
+    let mut children: Vec<ChildSpec> = Vec::new();
+    for keys in leaves {
+        let leaf = e.store.put(
+            seal_meta_blob(&node_key(), &crate::tree::test_support::leaf_cbor(keys))
+                .expect("seals"),
+        );
+        ids.push(leaf.blob_id);
+        children.push((key_bytes(keys[0]), leaf, keys.len() as u64));
+    }
+    let parent = e
+        .store
+        .put(seal_meta_blob(&node_key(), &inner_cbor(1, &children)).expect("seals"));
+    ids.push(parent.blob_id);
+    let total = children.iter().map(|c| c.2).sum();
+    ((key_bytes(leaves[0][0]), parent, total), ids)
+}
+
+/// A root of level 2 over `parents`, and everything new.
+fn root_over(
+    e: &Edited,
+    parents: &[ChildSpec],
+    mut ids: Vec<BlobId>,
+) -> (TreeRoot<BlobRef>, HashSet<BlobId>) {
+    let reference = e
+        .store
+        .put(seal_meta_blob(&node_key(), &inner_cbor(2, parents)).expect("seals"));
+    ids.push(reference.blob_id);
+    let total = parents.iter().map(|c| c.2).sum();
+    (
+        TreeRoot::new(reference, 2, total),
+        ids.into_iter().collect(),
+    )
+}
+
+/// A node that two parents list, or a parent lists twice, is refused by the key order and the
+/// ranges alone: this is why the walk keeps no set of the nodes it has been to.
+#[test]
+fn a_node_reached_twice_is_refused_by_the_ranges_whatever_the_parents() {
+    let e = edited(8, &[]);
+    // Honest: two parents over four leaves.
+    let (a, mut ids) = parent_of_leaves(&e, &[&[10, 11], &[20, 21]]);
+    let (b, more) = parent_of_leaves(&e, &[&[30, 31], &[40, 41]]);
+    ids.extend(more);
+    let (root, new) = root_over(&e, &[a.clone(), b.clone()], ids.clone());
+    assert_eq!(
+        walk(&e, &root, &new, &e.base, epoch(2)).map(|r| r.len()),
+        Ok(new.len())
+    );
+    // The same parent listed twice.
+    let (root, new) = root_over(&e, &[a.clone(), a.clone()], ids.clone());
+    assert_eq!(
+        walk(&e, &root, &new, &e.base, epoch(2)),
+        Err(ReadError::Format(FormatError::Merkle))
+    );
+    // A leaf of the first parent listed again as the first child of the second: its first key
+    // is below the second parent's own first key.
+    let leaf = base_of(&e, &a, 0);
+    let (b2, mut ids2) = parent_of_leaves(&e, &[&[30, 31]]);
+    let reference = e.store.put(
+        seal_meta_blob(
+            &node_key(),
+            &inner_cbor(
+                1,
+                &[
+                    (leaf.0.clone(), leaf.1, leaf.2),
+                    (key_bytes(30), base_of(&e, &b2, 0).1, 2),
+                ],
+            ),
+        )
+        .expect("seals"),
+    );
+    ids2.push(reference.blob_id);
+    ids2.extend(ids.iter().copied());
+    let twice = (key_bytes(30), reference, leaf.2 + 2);
+    let (root, new) = root_over(&e, &[a, twice], ids2);
+    assert!(walk(&e, &root, &new, &e.base, epoch(2)).is_err());
+}
+
+/// The child `at` of a new level-1 node.
+fn base_of(e: &Edited, parent: &ChildSpec, at: usize) -> ChildSpec {
+    let keys = ring();
+    let mut r = reader(&e.base, &keys, &e.store);
+    let node = r
+        .load(&parent.1, 1, Some(&parent.0), None, parent.2)
+        .expect("loads");
+    match node.body {
+        crate::tree::node::Body::Inner(children) => {
+            let c = &children[at];
+            (c.first_key.clone(), c.reference, c.count)
+        }
+        crate::tree::node::Body::Leaf(_) => panic!("inner"),
+    }
+}
+
+/// A kept node listed twice (under one parent) is the same refusal, and an empty leaf is no
+/// child at all (a child holds at least one entry).
+#[test]
+fn a_kept_node_listed_twice_and_an_empty_leaf_are_refused() {
+    let (e, leaves) = level_one();
+    let twice = vec![leaves[0].clone(), leaves[0].clone()];
+    let (root, new) = hand_made(&e, &twice);
+    assert!(walk(&e, &root, &new, &e.base, epoch(2)).is_err(), "twice");
+    let empty = e.store.put(
+        seal_meta_blob(&node_key(), &crate::tree::test_support::leaf_cbor(&[])).expect("seals"),
+    );
+    let (root, mut new) = hand_made(&e, &[(leaves[0].0.clone(), empty, 0), leaves[1].clone()]);
+    new.insert(empty.blob_id);
+    assert!(
+        walk(&e, &root, &new, &e.base, epoch(2)).is_err(),
+        "empty leaf"
+    );
+}

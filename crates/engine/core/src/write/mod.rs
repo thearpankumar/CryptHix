@@ -2,6 +2,8 @@
 
 mod blob_placer;
 mod commit;
+#[cfg(test)]
+mod cost_tests;
 mod data_packs;
 #[cfg(test)]
 mod edit_fault_tests;

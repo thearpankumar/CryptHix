@@ -1,0 +1,337 @@
+//! What one small change costs a commit, per tree, in nodes written and in backend operations
+//! (small nodes, so trees of several levels: the counts are those of the depth and the change).
+
+use std::collections::HashSet;
+
+use crypthix_testkit::{Fault, FaultBackend, MemoryBackend, OpKind};
+use crypthix_types::backend::ReadMode;
+use crypthix_types::id::BlobId;
+use crypthix_types::store_key::StoreKey;
+
+use crate::blob::{MetaKind, ObjectClass};
+use crate::read::{TreeRoots, VaultReader};
+use crate::root::{LastAccepted, OpenedRoot};
+use crate::table::{IndirectSource, KeyEntry, LocatedRef, PackRecord};
+use crate::test_vault::{TestVault, committed, path, put_owned};
+use crate::tree::node::Body;
+use crate::tree::{NodeLimits, NodeSource, TreeEntry, TreeReader, TreeRef};
+use crate::write::{Base, Change};
+
+const SMALL: NodeLimits = NodeLimits {
+    fanout: 6,
+    max_bytes: 1 << 21,
+    min_items: 3,
+    target_shift: 2,
+};
+
+/// Every node of a tree, by blob ID.
+fn nodes_of<E: TreeEntry, R: TreeRef, S: NodeSource<R>>(
+    tree: &mut TreeReader<'_, E, R, S>,
+) -> HashSet<BlobId> {
+    let root = tree.root().clone();
+    let mut out = HashSet::new();
+    let mut level = vec![(root.reference.clone(), None::<Vec<u8>>, root.count)];
+    for at in (0..=root.level).rev() {
+        let mut next = Vec::new();
+        for (reference, first, count) in level {
+            out.insert(reference.blob().blob_id);
+            let node = tree
+                .load(&reference, at, first.as_deref(), None, count)
+                .expect("loads");
+            if let Body::Inner(children) = node.body {
+                for child in children {
+                    next.push((child.reference, Some(child.first_key), child.count));
+                }
+            }
+        }
+        level = next;
+    }
+    out
+}
+
+/// The nodes of the four trees of a root: index, key table, location tree, pack table.
+fn all_nodes(
+    vault: &TestVault,
+    backend: &MemoryBackend,
+    root: &OpenedRoot,
+) -> [HashSet<BlobId>; 4] {
+    let reader = VaultReader::open(
+        backend,
+        &vault.ring,
+        TreeRoots::from(root),
+        ReadMode::Uncached,
+        None,
+    )
+    .expect("opens");
+    let mut locations = reader.location_tree().expect("opens");
+    let index = {
+        let mut places = reader.location_tree().expect("opens");
+        let source =
+            IndirectSource::new(reader.packs(), MetaKind::Index, &mut places, &reader.table);
+        let mut tree = TreeReader::<crate::index::IndexEntry, _, _>::new(
+            reader.roots.index.into(),
+            reader.ring,
+            source,
+        )
+        .expect("opens");
+        nodes_of(&mut tree)
+    };
+    let keys = {
+        let mut places = reader.location_tree().expect("opens");
+        let source = IndirectSource::new(
+            reader.packs(),
+            MetaKind::KeyTable,
+            &mut places,
+            &reader.table,
+        );
+        let mut tree =
+            TreeReader::<KeyEntry, _, _>::new(reader.roots.key_table.clone(), reader.ring, source)
+                .expect("opens");
+        nodes_of(&mut tree)
+    };
+    let location = nodes_of(&mut locations);
+    let table = {
+        let source = crate::table::LocatedSource::new(reader.packs(), MetaKind::PackTable, None);
+        let mut tree = TreeReader::<PackRecord, LocatedRef, _>::new(
+            reader.roots.pack_table.clone(),
+            reader.ring,
+            source,
+        )
+        .expect("opens");
+        nodes_of(&mut tree)
+    };
+    [index, keys, location, table]
+}
+
+fn levels(root: &OpenedRoot) -> [usize; 4] {
+    let roots = TreeRoots::from(root);
+    [
+        usize::from(roots.index.level) + 1,
+        usize::from(roots.key_table.level) + 1,
+        usize::from(roots.location.level) + 1,
+        usize::from(roots.pack_table.level) + 1,
+    ]
+}
+
+/// One new small file in a vault of 60 files: the nodes each tree writes are its path to the root
+/// (one node per level) plus the slack of a split, the pack table takes the new records at its
+/// right edge, and the new location entries (one for each blob the commit stores) each land in a
+/// leaf of their own, so the location tree writes up to one path per entry.
+#[test]
+fn one_new_file_writes_a_path_in_each_tree_and_one_path_per_location_entry() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let mut root: Option<OpenedRoot> = None;
+        for round in 0..6usize {
+            let changes: Vec<Change<'static>> = (round * 10..round * 10 + 10)
+                .map(|i| put_owned(&format!("f{i:03}"), ObjectClass::Ordinary, vec![7; 16]))
+                .collect();
+            let base = root.as_ref().map_or(Base::Empty, Base::After);
+            let file = committed(vault.commit_to(&backend, base, changes).expect("commits"));
+            root = Some(vault.open_root(&file, &LastAccepted::Nothing));
+        }
+        let base_root = root.expect("a root");
+        let before = all_nodes(&vault, &backend, &base_root);
+        let counting = FaultBackend::new(backend.clone(), Fault::None);
+        let file = committed(
+            vault
+                .commit_to(
+                    &counting,
+                    Base::After(&base_root),
+                    vec![put_owned("f999", ObjectClass::Ordinary, vec![9; 16])],
+                )
+                .expect("commits"),
+        );
+        let backend = counting.inner().clone();
+        let now = vault.open_root(&file, &LastAccepted::Nothing);
+        let after = all_nodes(&vault, &backend, &now);
+        let written: Vec<usize> = (0..4)
+            .map(|n| after[n].difference(&before[n]).count())
+            .collect();
+        let depth = levels(&now);
+        // The index and the key table: one path, and a split or the neighbours a cut meets add a
+        // node or two to each level (measured: 3 to 8 nodes for 3 levels).
+        assert!(
+            written[0] >= depth[0] && written[0] <= 4 * depth[0],
+            "index {written:?} {depth:?}"
+        );
+        assert!(
+            written[1] >= depth[1] && written[1] <= 4 * depth[1],
+            "key table {written:?} {depth:?}"
+        );
+        // The pack table: new records at the right edge: its path, a split adds at most a node
+        // per level.
+        assert!(
+            written[3] >= depth[3] && written[3] <= 3 * depth[3],
+            "pack table {written:?} {depth:?}"
+        );
+        // The location tree: the new entries are the blobs stored (data, manifest, nodes of the
+        // index and key table: at most 8 for one small file), at random places: at most one
+        // path each, and at least one path.
+        assert!(
+            written[2] >= depth[2] && written[2] <= 10 * depth[2],
+            "location tree {written:?} {depth:?}"
+        );
+        // Backend operations: three shards (data pack, shared meta pack, pack table) and the root.
+        let log = counting.log();
+        let puts = log.iter().filter(|op| op.kind == OpKind::Put).count();
+        let shards = log
+            .iter()
+            .filter(|op| op.kind == OpKind::Put && matches!(op.key, Some(StoreKey::Shard(_))))
+            .count();
+        assert_eq!((shards, puts), (3, 4), "puts");
+        // Reads (measured: 21 here): the base pack table once and the new one, the nodes on the
+        // paths of the lookups, and the packs read back. Each is a whole shard (the backend serves
+        // files, not ranges). Measured nodes written here: 3, 3 to 8, 27 to 36 and 2 for trees of 3, 3, 4 and 2
+        // levels: the location tree writes about one path for each of its seven or so new entries.
+        let reads = counting.reads();
+        assert!((10..=40).contains(&reads), "{reads} reads");
+    });
+}
+
+#[test]
+fn a_change_that_changes_nothing_writes_no_shard() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = (0..30)
+            .map(|i| put_owned(&format!("f{i:03}"), ObjectClass::Ordinary, vec![7; 16]))
+            .collect();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let counting = FaultBackend::new(backend.clone(), Fault::None);
+        // A removal of a path that was never there.
+        let _ = committed(
+            vault
+                .commit_to(
+                    &counting,
+                    Base::After(&root),
+                    vec![Change::Remove(path("missing"))],
+                )
+                .expect("commits"),
+        );
+        let shards = counting
+            .log()
+            .iter()
+            .filter(|op| op.kind == OpKind::Put && matches!(op.key, Some(StoreKey::Shard(_))))
+            .count();
+        assert_eq!(shards, 0, "no pack is stored");
+    });
+}
+
+/// The packs that hold the nodes of the pack table, from the located refs of its root and nodes.
+fn packs_of_pack_table_nodes(reader: &VaultReader<'_>) -> Vec<crypthix_types::id::PackId> {
+    let source = crate::table::LocatedSource::new(reader.packs(), MetaKind::PackTable, None);
+    let mut tree = TreeReader::<PackRecord, LocatedRef, _>::new(
+        reader.roots.pack_table.clone(),
+        reader.ring,
+        source,
+    )
+    .expect("opens");
+    let root = tree.root().clone();
+    let mut out = vec![root.reference.record.pack_id];
+    let mut level = vec![(root.reference.clone(), None::<Vec<u8>>, root.count)];
+    for at in (0..=root.level).rev() {
+        let mut next = Vec::new();
+        for (reference, first, count) in level {
+            let node = tree
+                .load(&reference, at, first.as_deref(), None, count)
+                .expect("loads");
+            if let Body::Inner(children) = node.body {
+                for child in children {
+                    out.push(child.reference.record.pack_id);
+                    next.push((child.reference, Some(child.first_key), child.count));
+                }
+            }
+        }
+        level = next;
+    }
+    out
+}
+
+/// The pack table lists every pack but the ones that hold its own nodes, after the first commit
+/// and after commits that edit it.
+#[test]
+fn the_nodes_of_the_pack_table_never_lie_in_a_pack_the_table_lists() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let mut root: Option<OpenedRoot> = None;
+        for round in 0..8usize {
+            let changes: Vec<Change<'static>> = (round * 6..round * 6 + 6)
+                .map(|i| put_owned(&format!("f{i:03}"), ObjectClass::Ordinary, vec![7; 16]))
+                .collect();
+            let base = root.as_ref().map_or(Base::Empty, Base::After);
+            let file = committed(vault.commit_to(&backend, base, changes).expect("commits"));
+            let now = vault.open_root(&file, &LastAccepted::Nothing);
+            let reader = VaultReader::open(
+                &backend,
+                &vault.ring,
+                TreeRoots::from(&now),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens");
+            let packs = packs_of_pack_table_nodes(&reader);
+            assert_ne!(packs.len(), 0, "a root has a pack");
+            for pack in packs {
+                assert!(
+                    reader.table.record(&pack).is_none(),
+                    "round {round}: a pack-table node lies in a pack the table lists"
+                );
+            }
+            root = Some(now);
+        }
+    });
+}
+
+/// A commit that stores a blob adds its location entry, so the location tree has a new root and
+/// the pack that holds the commit's manifests and nodes is written; a commit that stores nothing
+/// keeps the root and writes nothing. A kept location root with blobs waiting to be written
+/// cannot happen: the blobs waiting are the ones the new entries name.
+#[test]
+fn a_commit_that_stores_a_blob_has_a_new_location_root_and_one_that_stores_none_keeps_it() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = (0..20)
+            .map(|i| put_owned(&format!("f{i:03}"), ObjectClass::Ordinary, vec![7; 16]))
+            .collect();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let before = TreeRoots::from(&root);
+        for (change, stores) in [
+            (Change::MakeDirectory(path("dir")), true),
+            (Change::Remove(path("missing")), false),
+            (put_owned("f001", ObjectClass::Ordinary, vec![7; 16]), true),
+        ] {
+            let backend = backend.clone();
+            let shards = || {
+                backend
+                    .files()
+                    .keys()
+                    .filter(|key| matches!(key, StoreKey::Shard(_)))
+                    .count()
+            };
+            let was = shards();
+            let file = committed(
+                vault
+                    .commit_to(&backend, Base::After(&root), vec![change])
+                    .expect("commits"),
+            );
+            let now = TreeRoots::from(&vault.open_root(&file, &LastAccepted::Nothing));
+            assert_eq!(shards() > was, stores);
+            assert_eq!(now.location != before.location, stores);
+            assert_eq!(now.pack_table != before.pack_table, stores);
+        }
+    });
+}

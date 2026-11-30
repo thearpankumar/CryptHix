@@ -375,7 +375,7 @@ mod history {
         /// Small nodes: trees of three or more levels from a few dozen files.
         #[test]
         fn histories_of_commits_equal_a_map_with_small_nodes(
-            fill in 20usize..60,
+            fill in 40usize..70,
             rounds in prop::collection::vec(ops(), 1..5),
         ) {
             run(SMALL, fill, &rounds);
@@ -384,7 +384,7 @@ mod history {
         /// Nodes cut by size and count only (no natural cuts): every cut forced.
         #[test]
         fn histories_of_commits_equal_a_map_when_every_cut_is_forced(
-            fill in 20usize..50,
+            fill in 40usize..60,
             rounds in prop::collection::vec(ops(), 1..4),
         ) {
             run(NodeLimits::sized(4, 1 << 21), fill, &rounds);
