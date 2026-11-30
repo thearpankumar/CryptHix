@@ -165,3 +165,47 @@ fn check<E: TreeEntry>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use crypthix_crypto::key::KdfKey;
+    use crypthix_types::id::VaultId;
+
+    use super::*;
+    use crate::pack::{LocKey, PackKeys, PackKind, build_pack};
+
+    #[test]
+    fn the_offsets_of_a_view_are_those_the_pack_builder_gives_its_entries() {
+        // The placer hands out offsets by the same running sum, and every short reference of a
+        // node is written with one: they must be the offsets of the pack's own header.
+        let pack_id = PackId::try_from_bytes([4; 16]).expect("non-zero");
+        let keys = PackKeys::derive(
+            &KdfKey::from_bytes([5; 32]).expect("non-zero"),
+            VaultId::try_from_bytes([1; 16]).expect("non-zero"),
+            pack_id,
+        )
+        .expect("derives");
+        let sizes = [72usize, 100, 4_096, 73, 1_000];
+        let blobs: Vec<(BlobId, Vec<u8>)> = sizes
+            .iter()
+            .enumerate()
+            .map(|(n, len)| {
+                (
+                    BlobId::try_from_bytes([u8::try_from(n).expect("small") + 1; 32])
+                        .expect("non-zero"),
+                    vec![7; *len],
+                )
+            })
+            .collect();
+        let listed: Vec<(LocKey, &[u8])> = blobs
+            .iter()
+            .map(|(id, bytes)| (LocKey::meta(5, id).expect("key"), bytes.as_slice()))
+            .collect();
+        let pack = build_pack(&keys, PackKind::Meta, &listed).expect("builds");
+        let view = PackView::new(pack_id, blobs.iter().map(|(id, b)| (*id, b.as_slice())));
+        for (index, entry) in pack.entries().iter().enumerate() {
+            assert_eq!(view.offset(index), Some(entry.offset()), "blob {index}");
+        }
+        assert_eq!(view.offset(sizes.len()), None);
+    }
+}
