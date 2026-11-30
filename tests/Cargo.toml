@@ -39,3 +39,10 @@ todo = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 module_name_repetitions = "allow"
+
+# Same as the root workspace: the fuzz harness and vector generator run the engine's crypto and
+# tree code, which is too slow unoptimised. Debug assertions and overflow checks stay on.
+[profile.dev]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

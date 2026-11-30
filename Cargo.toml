@@ -44,6 +44,14 @@ print_stdout = "warn"
 print_stderr = "warn"
 module_name_repetitions = "allow"
 
+# Tests build in the dev profile and the crypto, zstd and tree code is too slow unoptimised (the
+# long crash and fault tests took minutes); opt-level 2 keeps debug assertions and overflow
+# checks on, so tests still catch what a release build would hide. Release is unchanged.
+[profile.dev]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
