@@ -181,27 +181,47 @@ fn an_edit_that_loses_replaces_adds_or_keeps_the_old_root_stops_the_commit_in_ev
 
 /// An entry that no change names and that the edit alters in place (the first entry of an old
 /// leaf it re-cuts) keeps every count and every lookup of the changes right: only a check of
-/// each entry of a new leaf against the changes and the base tree stops it (FS-88).
+/// each entry of a new leaf against the changes and the base tree stops it (FS-88). Three ways:
+/// the entry is replaced by another, takes the value of its neighbour, or is dropped for an
+/// entry under a key next to its own (the count, the first key and the range of the leaf hold).
+/// Each stops the commit with `Binding`, which only that check raises here: a break of it lets
+/// every one of them commit.
 #[test]
 fn an_entry_no_change_names_that_the_edit_alters_stops_the_commit_in_every_tree() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
         let (backend, root) = history(&vault);
         let before = roots_stored(&backend);
-        for kind in TREES {
-            fault::disarm();
-            fault::arm(kind, Fault::AlterKept);
-            let backend = backend.clone();
-            let result = vault.commit_to(&backend, Base::After(&root), changes());
-            let fired = !fault::is_armed(kind, Fault::AlterKept);
-            fault::disarm();
-            assert!(fired, "{kind:?}: the edit carried no old entry over");
-            assert!(
-                matches!(result, Err(WriteError::Format(_))),
-                "{kind:?}: {:?}",
-                result.map(|_| ())
-            );
-            assert_eq!(roots_stored(&backend), before, "{kind:?}: a root was put");
+        for fault_of in [Fault::AlterKept, Fault::SwapKept, Fault::InventKept] {
+            for kind in TREES {
+                // The pack table's keys are consecutive numbers, so no entry can be put under a
+                // key between two of its neighbours: a key past the last is a record the commit
+                // adds, which the lookups of its changes and the count already stop (the other
+                // faults of this test and `an_edit_that_loses_replaces_adds...`).
+                if kind == MetaKind::PackTable && fault_of == Fault::InventKept {
+                    continue;
+                }
+                fault::disarm();
+                fault::arm(kind, fault_of);
+                let backend = backend.clone();
+                let result = vault.commit_to(&backend, Base::After(&root), changes());
+                let fired = !fault::is_armed(kind, fault_of);
+                fault::disarm();
+                assert!(
+                    fired,
+                    "{kind:?} {fault_of:?}: the edit carried no old entry over"
+                );
+                assert!(
+                    matches!(result, Err(WriteError::Format(FormatError::Binding))),
+                    "{kind:?} {fault_of:?}: {:?}",
+                    result.map(|_| ())
+                );
+                assert_eq!(
+                    roots_stored(&backend),
+                    before,
+                    "{kind:?} {fault_of:?}: a root was put"
+                );
+            }
         }
     });
 }

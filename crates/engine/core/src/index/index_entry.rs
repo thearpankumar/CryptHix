@@ -262,6 +262,27 @@ fn field<'a, T>(
     }
 }
 
+#[cfg(test)]
+impl IndexEntry {
+    /// Test seam (`tree::fault`): this entry under another path.
+    pub(crate) fn at_path(&self, path: IndexPath) -> Self {
+        Self {
+            path,
+            kind: self.kind.clone(),
+            unknown: self.unknown.clone(),
+        }
+    }
+
+    /// Test seam (`tree::fault`): this entry's path with `other`'s content.
+    pub(crate) fn with_content_of(&self, other: &Self) -> Self {
+        Self {
+            path: self.path.clone(),
+            kind: other.kind.clone(),
+            unknown: other.unknown.clone(),
+        }
+    }
+}
+
 impl TreeEntry for IndexEntry {
     const KIND: MetaKind = MetaKind::Index;
 

@@ -72,7 +72,6 @@ impl VaultReader<'_> {
         self.verify_new_key_table(base, written)?;
         self.verify_new_locations(base, written)?;
         self.verify_new_pack_table(base, written)?;
-        self.verify_new_entries(written)?;
         self.verify_changes(base, written)
     }
 
@@ -308,23 +307,6 @@ impl VaultReader<'_> {
         };
         all_reached(&new, &reached)
     }
-
-    /// Every new location entry is found in the new location tree and names the pack it was
-    /// written for, every removed one is gone, and the pack table holds every new record.
-    pub(crate) fn verify_new_entries(&self, written: &Written<'_>) -> Result<(), ReadError> {
-        let mut tree = self.location_tree()?;
-        for (key, wanted) in written.locations {
-            if tree.get(key)?.as_ref() != wanted.as_ref() {
-                return Err(FormatError::Binding.into());
-            }
-        }
-        for record in written.records {
-            if self.table.record(&record.pack_id) != Some(record) {
-                return Err(FormatError::Binding.into());
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -378,14 +360,19 @@ mod tests {
         change(&mut locations, &mut records);
         let nodes = HashSet::new();
         let (index, key_table) = (BTreeMap::new(), BTreeMap::new());
-        reader.verify_new_entries(&Written {
+        let written = Written {
             nodes: &nodes,
             index: &index,
             key_table: &key_table,
             locations: &locations,
             records: &records,
             active: vault.epoch,
-        })
+        };
+        // The one lookup of each new location entry and pack record is the final check's own
+        // comparison with the changes (there is no second lookup).
+        reader
+            .verify_location_changes(None, &written)
+            .and_then(|()| reader.verify_pack_table_changes(None, &written))
     }
 
     #[test]

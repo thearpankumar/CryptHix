@@ -32,6 +32,12 @@ pub(crate) enum Fault {
     /// The first entry of the first new leaf an edit writes is written as another entry under
     /// its key: when no change names it, it is an entry carried over from the old leaf (a value changed in place: no count moves).
     AlterKept,
+    /// As `AlterKept`, but the first entry's value is another entry's: the value of the second
+    /// entry of the leaf under the first's key.
+    SwapKept,
+    /// The last entry of the first new leaf an edit writes is another entry under a key just
+    /// after its own, in its place, so the count, the first key and the range of the leaf hold.
+    InventKept,
 }
 
 thread_local! {
@@ -102,6 +108,12 @@ pub(crate) trait Tamper: Clone {
     fn replaced(&self) -> Self;
     /// An entry nobody asked for, with its own key.
     fn extra(&self) -> Self;
+    /// This entry's key with `other`'s value.
+    fn swapped(&self, other: &Self) -> Self;
+    /// This entry's value under a key next to its own (above or below it, between its
+    /// neighbours with all but a vanishing chance), or above every key of the leaf for a
+    /// counter.
+    fn invented(&self) -> Self;
 }
 
 impl Tamper for IndexEntry {
@@ -120,6 +132,14 @@ impl Tamper for IndexEntry {
     fn extra(&self) -> Self {
         IndexEntry::directory(IndexPath::try_new(b"zzz-extra").expect("a path"))
     }
+    fn swapped(&self, other: &Self) -> Self {
+        self.with_content_of(other)
+    }
+    fn invented(&self) -> Self {
+        let mut path = self.path().as_bytes().to_vec();
+        path.push(0x01);
+        self.at_path(IndexPath::try_new(&path).expect("a path"))
+    }
 }
 
 impl Tamper for KeyEntry {
@@ -133,6 +153,20 @@ impl Tamper for KeyEntry {
         let mut entry = *self;
         entry.object_id = ObjectId::try_from_bytes([0xee; 16]).expect("non-zero");
         entry.dek_id = DekId::try_from_bytes([0xee; 16]).expect("non-zero");
+        entry
+    }
+    fn swapped(&self, other: &Self) -> Self {
+        let mut entry = *self;
+        entry.dek_salt = other.dek_salt;
+        entry.wrap = other.wrap;
+        entry.wrap_epoch = other.wrap_epoch;
+        entry
+    }
+    fn invented(&self) -> Self {
+        let mut id = *self.dek_id.as_bytes();
+        id[15] ^= 1;
+        let mut entry = *self;
+        entry.dek_id = DekId::try_from_bytes(id).expect("non-zero");
         entry
     }
 }
@@ -152,6 +186,21 @@ impl Tamper for LocationEntry {
             pack_id: self.pack_id,
         }
     }
+    fn swapped(&self, other: &Self) -> Self {
+        Self {
+            loc_key: self.loc_key.clone(),
+            pack_id: other.pack_id,
+        }
+    }
+    fn invented(&self) -> Self {
+        let mut bytes = self.loc_key.as_bytes().to_vec();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        Self {
+            loc_key: LocKey::from_bytes(&bytes).expect("a key"),
+            pack_id: self.pack_id,
+        }
+    }
 }
 
 impl Tamper for PackRecord {
@@ -165,6 +214,18 @@ impl Tamper for PackRecord {
         let mut record = self.clone();
         record.pack_id = PackId::try_from_bytes([0xee; 16]).expect("non-zero");
         record.pack_seq += 1_000_000;
+        record
+    }
+    fn swapped(&self, other: &Self) -> Self {
+        let mut record = other.clone();
+        record.pack_id = self.pack_id;
+        record.pack_seq = self.pack_seq;
+        record
+    }
+    fn invented(&self) -> Self {
+        let mut record = self.clone();
+        record.pack_id = PackId::try_from_bytes([0xdd; 16]).expect("non-zero");
+        record.pack_seq += 1;
         record
     }
 }
@@ -204,5 +265,17 @@ pub(crate) fn alter_kept<E: Tamper>(entries: &mut [E]) {
         && fires(E::KIND, Fault::AlterKept)
     {
         entries[0] = first.replaced();
+    }
+    if entries.len() >= 2
+        && let Some(other) = entries.get(1).cloned()
+        && fires(E::KIND, Fault::SwapKept)
+    {
+        entries[0] = entries[0].swapped(&other);
+    }
+    if let Some(last) = entries.last().cloned()
+        && fires(E::KIND, Fault::InventKept)
+    {
+        let at = entries.len() - 1;
+        entries[at] = last.invented();
     }
 }

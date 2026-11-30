@@ -585,6 +585,12 @@ where
                 .iter()
                 .zip(children.iter().zip(&origins))
                 .all(|(old, (new, origin))| {
+                    // The count comparison is implied by the blob comparison below: a child with
+                    // the blob of the old child is that node (the blob ID is random per seal and
+                    // `blob_hash` commits to the bytes), whose count the reader checked against
+                    // its content, and a new parent takes a kept child's count from the old
+                    // record. It stays as a cheap check of the proof, which no test can break
+                    // without breaking the blob comparison too.
                     old.first_key == new.first_key
                         && old.count == new.count
                         && origin.as_ref().map(|r| *r.blob()) == Some(*old.reference.blob())
