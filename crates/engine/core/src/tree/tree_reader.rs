@@ -196,7 +196,10 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
             return Err(FormatError::Limit.into());
         }
         let plaintext = open_meta_blob(key, &blob.blob_id, &sealed)?;
-        let node = Node::<E, R>::decode_with(plaintext.as_slice(), level, self.limits)?;
+        // The node's own resolved reference is what its short children resolve against: only
+        // the full form is ever passed on or compared (FS-58).
+        let node =
+            Node::<E, R>::decode_under(plaintext.as_slice(), level, self.limits, Some(reference))?;
         let first_ok = first.is_none_or(|first| node.first_key().as_deref() == Some(first));
         let last_ok = match (hi, node.last_key()) {
             (Some(hi), Some(last)) => &*last < hi,

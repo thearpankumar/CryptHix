@@ -102,9 +102,48 @@ pub(crate) fn entry_len<E: TreeEntry>(entry: &E) -> Result<usize, FormatError> {
 
 /// The bytes of one child's CBOR.
 pub(crate) fn child_len<R: TreeRef>(child: &Child<R>) -> Result<usize, FormatError> {
+    child_len_with(
+        child.first_key.len(),
+        child.count,
+        child.reference.cut_len()?,
+    )
+}
+
+/// The bytes of a child whose key has `key_len` bytes, whose count is `count` and whose
+/// reference takes `reference_len`: the map head, the three keys and their values.
+pub(crate) fn child_len_with(
+    key_len: usize,
+    count: u64,
+    reference_len: usize,
+) -> Result<usize, FormatError> {
     let mut encoder = Encoder::new();
-    write_child(&mut encoder, child)?;
-    Ok(encoder.finish(&Limits::FORMAT_0)?.len())
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.bytes(&vec![0; key_len]);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.bytes(&vec![0; reference_len]);
+            Ok(())
+        })?;
+        map.entry(-3, |e| {
+            e.uint(count);
+            Ok(())
+        })
+    })?;
+    let framed = encoder.finish(&Limits::FORMAT_0)?.len();
+    // The reference was written as a byte string: swap its head for the bare item.
+    Ok(framed - head_len(reference_len))
+}
+
+/// The bytes of the head of a byte string of `len` bytes.
+const fn head_len(len: usize) -> usize {
+    match len {
+        0..=23 => 1,
+        24..=255 => 2,
+        256..=65_535 => 3,
+        _ => 5,
+    }
 }
 
 /// The bytes of a node of `count` items that take `items` bytes together: the map head, key -1
@@ -151,11 +190,24 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
         Self::decode_with(bytes, level, NodeLimits::with_fanout(fanout))
     }
 
-    /// [`decode`](Self::decode) with both bounds of a node given.
+    /// [`decode`](Self::decode) with both bounds of a node given. A child written in the short
+    /// form of a located ref (FS-58) is `Schema`: nothing says which pack it lies in.
     pub(crate) fn decode_with(
         bytes: &[u8],
         level: u8,
         limits: NodeLimits,
+    ) -> Result<Self, FormatError> {
+        Self::decode_under(bytes, level, limits, None)
+    }
+
+    /// [`decode_with`](Self::decode_with) for a node read through `parent`, its own resolved
+    /// reference: a child in the short form lies in the parent's pack and comes out as the full
+    /// reference with the parent's record, never as the short form.
+    pub(crate) fn decode_under(
+        bytes: &[u8],
+        level: u8,
+        limits: NodeLimits,
+        parent: Option<&R>,
     ) -> Result<Self, FormatError> {
         // The size comes first, from the length alone, before anything is parsed or allocated.
         if bytes.len() > limits.max_bytes {
@@ -197,7 +249,7 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
             let mut fields = item?.map()?;
             let first_key = fields.required(-1)?.bytes()?.to_vec();
             E::check_child_key(&first_key)?;
-            let reference = R::read(fields.required(-2)?)?;
+            let reference = R::read_child(fields.required(-2)?, parent)?;
             let count = fields.required(-3)?.uint()?;
             fields.finish()?;
             let ordered = children
@@ -275,6 +327,106 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_child_length_counts_the_reference_at_its_cut_length() {
+        use crate::table::test_support::{blob_ref, located};
+        let child = Child {
+            first_key: key_bytes(7),
+            reference: located(3),
+            count: 9,
+        };
+        let mut encoder = Encoder::new();
+        write_child(&mut encoder, &child).expect("writes");
+        let written = encoder.finish(&Limits::FORMAT_0).expect("one item").len();
+        // The counted length is the widest full form: at least what this one takes.
+        let counted = child_len(&child).expect("counts");
+        assert!(counted >= written, "{counted} < {written}");
+        assert_eq!(
+            counted - written,
+            located(3).cut_len().expect("cut") - {
+                let mut e = Encoder::new();
+                located(3).write(&mut e).expect("writes");
+                e.finish(&Limits::FORMAT_0).expect("one item").len()
+            }
+        );
+        // A blob ref has no placement: its cut length is the bytes it takes.
+        let plain = Child {
+            first_key: key_bytes(7),
+            reference: blob_ref(1),
+            count: 9,
+        };
+        let mut encoder = Encoder::new();
+        write_child(&mut encoder, &plain).expect("writes");
+        assert_eq!(
+            child_len(&plain),
+            Ok(encoder.finish(&Limits::FORMAT_0).expect("one item").len())
+        );
+    }
+
+    #[test]
+    fn a_short_child_resolves_against_the_parent_and_nowhere_else() {
+        use crate::table::LocatedRef;
+        use crate::table::test_support::{blob_ref, bstr, located, map, record, uint};
+        let parent = LocatedRef::new(blob_ref(9), record(5, 5), 1_000, 300);
+        let short = |offset: u64| {
+            map(&[
+                (-1, blob_ref_cbor(&blob_ref(3))),
+                (-3, uint(offset)),
+                (-4, uint(200)),
+            ])
+        };
+        let child =
+            |reference: Vec<u8>| map(&[(-1, bstr(&key_bytes(1))), (-2, reference), (-3, uint(4))]);
+        let node = |reference: Vec<u8>| {
+            map(&[
+                (-1, uint(1)),
+                (-2, crate::table::test_support::array(&[child(reference)])),
+            ])
+        };
+        let limits = NodeLimits::FORMAT_0;
+        let bytes = node(short(0));
+        let read = L::decode_under(&bytes, 1, limits, Some(&parent)).expect("decodes");
+        match read.body {
+            Body::Inner(children) => {
+                assert_eq!(children[0].reference.record, parent.record);
+                assert_eq!(children[0].reference.offset, 0);
+            }
+            Body::Leaf(_) => panic!("inner"),
+        }
+        // No parent: the short form has no meaning.
+        assert_eq!(
+            L::decode_with(&bytes, 1, limits).map(|n| n.count),
+            Err(FormatError::Schema)
+        );
+        // After the parent: Layout.
+        assert_eq!(
+            L::decode_under(&node(short(1_000)), 1, limits, Some(&parent)).map(|n| n.count),
+            Err(FormatError::Layout)
+        );
+        // A full child in the same node keeps its own record.
+        let mut full = Vec::new();
+        {
+            let mut e = Encoder::new();
+            located(3).write(&mut e).expect("writes");
+            full.extend(e.finish(&Limits::FORMAT_0).expect("one item"));
+        }
+        let read = L::decode_under(&node(full), 1, limits, Some(&parent)).expect("decodes");
+        if let Body::Inner(children) = read.body {
+            assert_eq!(children[0].reference.record, record(3, 3));
+        }
+        // A tree of blob refs never has the short form: its child is a map, not a bstr.
+        let blob_node = N::decode_with(&node(short(0)), 1, limits);
+        assert_eq!(blob_node.map(|n| n.count), Err(FormatError::Schema));
+    }
+
+    type L = Node<crate::table::LocationEntry, crate::table::LocatedRef>;
+
+    fn blob_ref_cbor(reference: &crate::table::BlobRef) -> Vec<u8> {
+        let mut e = Encoder::new();
+        reference.write(&mut e).expect("writes");
+        e.finish(&Limits::FORMAT_0).expect("one item")
     }
 
     #[test]
