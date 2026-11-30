@@ -230,3 +230,40 @@ fn a_removal_crashed_at_every_step() {
     };
     crash_every_step(&scenario);
 }
+
+fn many_names() -> Vec<String> {
+    (0..300).map(|n| format!("d{:02}/f{n:04}", n % 7)).collect()
+}
+
+fn many_files() -> Vec<Change<'static>> {
+    many_names()
+        .iter()
+        .map(|name| put_owned(name, ObjectClass::Ordinary, name.as_bytes().to_vec()))
+        .collect()
+}
+
+/// Part 7d1: the nodes of every tree of this vault (several of the index, key table and
+/// location tree) sit in one meta pack with the manifests, with short references between them,
+/// so a crash after the pack's put but before the root must leave the old root whole.
+#[test]
+fn a_commit_whose_pack_holds_many_nodes_of_one_tree_crashed_at_every_step() {
+    let before: Files = many_names()
+        .into_iter()
+        .map(|name| (name.clone(), name.into_bytes()))
+        .collect();
+    let mut after = before.clone();
+    after.insert("d03/new".to_owned(), b"new".to_vec());
+    after.remove("d00/f0000");
+    let scenario = Scenario {
+        before,
+        after,
+        changes: || {
+            vec![
+                put_owned("d03/new", ObjectClass::Ordinary, b"new".to_vec()),
+                Change::Remove(vault::path("d00/f0000")),
+            ]
+        },
+        first: Some(many_files),
+    };
+    crash_every_step(&scenario);
+}

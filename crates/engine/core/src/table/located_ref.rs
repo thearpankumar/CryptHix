@@ -3,7 +3,7 @@
 use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 
-use crypthix_types::id::Epoch;
+use crypthix_types::id::{Epoch, PackId};
 
 use crate::pack::{MAX_SIZE_CLASS, MIN_BLOB_LEN, MIN_HEADER_LEN};
 use crate::table::{BlobRef, PackRecord};
@@ -123,6 +123,32 @@ impl LocatedRef {
             fields.offset,
             fields.length,
         )
+    }
+
+    /// Writes this resolved reference as a child of a node that lies in the pack
+    /// `parent_pack`: the short form if the blob lies in that pack too, else the full form.
+    ///
+    /// This is the one rule for a node that moves (compaction, an edit of part 7d2, a re-seal).
+    /// A reader gives children back resolved, always with a record; whoever writes the node
+    /// again, into a pack of its own choosing, writes each child through this function with that
+    /// pack. A child whose old parent shared its pack and whose new parent does not comes out
+    /// full, with the record of the pack it stays in, and a child that moves with its parent
+    /// stays short. The record of a full form must be the pack table's (FS-58), so a rewrap of
+    /// pack keys (FS-90) changes the full forms and never the short ones.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Limit`] if it nests deeper than format 0 allows.
+    pub fn write_child(
+        &self,
+        encoder: &mut Encoder,
+        parent_pack: &PackId,
+    ) -> Result<(), FormatError> {
+        if self.record.pack_id == *parent_pack {
+            self.write_short(encoder)
+        } else {
+            self.write(encoder)
+        }
     }
 
     /// Writes the short form of this reference: the blob and where it lies, without the pack
@@ -406,6 +432,50 @@ mod tests {
             child(&with(&entries(0, 200), -2, bstr(b"x")), Some(&parent)),
             schema
         );
+    }
+
+    #[test]
+    fn a_child_moves_with_its_parent_short_and_without_it_full() {
+        let parent = parent();
+        let short = child(&short_entries(0, 200), Some(&parent)).expect("short child");
+        let write = |reference: &LocatedRef, pack: &PackId| {
+            let mut encoder = Encoder::new();
+            reference.write_child(&mut encoder, pack).expect("writes");
+            encoder.finish(&Limits::FORMAT_0).expect("one item")
+        };
+        // The new parent lies in the pack the child is in: still short.
+        let stays = write(&short, &parent.record.pack_id);
+        assert_eq!(stays, map(&short_entries(0, 200)));
+        // The new parent lies in another pack: the full form, with the child's own record.
+        let other = record(6, 6).pack_id;
+        let moved = write(&short, &other);
+        let read = child(
+            &{
+                let mut entries = entries(0, 200);
+                entries = with(&entries, -2, {
+                    let mut e = Encoder::new();
+                    parent.record.write(&mut e).expect("writes");
+                    e.finish(&Limits::FORMAT_0).expect("one item")
+                });
+                entries
+            },
+            None,
+        )
+        .expect("a full child");
+        assert_eq!(moved, {
+            let mut e = Encoder::new();
+            read.write(&mut e).expect("writes");
+            e.finish(&Limits::FORMAT_0).expect("one item")
+        });
+        // Read under the new parent, it is what it was.
+        let reread = LocatedRef::read_child(
+            Document::parse(&moved, &Limits::FORMAT_0)
+                .expect("parses")
+                .root(),
+            Some(&LocatedRef::new(blob_ref(9), record(6, 6), 5_000, 300)),
+        )
+        .expect("reads");
+        assert_eq!(reread, short);
     }
 
     #[test]
