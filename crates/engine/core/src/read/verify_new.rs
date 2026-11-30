@@ -163,13 +163,8 @@ impl VaultReader<'_> {
                 let mut finder = BaseNodes::new(&mut base_tree);
                 tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
                     let says = finder.says(level, child)?;
-                    // A full reference to a kept node carries its pack's record, which must be
-                    // the NEW pack table's (FS-58).
-                    if says.is_some()
-                        && self.table.record(&child.reference.record.pack_id)
-                            != Some(&child.reference.record)
-                    {
-                        return Err(FormatError::Binding.into());
+                    if says.is_some() {
+                        self.check_kept_record(&child.reference)?;
                     }
                     Ok(says)
                 })?
@@ -177,6 +172,16 @@ impl VaultReader<'_> {
             None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
         };
         all_reached(&new, &reached)
+    }
+
+    /// A full reference to a kept node carries its pack's record, which must be the new pack
+    /// table's (FS-58).
+    fn check_kept_record(&self, reference: &crate::table::LocatedRef) -> Result<(), ReadError> {
+        if self.table.record(&reference.record.pack_id) == Some(&reference.record) {
+            Ok(())
+        } else {
+            Err(FormatError::Binding.into())
+        }
     }
 
     fn verify_new_pack_table(
@@ -455,6 +460,19 @@ mod tests {
             active: vault.epoch,
         };
         assert_eq!(next.verify_new_locations(Some(&base), &written), Ok(()));
+        // A child the base tree holds, with the record the new table has.
+        let kept = {
+            let mut tree = base.location_tree().expect("opens");
+            let root = base.roots.location.clone();
+            let node = tree
+                .load(&root.reference, root.level, None, None, root.count)
+                .expect("loads");
+            match node.body {
+                crate::tree::node::Body::Inner(children) => children[0].reference.clone(),
+                crate::tree::node::Body::Leaf(_) => panic!("a tree of several nodes"),
+            }
+        };
+        assert_eq!(next.check_kept_record(&kept), Ok(()));
         // The new table holds another record for every pack of the base.
         let last = base.table.iter().map(|r| r.pack_seq).max().expect("packs");
         let records: Vec<PackRecord> = next
@@ -470,9 +488,10 @@ mod tests {
             .collect();
         next.table = crate::table::PackTable::from_records(records).expect("a table");
         assert_eq!(
-            next.verify_new_locations(Some(&base), &written),
+            next.check_kept_record(&kept),
             Err(ReadError::Format(FormatError::Binding))
         );
+        assert!(next.verify_new_locations(Some(&base), &written).is_err());
     }
 
     #[test]
