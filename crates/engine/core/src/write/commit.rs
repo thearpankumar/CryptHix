@@ -110,7 +110,8 @@ pub struct RootExtras {
     pub keyring_gen: KeyringGen,
     /// The garbage-collection candidates (FS-91): carried over from the base root, a commit reads
     /// them to decide what it may reuse and does not change them (marking is the local storage
-    /// item's).
+    /// item's). A list that is not the base root's own is read and checked before any shard is
+    /// written (an unreadable one is an error), and the commit then reuses nothing.
     pub gc_candidates: Option<TreeRoot<BlobRef>>,
     /// The device names.
     pub device_names: Vec<DeviceName>,

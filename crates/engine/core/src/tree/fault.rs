@@ -133,7 +133,13 @@ impl Tamper for IndexEntry {
         IndexEntry::directory(IndexPath::try_new(b"zzz-extra").expect("a path"))
     }
     fn swapped(&self, other: &Self) -> Self {
-        self.with_content_of(other)
+        // Two directories have the same content: then the swap is a replacement.
+        let swapped = self.with_content_of(other);
+        if swapped == *self {
+            self.replaced()
+        } else {
+            swapped
+        }
     }
     fn invented(&self) -> Self {
         let mut path = self.path().as_bytes().to_vec();
@@ -187,9 +193,14 @@ impl Tamper for LocationEntry {
         }
     }
     fn swapped(&self, other: &Self) -> Self {
-        Self {
-            loc_key: self.loc_key.clone(),
-            pack_id: other.pack_id,
+        // Blobs of one pack share its ID: then the swap is a replacement.
+        if other.pack_id == self.pack_id {
+            self.replaced()
+        } else {
+            Self {
+                loc_key: self.loc_key.clone(),
+                pack_id: other.pack_id,
+            }
         }
     }
     fn invented(&self) -> Self {

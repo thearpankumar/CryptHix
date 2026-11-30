@@ -220,34 +220,48 @@ fn a_small_commit_stores_the_same_packs_in_a_small_vault_and_in_a_large_one() {
     );
 }
 
-/// FS-91, part 7d2: nodes of the base root are kept only while the root names no garbage
-/// collection candidate, since the candidate tree cannot be read yet and a kept node could lie
-/// in a pack that is one. With a candidate named, every tree is written whole again.
+/// FS-91, part 7d4: a node of the base root is kept unless its pack has a shard the root lists as
+/// a garbage-collection candidate. A list that names a shard of nothing, and one that names the
+/// packs only an older root references (the nodes of the root the marking commit replaced: an
+/// honest marker's list), keep every node: two small meta packs, whatever the list. (A list that
+/// names the packs of the nodes the base root references, which a device could sign, is the case
+/// of `write::candidate_tests`, where roots are forged to hold one.)
+#[cfg(feature = "vectors")]
 #[test]
-fn nodes_are_kept_only_while_the_root_names_no_garbage_collection_candidate() {
-    use crypthix_core::table::BlobRef;
-    use crypthix_core::tree::TreeRoot;
-    use crypthix_types::id::{BlobId, Epoch};
+fn a_list_that_names_no_pack_of_a_node_the_commit_keeps_changes_nothing() {
+    use crypthix_core::table::CandidateEntry;
     let (vault, backend, root) = vault_of(2_500);
     let base = vault.open_root(&root, &LastAccepted::Nothing);
+    let entry = |shard_id| CandidateEntry {
+        shard_id,
+        marked_at_seq: 2,
+        marked_at_time: 1_700_000_000,
+    };
+    let nothing = vec![entry(
+        crypthix_types::id::ShardId::try_from_bytes([6; 32]).expect("non-zero"),
+    )];
+    let old_meta_packs: Vec<CandidateEntry> = vault
+        .pack_records(&backend, &base)
+        .iter()
+        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Meta)
+        .map(|record| entry(record.shard_ids[0]))
+        .collect();
     let mut seen: Vec<Stored> = Vec::new();
-    for candidates in [0u64, 1] {
+    for list in [&nothing, &old_meta_packs] {
         let scratch = MemoryBackend::from_files(backend.files());
+        let marked = committed(
+            vault
+                .commit_marked(&scratch, Base::After(&base), vec![], list)
+                .expect("commits"),
+        );
+        let marked = vault.open_root(&marked, &LastAccepted::Nothing);
         let before = shards(&scratch);
         let new = committed(
             vault
-                .commit_with(
+                .commit_to(
                     &scratch,
-                    Base::After(&base),
+                    Base::After(&marked),
                     vec![put("d08/added", ObjectClass::Ordinary, b"new")],
-                    |extras| {
-                        let reference = BlobRef::new(
-                            BlobId::try_from_bytes([6; 32]).expect("non-zero"),
-                            vault::hash(6),
-                            Some(Epoch::try_new(2).expect("non-zero")),
-                        );
-                        extras.gc_candidates = Some(TreeRoot::new(reference, 0, candidates));
-                    },
                 )
                 .expect("commits"),
         );
@@ -256,5 +270,5 @@ fn nodes_are_kept_only_while_the_root_names_no_garbage_collection_candidate() {
         seen.push(stored_since(&vault, &scratch, &before, &new));
     }
     assert_eq!(seen[0].meta, [18], "{seen:?}");
-    assert!(seen[1].meta[0] > 18, "every node written again: {seen:?}");
+    assert_eq!(seen[1].meta, [18], "{seen:?}");
 }

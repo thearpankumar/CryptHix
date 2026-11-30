@@ -9,14 +9,12 @@ use crypthix_core::error::WriteError;
 use crypthix_core::index::EntryKind;
 use crypthix_core::read::{TreeRoots, VaultReader};
 use crypthix_core::root::{LastAccepted, OpenedRoot};
-use crypthix_core::table::BlobRef;
-use crypthix_core::tree::TreeRoot;
 use crypthix_core::write::{Base, Change, CommitOutcome, WriterLimits};
 use crypthix_crypto::sign::SigningKey;
 use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::ReadMode;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{BlobId, DeviceId};
+use crypthix_types::id::DeviceId;
 use crypthix_types::store_key::StoreKey;
 use vault::tampered::{Lie, Tampered};
 use vault::{TestVault, committed, hash, noise, path, put, put_owned, shard_count};
@@ -284,8 +282,15 @@ fn the_manifest_budget_admits_exactly_the_chunk_list_it_counts() {
     );
 }
 
-#[test]
-fn no_chunk_is_reused_while_the_root_names_garbage_collection_candidates() {
+/// A 3 MiB file, committed once (root 1), and a marking commit on it that lists `list(root 1's
+/// data shards)`; the data the next commit stores when it changes one byte of the file, with
+/// `edit` applied to its root extras.
+#[cfg(feature = "vectors")]
+fn data_stored_after_marking(
+    list: impl FnOnce(&[crypthix_types::id::ShardId]) -> Vec<crypthix_types::id::ShardId>,
+    edit: impl FnOnce(&mut crypthix_core::write::RootExtras),
+) -> (u64, bool) {
+    use crypthix_core::table::CandidateEntry;
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
     let mut content = noise(3 * 1024 * 1024, 4);
@@ -299,116 +304,28 @@ fn no_chunk_is_reused_while_the_root_names_garbage_collection_candidates() {
             .expect("commits"),
     );
     let root1 = vault.open_root(&first, &LastAccepted::Nothing);
-    content[10] ^= 1;
-    let candidates = |count| {
-        move |extras: &mut crypthix_core::write::RootExtras| {
-            let reference = BlobRef::new(
-                BlobId::try_from_bytes([6; 32]).expect("non-zero"),
-                hash(6),
-                Some(crypthix_types::id::Epoch::try_new(2).expect("non-zero")),
-            );
-            extras.gc_candidates = Some(TreeRoot::new(reference, 0, count));
-        }
-    };
-    // Keyed blob IDs are the same whether a chunk is reused or sealed again, so reuse is told
-    // by what is newly stored: the size of the data packs this commit added.
-    let seq1 = vault
+    let data_shards: Vec<_> = vault
         .pack_records(&backend, &root1)
         .iter()
-        .map(|r| r.pack_seq)
-        .max()
-        .expect("packs");
-    let added = |backend: &MemoryBackend, root: &[u8]| -> u64 {
-        let opened = vault.open_root(root, &LastAccepted::Nothing);
+        .filter(|r| r.pack_kind == crypthix_core::pack::PackKind::Data)
+        .map(|r| r.shard_ids[0])
+        .collect();
+    let entries: Vec<CandidateEntry> = list(&data_shards)
+        .into_iter()
+        .map(|shard_id| CandidateEntry {
+            shard_id,
+            marked_at_seq: 2,
+            marked_at_time: 1_700_000_000,
+        })
+        .collect();
+    let marked = committed(
         vault
-            .pack_records(backend, &opened)
-            .iter()
-            .filter(|r| r.pack_kind == crypthix_core::pack::PackKind::Data && r.pack_seq > seq1)
-            .map(|r| 1u64 << r.size_class)
-            .sum()
-    };
-    // With a candidate named, nothing of the previous version is referenced again.
-    let held_backend = MemoryBackend::from_files(backend.files());
-    let free_backend = MemoryBackend::from_files(backend.files());
-    let held = committed(
-        vault
-            .commit_with(
-                &held_backend,
-                Base::After(&root1),
-                vec![put("f", ObjectClass::Ordinary, &content)],
-                candidates(1),
-            )
+            .commit_marked(&backend, Base::After(&root1), vec![], &entries)
             .expect("commits"),
     );
-    // With none (a tree of no entries), reuse is as usual.
-    let free = committed(
-        vault
-            .commit_with(
-                &free_backend,
-                Base::After(&root1),
-                vec![put("f", ObjectClass::Ordinary, &content)],
-                candidates(0),
-            )
-            .expect("commits"),
-    );
-    assert!(
-        added(&held_backend, &held) >= 2 * 1024 * 1024,
-        "all chunks written again: {}",
-        added(&held_backend, &held)
-    );
-    assert!(
-        added(&free_backend, &free) < 1024 * 1024,
-        "one chunk written: {}",
-        added(&free_backend, &free)
-    );
-    assert_eq!(
-        vault
-            .read_file(
-                &held_backend,
-                &vault.open_root(&held, &LastAccepted::Nothing),
-                "f",
-                ReadMode::Uncached,
-                None
-            )
-            .expect("reads"),
-        content
-    );
-}
-
-/// The gate reads the candidates of the verified base root and not only what the caller puts in
-/// `extras`: extras built by hand with no candidates over a base that names some must not turn
-/// reuse on (FS-91, security-1).
-#[test]
-fn the_candidates_of_the_base_root_stop_reuse_whatever_the_extras_say() {
-    let vault = TestVault::new();
-    let backend = MemoryBackend::new();
-    let mut content = noise(3 * 1024 * 1024, 4);
-    let first = committed(
-        vault
-            .commit_to(
-                &backend,
-                Base::Empty,
-                vec![put("f", ObjectClass::Ordinary, &content)],
-            )
-            .expect("commits"),
-    );
-    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
-    let name_candidates = |extras: &mut crypthix_core::write::RootExtras| {
-        let reference = BlobRef::new(
-            BlobId::try_from_bytes([6; 32]).expect("non-zero"),
-            hash(6),
-            Some(crypthix_types::id::Epoch::try_new(2).expect("non-zero")),
-        );
-        extras.gc_candidates = Some(TreeRoot::new(reference, 0, 1));
-    };
-    // A root that names a candidate (the marker of the local storage item made it).
-    let second = committed(
-        vault
-            .commit_with(&backend, Base::After(&root1), vec![], name_candidates)
-            .expect("commits"),
-    );
-    let root2 = vault.open_root(&second, &LastAccepted::Nothing);
-    assert!(root2.gc_candidates().is_some());
+    let root2 = vault.open_root(&marked, &LastAccepted::Nothing);
+    // Keyed blob IDs are the same whether a chunk is reused or sealed again, so reuse is told
+    // by what is newly stored: the size of the data packs this commit added.
     let seq2 = vault
         .pack_records(&backend, &root2)
         .iter()
@@ -416,14 +333,13 @@ fn the_candidates_of_the_base_root_stop_reuse_whatever_the_extras_say() {
         .max()
         .expect("packs");
     content[10] ^= 1;
-    // The caller's extras drop the candidates: the base still names them.
     let third = committed(
         vault
             .commit_with(
                 &backend,
                 Base::After(&root2),
                 vec![put("f", ObjectClass::Ordinary, &content)],
-                |extras| extras.gc_candidates = None,
+                edit,
             )
             .expect("commits"),
     );
@@ -434,9 +350,53 @@ fn the_candidates_of_the_base_root_stop_reuse_whatever_the_extras_say() {
         .filter(|r| r.pack_kind == crypthix_core::pack::PackKind::Data && r.pack_seq > seq2)
         .map(|r| 1u64 << r.size_class)
         .sum();
+    let reads = vault
+        .read_file(&backend, &opened, "f", ReadMode::Uncached, None)
+        .expect("reads")
+        == content;
+    (added, reads)
+}
+
+/// FS-91, the exact rule: a chunk of the previous version whose pack the root lists as a
+/// candidate is stored again, and a list that names nothing the file holds reuses as usual.
+#[cfg(feature = "vectors")]
+#[test]
+fn a_chunk_in_a_candidate_pack_is_stored_again_and_an_unrelated_candidate_changes_nothing() {
+    let (hostile, reads) = data_stored_after_marking(<[_]>::to_vec, |_| {});
+    assert!(reads);
     assert!(
-        added >= 2 * 1024 * 1024,
-        "all chunks written again: {added}"
+        hostile >= 2 * 1024 * 1024,
+        "all chunks written again: {hostile}"
+    );
+    let (unrelated, reads) = data_stored_after_marking(
+        |_| vec![crypthix_types::id::ShardId::try_from_bytes([6; 32]).expect("non-zero")],
+        |_| {},
+    );
+    assert!(reads);
+    assert!(unrelated < 1024 * 1024, "one chunk written: {unrelated}");
+}
+
+/// The gate reads the candidates of the verified base root and not only what the caller puts in
+/// `extras`: extras that drop the list over a base that names one must not turn reuse on (the
+/// safe rule for a commit that changes the list: nothing is reused, FS-91).
+#[cfg(feature = "vectors")]
+#[test]
+fn the_candidates_of_the_base_root_stop_reuse_whatever_the_extras_say() {
+    // The list names a shard of nothing: with it carried over, the chunks are reused ...
+    let (carried, _) = data_stored_after_marking(
+        |_| vec![crypthix_types::id::ShardId::try_from_bytes([6; 32]).expect("non-zero")],
+        |_| {},
+    );
+    assert!(carried < 1024 * 1024, "{carried}");
+    // ... and with the extras dropping it, the list has changed, so nothing is.
+    let (dropped, reads) = data_stored_after_marking(
+        |_| vec![crypthix_types::id::ShardId::try_from_bytes([6; 32]).expect("non-zero")],
+        |extras| extras.gc_candidates = None,
+    );
+    assert!(reads);
+    assert!(
+        dropped >= 2 * 1024 * 1024,
+        "all chunks written again: {dropped}"
     );
 }
 
