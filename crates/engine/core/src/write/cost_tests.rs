@@ -335,3 +335,62 @@ fn a_commit_that_stores_a_blob_has_a_new_location_root_and_one_that_stores_none_
         }
     });
 }
+
+/// The location tree and the pack table cannot shrink in a commit, so the kept-lower-node root of
+/// an edit that shrinks a tree never occurs in them: a commit only adds blobs and packs and
+/// removes no entry of either (nothing replaces or deletes a location entry or a pack record),
+/// so their counts and levels never fall, whatever the commit removes from the index.
+#[test]
+fn the_location_tree_and_the_pack_table_never_shrink_in_a_commit() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let files: Vec<Change<'static>> = (0..60)
+            .map(|i| put_owned(&format!("f{i:03}"), ObjectClass::Ordinary, vec![7; 16]))
+            .collect();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, files)
+                .expect("commits"),
+        );
+        let mut root = vault.open_root(&file, &LastAccepted::Nothing);
+        for round in 0..6usize {
+            let changes: Vec<Change<'static>> = if round % 2 == 0 {
+                (0..60 - round * 8)
+                    .filter(|i| i % 2 == 0 || round > 2)
+                    .map(|i| Change::Remove(path(&format!("f{i:03}"))))
+                    .collect()
+            } else {
+                vec![put_owned(
+                    &format!("g{round}"),
+                    ObjectClass::Ordinary,
+                    vec![1; 16],
+                )]
+            };
+            let before = TreeRoots::from(&root);
+            let file = committed(
+                vault
+                    .commit_to(&backend, Base::After(&root), changes)
+                    .expect("commits"),
+            );
+            root = vault.open_root(&file, &LastAccepted::Nothing);
+            let after = TreeRoots::from(&root);
+            assert!(
+                after.location.count >= before.location.count,
+                "round {round}"
+            );
+            assert!(
+                after.location.level >= before.location.level,
+                "round {round}"
+            );
+            assert!(
+                after.pack_table.count >= before.pack_table.count,
+                "round {round}"
+            );
+            assert!(
+                after.pack_table.level >= before.pack_table.level,
+                "round {round}"
+            );
+        }
+    });
+}
