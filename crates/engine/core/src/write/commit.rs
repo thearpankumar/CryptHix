@@ -21,7 +21,7 @@ use crate::index::{
 };
 use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
-use crate::read::{Reuse, TreeRoots, VaultReader};
+use crate::read::{Reuse, TreeRoots, VaultReader, Written};
 use crate::root::{
     DeviceName, EpochEntry, OpenedRoot, Predecessor, RootContent, RootDraft, RootInputs,
     SealedRoot, SupersededShareSet, seal_root,
@@ -275,6 +275,7 @@ impl<'a> Writer<'a> {
             out: Outputs {
                 records: Vec::new(),
                 locations: BTreeMap::new(),
+                nodes: std::collections::HashSet::new(),
                 next_seq,
             },
             data: DataPacks::new(self.limits),
@@ -325,7 +326,9 @@ impl<'a> Writer<'a> {
         let key_root = self.write_key_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         // 3. the location tree, whose nodes join the pack being filled and which writes it, and
         // the pack table, which needs every pack written so far.
+        let new_locations = state.out.locations.clone();
         let location = self.write_locations(&ctx, &mut state, base_reader.as_ref(), epoch)?;
+        let new_records = state.out.records.clone();
         let pack_table = self.write_pack_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         let roots = TreeRoots {
             index: index_root,
@@ -334,7 +337,13 @@ impl<'a> Writer<'a> {
             pack_table,
         };
         // 4. read everything new back through the real read code, uncached.
-        self.verify_new_roots(&roots, &written, &signers)?;
+        let stored = Written {
+            nodes: &state.out.nodes,
+            locations: &new_locations,
+            records: &new_records,
+            active: epoch,
+        };
+        self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params)
     }
@@ -525,11 +534,17 @@ impl<'a> Writer<'a> {
         PackTable::from_records(records)?.write(place, key.split_key())
     }
 
-    /// Reads the new trees as a reader of the new root would, from the medium: every node,
-    /// then each new file whole, with every check of FS-93 and its `plaintext_mac`.
+    /// The final check, from the medium and uncached: every node the commit wrote, every link
+    /// from a new node to a kept one, every new location entry and pack record by a lookup in
+    /// the new trees, then each new file whole with its `plaintext_mac` (FS-88, FS-69). Kept
+    /// nodes are not read: they are the verified base tree's, and a link to one is checked
+    /// against it (what an unread kept node can hide is its own bytes, which no new object
+    /// reads through and which a scrub reads: FS-88 is about every NEW blob).
     fn verify_new_roots(
         &self,
         roots: &TreeRoots,
+        base: Option<&VaultReader<'_>>,
+        stored: &Written<'_>,
         written: &[FileEntry],
         signers: &[ManifestSigner<'_>],
     ) -> Result<(), WriteError> {
@@ -538,7 +553,7 @@ impl<'a> Writer<'a> {
         // from an earlier read or another commit can answer it (FS-88).
         let cache = PackCache::default();
         let reader = VaultReader::open_for_commit(self.backend, self.ring, roots.clone(), &cache)?;
-        reader.verify_trees()?;
+        reader.verify_new(base, stored)?;
         for file in written {
             let mut read = reader.open_file(file, signers)?;
             while read.next_chunk()?.is_some() {}

@@ -8,7 +8,7 @@ use crypthix_types::backend::{Backend, BackendError};
 use crate::fault::Fault;
 use crate::fault_backend::FaultBackend;
 use crate::memory_backend::MemoryBackend;
-use crate::op::Op;
+use crate::op::{Op, OpKind};
 use crypthix_types::store_key::StoreKey;
 
 /// Where a run was crashed.
@@ -79,6 +79,63 @@ pub fn for_each_crash_point_shaped<T>(
     check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
 ) -> Result<u64, CrashFailure> {
     drive(setup, workload, check, same_shape)
+}
+
+/// [`for_each_crash_point_shaped`] for a workload whose number of reads is not the same on every
+/// run, as a commit's final check is: it reads the new nodes and the links to kept ones, and
+/// which nodes are new depends on the random IDs of the blobs it stores, so how many packs it
+/// fetches varies. Reads change nothing, so what must repeat is the sequence of writes: a
+/// crashed run must make the same puts and deletes, in the same order and of the same shape, as
+/// the dry run up to the crash. A run that has no more operations to crash has finished, and its
+/// result is checked as the last crash point. Crash points go a few operations past the dry run's
+/// count, since a run may read more. The last write of a commit, the root, is still crashed
+/// before and after.
+///
+/// # Errors
+///
+/// As [`for_each_crash_point`], where a run is nondeterministic if its writes differ from the dry
+/// run's.
+pub fn for_each_crash_point_reads_vary<T>(
+    setup: impl Fn() -> MemoryBackend,
+    workload: impl Fn(&dyn Backend) -> Result<T, BackendError>,
+    mut check: impl FnMut(CrashPoint, &MemoryBackend) -> Result<(), String>,
+) -> Result<u64, CrashFailure> {
+    /// Crash points past the dry run's count: a run may make a few more reads.
+    const SLACK: u64 = 12;
+    let writes = |log: &[Op]| -> Vec<Op> {
+        log.iter()
+            .filter(|op| matches!(op.kind, OpKind::Put | OpKind::Delete))
+            .copied()
+            .collect()
+    };
+    let dry = FaultBackend::new(setup(), Fault::None);
+    workload(&dry).map_err(CrashFailure::DryRun)?;
+    let total = dry.ops();
+    let log = dry.log();
+    let dry_writes = writes(&log);
+    for after in 0..=total + SLACK {
+        let backend = FaultBackend::new(setup(), Fault::CrashAfter(after));
+        let _ = workload(&backend);
+        let last = after
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| log.get(index).copied());
+        let point = CrashPoint { after, total, last };
+        let ran = backend.log();
+        let prefix = usize::try_from(after).unwrap_or(usize::MAX).min(ran.len());
+        let ran_writes = writes(&ran[..prefix]);
+        let same = ran_writes.len() <= dry_writes.len()
+            && ran_writes
+                .iter()
+                .zip(&dry_writes)
+                .all(|(x, y)| same_shape(x, y));
+        if !same {
+            return Err(CrashFailure::Nondeterministic { point });
+        }
+        let survivor = backend.into_inner();
+        check(point, &survivor).map_err(|message| CrashFailure::Invariant { point, message })?;
+    }
+    Ok(total)
 }
 
 /// Whether two operations are of the same kind on the same kind of file, whatever the file's ID,

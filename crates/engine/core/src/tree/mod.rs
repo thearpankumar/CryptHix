@@ -20,12 +20,15 @@
 //! width is known, a level falls by exactly one per step, so no loop is possible, and a key
 //! range is handed down so a node shared by two parents cannot repeat keys.
 
-mod edit;
+pub(crate) mod edit;
 mod limits;
 #[cfg(test)]
 mod locality_tests;
 #[cfg(test)]
 mod measure_tests;
+mod new_walk;
+#[cfg(test)]
+mod new_walk_tests;
 pub(crate) mod node;
 mod node_placer;
 mod node_source;

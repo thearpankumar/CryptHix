@@ -65,9 +65,11 @@ fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
     let reads = clean.gets();
     // Part 7d1: the nodes of a commit share packs, so a small commit has one data pack, one meta
     // pack that holds the manifests and the nodes of three trees, and the pack table's own pack.
-    // Exactly 7 reads (measured): pinned, so that a dropped read-back or final-check read
+    // Part 7d2: the final check walks the new nodes of the pack table again (the reader loaded
+    // it whole when it was opened, which part 7e removes), one more read than before.
+    // Exactly 8 reads (measured): pinned, so that a dropped read-back or final-check read
     // fails here instead of passing a lower bound.
-    assert_eq!(reads, 7, "reads of a small commit");
+    assert_eq!(reads, 8, "reads of a small commit");
     for lie in ALL_LIES {
         for n in 0..reads {
             let (outcome, applied, backend) = first_commit_with(&vault, n, lie);
@@ -477,4 +479,88 @@ fn a_damaged_blob_of_the_previous_version_is_not_reused_and_the_new_version_is_r
         survived >= 1,
         "a damaged data pack must not stop a new version that rewrites its chunks"
     );
+}
+
+/// A vault of many files, so every tree has several nodes and a later commit keeps most of them.
+fn big_vault(vault: &TestVault) -> (MemoryBackend, OpenedRoot) {
+    let backend = MemoryBackend::new();
+    let names: Vec<String> = (0..300).map(|n| format!("d{:02}/f{n:04}", n % 7)).collect();
+    let file = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                names
+                    .iter()
+                    .map(|name| put_owned(name, ObjectClass::Ordinary, name.as_bytes().to_vec()))
+                    .collect(),
+            )
+            .expect("commits"),
+    );
+    let root = vault.open_root(&file, &LastAccepted::Nothing);
+    (backend, root)
+}
+
+/// Item 7 of part 7d2: a later commit that edits the trees and keeps their nodes, with every
+/// kind of lie on every read it makes. It fails before the root is put, or it commits a root that
+/// reads right; the old root stays valid and complete either way (every tree node read, every
+/// file read).
+#[test]
+fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
+    let vault = TestVault::new();
+    let (backend, root1) = big_vault(&vault);
+    let second = || {
+        vec![
+            put_owned("d03/new", ObjectClass::Ordinary, noise(3_000, 9)),
+            crypthix_core::write::Change::Remove(vault::path("d00/f0000")),
+        ]
+    };
+    let clean = Tampered::new(MemoryBackend::from_files(backend.files()), None);
+    committed(
+        vault
+            .commit_to(&clean, Base::After(&root1), second())
+            .expect("commits"),
+    );
+    let reads = clean.gets();
+    let old_is_whole = |store: &MemoryBackend| {
+        let reader = VaultReader::open(
+            store,
+            &vault.ring,
+            TreeRoots::from(&root1),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("the old trees open");
+        reader.verify_trees().expect("the old trees read");
+        for n in [0usize, 150, 299] {
+            let name = format!("d{:02}/f{n:04}", n % 7);
+            let read = vault
+                .read_file(store, &root1, &name, ReadMode::Uncached, None)
+                .expect("the old files read");
+            assert_eq!(read, name.as_bytes());
+        }
+    };
+    for lie in ALL_LIES {
+        for n in 0..reads {
+            let liar = Tampered::new(MemoryBackend::from_files(backend.files()), Some((n, lie)));
+            let outcome = vault.commit_to(&liar, Base::After(&root1), second());
+            assert!(liar.applied(), "{lie:?} at read {n}");
+            match outcome {
+                Err(_) => assert_eq!(
+                    roots_in(liar.inner()),
+                    1 + usize::from(n + 1 == reads),
+                    "{lie:?} at {n}: a root was put"
+                ),
+                Ok(CommitOutcome::Committed(file)) => {
+                    let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
+                    let read = vault
+                        .read_file(liar.inner(), &root2, "d03/new", ReadMode::Uncached, None)
+                        .expect("a committed root reads");
+                    assert_eq!(read, noise(3_000, 9), "{lie:?} at {n}");
+                }
+                Ok(other) => panic!("{lie:?} at {n}: {other:?}"),
+            }
+            old_is_whole(liar.inner());
+        }
+    }
 }

@@ -7,7 +7,8 @@ mod vault;
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::error::WriteError;
 use crypthix_core::index::EntryKind;
-use crypthix_core::root::LastAccepted;
+use crypthix_core::read::{TreeRoots, VaultReader};
+use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::table::BlobRef;
 use crypthix_core::tree::TreeRoot;
 use crypthix_core::write::{Base, Change, CommitOutcome, WriterLimits};
@@ -1096,4 +1097,91 @@ mod modes {
             assert_eq!(liar.uncached_reads_of_first_put(), 2);
         }
     }
+}
+
+/// The counts and roots of a root's trees.
+fn shape_of(
+    vault: &TestVault,
+    backend: &MemoryBackend,
+    root: &OpenedRoot,
+) -> (crypthix_core::read::TreeCounts, usize) {
+    let reader = VaultReader::open(
+        backend,
+        &vault.ring,
+        TreeRoots::from(root),
+        ReadMode::Uncached,
+        None,
+    )
+    .expect("opens");
+    (
+        reader.verify_trees().expect("reads"),
+        vault.pack_records(backend, root).len(),
+    )
+}
+
+/// Item 4 of part 7d2: nothing is removed from the location tree or the pack table by a commit
+/// (see the backlog text for why and for what the local storage item must do), so what is
+/// pinned is how fast they grow. A commit that changes nothing adds nothing: the four roots stay
+/// and no pack is stored. A commit of one small file adds the entries of the blobs it stored and
+/// the records of its own packs, a number that does not depend on the vault.
+#[test]
+fn growth_of_the_location_tree_and_the_pack_table_is_bounded_by_what_a_commit_stores() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let names: Vec<String> = (0..200).map(|n| format!("d{:02}/f{n:03}", n % 5)).collect();
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                names
+                    .iter()
+                    .map(|n| put(n, ObjectClass::Ordinary, n.as_bytes()))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("commits"),
+    );
+    let mut root = vault.open_root(&first, &LastAccepted::Nothing);
+    let (mut counts, mut packs) = shape_of(&vault, &backend, &root);
+    // Commits that change nothing.
+    for _ in 0..5 {
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::After(&root), vec![])
+                .expect("commits"),
+        );
+        let next = vault.open_root(&file, &LastAccepted::Nothing);
+        assert_eq!(next.index(), root.index());
+        assert_eq!(next.key_table(), root.key_table());
+        assert_eq!(next.location(), root.location());
+        assert_eq!(next.pack_table(), root.pack_table());
+        root = next;
+    }
+    assert_eq!(shape_of(&vault, &backend, &root), (counts, packs));
+    // Commits that change one small file each.
+    let mut worst_entries = 0;
+    let mut worst_packs = 0;
+    for round in 0u8..12 {
+        let file = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::After(&root),
+                    vec![put("d00/f000", ObjectClass::Ordinary, &[round; 40])],
+                )
+                .expect("commits"),
+        );
+        root = vault.open_root(&file, &LastAccepted::Nothing);
+        let (now, now_packs) = shape_of(&vault, &backend, &root);
+        worst_entries = worst_entries.max(now.location - counts.location);
+        worst_packs = worst_packs.max(now_packs - packs);
+        // The index and the key table do not grow: a version replaces the entry.
+        assert_eq!(now.index, counts.index);
+        assert_eq!(now.key_table, counts.key_table);
+        (counts, packs) = (now, now_packs);
+    }
+    // A manifest, its index and key-table nodes (one per level), the chunk, and nothing else;
+    // two packs: the shared meta pack with the data's, and the pack table's own.
+    assert!(worst_entries <= 8, "{worst_entries} entries in a commit");
+    assert!(worst_packs <= 3, "{worst_packs} packs in a commit");
 }

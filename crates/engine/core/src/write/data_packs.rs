@@ -285,6 +285,7 @@ mod tests {
         let mut out = Outputs {
             records: Vec::new(),
             locations: std::collections::BTreeMap::new(),
+            nodes: std::collections::HashSet::new(),
             next_seq: 1,
         };
         let mut packs = DataPacks::new(WriterLimits::DEFAULT);
@@ -371,6 +372,7 @@ mod tests {
         let mut out = Outputs {
             records: Vec::new(),
             locations: std::collections::BTreeMap::new(),
+            nodes: std::collections::HashSet::new(),
             next_seq: 1,
         };
         let mut packs = DataPacks::new(WriterLimits::DEFAULT);
@@ -430,6 +432,7 @@ mod tests {
         let mut out = Outputs {
             records: Vec::new(),
             locations: std::collections::BTreeMap::new(),
+            nodes: std::collections::HashSet::new(),
             next_seq: 1,
         };
         let mut packs = DataPacks::new(limits);

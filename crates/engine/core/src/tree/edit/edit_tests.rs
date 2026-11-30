@@ -481,3 +481,85 @@ fn clustered_edits_equal_a_build_from_nothing() {
         clustered::<Item>(forced_often, 1000 + seed);
     }
 }
+
+mod properties {
+    //! Any sequence of edits, in any key order, equals a sorted map and a build from nothing.
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// The cases of a run: `PROPTEST_CASES` as for every property test, and `default` without it,
+    /// since one case builds and checks trees node by node in debug code.
+    fn cases(default: u32) -> u32 {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// A key: the front, anywhere, or past the end of the first tree, so inserts at the edges,
+    /// ranges and removals of everything are drawn.
+    fn key() -> impl Strategy<Value = u32> {
+        prop_oneof![0u32..12, 0u32..320, 280u32..360]
+    }
+
+    /// One batch: runs of keys (mostly one) with one change each.
+    fn batch() -> impl Strategy<Value = BTreeMap<u32, Option<u8>>> {
+        prop::collection::vec(
+            (
+                key(),
+                prop_oneof![8 => 1u32..2, 2 => 2u32..40],
+                prop::option::of(0u8..250),
+            ),
+            1..8,
+        )
+        .prop_map(|runs| {
+            let mut changes = BTreeMap::new();
+            for (from, len, change) in runs {
+                for key in from..from + len {
+                    changes.insert(key, change);
+                }
+            }
+            changes
+        })
+    }
+
+    fn go<E: Entry>(
+        limits: NodeLimits,
+        split: &'static SplitKey,
+        start: u32,
+        batches: &[BTreeMap<u32, Option<u8>>],
+    ) {
+        let mut fixture: Fixture<E> = Fixture::new(limits, split, (0..start).map(|k| k * 2));
+        for (n, changes) in batches.iter().enumerate() {
+            fixture.apply(changes, &format!("batch {n}"));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases(24)))]
+
+        #[test]
+        fn edits_equal_a_sorted_map_and_a_build_from_nothing(
+            pick in 0usize..7,
+            start in 0u32..160,
+            batches in prop::collection::vec(batch(), 1..10),
+        ) {
+            match pick {
+                0 => go::<Item>(SMALL, split(), start, &batches),
+                1 => go::<Item>(NodeLimits::sized(5, 1 << 21), split(), start, &batches),
+                2 => go::<Item>(
+                    NodeLimits { fanout: 4, max_bytes: 1 << 21, min_items: 2, target_shift: 2 },
+                    split(), start, &batches),
+                3 => go::<Item>(SMALL, forced(Force::Always), start, &batches),
+                4 => go::<Item>(SMALL, forced(Force::Never), start, &batches),
+                // Entries of 25 to 120 bytes in nodes of 300: size cuts between natural ones.
+                5 => go::<Fat>(
+                    NodeLimits { fanout: 40, max_bytes: 300, min_items: 3, target_shift: 3 },
+                    split(), start, &batches),
+                _ => go::<Fat>(NodeLimits::sized(40, 300), forced(Force::Never), start, &batches),
+            }
+        }
+    }
+}

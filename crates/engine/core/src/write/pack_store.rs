@@ -7,7 +7,7 @@ use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::random;
 use crypthix_types::backend::{Backend, PutMode, ReadMode};
-use crypthix_types::id::{Epoch, PackId};
+use crypthix_types::id::{BlobId, Epoch, PackId};
 use crypthix_types::store_key::StoreKey;
 
 use crate::error::WriteError;
@@ -20,6 +20,8 @@ use crate::table::{BackendShards, EpochKeyring, LocationEntry, PackCache, PackRe
 pub(crate) struct Outputs {
     pub(crate) records: Vec<PackRecord>,
     pub(crate) locations: BTreeMap<Vec<u8>, Option<LocationEntry>>,
+    /// The tree nodes this commit stored, by kind code and blob ID: what its final check reads.
+    pub(crate) nodes: std::collections::HashSet<(u8, BlobId)>,
     pub(crate) next_seq: u64,
 }
 

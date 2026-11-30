@@ -4,6 +4,7 @@
 //! paths to the root. The result is exactly the tree of a build from nothing of the same content
 //! under the same key: the same cuts at every level. One implementation serves all five trees.
 
+mod base_nodes;
 #[cfg(test)]
 mod cost_tests;
 #[cfg(test)]
@@ -12,6 +13,7 @@ mod edit_tree;
 mod level_edit;
 mod old_levels;
 
+pub(crate) use base_nodes::BaseNodes;
 pub(crate) use edit_tree::{EditOutcome, edit_tree};
 
 use std::collections::BTreeMap;

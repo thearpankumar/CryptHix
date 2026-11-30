@@ -1,0 +1,363 @@
+//! The final check of a commit: what it wrote and what it links to, without reading the vault
+//! (FS-88, M-45, T-91; part 7d2).
+
+use std::collections::{BTreeMap, HashSet};
+
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{BlobId, Epoch};
+
+use crate::blob::MetaKind;
+use crate::error::ReadError;
+use crate::index::IndexEntry;
+use crate::read::VaultReader;
+use crate::table::{IndirectSource, KeyEntry, LocatedSource, LocationEntry, PackRecord};
+use crate::tree::TreeReader;
+use crate::tree::edit::BaseNodes;
+
+/// What a commit stored, as it counted it while writing.
+pub(crate) struct Written<'w> {
+    /// The tree nodes: kind code and blob ID.
+    pub(crate) nodes: &'w HashSet<(u8, BlobId)>,
+    /// Every new or changed location entry (`None`: removed).
+    pub(crate) locations: &'w BTreeMap<Vec<u8>, Option<LocationEntry>>,
+    /// Every new pack record.
+    pub(crate) records: &'w [PackRecord],
+    /// The active epoch: the only one a kept node may name.
+    pub(crate) active: Epoch,
+}
+
+impl Written<'_> {
+    fn of(&self, kind: MetaKind) -> HashSet<BlobId> {
+        self.nodes
+            .iter()
+            .filter(|(code, _)| *code == kind.code())
+            .map(|(_, id)| *id)
+            .collect()
+    }
+}
+
+fn all_reached(new: &HashSet<BlobId>, reached: &HashSet<BlobId>) -> Result<(), ReadError> {
+    // A node written that no path from the new root reaches is wrong: the walk and the store
+    // must agree (FS-88).
+    if new == reached {
+        Ok(())
+    } else {
+        Err(FormatError::Merkle.into())
+    }
+}
+
+impl VaultReader<'_> {
+    /// Checks everything `written` says this commit stored, against the trees of `self` (the new
+    /// roots) and the verified `base` reader, reading only what is new: every new node of the
+    /// four trees through the real read code, every link from a new node to a kept node against
+    /// the base tree (reference, level, first key, count, upper bound, epoch, and for the
+    /// location tree the pack record against the new pack table), that every new location entry
+    /// and pack record is found by a lookup, and that every removed entry is gone.
+    ///
+    /// # Errors
+    ///
+    /// The first failed check.
+    pub(crate) fn verify_new(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        self.verify_new_index(base, written)?;
+        self.verify_new_key_table(base, written)?;
+        self.verify_new_locations(base, written)?;
+        self.verify_new_pack_table(base, written)?;
+        self.verify_new_entries(written)
+    }
+
+    fn verify_new_index(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let new = written.of(MetaKind::Index);
+        let mut new_locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::Index,
+            &mut new_locations,
+            &self.table,
+        );
+        let mut tree =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
+        let unchanged = base.is_some_and(|base| base.roots.index == self.roots.index);
+        let reached = match base {
+            Some(base) => {
+                let mut base_locations = base.location_tree()?;
+                let base_source = IndirectSource::new(
+                    base.packs(),
+                    MetaKind::Index,
+                    &mut base_locations,
+                    &base.table,
+                );
+                let mut base_tree = TreeReader::<IndexEntry, _, _>::new(
+                    base.roots.index.into(),
+                    base.ring,
+                    base_source,
+                )?;
+                let mut finder = BaseNodes::new(&mut base_tree);
+                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
+                    finder.says(level, child)
+                })?
+            }
+            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+        };
+        all_reached(&new, &reached)
+    }
+
+    fn verify_new_key_table(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let new = written.of(MetaKind::KeyTable);
+        let mut new_locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::KeyTable,
+            &mut new_locations,
+            &self.table,
+        );
+        let mut tree =
+            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
+        let unchanged = base.is_some_and(|base| base.roots.key_table == self.roots.key_table);
+        let reached = match base {
+            Some(base) => {
+                let mut base_locations = base.location_tree()?;
+                let base_source = IndirectSource::new(
+                    base.packs(),
+                    MetaKind::KeyTable,
+                    &mut base_locations,
+                    &base.table,
+                );
+                let mut base_tree = TreeReader::<KeyEntry, _, _>::new(
+                    base.roots.key_table.clone(),
+                    base.ring,
+                    base_source,
+                )?;
+                let mut finder = BaseNodes::new(&mut base_tree);
+                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
+                    finder.says(level, child)
+                })?
+            }
+            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+        };
+        all_reached(&new, &reached)
+    }
+
+    fn verify_new_locations(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let new = written.of(MetaKind::Location);
+        let mut tree = self.location_tree()?;
+        let unchanged = base.is_some_and(|base| base.roots.location == self.roots.location);
+        let reached = match base {
+            Some(base) => {
+                let mut base_tree = base.location_tree()?;
+                let mut finder = BaseNodes::new(&mut base_tree);
+                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
+                    let says = finder.says(level, child)?;
+                    // A full reference to a kept node carries its pack's record, which must be
+                    // the NEW pack table's (FS-58).
+                    if says.is_some()
+                        && self.table.record(&child.reference.record.pack_id)
+                            != Some(&child.reference.record)
+                    {
+                        return Err(FormatError::Binding.into());
+                    }
+                    Ok(says)
+                })?
+            }
+            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+        };
+        all_reached(&new, &reached)
+    }
+
+    fn verify_new_pack_table(
+        &self,
+        base: Option<&VaultReader<'_>>,
+        written: &Written<'_>,
+    ) -> Result<(), ReadError> {
+        let new = written.of(MetaKind::PackTable);
+        let source = LocatedSource::new(self.packs(), MetaKind::PackTable, None);
+        let mut tree =
+            TreeReader::<PackRecord, _, _>::new(self.roots.pack_table.clone(), self.ring, source)?;
+        let unchanged = base.is_some_and(|base| base.roots.pack_table == self.roots.pack_table);
+        let reached = match base {
+            Some(base) => {
+                let base_source = LocatedSource::new(base.packs(), MetaKind::PackTable, None);
+                let mut base_tree = TreeReader::<PackRecord, _, _>::new(
+                    base.roots.pack_table.clone(),
+                    base.ring,
+                    base_source,
+                )?;
+                let mut finder = BaseNodes::new(&mut base_tree);
+                tree.walk_new(&new, written.active, unchanged, &mut |level, child| {
+                    finder.says(level, child)
+                })?
+            }
+            None => tree.walk_new(&new, written.active, false, &mut |_, _| Ok(None))?,
+        };
+        all_reached(&new, &reached)
+    }
+
+    /// Every new location entry is found in the new location tree and names the pack it was
+    /// written for, every removed one is gone, and the pack table holds every new record.
+    pub(crate) fn verify_new_entries(&self, written: &Written<'_>) -> Result<(), ReadError> {
+        let mut tree = self.location_tree()?;
+        for (key, wanted) in written.locations {
+            if tree.get(key)?.as_ref() != wanted.as_ref() {
+                return Err(FormatError::Binding.into());
+            }
+        }
+        for record in written.records {
+            if self.table.record(&record.pack_id) != Some(record) {
+                return Err(FormatError::Binding.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use crypthix_testkit::MemoryBackend;
+    use crypthix_types::format_error::FormatError;
+    use crypthix_types::id::PackId;
+
+    use super::Written;
+    use crate::blob::ObjectClass;
+    use crate::error::ReadError;
+    use crate::read::{TreeRoots, VaultReader};
+    use crate::root::LastAccepted;
+    use crate::table::{LocationEntry, PackRecord};
+    use crate::test_vault::{TestVault, committed, noise, put};
+    use crate::write::Base;
+    use crypthix_types::backend::ReadMode;
+
+    /// A vault of one commit, its reader, and the location entries and records it wrote.
+    fn check(
+        change: impl FnOnce(&mut BTreeMap<Vec<u8>, Option<LocationEntry>>, &mut Vec<PackRecord>),
+    ) -> Result<(), ReadError> {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![put("a", ObjectClass::Ordinary, &noise(3000, 1))],
+                )
+                .expect("commits"),
+        );
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let mut locations = BTreeMap::new();
+        for entry in reader.location_tree().expect("opens").iter() {
+            let entry = entry.expect("reads");
+            locations.insert(entry.loc_key.as_bytes().to_vec(), Some(entry));
+        }
+        let mut records: Vec<PackRecord> = reader.pack_table().iter().cloned().collect();
+        change(&mut locations, &mut records);
+        let nodes = HashSet::new();
+        reader.verify_new_entries(&Written {
+            nodes: &nodes,
+            locations: &locations,
+            records: &records,
+            active: vault.epoch,
+        })
+    }
+
+    #[test]
+    fn a_new_node_that_no_path_reaches_is_an_error() {
+        let id = |n: u8| crypthix_types::id::BlobId::try_from_bytes([n; 32]).expect("non-zero");
+        let written = HashSet::from([id(1), id(2)]);
+        assert_eq!(super::all_reached(&written, &written.clone()), Ok(()));
+        assert_eq!(
+            super::all_reached(&written, &HashSet::from([id(1)])),
+            Err(ReadError::Format(FormatError::Merkle))
+        );
+    }
+
+    #[test]
+    fn every_new_location_entry_and_pack_record_is_found_as_written() {
+        assert!(check(|_, _| {}).is_ok());
+    }
+
+    #[test]
+    fn a_location_entry_that_names_another_pack_or_is_missing_or_not_removed_is_refused() {
+        let binding = Err(ReadError::Format(FormatError::Binding));
+        // Another pack.
+        let other = PackId::try_from_bytes([0x77; 16]).expect("non-zero");
+        assert_eq!(
+            check(|locations, _| {
+                let entry = locations
+                    .values_mut()
+                    .next()
+                    .expect("one")
+                    .as_mut()
+                    .expect("some");
+                entry.pack_id = other;
+            }),
+            binding
+        );
+        // An entry the tree does not hold (a lost write).
+        assert_eq!(
+            check(|locations, _| {
+                let mut entry = locations
+                    .values()
+                    .next()
+                    .expect("one")
+                    .clone()
+                    .expect("some");
+                entry.loc_key = crate::pack::LocKey::meta(
+                    0x03,
+                    &crypthix_types::id::BlobId::try_from_bytes([0x66; 32]).expect("non-zero"),
+                )
+                .expect("key");
+                locations.insert(entry.loc_key.as_bytes().to_vec(), Some(entry));
+            }),
+            binding
+        );
+        // An entry that was to be removed and is still there.
+        assert_eq!(
+            check(|locations, _| {
+                let key = locations.keys().next().expect("one").clone();
+                locations.insert(key, None);
+            }),
+            binding
+        );
+    }
+
+    #[test]
+    fn a_pack_record_that_is_missing_or_differs_from_the_table_is_refused() {
+        let binding = Err(ReadError::Format(FormatError::Binding));
+        assert_eq!(
+            check(|_, records| {
+                records[0].pack_hash = crate::test_vault::hash(0xee);
+            }),
+            binding
+        );
+        assert_eq!(
+            check(|_, records| {
+                records[0].pack_id = PackId::try_from_bytes([0x55; 16]).expect("non-zero");
+            }),
+            binding
+        );
+    }
+}

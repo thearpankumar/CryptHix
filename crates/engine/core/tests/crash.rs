@@ -11,7 +11,7 @@ use crypthix_core::error::WriteError;
 use crypthix_core::read::{TreeRoots, VaultReader};
 use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::write::{Base, Change, CommitOutcome};
-use crypthix_testkit::{MemoryBackend, for_each_crash_point_shaped};
+use crypthix_testkit::{MemoryBackend, for_each_crash_point_reads_vary};
 use crypthix_types::backend::{Backend, BackendError, ReadMode};
 use vault::{TestVault, committed, noise, put_owned};
 
@@ -24,6 +24,9 @@ struct Scenario {
     after: Files,
     changes: fn() -> Vec<Change<'static>>,
     first: Option<fn() -> Vec<Change<'static>>>,
+    /// A commit on top of the first one, before the one that is crashed: the crashed commit
+    /// then edits trees that an earlier edit wrote, and keeps nodes of both.
+    later: Option<fn() -> Vec<Change<'static>>>,
 }
 
 fn content(seed: u64, len: usize) -> Vec<u8> {
@@ -98,14 +101,25 @@ fn crash_every_step(scenario: &Scenario) -> u64 {
                 .commit_to(&base_backend, Base::Empty, first())
                 .expect("the first commit"),
         );
-        vault.open_root(&file, &LastAccepted::Nothing)
+        let first_root = vault.open_root(&file, &LastAccepted::Nothing);
+        match scenario.later {
+            Some(later) => {
+                let file = committed(
+                    vault
+                        .commit_to(&base_backend, Base::After(&first_root), later())
+                        .expect("the later commit"),
+                );
+                vault.open_root(&file, &LastAccepted::Nothing)
+            }
+            None => first_root,
+        }
     });
     let setup = || MemoryBackend::from_files(base_backend.files());
     let workload = |backend: &dyn Backend| {
         let base = base_root.as_ref().map_or(Base::Empty, Base::After);
         run(&|b| vault.commit_to(b, base, (scenario.changes)()), backend)
     };
-    let total = for_each_crash_point_shaped(setup, workload, |point, survivor| {
+    let total = for_each_crash_point_reads_vary(setup, workload, |point, survivor| {
         let state = if vault.current(survivor).is_some_and(|root| {
             base_root
                 .as_ref()
@@ -162,6 +176,7 @@ fn the_first_commit_crashed_at_every_step_leaves_nothing_or_all() {
             ])
         },
         first: None,
+        later: None,
     };
     crash_every_step(&scenario);
 }
@@ -195,6 +210,7 @@ fn a_commit_that_changes_a_vault_crashed_at_every_step() {
             ])
         },
         first: Some(first_files),
+        later: None,
     };
     crash_every_step(&scenario);
 }
@@ -214,6 +230,7 @@ fn a_commit_that_reuses_chunks_crashed_at_every_step() {
             changes_of(&[("big.bin", ObjectClass::Ordinary, changed)])
         },
         first: Some(first_files),
+        later: None,
     };
     crash_every_step(&scenario);
 }
@@ -227,6 +244,7 @@ fn a_removal_crashed_at_every_step() {
         after,
         changes: || vec![Change::Remove(vault::path("keep.txt"))],
         first: Some(first_files),
+        later: None,
     };
     crash_every_step(&scenario);
 }
@@ -264,6 +282,48 @@ fn a_commit_whose_pack_holds_many_nodes_of_one_tree_crashed_at_every_step() {
             ]
         },
         first: Some(many_files),
+        later: None,
+    };
+    crash_every_step(&scenario);
+}
+
+/// A third commit: the second added a file and removed one, the third edits those trees again,
+/// keeping nodes the second wrote and nodes of the first, and reuses chunks of a file the second
+/// changed. A crash after any operation leaves the second root whole.
+#[test]
+fn a_later_commit_that_edits_and_keeps_nodes_crashed_at_every_step() {
+    fn later() -> Vec<Change<'static>> {
+        vec![
+            put_owned("d03/new", ObjectClass::Ordinary, content(40, 300_000)),
+            Change::Remove(vault::path("d00/f0000")),
+        ]
+    }
+    let mut before: Files = many_names()
+        .into_iter()
+        .map(|name| (name.clone(), name.into_bytes()))
+        .collect();
+    before.insert("d03/new".to_owned(), content(40, 300_000));
+    before.remove("d00/f0000");
+    let mut changed = content(40, 300_000);
+    changed[150_000] ^= 0xff;
+    let mut after = before.clone();
+    after.insert("d03/new".to_owned(), changed);
+    after.insert("d05/added".to_owned(), b"added".to_vec());
+    after.remove("d01/f0001");
+    let scenario = Scenario {
+        before,
+        after,
+        changes: || {
+            let mut changed = content(40, 300_000);
+            changed[150_000] ^= 0xff;
+            vec![
+                put_owned("d03/new", ObjectClass::Ordinary, changed),
+                put_owned("d05/added", ObjectClass::Ordinary, b"added".to_vec()),
+                Change::Remove(vault::path("d01/f0001")),
+            ]
+        },
+        first: Some(many_files),
+        later: Some(later),
     };
     crash_every_step(&scenario);
 }

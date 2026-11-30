@@ -109,6 +109,11 @@ impl Store {
         self.put(seal_meta_blob(&node_key(), cbor).expect("seals"))
     }
 
+    /// The IDs of the blobs stored.
+    pub(crate) fn ids(&self) -> std::collections::HashSet<BlobId> {
+        self.blobs.borrow().keys().copied().collect()
+    }
+
     /// The number of blobs stored.
     pub(crate) fn len(&self) -> usize {
         self.blobs.borrow().len()

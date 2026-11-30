@@ -274,6 +274,7 @@ mod tests {
         Outputs {
             records: Vec::new(),
             locations: BTreeMap::new(),
+            nodes: std::collections::HashSet::new(),
             next_seq: 1,
         }
     }
@@ -922,6 +923,18 @@ mod tests {
         fanout: usize,
         class: u8,
     ) -> Built {
+        change_locations(built, changes, fanout, class, false)
+    }
+
+    /// As [`rebuild_locations`], or with `edit` by an edit, which keeps the nodes of the base
+    /// tree that the changes do not touch (part 7d2).
+    fn change_locations(
+        built: Built,
+        changes: BTreeMap<Vec<u8>, Option<LocationEntry>>,
+        fanout: usize,
+        class: u8,
+        edit: bool,
+    ) -> Built {
         let store = PackStore {
             backend: &built.backend,
             ring: &built.ring,
@@ -958,9 +971,20 @@ mod tests {
             key,
             epoch(2),
         );
-        let root =
+        let root = if edit {
+            crate::tree::edit::edit_with(
+                &mut old,
+                changes,
+                placer,
+                key.split_key(),
+                limits,
+                epoch(2),
+            )
+            .expect("edits")
+        } else {
             crate::tree::rebuild_with_limits(&mut old, changes, placer, key.split_key(), limits)
-                .expect("rebuilds");
+                .expect("rebuilds")
+        };
         let mut records = built.records.clone();
         records.extend(out.records.iter().cloned());
         Built {
@@ -1025,6 +1049,54 @@ mod tests {
             // The same content gives a tree of the same shape whatever its history.
             let fresh = build_locations(&expected, fanout, 18);
             prop_assert_eq!((rebuilt.root.level, rebuilt.root.count), (fresh.root.level, fresh.root.count));
+        }
+
+        /// Edits one after another over small packs and nodes: kept children are written short
+        /// or full as the new parent's pack says, and every tree reads as the model and has the
+        /// shape of a build from nothing.
+        #[test]
+        fn a_location_tree_edited_again_and_again_reads_as_the_model_and_as_a_fresh_build(
+            count in 1u32..400,
+            fanout in 2usize..9,
+            rounds in proptest::collection::vec(
+                (proptest::collection::vec(0u32..1_500, 0..40),
+                 proptest::collection::vec(0usize..400, 0..40)),
+                1..5,
+            ),
+        ) {
+            let mut model: BTreeMap<Vec<u8>, LocationEntry> = (0..count)
+                .map(|n| location_entry(n * 3))
+                .map(|e| (e.key().into_owned(), e))
+                .collect();
+            let first: Vec<LocationEntry> = model.values().cloned().collect();
+            let mut built = build_locations(&first, fanout, 18);
+            for (adds, removes) in rounds {
+                let mut changes: BTreeMap<Vec<u8>, Option<LocationEntry>> = BTreeMap::new();
+                for n in adds {
+                    let entry = location_entry(n);
+                    changes.insert(entry.key().into_owned(), Some(entry));
+                }
+                let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+                for at in removes {
+                    if let Some(key) = keys.get(at % keys.len().max(1)) {
+                        changes.insert(key.clone(), None);
+                    }
+                }
+                for (key, change) in &changes {
+                    match change {
+                        Some(entry) => { model.insert(key.clone(), entry.clone()); }
+                        None => { model.remove(key); }
+                    }
+                }
+                built = change_locations(built, changes, fanout, 18, true);
+                let expected: Vec<LocationEntry> = model.values().cloned().collect();
+                prop_assert_eq!(read_locations(&built, fanout), expected.clone());
+                let fresh = build_locations(&expected, fanout, 18);
+                prop_assert_eq!(
+                    (built.root.level, built.root.count),
+                    (fresh.root.level, fresh.root.count)
+                );
+            }
         }
 
         #[test]

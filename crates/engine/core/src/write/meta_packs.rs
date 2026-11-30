@@ -162,6 +162,9 @@ impl<'w> MetaPacks<'w> {
         if self.deferred {
             self.held_total += len;
         }
+        if let Expect::Node { kind, .. } | Expect::Located { kind, .. } = &blob.expect {
+            out.nodes.insert((kind.code(), blob.blob_id));
+        }
         let group = self.groups.back_mut().ok_or(WriteError::Sequence)?;
         let slot = Slot {
             pack_id: group.pack_id,
@@ -420,6 +423,7 @@ mod tests {
         let mut out = Outputs {
             records: Vec::new(),
             locations: BTreeMap::new(),
+            nodes: std::collections::HashSet::new(),
             next_seq: 1,
         };
         let mut packs = packs(&ring, 18);
@@ -448,6 +452,7 @@ mod tests {
         let mut out = Outputs {
             records: Vec::new(),
             locations: BTreeMap::new(),
+            nodes: std::collections::HashSet::new(),
             next_seq: 1,
         };
         let mut packs = packs(&ring, 18);
@@ -488,6 +493,7 @@ mod tests {
             let mut out = Outputs {
                 records: Vec::new(),
                 locations: BTreeMap::new(),
+                nodes: std::collections::HashSet::new(),
                 next_seq: 1,
             };
             let mut packs = packs(&ring, 18);
