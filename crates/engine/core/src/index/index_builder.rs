@@ -1,13 +1,13 @@
 //! Building an index and building a changed one.
 
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::Epoch;
+
 use crate::blob::{MetaKey, SealedMeta, SplitKey};
 use crate::error::WriteError;
-use crypthix_types::format_error::FormatError;
 
 use crate::index::writer_rules::{BuildCheck, check_changes};
 use crate::index::{IndexChanges, IndexEntry, IndexRoot};
-use crypthix_types::id::Epoch;
-
 use crate::table::BlobRef;
 use crate::tree::{NodeSource, RebuildError, TreeReader, edit, rebuild, write_sealed_tree};
 

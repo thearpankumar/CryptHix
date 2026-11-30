@@ -67,7 +67,7 @@ where
     if changes.is_empty() {
         return Ok(EditOutcome::Unchanged);
     }
-    let root = old_root(old);
+    let root = old.root().clone();
     let mut levels = OldLevels::new(old, root.clone());
     let mut editor = LevelEditor::new(&mut levels, placer, split, limits, active);
     let mut changes: Changes<E, R, P::Handle> = changes
@@ -106,10 +106,4 @@ where
         changes = out.next;
         level += 1;
     }
-}
-
-fn old_root<E: TreeEntry, R: TreeRef, S: NodeSource<R>>(
-    reader: &TreeReader<'_, E, R, S>,
-) -> TreeRoot<R> {
-    reader.root().clone()
 }
