@@ -133,3 +133,46 @@ where
         Ok(handle)
     }
 }
+
+/// A placer lent for one attempt, so an edit that fails can be followed by a rebuild through the
+/// same placer.
+pub(crate) struct Lent<'a, P>(pub(crate) &'a mut P);
+
+impl<P: NodePlacer> sealed::Sealed for Lent<'_, P> {}
+
+impl<P: NodePlacer> NodePlacer for Lent<'_, P> {
+    type Ref = P::Ref;
+    type Handle = P::Handle;
+
+    fn cut_len(&self, handle: &Self::Handle) -> Result<usize, FormatError> {
+        self.0.cut_len(handle)
+    }
+
+    fn kept(&self, reference: &Self::Ref) -> Self::Handle {
+        self.0.kept(reference)
+    }
+
+    fn place_leaf(&mut self, cbor: &[u8]) -> Result<Self::Handle, WriteError> {
+        self.0.place_leaf(cbor)
+    }
+
+    fn encode_inner(
+        &mut self,
+        level: u8,
+        children: &[Child<Self::Handle>],
+    ) -> Result<Vec<u8>, WriteError> {
+        self.0.encode_inner(level, children)
+    }
+
+    fn parent_stub(&self) -> Option<Self::Ref> {
+        self.0.parent_stub()
+    }
+
+    fn place_inner(&mut self, level: u8, cbor: &[u8]) -> Result<Self::Handle, WriteError> {
+        self.0.place_inner(level, cbor)
+    }
+
+    fn finish_root(&mut self, handle: Self::Handle) -> Result<Self::Ref, WriteError> {
+        self.0.finish_root(handle)
+    }
+}

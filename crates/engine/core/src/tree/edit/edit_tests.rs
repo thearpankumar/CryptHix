@@ -375,6 +375,71 @@ fn a_node_of_another_epoch_is_never_kept_and_its_tree_is_rebuilt_whole() {
     );
 }
 
+/// A tree whose root and inner nodes name epoch 3 but whose leaves still name epoch 2 (a re-seal
+/// that stopped half way, FS-90): a commit edits it whatever its nodes name, by rebuilding it
+/// whole, and never fails with a format error (quality-1, security-2).
+#[test]
+fn a_tree_that_is_part_way_through_a_re_seal_is_rebuilt_and_not_refused() {
+    let mut both = ring();
+    both.insert(
+        crate::table::EpochKeys::derive(
+            &crate::table::epoch_keys_tests::kek(5),
+            crate::table::epoch_keys_tests::vault(),
+            crate::table::test_support::epoch(3),
+        )
+        .expect("derives"),
+    )
+    .expect("inserts");
+    let key3 = crate::blob::MetaKey::derive(
+        &crate::table::epoch_keys_tests::kek(5),
+        crate::blob::MetaContext::new(
+            crate::table::epoch_keys_tests::vault(),
+            crate::blob::MetaKind::KeyTable,
+            crate::table::test_support::epoch(3),
+        ),
+    )
+    .expect("derives");
+    let store = Store::default();
+    let model: BTreeMap<u32, Item> = (0..400).map(|k| (k * 2, item(k * 2))).collect();
+    let mut writer = TreeWriter::with_limits(
+        |level: u8, cbor: &[u8]| -> Result<BlobRef, WriteError> {
+            if level == 0 {
+                Ok(store.put(seal_meta_blob(&node_key(), cbor)?))
+            } else {
+                Ok(store.put_in(seal_meta_blob(&key3, cbor)?, 3))
+            }
+        },
+        split(),
+        SMALL,
+    );
+    for entry in model.values() {
+        writer.push(*entry).expect("pushes");
+    }
+    let root = writer.finish().expect("finishes");
+    assert!(root.level >= 2, "inner nodes of epoch 3 below the root");
+    let mut reader =
+        TreeReader::<Item, BlobRef, _>::with_limits(root, &both, store.source(), SMALL)
+            .expect("opens");
+    let changes = BTreeMap::from([(7u32.to_be_bytes().to_vec(), Some(item(7)))]);
+    let edited = super::edit_with(
+        &mut reader,
+        changes,
+        placer(&store),
+        split(),
+        SMALL,
+        crate::table::test_support::epoch(3),
+    )
+    .expect("edits by rebuilding");
+    let mut model = model;
+    model.insert(7, item(7));
+    let fresh_store = Store::default();
+    let fresh = build(&fresh_store, SMALL, split(), &model);
+    assert_eq!(
+        shape::<Item>(&store, &edited, SMALL),
+        shape::<Item>(&fresh_store, &fresh, SMALL)
+    );
+}
+
 /// Changes in clusters, close enough that one run of the cut rule meets another, in trees whose
 /// natural cuts are far apart (at least 8 items) so a run ends only where the rule says.
 fn clustered<E: Entry>(limits: NodeLimits, seed: u64) {

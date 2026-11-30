@@ -47,6 +47,11 @@ impl From<RebuildError> for WriteError {
     }
 }
 
+/// Whether a candidate tree names no candidate.
+fn no_candidates(candidates: Option<&TreeRoot<BlobRef>>) -> bool {
+    candidates.is_none_or(|tree| tree.count == 0)
+}
+
 /// What a commit may keep of the base root's trees: nodes that name the active epoch, unless the
 /// root names garbage-collection candidates (FS-91).
 fn reuse_of(ctx: &Ctx<'_>, epoch: Epoch) -> Reuse {
@@ -289,13 +294,14 @@ impl<'a> Writer<'a> {
             base: base_reader.as_ref(),
             // FS-91: a blob whose pack is a garbage-collection candidate may only be reused by a
             // commit that first removes the candidate, which this crate does not do yet (the
-            // local storage item adds the sweep). Until then, no chunk is reused from an earlier
-            // version while the root names any candidate.
-            reuse_previous: params
-                .extras
-                .gc_candidates
-                .as_ref()
-                .is_none_or(|candidates| candidates.count == 0),
+            // local storage item adds the sweep). Until then nothing is reused from an earlier
+            // version, and no node is kept, while the verified base root or the root being
+            // written names any candidate. The base root's own candidates decide, not only the
+            // caller's extras, which a caller may build by hand.
+            reuse_previous: no_candidates(match base {
+                Base::After(root) => root.gc_candidates(),
+                Base::Empty => None,
+            }) && no_candidates(params.extras.gc_candidates.as_ref()),
         };
         // 1. chunk, compress, pad, seal, pack; data packs written and read back.
         let mut overlay = Overlay::new(base_reader.as_ref());

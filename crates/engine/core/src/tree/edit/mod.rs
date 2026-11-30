@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use crypthix_types::id::Epoch;
 
 use crate::blob::SplitKey;
+use crate::tree::node_placer::Lent;
 use crate::tree::{
     NodeLimits, NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot,
 };
@@ -33,11 +34,11 @@ use crate::tree::{
 /// epoch's key (FS-90) and for tests.
 ///
 /// `active` is the epoch of the key that writes: nodes of the old tree are kept only if they name
-/// it, and a tree whose root names another epoch is rebuilt whole.
+/// it, and a tree whose root or any node an edit would keep names another epoch is rebuilt whole
+/// (a re-seal part way, FS-90).
 ///
 /// # Errors
 ///
-/// [`RebuildError::OtherEpoch`] if a node below the root names another epoch,
 /// [`RebuildError::Read`] for the first error of an old node it reads, [`RebuildError::Write`]
 /// for an error of `place`, `Schema` if an added entry's key is not the one it is listed under
 /// and `Binding` if `split` is another kind's key.
@@ -54,13 +55,43 @@ where
     S: NodeSource<R>,
     P: NodePlacer<Ref = R>,
 {
+    edit_with(old, changes, place, split, NodeLimits::FORMAT_0, active)
+}
+
+/// [`edit`] with the bounds of a node given, to test deep trees with small nodes.
+pub(crate) fn edit_with<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    changes: BTreeMap<Vec<u8>, Option<E>>,
+    place: P,
+    split: &SplitKey,
+    limits: NodeLimits,
+    active: Epoch,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry + Clone,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: NodePlacer<Ref = R>,
+{
+    let mut place = place;
     // A tree whose root names another epoch was cut under another key: it is rebuilt whole, the
     // first commit after a rotation (FS-90), and every node of it is stored again.
-    if old.root().reference.blob().epoch != Some(active) {
-        return crate::tree::rebuild(old, changes, place, split);
+    if old.root().reference.blob().epoch == Some(active) {
+        match edit_tree(
+            old,
+            changes.clone(),
+            Lent(&mut place),
+            split,
+            limits,
+            active,
+        ) {
+            Ok(EditOutcome::Unchanged) => return Ok(old.root().clone()),
+            Ok(EditOutcome::Changed(root)) => return Ok(root),
+            // A node below the root still names another epoch (a re-seal part way, FS-90): the
+            // nodes the failed attempt stored are unreferenced and the tree is rebuilt whole.
+            Err(RebuildError::OtherEpoch) => {}
+            Err(error) => return Err(error),
+        }
     }
-    match edit_tree(old, changes, place, split, NodeLimits::FORMAT_0, active)? {
-        EditOutcome::Unchanged => Ok(old.root().clone()),
-        EditOutcome::Changed(root) => Ok(root),
-    }
+    crate::tree::rebuild_with_limits(old, changes, place, split, limits)
 }

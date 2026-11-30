@@ -84,7 +84,12 @@ pub(crate) struct Store {
 
 impl Store {
     pub(crate) fn put(&self, sealed: SealedMeta) -> BlobRef {
-        let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(2)));
+        self.put_in(sealed, 2)
+    }
+
+    /// Stores a node whose reference names epoch `named`.
+    pub(crate) fn put_in(&self, sealed: SealedMeta, named: u32) -> BlobRef {
+        let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch(named)));
         self.blobs
             .borrow_mut()
             .insert(*sealed.blob_id(), sealed.into_sealed());

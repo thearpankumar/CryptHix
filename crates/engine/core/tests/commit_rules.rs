@@ -374,6 +374,71 @@ fn no_chunk_is_reused_while_the_root_names_garbage_collection_candidates() {
     );
 }
 
+/// The gate reads the candidates of the verified base root and not only what the caller puts in
+/// `extras`: extras built by hand with no candidates over a base that names some must not turn
+/// reuse on (FS-91, security-1).
+#[test]
+fn the_candidates_of_the_base_root_stop_reuse_whatever_the_extras_say() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let mut content = noise(3 * 1024 * 1024, 4);
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put("f", ObjectClass::Ordinary, &content)],
+            )
+            .expect("commits"),
+    );
+    let root1 = vault.open_root(&first, &LastAccepted::Nothing);
+    let name_candidates = |extras: &mut crypthix_core::write::RootExtras| {
+        let reference = BlobRef::new(
+            BlobId::try_from_bytes([6; 32]).expect("non-zero"),
+            hash(6),
+            Some(crypthix_types::id::Epoch::try_new(2).expect("non-zero")),
+        );
+        extras.gc_candidates = Some(TreeRoot::new(reference, 0, 1));
+    };
+    // A root that names a candidate (the marker of the local storage item made it).
+    let second = committed(
+        vault
+            .commit_with(&backend, Base::After(&root1), vec![], name_candidates)
+            .expect("commits"),
+    );
+    let root2 = vault.open_root(&second, &LastAccepted::Nothing);
+    assert!(root2.gc_candidates().is_some());
+    let seq2 = vault
+        .pack_records(&backend, &root2)
+        .iter()
+        .map(|r| r.pack_seq)
+        .max()
+        .expect("packs");
+    content[10] ^= 1;
+    // The caller's extras drop the candidates: the base still names them.
+    let third = committed(
+        vault
+            .commit_with(
+                &backend,
+                Base::After(&root2),
+                vec![put("f", ObjectClass::Ordinary, &content)],
+                |extras| extras.gc_candidates = None,
+            )
+            .expect("commits"),
+    );
+    let opened = vault.open_root(&third, &LastAccepted::Nothing);
+    let added: u64 = vault
+        .pack_records(&backend, &opened)
+        .iter()
+        .filter(|r| r.pack_kind == crypthix_core::pack::PackKind::Data && r.pack_seq > seq2)
+        .map(|r| 1u64 << r.size_class)
+        .sum();
+    assert!(
+        added >= 2 * 1024 * 1024,
+        "all chunks written again: {added}"
+    );
+}
+
 /// A second device that the first device's reader does not list as a signer.
 fn other_device() -> TestVault {
     let mut other = TestVault::new();
