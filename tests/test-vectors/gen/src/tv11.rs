@@ -1169,7 +1169,7 @@ fn open_tests(seed: &[u8; 32]) -> Vec<TestCase> {
                 .case(comment, flag, expect),
         );
     }
-    // The edges of the meta kinds 0x02 to 0x06 are accepted.
+    // The edges of the meta kinds 0x02 to 0x06 are accepted (and 0x08, below).
     let edge = |lead: u8, n: u8| Entry {
         loc: [&[lead][..], blake3::hash(&[0x30, n]).as_bytes()].concat(),
         offset: u64::from(n) * 100,
@@ -1447,7 +1447,7 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
         (
             "LocKeyShape",
             &["FS-60", "FS-58", "T-39"],
-            "a location key is 49 bytes starting 0x01 in a data pack or 33 bytes starting 0x02 to 0x06 in a meta pack",
+            "a location key is 49 bytes starting 0x01 in a data pack or 33 bytes starting 0x02 to 0x06 or 0x08 in a meta pack",
         ),
         (
             "LocKeyZero",

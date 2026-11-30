@@ -14,7 +14,7 @@ use crate::tree::{NodeSource, TreeEntry, TreeReader};
 
 /// `{-1 loc_key, -2 pack_id}`: which pack holds a blob. The tree is sorted by `loc_key`, which is
 /// `0x01 ‖ object_id ‖ blob_id` (49 bytes) for a data blob and `kind ‖ blob_id` (33 bytes) for a
-/// meta blob of kind 0x02 to 0x06.
+/// meta blob of kind 0x02 to 0x06 or 0x08 (a garbage-collection candidate node, v0.25).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LocationEntry {
     /// The blob's location key.

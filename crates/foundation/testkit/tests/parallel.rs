@@ -107,6 +107,30 @@ fn the_first_failing_point_in_order_is_the_one_reported_on_every_run() {
 }
 
 #[test]
+fn the_lowest_failing_point_wins_when_a_higher_one_is_found_last() {
+    for _ in 0..20 {
+        // Points 0 and 1 are both running when they fail, 0 after 10 ms and 1 after 60 ms, so the
+        // failure found last is the higher point's: a driver that keeps the last one reports 1.
+        let failure = for_each_crash_point(setup, workload, |point, _| match point.after {
+            0 => {
+                thread::sleep(Duration::from_millis(10));
+                Err("zero".to_owned())
+            }
+            1 => {
+                thread::sleep(Duration::from_millis(60));
+                Err("one".to_owned())
+            }
+            _ => Ok(()),
+        })
+        .expect_err("two points fail");
+        let CrashFailure::Invariant { point, message } = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!((point.after, message.as_str()), (0, "zero"));
+    }
+}
+
+#[test]
 #[should_panic(expected = "a check that panics")]
 fn a_panic_in_a_worker_fails_the_test() {
     let _ = for_each_crash_point(setup, workload, |point, _| {

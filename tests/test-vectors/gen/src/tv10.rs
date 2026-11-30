@@ -3259,7 +3259,7 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
         (
             "LocKeyShape",
             &["FS-58", "FS-60", "FS-03", "T-39"],
-            "a location key is 33 bytes with a kind of 0x02 to 0x06 or 49 bytes starting 0x01, with no all-zero ID",
+            "a location key is 33 bytes with a kind of 0x02 to 0x06 or 0x08 or 49 bytes starting 0x01, with no all-zero ID",
         ),
         (
             "LocatedBounds",

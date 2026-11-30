@@ -131,7 +131,7 @@
         "FS-58",
         "T-39"
       ],
-      "description": "a location key is 49 bytes starting 0x01 in a data pack or 33 bytes starting 0x02 to 0x06 in a meta pack"
+      "description": "a location key is 49 bytes starting 0x01 in a data pack or 33 bytes starting 0x02 to 0x06 or 0x08 in a meta pack"
     },
     "LocKeyZero": {
       "cites": [

@@ -41,7 +41,7 @@ impl LocKey {
         Ok(Self(bytes))
     }
 
-    /// Reads a key from a header: 33 bytes with a kind of 0x02 to 0x06, or 49 bytes with
+    /// Reads a key from a header: 33 bytes with a kind of 0x02 to 0x06 or 0x08, or 49 bytes with
     /// `0x01` first.
     ///
     /// # Errors
