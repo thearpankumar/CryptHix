@@ -773,7 +773,29 @@ fn inner_cbor(level: u64, children: &[Vec<u8>]) -> Vec<u8> {
 pub(crate) fn node_tests() -> Vec<TestCase> {
     let d = |p: &str| map(&dir_fields(p.as_bytes()));
     let order = ["a", "a-b", "a.txt", "a/b"];
+    // The short form of a located ref belongs to the location tree and the pack table only: a
+    // child of an index node holds a blob reference, and a map where its blob ID is is `Schema`.
+    let short_child = map(&[
+        (-1, bstr(b"a")),
+        (
+            -2,
+            map(&[
+                (-1, map(&[(-1, b(1, 32)), (-2, b(2, 32)), (-3, uint(2))])),
+                (-3, uint(0)),
+                (-4, uint(200)),
+            ]),
+        ),
+        (-3, uint(1)),
+    ]);
     let mut tests = vec![
+        node(
+            "a child of an index node in the short form of a located ref",
+            "NodeOrder",
+            1,
+            inner_cbor(1, &[short_child]),
+            "Schema",
+            None,
+        ),
         node(
             "a leaf of three entries in path order",
             "NodeOrder",
@@ -1170,6 +1192,19 @@ pub(crate) fn root_tests() -> Vec<TestCase> {
             "Schema",
         ));
     }
+    // The short form of a located ref (FS-58) has no meaning in a root: its child's reference is
+    // a blob reference, and a located ref has a map where the blob ID is.
+    let short = map(&[
+        (-1, map(&[(-1, b(1, 32)), (-2, b(2, 32)), (-3, uint(2))])),
+        (-3, uint(0)),
+        (-4, uint(200)),
+    ]);
+    tests.push(bad(
+        "a root whose reference is the short form of a located ref",
+        "RootRule",
+        &with(&base, -1, short),
+        "Schema",
+    ));
     tests.extend([
         bad(
             "a reference without its epoch: it must name a tree node",

@@ -6,9 +6,10 @@ use crypthix_core::table::{
     BlobRef, EpochKeyring, EpochKeys, LocatedRef, LocationEntry, PackRecord,
 };
 use crypthix_core::tree::{MAX_NODE_BYTES, TreeEntry, TreeReader, TreeRef, TreeRoot, node_count};
+use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{Epoch, VaultId};
+use crypthix_types::id::{BlobId, Epoch, VaultId};
 
 use crate::oracle::{OracleLimits, accepts};
 
@@ -40,7 +41,23 @@ pub fn tree_node(data: &[u8]) {
 }
 
 fn run<E: TreeEntry, R: TreeRef + FromBlob>(cbor: &[u8], level: u8) {
-    let result = node_count::<E, R>(cbor, level);
+    // A parent in a pack at offset 1,000, which a short child (FS-58) resolves against; a node
+    // read with no parent has no meaning for a short child, so a node that reads without one
+    // has none and reads the same with one.
+    let parent = R::from_blob(BlobRef::new(
+        BlobId::try_from_bytes([9; 32]).expect("non-zero"),
+        Hash32::try_from_bytes([9; 32]).expect("non-zero"),
+        Some(Epoch::try_new(1).expect("non-zero")),
+    ));
+    let alone = node_count::<E, R>(cbor, level, None);
+    let result = node_count::<E, R>(cbor, level, Some(&parent));
+    if let Ok(count) = alone {
+        assert_eq!(
+            result,
+            Ok(count),
+            "a node with no short child reads the same under a parent"
+        );
+    }
     // The size bound is decided from the length, before anything is read (FS-11, 10.5).
     if cbor.len() > MAX_NODE_BYTES {
         assert_eq!(result, Err(FormatError::Limit), "a node over 2 MiB");
@@ -151,6 +168,7 @@ impl FromBlob for LocatedRef {
             wrap: [1; 104],
             pack_kind: crypthix_core::pack::PackKind::Meta,
         };
-        LocatedRef::new(reference, record, 0, 100)
+        // At offset 1,000, so a short child that lies before it resolves.
+        LocatedRef::new(reference, record, 1_000, 100)
     }
 }

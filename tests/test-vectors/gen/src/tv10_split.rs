@@ -11,9 +11,9 @@
 //!   `u128be(i + 1)`, `pack_seq` `i + 1`, sorted by `u64be(pack_seq)`; nodes by the same located
 //!   ref as above.
 //!
-//! The located ref is `{-1 {-1 [0x01; 32], -2 [0x02; 32], -3 2}, -2 {-1 [0x07; 16], -2 1,
-//! -3 18, -4 refShards, -5 0, -6 [refShards × [0x07; 32]], -7 [0x47; 32], -8 2, -9 [0x27; 104],
-//! -10 2}, -3 0, -4 200}`. The result comes from [`split`], this crate's own reading of the rule.
+//! The located ref is counted in its widest form, `{-1 {-1 [0x01; 32], -2 [0x02; 32], -3 2},
+//! -2 {-1 [0x07; 16], -2 2^64 - 1, -3 24, -4 refShards, -5 0, -6 [refShards × [0x07; 32]],
+//! -7 [0x47; 32], -8 2^32 - 1, -9 [0x27; 104], -10 2}, -3 2^32 - 1, -4 2^32 - 1}` (FS-95 item 2). The result comes from [`split`], this crate's own reading of the rule.
 
 use crate::cbor::{array, bstr, map, uint};
 use crate::split::{self, Bounds, FANOUT, Item, MAX_BYTES, REAL};
@@ -42,12 +42,28 @@ fn record(pack: &[u8; 16], seq: u64, shards: usize, shard_byte: u8) -> Vec<u8> {
     ])
 }
 
+/// A located ref as the cut rule counts it (FS-95 item 2, part 7d1): the widest form, whatever
+/// the place of the pack and the blob, so that no cut depends on where a pack was filled and the
+/// short form, which is shorter, never makes a node longer than counted: `pack_seq` of 2^64 - 1,
+/// size class 24, wrap epoch and the blob's offset and length of 2^32 - 1.
 fn located(shards: usize) -> Vec<u8> {
+    let wide: Vec<(i64, Vec<u8>)> = vec![
+        (-1, bstr(&[7; 16])),
+        (-2, uint(u64::MAX)),
+        (-3, uint(24)),
+        (-4, uint(shards as u64)),
+        (-5, uint(0)),
+        (-6, array(&vec![bstr(&[7; 32]); shards])),
+        (-7, bstr(&[0x47; 32])),
+        (-8, uint(u64::from(u32::MAX))),
+        (-9, bstr(&[0x27; 104])),
+        (-10, uint(2)),
+    ];
     map(&[
         (-1, blob_ref()),
-        (-2, record(&[7; 16], 1, shards, 7)),
-        (-3, uint(0)),
-        (-4, uint(200)),
+        (-2, map(&wide)),
+        (-3, uint(u64::from(u32::MAX))),
+        (-4, uint(u64::from(u32::MAX))),
     ])
 }
 

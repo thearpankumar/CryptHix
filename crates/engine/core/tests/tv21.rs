@@ -45,11 +45,11 @@ const FILE: &str = "crypthix/v0/tv-21-path-index.json";
 const GROUPS: [(&str, usize); 7] = [
     ("Path", 37),
     ("EntryParse", 115),
-    ("NodeParse", 36),
+    ("NodeParse", 37),
     ("Split", 24),
     ("IndexTree", 87),
     ("ManifestCheck", 9),
-    ("RootParse", 32),
+    ("RootParse", 33),
 ];
 
 fn name(error: ReadError) -> &'static str {
@@ -225,7 +225,7 @@ fn nodes(test: &Value) {
     } else {
         common::input(test, "cbor")
     };
-    let result = node_count::<IndexEntry, BlobRef>(&bytes, level).map_err(FormatError::name);
+    let result = node_count::<IndexEntry, BlobRef>(&bytes, level, None).map_err(FormatError::name);
     check(test, result, |count| {
         assert_eq!(
             *count,

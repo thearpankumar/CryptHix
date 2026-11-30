@@ -478,14 +478,14 @@ fn tree_node_at_its_size_limit() {
         bytes
     };
     let exact = node(MAX_NODE_BYTES);
-    assert_eq!(node_count::<KeyEntry, BlobRef>(&exact, 0), Ok(0));
+    assert_eq!(node_count::<KeyEntry, BlobRef>(&exact, 0, None), Ok(0));
     let over = node(MAX_NODE_BYTES + 1);
     assert_eq!(
-        node_count::<KeyEntry, BlobRef>(&over, 0),
+        node_count::<KeyEntry, BlobRef>(&over, 0, None),
         Err(FormatError::Limit)
     );
     assert_eq!(
-        node_count::<KeyEntry, BlobRef>(&vec![0xff; MAX_NODE_BYTES + 1], 0),
+        node_count::<KeyEntry, BlobRef>(&vec![0xff; MAX_NODE_BYTES + 1], 0, None),
         Err(FormatError::Limit),
         "junk of that size is Limit, not a CBOR error"
     );

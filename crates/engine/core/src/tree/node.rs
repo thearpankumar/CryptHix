@@ -321,15 +321,20 @@ impl<E: TreeEntry, R: TreeRef> Node<E, R> {
 }
 
 /// Reads one node on its own and returns the number of entries below it: the node checks of
-/// `Node::decode` with the format's fan-out, for the TV-10 runner and the fuzz targets.
+/// `Node::decode` with the format's fan-out, for the TV-10 runner and the fuzz targets. `parent`
+/// is the reference the node was read through, which resolves a short child (FS-58).
 /// Public only with the `vectors` feature.
 ///
 /// # Errors
 ///
 /// The [`FormatError`] of the first failing check.
 #[cfg(feature = "vectors")]
-pub fn node_count<E: TreeEntry, R: TreeRef>(bytes: &[u8], level: u8) -> Result<u64, FormatError> {
-    Ok(Node::<E, R>::decode_with(bytes, level, NodeLimits::FORMAT_0)?.count)
+pub fn node_count<E: TreeEntry, R: TreeRef>(
+    bytes: &[u8],
+    level: u8,
+    parent: Option<&R>,
+) -> Result<u64, FormatError> {
+    Ok(Node::<E, R>::decode_under(bytes, level, NodeLimits::FORMAT_0, parent)?.count)
 }
 
 #[cfg(test)]

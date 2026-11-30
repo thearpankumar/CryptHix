@@ -47,13 +47,13 @@ const FILE: &str = "crypthix/v0/tv-10-tables.json";
 
 /// The groups of TV-10 and their sizes.
 const GROUPS: [(&str, usize); 8] = [
-    ("StructureParse", 163),
-    ("NodeParse", 46),
+    ("StructureParse", 164),
+    ("NodeParse", 69),
     ("Split", 19),
     ("TreeRead", 39),
     ("PackResolve", 19),
     ("InlineRecord", 11),
-    ("LocatedTree", 10),
+    ("LocatedTree", 14),
     ("DekWrapOpen", 12),
 ];
 
@@ -143,10 +143,14 @@ fn nodes(test: &Value) -> Result<u64, &'static str> {
         common::input(test, "cbor")
     };
     let level = u8::try_from(common::int(test, "level")).expect("small");
+    // The located ref the node was read through, which a short child resolves against.
+    let parent = common::has_input(test, "parent").then(|| {
+        LocatedRef::decode(&common::input(test, "parent")).expect("the vector's parent is valid")
+    });
     match common::text(test, "kind") {
-        "key-table" => node_count::<KeyEntry, BlobRef>(&bytes, level),
-        "location" => node_count::<LocationEntry, LocatedRef>(&bytes, level),
-        "pack-table" => node_count::<PackRecord, LocatedRef>(&bytes, level),
+        "key-table" => node_count::<KeyEntry, BlobRef>(&bytes, level, None),
+        "location" => node_count::<LocationEntry, LocatedRef>(&bytes, level, parent.as_ref()),
+        "pack-table" => node_count::<PackRecord, LocatedRef>(&bytes, level, parent.as_ref()),
         other => panic!("kind {other}"),
     }
     .map_err(format_name)

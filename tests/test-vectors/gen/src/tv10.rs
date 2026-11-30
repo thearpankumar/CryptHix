@@ -544,6 +544,13 @@ fn structure_tests() -> Vec<TestCase> {
     ));
     tests.push(parse(
         "located-ref",
+        "the short form, which names no pack record, where a full located ref is read: a root reference or any place outside a node",
+        "ShortRef",
+        map(&short_fields(0, 200)),
+        "Schema",
+    ));
+    tests.push(parse(
+        "located-ref",
         "the record is not a pack record",
         "Shape",
         map(&with(&located, -2, map(&without(&record, -7)))),
@@ -2563,6 +2570,139 @@ fn table_load<'a>(kek: &'a [u8; 32], tree: &'a TableTree, count: u64) -> Load<'a
     }
 }
 
+/// How the nodes of a shared pack are laid out and named.
+#[derive(Clone, Copy)]
+enum Share {
+    /// Leaves first, then the root, the root's children short and exact.
+    Good,
+    /// The second child is named at the root's own place.
+    AtParent,
+    /// The second child names a blob that the pack does not list.
+    WrongBlob,
+    /// The root first and the leaves after it.
+    ParentFirst,
+}
+
+/// The load of a pack table whose nodes are all in `tree`'s one pack.
+fn shared_load<'a>(kek: &'a [u8; 32], tree: &'a SharedTree) -> Load<'a> {
+    Load {
+        kind: "pack-table",
+        kek,
+        packs: vec![&tree.pack],
+        root: tree.root.clone(),
+        level: 1,
+        count: 3,
+        records: Vec::new(),
+        lookup: None,
+    }
+}
+
+/// A pack table whose two leaves and root lie in one pack, the root's children in the short form.
+struct SharedTree {
+    pack: Packed,
+    root: Vec<u8>,
+}
+
+fn shared_table_tree(
+    forest: &mut Forest,
+    stream: &mut Stream,
+    ctx: &PackCtx,
+    first: &[Fields],
+    last: &[Fields],
+    share: Share,
+) -> SharedTree {
+    let loc = |node: &Sealed| [&[6u8][..], &node.id].concat();
+    let key = |n: u64| n.to_be_bytes().to_vec();
+    let leaf1 = forest.seal_as(
+        &leaf_of(&first.iter().map(|r| map(r)).collect::<Vec<_>>()),
+        6,
+        2,
+        &key(1),
+        first.len() as u64,
+    );
+    let leaf2 = forest.seal_as(
+        &leaf_of(&last.iter().map(|r| map(r)).collect::<Vec<_>>()),
+        6,
+        2,
+        &key(3),
+        last.len() as u64,
+    );
+    let (l1, l2) = (leaf1.bytes.len() as u64, leaf2.bytes.len() as u64);
+    let short = |leaf: &Sealed, at: u64, len: u64| {
+        map(&[
+            (-1, leaf.reference(Some(2))),
+            (-3, uint(at)),
+            (-4, uint(len)),
+        ])
+    };
+    // The root's bytes name offsets and its own length, which depend on its bytes: the numbers
+    // are all of one width, so the length is found in a few rounds.
+    let mut root_len = 600u64;
+    let mut node;
+    loop {
+        let (at1, at2, own) = match share {
+            Share::ParentFirst => (root_len, root_len + l1, 0),
+            _ => (0, l1, l1 + l2),
+        };
+        let second = match share {
+            Share::AtParent => short(&leaf2, own, root_len),
+            Share::WrongBlob => map(&[
+                (
+                    -1,
+                    map(&[(-1, b(0x99, 32)), (-2, b(0x98, 32)), (-3, uint(2))]),
+                ),
+                (-3, uint(at2)),
+                (-4, uint(l2)),
+            ]),
+            _ => short(&leaf2, at2, l2),
+        };
+        let children = [
+            map(&[
+                (-1, bstr(&leaf1.first_key)),
+                (-2, short(&leaf1, at1, l1)),
+                (-3, uint(leaf1.count)),
+            ]),
+            map(&[
+                (-1, bstr(&leaf2.first_key)),
+                (-2, second),
+                (-3, uint(leaf2.count)),
+            ]),
+        ];
+        node = forest.seal_as(
+            &inner_of(1, &children),
+            6,
+            2,
+            &key(1),
+            leaf1.count + leaf2.count,
+        );
+        let len = node.bytes.len() as u64;
+        if len == root_len {
+            break;
+        }
+        root_len = len;
+        forest.blobs.pop();
+    }
+    let blobs = match share {
+        Share::ParentFirst => vec![
+            (loc(&node), node.bytes.clone()),
+            (loc(&leaf1), leaf1.bytes.clone()),
+            (loc(&leaf2), leaf2.bytes.clone()),
+        ],
+        _ => vec![
+            (loc(&leaf1), leaf1.bytes.clone()),
+            (loc(&leaf2), leaf2.bytes.clone()),
+            (loc(&node), node.bytes.clone()),
+        ],
+    };
+    let pack = packed(stream, &forest.kek, ctx, &blobs, 9);
+    let at_root = match share {
+        Share::ParentFirst => pack.at[0],
+        _ => pack.at[2],
+    };
+    let root = located_ref(&node, Some(2), &pack.record, at_root);
+    SharedTree { pack, root }
+}
+
 #[allow(clippy::too_many_lines, reason = "one table of cases")]
 fn located_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     let mut stream = Stream::new(seed, "located-tree");
@@ -2718,6 +2858,49 @@ fn located_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "Binding",
         None,
     ));
+
+    // The same table with its leaves and root in one pack, the root's children short.
+    let ctx_s = PackCtx::draw(&mut stream);
+    forest.vault = ctx_s.vault_id;
+    let ids: Vec<u8> = (0x41..=0x43u8).flat_map(|n| vec![n; 16]).collect();
+    let shared = |forest: &mut Forest, stream: &mut Stream, share: Share| {
+        shared_table_tree(forest, stream, &ctx_s, &records[..2], &records[2..], share)
+    };
+    let good = shared(&mut forest, &mut stream, Share::Good);
+    tests.push(load_case(
+        "a pack table whose leaves and root share one pack, the root's children in the short form",
+        "SharedPack",
+        &shared_load(&kek, &good),
+        "Ok",
+        Some(ids),
+    ));
+    let cases = [
+        (
+            Share::AtParent,
+            "a short child named at the root's own place in the pack",
+            "Layout",
+        ),
+        (
+            Share::WrongBlob,
+            "a short child that names a blob the pack does not list at that place",
+            "Binding",
+        ),
+        (
+            Share::ParentFirst,
+            "a short child that lies after its parent in the pack",
+            "Layout",
+        ),
+    ];
+    for (share, comment, expect) in cases {
+        let tree = shared(&mut forest, &mut stream, share);
+        tests.push(load_case(
+            comment,
+            "ShortRef",
+            &shared_load(&kek, &tree),
+            expect,
+            None,
+        ));
+    }
     tests
 }
 
@@ -3129,6 +3312,16 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "a location tree or pack table is read through located refs, each carrying the pack record of the pack that holds its node",
         ),
         (
+            "ShortRef",
+            &["FS-58", "FS-93", "T-47", "T-86", "T-39"],
+            "a child of a node of the location tree or the pack table may name a blob of the pack its node was read from without a pack record (the short form); it resolves against that pack, lies strictly before its node, and means nothing anywhere else",
+        ),
+        (
+            "SharedPack",
+            &["FS-58", "FS-87", "T-47", "T-86"],
+            "the nodes of a tree may share a pack, a parent holding the short reference of a child in its own pack",
+        ),
+        (
             "DekWrap",
             &["FS-50", "FS-58", "M-8", "T-35"],
             "a DEK wrap opens only for its object, DEK ID, salt and epoch",
@@ -3173,5 +3366,157 @@ fn tree_read_tests(seed: &[u8; 32]) -> Vec<TestCase> {
 fn node_tests_all() -> Vec<TestCase> {
     let mut tests = node_tests();
     tests.extend(largest_node_tests());
+    tests.extend(short_node_tests());
+    tests
+}
+
+/// The short form of a located ref, `{-1 ref, -3 offset, -4 length}`: a blob in the pack of the
+/// node that holds the reference (FS-58, part 7d1), in the fields a writer gives it.
+fn short_fields(offset: u64, length: u64) -> Fields {
+    vec![
+        (-1, map(&ref_fields())),
+        (-3, uint(offset)),
+        (-4, uint(length)),
+    ]
+}
+
+/// A node at `level` 1 of the location tree or the pack table with one child, `reference`.
+fn one_child(reference: Vec<u8>) -> Vec<u8> {
+    inner_of(
+        1,
+        &[map(&[(-1, bstr(&[1])), (-2, reference), (-3, uint(5))])],
+    )
+}
+
+/// A `NodeParse` case that reads the node through `parent`, the located ref of the node itself
+/// (none where no reference can resolve a short child).
+fn node_under(
+    kind: &'static str,
+    comment: &'static str,
+    parent: Option<&Fields>,
+    cbor: Vec<u8>,
+    expect: &'static str,
+    count: Option<usize>,
+) -> TestCase {
+    let mut case = node(kind, comment, "ShortRef", 1, cbor, expect, count);
+    if let Some(parent) = parent {
+        case.inputs.push(("parent", Input::Bytes(map(parent))));
+    }
+    case
+}
+
+/// `NodeParse` cases of the short form: where it resolves, where it has no meaning, and every
+/// way a child can lie wrongly in its parent's pack.
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn short_node_tests() -> Vec<TestCase> {
+    // A parent at offset 1,000 of 300 bytes, in the pack of record 7.
+    let parent = located_fields(1_000, 300);
+    let (loc, pt) = ("location", "pack-table");
+    let at = |offset: u64, length: u64| one_child(map(&short_fields(offset, length)));
+    let mut tests = Vec::new();
+    for kind in [loc, pt] {
+        tests.push(node_under(
+            kind,
+            "a short child that ends exactly where its parent begins",
+            Some(&parent),
+            at(800, 200),
+            "Ok",
+            Some(5),
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child that ends one byte after its parent begins",
+            Some(&parent),
+            at(801, 200),
+            "Layout",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child at its parent's own place",
+            Some(&parent),
+            at(1_000, 300),
+            "Layout",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child after its parent",
+            Some(&parent),
+            at(1_300, 200),
+            "Layout",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child with no parent to resolve against",
+            None,
+            at(0, 200),
+            "Schema",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child of 71 bytes, under the smallest blob",
+            Some(&parent),
+            at(0, 71),
+            "Layout",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child whose offset and length overflow",
+            Some(&parent),
+            at(u64::MAX, 72),
+            "Layout",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a full child in a node that has a parent keeps its own record",
+            Some(&parent),
+            one_child(map(&located_fields(0, 200))),
+            "Ok",
+            Some(5),
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child with an unknown critical key",
+            Some(&parent),
+            one_child(map(&with(&short_fields(0, 200), -5, uint(1)))),
+            "UnknownCritical",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child with a missing blob reference",
+            Some(&parent),
+            one_child(map(&without(&short_fields(0, 200), -1))),
+            "Schema",
+            None,
+        ));
+        tests.push(node_under(
+            kind,
+            "a short child with its keys out of order",
+            Some(&parent),
+            one_child(map_in_order(&[
+                (-3, uint(0)),
+                (-1, map(&ref_fields())),
+                (-4, uint(200)),
+            ])),
+            "NonCanonical",
+            None,
+        ));
+    }
+    // A tree whose nodes are not located never has the short form: its child is a reference
+    // `{-1 blob_id, -2 blob_hash, -3 epoch}`, and a located ref's map has a map at -1.
+    tests.push(node_under(
+        "key-table",
+        "a short located ref as the child of a key-table node",
+        None,
+        at(0, 200),
+        "Schema",
+        None,
+    ));
     tests
 }

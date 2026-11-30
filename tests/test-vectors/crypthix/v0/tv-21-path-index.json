@@ -2382,6 +2382,19 @@
       "tests": [
         {
           "tcId": 153,
+          "comment": "a child of an index node in the short form of a located ref",
+          "flags": [
+            "NodeOrder"
+          ],
+          "inputs": {
+            "kind": "index",
+            "level": 1,
+            "cbor": "a220012181a320416121a320a320582001010101010101010101010101010101010101010101010101010101010101012158200202020202020202020202020202020202020202020202020202020202020202220222002318c82201"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 154,
           "comment": "a leaf of three entries in path order",
           "flags": [
             "NodeOrder"
@@ -2395,7 +2408,7 @@
           "count": 3
         },
         {
-          "tcId": 154,
+          "tcId": 155,
           "comment": "a leaf where - and . sort before / and 0 after it",
           "flags": [
             "NodeOrder"
@@ -2409,7 +2422,7 @@
           "count": 4
         },
         {
-          "tcId": 155,
+          "tcId": 156,
           "comment": "an empty leaf",
           "flags": [
             "NodeOrder"
@@ -2423,7 +2436,7 @@
           "count": 0
         },
         {
-          "tcId": 156,
+          "tcId": 157,
           "comment": "a leaf with the slash name before the dash name",
           "flags": [
             "NodeOrder"
@@ -2436,7 +2449,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 157,
+          "tcId": 158,
           "comment": "a leaf with a path twice",
           "flags": [
             "NodeOrder"
@@ -2449,7 +2462,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 158,
+          "tcId": 159,
           "comment": "a leaf in reverse order",
           "flags": [
             "NodeOrder"
@@ -2462,7 +2475,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 159,
+          "tcId": 160,
           "comment": "a leaf that says level 1",
           "flags": [
             "NodeOrder"
@@ -2475,7 +2488,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 160,
+          "tcId": 161,
           "comment": "a leaf entry with a bad path",
           "flags": [
             "NodePath"
@@ -2488,7 +2501,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 161,
+          "tcId": 162,
           "comment": "a bad path after a good one",
           "flags": [
             "NodePath"
@@ -2501,7 +2514,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 162,
+          "tcId": 163,
           "comment": "an entry out of order, then a bad path",
           "flags": [
             "NodePath"
@@ -2514,7 +2527,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 163,
+          "tcId": 164,
           "comment": "a bad path, then an entry out of order",
           "flags": [
             "NodePath"
@@ -2527,7 +2540,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 164,
+          "tcId": 165,
           "comment": "a directory with an object ID in a leaf",
           "flags": [
             "NodePath"
@@ -2540,7 +2553,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 165,
+          "tcId": 166,
           "comment": "two children with first keys in order",
           "flags": [
             "NodeFirstKey"
@@ -2554,7 +2567,7 @@
           "count": 10
         },
         {
-          "tcId": 166,
+          "tcId": 167,
           "comment": "first keys where the dash name follows the slash name",
           "flags": [
             "NodeFirstKey"
@@ -2567,7 +2580,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 167,
+          "tcId": 168,
           "comment": "first keys that repeat",
           "flags": [
             "NodeFirstKey"
@@ -2580,7 +2593,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 168,
+          "tcId": 169,
           "comment": "a first key of 4,096 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2594,7 +2607,7 @@
           "count": 5
         },
         {
-          "tcId": 169,
+          "tcId": 170,
           "comment": "a first key of 4,097 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2607,7 +2620,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 170,
+          "tcId": 171,
           "comment": "a first key with a component of 255 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2621,7 +2634,7 @@
           "count": 5
         },
         {
-          "tcId": 171,
+          "tcId": 172,
           "comment": "a first key with a component of 256 bytes",
           "flags": [
             "NodeFirstKey"
@@ -2634,7 +2647,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 172,
+          "tcId": 173,
           "comment": "an empty first key",
           "flags": [
             "NodeFirstKey"
@@ -2647,7 +2660,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 173,
+          "tcId": 174,
           "comment": "a first key with a leading slash",
           "flags": [
             "NodeFirstKey"
@@ -2660,7 +2673,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 174,
+          "tcId": 175,
           "comment": "a first key with a trailing slash",
           "flags": [
             "NodeFirstKey"
@@ -2673,7 +2686,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 175,
+          "tcId": 176,
           "comment": "a first key with a doubled slash",
           "flags": [
             "NodeFirstKey"
@@ -2686,7 +2699,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 176,
+          "tcId": 177,
           "comment": "a first key with a dot component",
           "flags": [
             "NodeFirstKey"
@@ -2699,7 +2712,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 177,
+          "tcId": 178,
           "comment": "a first key with a dot-dot component",
           "flags": [
             "NodeFirstKey"
@@ -2712,7 +2725,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 178,
+          "tcId": 179,
           "comment": "a first key with a NUL",
           "flags": [
             "NodeFirstKey"
@@ -2725,7 +2738,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 179,
+          "tcId": 180,
           "comment": "a bad first key in the second child",
           "flags": [
             "NodeFirstKey"
@@ -2738,7 +2751,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 180,
+          "tcId": 181,
           "comment": "a bad first key and a count of 0",
           "flags": [
             "NodeFirstKey"
@@ -2751,7 +2764,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 181,
+          "tcId": 182,
           "comment": "a bad first key and a bad reference",
           "flags": [
             "NodeFirstKey"
@@ -2764,7 +2777,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 182,
+          "tcId": 183,
           "comment": "a good first key and a bad reference",
           "flags": [
             "NodeFirstKey"
@@ -2777,7 +2790,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 183,
+          "tcId": 184,
           "comment": "a leaf of exactly 4,096 index entries",
           "flags": [
             "NodeFanout"
@@ -2792,7 +2805,7 @@
           "count": 4096
         },
         {
-          "tcId": 184,
+          "tcId": 185,
           "comment": "a leaf of 4,097 index entries",
           "flags": [
             "NodeFanout"
@@ -2806,7 +2819,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 185,
+          "tcId": 186,
           "comment": "a node of exactly 4,096 index children",
           "flags": [
             "NodeFanout"
@@ -2821,7 +2834,7 @@
           "count": 4096
         },
         {
-          "tcId": 186,
+          "tcId": 187,
           "comment": "a node of 4,097 index children",
           "flags": [
             "NodeFanout"
@@ -2835,7 +2848,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 187,
+          "tcId": 188,
           "comment": "an index node of exactly 2,097,152 bytes",
           "flags": [
             "NodeSize"
@@ -2850,7 +2863,7 @@
           "count": 2
         },
         {
-          "tcId": 188,
+          "tcId": 189,
           "comment": "an index node of 2,097,153 bytes",
           "flags": [
             "NodeSize"
@@ -2869,7 +2882,7 @@
       "type": "Split",
       "tests": [
         {
-          "tcId": 189,
+          "tcId": 190,
           "comment": "4,096 ordinary files at the format's parameters: nodes end at keyed boundaries",
           "flags": [
             "SplitNatural"
@@ -2895,7 +2908,7 @@
           "count": 4096
         },
         {
-          "tcId": 190,
+          "tcId": 191,
           "comment": "20,000 ordinary files: three levels",
           "flags": [
             "SplitNatural"
@@ -2921,7 +2934,7 @@
           "count": 20000
         },
         {
-          "tcId": 191,
+          "tcId": 192,
           "comment": "4,096 files with paths of 4,096 bytes: half the target in each entry",
           "flags": [
             "SplitNatural"
@@ -2947,7 +2960,7 @@
           "count": 4096
         },
         {
-          "tcId": 192,
+          "tcId": 193,
           "comment": "4,096 links with paths and targets of 4,096 bytes: the cut is by key and not by size",
           "flags": [
             "SplitNatural"
@@ -2973,7 +2986,7 @@
           "count": 4096
         },
         {
-          "tcId": 193,
+          "tcId": 194,
           "comment": "4,096 links of 4,096 bytes with 1,024 bytes of unknown keys: cut by key, so the nodes are as large as 227 of them allow",
           "flags": [
             "SplitNatural"
@@ -2999,7 +3012,7 @@
           "count": 4096
         },
         {
-          "tcId": 194,
+          "tcId": 195,
           "comment": "every item is a candidate: it is never 16 items after the last one, so the bounds alone cut",
           "flags": [
             "SplitMinItems"
@@ -3025,7 +3038,7 @@
           "count": 4097
         },
         {
-          "tcId": 195,
+          "tcId": 196,
           "comment": "every other item is a candidate and the minimum is 4: candidates 2 apart cut nothing",
           "flags": [
             "SplitGap"
@@ -3051,7 +3064,7 @@
           "count": 100
         },
         {
-          "tcId": 196,
+          "tcId": 197,
           "comment": "3,000 ordinary files with the fan-out lowered to 20: forced cuts by count fall between the keyed ones, in the leaves and above",
           "flags": [
             "SplitMixed"
@@ -3077,7 +3090,7 @@
           "count": 3000
         },
         {
-          "tcId": 197,
+          "tcId": 198,
           "comment": "2,000 ordinary files with the size bound lowered to 3,000 bytes: forced cuts by size among keyed ones, in the inner levels too",
           "flags": [
             "SplitMixed"
@@ -3103,7 +3116,7 @@
           "count": 2000
         },
         {
-          "tcId": 198,
+          "tcId": 199,
           "comment": "4,096 ordinary files with no natural cut fit one node",
           "flags": [
             "SplitByCount"
@@ -3129,7 +3142,7 @@
           "count": 4096
         },
         {
-          "tcId": 199,
+          "tcId": 200,
           "comment": "4,097 ordinary files with no natural cut: the count splits at 4,096",
           "flags": [
             "SplitByCount"
@@ -3155,7 +3168,7 @@
           "count": 4097
         },
         {
-          "tcId": 200,
+          "tcId": 201,
           "comment": "4,096 files with paths of 4,096 bytes and no natural cut: the size splits the leaves",
           "flags": [
             "SplitBySize"
@@ -3181,7 +3194,7 @@
           "count": 4096
         },
         {
-          "tcId": 201,
+          "tcId": 202,
           "comment": "4,096 links with paths and targets of 4,096 bytes and no natural cut",
           "flags": [
             "SplitBySize"
@@ -3207,7 +3220,7 @@
           "count": 4096
         },
         {
-          "tcId": 202,
+          "tcId": 203,
           "comment": "4,096 links of 4,096 bytes with 1,024 bytes of unknown keys and no natural cut",
           "flags": [
             "SplitBySize"
@@ -3233,7 +3246,7 @@
           "count": 4096
         },
         {
-          "tcId": 203,
+          "tcId": 204,
           "comment": "a small bound splits leaves and inner nodes by size",
           "flags": [
             "SplitBySize"
@@ -3259,7 +3272,7 @@
           "count": 300
         },
         {
-          "tcId": 204,
+          "tcId": 205,
           "comment": "a small bound with long keys: inner nodes split by size too",
           "flags": [
             "SplitBySize"
@@ -3285,7 +3298,7 @@
           "count": 40
         },
         {
-          "tcId": 205,
+          "tcId": 206,
           "comment": "paths of 4,096 bytes, the largest child (4,189 bytes): two per inner node",
           "flags": [
             "SplitBySize"
@@ -3311,7 +3324,7 @@
           "count": 40
         },
         {
-          "tcId": 206,
+          "tcId": 207,
           "comment": "the largest entries (9,229 bytes) at a bound that holds two: leaves of two, inner nodes of four",
           "flags": [
             "SplitBySize"
@@ -3337,7 +3350,7 @@
           "count": 40
         },
         {
-          "tcId": 207,
+          "tcId": 208,
           "comment": "the count splits first when the entries are small",
           "flags": [
             "SplitByCount"
@@ -3363,7 +3376,7 @@
           "count": 40
         },
         {
-          "tcId": 208,
+          "tcId": 209,
           "comment": "seven entries in a node of exactly their size",
           "flags": [
             "SplitExact"
@@ -3389,7 +3402,7 @@
           "count": 7
         },
         {
-          "tcId": 209,
+          "tcId": 210,
           "comment": "the same entries with a bound one byte smaller split",
           "flags": [
             "SplitExact"
@@ -3415,7 +3428,7 @@
           "count": 7
         },
         {
-          "tcId": 210,
+          "tcId": 211,
           "comment": "24 entries in a node of exactly their size, array head included",
           "flags": [
             "SplitExact"
@@ -3441,7 +3454,7 @@
           "count": 24
         },
         {
-          "tcId": 211,
+          "tcId": 212,
           "comment": "24 entries with a bound one byte smaller",
           "flags": [
             "SplitExact"
@@ -3467,7 +3480,7 @@
           "count": 24
         },
         {
-          "tcId": 212,
+          "tcId": 213,
           "comment": "an entry that does not fit a node alone",
           "flags": [
             "SplitLimit"
@@ -3495,7 +3508,7 @@
       "type": "IndexTree",
       "tests": [
         {
-          "tcId": 213,
+          "tcId": 214,
           "comment": "a directory",
           "flags": [
             "Lookup"
@@ -3524,7 +3537,7 @@
           "kind": 2
         },
         {
-          "tcId": 214,
+          "tcId": 215,
           "comment": "a file whose name sorts before the slash",
           "flags": [
             "Lookup"
@@ -3553,7 +3566,7 @@
           "kind": 1
         },
         {
-          "tcId": 215,
+          "tcId": 216,
           "comment": "a file whose name sorts before the slash too",
           "flags": [
             "Lookup"
@@ -3582,7 +3595,7 @@
           "kind": 1
         },
         {
-          "tcId": 216,
+          "tcId": 217,
           "comment": "a directory in the second leaf",
           "flags": [
             "Lookup"
@@ -3611,7 +3624,7 @@
           "kind": 2
         },
         {
-          "tcId": 217,
+          "tcId": 218,
           "comment": "a name between a/b and what lies below it",
           "flags": [
             "Lookup"
@@ -3640,7 +3653,7 @@
           "kind": 1
         },
         {
-          "tcId": 218,
+          "tcId": 219,
           "comment": "a file below it",
           "flags": [
             "Lookup"
@@ -3669,7 +3682,7 @@
           "kind": 1
         },
         {
-          "tcId": 219,
+          "tcId": 220,
           "comment": "a file whose name sorts after the slash",
           "flags": [
             "Lookup"
@@ -3698,7 +3711,7 @@
           "kind": 1
         },
         {
-          "tcId": 220,
+          "tcId": 221,
           "comment": "a symlink",
           "flags": [
             "Lookup"
@@ -3727,7 +3740,7 @@
           "kind": 3
         },
         {
-          "tcId": 221,
+          "tcId": 222,
           "comment": "the last entry",
           "flags": [
             "Lookup"
@@ -3756,7 +3769,7 @@
           "kind": 2
         },
         {
-          "tcId": 222,
+          "tcId": 223,
           "comment": "a name between two entries",
           "flags": [
             "NotFound"
@@ -3784,7 +3797,7 @@
           "found": 0
         },
         {
-          "tcId": 223,
+          "tcId": 224,
           "comment": "a name below a file's sibling",
           "flags": [
             "NotFound"
@@ -3812,7 +3825,7 @@
           "found": 0
         },
         {
-          "tcId": 224,
+          "tcId": 225,
           "comment": "a name before every entry",
           "flags": [
             "NotFound"
@@ -3840,7 +3853,7 @@
           "found": 0
         },
         {
-          "tcId": 225,
+          "tcId": 226,
           "comment": "a name after every entry",
           "flags": [
             "NotFound"
@@ -3868,7 +3881,7 @@
           "found": 0
         },
         {
-          "tcId": 226,
+          "tcId": 227,
           "comment": "a prefix of an entry that is not an entry",
           "flags": [
             "NotFound"
@@ -3896,7 +3909,7 @@
           "found": 0
         },
         {
-          "tcId": 227,
+          "tcId": 228,
           "comment": "a name below a leaf entry",
           "flags": [
             "NotFound"
@@ -3924,7 +3937,7 @@
           "found": 0
         },
         {
-          "tcId": 228,
+          "tcId": 229,
           "comment": "a lookup of the empty path",
           "flags": [
             "BadLookup"
@@ -3951,7 +3964,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 229,
+          "tcId": 230,
           "comment": "a lookup of a path with an empty component",
           "flags": [
             "BadLookup"
@@ -3978,7 +3991,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 230,
+          "tcId": 231,
           "comment": "a lookup of an absolute path",
           "flags": [
             "BadLookup"
@@ -4005,7 +4018,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 231,
+          "tcId": 232,
           "comment": "a lookup of a path with a trailing slash",
           "flags": [
             "BadLookup"
@@ -4032,7 +4045,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 232,
+          "tcId": 233,
           "comment": "a lookup of a path with a dot-dot",
           "flags": [
             "BadLookup"
@@ -4059,7 +4072,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 233,
+          "tcId": 234,
           "comment": "a lookup of a path with a NUL",
           "flags": [
             "BadLookup"
@@ -4086,7 +4099,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 234,
+          "tcId": 235,
           "comment": "a lookup of a component of 256 bytes",
           "flags": [
             "BadLookup"
@@ -4113,7 +4126,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 235,
+          "tcId": 236,
           "comment": "a lookup of a path of 4,097 bytes",
           "flags": [
             "BadLookup"
@@ -4140,7 +4153,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 236,
+          "tcId": 237,
           "comment": "a lookup of a path of 4,096 bytes finds nothing",
           "flags": [
             "BadLookup"
@@ -4168,7 +4181,7 @@
           "found": 0
         },
         {
-          "tcId": 237,
+          "tcId": 238,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4196,7 +4209,7 @@
           "children": "E a\nE a-b\nE a.txt\nE a0\nE b\nE e"
         },
         {
-          "tcId": 238,
+          "tcId": 239,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4224,7 +4237,7 @@
           "children": "E a/b\nE a/b-x\nE a/c"
         },
         {
-          "tcId": 239,
+          "tcId": 240,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4252,7 +4265,7 @@
           "children": "E a/b/c"
         },
         {
-          "tcId": 240,
+          "tcId": 241,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4280,7 +4293,7 @@
           "children": ""
         },
         {
-          "tcId": 241,
+          "tcId": 242,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4308,7 +4321,7 @@
           "children": ""
         },
         {
-          "tcId": 242,
+          "tcId": 243,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4336,7 +4349,7 @@
           "children": ""
         },
         {
-          "tcId": 243,
+          "tcId": 244,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4364,7 +4377,7 @@
           "children": ""
         },
         {
-          "tcId": 244,
+          "tcId": 245,
           "comment": "the direct children of a directory",
           "flags": [
             "ByteOrder"
@@ -4392,7 +4405,7 @@
           "children": ""
         },
         {
-          "tcId": 245,
+          "tcId": 246,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -4420,7 +4433,7 @@
           "paths": "a\na-b\na.txt\na/b\na/b-x\na/b/c\na/c\na0\nb\ne"
         },
         {
-          "tcId": 246,
+          "tcId": 247,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -4448,7 +4461,7 @@
           "paths": "a/b\na/b-x\na/b/c\na/c"
         },
         {
-          "tcId": 247,
+          "tcId": 248,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -4476,7 +4489,7 @@
           "paths": "a/b/c"
         },
         {
-          "tcId": 248,
+          "tcId": 249,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -4504,7 +4517,7 @@
           "paths": ""
         },
         {
-          "tcId": 249,
+          "tcId": 250,
           "comment": "everything below a directory",
           "flags": [
             "ByteOrder"
@@ -4532,7 +4545,7 @@
           "paths": ""
         },
         {
-          "tcId": 250,
+          "tcId": 251,
           "comment": "every path in order",
           "flags": [
             "ByteOrder"
@@ -4559,7 +4572,7 @@
           "paths": "a\na-b\na.txt\na/b\na/b-x\na/b/c\na/c\na0\nb\ne"
         },
         {
-          "tcId": 251,
+          "tcId": 252,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -4586,7 +4599,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 252,
+          "tcId": 253,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -4613,7 +4626,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 253,
+          "tcId": 254,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -4640,7 +4653,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 254,
+          "tcId": 255,
           "comment": "a listing of a bad directory path",
           "flags": [
             "BadLookup"
@@ -4667,7 +4680,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 255,
+          "tcId": 256,
           "comment": "a tree of one leaf, every path in order",
           "flags": [
             "TreeShape"
@@ -4691,7 +4704,7 @@
           "paths": "a\na-b\na.txt\na/b\na/b-x\na/b/c\na/c\na0\nb\ne"
         },
         {
-          "tcId": 256,
+          "tcId": 257,
           "comment": "an empty index",
           "flags": [
             "TreeShape"
@@ -4715,7 +4728,7 @@
           "paths": ""
         },
         {
-          "tcId": 257,
+          "tcId": 258,
           "comment": "an empty index",
           "flags": [
             "TreeShape"
@@ -4740,7 +4753,7 @@
           "found": 0
         },
         {
-          "tcId": 258,
+          "tcId": 259,
           "comment": "an empty index",
           "flags": [
             "TreeShape"
@@ -4765,7 +4778,7 @@
           "children": ""
         },
         {
-          "tcId": 259,
+          "tcId": 260,
           "comment": "a directory with entries below it and none of its own is listed as implied",
           "flags": [
             "ImpliedParent"
@@ -4790,7 +4803,7 @@
           "children": "E x-1\nI x"
         },
         {
-          "tcId": 260,
+          "tcId": 261,
           "comment": "a directory with entries below it and none of its own is listed as implied",
           "flags": [
             "ImpliedParent"
@@ -4815,7 +4828,7 @@
           "children": "E x/k\nI x/y"
         },
         {
-          "tcId": 261,
+          "tcId": 262,
           "comment": "a directory with entries below it and none of its own is listed as implied",
           "flags": [
             "ImpliedParent"
@@ -4840,7 +4853,7 @@
           "children": "E x/y/w\nE x/y/z"
         },
         {
-          "tcId": 262,
+          "tcId": 263,
           "comment": "a walk below a directory that has no entry",
           "flags": [
             "ImpliedParent"
@@ -4865,7 +4878,7 @@
           "paths": "x/k\nx/y/w\nx/y/z"
         },
         {
-          "tcId": 263,
+          "tcId": 264,
           "comment": "a file with an entry below it is read",
           "flags": [
             "ImpliedParent"
@@ -4890,7 +4903,7 @@
           "paths": "f/g"
         },
         {
-          "tcId": 264,
+          "tcId": 265,
           "comment": "a lookup in a leaf that lost an entry is not a miss",
           "flags": [
             "EntryRemoved"
@@ -4917,7 +4930,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 265,
+          "tcId": 266,
           "comment": "a lookup in a leaf that lost an entry is not a miss",
           "flags": [
             "EntryRemoved"
@@ -4944,7 +4957,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 266,
+          "tcId": 267,
           "comment": "a lookup in a leaf that lost an entry is not a miss",
           "flags": [
             "EntryRemoved"
@@ -4971,7 +4984,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 267,
+          "tcId": 268,
           "comment": "a lookup in a leaf that is intact still answers",
           "flags": [
             "EntryRemoved"
@@ -5000,7 +5013,7 @@
           "kind": 1
         },
         {
-          "tcId": 268,
+          "tcId": 269,
           "comment": "a walk over a leaf that lost an entry",
           "flags": [
             "EntryRemoved"
@@ -5027,7 +5040,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 269,
+          "tcId": 270,
           "comment": "a listing of a directory held in a leaf that lost an entry",
           "flags": [
             "EntryRemoved"
@@ -5054,7 +5067,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 270,
+          "tcId": 271,
           "comment": "every path in order over a leaf that lost an entry",
           "flags": [
             "EntryRemoved"
@@ -5080,7 +5093,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 271,
+          "tcId": 272,
           "comment": "a root leaf that lost an entry the root still counts",
           "flags": [
             "EntryRemoved"
@@ -5104,7 +5117,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 272,
+          "tcId": 273,
           "comment": "a leaf removed from its parent while the root keeps its count",
           "flags": [
             "EntryRemoved"
@@ -5129,7 +5142,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 273,
+          "tcId": 274,
           "comment": "a leaf swapped for one that points a path at another object",
           "flags": [
             "PointedElsewhere"
@@ -5156,7 +5169,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 274,
+          "tcId": 275,
           "comment": "a leaf swapped for one that points a path at another object",
           "flags": [
             "PointedElsewhere"
@@ -5183,7 +5196,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 275,
+          "tcId": 276,
           "comment": "a walk over the swapped leaf",
           "flags": [
             "PointedElsewhere"
@@ -5210,7 +5223,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 276,
+          "tcId": 277,
           "comment": "a root node swapped",
           "flags": [
             "PointedElsewhere"
@@ -5236,7 +5249,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 277,
+          "tcId": 278,
           "comment": "a leaf with one flipped byte",
           "flags": [
             "PointedElsewhere"
@@ -5263,7 +5276,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 278,
+          "tcId": 279,
           "comment": "a child whose first key has an empty component",
           "flags": [
             "BadFirstKey"
@@ -5288,7 +5301,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 279,
+          "tcId": 280,
           "comment": "a child whose first key is empty",
           "flags": [
             "BadFirstKey"
@@ -5313,7 +5326,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 280,
+          "tcId": 281,
           "comment": "a child whose first key is absolute",
           "flags": [
             "BadFirstKey"
@@ -5338,7 +5351,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 281,
+          "tcId": 282,
           "comment": "a child whose first key has a dot-dot",
           "flags": [
             "BadFirstKey"
@@ -5363,7 +5376,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 282,
+          "tcId": 283,
           "comment": "a child whose first key is 4,097 bytes",
           "flags": [
             "BadFirstKey"
@@ -5388,7 +5401,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 283,
+          "tcId": 284,
           "comment": "a child whose first key is 4,096 bytes and a path of that length",
           "flags": [
             "BadFirstKey"
@@ -5415,7 +5428,7 @@
           "kind": 2
         },
         {
-          "tcId": 284,
+          "tcId": 285,
           "comment": "a leaf entry with a bad path is read as one",
           "flags": [
             "BadFirstKey"
@@ -5439,7 +5452,7 @@
           "expect": "Path"
         },
         {
-          "tcId": 285,
+          "tcId": 286,
           "comment": "children whose first keys decrease",
           "flags": [
             "TreeChecks"
@@ -5464,7 +5477,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 286,
+          "tcId": 287,
           "comment": "a first key that is not the child's first path",
           "flags": [
             "TreeChecks"
@@ -5491,7 +5504,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 287,
+          "tcId": 288,
           "comment": "a root that claims a level above its node's",
           "flags": [
             "TreeChecks"
@@ -5517,7 +5530,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 288,
+          "tcId": 289,
           "comment": "a root that counts one more than its tree",
           "flags": [
             "TreeChecks"
@@ -5544,7 +5557,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 289,
+          "tcId": 290,
           "comment": "a root of level 16",
           "flags": [
             "TreeChecks"
@@ -5570,7 +5583,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 290,
+          "tcId": 291,
           "comment": "a tree of 16 levels, a root of level 15",
           "flags": [
             "TreeDepth"
@@ -5611,7 +5624,7 @@
           "kind": 1
         },
         {
-          "tcId": 291,
+          "tcId": 292,
           "comment": "a tree of 16 levels that says its root is level 16",
           "flags": [
             "TreeDepth"
@@ -5650,7 +5663,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 292,
+          "tcId": 293,
           "comment": "a lookup that does not need the missing leaf",
           "flags": [
             "TreeChecks"
@@ -5678,7 +5691,7 @@
           "kind": 2
         },
         {
-          "tcId": 293,
+          "tcId": 294,
           "comment": "a root of an epoch the reader holds no key for",
           "flags": [
             "TreeChecks"
@@ -5704,7 +5717,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 294,
+          "tcId": 295,
           "comment": "a root reference without an epoch",
           "flags": [
             "TreeChecks"
@@ -5730,7 +5743,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 295,
+          "tcId": 296,
           "comment": "a sealed node of exactly 2,097,224 bytes with its hash is read to the seal, which fails",
           "flags": [
             "SealedSize"
@@ -5752,7 +5765,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 296,
+          "tcId": 297,
           "comment": "a sealed node of 2,097,225 bytes with its hash is Limit, before the seal is opened",
           "flags": [
             "SealedSize"
@@ -5774,7 +5787,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 297,
+          "tcId": 298,
           "comment": "a sealed node of one pack (16 MiB) with its hash is Limit",
           "flags": [
             "SealedSize"
@@ -5796,7 +5809,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 298,
+          "tcId": 299,
           "comment": "a sealed node of 2,097,225 bytes with a wrong hash is Binding, the hash first",
           "flags": [
             "SealedSize"
@@ -5818,7 +5831,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 299,
+          "tcId": 300,
           "comment": "a sealed node of exactly 2,097,224 bytes with a wrong hash is Binding",
           "flags": [
             "SealedSize"
@@ -5845,7 +5858,7 @@
       "type": "ManifestCheck",
       "tests": [
         {
-          "tcId": 300,
+          "tcId": 301,
           "comment": "an entry that agrees with its manifest",
           "flags": [
             "ManifestCheck"
@@ -5867,7 +5880,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 301,
+          "tcId": 302,
           "comment": "another object",
           "flags": [
             "ManifestCheck"
@@ -5889,7 +5902,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 302,
+          "tcId": 303,
           "comment": "another DEK",
           "flags": [
             "ManifestCheck"
@@ -5911,7 +5924,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 303,
+          "tcId": 304,
           "comment": "the next version",
           "flags": [
             "ManifestCheck"
@@ -5933,7 +5946,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 304,
+          "tcId": 305,
           "comment": "the previous version",
           "flags": [
             "ManifestCheck"
@@ -5955,7 +5968,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 305,
+          "tcId": 306,
           "comment": "another class",
           "flags": [
             "ManifestCheck"
@@ -5977,7 +5990,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 306,
+          "tcId": 307,
           "comment": "a manifest read from another blob",
           "flags": [
             "ManifestCheck"
@@ -5999,7 +6012,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 307,
+          "tcId": 308,
           "comment": "a manifest whose sealed bytes hash to another value",
           "flags": [
             "ManifestCheck"
@@ -6021,7 +6034,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 308,
+          "tcId": 309,
           "comment": "everything differs",
           "flags": [
             "ManifestCheck"
@@ -6048,7 +6061,7 @@
       "type": "RootParse",
       "tests": [
         {
-          "tcId": 309,
+          "tcId": 310,
           "comment": "a root of one empty leaf",
           "flags": [
             "RootRule"
@@ -6062,7 +6075,7 @@
           "leafCount": 0
         },
         {
-          "tcId": 310,
+          "tcId": 311,
           "comment": "a root of level 3",
           "flags": [
             "RootRule"
@@ -6076,7 +6089,7 @@
           "leafCount": 123456
         },
         {
-          "tcId": 311,
+          "tcId": 312,
           "comment": "a root of level 14",
           "flags": [
             "RootLimit"
@@ -6090,7 +6103,7 @@
           "leafCount": 1
         },
         {
-          "tcId": 312,
+          "tcId": 313,
           "comment": "a root of level 15, the deepest tree",
           "flags": [
             "RootLimit"
@@ -6104,7 +6117,7 @@
           "leafCount": 1
         },
         {
-          "tcId": 313,
+          "tcId": 314,
           "comment": "a root of level 16",
           "flags": [
             "RootLimit"
@@ -6116,7 +6129,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 314,
+          "tcId": 315,
           "comment": "a root of level 17",
           "flags": [
             "RootLimit"
@@ -6128,7 +6141,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 315,
+          "tcId": 316,
           "comment": "a root of level 255",
           "flags": [
             "RootLimit"
@@ -6140,7 +6153,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 316,
+          "tcId": 317,
           "comment": "a root of level 256",
           "flags": [
             "RootLimit"
@@ -6152,7 +6165,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 317,
+          "tcId": 318,
           "comment": "a root of level 2^64 − 1",
           "flags": [
             "RootLimit"
@@ -6164,7 +6177,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 318,
+          "tcId": 319,
           "comment": "a leaf count of 2^53",
           "flags": [
             "RootRule"
@@ -6178,7 +6191,7 @@
           "leafCount": 9007199254740992
         },
         {
-          "tcId": 319,
+          "tcId": 320,
           "comment": "a root without one of its fields",
           "flags": [
             "RootRule"
@@ -6190,7 +6203,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 320,
+          "tcId": 321,
           "comment": "a root without one of its fields",
           "flags": [
             "RootRule"
@@ -6202,7 +6215,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 321,
+          "tcId": 322,
           "comment": "a root without one of its fields",
           "flags": [
             "RootRule"
@@ -6214,7 +6227,19 @@
           "expect": "Schema"
         },
         {
-          "tcId": 322,
+          "tcId": 323,
+          "comment": "a root whose reference is the short form of a located ref",
+          "flags": [
+            "RootRule"
+          ],
+          "inputs": {
+            "structure": "index-root",
+            "cbor": "a320a320a320582001010101010101010101010101010101010101010101010101010101010101012158200202020202020202020202020202020202020202020202020202020202020202220222002318c82103221a0001e240"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 324,
           "comment": "a reference without its epoch: it must name a tree node",
           "flags": [
             "RootRule"
@@ -6226,7 +6251,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 323,
+          "tcId": 325,
           "comment": "a reference with an all-zero blob ID",
           "flags": [
             "RootRule"
@@ -6238,7 +6263,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 324,
+          "tcId": 326,
           "comment": "a reference with an all-zero blob hash",
           "flags": [
             "RootRule"
@@ -6250,7 +6275,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 325,
+          "tcId": 327,
           "comment": "a reference with epoch 0",
           "flags": [
             "RootRule"
@@ -6262,7 +6287,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 326,
+          "tcId": 328,
           "comment": "a reference with an epoch over 32 bits",
           "flags": [
             "RootRule"
@@ -6274,7 +6299,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 327,
+          "tcId": 329,
           "comment": "a reference that is a byte string",
           "flags": [
             "RootRule"
@@ -6286,7 +6311,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 328,
+          "tcId": 330,
           "comment": "a level that is text",
           "flags": [
             "RootRule"
@@ -6298,7 +6323,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 329,
+          "tcId": 331,
           "comment": "a leaf count that is null",
           "flags": [
             "RootRule"
@@ -6310,7 +6335,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 330,
+          "tcId": 332,
           "comment": "a reference without an epoch and a level of 16: the reference comes first",
           "flags": [
             "RootRule"
@@ -6322,7 +6347,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 331,
+          "tcId": 333,
           "comment": "a level of 16 and no leaf count: the level comes first",
           "flags": [
             "RootRule"
@@ -6334,7 +6359,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 332,
+          "tcId": 334,
           "comment": "an unknown critical key",
           "flags": [
             "RootRule"
@@ -6346,7 +6371,7 @@
           "expect": "UnknownCritical"
         },
         {
-          "tcId": 333,
+          "tcId": 335,
           "comment": "key 0 is ignored",
           "flags": [
             "RootRule"
@@ -6360,7 +6385,7 @@
           "leafCount": 123456
         },
         {
-          "tcId": 334,
+          "tcId": 336,
           "comment": "key 4,095 is ignored",
           "flags": [
             "RootRule"
@@ -6374,7 +6399,7 @@
           "leafCount": 123456
         },
         {
-          "tcId": 335,
+          "tcId": 337,
           "comment": "key 4,096 is ignored",
           "flags": [
             "RootRule"
@@ -6388,7 +6413,7 @@
           "leafCount": 123456
         },
         {
-          "tcId": 336,
+          "tcId": 338,
           "comment": "a GREASE key is ignored",
           "flags": [
             "RootRule"
@@ -6402,7 +6427,7 @@
           "leafCount": 123456
         },
         {
-          "tcId": 337,
+          "tcId": 339,
           "comment": "a negative GREASE key is ignored",
           "flags": [
             "RootRule"
@@ -6416,7 +6441,7 @@
           "leafCount": 123456
         },
         {
-          "tcId": 338,
+          "tcId": 340,
           "comment": "a level 3 written in two bytes",
           "flags": [
             "RootRule"
@@ -6428,7 +6453,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 339,
+          "tcId": 341,
           "comment": "a root followed by a byte",
           "flags": [
             "RootRule"
@@ -6440,7 +6465,7 @@
           "expect": "TrailingBytes"
         },
         {
-          "tcId": 340,
+          "tcId": 342,
           "comment": "a root cut short",
           "flags": [
             "RootRule"
@@ -6454,5 +6479,5 @@
       ]
     }
   ],
-  "numberOfTests": 340
+  "numberOfTests": 342
 }
