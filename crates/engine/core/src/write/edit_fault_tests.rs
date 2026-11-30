@@ -112,22 +112,21 @@ fn an_honest_commit_of_the_same_changes_passes() {
 }
 
 /// The lists the commit hands to its final check are the commit's own: one index change for each
-/// change it applied (three new files, a replaced one and three removals), one key-table entry
-/// for each new object, a new location entry for each blob stored (at least a data blob, a
-/// manifest and a node of each of the index and the key table for each file) and a pack record
-/// for each pack it wrote but the pack table's own.
+/// path it applied (a directory and three files), one key-table entry for each new object, a new
+/// location entry for each blob stored (at least a data blob, a manifest and a node of each of
+/// the index and the key table for each file) and a pack record for each pack it wrote but the
+/// pack table's own. The commit's result is not looked at: the lists are recorded before the
+/// check, so a commit that hands over too little is seen here and not only by failing elsewhere.
 #[test]
 fn the_commit_hands_its_final_check_the_changes_it_made() {
     NodeLimits::writing_with(SMALL, || {
         fault::disarm();
         let vault = TestVault::new();
-        let (backend, root) = history(&vault);
-        let counting = FaultBackend::new(backend.clone(), crypthix_testkit::Fault::None);
-        let _ = committed(
-            vault
-                .commit_to(&counting, Base::After(&root), changes())
-                .expect("commits"),
-        );
+        let counting = FaultBackend::new(MemoryBackend::new(), crypthix_testkit::Fault::None);
+        let changes: Vec<Change<'static>> = (0..3)
+            .map(|i| put_owned(&format!("d/f{i}"), ObjectClass::Ordinary, vec![i; 16]))
+            .collect();
+        let result = vault.commit_to(&counting, Base::Empty, changes);
         let shards = counting
             .log()
             .iter()
@@ -137,11 +136,12 @@ fn the_commit_hands_its_final_check_the_changes_it_made() {
             })
             .count();
         let [index, key_table, locations, records] = fault::last_handover();
-        assert_eq!(index, 7, "index changes");
+        assert_eq!(index, 4, "index changes");
         assert_eq!(key_table, 3, "key-table changes");
         assert!(locations >= 3 * 2 + 2, "{locations} new location entries");
         // The pack table lists every pack but the one of its own nodes (FS-58), here one.
         assert_eq!(records + 1, shards, "pack records against shards stored");
+        assert!(result.is_ok(), "{result:?}");
     });
 }
 
