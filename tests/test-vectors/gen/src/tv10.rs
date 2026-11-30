@@ -32,7 +32,7 @@ fn int(value: usize) -> i64 {
     i64::try_from(value).expect("small")
 }
 
-fn b(n: u8, len: usize) -> Vec<u8> {
+pub(crate) fn b(n: u8, len: usize) -> Vec<u8> {
     bstr(&vec![n; len])
 }
 
@@ -102,7 +102,7 @@ fn location_fields() -> Fields {
 /// The most a pack of class 18 holds: 2^18 less the trailer and the smallest header.
 const BODY18: u64 = (1 << 18) - 4 - 4096;
 
-fn parse(
+pub(crate) fn parse(
     structure: &'static str,
     comment: &'static str,
     flag: &'static str,
@@ -633,7 +633,7 @@ fn structure_tests() -> Vec<TestCase> {
 // ----------------------------------------------------------------------------------------------
 // Nodes
 
-fn node(
+pub(crate) fn node(
     kind: &'static str,
     comment: &'static str,
     flag: &'static str,
@@ -670,11 +670,11 @@ fn kt_entry(n: u8) -> (Vec<u8>, Vec<u8>) {
     ([vec![n; 16], vec![n; 16]].concat(), map(&fields))
 }
 
-fn leaf_of(entries: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn leaf_of(entries: &[Vec<u8>]) -> Vec<u8> {
     map(&[(-1, uint(0)), (-2, array(entries))])
 }
 
-fn child(first: &[u8], blob: u8, count: u64) -> Vec<u8> {
+pub(crate) fn child(first: &[u8], blob: u8, count: u64) -> Vec<u8> {
     map(&[
         (-1, bstr(first)),
         (
@@ -685,7 +685,7 @@ fn child(first: &[u8], blob: u8, count: u64) -> Vec<u8> {
     ])
 }
 
-fn inner_of(level: u64, children: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn inner_of(level: u64, children: &[Vec<u8>]) -> Vec<u8> {
     map(&[(-1, uint(level)), (-2, array(children))])
 }
 
@@ -1245,6 +1245,8 @@ impl Sealed {
 }
 
 pub(crate) struct Forest {
+    /// The `kind` input of the cases that read this forest.
+    pub(crate) kind: &'static str,
     pub(crate) kek: [u8; 32],
     pub(crate) vault: [u8; 16],
     stream: Stream,
@@ -1260,6 +1262,7 @@ impl Forest {
     pub(crate) fn labelled(seed: &[u8; 32], label: &str) -> Self {
         let mut stream = Stream::new(seed, label);
         Self {
+            kind: "key-table",
             kek: stream.bytes(),
             vault: stream.bytes(),
             stream,
@@ -1308,16 +1311,16 @@ impl Forest {
 }
 
 /// The root reference of a test, as the vault root would carry it.
-struct Root {
-    id: [u8; 32],
-    hash: [u8; 32],
-    epoch: u32,
-    level: u64,
-    count: String,
+pub(crate) struct Root {
+    pub(crate) id: [u8; 32],
+    pub(crate) hash: [u8; 32],
+    pub(crate) epoch: u32,
+    pub(crate) level: u64,
+    pub(crate) count: String,
 }
 
 impl Root {
-    fn of(node: &Sealed, level: u64) -> Self {
+    pub(crate) fn of(node: &Sealed, level: u64) -> Self {
         Self {
             id: node.id,
             hash: node.hash(),
@@ -1328,7 +1331,7 @@ impl Root {
     }
 }
 
-fn tree_case(
+pub(crate) fn tree_case(
     forest: &Forest,
     (comment, flag): (&'static str, &'static str),
     root: &Root,
@@ -1340,7 +1343,7 @@ fn tree_case(
     let mut inputs = vec![
         ("kek", Input::bytes(&forest.kek)),
         ("vaultId", Input::bytes(&forest.vault)),
-        ("kind", Input::text("key-table")),
+        ("kind", Input::text(forest.kind)),
         ("rootBlobId", Input::bytes(&root.id)),
         ("rootBlobHash", Input::bytes(&root.hash)),
         ("rootEpoch", Input::Int(i64::from(root.epoch))),
@@ -2748,6 +2751,7 @@ fn located_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     let kek: [u8; 32] = stream.bytes();
     let ctx = PackCtx::draw(&mut stream);
     let mut forest = Forest {
+        kind: "key-table",
         kek,
         vault: ctx.vault_id,
         stream: Stream::new(seed, "located-nodes"),
@@ -3393,6 +3397,41 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "the nodes of a tree may share a pack, a parent holding the short reference of a child in its own pack",
         ),
         (
+            "CandidateEntry",
+            &["FS-91", "FS-93", "FS-04", "T-39", "M-44"],
+            "a candidate entry is [shard_id of 32 bytes, marked_at_seq from 1, marked_at_time]: any other field, type or number of fields is Schema",
+        ),
+        (
+            "CandidateZero",
+            &["FS-91", "FS-03", "FS-04", "T-39"],
+            "an all-zero shard ID or a sequence of 0 in a candidate entry is ZeroValue",
+        ),
+        (
+            "CandidateOrder",
+            &["FS-91", "FS-93", "T-39"],
+            "the first item that breaks a rule decides, in byte order: the head of the array, then the shard ID, the sequence and the time",
+        ),
+        (
+            "CandidateCanonical",
+            &["FS-08", "FS-91", "T-83"],
+            "a candidate entry is deterministic CBOR: shortest integers, definite lengths, nothing after the item",
+        ),
+        (
+            "CandidateTree",
+            &["FS-72", "FS-91", "FS-95", "T-86", "M-44"],
+            "a node of the candidate tree (kind 0x08) is checked as the nodes of every tree are, with the entries sorted by shard ID, strictly, and a child that is a reference (a short ref has no meaning there)",
+        ),
+        (
+            "CandidateKind",
+            &["FS-57", "FS-91", "M-8", "T-35", "T-86"],
+            "a candidate node and a location node are sealed under the same key K_loc_e (10.4): only the kind byte of the AAD (FS-57) tells them apart, so a node sealed as another kind does not open as a candidate node (Decrypt)",
+        ),
+        (
+            "CandidateEdit",
+            &["FS-95", "FS-91", "M-50", "T-98"],
+            "an edit of the candidate tree gives the tree of a build from nothing of the entries that are left (FS-95 item 9)",
+        ),
+        (
             "DekWrap",
             &["FS-50", "FS-58", "M-8", "T-35"],
             "a DEK wrap opens only for its object, DEK ID, salt and epoch",
@@ -3410,21 +3449,42 @@ pub(crate) fn set() -> VectorSet {
         extra: Vec::new(),
         notes: notes(),
         groups: vec![
-            ("StructureParse", structure_tests()),
+            ("StructureParse", structure_tests_all()),
             ("NodeParse", node_tests_all()),
             ("Split", crate::tv10_split::split_tests()),
+            ("Edit", crate::tv10_candidates::edit_tests()),
+            ("DekWrapOpen", dek_tests(&seed)),
+        ],
+    }
+    .with_used_notes()
+}
+
+/// The groups of TV-10 that read a tree or a pack through real packs and sealed nodes, which
+/// TV-22 holds since part 7d4 moved them out to keep TV-10 under the 1 MiB hygiene limit: the
+/// same cases, byte for byte (the same seed and the same builders).
+pub(crate) fn reads_set() -> VectorSet {
+    let seed = seed();
+    VectorSet {
+        file: "tv-22-table-reads.json",
+        set: "TV-22",
+        structure: "table-reads",
+        seed: Some(seed),
+        extra: Vec::new(),
+        notes: notes(),
+        groups: vec![
             ("TreeRead", tree_read_tests(&seed)),
             ("PackResolve", resolve_tests(&seed)),
             ("InlineRecord", table_tests()),
             ("LocatedTree", located_tests(&seed)),
-            ("DekWrapOpen", dek_tests(&seed)),
         ],
     }
+    .with_used_notes()
 }
 
 /// `TreeRead`: the trees of sealed nodes and the sealed-size cases of FS-95.
 fn tree_read_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     let mut tests = tree_tests(seed);
+    tests.extend(crate::tv10_candidates::tree_tests(seed));
     let forest = Forest::labelled(seed, "sealed-size");
     tests.extend(crate::split::sealed_size_cases(
         &forest.kek,
@@ -3434,8 +3494,15 @@ fn tree_read_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     tests
 }
 
+fn structure_tests_all() -> Vec<TestCase> {
+    let mut tests = structure_tests();
+    tests.extend(crate::tv10_candidates::structure_tests());
+    tests
+}
+
 fn node_tests_all() -> Vec<TestCase> {
     let mut tests = node_tests();
+    tests.extend(crate::tv10_candidates::node_tests());
     tests.extend(largest_node_tests());
     tests.extend(short_node_tests());
     tests

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::json::Json;
 use crate::test_case::TestCase;
-use crate::{tv02, tv03, tv04, tv05, tv07, tv10, tv11, tv12, tv13, tv17, tv21};
+use crate::{tv02, tv03, tv04, tv05, tv07, tv10, tv11, tv12, tv13, tv17, tv21, tv22};
 
 /// What the generator writes into the `generator` field of a set with no randomness.
 const GENERATOR: &str = "hand-written (crypthix-vector-gen reproduces it)";
@@ -35,6 +35,18 @@ impl VectorSet {
         self.groups
             .iter()
             .flat_map(|(group, tests)| tests.iter().map(move |test| (*group, test)))
+    }
+
+    /// Keeps only the notes of flags that some test uses: a set made of groups that were part of
+    /// a larger one documents the flags of its own groups.
+    #[must_use]
+    pub(crate) fn with_used_notes(mut self) -> Self {
+        let used: BTreeSet<&str> = self
+            .tests()
+            .flat_map(|(_, test)| test.flags.iter().copied())
+            .collect();
+        self.notes.retain(|(flag, _, _)| used.contains(flag));
+        self
     }
 
     /// The file contents.
@@ -113,6 +125,7 @@ pub fn sets() -> Vec<VectorSet> {
         tv05::set(),
         tv07::set(),
         tv10::set(),
+        tv22::set(),
         tv11::set(),
         tv12::set(),
         tv13::set(),

@@ -26,6 +26,7 @@ mod tv04;
 mod tv05;
 mod tv07;
 mod tv10;
+mod tv10_candidates;
 mod tv10_split;
 mod tv11;
 mod tv12;
@@ -34,6 +35,7 @@ mod tv17;
 mod tv21;
 mod tv21_index;
 mod tv21_split;
+mod tv22;
 mod vector_set;
 mod zstd_frame;
 

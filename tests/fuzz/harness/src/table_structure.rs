@@ -2,14 +2,18 @@
 
 use std::fmt::Debug;
 
-use crypthix_core::table::{BlobRef, KeyEntry, LocatedRef, LocationEntry, ManifestRef, PackRecord};
+use crypthix_core::table::{
+    BlobRef, CandidateEntry, KeyEntry, LocatedRef, LocationEntry, ManifestRef, PackRecord,
+};
+use crypthix_core::tree::TreeEntry;
 use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 
 use crate::oracle::{OracleLimits, accepts};
 
-/// Reads `data` as one of six structures, chosen by its first byte (`ref`, `manifest-ref`,
-/// `pack-record`, `located-ref`, a key-table leaf, a location-tree leaf), and checks the result.
+/// Reads `data` as one of seven structures, chosen by its first byte (`ref`, `manifest-ref`,
+/// `pack-record`, `located-ref`, a key-table leaf, a location-tree leaf, a candidate entry), and
+/// checks the result.
 ///
 /// # Panics
 ///
@@ -23,7 +27,7 @@ pub fn table_structure(data: &[u8]) {
         Document::parse(body, &Limits::FORMAT_0).and_then(|document| read(document.root()))
     };
     let outcome: Result<(), FormatError> =
-        match selector % 6 {
+        match selector % 7 {
             0 => BlobRef::decode(body).map(|value| again(&value, BlobRef::write, BlobRef::read)),
             1 => ManifestRef::decode(body)
                 .map(|value| again(&value, ManifestRef::write, ManifestRef::read)),
@@ -36,9 +40,14 @@ pub fn table_structure(data: &[u8]) {
                 again(&value, KeyEntry::write_map, KeyEntry::read_map);
                 Ok(())
             }),
-            _ => item(|root| {
+            5 => item(|root| {
                 let value = LocationEntry::read_map(root)?;
                 again(&value, LocationEntry::write_map, LocationEntry::read_map);
+                Ok(())
+            }),
+            _ => item(|root| {
+                let value = CandidateEntry::read(root)?;
+                again(&value, CandidateEntry::write, CandidateEntry::read);
                 Ok(())
             }),
         };

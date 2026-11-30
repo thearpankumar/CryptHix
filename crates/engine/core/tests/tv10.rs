@@ -24,16 +24,16 @@ mod common;
 #[path = "common/split.rs"]
 mod split_input;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crypthix_core::blob::MetaKind;
 use crypthix_core::error::{ReadError, WriteError};
 use crypthix_core::pack::{LocKey, PackKind};
 use crypthix_core::table::{
-    BlobRef, EpochKeyring, EpochKeys, KeyEntry, LocatedRef, LocatedSource, LocationEntry,
-    ManifestRef, PackReader, PackRecord, PackTable,
+    BlobRef, CandidateEntry, EpochKeyring, EpochKeys, KeyEntry, LocatedRef, LocatedSource,
+    LocationEntry, ManifestRef, PackReader, PackRecord, PackTable,
 };
-use crypthix_core::tree::{TreeReader, TreeRoot, node_count, tree_shape};
+use crypthix_core::tree::{TreeEntry, TreeReader, TreeRoot, edited_shape, node_count, tree_shape};
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
 use crypthix_types::cbor::{Document, Encoder, Limits};
@@ -44,17 +44,23 @@ use serde_json::Value;
 use common::{VectorSet, comment, expect, usize_of};
 
 const FILE: &str = "crypthix/v0/tv-10-tables.json";
+const READS_FILE: &str = "crypthix/v0/tv-22-table-reads.json";
 
 /// The groups of TV-10 and their sizes.
-const GROUPS: [(&str, usize); 8] = [
-    ("StructureParse", 166),
-    ("NodeParse", 71),
-    ("Split", 19),
-    ("TreeRead", 39),
+const GROUPS: [(&str, usize); 5] = [
+    ("StructureParse", 190),
+    ("NodeParse", 82),
+    ("Split", 23),
+    ("Edit", 8),
+    ("DekWrapOpen", 12),
+];
+
+/// The groups of TV-22, which part 7d4 moved out of TV-10 (the same cases) and their sizes.
+const READ_GROUPS: [(&str, usize); 4] = [
+    ("TreeRead", 53),
     ("PackResolve", 19),
     ("InlineRecord", 11),
     ("LocatedTree", 15),
-    ("DekWrapOpen", 12),
 ];
 
 fn name(error: ReadError) -> &'static str {
@@ -97,6 +103,7 @@ fn structure(test: &Value) -> Result<(), &'static str> {
         "located-ref" => LocatedRef::decode(&bytes).map(|_| ()).map_err(format_name),
         "key-entry" => one(|item| KeyEntry::read_map(item).map(|_| ())),
         "location-entry" => one(|item| LocationEntry::read_map(item).map(|_| ())),
+        "gc-candidate" => one(|item| CandidateEntry::read(item).map(|_| ())),
         other => panic!("structure {other}"),
     }
 }
@@ -130,10 +137,52 @@ fn location_sequence(count: usize) -> Vec<u8> {
     encoder.finish(&Limits::FORMAT_0).expect("one item")
 }
 
+/// The shard of candidate entry `i`: 24 zero bytes then `u64be(i)`.
+fn candidate_shard(i: u64) -> ShardId {
+    let mut bytes = [0u8; 32];
+    bytes[24..].copy_from_slice(&i.to_be_bytes());
+    ShardId::try_from_bytes(bytes).expect("non-zero")
+}
+
+/// Candidate entry `i` of the pattern `gc-candidate-sequence`: sequence 1, time 0.
+fn candidate_entry(i: u64) -> CandidateEntry {
+    CandidateEntry {
+        shard_id: candidate_shard(i),
+        marked_at_seq: 1,
+        marked_at_time: 0,
+    }
+}
+
+/// The CBOR of a node of `count` candidate entries of the pattern.
+fn candidate_sequence(count: usize) -> Vec<u8> {
+    let mut encoder = Encoder::new();
+    encoder
+        .map(|map| {
+            map.entry(-1, |e| {
+                e.uint(0);
+                Ok(())
+            })?;
+            map.entry(-2, |e| {
+                e.array(|e| {
+                    for i in 1..=count as u64 {
+                        candidate_entry(i).write(e)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .expect("encodes");
+    encoder.finish(&Limits::FORMAT_0).expect("one item")
+}
+
 fn nodes(test: &Value) -> Result<u64, &'static str> {
     let bytes = if common::has_input(test, "pattern") {
-        assert_eq!(common::text(test, "pattern"), "location-sequence");
-        location_sequence(usize_of(common::int(test, "count")))
+        let count = usize_of(common::int(test, "count"));
+        match common::text(test, "pattern") {
+            "location-sequence" => location_sequence(count),
+            "gc-candidate-sequence" => candidate_sequence(count),
+            other => panic!("pattern {other}"),
+        }
     } else if common::has_input(test, "padLen") {
         common::padded(
             &common::input(test, "cbor"),
@@ -149,6 +198,7 @@ fn nodes(test: &Value) -> Result<u64, &'static str> {
     });
     match common::text(test, "kind") {
         "key-table" => node_count::<KeyEntry, BlobRef>(&bytes, level, None),
+        "gc-candidate" => node_count::<CandidateEntry, BlobRef>(&bytes, level, None),
         "location" => node_count::<LocationEntry, LocatedRef>(&bytes, level, parent.as_ref()),
         "pack-table" => node_count::<PackRecord, LocatedRef>(&bytes, level, parent.as_ref()),
         other => panic!("kind {other}"),
@@ -204,6 +254,12 @@ fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
             split_input::key(test, MetaKind::KeyTable).split_key(),
             limits,
         ),
+        ("gc-candidate", "gc-candidate-sequence") => tree_shape(
+            (1..=count as u64).map(candidate_entry),
+            &split_blob_ref(),
+            split_input::key(test, MetaKind::GcCandidate).split_key(),
+            limits,
+        ),
         ("location", "location-sequence") => tree_shape(
             (1..=count as u64).map(|i| {
                 let mut key = vec![2u8];
@@ -245,6 +301,11 @@ fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
         WriteError::Format(error) => error.name(),
         other => panic!("not a format error: {other:?}"),
     })?;
+    Ok(shape_text(&shape))
+}
+
+/// The widths of a shape as the vector writes them, its root's level and its count.
+fn shape_text(shape: &crypthix_core::tree::TreeShape) -> (String, u8, u64) {
     let widths = shape
         .widths
         .iter()
@@ -257,7 +318,34 @@ fn split(test: &Value) -> Result<(String, u8, u64), &'static str> {
         })
         .collect::<Vec<_>>()
         .join("/");
-    Ok((widths, shape.level, shape.count))
+    (widths, shape.level, shape.count)
+}
+
+/// An `Edit` test: the candidate tree of the entries `2, 4, ..., 2 × count`, edited by adding
+/// the entries `adds` and removing the entries `removes`.
+fn edit(test: &Value) -> Result<(String, u8, u64), &'static str> {
+    let count = common::int(test, "count");
+    assert_eq!(common::text(test, "kind"), "gc-candidate");
+    assert_eq!(common::text(test, "pattern"), "gc-candidate-evens");
+    let base = (1..=count).map(|i| candidate_entry(i * 2));
+    let mut changes: BTreeMap<Vec<u8>, Option<CandidateEntry>> = BTreeMap::new();
+    for n in common::input_ints(test, "removes") {
+        changes.insert(candidate_shard(n).as_bytes().to_vec(), None);
+    }
+    for n in common::input_ints(test, "adds") {
+        changes.insert(
+            candidate_shard(n).as_bytes().to_vec(),
+            Some(candidate_entry(n)),
+        );
+    }
+    let ring = ring(test, &[common::int(test, "epoch")]);
+    let key = split_input::key(test, MetaKind::GcCandidate);
+    edited_shape(base, changes, &key, &ring, split_input::limits(test))
+        .map(|shape| shape_text(&shape))
+        .map_err(|error| match error {
+            WriteError::Format(error) => error.name(),
+            other => panic!("not a format error: {other:?}"),
+        })
 }
 
 fn ring(test: &Value, epochs: &[u64]) -> EpochKeyring {
@@ -290,6 +378,27 @@ fn blobs(test: &Value) -> HashMap<BlobId, Vec<u8>> {
     out
 }
 
+/// Iterates the tree of entries `E` from `root` or looks one key up: the keys it holds in order,
+/// or whether the key was found.
+fn read_tree<E: TreeEntry>(
+    test: &Value,
+    root: TreeRoot<BlobRef>,
+    ring: &EpochKeyring,
+    source: impl FnMut(&BlobRef) -> Result<Vec<u8>, ReadError>,
+) -> Result<(Vec<u8>, bool), &'static str> {
+    let mut reader = TreeReader::<E, BlobRef, _>::new(root, ring, source).map_err(name)?;
+    if common::text(test, "mode") == "get" {
+        let key = common::input(test, "key");
+        let found = reader.get(&key).map_err(name)?;
+        return Ok((Vec::new(), found.is_some()));
+    }
+    let mut keys = Vec::new();
+    for entry in reader.iter() {
+        keys.extend_from_slice(&entry.map_err(name)?.key());
+    }
+    Ok((keys, false))
+}
+
 fn tree(test: &Value) {
     let ring = ring(test, &[2]);
     let mut store = blobs(test);
@@ -317,21 +426,10 @@ fn tree(test: &Value) {
             .cloned()
             .ok_or(ReadError::NotFound)
     };
-    let result: Result<(Vec<u8>, bool), &'static str> = (|| {
-        let mut reader =
-            TreeReader::<KeyEntry, BlobRef, _>::new(root, &ring, source).map_err(name)?;
-        if common::text(test, "mode") == "get" {
-            let key = common::input(test, "key");
-            let found = reader.get(&key).map_err(name)?;
-            return Ok((Vec::new(), found.is_some()));
-        }
-        let mut keys = Vec::new();
-        for entry in reader.iter() {
-            use crypthix_core::tree::TreeEntry as _;
-            keys.extend_from_slice(&entry.map_err(name)?.key());
-        }
-        Ok((keys, false))
-    })();
+    let result = match common::text(test, "kind") {
+        "gc-candidate" => read_tree::<CandidateEntry>(test, root, &ring, source),
+        _ => read_tree::<KeyEntry>(test, root, &ring, source),
+    };
     check(test, result, |(keys, found)| {
         if common::text(test, "mode") == "get" {
             assert_eq!(
@@ -488,56 +586,81 @@ fn dek(test: &Value) -> Result<[u8; 32], &'static str> {
         .map_err(name)
 }
 
+/// Runs one test of a group of TV-10 or TV-22.
+fn run(group: &str, test: &Value) {
+    match group {
+        "StructureParse" => check(test, structure(test), |()| {}),
+        "NodeParse" => check(test, nodes(test), |count| {
+            if test.get("count").is_some() {
+                assert_eq!(
+                    *count,
+                    common::output_int(test, "count"),
+                    "{}",
+                    comment(test)
+                );
+            }
+        }),
+        "Split" => check(test, split(test), |(widths, level, count)| {
+            assert_eq!(
+                widths,
+                common::text_output(test, "widths"),
+                "{}",
+                comment(test)
+            );
+            assert_eq!(u64::from(*level), common::output_int(test, "level"));
+            assert_eq!(*count, common::output_int(test, "count"));
+        }),
+        "Edit" => check(test, edit(test), |(widths, level, count)| {
+            assert_eq!(
+                widths,
+                common::text_output(test, "widths"),
+                "{}",
+                comment(test)
+            );
+            assert_eq!(u64::from(*level), common::output_int(test, "level"));
+            assert_eq!(*count, common::output_int(test, "count"));
+        }),
+        "TreeRead" => tree(test),
+        "PackResolve" => check(test, resolve(test), |blob| {
+            assert_eq!(*blob, common::output(test, "blob"), "{}", comment(test));
+        }),
+        "InlineRecord" => check(test, table(test), |()| {}),
+        "LocatedTree" => check(test, located(test), |found| {
+            let key = if common::text(test, "kind") == "pack-table" {
+                "packIds"
+            } else {
+                "pack"
+            };
+            assert_eq!(*found, common::output(test, key), "{}", comment(test));
+        }),
+        "DekWrapOpen" => check(test, dek(test), |key| {
+            assert_eq!(
+                key.to_vec(),
+                common::output(test, "dek"),
+                "{}",
+                comment(test)
+            );
+        }),
+        other => panic!("group {other}"),
+    }
+}
+
 #[test]
 fn storage_tables() {
     let set = VectorSet::load_exact(FILE, &GROUPS);
     for group in &set.test_groups {
         for test in &group.tests {
-            match group.kind.as_str() {
-                "StructureParse" => check(test, structure(test), |()| {}),
-                "NodeParse" => check(test, nodes(test), |count| {
-                    if test.get("count").is_some() {
-                        assert_eq!(
-                            *count,
-                            common::output_int(test, "count"),
-                            "{}",
-                            comment(test)
-                        );
-                    }
-                }),
-                "Split" => check(test, split(test), |(widths, level, count)| {
-                    assert_eq!(
-                        widths,
-                        common::text_output(test, "widths"),
-                        "{}",
-                        comment(test)
-                    );
-                    assert_eq!(u64::from(*level), common::output_int(test, "level"));
-                    assert_eq!(*count, common::output_int(test, "count"));
-                }),
-                "TreeRead" => tree(test),
-                "PackResolve" => check(test, resolve(test), |blob| {
-                    assert_eq!(*blob, common::output(test, "blob"), "{}", comment(test));
-                }),
-                "InlineRecord" => check(test, table(test), |()| {}),
-                "LocatedTree" => check(test, located(test), |found| {
-                    let key = if common::text(test, "kind") == "pack-table" {
-                        "packIds"
-                    } else {
-                        "pack"
-                    };
-                    assert_eq!(*found, common::output(test, key), "{}", comment(test));
-                }),
-                "DekWrapOpen" => check(test, dek(test), |key| {
-                    assert_eq!(
-                        key.to_vec(),
-                        common::output(test, "dek"),
-                        "{}",
-                        comment(test)
-                    );
-                }),
-                other => panic!("group {other}"),
-            }
+            run(&group.kind, test);
+        }
+    }
+}
+
+#[test]
+fn table_reads() {
+    let set = VectorSet::load_exact(READS_FILE, &READ_GROUPS);
+    for group in &set.test_groups {
+        for test in &group.tests {
+            run(&group.kind, test);
         }
     }
 }

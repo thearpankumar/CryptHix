@@ -7,13 +7,16 @@ use std::sync::OnceLock;
 use crypthix_core::blob::{MetaContext, MetaKey, MetaKind};
 use crypthix_core::error::ReadError;
 use crypthix_core::table::{BlobRef, EpochKeyring, EpochKeys, KeyEntry};
-use crypthix_core::tree::{TreeEntry, TreeReader, TreeRoot, write_sealed_tree};
+use crypthix_core::tree::{
+    ShapeLimits, TreeEntry, TreeReader, TreeRoot, write_sealed_tree, write_sealed_tree_with,
+};
 use crypthix_crypto::key::KdfKey;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, DekId, Epoch, ObjectId, VaultId};
 
-/// A tree of 4,097 key-table entries cut at keyed boundaries into leaves and inner nodes, sealed
-/// (about 80 nodes, at least three: two leaves and a root).
+/// A tree of sealed key-table nodes: one of 4,097 entries cut at keyed boundaries into leaves and
+/// inner nodes (about 80 nodes, at least three: two leaves and a root), and one of 600 entries cut
+/// by size alone (nodes of at most 3,000 bytes and no natural cut: forced cuts at every level).
 struct Fixture {
     ring: EpochKeyring,
     blobs: Vec<(BlobId, Vec<u8>)>,
@@ -33,36 +36,56 @@ fn entry(n: u32) -> KeyEntry {
     }
 }
 
-fn fixture() -> &'static Fixture {
-    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
-        let kek = KdfKey::from_bytes([5; 32]).expect("non-zero key");
-        let vault = VaultId::try_from_bytes([1; 16]).expect("non-zero ID");
-        let epoch = Epoch::try_new(1).expect("non-zero");
-        let mut ring = EpochKeyring::new(vault);
-        ring.insert(EpochKeys::derive(&kek, vault, epoch).expect("derives"))
-            .expect("inserts");
-        let key = MetaKey::derive(&kek, MetaContext::new(vault, MetaKind::KeyTable, epoch))
-            .expect("derives");
-        let entries: Vec<KeyEntry> = (0..4097).map(entry).collect();
-        let keys = entries.iter().map(|e| e.key().into_owned()).collect();
-        let (blobs, root) = write_sealed_tree(entries, &key).expect("builds");
-        assert!(blobs.len() >= 3, "{} nodes", blobs.len());
-        assert!(root.level >= 1);
-        let blobs = blobs
-            .into_iter()
-            .map(|blob| (*blob.blob_id(), blob.into_sealed()))
-            .collect();
-        Fixture {
-            ring,
-            blobs,
-            root,
-            keys,
-        }
-    })
+fn build(count: u32, by_size: bool) -> Fixture {
+    let kek = KdfKey::from_bytes([5; 32]).expect("non-zero key");
+    let vault = VaultId::try_from_bytes([1; 16]).expect("non-zero ID");
+    let epoch = Epoch::try_new(1).expect("non-zero");
+    let mut ring = EpochKeyring::new(vault);
+    ring.insert(EpochKeys::derive(&kek, vault, epoch).expect("derives"))
+        .expect("inserts");
+    let key =
+        MetaKey::derive(&kek, MetaContext::new(vault, MetaKind::KeyTable, epoch)).expect("derives");
+    let entries: Vec<KeyEntry> = (0..count).map(entry).collect();
+    let keys = entries.iter().map(|e| e.key().into_owned()).collect();
+    let (blobs, root) = if by_size {
+        // Only the size bound cuts: no item is ever 2^40 items after a candidate.
+        let shape = ShapeLimits {
+            fanout: 4096,
+            max_bytes: 3000,
+            min_items: 1 << 40,
+            target_shift: 5,
+        };
+        write_sealed_tree_with(entries, &key, shape).expect("builds")
+    } else {
+        write_sealed_tree(entries, &key).expect("builds")
+    };
+    assert!(blobs.len() >= 3, "{} nodes", blobs.len());
+    assert!(root.level >= 1);
+    let blobs = blobs
+        .into_iter()
+        .map(|blob| (*blob.blob_id(), blob.into_sealed()))
+        .collect();
+    Fixture {
+        ring,
+        blobs,
+        root,
+        keys,
+    }
 }
 
-/// The input is a mode byte (0 lists every entry, 1 looks one up), a two-byte number that picks
+/// The fixture the mode byte picks: bit 1 set takes the tree cut by size.
+fn fixture(by_size: bool) -> &'static Fixture {
+    static KEYED: OnceLock<Fixture> = OnceLock::new();
+    static SIZED: OnceLock<Fixture> = OnceLock::new();
+    if by_size {
+        SIZED.get_or_init(|| build(600, true))
+    } else {
+        KEYED.get_or_init(|| build(4097, false))
+    }
+}
+
+/// The input is a mode byte (bit 0: 0 lists every entry, 1 looks one up; bit 1: the tree cut by
+/// size instead of the tree cut at keyed boundaries), a two-byte number that picks
 /// the key to look up, and then edits of three bytes each: a blob, a position in it and a value
 /// to xor into the byte there. Edited blobs are what the source gives.
 ///
@@ -72,7 +95,8 @@ fn fixture() -> &'static Fixture {
 /// not `Binding`, more nodes are fetched than the tree has, or a lookup fetches more than one
 /// node per level (the root's level plus one).
 pub fn tree_read(data: &[u8]) {
-    let fixture = fixture();
+    let by_size = data.first().is_some_and(|mode| mode & 2 != 0);
+    let fixture = fixture(by_size);
     let (mode, pick, edits) = match data {
         [mode, hi, lo, edits @ ..] => (*mode, u16::from_be_bytes([*hi, *lo]), edits),
         _ => (0, 0, &[][..]),

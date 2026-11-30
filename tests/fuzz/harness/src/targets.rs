@@ -1,5 +1,6 @@
 //! The list of fuzz targets.
 
+use crate::candidate_read;
 use crate::{cbor_differential, cbor_document, cbor_structured, config_toml, cx_open, id_text};
 use crate::{chunker, data_blob_open, decompress, inner_plaintext};
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
 pub type Target = fn(&[u8]);
 
 /// Every target, by the name its fuzz binary and regression directory use.
-pub const TARGETS: [(&str, Target); 25] = [
+pub const TARGETS: [(&str, Target); 26] = [
     ("preamble", preamble),
     ("cbor_document", cbor_document),
     ("cbor_differential", cbor_differential),
@@ -38,4 +39,5 @@ pub const TARGETS: [(&str, Target); 25] = [
     ("table_load", table_load),
     ("root_open", root_open),
     ("vault_read", vault_read),
+    ("candidate_read", candidate_read),
 ];

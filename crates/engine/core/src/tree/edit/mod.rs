@@ -12,11 +12,15 @@ mod edit_tests;
 mod edit_tree;
 mod level_edit;
 mod old_levels;
+#[cfg(feature = "vectors")]
+mod shape;
 
 pub(crate) use base_nodes::BaseNodes;
 #[cfg(test)]
 pub(crate) use edit_tree::edit_tree;
 pub(crate) use edit_tree::{EditOutcome, edit_tree_avoiding};
+#[cfg(feature = "vectors")]
+pub use shape::edited_shape;
 
 use std::collections::BTreeMap;
 

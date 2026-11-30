@@ -326,12 +326,49 @@ pub fn write_sealed_tree<E: TreeEntry>(
     entries: impl IntoIterator<Item = E>,
     key: &MetaKey,
 ) -> Result<(Vec<SealedMeta>, TreeRoot<BlobRef>), WriteError> {
+    write_sealed(entries, key, NodeLimits::for_writing())
+}
+
+/// [`write_sealed_tree`] with the bounds and parameters of a node given. Public only with the
+/// `vectors` feature, for the fuzz fixtures that need a tree split by size or by count, which the
+/// keyed cuts of the format's own parameters almost never give.
+///
+/// # Errors
+///
+/// As [`write_sealed_tree`].
+///
+/// # Panics
+///
+/// As [`write_sealed_tree`].
+#[cfg(feature = "vectors")]
+pub fn write_sealed_tree_with<E: TreeEntry>(
+    entries: impl IntoIterator<Item = E>,
+    key: &MetaKey,
+    shape: ShapeLimits,
+) -> Result<(Vec<SealedMeta>, TreeRoot<BlobRef>), WriteError> {
+    write_sealed(
+        entries,
+        key,
+        NodeLimits {
+            fanout: shape.fanout,
+            max_bytes: shape.max_bytes,
+            min_items: shape.min_items,
+            target_shift: shape.target_shift,
+        },
+    )
+}
+
+fn write_sealed<E: TreeEntry>(
+    entries: impl IntoIterator<Item = E>,
+    key: &MetaKey,
+    limits: NodeLimits,
+) -> Result<(Vec<SealedMeta>, TreeRoot<BlobRef>), WriteError> {
     if key.context().kind() != E::KIND {
         return Err(FormatError::Binding.into());
     }
     let epoch = key.context().epoch();
     let mut blobs: Vec<SealedMeta> = Vec::new();
-    let mut writer = TreeWriter::new(
+    let mut writer = TreeWriter::with_limits(
         |_level: u8, cbor: &[u8]| {
             let sealed = seal_meta_blob(key, cbor)?;
             let reference = BlobRef::to_sealed(*sealed.blob_id(), sealed.sealed(), Some(epoch));
@@ -339,6 +376,7 @@ pub fn write_sealed_tree<E: TreeEntry>(
             Ok(reference)
         },
         key.split_key(),
+        limits,
     );
     for entry in entries {
         writer.push(entry)?;

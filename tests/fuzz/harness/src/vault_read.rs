@@ -24,7 +24,7 @@ use crypthix_core::root::{
     LastAccepted, OpenedRoot, ParsedRoot, RootInputs, VerifiedCertificate, VerifiedConfig,
     VerifiedDeviceSet,
 };
-use crypthix_core::table::{EpochKeyring, EpochKeys};
+use crypthix_core::table::{CandidateEntry, EpochKeyring, EpochKeys};
 use crypthix_core::write::{
     Base, Change, CommitOutcome, CommitParams, RootExtras, Writer, WriterLimits,
 };
@@ -35,12 +35,12 @@ use crypthix_types::backend::{
     Backend, BackendError, ByteRange, Capabilities, DeleteOutcome, ListEntry, ObjectMeta, PutMode,
     PutOutcome, ReadMode,
 };
-use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, KeyringGen, VaultId};
+use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, KeyringGen, ShardId, VaultId};
 use crypthix_types::registry::{Features, FormatVersion, SuiteId};
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 
 /// Files by name, in memory: all a backend needs to be for this target.
-struct Files(Mutex<BTreeMap<StoreKey, Vec<u8>>>);
+pub(crate) struct Files(pub(crate) Mutex<BTreeMap<StoreKey, Vec<u8>>>);
 
 impl Backend for Files {
     fn capabilities(&self) -> Capabilities {
@@ -122,18 +122,39 @@ const FILES: [(&str, bool, usize, u64); 3] = [
     ("secret", true, 90_000, 3),
 ];
 
-struct World {
-    stored: BTreeMap<StoreKey, Vec<u8>>,
-    shards: Vec<StoreKey>,
-    ring: EpochKeyring,
-    root: OpenedRoot,
+pub(crate) struct World {
+    pub(crate) stored: BTreeMap<StoreKey, Vec<u8>>,
+    pub(crate) shards: Vec<StoreKey>,
+    pub(crate) ring: EpochKeyring,
+    pub(crate) root: OpenedRoot,
     signer: SigningKey,
     device_id: DeviceId,
 }
 
 fn world() -> &'static World {
     static WORLD: OnceLock<World> = OnceLock::new();
-    WORLD.get_or_init(build)
+    WORLD.get_or_init(|| build(None))
+}
+
+/// The same vault, whose root names a candidate tree of `CANDIDATES` entries (written by the
+/// test-only `commit_with_candidates`).
+pub(crate) fn candidate_world() -> &'static World {
+    static WORLD: OnceLock<World> = OnceLock::new();
+    WORLD.get_or_init(|| build(Some(&candidates())))
+}
+
+/// How many candidates the root of [`candidate_world`] names.
+pub(crate) const CANDIDATES: u8 = 40;
+
+/// The candidates of [`candidate_world`]: the shards `[n; 32]`, from 1.
+pub(crate) fn candidates() -> Vec<CandidateEntry> {
+    (1..=CANDIDATES)
+        .map(|n| CandidateEntry {
+            shard_id: ShardId::try_from_bytes([n; 32]).expect("non-zero"),
+            marked_at_seq: u64::from(n),
+            marked_at_time: 1_700_000_000,
+        })
+        .collect()
 }
 
 /// What the vault trusts: one device, one epoch, a config and a device set.
@@ -210,7 +231,7 @@ fn changes() -> Vec<Change<'static>> {
         .collect()
 }
 
-fn build() -> World {
+fn build(candidates: Option<&[CandidateEntry]>) -> World {
     let trust = trust();
     let active = ActiveEpoch::from_verified(trust.epoch, hash_of(12), &trust.kek);
     let inputs = RootInputs {
@@ -246,10 +267,11 @@ fn build() -> World {
         now: 1_700_000_000,
     };
     let writer = Writer::new(&backend, &trust.ring, &gear, WriterLimits::DEFAULT);
-    let CommitOutcome::Committed(file) = writer
-        .commit(Base::Empty, changes(), &params)
-        .expect("commits")
-    else {
+    let outcome = match candidates {
+        Some(entries) => writer.commit_with_candidates(Base::Empty, changes(), &params, entries),
+        None => writer.commit(Base::Empty, changes(), &params),
+    };
+    let CommitOutcome::Committed(file) = outcome.expect("commits") else {
         panic!("a first commit commits");
     };
     let root = ParsedRoot::parse(file.bytes(), &trust.config)
@@ -320,6 +342,18 @@ fn read_all(world: &World, stored: BTreeMap<StoreKey, Vec<u8>>) -> Vec<Option<Ve
 /// If a read returns data other than what was written, or a complete read is short.
 pub fn vault_read(data: &[u8]) {
     let world = world();
+    let (stored, edited) = edit_shards(world, data);
+    let results = read_all(world, stored);
+    for ((name, _, len, seed), result) in FILES.iter().zip(results) {
+        match result {
+            Some(bytes) => assert_eq!(bytes, noise(*len, *seed), "{name} read as other data"),
+            None => assert!(edited, "{name} did not read from an untouched store"),
+        }
+    }
+}
+
+/// Applies the edits of `data` to the stored shards of `world`; whether any changed a shard.
+pub(crate) fn edit_shards(world: &World, data: &[u8]) -> (BTreeMap<StoreKey, Vec<u8>>, bool) {
     let mut stored = world.stored.clone();
     let mut edited = false;
     for edit in data.as_chunks::<4>().0.iter().take(16) {
@@ -352,11 +386,5 @@ pub fn vault_read(data: &[u8]) {
             }
         }
     }
-    let results = read_all(world, stored);
-    for ((name, _, len, seed), result) in FILES.iter().zip(results) {
-        match result {
-            Some(bytes) => assert_eq!(bytes, noise(*len, *seed), "{name} read as other data"),
-            None => assert!(edited, "{name} did not read from an untouched store"),
-        }
-    }
+    (stored, edited)
 }

@@ -49,6 +49,8 @@ mod tree_writer;
 
 pub use edit::edit;
 pub(crate) use edit::edit_avoiding;
+#[cfg(feature = "vectors")]
+pub use edit::edited_shape;
 pub(crate) use limits::NodeLimits;
 pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES, MIN_NODE_ITEMS, TARGET_SHIFT};
 pub use node::Child;
@@ -63,6 +65,8 @@ pub use tree_entry::TreeEntry;
 pub use tree_reader::{TreeIter, TreeReader};
 pub use tree_ref::TreeRef;
 pub use tree_root::TreeRoot;
+#[cfg(feature = "vectors")]
+pub use tree_writer::write_sealed_tree_with;
 #[cfg(feature = "vectors")]
 pub use tree_writer::{ShapeLimits, TreeShape, tree_shape};
 pub use tree_writer::{TreeWriter, write_sealed_tree};

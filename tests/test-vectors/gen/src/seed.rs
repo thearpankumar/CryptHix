@@ -61,6 +61,9 @@ pub enum SeedTarget {
     /// The `vault_read` target's input: edits of four bytes (a pick of a stored shard whose top
     /// two bits choose flip, cut, empty or delete, two bytes of position, a value to xor).
     VaultRead,
+    /// The `candidate_read` target's input: the edits of `vault_read`, of a vault whose root
+    /// names a candidate tree.
+    CandidateRead,
 }
 
 impl SeedTarget {
@@ -91,6 +94,7 @@ impl SeedTarget {
             SeedTarget::IndexRead => &["index_read"],
             SeedTarget::RootOpen => &["root_open"],
             SeedTarget::VaultRead => &["vault_read"],
+            SeedTarget::CandidateRead => &["candidate_read"],
         }
     }
 }
@@ -260,6 +264,7 @@ fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Opti
             "located-ref",
             "key-entry",
             "location-entry",
+            "gc-candidate",
         ]
         .iter()
         .position(|name| *name == structure)?;
@@ -269,9 +274,15 @@ fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Opti
             bytes: [&[u8::try_from(selector).ok()?][..], cbor].concat(),
         });
     }
-    let kind = ["key-table", "location", "pack-table", "index"]
-        .iter()
-        .position(|name| Some(*name) == named("kind"))?;
+    let kind = [
+        "key-table",
+        "location",
+        "pack-table",
+        "index",
+        "gc-candidate",
+    ]
+    .iter()
+    .position(|name| Some(*name) == named("kind"))?;
     let level = u8::try_from(int_input(test, "level")?).ok()?;
     Some(Seed {
         target: SeedTarget::TreeNode,
@@ -281,7 +292,7 @@ fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Opti
 }
 
 /// The `tree_read` seeds: a mode, a key number and edits of a blob byte.
-const TREE_READS: [(&str, &[u8]); 8] = [
+const TREE_READS: [(&str, &[u8]); 12] = [
     ("list", &[0, 0, 0]),
     ("get-first", &[1, 0, 0]),
     ("get-last", &[1, 0x10, 0x00]),
@@ -290,6 +301,11 @@ const TREE_READS: [(&str, &[u8]); 8] = [
     ("list-edit-small-leaf", &[0, 0, 0, 1, 0, 40, 4]),
     ("get-edit-root", &[1, 0, 5, 2, 0, 0, 0xff]),
     ("list-edit-twice", &[0, 0, 0, 0, 0, 9, 1, 0, 0, 9, 1]),
+    // The tree cut by size (mode bit 1).
+    ("sized-list", &[2, 0, 0]),
+    ("sized-get-last", &[3, 0x01, 0x40, 0]),
+    ("sized-list-edit-root", &[2, 0, 0, 40, 0, 30, 1]),
+    ("sized-list-edit-leaf", &[2, 0, 0, 0, 0x01, 0x00, 0x80]),
 ];
 
 /// The `table_load` seeds: a mode and edits of the located ref of the pack table's root (0) or
@@ -404,7 +420,7 @@ pub fn seeds() -> Vec<Seed> {
                             });
                         }
                         // The structures and nodes of TV-10 also seed their own targets.
-                        if set.set == "TV-10" || set.set == "TV-21" {
+                        if set.set == "TV-10" || set.set == "TV-21" || set.set == "TV-22" {
                             out.extend(table_seeds(prefix, index, test, bytes));
                         }
                         // The CBOR targets take at most 4,096 bytes; an 8 KiB header is for
@@ -480,12 +496,22 @@ fn vault_read_seeds() -> Vec<Seed> {
         "emptied-then-flipped".to_owned(),
         vec![0xc0, 0, 0, 1, 0x00, 0, 0, 1],
     ));
+    // The same scripts edit the vault of `vault_read` and the one whose root names candidates.
     scripts
         .into_iter()
-        .map(|(name, bytes)| Seed {
-            target: SeedTarget::VaultRead,
-            name: format!("vault-read-{name}"),
-            bytes,
+        .flat_map(|(name, bytes)| {
+            [
+                Seed {
+                    target: SeedTarget::VaultRead,
+                    name: format!("vault-read-{name}"),
+                    bytes: bytes.clone(),
+                },
+                Seed {
+                    target: SeedTarget::CandidateRead,
+                    name: format!("candidate-read-{name}"),
+                    bytes,
+                },
+            ]
         })
         .collect()
 }

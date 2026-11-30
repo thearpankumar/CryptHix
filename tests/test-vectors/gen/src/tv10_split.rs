@@ -23,7 +23,7 @@ fn int(value: usize) -> i64 {
     i64::try_from(value).expect("small")
 }
 
-fn blob_ref() -> Vec<u8> {
+pub(crate) fn blob_ref() -> Vec<u8> {
     map(&[(-1, bstr(&[1; 32])), (-2, bstr(&[2; 32])), (-3, uint(2))])
 }
 
@@ -330,6 +330,10 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
             true,
         ),
     ];
+    let mut table = table;
+    for (comment, flag, count, bounds) in crate::tv10_candidates::split_rows() {
+        table.push((comment, flag, "gc-candidate", count, 0, 0, bounds, true));
+    }
     for (comment, flag, kind, count, shards, ref_shards, bounds, ok) in table {
         let (entries, reference, pattern): (Vec<Item>, Vec<u8>, &str) = match kind {
             "key-table" => (
@@ -342,6 +346,11 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
                 located(ref_shards),
                 "location-sequence",
             ),
+            "gc-candidate" => (
+                crate::tv10_candidates::split_entries(count),
+                blob_ref(),
+                "gc-candidate-sequence",
+            ),
             _ => (
                 (0..count as u64).map(|i| pack_record(i, shards)).collect(),
                 located(ref_shards),
@@ -351,6 +360,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         let kind_byte = match kind {
             "key-table" => 0x04,
             "location" => 0x05,
+            "gc-candidate" => 0x08,
             _ => 0x06,
         };
         let result = split::widths(entries, &reference, bounds, kind_byte);
@@ -362,7 +372,7 @@ pub(crate) fn split_tests() -> Vec<TestCase> {
         if kind == "pack-table" {
             inputs.push(("shards", Input::Int(int(shards))));
         }
-        if kind != "key-table" {
+        if kind != "key-table" && kind != "gc-candidate" {
             inputs.push(("refShards", Input::Int(int(ref_shards))));
         }
         tests.push(split::case(comment, flag, inputs, count, bounds, result));

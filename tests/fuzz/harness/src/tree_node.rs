@@ -3,7 +3,7 @@
 use crypthix_core::blob::seal_meta_blob;
 use crypthix_core::error::ReadError;
 use crypthix_core::table::{
-    BlobRef, EpochKeyring, EpochKeys, LocatedRef, LocationEntry, PackRecord,
+    BlobRef, CandidateEntry, EpochKeyring, EpochKeys, LocatedRef, LocationEntry, PackRecord,
 };
 use crypthix_core::tree::{MAX_NODE_BYTES, TreeEntry, TreeReader, TreeRef, TreeRoot, node_count};
 use crypthix_crypto::hash::Hash32;
@@ -17,7 +17,7 @@ use crate::oracle::{OracleLimits, accepts};
 const FANOUT: u64 = 4096;
 
 /// Reads `data` as a node: its first byte picks the kind (key table, location, pack table, path
-/// index), its
+/// index, candidate), its
 /// second the level, modulo 17, and the rest is the node's CBOR. A node that reads is also made
 /// the root of a tree, with the right count and with one more.
 ///
@@ -32,11 +32,12 @@ pub fn tree_node(data: &[u8]) {
         return;
     };
     let level = level % 17;
-    match kind % 4 {
+    match kind % 5 {
         0 => run::<crypthix_core::table::KeyEntry, BlobRef>(rest, level),
         1 => run::<LocationEntry, LocatedRef>(rest, level),
         2 => run::<PackRecord, LocatedRef>(rest, level),
-        _ => run::<crypthix_core::index::IndexEntry, BlobRef>(rest, level),
+        3 => run::<crypthix_core::index::IndexEntry, BlobRef>(rest, level),
+        _ => run::<CandidateEntry, BlobRef>(rest, level),
     }
 }
 
