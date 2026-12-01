@@ -88,6 +88,33 @@ impl World {
     }
 }
 
+/// The commit's record holds a blob only if the entry under its key is that blob's own: an entry
+/// of another blob under the key (which the writer never makes) does not make a blob "stored".
+#[test]
+fn a_record_entry_of_another_blob_under_a_key_does_not_make_that_blob_stored() {
+    let one = LocKey::meta(0x03, &BlobId::try_from_bytes([1; 32]).expect("non-zero")).expect("key");
+    let other =
+        LocKey::meta(0x03, &BlobId::try_from_bytes([2; 32]).expect("non-zero")).expect("key");
+    let entry = |loc_key: &LocKey| LocationEntry {
+        loc_key: loc_key.clone(),
+        pack_id: crypthix_types::id::PackId::try_from_bytes([3; 16]).expect("non-zero"),
+    };
+    let mut stored = Stored::new();
+    stored.insert(one.as_bytes().to_vec(), Some(entry(&one)));
+    stored.insert(other.as_bytes().to_vec(), Some(entry(&one)));
+    assert!(Absent::SafeIfStored(&stored).stored(&one), "its own entry");
+    assert!(
+        !Absent::SafeIfStored(&stored).stored(&other),
+        "another blob's entry under its key"
+    );
+    stored.insert(other.as_bytes().to_vec(), None);
+    assert!(
+        !Absent::SafeIfStored(&stored).stored(&other),
+        "a removed entry"
+    );
+    assert!(!Absent::Error.stored(&one) && !Absent::Avoid.stored(&one));
+}
+
 #[test]
 fn an_epoch_the_ring_does_not_hold_is_an_error_for_every_caller_and_never_safe() {
     let world = world();
