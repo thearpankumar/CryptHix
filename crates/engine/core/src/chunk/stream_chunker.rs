@@ -7,7 +7,7 @@ use crypthix_crypto::secure_mem::SecretBuf;
 
 use crate::blob::ObjectClass;
 use crate::chunk::cut;
-use crate::chunk::{ChunkParams, ChunkRef, GearTable, StreamError};
+use crate::chunk::{ChunkParams, ChunkRef, GearTable, StreamError, WipedWindow};
 
 // How many windows this thread mapped, for the test that a commit maps one for all its objects.
 #[cfg(test)]
@@ -20,6 +20,11 @@ thread_local! {
 pub(crate) fn windows_mapped() -> usize {
     WINDOWS.with(std::cell::Cell::get)
 }
+
+/// The most a reader is lent in one call, 64 KiB: what a reader may write is what `touched` must
+/// cover, so a small file wipes 64 KiB and not the whole 2 MiB window. A big file takes more
+/// reads to fill a window; the loop is the same and so are the chunks.
+const LEND: usize = 64 * 1024;
 
 /// Cuts the bytes of a reader, for an object of a class, into the same chunks
 /// [`Chunks`](crate::chunk::Chunks) gives for them in memory (FS-52), through a window of
@@ -53,7 +58,8 @@ pub struct StreamChunker<'g, R> {
     reader: R,
     params: ChunkParams,
     window: SecretBuf,
-    /// The most bytes of the window that have held input: what a reuse must wipe.
+    /// The most bytes of the window that a reader may have written: the end of every slice it
+    /// was lent, whatever it reported. What a reuse must wipe.
     touched: usize,
     /// Start of the bytes not yet cut.
     start: usize,
@@ -109,9 +115,9 @@ impl<'g, R: Read> StreamChunker<'g, R> {
         class: ObjectClass,
         reader: R,
         params: ChunkParams,
-        window: Option<SecretBuf>,
+        window: Option<WipedWindow>,
     ) -> Result<Self, StreamError> {
-        let window = match window {
+        let window = match window.map(WipedWindow::into_buffer) {
             // A window that was wiped and has the size this chunker needs.
             Some(window) if window.as_slice().len() == params.max * 2 => window,
             _ => {
@@ -138,9 +144,9 @@ impl<'g, R: Read> StreamChunker<'g, R> {
         })
     }
 
-    /// A chunker that uses `window` (from [`into_window`](Self::into_window), or any buffer of
-    /// the size a chunker needs: a buffer of another size is replaced by a new one) instead of
-    /// mapping a new 2 MiB window, which costs more than a small file's whole chunking.
+    /// A chunker that uses `window` (from [`into_window`](Self::into_window) or
+    /// [`WipedWindow::new`]; one of another size is replaced by a new one) instead of mapping a
+    /// new 2 MiB window, which costs more than a small file's whole chunking.
     ///
     /// # Errors
     ///
@@ -149,21 +155,22 @@ impl<'g, R: Read> StreamChunker<'g, R> {
         gear: &'g GearTable,
         class: ObjectClass,
         reader: R,
-        window: Option<SecretBuf>,
+        window: Option<WipedWindow>,
     ) -> Result<Self, StreamError> {
         Self::with_params_and_window(gear, class, reader, ChunkParams::FORMAT_0, window)
     }
 
-    /// Ends the chunker and gives its window back, wiped: everything that was read into it is
-    /// zero again (the part that held input, which is all a wipe has to touch), so it can serve
-    /// the next object and holds no plaintext of this one.
+    /// Ends the chunker and gives its window back, wiped: every byte the reader may have written
+    /// is zero again, whatever the reader reported and whether the chunker ended well or failed
+    /// (the part that was lent to the reader, which is all a wipe has to touch), so it can serve
+    /// the next object and holds nothing of this one.
     #[must_use]
-    pub fn into_window(mut self) -> SecretBuf {
+    pub fn into_window(mut self) -> WipedWindow {
         let used = self.touched.min(self.window.as_slice().len());
         if let Some(part) = self.window.as_mut_slice().get_mut(..used) {
             part.fill(0);
         }
-        self.window
+        WipedWindow::from_wiped(self.window)
     }
 
     /// The next chunk, or `None` after the last one. An empty input has no chunks.
@@ -220,6 +227,12 @@ impl<'g, R: Read> StreamChunker<'g, R> {
                 Some(free) if !free.is_empty() => free,
                 _ => break,
             };
+            let lent = free.len().min(LEND);
+            // What is lent, not what the reader reports: a `Read` may write its whole buffer
+            // and report less, report nothing or fail, and everything it may have written is
+            // what a wipe must cover.
+            self.touched = self.touched.max(self.end + lent);
+            let (free, _) = free.split_at_mut(lent);
             match self.reader.read(free) {
                 Ok(0) => {
                     self.eof = true;
@@ -229,10 +242,7 @@ impl<'g, R: Read> StreamChunker<'g, R> {
                 Ok(read) if read > free.len() => {
                     return Err(io::Error::from(ErrorKind::InvalidData).into());
                 }
-                Ok(read) => {
-                    self.end += read;
-                    self.touched = self.touched.max(self.end);
-                }
+                Ok(read) => self.end += read,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => return Err(error.into()),
             }
@@ -654,10 +664,198 @@ mod tests {
         assert_eq!(all(&mut reused), all(&mut fresh));
     }
 
+    /// A reader made of a closure, called with the buffer it is lent.
+    struct Scripted<F>(F);
+
+    impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for Scripted<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (self.0)(buf)
+        }
+    }
+
+    /// Every byte of the lent buffer is overwritten with `junk`, which the reader then does not
+    /// report (or reports wrongly): the buffer is scratch space as far as the reader is concerned.
+    fn scribble(buf: &mut [u8], junk: u8) {
+        buf.fill(junk);
+    }
+
+    fn all_zero(window: &WipedWindow) -> bool {
+        window.as_slice().iter().all(|byte| *byte == 0)
+    }
+
+    /// Runs `chunker` to its first error or its end and gives the window back.
+    fn drain<R: Read>(mut chunker: StreamChunker<'_, R>) -> (Result<(), StreamError>, WipedWindow) {
+        let outcome = loop {
+            match chunker.next_chunk() {
+                Ok(Some(_)) => {}
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        (outcome, chunker.into_window())
+    }
+
+    #[test]
+    fn a_reader_that_fills_its_whole_buffer_and_reports_less_leaves_a_zero_window() {
+        let gear = table(1);
+        let mut calls = 0;
+        let reader = Scripted(|buf: &mut [u8]| {
+            calls += 1;
+            scribble(buf, 0xAA);
+            Ok(if calls == 1 { 10 } else { 0 })
+        });
+        let chunker = StreamChunker::new(&gear, ObjectClass::Ordinary, reader).expect("window");
+        let (outcome, window) = drain(chunker);
+        assert!(outcome.is_ok());
+        assert_eq!(
+            window.as_slice().len(),
+            2 << 20,
+            "a window of the real size"
+        );
+        assert!(all_zero(&window));
+    }
+
+    #[test]
+    fn a_reader_that_fills_its_whole_buffer_and_returns_zero_leaves_a_zero_window() {
+        let gear = table(1);
+        let reader = Scripted(|buf: &mut [u8]| {
+            scribble(buf, 0xAB);
+            Ok(0)
+        });
+        let chunker = StreamChunker::new(&gear, ObjectClass::Ordinary, reader).expect("window");
+        let (outcome, window) = drain(chunker);
+        assert!(outcome.is_ok());
+        assert!(all_zero(&window));
+    }
+
+    #[test]
+    fn a_reader_that_writes_and_is_interrupted_leaves_a_zero_window() {
+        let gear = table(1);
+        let mut calls = 0;
+        let reader = Scripted(|buf: &mut [u8]| {
+            calls += 1;
+            scribble(buf, 0xAC);
+            match calls {
+                1 => Err(io::Error::from(ErrorKind::Interrupted)),
+                2 => Ok(3),
+                _ => Ok(0),
+            }
+        });
+        let chunker = StreamChunker::new(&gear, ObjectClass::Ordinary, reader).expect("window");
+        let (outcome, window) = drain(chunker);
+        assert!(outcome.is_ok());
+        assert!(all_zero(&window));
+    }
+
+    #[test]
+    fn a_reader_that_writes_and_fails_leaves_a_zero_window() {
+        let gear = table(1);
+        let reader = Scripted(|buf: &mut [u8]| {
+            scribble(buf, 0xAD);
+            Err(io::Error::other("disk"))
+        });
+        let chunker = StreamChunker::new(&gear, ObjectClass::Ordinary, reader).expect("window");
+        let (outcome, window) = drain(chunker);
+        assert!(matches!(outcome, Err(StreamError::Io(_))));
+        assert!(all_zero(&window));
+    }
+
+    #[test]
+    fn a_reader_that_reports_more_than_it_was_lent_is_an_exact_error_and_leaves_a_zero_window() {
+        let gear = table(1);
+        let reader = Scripted(|buf: &mut [u8]| {
+            scribble(buf, 0xAE);
+            Ok(buf.len() + 1)
+        });
+        let mut chunker = StreamChunker::new(&gear, ObjectClass::Ordinary, reader).expect("window");
+        match chunker.next_chunk() {
+            Err(StreamError::Io(error)) => assert_eq!(error.kind(), ErrorKind::InvalidData),
+            other => panic!("expected InvalidData, got {other:?}"),
+        }
+        assert!(matches!(chunker.next_chunk(), Err(StreamError::Failed)));
+        assert!(all_zero(&chunker.into_window()));
+    }
+
+    #[test]
+    fn a_reader_that_writes_and_panics_leaves_a_zero_window() {
+        let gear = table(1);
+        let reader = Scripted(|buf: &mut [u8]| -> io::Result<usize> {
+            scribble(buf, 0xAF);
+            panic!("the reader panics after it wrote");
+        });
+        let mut chunker = StreamChunker::new(&gear, ObjectClass::Ordinary, reader).expect("window");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            chunker.next_chunk().map(|chunk| chunk.is_some())
+        }));
+        assert!(outcome.is_err(), "the panic reaches the caller");
+        assert!(all_zero(&chunker.into_window()));
+    }
+
+    #[test]
+    fn a_window_reused_after_a_scribbling_reader_shows_the_next_reader_only_zeros() {
+        let gear = table(1);
+        let mut calls = 0;
+        let first = Scripted(|buf: &mut [u8]| {
+            calls += 1;
+            scribble(buf, 0xC3);
+            Ok(if calls == 1 { 100 } else { 0 })
+        });
+        let (outcome, window) =
+            drain(StreamChunker::new(&gear, ObjectClass::Ordinary, first).expect("window"));
+        assert!(outcome.is_ok());
+        let mut seen = Vec::new();
+        let second = Scripted(|buf: &mut [u8]| {
+            seen.push(buf.iter().all(|byte| *byte == 0));
+            Ok(0)
+        });
+        let (outcome, _) = drain(
+            StreamChunker::with_window(&gear, ObjectClass::Ordinary, second, Some(window))
+                .expect("reuses"),
+        );
+        assert!(outcome.is_ok());
+        assert_eq!(
+            seen,
+            [true],
+            "the first buffer the second reader is lent is all zero"
+        );
+    }
+
+    /// Bounded slices only change how many reads fill a window, never where a cut falls: a
+    /// reader that hands over what it is lent gives the chunks of the data in memory, whatever
+    /// its steps are (the existing streaming-equals-memory properties cover the sizes).
+    #[test]
+    fn lending_less_than_the_free_window_changes_no_chunk() {
+        let gear = table(3);
+        let data = pseudo_random(9, 5_000_000);
+        let mut sizes = Vec::new();
+        let mut at = 0;
+        let mut lent = Vec::new();
+        let reader = Scripted(|buf: &mut [u8]| {
+            lent.push(buf.len());
+            let len = buf.len().min(data.len() - at);
+            buf[..len].copy_from_slice(&data[at..at + len]);
+            at += len;
+            Ok(len)
+        });
+        let mut chunker = StreamChunker::new(&gear, ObjectClass::Ordinary, reader).expect("window");
+        while let Some(chunk) = chunker.next_chunk().expect("reads") {
+            sizes.push(chunk.bytes().len());
+        }
+        let expected: Vec<usize> = crate::chunk::Chunks::new(&gear, ObjectClass::Ordinary, &data)
+            .map(|range| range.len())
+            .collect();
+        assert_eq!(sizes, expected);
+        assert!(
+            lent.iter().all(|len| *len <= LEND),
+            "no read is lent more than {LEND}"
+        );
+        assert!(lent.contains(&LEND));
+    }
+
     #[test]
     fn a_window_of_another_size_is_replaced_and_an_empty_object_leaves_a_zero_window() {
         let gear = table(1);
-        let small = SecretBuf::try_zeroed(4096).expect("maps");
+        let small = WipedWindow::from_wiped(SecretBuf::try_zeroed(4096).expect("maps"));
         let data = pseudo_random(1, 3_000_000);
         let mut chunker =
             StreamChunker::with_window(&gear, ObjectClass::Secret, data.as_slice(), Some(small))

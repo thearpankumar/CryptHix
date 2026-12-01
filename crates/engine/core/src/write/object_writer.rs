@@ -56,7 +56,7 @@ pub(crate) struct State<'w> {
     pub(crate) compressor: Compressor,
     /// The chunker's window, kept between objects and wiped after each (the part that held input):
     /// mapping 2 MiB for every small file cost more than chunking it.
-    pub(crate) window: Option<crypthix_crypto::secure_mem::SecretBuf>,
+    pub(crate) window: Option<crate::chunk::WipedWindow>,
 }
 
 impl Drop for State<'_> {

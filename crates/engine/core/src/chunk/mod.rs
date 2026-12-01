@@ -23,6 +23,7 @@ mod stream_chunker;
 #[cfg(all(test, feature = "vectors"))]
 pub(crate) use stream_chunker::windows_mapped;
 mod stream_error;
+mod wiped_window;
 
 pub(crate) use chunk_params::ChunkParams;
 pub use chunk_ref::ChunkRef;
@@ -33,3 +34,4 @@ pub(crate) use object_shape::ChunkCount;
 pub use object_shape::ObjectShape;
 pub use stream_chunker::StreamChunker;
 pub use stream_error::StreamError;
+pub use wiped_window::WipedWindow;
