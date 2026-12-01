@@ -76,3 +76,8 @@ required-features = ["vectors"]
 [[bench]]
 name = "pipeline"
 harness = false
+
+[[bench]]
+name = "scale"
+harness = false
+required-features = ["vectors"]
