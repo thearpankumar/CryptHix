@@ -54,6 +54,9 @@ pub(crate) struct State<'w> {
     pub(crate) meta: MetaPacks<'w>,
     pub(crate) key_entries: BTreeMap<Vec<u8>, Option<KeyEntry>>,
     pub(crate) compressor: Compressor,
+    /// The chunker's window, kept between objects and wiped after each (the part that held input):
+    /// mapping 2 MiB for every small file cost more than chunking it.
+    pub(crate) window: Option<crypthix_crypto::secure_mem::SecretBuf>,
 }
 
 impl Drop for State<'_> {
@@ -61,6 +64,7 @@ impl Drop for State<'_> {
         // On every path, errors included, nothing of an object stays in zstd's memory.
         self.compressor.wipe();
         self.data.wipe();
+        self.window = None;
     }
 }
 
@@ -289,7 +293,7 @@ fn write_chunks(
     let keys = ChunkKeys::derive(&id.dek, &id.salt, context)?;
     let verify_keys = ChunkKeys::derive(&id.dek, &id.salt, context)?;
     let mut mac = ManifestKeys::derive(&id.dek, &id.salt, context)?.plaintext_mac();
-    let mut chunker = StreamChunker::new(ctx.gear, class, source)?;
+    let mut chunker = StreamChunker::with_window(ctx.gear, class, source, state.window.take())?;
     let mut sealer: Option<ObjectSealer<'_>> = None;
     let mut handle = 0;
     let mut current: HashMap<BlobId, Known> = HashMap::new();
@@ -356,7 +360,9 @@ fn write_chunks(
         }
         chunks.push(manifest_chunk);
     }
-    drop(chunker);
+    // Wiped, and kept for the next object; on an error above, it is dropped (wiped) with the
+    // chunker and the next object maps a new one.
+    state.window = Some(chunker.into_window());
     let count = match sealer {
         Some(sealer) => sealer.finish()?,
         None => ObjectSealer::new(&keys, ObjectShape::new(class, ChunkCount::Zero)).finish()?,

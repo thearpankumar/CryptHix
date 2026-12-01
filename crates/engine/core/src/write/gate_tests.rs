@@ -562,3 +562,20 @@ fn a_vault_whose_root_lists_more_than_the_limit_recovers_by_a_marking_commit() {
         assert!(after.is_ok(), "ordinary commits work again");
     }
 }
+
+#[test]
+fn a_commit_maps_one_chunker_window_for_all_its_objects() {
+    // A window of 2 MiB per object cost half a millisecond of the 2.4 a small file took: one
+    // window serves every object of a commit, wiped after each (the part that held input).
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let before = crate::chunk::windows_mapped();
+    let files: Vec<Change<'static>> = (0..40u8)
+        .map(|n| put_owned(&format!("f{n:02}"), ObjectClass::Ordinary, vec![n; 64]))
+        .collect();
+    let _outcome = vault
+        .commit_to(&backend, Base::Empty, files)
+        .expect("commits");
+    let mapped = crate::chunk::windows_mapped() - before;
+    assert!(mapped <= 2, "{mapped} windows for 40 objects");
+}

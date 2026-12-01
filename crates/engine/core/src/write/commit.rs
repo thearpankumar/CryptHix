@@ -288,6 +288,7 @@ impl<'a> Writer<'a> {
         // this commit only.
         let commit_cache = PackCache::default();
         let final_cache = PackCache::default();
+        let final_nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
         // Empty at the start, so what decides reuse is read and verified in this commit (FS-91).
         let commit_nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
         let base_reader = match base {
@@ -299,7 +300,8 @@ impl<'a> Writer<'a> {
                     &commit_cache,
                 )?
                 .with_commit_nodes(&commit_nodes)
-                .with_final_cache(&final_cache),
+                .with_final_cache(&final_cache)
+                .with_final_nodes(&final_nodes),
             ),
             Base::Empty => None,
         };
@@ -391,6 +393,7 @@ impl<'a> Writer<'a> {
             meta: MetaPacks::new(self.limits, self.ring, epoch, verifying, device_id),
             key_entries: BTreeMap::new(),
             compressor: Compressor::new()?,
+            window: None,
         })
     }
 
@@ -656,7 +659,10 @@ impl<'a> Writer<'a> {
         // made for this check alone, so a pack that holds many nodes is fetched once and nothing
         // from an earlier read or another commit can answer it (FS-88).
         let cache = PackCache::default();
-        let reader = VaultReader::open_for_commit(self.backend, self.ring, roots.clone(), &cache)?;
+        // Empty at the start of the check: a node it keeps was read from the medium in it.
+        let nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
+        let reader = VaultReader::open_for_commit(self.backend, self.ring, roots.clone(), &cache)?
+            .with_commit_nodes(&nodes);
         reader.verify_new(base, stored)?;
         for file in written {
             let mut read = reader.open_file(file, signers)?;

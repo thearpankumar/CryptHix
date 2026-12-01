@@ -20,6 +20,8 @@ mod gear_table;
 mod masks;
 mod object_shape;
 mod stream_chunker;
+#[cfg(test)]
+pub(crate) use stream_chunker::windows_mapped;
 mod stream_error;
 
 pub(crate) use chunk_params::ChunkParams;

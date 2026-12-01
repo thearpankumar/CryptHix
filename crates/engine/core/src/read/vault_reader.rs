@@ -39,6 +39,7 @@ pub struct VaultReader<'a> {
     /// reads of the base trees use `final_cache` and no cache of verified nodes, so nothing an
     /// earlier read of the same commit kept can answer them.
     final_cache: Option<&'a PackCache>,
+    final_nodes: Option<&'a crate::tree::NodeCache>,
     final_phase: std::sync::atomic::AtomicBool,
     pub(crate) mode: ReadMode,
 }
@@ -71,6 +72,7 @@ impl<'a> VaultReader<'a> {
             cache,
             nodes: None,
             final_cache: None,
+            final_nodes: None,
             final_phase: std::sync::atomic::AtomicBool::new(false),
             mode,
         })
@@ -115,8 +117,16 @@ impl<'a> VaultReader<'a> {
         self
     }
 
-    /// From now on this reader reads through the cache made for the final check and uses no cache
-    /// of verified nodes: the final check reads the medium, never what an earlier read of the
+    /// Gives this reader the cache of verified nodes for the final check: made for it, empty when
+    /// it starts, so every node in it was read from the medium during the check (a node read
+    /// twice in the check is fetched and verified once).
+    pub(crate) const fn with_final_nodes(mut self, nodes: &'a crate::tree::NodeCache) -> Self {
+        self.final_nodes = Some(nodes);
+        self
+    }
+
+    /// From now on this reader reads through the cache made for the final check and the nodes
+    /// cache made for it: the final check reads the medium, never what an earlier read of the
     /// same commit kept (FS-88).
     pub(crate) fn start_final_check(&self) {
         self.final_phase
@@ -130,7 +140,7 @@ impl<'a> VaultReader<'a> {
     /// The cache that may answer now.
     pub(crate) fn node_cache(&self) -> Option<&'a crate::tree::NodeCache> {
         if self.in_final_check() {
-            None
+            self.final_nodes
         } else {
             self.nodes
         }
