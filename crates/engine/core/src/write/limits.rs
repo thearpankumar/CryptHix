@@ -58,7 +58,7 @@ pub struct WriterLimits {
     /// anything is stored; the caller splits it (a commit is atomic, so the writer never does).
     pub max_changes: usize,
     /// Packs the pack table may list after a commit: the table is held whole in memory (about
-    /// 400 bytes a record, measured), so a commit that would list more stops with
+    /// 270 bytes a record, measured, and twice during a commit), so a commit that would list more stops with
     /// [`PackTableFull`](crate::error::WriteError::PackTableFull) before its root is put, and
     /// one on a root that already lists this many is refused before anything is stored. At most
     /// [`MAX_PACK_RECORDS`](crate::table::MAX_PACK_RECORDS), which is what a reader accepts.

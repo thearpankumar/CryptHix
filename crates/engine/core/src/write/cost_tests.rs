@@ -588,3 +588,73 @@ fn the_node_caches_of_a_commit_cut_its_node_opens() {
         "{with} node opens with the caches, {without} without"
     );
 }
+
+/// What a commit holds in ordinary memory for each new object of one small file, structure by
+/// structure, as `size_of` plus the heap the item owns (blocks rounded up to 16 bytes, a map slot
+/// at 40 bytes): the figures of the backlog's table of what grows with a commit. The sum is
+/// pinned against the measured peak of `tests/commit_peak.rs` (about 9 KiB an object, which also
+/// holds the allocator's slack, the vectors' growth and the commit's caches) as a lower bound.
+#[test]
+fn what_a_commit_holds_for_each_object_adds_up_below_the_measured_peak() {
+    use std::io::Write;
+    use std::mem::size_of;
+
+    use crate::index::{FileEntry, IndexEntry};
+    use crate::pack::LocKey;
+    use crate::table::{KeyEntry, LocationEntry, PackRecord};
+    use crate::write::meta_packs::{ManifestCheck, PackBlob};
+
+    let round = |n: usize| n.div_ceil(16) * 16;
+    let slot = 40;
+    let path_len = 12;
+    let items: Vec<(&str, usize)> = vec![
+        (
+            "index change held by the overlay and copied for the edit (twice)",
+            2 * (size_of::<Vec<u8>>()
+                + round(path_len)
+                + size_of::<Option<IndexEntry>>()
+                + round(path_len)
+                + slot),
+        ),
+        (
+            "key-table entry (held, copied for the final check, copied for the edit)",
+            3 * (size_of::<Vec<u8>>() + round(32) + size_of::<Option<KeyEntry>>() + slot),
+        ),
+        (
+            "two location entries (manifest and chunk), held and copied for the final check",
+            2 * 2
+                * (size_of::<Vec<u8>>()
+                    + round(49)
+                    + size_of::<Option<LocationEntry>>()
+                    + size_of::<LocKey>()
+                    + round(49)
+                    + slot),
+        ),
+        (
+            "a manifest held until its pack is read back: sealed bytes, check and wrapped DEK",
+            round(330)
+                + size_of::<PackBlob>()
+                + size_of::<ManifestCheck>()
+                + round(49)
+                + round(130),
+        ),
+        (
+            "the file entry and its origin in the commit's lists",
+            size_of::<FileEntry>() * 3,
+        ),
+        (
+            "a pack record for each pack (one pack holds many objects)",
+            size_of::<PackRecord>() + round(32),
+        ),
+    ];
+    let total: usize = items.iter().map(|(_, bytes)| bytes).sum();
+    for (what, bytes) in &items {
+        writeln!(std::io::stderr(), "{bytes:>6} bytes: {what}").expect("stderr");
+    }
+    writeln!(
+        std::io::stderr(),
+        "{total:>6} bytes for each object, by structure"
+    )
+    .expect("stderr");
+    assert!((1_000..9_000).contains(&total), "{total}");
+}

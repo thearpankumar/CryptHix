@@ -15,7 +15,7 @@ use crate::tree::{NodePlacer, NodeSource, TreeReader, TreeRoot, TreeWriter};
 /// a measured few hundred bytes a record, so a root that names more is refused with `Limit`
 /// before any node is read, and a commit that would name more stops with
 /// [`PackTableFull`](crate::error::WriteError::PackTableFull). At the smallest packs (256 KiB)
-/// that is 256 GiB of packs and about 400 MB of table; at the default 4 MiB, 4 TiB.
+/// that is 256 GiB of packs and about 290 MB of table (about 270 bytes a record, held twice during a commit); at the default 4 MiB, 4 TiB.
 pub const MAX_PACK_RECORDS: u64 = 1 << 20;
 
 /// The records of the pack table, read whole and checked: in `pack_seq` order (the tree's key
