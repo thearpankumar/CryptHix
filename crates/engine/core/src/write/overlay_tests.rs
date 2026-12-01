@@ -15,7 +15,7 @@ use crate::test_vault::{TestVault, committed, path};
 use crate::tree::NodeLimits;
 use crate::tree::change_feed::ChangeFeed;
 use crate::write::folder_model_tests::{Model, Node, Op, apply};
-use crate::write::overlay::{Overlay, OverlayFeed};
+use crate::write::overlay::{HELD_ENTRIES, Overlay, OverlayFeed};
 use crate::write::{Base, Change};
 
 const SMALL: NodeLimits = NodeLimits {
@@ -574,6 +574,115 @@ fn a_feed_looks_a_changed_path_up_in_the_base_once_however_often_it_is_read() {
     });
 }
 
+/// What the base answers for a path the changes name is read by the stream itself, and never
+/// from the batch that applying the changes left in the overlay (FS-88: nothing an earlier read
+/// of the commit kept answers the final check). A rename of a link, applied (which reads the
+/// source through the overlay's batch) and then streamed: the stream reads the source from the
+/// base as many times as a stream of the same overlay with its batch dropped does.
+#[test]
+fn a_stream_reads_the_source_of_a_moved_entry_from_the_base_and_not_from_the_applying_batch() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = fill()
+            .iter()
+            .map(|change| match change {
+                Op::Link(p, t) => Change::PutSymlink {
+                    path: path(p),
+                    target: SymlinkTarget::try_new(t).expect("target"),
+                },
+                _ => unreachable!(),
+            })
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let opens_of_stream = |overlay: &Overlay| -> u64 {
+            let feed = OverlayFeed::new(overlay, Some(&reader));
+            let before = crate::tree::node_opens();
+            let found: Vec<_> = feed.stream().map(|change| change.expect("reads")).collect();
+            assert_eq!(found.len(), 2, "the old path goes and the new one comes");
+            crate::tree::node_opens() - before
+        };
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        drive(&mut overlay, Some(&reader), &rename("z", "zz")).expect("renames");
+        // Applying left the base's batch around the source.
+        overlay.get(Some(&reader), b"z").expect("reads");
+        let warm = opens_of_stream(&overlay);
+        overlay.clear_window();
+        let cold = opens_of_stream(&overlay);
+        assert_eq!(warm, cold, "the stream read the batch the commit had kept");
+    });
+}
+
+/// What a walk over many moved folders holds: the folders moved into one parent each make a
+/// segment, and a walk of the parent reaches them one after the other, so it holds the batch of
+/// the segment it is at and not one for each of them. A merge that began every segment at once
+/// held an entry for each of the segments and then a batch beside them.
+#[test]
+fn a_walk_over_many_moved_folders_holds_the_entries_of_the_one_it_is_at() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let folders = 40;
+        let per = 25;
+        let changes: Vec<Change<'static>> = (0..folders)
+            .flat_map(|f| {
+                (0..per).map(move |n| Change::PutSymlink {
+                    path: path(&format!("p/x{f:02}/f{n:02}")),
+                    target: SymlinkTarget::try_new(&[b't'; 4000]).expect("target"),
+                })
+            })
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens");
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        for f in 0..folders {
+            overlay
+                .rename(
+                    format!("p/x{f:02}").as_bytes(),
+                    format!("q/x{f:02}").as_bytes(),
+                )
+                .expect("renames");
+        }
+        overlay.rename(b"q", b"r").expect("renames the parent");
+        let before = HELD_ENTRIES.with(|held| held.get().0);
+        HELD_ENTRIES.with(|held| held.set((before, before)));
+        let walked = overlay.below(Some(&reader), b"r").count();
+        assert_eq!(walked, folders * (per + 1), "every entry shows once");
+        let (now, peak) = HELD_ENTRIES.with(std::cell::Cell::get);
+        assert_eq!(now, before, "nothing is held after the walk");
+        assert!(
+            peak - before <= per + 10,
+            "held {} entries of the base at once for {folders} segments of {per}",
+            peak - before
+        );
+    });
+}
+
 /// A removal or a rename of a folder holds a few segments and holes and no entry, whatever the
 /// folder holds, and the same folder renamed over and over holds the same: where a removal was
 /// kept for every path of the folder and every rename grew it.
@@ -645,19 +754,32 @@ mod random {
     use proptest::prelude::*;
 
     use super::*;
-
-    fn cases(default: u32) -> u32 {
-        std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(default)
-    }
+    use crate::test_data::cases;
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(cases(16)))]
 
         #[test]
         fn random_changes_of_folders_give_the_answers_of_a_map(
+            rounds in prop::collection::vec(
+                prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..10),
+                1..4,
+            ),
+        ) {
+            let rounds: Vec<Vec<Op>> = rounds
+                .into_iter()
+                .map(|round| round.into_iter().map(|(k, a, b)| op(k, a, b)).collect())
+                .collect();
+            run(&rounds);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases(256)))]
+
+        #[test]
+        #[ignore = "slow: 256 cases take about 4 minutes on 4 CPUs"]
+        fn random_changes_of_folders_give_the_answers_of_a_map_deep(
             rounds in prop::collection::vec(
                 prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..10),
                 1..4,

@@ -148,10 +148,7 @@ fn a_small_commit_stores_two_meta_packs_whatever_the_depth_and_the_place() {
 #[test]
 fn a_vault_past_one_pack_commits_with_its_trees_across_many_packs() {
     use crypthix_core::write::WriterLimits;
-    let limits = WriterLimits {
-        meta_pack_class: 18,
-        ..WriterLimits::DEFAULT
-    };
+    let limits = WriterLimits::DEFAULT.with_meta_pack_class(18);
     let vault = TestVault::new().with_limits(limits);
     let backend = MemoryBackend::new();
     let changes: Vec<Change<'static>> = (0..1_200)

@@ -87,9 +87,13 @@ fn survivors_below<S: NodeSource<BlobRef>>(
         if !key.starts_with(&prefix) {
             return Ok(false);
         }
-        // An entry below that is changed is either counted above (put) or gone (removed).
-        if changes.change_at(key)?.is_none() {
-            return Ok(true);
+        // An entry below that is changed is either counted above (put) or gone (removed); one
+        // that a change names and leaves as the base has it (a moved range that shows it as it
+        // was) is still there.
+        match changes.change_at(key)? {
+            None => return Ok(true),
+            Some(Some(now)) if now == *entry => return Ok(true),
+            Some(_) => {}
         }
         from = key.to_vec();
         from.push(0);
@@ -172,6 +176,42 @@ mod tests {
                 FormatError::Path
             )))
         );
+    }
+
+    /// A feed whose only answer is that the key it is asked about is dirty and holds what the
+    /// base holds (a folder's entry that a moved range shows as it was).
+    struct Unchanged(IndexEntry);
+
+    impl crate::tree::change_feed::ChangeFeed<IndexEntry> for Unchanged {
+        fn stream(&self) -> crate::tree::change_feed::Stream<'_, IndexEntry> {
+            Box::new(std::iter::empty())
+        }
+
+        fn change_at(&self, key: &[u8]) -> Result<Option<Option<IndexEntry>>, ReadError> {
+            Ok((key == self.0.path().as_bytes()).then(|| Some(self.0.clone())))
+        }
+
+        fn put_below(&self, _prefix: &[u8]) -> Result<bool, ReadError> {
+            Ok(false)
+        }
+
+        fn exact(&self) -> bool {
+            false
+        }
+    }
+
+    /// An entry below the directory that the feed names but leaves as the base has it survives:
+    /// it is neither put (`put_below` does not see it) nor gone, so a removal of its directory
+    /// must be refused.
+    #[test]
+    fn an_entry_named_by_a_change_that_leaves_it_as_it_was_survives() {
+        let below = file("d/x", 1);
+        let (store, root) = built(&[dir("d"), below.clone()]);
+        let keys = ring();
+        let mut tree = reader(&store, root, &keys, 4096);
+        let feed = Unchanged(below);
+        let mut window = Window::default();
+        assert!(survivors_below(&mut tree, &feed, &mut window, b"d").expect("reads"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::write::{Base, Change, CommitOutcome};
 use crypthix_testkit::{MemoryBackend, for_each_crash_point_reads_vary};
 use crypthix_types::backend::{Backend, BackendError, ReadMode};
+use crypthix_types::format_error::FormatError;
 use vault::{TestVault, committed, noise, put_owned};
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -27,6 +28,9 @@ struct Scenario {
     /// A commit on top of the first one, before the one that is crashed: the crashed commit
     /// then edits trees that an earlier edit wrote, and keeps nodes of both.
     later: Option<fn() -> Vec<Change<'static>>>,
+    /// Whether the changes can be applied again on top of their own result: a rename cannot
+    /// (its source is gone), and the commit is then refused with `Path`.
+    repeatable: bool,
 }
 
 fn content(seed: u64, len: usize) -> Vec<u8> {
@@ -144,8 +148,13 @@ fn crash_every_step(scenario: &Scenario) -> u64 {
         // The commit can be run again, on top of whatever root is current.
         let current = vault.current(survivor);
         let base = current.as_ref().map_or(Base::Empty, Base::After);
+        let ran_before = std::ptr::eq(state, &raw const scenario.after);
         match vault.commit_to(survivor, base, (scenario.changes)()) {
             Ok(CommitOutcome::Committed(_)) => Ok(()),
+            // The result of a rename cannot be renamed again: its source is gone.
+            Err(WriteError::Format(FormatError::Path)) if !scenario.repeatable && ran_before => {
+                Ok(())
+            }
             other => Err(format!("running the commit again: {other:?}")),
         }
     })
@@ -177,6 +186,7 @@ fn the_first_commit_crashed_at_every_step_leaves_nothing_or_all() {
         },
         first: None,
         later: None,
+        repeatable: true,
     };
     crash_every_step(&scenario);
 }
@@ -211,6 +221,7 @@ fn a_commit_that_changes_a_vault_crashed_at_every_step() {
         },
         first: Some(first_files),
         later: None,
+        repeatable: true,
     };
     crash_every_step(&scenario);
 }
@@ -231,6 +242,7 @@ fn a_commit_that_reuses_chunks_crashed_at_every_step() {
         },
         first: Some(first_files),
         later: None,
+        repeatable: true,
     };
     crash_every_step(&scenario);
 }
@@ -245,6 +257,7 @@ fn a_removal_crashed_at_every_step() {
         changes: || vec![Change::Remove(vault::path("keep.txt"))],
         first: Some(first_files),
         later: None,
+        repeatable: true,
     };
     crash_every_step(&scenario);
 }
@@ -283,6 +296,73 @@ fn a_commit_whose_pack_holds_many_nodes_of_one_tree_crashed_at_every_step() {
         },
         first: Some(many_files),
         later: None,
+        repeatable: true,
+    };
+    crash_every_step(&scenario);
+}
+
+/// Names for the crashes of a folder change: a folder of 260 files, which spans several leaves
+/// of the index, and files before and after it in key order.
+fn folder_names() -> Vec<String> {
+    let mut names: Vec<String> = (0..260).map(|n| format!("big/f{n:04}")).collect();
+    names.extend((0..40).map(|n| format!("a{n:02}")));
+    names.extend((0..40).map(|n| format!("z{n:02}")));
+    names
+}
+
+fn folder_files() -> Vec<Change<'static>> {
+    folder_names()
+        .iter()
+        .map(|name| put_owned(name, ObjectClass::Ordinary, name.as_bytes().to_vec()))
+        .collect()
+}
+
+fn folder_before() -> Files {
+    folder_names()
+        .into_iter()
+        .map(|name| (name.clone(), name.into_bytes()))
+        .collect()
+}
+
+/// A removal of a folder streams the base through the overlay while it edits and again in the
+/// final check, so the reads it makes differ from those of a commit of single paths: a crash
+/// after every operation leaves the old root whole or the new one, and the commit runs again.
+#[test]
+fn a_removal_of_a_folder_crashed_at_every_step() {
+    let mut after = folder_before();
+    after.retain(|name, _| !name.starts_with("big/"));
+    let scenario = Scenario {
+        before: folder_before(),
+        after,
+        changes: || vec![Change::RemoveTree(vault::path("big"))],
+        first: Some(folder_files),
+        later: None,
+        repeatable: true,
+    };
+    crash_every_step(&scenario);
+}
+
+#[test]
+fn a_rename_of_a_folder_crashed_at_every_step() {
+    let mut after = Files::new();
+    for (name, bytes) in folder_before() {
+        match name.strip_prefix("big/") {
+            Some(rest) => after.insert(format!("moved/{rest}"), bytes),
+            None => after.insert(name, bytes),
+        };
+    }
+    let scenario = Scenario {
+        before: folder_before(),
+        after,
+        changes: || {
+            vec![Change::Rename {
+                from: vault::path("big"),
+                to: vault::path("moved"),
+            }]
+        },
+        first: Some(folder_files),
+        later: None,
+        repeatable: false,
     };
     crash_every_step(&scenario);
 }
@@ -324,6 +404,7 @@ fn a_later_commit_that_edits_and_keeps_nodes_crashed_at_every_step() {
         },
         first: Some(many_files),
         later: Some(later),
+        repeatable: true,
     };
     crash_every_step(&scenario);
 }

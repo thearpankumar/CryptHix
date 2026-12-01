@@ -534,14 +534,33 @@ fn lies_on_every_read_of_an_editing_commit(
     backend: &MemoryBackend,
     root1: &OpenedRoot,
 ) {
-    /// The reads every run makes (measured: 11 or 12).
-    const EVERY_RUN: u64 = 9;
     let second = || {
         vec![
             put_owned("d03/new", ObjectClass::Ordinary, noise(3_000, 9)),
             crypthix_core::write::Change::Remove(vault::path("d00/f0000")),
         ]
     };
+    lies_on_every_read_of(vault, backend, root1, &second, &|store, root2| {
+        let read = vault
+            .read_file(store, root2, "d03/new", ReadMode::Uncached, None)
+            .map_err(|error| format!("a committed root: {error:?}"))?;
+        ensure!(read == noise(3_000, 9), "the new file differs");
+        Ok(())
+    });
+}
+
+/// Every kind of lie on every read of the commit `second`, which edits the base `root1` of
+/// [`big_vault`]: it fails before the root is put or commits a root that `committed` accepts,
+/// and the old root stays whole either way.
+fn lies_on_every_read_of(
+    vault: &TestVault,
+    backend: &MemoryBackend,
+    root1: &OpenedRoot,
+    second: &(dyn Fn() -> Vec<crypthix_core::write::Change<'static>> + Sync),
+    committed_ok: &(dyn Fn(&MemoryBackend, &OpenedRoot) -> Result<(), String> + Sync),
+) {
+    /// The reads every run makes (measured: 11 or 12).
+    const EVERY_RUN: u64 = 9;
     // How many reads a clean commit makes varies from run to run: which packs the final check
     // fetches depends on where the random blob IDs of the new location and key-table entries
     // fall in their trees. A lie is told at every read that every run makes (the least) and at
@@ -604,10 +623,8 @@ fn lies_on_every_read_of_an_editing_commit(
             }
             Ok(CommitOutcome::Committed(file)) => {
                 let root2 = vault.open_root(file.bytes(), &LastAccepted::Nothing);
-                let read = vault
-                    .read_file(liar.inner(), &root2, "d03/new", ReadMode::Uncached, None)
-                    .map_err(|error| format!("{lie:?} at {n}: a committed root: {error:?}"))?;
-                ensure!(read == noise(3_000, 9), "{lie:?} at {n}");
+                committed_ok(liar.inner(), &root2)
+                    .map_err(|error| format!("{lie:?} at {n}: {error}"))?;
             }
             Ok(other) => return Err(format!("{lie:?} at {n}: {other:?}")),
         }
@@ -670,4 +687,61 @@ fn every_lie_on_every_read_of_a_commit_that_reads_candidates_is_caught() {
     let root2 = vault.open_root(&marked, &LastAccepted::Nothing);
     assert!(root2.gc_candidates().is_some(), "the root names the list");
     lies_on_every_read_of_an_editing_commit(&vault, &backend, &root2);
+}
+
+/// A removal and a rename of a folder that spans several leaves, with every kind of lie on every
+/// read of the commit (it streams the base through the overlay while it edits and again in the
+/// final check, so the reads differ from those of a commit of single paths): each lie fails the
+/// commit before the root, or leaves a root that holds exactly the folder change.
+#[test]
+fn every_lie_on_every_read_of_a_removal_of_a_folder_is_caught() {
+    let vault = TestVault::new();
+    let (backend, root1) = big_vault(&vault);
+    let removal = || vec![crypthix_core::write::Change::RemoveTree(vault::path("d03"))];
+    lies_on_every_read_of(&vault, &backend, &root1, &removal, &|store, root2| {
+        for n in (0..300usize).filter(|n| n % 7 == 3) {
+            let name = format!("d03/f{n:04}");
+            ensure!(
+                vault
+                    .read_file(store, root2, &name, ReadMode::Uncached, None)
+                    .is_err(),
+                "{name} is still there"
+            );
+        }
+        let kept = "d02/f0002";
+        let read = vault
+            .read_file(store, root2, kept, ReadMode::Uncached, None)
+            .map_err(|error| format!("{kept}: {error:?}"))?;
+        ensure!(read == kept.as_bytes(), "{kept} differs");
+        Ok(())
+    });
+}
+
+#[test]
+fn every_lie_on_every_read_of_a_rename_of_a_folder_is_caught() {
+    let vault = TestVault::new();
+    let (backend, root1) = big_vault(&vault);
+    let rename = || {
+        vec![crypthix_core::write::Change::Rename {
+            from: vault::path("d03"),
+            to: vault::path("e03"),
+        }]
+    };
+    lies_on_every_read_of(&vault, &backend, &root1, &rename, &|store, root2| {
+        for n in (0..300usize).filter(|n| n % 7 == 3) {
+            let old = format!("d03/f{n:04}");
+            ensure!(
+                vault
+                    .read_file(store, root2, &old, ReadMode::Uncached, None)
+                    .is_err(),
+                "{old} is still there"
+            );
+            let new = format!("e03/f{n:04}");
+            let read = vault
+                .read_file(store, root2, &new, ReadMode::Uncached, None)
+                .map_err(|error| format!("{new}: {error:?}"))?;
+            ensure!(read == old.as_bytes(), "{new} differs");
+        }
+        Ok(())
+    });
 }

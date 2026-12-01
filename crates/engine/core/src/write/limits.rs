@@ -21,6 +21,7 @@ pub(crate) const MANIFEST_CHUNK_LIST_BUDGET: usize = MANIFEST_BODY_MAX - MANIFES
 /// and of a pack and never the size of a file. A manifest and the changed tree nodes are the only
 /// things that grow with the content, and the manifests of one commit are bounded here too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct WriterLimits {
     /// `log2` of the data pack length a writer fills (18 to 24); a blob that does not fit the
     /// current pack goes to the next one, and one that fits no pack of this class gets the
@@ -126,6 +127,83 @@ impl WriterLimits {
         pack_inline_bytes: crate::table::MAX_PACK_INLINE_BYTES,
         pack_cache_bytes: 16 * 1024 * 1024,
     };
+
+    /// These limits with `data_pack_class` replaced.
+    #[must_use]
+    pub const fn with_data_pack_class(mut self, data_pack_class: u8) -> Self {
+        self.data_pack_class = data_pack_class;
+        self
+    }
+
+    /// These limits with `meta_pack_class` replaced.
+    #[must_use]
+    pub const fn with_meta_pack_class(mut self, meta_pack_class: u8) -> Self {
+        self.meta_pack_class = meta_pack_class;
+        self
+    }
+
+    /// These limits with `held_plaintext` replaced.
+    #[must_use]
+    pub const fn with_held_plaintext(mut self, held_plaintext: usize) -> Self {
+        self.held_plaintext = held_plaintext;
+        self
+    }
+
+    /// These limits with `objects_per_pack` replaced.
+    #[must_use]
+    pub const fn with_objects_per_pack(mut self, objects_per_pack: usize) -> Self {
+        self.objects_per_pack = objects_per_pack;
+        self
+    }
+
+    /// These limits with `pending_meta_bytes` replaced.
+    #[must_use]
+    pub const fn with_pending_meta_bytes(mut self, pending_meta_bytes: usize) -> Self {
+        self.pending_meta_bytes = pending_meta_bytes;
+        self
+    }
+
+    /// These limits with `manifest_budget` replaced.
+    #[must_use]
+    pub const fn with_manifest_budget(mut self, manifest_budget: usize) -> Self {
+        self.manifest_budget = manifest_budget;
+        self
+    }
+
+    /// These limits with `node_cache_bytes` replaced.
+    #[must_use]
+    pub const fn with_node_cache_bytes(mut self, node_cache_bytes: usize) -> Self {
+        self.node_cache_bytes = node_cache_bytes;
+        self
+    }
+
+    /// These limits with `max_changes` replaced.
+    #[must_use]
+    pub const fn with_max_changes(mut self, max_changes: usize) -> Self {
+        self.max_changes = max_changes;
+        self
+    }
+
+    /// These limits with `pack_inline_bytes` replaced.
+    #[must_use]
+    pub const fn with_pack_inline_bytes(mut self, pack_inline_bytes: u64) -> Self {
+        self.pack_inline_bytes = pack_inline_bytes;
+        self
+    }
+
+    /// These limits with `pack_records` replaced.
+    #[must_use]
+    pub const fn with_pack_records(mut self, pack_records: u64) -> Self {
+        self.pack_records = pack_records;
+        self
+    }
+
+    /// These limits with `pack_table_bytes` replaced.
+    #[must_use]
+    pub const fn with_pack_table_bytes(mut self, pack_table_bytes: u64) -> Self {
+        self.pack_table_bytes = pack_table_bytes;
+        self
+    }
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.
     #[must_use]

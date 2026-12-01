@@ -20,6 +20,11 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// Forgets the batch.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// The first entry at or above `key`, from the batch if it holds it, else from a batch
     /// `fetch` reads from `key`.
     pub(crate) fn first_from(

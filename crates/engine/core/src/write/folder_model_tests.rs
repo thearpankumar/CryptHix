@@ -550,6 +550,7 @@ mod random {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::test_data::cases;
 
     /// Names that collide on purpose: tops that sort next to each other, one level of folders,
     /// files, and the tops themselves.
@@ -577,13 +578,6 @@ mod random {
         }
     }
 
-    fn cases(default: u32) -> u32 {
-        std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(default)
-    }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(cases(24)))]
 
@@ -591,6 +585,27 @@ mod random {
         /// equals the map, every refusal is `Path` with no root put.
         #[test]
         fn random_changes_of_folders_equal_the_model(
+            rounds in prop::collection::vec(
+                prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..8),
+                1..6,
+            ),
+        ) {
+            let rounds: Vec<Vec<Op>> = rounds
+                .into_iter()
+                .map(|round| round.into_iter().map(|(k, a, b)| op(k, a, b)).collect())
+                .collect();
+            let _ = run(&fill(), &rounds);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases(256)))]
+
+        /// Random lists of changes of folders and files in a vault of small nodes: the result
+        /// equals the map, every refusal is `Path` with no root put.
+        #[test]
+        #[ignore = "slow: 256 cases take about 4 minutes on 4 CPUs"]
+        fn random_changes_of_folders_equal_the_model_deep(
             rounds in prop::collection::vec(
                 prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..8),
                 1..6,

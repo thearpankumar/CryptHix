@@ -25,10 +25,7 @@ fn files(count: usize) -> Vec<Change<'static>> {
 
 #[test]
 fn a_commit_with_more_changes_than_the_limit_is_refused_before_anything_is_stored() {
-    let limits = WriterLimits {
-        max_changes: 10,
-        ..WriterLimits::DEFAULT
-    };
+    let limits = WriterLimits::DEFAULT.with_max_changes(10);
     let vault = TestVault::new().with_limits(limits);
     let backend = MemoryBackend::new();
     let refused = vault.commit_to(&backend, Base::Empty, files(11));
@@ -51,10 +48,7 @@ fn a_commit_with_more_changes_than_the_limit_is_refused_before_anything_is_store
 fn a_removal_or_rename_of_a_directory_is_not_refused_for_the_entries_it_expands_to() {
     use crypthix_core::write::Change;
     use vault::{committed, path};
-    let tight = WriterLimits {
-        max_changes: 10,
-        ..WriterLimits::DEFAULT
-    };
+    let tight = WriterLimits::DEFAULT.with_max_changes(10);
     for what in ["remove", "rename"] {
         let mut vault = TestVault::new();
         let backend = MemoryBackend::new();
@@ -222,10 +216,7 @@ fn the_folders_made_for_a_path_count_with_the_changes_given() {
     use vault::path;
     // `a/b/c/d/f` is one change and makes four folders: five in all.
     for (limit, ok) in [(5usize, true), (4, false)] {
-        let vault = TestVault::new().with_limits(WriterLimits {
-            max_changes: limit,
-            ..WriterLimits::DEFAULT
-        });
+        let vault = TestVault::new().with_limits(WriterLimits::DEFAULT.with_max_changes(limit));
         let backend = MemoryBackend::new();
         let result = vault.commit_to(
             &backend,
@@ -244,10 +235,7 @@ fn the_folders_made_for_a_path_count_with_the_changes_given() {
         }
     }
     // A folder that exists already is not made again and not counted.
-    let vault = TestVault::new().with_limits(WriterLimits {
-        max_changes: 2,
-        ..WriterLimits::DEFAULT
-    });
+    let vault = TestVault::new().with_limits(WriterLimits::DEFAULT.with_max_changes(2));
     let backend = MemoryBackend::new();
     let result = vault.commit_to(
         &backend,
@@ -362,10 +350,7 @@ mod pack_table_limit {
         let first = vault.open_root(&file, &LastAccepted::Nothing);
         let listed = vault.pack_records(&backend, &first).len() as u64;
         let with = |limit: u64| TestVault {
-            limits: WriterLimits {
-                pack_records: limit,
-                ..WriterLimits::DEFAULT
-            },
+            limits: WriterLimits::DEFAULT.with_pack_records(limit),
             ..TestVault::new()
         };
         // The same commit ends with `listed` records: exactly the limit passes, one less stops.
@@ -450,10 +435,7 @@ mod pack_table_limit {
         // The writer: the same commit with the limit at the weight passes, one byte less stops,
         // and a commit that stops stored no root.
         let with = |bytes: u64| TestVault {
-            limits: WriterLimits {
-                pack_table_bytes: bytes,
-                ..WriterLimits::DEFAULT
-            },
+            limits: WriterLimits::DEFAULT.with_pack_table_bytes(bytes),
             ..TestVault::new()
         };
         assert!(
@@ -518,10 +500,7 @@ mod pack_table_limit {
             "one byte past it"
         );
         let with = |bytes: u64| TestVault {
-            limits: WriterLimits {
-                pack_inline_bytes: bytes,
-                ..WriterLimits::DEFAULT
-            },
+            limits: WriterLimits::DEFAULT.with_pack_inline_bytes(bytes),
             ..TestVault::new()
         };
         assert!(
@@ -583,10 +562,7 @@ mod pack_table_limit {
         let on = |bytes: u64| {
             let copy = MemoryBackend::from_files(backend.files());
             TestVault {
-                limits: WriterLimits {
-                    pack_inline_bytes: bytes,
-                    ..WriterLimits::DEFAULT
-                },
+                limits: WriterLimits::DEFAULT.with_pack_inline_bytes(bytes),
                 ..TestVault::new()
             }
             .commit_to(&copy, Base::After(&first), put("b"))
@@ -621,10 +597,7 @@ mod pack_table_limit {
         .weight();
         let before = backend.files();
         let writer = TestVault {
-            limits: WriterLimits {
-                pack_table_bytes: weight,
-                ..WriterLimits::DEFAULT
-            },
+            limits: WriterLimits::DEFAULT.with_pack_table_bytes(weight),
             ..TestVault::new()
         };
         let full = writer.commit_to(&backend, Base::After(&first), put("b"));
@@ -671,10 +644,7 @@ mod pack_table_limit {
         let total = table_weight(&second_root, &again);
         assert!(total > base_weight);
         let with = |bytes: u64| TestVault {
-            limits: WriterLimits {
-                pack_table_bytes: bytes,
-                ..WriterLimits::DEFAULT
-            },
+            limits: WriterLimits::DEFAULT.with_pack_table_bytes(bytes),
             ..TestVault::new()
         };
         let on = |bytes: u64| {
@@ -724,14 +694,8 @@ mod pack_table_limit {
         let listed = vault.pack_records(&backend, &first).len() as u64;
         let weight = reader.pack_table().weight();
         for limits in [
-            WriterLimits {
-                pack_records: listed,
-                ..WriterLimits::DEFAULT
-            },
-            WriterLimits {
-                pack_table_bytes: weight,
-                ..WriterLimits::DEFAULT
-            },
+            WriterLimits::DEFAULT.with_pack_records(listed),
+            WriterLimits::DEFAULT.with_pack_table_bytes(weight),
         ] {
             let reads = Arc::new(AtomicUsize::new(0));
             let writer = TestVault {

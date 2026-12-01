@@ -398,6 +398,7 @@ fn a_removal_of_a_stretch_of_a_level_holds_a_few_old_nodes_and_not_the_stretch()
     let store = Store::default();
     let count = 2_000u32;
     let root = built_with(&store, count, SMALL);
+    let old_nodes = store.len();
     let keys = ring();
     let mut reader =
         TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), SMALL)
@@ -427,6 +428,15 @@ fn a_removal_of_a_stretch_of_a_level_holds_a_few_old_nodes_and_not_the_stretch()
         editor.peak_olds <= 4,
         "{} old nodes held at once",
         editor.peak_olds
+    );
+    // What still grows is a record for each node the edit replaces or writes: counted here, one
+    // change for the level above for each old node of the stretch that goes and each node
+    // stored, and none for the entries.
+    let new_nodes = store.len() - old_nodes;
+    assert!(
+        out.next.len() <= old_nodes + new_nodes,
+        "{} records for {old_nodes} old nodes and {new_nodes} new ones",
+        out.next.len()
     );
 }
 

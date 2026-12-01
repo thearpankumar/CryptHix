@@ -129,10 +129,8 @@ fn the_meta_hold_limit_holds_at_its_value() {
             vec![put("f", ObjectClass::Ordinary, b"small")],
         )
     };
-    let with_hold = |pending_meta_bytes| WriterLimits {
-        pending_meta_bytes,
-        ..WriterLimits::DEFAULT
-    };
+    let with_hold =
+        |pending_meta_bytes| WriterLimits::DEFAULT.with_pending_meta_bytes(pending_meta_bytes);
     let (mut low, mut high) = (0usize, 1usize << 20);
     assert!(matches!(
         commit(with_hold(high)),
@@ -189,10 +187,7 @@ fn data_pack_classes(limits: WriterLimits, count: u64) -> Vec<u8> {
 fn every_object_past_objects_per_pack_starts_a_new_data_pack() {
     let per = |objects_per_pack| {
         data_pack_classes(
-            WriterLimits {
-                objects_per_pack,
-                ..WriterLimits::DEFAULT
-            },
+            WriterLimits::DEFAULT.with_objects_per_pack(objects_per_pack),
             3,
         )
         .len()
@@ -208,10 +203,7 @@ fn a_data_pack_is_never_filled_past_its_class() {
     // larger class at class 22.
     let class = |data_pack_class| {
         data_pack_classes(
-            WriterLimits {
-                data_pack_class,
-                ..WriterLimits::DEFAULT
-            },
+            WriterLimits::DEFAULT.with_data_pack_class(data_pack_class),
             10,
         )
     };
@@ -262,10 +254,7 @@ fn the_manifest_budget_admits_exactly_the_chunk_list_it_counts() {
     assert!(chunks.len() >= 2);
     let try_budget = |manifest_budget| {
         TestVault::new()
-            .with_limits(WriterLimits {
-                manifest_budget,
-                ..WriterLimits::DEFAULT
-            })
+            .with_limits(WriterLimits::DEFAULT.with_manifest_budget(manifest_budget))
             .commit_to(
                 &MemoryBackend::new(),
                 Base::Empty,
@@ -798,10 +787,7 @@ fn dirs(range: std::ops::Range<usize>) -> Vec<Change<'static>> {
 fn a_vault_far_past_the_hold_limit_still_commits_changes_that_are_small() {
     // Only what a commit itself must hold counts against `pending_meta_bytes`, not
     // the size of the vault's trees, which are written as meta packs as they fill.
-    let vault = TestVault::new().with_limits(WriterLimits {
-        pending_meta_bytes: HOLD,
-        ..WriterLimits::DEFAULT
-    });
+    let vault = TestVault::new().with_limits(WriterLimits::DEFAULT.with_pending_meta_bytes(HOLD));
     let backend = MemoryBackend::new();
     let mut root = committed(
         vault
@@ -869,10 +855,7 @@ fn a_vault_far_past_the_hold_limit_still_commits_changes_that_are_small() {
 fn one_large_commit_is_bounded_by_the_manifests_it_holds_and_not_by_the_trees() {
     // One commit of 3,000 directories and a few files: the held bytes are the commit's
     // manifests (a few hundred bytes each) plus one meta pack, whatever the size of the trees.
-    let vault = TestVault::new().with_limits(WriterLimits {
-        pending_meta_bytes: HOLD,
-        ..WriterLimits::DEFAULT
-    });
+    let vault = TestVault::new().with_limits(WriterLimits::DEFAULT.with_pending_meta_bytes(HOLD));
     let backend = MemoryBackend::new();
     let mut changes = dirs(0..3_000);
     changes.push(put("tree/a", ObjectClass::Ordinary, b"a"));

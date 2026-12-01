@@ -419,10 +419,7 @@ fn run_commits(world: &World<'_>, files: usize) {
     ];
     for node_cache in [0, crypthix_core::tree::DEFAULT_NODE_CACHE_BYTES] {
         let mut vault = TestVault::new();
-        vault.limits = WriterLimits {
-            node_cache_bytes: node_cache,
-            ..WriterLimits::DEFAULT
-        };
+        vault.limits = WriterLimits::DEFAULT.with_node_cache_bytes(node_cache);
         let state = if node_cache == 0 {
             "node cache off"
         } else {

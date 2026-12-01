@@ -410,10 +410,7 @@ fn an_object_whose_manifest_would_not_fit_one_pack_fails_with_limit_before_stori
     // The real cap is 212,313 chunks (about 52 GiB); the budget is scaled down to a few chunk
     // references to show the rule: the object is refused at the first chunk past it and no
     // shard has been written yet.
-    let limits = WriterLimits {
-        manifest_budget: 3 * 75,
-        ..WriterLimits::DEFAULT
-    };
+    let limits = WriterLimits::DEFAULT.with_manifest_budget(3 * 75);
     let vault = TestVault::new().with_limits(limits);
     let backend = MemoryBackend::new();
     let content = noise(3 * 1024 * 1024, 7);
@@ -429,10 +426,7 @@ fn an_object_whose_manifest_would_not_fit_one_pack_fails_with_limit_before_stori
     assert_eq!(shard_count(&backend), 0, "nothing was stored for it");
     assert!(backend.files().is_empty());
     // An object at the budget is accepted.
-    let ok = WriterLimits {
-        manifest_budget: 40 * 75,
-        ..WriterLimits::DEFAULT
-    };
+    let ok = WriterLimits::DEFAULT.with_manifest_budget(40 * 75);
     let vault = TestVault::new().with_limits(ok);
     assert!(
         vault
@@ -449,11 +443,9 @@ fn an_object_whose_manifest_would_not_fit_one_pack_fails_with_limit_before_stori
 fn a_file_larger_than_every_bound_is_written_in_many_small_packs() {
     // 256 KiB packs and room for one 1 MiB chunk of plaintext: a 6 MiB file crosses both bounds
     // many times, and still reads back whole.
-    let limits = WriterLimits {
-        data_pack_class: 18,
-        held_plaintext: 1024 * 1024,
-        ..WriterLimits::DEFAULT
-    };
+    let limits = WriterLimits::DEFAULT
+        .with_data_pack_class(18)
+        .with_held_plaintext(1024 * 1024);
     let vault = TestVault::new().with_limits(limits);
     let backend = MemoryBackend::new();
     let content = noise(6 * 1024 * 1024 + 17, 8);

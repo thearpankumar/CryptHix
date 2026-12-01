@@ -170,8 +170,7 @@ impl Gate {
     /// with the first guard removed no chunk is reused under a closed gate either, and the first
     /// guard changes no result; what it saves is the work of listing the previous version's
     /// chunks. That is the argument, and it rests on the second guard alone: no test of results
-    /// can tell the first guard from its absence, so that a break of it survives them proves
-    /// nothing, and the second guard is pinned by tests that break it on its own.
+    /// can tell the first guard from its absence, so the second guard carries the rule.
     pub(crate) const fn reuses(&self) -> bool {
         !matches!(self, Gate::Closed)
     }

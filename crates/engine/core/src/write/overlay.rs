@@ -27,7 +27,7 @@ use std::iter::Peekable;
 use crypthix_types::format_error::FormatError;
 
 use crate::error::{ReadError, WriteError};
-use crate::index::window::Window;
+use crate::index::window::{BATCH, Window};
 use crate::index::{EntryKind, IndexEntry, IndexPath};
 use crate::read::IndexChangeset;
 use crate::read::VaultReader;
@@ -38,9 +38,6 @@ pub(crate) type Change = (Vec<u8>, Option<IndexEntry>);
 
 /// The entries of the result in a key range, in key order.
 pub(crate) type Entries<'a> = Box<dyn Iterator<Item = Result<IndexEntry, ReadError>> + 'a>;
-
-/// How many entries of the base a cursor reads at a time: the most it holds.
-const BATCH: usize = 64;
 
 /// The base index the overlay is seen over: none for a first commit.
 type Base<'a, 'r> = Option<&'a VaultReader<'r>>;
@@ -310,6 +307,26 @@ fn shown(entry: &IndexEntry, path: &[u8]) -> Result<IndexEntry, ReadError> {
     relocated(entry, path).map_err(|_| ReadError::from(FormatError::Path))
 }
 
+// How many entries of the base the cursors and segment streams of this thread hold, and the most
+// they held together: what the memory of a merge follows (counted by tests).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HELD_ENTRIES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Adds (`up`) or takes off entries held, and raises the peak.
+fn held_entries(count: usize, up: bool) {
+    #[cfg(test)]
+    HELD_ENTRIES.with(|held| {
+        let (now, peak) = held.get();
+        let now = if up { now + count } else { now - count };
+        held.set((now, peak.max(now)));
+    });
+    #[cfg(not(test))]
+    let _ = (count, up);
+}
+
 /// The base entries in a range of keys, read 64 at a time.
 struct Cursor<'a, 'r> {
     base: Base<'a, 'r>,
@@ -349,22 +366,40 @@ impl<'a, 'r> Cursor<'a, 'r> {
             if let Some(last) = batch.last() {
                 self.next = just_after(last.path().as_bytes());
             }
+            held_entries(batch.len(), true);
             self.buf = batch.into();
         }
         Ok(self.buf.front())
     }
 
     fn pop(&mut self) {
-        self.buf.pop_front();
+        if self.buf.pop_front().is_some() {
+            held_entries(1, false);
+        }
     }
 
     /// Goes on at the first key at or above `key`.
     fn seek(&mut self, key: &[u8]) {
         // Forward only: the caller seeks past the entry it stands at, and what was read ahead
         // is dropped, so the next batch starts at `key`.
+        held_entries(self.buf.len(), false);
         self.buf.clear();
         self.next = key.to_vec();
         self.done = self.base.is_none() || self.hi.as_ref().is_some_and(|hi| *hi <= self.next);
+    }
+}
+
+impl Drop for SegmentStream<'_, '_> {
+    fn drop(&mut self) {
+        if self.head.is_some() {
+            held_entries(1, false);
+        }
+    }
+}
+
+impl Drop for Cursor<'_, '_> {
+    fn drop(&mut self) {
+        held_entries(self.buf.len(), false);
     }
 }
 
@@ -376,6 +411,8 @@ struct SegmentStream<'a, 'r> {
     point: Option<Vec<u8>>,
     cursor: Option<Cursor<'a, 'r>>,
     head: Option<(Vec<u8>, IndexEntry)>,
+    /// A key at or below every key the stream will show, known before anything is read.
+    lower: Vec<u8>,
     failed: bool,
 }
 
@@ -390,6 +427,7 @@ impl<'a, 'r> SegmentStream<'a, 'r> {
                 point: None,
                 cursor: Some(Cursor::new(base, lo.to_vec(), hi.map(<[u8]>::to_vec))),
                 head: None,
+                lower: lo.to_vec(),
                 failed: false,
             });
         }
@@ -403,12 +441,18 @@ impl<'a, 'r> SegmentStream<'a, 'r> {
         };
         let cursor = (start < end)
             .then(|| Cursor::new(base, segment.src_of(&start), Some(segment.src_of(&end))));
+        let lower = match (&point, cursor.is_some()) {
+            (Some(point), true) => point.clone().min(start),
+            (Some(point), false) => point.clone(),
+            (None, _) => start,
+        };
         (point.is_some() || cursor.is_some()).then_some(Self {
             segment,
             base,
             point,
             cursor,
             head: None,
+            lower,
             failed: false,
         })
     }
@@ -432,6 +476,7 @@ impl<'a, 'r> SegmentStream<'a, 'r> {
             && let Some(entry) = base.entry(&segment.src_of(&dest))?
         {
             self.head = Some((dest.clone(), shown(&entry, &dest)?));
+            held_entries(1, true);
             return Ok(());
         }
         let Some(cursor) = self.cursor.as_mut() else {
@@ -451,6 +496,7 @@ impl<'a, 'r> SegmentStream<'a, 'r> {
             }
             cursor.pop();
             self.head = Some((dest.clone(), shown(&entry, &dest)?));
+            held_entries(1, true);
             return Ok(());
         }
     }
@@ -476,16 +522,77 @@ impl Source<'_, '_> {
     fn take(&mut self) -> Option<IndexEntry> {
         match self {
             Source::Explicit(iter) => iter.next().map(|(_, entry)| entry.clone()),
-            Source::Segment(_, stream) => stream.head.take().map(|(_, entry)| entry),
+            Source::Segment(_, stream) => stream.head.take().map(|(_, entry)| {
+                held_entries(1, false);
+                entry
+            }),
         }
     }
 }
 
 /// The entries of the result in a key range, merged from the explicit entries and the segments;
 /// of two sources with the same key the one with the higher priority wins.
+///
+/// Only the sources whose range has begun hold anything: a segment is taken up when the merge
+/// reaches the lowest key it can show (`lower`), and put down when it has shown its last entry,
+/// so what the merge holds follows the segments that overlap at one key (their nesting) and not
+/// all the segments of the overlay. Without this, a commit that moved many folders into one and
+/// then walked it would hold a batch of the base for each of them at once.
 struct Merged<'a, 'r> {
-    sources: Vec<Source<'a, 'r>>,
+    /// The sources that have begun, with their head filled.
+    active: Vec<Source<'a, 'r>>,
+    /// The sources not begun, the one with the lowest `lower` last.
+    waiting: Vec<(Vec<u8>, Source<'a, 'r>)>,
     failed: bool,
+}
+
+impl<'a, 'r> Merged<'a, 'r> {
+    fn new(explicit: Source<'a, 'r>, segments: Vec<(Vec<u8>, Source<'a, 'r>)>) -> Self {
+        let mut waiting = segments;
+        waiting.sort_by(|left, right| right.0.cmp(&left.0));
+        Self {
+            active: vec![explicit],
+            waiting,
+            failed: false,
+        }
+    }
+
+    /// Takes up every waiting source whose lowest key is at or below the least key of the
+    /// active ones, reading its first entry, and drops the sources that have nothing left;
+    /// returns the keys of the active sources.
+    #[expect(
+        clippy::type_complexity,
+        reason = "a key and a priority for each source"
+    )]
+    fn keys(&mut self) -> Result<Vec<Option<(Vec<u8>, usize)>>, ReadError> {
+        let mut keys: Vec<Option<(Vec<u8>, usize)>> = Vec::new();
+        loop {
+            keys.clear();
+            for source in &mut self.active {
+                keys.push(source.key()?);
+            }
+            // A source with nothing left is dropped (its head is none and stays none).
+            let mut at = 0;
+            self.active.retain(|_| {
+                let keep = keys[at].is_some();
+                at += 1;
+                keep
+            });
+            keys.retain(Option::is_some);
+            let least = keys.iter().flatten().map(|(key, _)| key).min();
+            let begin = match (self.waiting.last(), least) {
+                (Some(_), None) => true,
+                (Some((lower, _)), Some(least)) => lower <= least,
+                (None, _) => false,
+            };
+            if !begin {
+                return Ok(keys);
+            }
+            if let Some((_, source)) = self.waiting.pop() {
+                self.active.push(source);
+            }
+        }
+    }
 }
 
 impl Iterator for Merged<'_, '_> {
@@ -495,25 +602,14 @@ impl Iterator for Merged<'_, '_> {
         if self.failed {
             return None;
         }
-        let mut least: Option<Vec<u8>> = None;
-        let mut keys = Vec::with_capacity(self.sources.len());
-        for source in &mut self.sources {
-            match source.key() {
-                Ok(key) => {
-                    if let Some((key, _)) = &key
-                        && least.as_ref().is_none_or(|least| key < least)
-                    {
-                        least = Some(key.clone());
-                    }
-                    keys.push(key);
-                }
-                Err(error) => {
-                    self.failed = true;
-                    return Some(Err(error));
-                }
+        let keys = match self.keys() {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.failed = true;
+                return Some(Err(error));
             }
-        }
-        let least = least?;
+        };
+        let least = keys.iter().flatten().map(|(key, _)| key).min()?.clone();
         let mut winner: Option<(usize, usize)> = None;
         for (at, key) in keys.iter().enumerate() {
             if let Some((key, priority)) = key
@@ -527,7 +623,7 @@ impl Iterator for Merged<'_, '_> {
         let mut taken = None;
         for (at, key) in keys.iter().enumerate() {
             if key.as_ref().is_some_and(|(key, _)| *key == least) {
-                let entry = self.sources[at].take();
+                let entry = self.active[at].take();
                 if at == win {
                     taken = entry;
                 }
@@ -607,7 +703,12 @@ struct Changes<'a, 'r> {
     /// What the base held at the paths a change names, kept by a feed that is read again, so the
     /// base is asked for each once.
     memo: Option<&'a BaseEntries>,
+    /// The batch `was` reads the base through.
     window: Window,
+    /// The batch the result's entry (`now`) reads the base through: a batch of its own, so what
+    /// applying the changes read never answers a stream (FS-88), and the source of a moved entry
+    /// and its destination, which can lie far apart, do not take each other's batch.
+    now_window: Window,
     failed: bool,
 }
 
@@ -617,7 +718,9 @@ type BaseEntries = std::cell::RefCell<std::collections::HashMap<Vec<u8>, Option<
 impl Changes<'_, '_> {
     /// The change at one path, if the result differs from the base there.
     fn point(&mut self, key: &[u8]) -> Result<Option<Change>, ReadError> {
-        let now = self.overlay.get(self.base, key)?;
+        let now = self
+            .overlay
+            .get_in(self.base, key, Some(&mut self.now_window))?;
         let known = self.memo.and_then(|memo| memo.borrow().get(key).cloned());
         let was = match (known, self.base) {
             (Some(was), _) => was,
@@ -780,6 +883,12 @@ impl Overlay {
             }
         }
         Ok(None)
+    }
+
+    /// Drops the batch of the base that applying the changes left, so nothing read before answers
+    /// a later read (the final check, FS-88).
+    pub(crate) fn clear_window(&self) {
+        self.window.borrow_mut().clear();
     }
 
     pub(crate) fn put(&mut self, entry: IndexEntry) {
@@ -947,23 +1056,20 @@ impl Overlay {
         lo: &[u8],
         hi: Option<&[u8]>,
     ) -> Merged<'a, 'r> {
-        let mut sources = Vec::new();
+        let mut segments = Vec::new();
         let range = (
             std::ops::Bound::Included(lo.to_vec()),
             hi.map_or(std::ops::Bound::Unbounded, |hi| {
                 std::ops::Bound::Excluded(hi.to_vec())
             }),
         );
-        sources.push(Source::Explicit(self.explicit.range(range).peekable()));
+        let explicit = Source::Explicit(self.explicit.range(range).peekable());
         for (at, segment) in self.segments.iter().enumerate() {
             if let Some(stream) = SegmentStream::new(segment, base, lo, hi) {
-                sources.push(Source::Segment(at, Box::new(stream)));
+                segments.push((stream.lower.clone(), Source::Segment(at, Box::new(stream))));
             }
         }
-        Merged {
-            sources,
-            failed: false,
-        }
+        Merged::new(explicit, segments)
     }
 
     /// The key ranges where the result can differ from the base, sorted and joined: the explicit
@@ -1027,6 +1133,7 @@ impl Overlay {
             join: None,
             memo,
             window: Window::default(),
+            now_window: Window::default(),
             failed: false,
         })
     }

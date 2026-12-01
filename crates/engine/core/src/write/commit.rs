@@ -372,13 +372,10 @@ impl<'a> Writer<'a> {
         if roots.pack_table.count > self.limits.pack_records {
             return Err(WriteError::PackTableFull);
         }
-        // The final check reads the medium: no pack or node kept earlier in this commit answers it.
-        if let Some(base) = base_reader.as_ref() {
-            base.start_final_check();
-        }
+        // The final check reads the medium: nothing kept earlier in this commit answers it.
+        let held = start_final_check(base_reader.as_ref(), &overlay, &commit_cache, &commit_nodes);
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
-        #[cfg(test)]
-        note_caches(&final_nodes, &commit_nodes, &commit_cache, &final_cache);
+        note_caches(&final_nodes, held, &final_cache);
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params, candidate_root)
     }
@@ -748,17 +745,40 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Starts the final check: the base reader reads through the caches made for it, the batch of
+/// the base that applying the changes left in the overlay is dropped, and the commit's own caches,
+/// which the check never reads, are let go of so they are not held through it (the peak of a
+/// folder change is in the check). Returns the nodes and pack bytes they held, for a test.
+fn start_final_check(
+    base: Option<&VaultReader<'_>>,
+    overlay: &Overlay,
+    commit_cache: &PackCache,
+    commit_nodes: &crate::tree::NodeCache,
+) -> (usize, usize) {
+    if let Some(base) = base {
+        base.start_final_check();
+    }
+    overlay.clear_window();
+    let held = (commit_nodes.len(), commit_cache.bytes());
+    commit_cache.clear();
+    commit_nodes.clear();
+    held
+}
+
 /// What a test reads of the commit's caches when its final check is done.
-#[cfg(test)]
 fn note_caches(
     final_nodes: &crate::tree::NodeCache,
-    commit_nodes: &crate::tree::NodeCache,
-    commit_cache: &PackCache,
+    commit_held: (usize, usize),
     final_cache: &PackCache,
 ) {
-    fault::note_final_check_caches([final_nodes.len(), commit_nodes.len()]);
-    fault::note_pack_cache(0, commit_cache.bytes());
-    fault::note_pack_cache(1, final_cache.bytes());
+    #[cfg(test)]
+    {
+        fault::note_final_check_caches([final_nodes.len(), commit_held.0]);
+        fault::note_pack_cache(0, commit_held.1);
+        fault::note_pack_cache(1, final_cache.bytes());
+    }
+    #[cfg(not(test))]
+    let _ = (final_nodes, commit_held, final_cache);
 }
 
 /// The sequence number of the first pack a commit adds: one past the highest of the base table.

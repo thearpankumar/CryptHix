@@ -99,3 +99,11 @@ pub(crate) fn chunk_ranges(
     }
     ranges
 }
+
+/// The number of cases of a property test: `PROPTEST_CASES` if it is set, else `default`.
+pub(crate) fn cases(default: u32) -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(default)
+}
