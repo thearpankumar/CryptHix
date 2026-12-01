@@ -467,8 +467,8 @@ mod scripts {
             vec![
                 Op::RemoveTree(p("a/s")),
                 Op::Link(p("a/s"), b"t".to_vec()),
-                rename("a", "z"),
-                rename("z", "y"),
+                rename("a", "w"),
+                rename("w", "y"),
             ],
         ]);
         assert_eq!(refused, 0);
