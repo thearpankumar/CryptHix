@@ -180,9 +180,10 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         }
     }
 
-    /// The leaf that holds `key` if the tree holds it, with the range of keys the leaf covers:
-    /// its first key as its parent lists it (empty for a root that is a leaf) and the first key
-    /// of the node after it, if there is one.
+    /// The leaf that holds `key` if the tree holds it, with the range of keys the leaf answers:
+    /// its first key as its parent lists it (empty for a root that is a leaf; for the first leaf
+    /// of a level, the bound of its parent, since a key below it is shown absent by reading it)
+    /// and the first key of the node after it, if there is one.
     fn find_leaf(&mut self, key: &[u8]) -> Result<LeafRange<E>, ReadError> {
         let mut level = self.root.level;
         let root = self.root.reference.clone();
@@ -210,7 +211,12 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
                         next_hi.as_deref(),
                         child.count,
                     )?;
-                    lo.clone_from(&child.first_key);
+                    // A key below the first child's first key is absent (nothing in the tree
+                    // lies below it, and the child that is read shows it), so the leaf answers
+                    // every key down to its parent's bound, not only down to its own first key.
+                    if after > 0 {
+                        lo.clone_from(&child.first_key);
+                    }
                     hi = next_hi;
                 }
             }
@@ -615,6 +621,52 @@ mod tests {
             u8::try_from(level).expect("small"),
             count,
         )
+    }
+
+    /// A run of lookups of keys below the first key of the tree (a removed folder at the front
+    /// of the key order) reads the first leaf once: its range reaches down to the bottom of the
+    /// tree, since nothing lies below the first child, and not only down to its own first key.
+    #[test]
+    fn lookups_below_the_first_key_read_the_first_leaf_once() {
+        let keys = ring();
+        let store = Store::default();
+        let root = build(&store, 1000..9000);
+        let mut tree = reader(&store, root, &keys).expect("opens");
+        let mut cache = None;
+        let mut opens = 0;
+        for probe in 0..200u32 {
+            let before = node_opens();
+            let found = tree
+                .lookup(&key_bytes(probe), &mut cache, |found: Option<&Item>| {
+                    found.copied()
+                })
+                .expect("reads");
+            assert_eq!(found, None, "key {probe}");
+            opens += node_opens() - before;
+        }
+        let levels = u64::from(tree.root.level) + 1;
+        assert!(
+            opens <= levels,
+            "{opens} node opens for 200 lookups, one path of {levels} nodes is enough"
+        );
+        // A key inside the tree after them is found, and a key between two leaves is not
+        // taken for one of them.
+        let found = tree
+            .lookup(&key_bytes(5001), &mut cache, |found: Option<&Item>| {
+                found.copied()
+            })
+            .expect("reads");
+        assert_eq!(found, Some(item(5001)));
+        let mut tree = reader(&store, build(&store, [10, 20, 30]), &keys).expect("opens");
+        let mut cache = None;
+        for (probe, present) in [(5, false), (10, true), (15, false), (30, true), (31, false)] {
+            let found = tree
+                .lookup(&key_bytes(probe), &mut cache, |found: Option<&Item>| {
+                    found.copied()
+                })
+                .expect("reads");
+            assert_eq!(found.is_some(), present, "key {probe}");
+        }
     }
 
     #[test]

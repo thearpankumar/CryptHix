@@ -415,6 +415,29 @@ where
                 }
             }
             current = self.old.next(level, &rec)?;
+            // Only an old node that starts where the open node starts, or where the next item
+            // will start, can equal a node that is emitted from here on: the open node is the
+            // next one emitted and the item after it starts the one after. Every other old node
+            // is let go, so a stretch of old nodes that is removed or rewritten whole holds the
+            // nodes of one emitted node, and not every node of the stretch until one is emitted
+            // after it.
+            let upcoming = [
+                current.as_ref().map(|next| next.first_key.clone()),
+                changes.peek().map(|(key, _)| key.clone()),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let mut wanted: Olds<E, R> = BTreeMap::new();
+            if let Some(first) = open.items().first().map(Self::item_key)
+                && let Some(held) = olds.remove(&first)
+            {
+                wanted.insert(first, held);
+            }
+            if let Some(upcoming) = upcoming {
+                wanted.append(&mut olds.split_off(&upcoming));
+            }
+            olds = wanted;
         }
         if exhausted {
             for (_, change) in changes.by_ref() {

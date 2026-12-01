@@ -27,6 +27,7 @@ use std::iter::Peekable;
 use crypthix_types::format_error::FormatError;
 
 use crate::error::{ReadError, WriteError};
+use crate::index::window::Window;
 use crate::index::{EntryKind, IndexEntry, IndexPath};
 use crate::read::IndexChangeset;
 use crate::read::VaultReader;
@@ -226,6 +227,59 @@ impl Segment {
                 .filter(|hole| region_contains(from, hole.start()))
                 .map(|hole| hole.at(rebase(hole.start())))
                 .collect(),
+        }
+    }
+
+    /// Whether the segment shows an entry in `[lo, hi)`, by looking at the base entries it
+    /// would show there through `window` and no further than the first.
+    fn shows_any(
+        &self,
+        base: Base<'_, '_>,
+        lo: &[u8],
+        hi: &[u8],
+        window: &mut Window,
+    ) -> Result<bool, ReadError> {
+        let Some(base) = base else {
+            return Ok(false);
+        };
+        if !self.is_root()
+            && self.dest.as_slice() >= lo
+            && self.dest.as_slice() < hi
+            && !self.excluded(&self.dest)
+            && base.entry(&self.src)?.is_some()
+        {
+            return Ok(true);
+        }
+        let (start, end) = if self.is_root() {
+            (lo.to_vec(), hi.to_vec())
+        } else {
+            (
+                below_start(&self.dest).max(lo.to_vec()),
+                after_region(&self.dest).min(hi.to_vec()),
+            )
+        };
+        if start >= end {
+            return Ok(false);
+        }
+        let (mut from, until) = (self.src_of(&start), self.src_of(&end));
+        loop {
+            let found =
+                window.first_from(&from, &mut |start, max| base.entries_from(start, max))?;
+            let Some(entry) = found else {
+                return Ok(false);
+            };
+            let key = entry.path().as_bytes();
+            if key >= until.as_slice() {
+                return Ok(false);
+            }
+            let dest = self.dest_of(key);
+            if !self.excluded(&dest) {
+                return Ok(true);
+            }
+            from = match self.hole_end(&dest) {
+                Some(end) => self.src_of(&end),
+                None => just_after(key),
+            };
         }
     }
 
@@ -669,6 +723,17 @@ impl Overlay {
         base: Base<'_, '_>,
         path: &[u8],
     ) -> Result<Option<IndexEntry>, ReadError> {
+        self.get_in(base, path, None)
+    }
+
+    /// [`get`](Self::get) that reads the base through `window` if one is given: a run of
+    /// lookups in path order costs a batch of the base for each 64 entries it passes.
+    pub(crate) fn get_in(
+        &self,
+        base: Base<'_, '_>,
+        path: &[u8],
+        mut window: Option<&mut Window>,
+    ) -> Result<Option<IndexEntry>, ReadError> {
         if let Some(entry) = self.explicit.get(path) {
             return Ok(Some(entry.clone()));
         }
@@ -676,9 +741,18 @@ impl Overlay {
             return Ok(None);
         };
         for segment in self.segments.iter().rev() {
-            if segment.shows(path)
-                && let Some(entry) = base.entry(&segment.src_of(path))?
-            {
+            if !segment.shows(path) {
+                continue;
+            }
+            let source = segment.src_of(path);
+            let found = match window.as_deref_mut() {
+                Some(window) => window
+                    .first_from(&source, &mut |start, max| base.entries_from(start, max))?
+                    .filter(|entry| entry.path().as_bytes() == source.as_slice())
+                    .cloned(),
+                None => base.entry(&source)?,
+            };
+            if let Some(entry) = found {
                 return shown(&entry, path).map(Some);
             }
         }
@@ -911,6 +985,10 @@ pub(crate) struct OverlayFeed<'a, 'r> {
     overlay: &'a Overlay,
     base: Base<'a, 'r>,
     dirty: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The batch of the base the last lookup of a key by `change_at` read.
+    window: std::cell::RefCell<Window>,
+    /// The same for `put_below`, which looks at other places.
+    probe: std::cell::RefCell<Window>,
 }
 
 impl<'a, 'r> OverlayFeed<'a, 'r> {
@@ -919,6 +997,8 @@ impl<'a, 'r> OverlayFeed<'a, 'r> {
             overlay,
             base,
             dirty: overlay.dirty(),
+            window: std::cell::RefCell::new(Window::default()),
+            probe: std::cell::RefCell::new(Window::default()),
         }
     }
 
@@ -935,7 +1015,11 @@ impl ChangeFeed<IndexEntry> for OverlayFeed<'_, '_> {
 
     fn change_at(&self, key: &[u8]) -> Result<Option<Option<IndexEntry>>, ReadError> {
         if self.is_dirty(key) {
-            return self.overlay.get(self.base, key).map(Some);
+            let mut window = self.window.borrow_mut();
+            return self
+                .overlay
+                .get_in(self.base, key, Some(&mut window))
+                .map(Some);
         }
         Ok(None)
     }
@@ -956,15 +1040,14 @@ impl ChangeFeed<IndexEntry> for OverlayFeed<'_, '_> {
         {
             return Ok(true);
         }
+        let mut window = self.probe.borrow_mut();
         for segment in self
             .overlay
             .segments
             .iter()
             .filter(|segment| !segment.is_root())
         {
-            if let Some(mut stream) = SegmentStream::new(segment, self.base, prefix, Some(&end))
-                && stream.head()?.is_some()
-            {
+            if segment.shows_any(self.base, prefix, &end, &mut window)? {
                 return Ok(true);
             }
         }

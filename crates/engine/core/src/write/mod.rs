@@ -13,6 +13,8 @@ mod data_packs;
 mod edit_fault_tests;
 mod edit_hooks;
 #[cfg(test)]
+mod folder_fault_tests;
+#[cfg(test)]
 pub(crate) mod folder_model_tests;
 #[cfg(all(test, feature = "vectors"))]
 mod gate_tests;

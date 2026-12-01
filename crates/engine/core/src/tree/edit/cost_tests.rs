@@ -390,6 +390,46 @@ fn a_change_of_a_whole_level_holds_a_few_old_nodes_and_not_the_level() {
     );
 }
 
+/// A removal of a long stretch of a level holds the old nodes of one emitted node at a time too,
+/// though it emits none inside the stretch: an old node that no later node can equal is let
+/// go as the edit passes it, and not held until a node is emitted after the stretch.
+#[test]
+fn a_removal_of_a_stretch_of_a_level_holds_a_few_old_nodes_and_not_the_stretch() {
+    let store = Store::default();
+    let count = 2_000u32;
+    let root = built_with(&store, count, SMALL);
+    let keys = ring();
+    let mut reader =
+        TreeReader::<Item, _, _>::with_limits(root.clone(), &keys, store.source(), SMALL)
+            .expect("opens");
+    let mut levels = super::old_levels::OldLevels::new(&mut reader, root.clone());
+    let mut editor = super::level_edit::LevelEditor::new(
+        &mut levels,
+        |_level: u8, cbor: &[u8]| Ok(store.put(seal_meta_blob(&node_key(), cbor)?)),
+        split(),
+        SMALL,
+        crate::table::test_support::epoch(2),
+    );
+    // The entries from the 100th to the 1,900th, in the middle of a level of 2,000.
+    let changes: BTreeMap<Vec<u8>, Option<super::level_edit::Item<Item, BlobRef, BlobRef>>> = (100
+        ..1_900u32)
+        .map(|n| ((n * 4).to_be_bytes().to_vec(), None))
+        .collect();
+    let out = editor
+        .edit_level(0, Box::new(changes.into_iter()))
+        .expect("edits");
+    assert!(
+        out.next.len() > 100,
+        "{} changes for the level above: the stretch is more than 100 nodes",
+        out.next.len()
+    );
+    assert!(
+        editor.peak_olds <= 4,
+        "{} old nodes held at once",
+        editor.peak_olds
+    );
+}
+
 /// A run of lookups in key order reads each leaf once and answers as `get` does, in any order,
 /// for keys that are there, between two, below the first and past the last.
 #[test]

@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use crypthix_types::format_error::FormatError;
 
 use crate::error::{ReadError, WriteError};
+use crate::index::window::Window;
 use crate::index::{EntryKind, IndexEntry};
 use crate::table::BlobRef;
 use crate::tree::change_feed::ChangeFeed;
@@ -60,10 +61,13 @@ fn is_directory<S: NodeSource<BlobRef>>(
     Ok(entry.is_some_and(|entry| matches!(entry.kind(), EntryKind::Directory)))
 }
 
-/// Whether any entry below `directory` is left once the changes are applied to `old`.
+/// Whether any entry below `directory` is left once the changes are applied to `old`. The base
+/// entries are read through `window`, so a run of directories in path order costs a batch for
+/// each 64 entries it passes.
 fn survivors_below<S: NodeSource<BlobRef>>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
     changes: &dyn ChangeFeed<IndexEntry>,
+    window: &mut Window,
     directory: &[u8],
 ) -> Result<bool, ReadError> {
     let mut prefix = directory.to_vec();
@@ -71,18 +75,25 @@ fn survivors_below<S: NodeSource<BlobRef>>(
     if changes.put_below(&prefix)? {
         return Ok(true);
     }
-    for entry in old.iter_from(&prefix) {
-        let entry = entry?;
+    let mut from = prefix.clone();
+    loop {
+        let found = window.first_from(&from, &mut |start, max| {
+            old.iter_from(start).take(max).collect()
+        })?;
+        let Some(entry) = found else {
+            return Ok(false);
+        };
         let key = entry.path().as_bytes();
         if !key.starts_with(&prefix) {
-            break;
+            return Ok(false);
         }
         // An entry below that is changed is either counted above (put) or gone (removed).
         if changes.change_at(key)?.is_none() {
             return Ok(true);
         }
+        from = key.to_vec();
+        from.push(0);
     }
-    Ok(false)
 }
 
 /// Checks that applying the changes to `old` leaves every changed path with a directory for each
@@ -94,6 +105,7 @@ pub(crate) fn check_changes<S: NodeSource<BlobRef>>(
     changes: &dyn ChangeFeed<IndexEntry>,
 ) -> Result<(), RebuildError> {
     let mut known: Vec<Vec<u8>> = Vec::new();
+    let mut window = Window::default();
     for item in changes.stream() {
         let (path, change) = item?;
         let leaves_directory =
@@ -112,7 +124,7 @@ pub(crate) fn check_changes<S: NodeSource<BlobRef>>(
             }
             known.truncate(depth);
         }
-        if !leaves_directory && survivors_below(old, changes, &path)? {
+        if !leaves_directory && survivors_below(old, changes, &mut window, &path)? {
             return Err(WriteError::Format(FormatError::Path).into());
         }
     }

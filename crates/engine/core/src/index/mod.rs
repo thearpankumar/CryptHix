@@ -23,6 +23,7 @@ mod path;
 mod symlink_target;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub(crate) mod window;
 mod writer_rules;
 
 pub use file_entry::FileEntry;
