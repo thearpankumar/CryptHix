@@ -88,7 +88,8 @@ fn every_lie_on_every_read_of_a_commit_aborts_it_before_the_root() {
     // Part 7d1: the nodes of a commit share packs, so a small commit has one data pack, one meta
     // pack that holds the manifests and the nodes of three trees, and the pack table's own pack.
     // Part 7d2: the final check walks the new nodes of the pack table again (the reader loaded
-    // it whole when it was opened, which part 7e removes), one more read than before.
+    // it whole when it was opened, and still does, up to `MAX_PACK_RECORDS`), one more read than
+    // before.
     // Exactly 8 reads (measured): pinned, so that a dropped read-back or final-check read
     // fails here instead of passing a lower bound.
     assert_eq!(reads, 8, "reads of a small commit");

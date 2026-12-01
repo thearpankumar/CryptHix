@@ -11,8 +11,9 @@ use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 /// Most bytes of decoded nodes kept between two reads of the same node, counted as the bytes of
 /// each node's CBOR (a node is at most 2 MiB, FS-95): 8 MiB holds the paths and neighbours of a
 /// small edit many times over, and it bounds the memory of a large one, since a node dropped from
-/// the cache is read again. A node larger than the bound is read and not kept. Part 7e's cache
-/// of verified nodes replaces this one.
+/// the cache is read again. A node larger than the bound is read and not kept. This cache holds
+/// decoded nodes of one edit; the cache of verified nodes (`NodeCache`) serves reads and the
+/// lookups of a commit, and does not replace it.
 const CACHE_BYTES: usize = 8 << 20;
 
 /// A node's record and the node itself.
