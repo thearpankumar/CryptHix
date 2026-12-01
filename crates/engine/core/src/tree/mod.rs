@@ -66,6 +66,8 @@ pub use node_source::NodeSource;
 pub(crate) use rebuild::rebuild_with_limits;
 pub use rebuild::{RebuildError, rebuild};
 pub use tree_entry::TreeEntry;
+#[cfg(test)]
+pub(crate) use tree_reader::node_opens;
 pub use tree_reader::{TreeIter, TreeReader};
 pub use tree_ref::TreeRef;
 pub use tree_root::TreeRoot;

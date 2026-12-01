@@ -394,3 +394,161 @@ fn the_location_tree_and_the_pack_table_never_shrink_in_a_commit() {
         }
     });
 }
+
+/// A vault of `files` files in commits of 100, with small nodes so that the trees have levels.
+fn vault_of(files: usize) -> (TestVault, MemoryBackend, OpenedRoot) {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let mut root: Option<OpenedRoot> = None;
+    let mut next = 0;
+    while next < files {
+        let end = (next + 100).min(files);
+        let changes: Vec<Change<'static>> = (next..end)
+            .map(|i| {
+                put_owned(
+                    &format!("d{}/f{i:05}", i % 9),
+                    ObjectClass::Ordinary,
+                    vec![7; 16],
+                )
+            })
+            .collect();
+        let base = root.as_ref().map_or(Base::Empty, Base::After);
+        let file = committed(vault.commit_to(&backend, base, changes).expect("commits"));
+        root = Some(vault.open_root(&file, &LastAccepted::Nothing));
+        next = end;
+    }
+    (vault, backend, root.expect("a root"))
+}
+
+/// The opens of a path lookup are one for each node on the index path and, for each, one for
+/// each node on the location path: at most `index levels × (1 + location levels)`, so they follow
+/// the depths of the trees and never the size of the vault; every open costs one backend read
+/// without a pack cache, and a warm cache of verified nodes opens and reads nothing.
+#[test]
+fn the_opens_and_reads_of_a_lookup_follow_the_depths_of_the_trees() {
+    use crate::tree::{NodeCache, node_opens};
+    NodeLimits::writing_with(SMALL, || {
+        let mut shown = Vec::new();
+        for files in [30usize, 300, 1_500] {
+            let (vault, backend, root) = vault_of(files);
+            let counting = FaultBackend::new(backend, Fault::None);
+            let reader = VaultReader::open(
+                &counting,
+                &vault.ring,
+                TreeRoots::from(&root),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens");
+            let depth = levels(&root);
+            let name = format!("d{}/f{:05}", (files / 2) % 9, files / 2);
+            let (opens, reads) = (node_opens(), counting.reads());
+            assert!(reader.entry(name.as_bytes()).expect("reads").is_some());
+            let (opens, reads) = (node_opens() - opens, counting.reads() - reads);
+            assert!(
+                opens >= depth[0] as u64,
+                "{files}: {opens} opens, depths {depth:?}"
+            );
+            assert!(
+                opens <= (depth[0] * (1 + depth[2])) as u64,
+                "{files}: {opens} opens, depths {depth:?}"
+            );
+            assert_eq!(
+                reads, opens,
+                "{files}: one read for each open without a cache"
+            );
+            shown.push((files, depth, opens, reads));
+            // A warm cache of verified nodes opens and reads nothing.
+            let nodes = NodeCache::default();
+            let warm = VaultReader::open(
+                &counting,
+                &vault.ring,
+                TreeRoots::from(&root),
+                ReadMode::Cached,
+                None,
+            )
+            .expect("opens")
+            .with_node_cache(&nodes);
+            warm.entry(name.as_bytes()).expect("fills");
+            let (opens, reads) = (node_opens(), counting.reads());
+            warm.entry(name.as_bytes()).expect("hits");
+            assert_eq!(
+                (node_opens() - opens, counting.reads() - reads),
+                (0, 0),
+                "{files}"
+            );
+        }
+        // The opens grew with the depths: the largest vault is deeper, and not by more than the
+        // product of its depths.
+        assert!(shown[2].2 > shown[0].2, "{shown:?}");
+    });
+}
+
+/// A small commit (one new directory, one small file, one removal) opens a number of nodes that
+/// follows the depths of the four trees and the location lookups under each, and reads from the
+/// backend a number that follows the same: not the number of files in the vault. The pack table
+/// is read whole by a reader (at most `MAX_PACK_RECORDS`), which is the part that grows with the
+/// number of packs and is counted apart.
+#[test]
+fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
+    use crate::tree::node_opens;
+    let mut shown = Vec::new();
+    NodeLimits::writing_with(SMALL, || {
+        for files in [30usize, 300, 1_500] {
+            let (vault, backend, root) = vault_of(files);
+            let depth = levels(&root);
+            let total: usize = depth.iter().sum();
+            for (name, change) in [
+                ("mkdir", Change::MakeDirectory(path("zz-new"))),
+                (
+                    "put",
+                    put_owned("zz/new", ObjectClass::Ordinary, vec![5; 16]),
+                ),
+                (
+                    "remove",
+                    Change::Remove(path(&format!("d{}/f{:05}", (files / 3) % 9, files / 3))),
+                ),
+            ] {
+                let counting =
+                    FaultBackend::new(MemoryBackend::from_files(backend.files()), Fault::None);
+                let (opens, reads) = (node_opens(), counting.reads());
+                committed(
+                    vault
+                        .commit_to(&counting, Base::After(&root), vec![change])
+                        .expect("commits"),
+                );
+                let (opens, reads) = (node_opens() - opens, counting.reads() - reads);
+                shown.push((files, name, depth, opens, reads));
+                // Each lookup is a path of nodes, each node a location lookup: a handful of
+                // lookups per tree (the edit, the final check, the base lookups of the check).
+                let bound = (12 * total * (1 + depth[2])) as u64;
+                assert!(
+                    opens <= bound,
+                    "{files} {name}: {opens} opens, depths {depth:?}"
+                );
+                assert!(
+                    reads <= bound,
+                    "{files} {name}: {reads} reads, depths {depth:?}"
+                );
+            }
+        }
+    });
+    {
+        use std::io::Write;
+        for (files, name, depth, opens, reads) in &shown {
+            writeln!(
+                std::io::stderr(),
+                "{files} files, {name}: depths {depth:?}, {opens} node opens, {reads} backend reads"
+            )
+            .expect("stderr");
+        }
+    }
+    // From 30 to 1,500 files the depths grow, and the opens of a mkdir by no more than the
+    // growth of the product of the depths (with a factor for the extra neighbours of a cut).
+    let (small, large) = (&shown[0], &shown[shown.len() - 3]);
+    let product = |depth: &[usize; 4]| depth.iter().sum::<usize>() * (1 + depth[2]);
+    assert!(
+        large.3 <= small.3 * 3 * (product(&large.2) as u64) / (product(&small.2) as u64).max(1),
+        "{shown:?}"
+    );
+}

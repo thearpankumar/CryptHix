@@ -392,7 +392,7 @@ fn run_reads(world: &World<'_>, files: usize) {
 type Change3 = (&'static str, Box<dyn Fn() -> Vec<Change<'static>>>);
 
 fn run_commits(world: &World<'_>, files: usize) {
-    let changes: [Change3; 3] = [
+    let changes: [Change3; 4] = [
         (
             "one mkdir",
             Box::new(|| vec![Change::MakeDirectory(path("zz-new-directory"))]),
@@ -406,6 +406,14 @@ fn run_commits(world: &World<'_>, files: usize) {
             Box::new({
                 let name = path(&file_name(files / 3));
                 move || vec![Change::Remove(name.clone())]
+            }),
+        ),
+        (
+            "removal of all but 20 files",
+            Box::new(move || {
+                (20..files)
+                    .map(|i| Change::Remove(path(&file_name(i))))
+                    .collect()
             }),
         ),
     ];

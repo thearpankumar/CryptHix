@@ -14,6 +14,18 @@ use crate::tree::node::{Body, Child, Node};
 use crate::tree::node_cache::{CachedNode, NodeCache, NodeKey};
 use crate::tree::{MAX_DEPTH, NodeLimits, NodeSource, TreeEntry, TreeRef, TreeRoot};
 
+/// The nodes this thread opened (hash checked, sealed, decoded) since it started: the tests of
+/// cost count them.
+#[cfg(test)]
+pub(crate) fn node_opens() -> u64 {
+    OPENS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads a tree through a source of sealed nodes, checking every node it reads (FS-72).
 ///
 /// A node is checked before it is trusted, in this order: its epoch's key is held
@@ -329,6 +341,8 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
             return Err(FormatError::Limit.into());
         }
         let plaintext = open_meta_blob(key, &blob.blob_id, &sealed)?;
+        #[cfg(test)]
+        OPENS.with(|count| count.set(count.get() + 1));
         // The node's own resolved reference is what its short children resolve against: only
         // the full form is ever passed on or compared (FS-58).
         let node =
