@@ -307,8 +307,7 @@ impl<'a> Writer<'a> {
             Base::Empty => None,
         };
         self.refuse_full_table(base_reader.as_ref())?;
-        let next_seq = next_pack_seq(base_reader.as_ref());
-        let mut state = self.new_state(next_seq, epoch, verifying, params.device_id)?;
+        let mut state = self.new_state(base_reader.as_ref(), epoch, verifying, params.device_id)?;
         let gate = self.gate(base, base_reader.as_ref(), params, candidates.is_some())?;
         let ctx = Ctx {
             store,
@@ -323,7 +322,8 @@ impl<'a> Writer<'a> {
             gate,
         };
         // 1. chunk, compress, pad, seal, pack; data packs written and read back.
-        let mut overlay = Overlay::new(base_reader.as_ref());
+        let mut overlay =
+            Overlay::new(base_reader.as_ref(), self.limits.max_changes, changes.len());
         let mut written = Vec::new();
         let mut origins = Vec::new();
         for change in changes {
@@ -408,7 +408,7 @@ impl<'a> Writer<'a> {
     /// What a commit builds up as objects are written: nothing yet.
     fn new_state(
         &self,
-        next_seq: u64,
+        base: Option<&VaultReader<'_>>,
         epoch: Epoch,
         verifying: VerifyingKey,
         device_id: DeviceId,
@@ -418,7 +418,11 @@ impl<'a> Writer<'a> {
                 records: Vec::new(),
                 locations: BTreeMap::new(),
                 nodes: crate::write::pack_store::StoredNodes::default(),
-                next_seq,
+                next_seq: next_pack_seq(base),
+                room: self
+                    .limits
+                    .pack_records
+                    .saturating_sub(base.map_or(0, |reader| reader.roots.pack_table.count)),
             },
             data: DataPacks::new(self.limits),
             meta: MetaPacks::new(self.limits, self.ring, epoch, verifying, device_id),
@@ -642,6 +646,8 @@ impl<'a> Writer<'a> {
         );
         own.release();
         let new_records: Vec<PackRecord> = std::mem::take(&mut state.out.records);
+        // The pack table's own packs are not listed in it: no room to keep.
+        state.out.room = u64::MAX;
         let place = LocatedPlacer::new(
             &ctx.store,
             &mut state.out,
@@ -788,14 +794,35 @@ fn hand_over<'w>(
 struct Overlay<'r> {
     base: Option<&'r VaultReader<'r>>,
     changes: BTreeMap<Vec<u8>, Option<IndexEntry>>,
+    /// `WriterLimits::max_changes`, which bounds the commit's changes and the index changes a
+    /// removal or rename of a directory expands to, together.
+    limit: usize,
+    /// How many changes the commit was given.
+    given: usize,
+    /// The index changes that removals and renames of directories add to the changes given: one
+    /// for each entry a removal takes away, two for each entry a rename moves, less the change
+    /// itself.
+    expanded: usize,
 }
 
 impl<'r> Overlay<'r> {
-    const fn new(base: Option<&'r VaultReader<'r>>) -> Self {
+    const fn new(base: Option<&'r VaultReader<'r>>, limit: usize, given: usize) -> Self {
         Self {
             base,
             changes: BTreeMap::new(),
+            limit,
+            given,
+            expanded: 0,
         }
+    }
+
+    /// `TooManyChanges` once the changes given and what directory changes expand to pass the
+    /// limit.
+    fn check_size(&self) -> Result<(), WriteError> {
+        if self.given.saturating_add(self.expanded) > self.limit {
+            return Err(WriteError::TooManyChanges);
+        }
+        Ok(())
     }
 
     fn get(&self, path: &[u8]) -> Result<Option<IndexEntry>, ReadError> {
@@ -832,8 +859,14 @@ impl<'r> Overlay<'r> {
     }
 
     /// Whether any entry lies below `dir` as the changes leave them.
-    fn has_below(&self, dir: &[u8]) -> Result<bool, ReadError> {
-        Ok(!self.below(dir)?.is_empty())
+    fn has_below(&self, dir: &[u8]) -> Result<bool, WriteError> {
+        match self.below(dir) {
+            Ok(found) => Ok(!found.is_empty()),
+            // More entries below than the limit allows changes: the commit has removed at most
+            // that many, so at least one is still there.
+            Err(WriteError::TooManyChanges) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     /// A file, link or removed entry may not have entries below it (FS-96): `Path`, before
@@ -846,10 +879,16 @@ impl<'r> Overlay<'r> {
     }
 
     /// The entries below `dir` as the changes leave them.
-    fn below(&self, dir: &[u8]) -> Result<Vec<IndexEntry>, ReadError> {
+    ///
+    /// At most `limit` entries of the base are read: a directory with more is `TooManyChanges`
+    /// (a removal or rename would hold one change for each), so no listing is held whole.
+    fn below(&self, dir: &[u8]) -> Result<Vec<IndexEntry>, WriteError> {
         let mut found: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
         if let Some(base) = self.base {
-            for entry in base.below(dir)? {
+            let entries = base
+                .below_at_most(dir, self.limit)?
+                .ok_or(WriteError::TooManyChanges)?;
+            for entry in entries {
                 found.insert(entry.path().as_bytes().to_vec(), entry);
             }
         }
@@ -953,7 +992,10 @@ fn apply(
             overlay.remove(path.as_bytes());
         }
         Change::RemoveTree(path) => {
-            for entry in overlay.below(path.as_bytes())? {
+            let below = overlay.below(path.as_bytes())?;
+            overlay.expanded = overlay.expanded.saturating_add(below.len());
+            overlay.check_size()?;
+            for entry in below {
                 overlay.remove(entry.path().as_bytes());
             }
             overlay.remove(path.as_bytes());
@@ -981,6 +1023,9 @@ fn rename(
     overlay.ensure_parents(new)?;
     let mut moved = vec![head];
     moved.extend(overlay.below(old)?);
+    // Each entry moved is a removal and a put, and the rename is one change given.
+    overlay.expanded = overlay.expanded.saturating_add(2 * moved.len() - 1);
+    overlay.check_size()?;
     // A renamed file keeps its manifest, which is not written again: if its pack has a candidate
     // shard, the root would reference a pack that sweeping may delete (FS-91), and a manifest is
     // not stored again here, so the commit is refused before any shard is written.

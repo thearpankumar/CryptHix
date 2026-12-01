@@ -318,12 +318,14 @@ fn a_node_is_held_in_protected_memory_and_the_weight_counts_its_pages_and_overhe
         .expect("opens")
         .with_nodes(Some(&cache));
     reader.get(&key_bytes(30)).expect("reads");
-    assert!(
-        cache.weakest_level() > Some(crypthix_crypto::secure_mem::Level::Heap)
-            || cfg!(not(target_os = "linux")),
-        "{:?}",
-        cache.weakest_level()
-    );
+    // Dump-excluded and guarded, and never locked: a cache that lives as long as a reader must
+    // not spend the share of `RLIMIT_MEMLOCK` that file plaintext and zstd's contexts use.
+    let expected = if cfg!(target_os = "linux") {
+        crypthix_crypto::secure_mem::Level::DumpExcluded
+    } else {
+        crypthix_crypto::secure_mem::Level::Heap
+    };
+    assert_eq!(cache.weakest_level(), Some(expected));
     // One page of data, two guard pages, the offsets and a fixed overhead, at least.
     assert!(NodeCache::weight(1, 1, None) >= 3 * 4096 + 8);
     assert!(NodeCache::weight(4097, 1, None) > NodeCache::weight(4096, 1, None));
@@ -334,6 +336,21 @@ fn a_node_is_held_in_protected_memory_and_the_weight_counts_its_pages_and_overhe
         !debug.contains("Item") && debug.contains("nodes"),
         "{debug}"
     );
+}
+
+#[test]
+fn a_huge_limit_is_clamped_so_the_memory_areas_of_a_cache_stay_bounded() {
+    // Each entry is three memory areas (two guard pages and its data) and the process has about
+    // 65,530 of them: no limit may allow more than `MAX_ENTRIES` entries, whatever it says.
+    let cache = NodeCache::new(usize::MAX);
+    assert!(
+        cache.limit() <= NodeCache::MAX_ENTRIES * NodeCache::weight(1, 1, None),
+        "{}",
+        cache.limit()
+    );
+    assert!(cache.limit() >= crate::tree::DEFAULT_NODE_CACHE_BYTES);
+    assert_eq!(NodeCache::new(1 << 20).limit(), 1 << 20);
+    assert_eq!(NodeCache::new(0).limit(), 0);
 }
 
 #[test]
@@ -450,4 +467,129 @@ fn a_lookup_in_a_kept_node_checks_the_level_the_parent_gives() {
         liar.get(&key_bytes(30)),
         Err(ReadError::Format(FormatError::Merkle))
     );
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+mod leaving {
+    //! An entry that leaves the cache (evicted, cleared, dropped with it) leaves no copy of its
+    //! bytes in the process: the cache holds one copy, in a protected buffer, and lets it go.
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+
+    use super::*;
+    use crate::tree::node_cache::{Locator, NodeKey};
+
+    /// A marker the binary does not hold in one piece.
+    fn marker() -> Vec<u8> {
+        let seed = std::hint::black_box(37u8);
+        (0..40u8).map(|i| i.wrapping_mul(seed) ^ 0xa7).collect()
+    }
+
+    /// `{-1: 0, -2: [bstr(marker)]}`, a node of one item.
+    fn node(marker: &[u8]) -> Vec<u8> {
+        let mut cbor = vec![0xa2, 0x20, 0x00, 0x21, 0x81, 0x58, 0x28];
+        cbor.extend_from_slice(marker);
+        cbor
+    }
+
+    fn key(n: u8) -> NodeKey {
+        NodeKey {
+            vault: vault(),
+            kind: 4,
+            blob_id: BlobId::try_from_bytes([n; 32]).expect("non-zero"),
+            blob_hash: [n; 32],
+            epoch: epoch(2),
+        }
+    }
+
+    /// How many places of the process hold `marker`.
+    fn copies(marker: &[u8]) -> usize {
+        let mem = File::open("/proc/self/mem").expect("own memory");
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("procfs");
+        let mut buffer = vec![0u8; 1 << 20];
+        let mut found = 0;
+        for line in maps.lines() {
+            let mut fields = line.split_whitespace();
+            let (start, end) = fields
+                .next()
+                .and_then(|range| range.split_once('-'))
+                .expect("range");
+            let perms = fields.next().expect("perms");
+            let name = fields.nth(3).unwrap_or("");
+            if !perms.starts_with('r') || name.starts_with("[vvar") || name.starts_with("[vsyscall")
+            {
+                continue;
+            }
+            let (start, end) = (
+                usize::from_str_radix(start, 16).expect("hex"),
+                usize::from_str_radix(end, 16).expect("hex"),
+            );
+            let mut at = start;
+            while at < end {
+                let want = (end - at).min(buffer.len());
+                let Ok(read) = mem.read_at(&mut buffer[..want], at as u64) else {
+                    at += 4096;
+                    continue;
+                };
+                if read == 0 {
+                    at += 4096;
+                    continue;
+                }
+                let own = buffer.as_ptr().addr()..buffer.as_ptr().addr() + buffer.len();
+                for (index, window) in buffer[..read].windows(marker.len()).enumerate() {
+                    if window == marker && !own.contains(&(at + index)) {
+                        found += 1;
+                    }
+                }
+                // A marker split across two reads is not looked for: the buffer is 1 MiB and
+                // the entry sits in a mapping of its own.
+                buffer[..read].fill(0);
+                at += read;
+            }
+        }
+        found
+    }
+
+    fn insert(cache: &NodeCache, n: u8, marker: &[u8]) {
+        let mut cbor = node(marker);
+        cache.insert(key(n), &cbor, 0, 1, None::<Locator>);
+        cbor.fill(0);
+    }
+
+    #[test]
+    fn an_entry_that_leaves_by_eviction_clear_or_drop_leaves_no_copy_and_a_held_one_lives_until_let_go()
+     {
+        let marker = marker();
+        // The test's own marker is one copy; the rest are the cache's.
+        let base = copies(&marker);
+        let one = NodeCache::weight(node(&marker).len(), 1, None);
+        let cache = NodeCache::new(one + one / 2);
+        insert(&cache, 1, &marker);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            copies(&marker) - base,
+            1,
+            "the cache holds exactly one copy"
+        );
+        // A reader holds the entry while it is evicted: the copy lives until it lets go.
+        let held = cache.lookup(&key(1)).expect("kept");
+        insert(&cache, 2, &[0x11; 40]);
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.lookup(&key(1)).is_none());
+        assert_eq!(
+            copies(&marker) - base,
+            1,
+            "a reader still holds the evicted node"
+        );
+        drop(held);
+        assert_eq!(copies(&marker) - base, 0, "evicted and let go");
+        insert(&cache, 3, &marker);
+        assert_eq!(copies(&marker) - base, 1);
+        cache.clear();
+        assert_eq!(copies(&marker) - base, 0, "cleared");
+        insert(&cache, 4, &marker);
+        assert_eq!(copies(&marker) - base, 1);
+        drop(cache);
+        assert_eq!(copies(&marker) - base, 0, "dropped with the cache");
+    }
 }

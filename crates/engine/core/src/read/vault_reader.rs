@@ -174,8 +174,9 @@ impl<'a> VaultReader<'a> {
 
     pub(crate) fn packs(&self) -> PackReader<'a, BackendShards<'a>> {
         let shards = BackendShards::new(self.backend, self.mode);
+        // The final check reads through its own cache or none: never the commit's.
         let cache = if self.in_final_check() {
-            self.final_cache.or(self.cache)
+            self.final_cache
         } else {
             self.cache
         };
@@ -285,6 +286,33 @@ impl<'a> VaultReader<'a> {
             TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
                 .with_nodes(self.node_cache());
         tree.walk(dir)?.collect()
+    }
+
+    /// Like [`below`](Self::below) but stops as soon as more than `max` entries are found:
+    /// `None` then, so what is held never passes `max` entries however many lie below.
+    ///
+    /// # Errors
+    ///
+    /// The first failed check.
+    pub fn below_at_most(
+        &self,
+        dir: &[u8],
+        max: usize,
+    ) -> Result<Option<Vec<IndexEntry>>, ReadError> {
+        let mut locations = self.location_tree()?;
+        let source =
+            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        let mut tree =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
+                .with_nodes(self.node_cache());
+        let mut found = Vec::new();
+        for entry in tree.walk(dir)? {
+            if found.len() == max {
+                return Ok(None);
+            }
+            found.push(entry?);
+        }
+        Ok(Some(found))
     }
 
     /// Reads every node of the path index, the key table and the location tree, which checks
@@ -517,11 +545,60 @@ pub struct TreeCounts {
 
 #[cfg(test)]
 mod tests {
+    use crypthix_testkit::{Fault, FaultBackend, MemoryBackend};
+    use crypthix_types::backend::ReadMode;
     use crypthix_types::id::ShardId;
 
     use super::located_has_candidate;
-    use crate::read::CandidateSet;
+    use crate::blob::ObjectClass;
+    use crate::read::{CandidateSet, TreeRoots, VaultReader};
+    use crate::root::LastAccepted;
+    use crate::table::PackCache;
     use crate::table::test_support::located;
+    use crate::test_vault::{TestVault, committed, noise, put};
+    use crate::write::Base;
+
+    /// A reader that is told the final check has begun but was given no cache for it never falls
+    /// back to the cache of the commit's own reads: it reads the medium (FS-88).
+    #[test]
+    fn the_final_phase_without_a_cache_of_its_own_reads_the_medium() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![put("a", ObjectClass::Ordinary, &noise(3000, 1))],
+                )
+                .expect("commits"),
+        );
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let faulty = FaultBackend::new(backend, Fault::None);
+        let cache = PackCache::default();
+        let reader = VaultReader::open(
+            &faulty,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Cached,
+            Some(&cache),
+        )
+        .expect("opens");
+        reader.entry(b"a").expect("reads");
+        let before = faulty.ops();
+        reader.entry(b"a").expect("reads");
+        assert_eq!(
+            faulty.ops(),
+            before,
+            "the warm pack cache answers before the check"
+        );
+        reader.start_final_check();
+        reader.entry(b"a").expect("reads");
+        assert!(
+            faulty.ops() > before,
+            "the final check was answered by a cache filled before it"
+        );
+    }
 
     /// The nodes of the location tree and the pack table are told by the record their reference
     /// carries, so the packs of the pack table's own nodes, which the table does not list, are

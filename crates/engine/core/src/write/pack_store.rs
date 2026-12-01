@@ -24,6 +24,9 @@ pub(crate) struct Outputs {
     /// check reads.
     pub(crate) nodes: StoredNodes,
     pub(crate) next_seq: u64,
+    /// How many more packs the commit's pack table has room to list: a pack that would pass it
+    /// is refused before it is stored (`PackTableFull`).
+    pub(crate) room: u64,
 }
 
 /// The tree nodes a commit stored, in the order it stored them, and the ones an edit gave up.
@@ -121,6 +124,9 @@ impl PackStore<'_> {
         pack_id: Option<PackId>,
         mut verify: impl FnMut(usize, u64, &[u8]) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
+        if out.records.len() as u64 >= out.room {
+            return Err(WriteError::PackTableFull);
+        }
         let pack_key = KdfKey::random()?;
         let pack_id = match pack_id {
             Some(id) => id,
@@ -229,6 +235,7 @@ mod tests {
             locations: BTreeMap::new(),
             nodes: StoredNodes::default(),
             next_seq: 1,
+            room: u64::MAX,
         };
         let pack_id = PackId::try_from_bytes([9; 16]).expect("non-zero");
         for n in [1u8, 2] {

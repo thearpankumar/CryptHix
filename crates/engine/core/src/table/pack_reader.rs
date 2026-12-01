@@ -1,11 +1,14 @@
 //! Reading one blob out of a pack, with every cross-check of FS-58.
 
+use crypthix_crypto::key::KdfKey;
 use crypthix_types::format_error::FormatError;
 
 use crate::error::ReadError;
 use crate::pack::{LocKey, PackEntry, PackKeys, VerifiedPack, open_pack_header};
 use crate::shard::{ShardExpect, open_shard};
-use crate::table::{CachedPack, EpochKeyring, PackCache, PackCacheKey, PackRecord, ShardSource};
+use crate::table::{
+    CachedPack, EpochKeyring, EpochKeys, PackCache, PackCacheKey, PackRecord, ShardSource,
+};
 
 /// Opens packs through their records: the pack key from the record's wrap, the shard against
 /// its ID and the record, the pack against `pack_hash`, the header against the record, and the
@@ -84,6 +87,29 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
         self.fetch(record, loc_key, None, Some(len))
     }
 
+    /// The checks of a read that need no byte of the pack: the record's shape, the pack-key
+    /// wrap's epoch held and the wrap opening for this pack. A cache hit repeats them, so a
+    /// keyring that cannot open the pack is answered as an uncached read would answer.
+    ///
+    /// # Errors
+    ///
+    /// `Layout`, `MissingKey`, `Decrypt` or `ZeroValue`, in the order a read finds them.
+    pub fn check_openable(&self, record: &PackRecord) -> Result<(), ReadError> {
+        self.pack_key(record).map(drop)
+    }
+
+    /// The record's shape, the epoch's keys and the unwrapped pack key, in the order of a read.
+    fn pack_key(&self, record: &PackRecord) -> Result<(&'keys EpochKeys, KdfKey), ReadError> {
+        // Phase 1 reads k = 1 and m = 0 only: the one shard holds the pack (FS-61).
+        if record.shard_ids.len() != 1 || (record.k, record.m) != (1, 0) {
+            return Err(FormatError::Layout.into());
+        }
+        // The key first: a pack nobody can open is not fetched.
+        let epoch_keys = self.keys.get(record.wrap_epoch)?;
+        let pack_key = epoch_keys.unwrap_pack_key(&record.pack_id, &record.wrap)?;
+        Ok((epoch_keys, pack_key))
+    }
+
     fn fetch(
         &self,
         record: &PackRecord,
@@ -91,16 +117,10 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
         at: Option<(u64, u64)>,
         len: Option<u64>,
     ) -> Result<Vec<u8>, ReadError> {
-        // Phase 1 reads k = 1 and m = 0 only: the one shard holds the pack (FS-61).
+        let (epoch_keys, pack_key) = self.pack_key(record)?;
         let [shard_id] = record.shard_ids[..] else {
             return Err(FormatError::Layout.into());
         };
-        if (record.k, record.m) != (1, 0) {
-            return Err(FormatError::Layout.into());
-        }
-        // The key first: a pack nobody can open is not fetched.
-        let epoch_keys = self.keys.get(record.wrap_epoch)?;
-        let pack_key = epoch_keys.unwrap_pack_key(&record.pack_id, &record.wrap)?;
         let keys = PackKeys::derive(&pack_key, *epoch_keys.vault_id(), record.pack_id)?;
         let cache_key = PackCacheKey::new(epoch_keys.vault_id(), record);
         // The unwrap above ran for this keyring whatever the cache holds, so a pack kept under

@@ -83,8 +83,9 @@ impl<S: ShardSource, L: NodeSource<LocatedRef>> NodeSource<BlobRef>
         // lookups `sealed` makes, without opening the pack.
         let loc_key = LocKey::meta(self.kind.code(), &reference.blob_id)?;
         let pack_id = self.locations.pack_of(&loc_key)?;
-        self.table.record(&pack_id).ok_or(FormatError::MissingKey)?;
-        Ok(())
+        let record = self.table.record(&pack_id).ok_or(FormatError::MissingKey)?;
+        // A read unwraps the pack key for every blob, so a hit does too.
+        self.packs.check_openable(record)
     }
 }
 
@@ -97,5 +98,70 @@ impl<S: ShardSource, L: NodeSource<LocatedRef>> NodeSource<BlobRef>
 
     fn validate(&mut self, reference: &BlobRef) -> Result<(), ReadError> {
         (**self).validate(reference)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::{MetaContext, MetaKey};
+    use crate::pack::PackKind;
+    use crate::table::epoch_keys_tests::{kek, vault};
+    use crate::table::test_support::{blob_id, epoch, located_tree, make_pack};
+    use crate::tree::TreeReader;
+    use crate::tree::test_support::ring;
+
+    #[test]
+    fn a_hit_is_asked_what_a_read_is_asked_about_the_pack_key() {
+        let ring = ring();
+        let kind = MetaKind::KeyTable;
+        let pack = make_pack(3, 1, PackKind::Meta, &[]);
+        let loc_key = LocKey::meta(kind.code(), &blob_id(7)).expect("kind");
+        let entry = LocationEntry {
+            loc_key,
+            pack_id: pack.record.pack_id,
+        };
+        let (packs, root) = located_tree(
+            [entry],
+            &MetaKey::derive(
+                &kek(5),
+                MetaContext::new(vault(), MetaKind::Location, epoch(2)),
+            )
+            .expect("derives"),
+            20,
+        );
+        let nothing = |_: &crypthix_types::id::ShardId| Err(ReadError::NotFound);
+        let reference = crate::table::BlobRef::new(
+            blob_id(7),
+            crate::table::test_support::hash(7),
+            Some(epoch(2)),
+        );
+        let pack_refs: Vec<_> = packs.iter().collect();
+        let shards = crate::table::test_support::Shards::new(&pack_refs);
+        let validate = |record: crate::table::PackRecord| {
+            let table = PackTable::from_records(vec![record]).expect("table");
+            let mut places = TreeReader::<LocationEntry, LocatedRef, _>::new(
+                root.clone(),
+                &ring,
+                crate::table::LocatedSource::new(
+                    PackReader::new(&ring, shards.source()),
+                    MetaKind::Location,
+                    None,
+                ),
+            )
+            .expect("reader");
+            IndirectSource::new(PackReader::new(&ring, nothing), kind, &mut places, &table)
+                .validate(&reference)
+        };
+        assert_eq!(validate(pack.record.clone()), Ok(()));
+        let mut lost = pack.record.clone();
+        lost.wrap_epoch = epoch(9);
+        assert_eq!(
+            validate(lost),
+            Err(ReadError::Format(FormatError::MissingKey))
+        );
+        let mut wrong = pack.record;
+        wrong.wrap[0] ^= 1;
+        assert!(validate(wrong).is_err(), "a wrap that does not open");
     }
 }

@@ -38,7 +38,8 @@ impl<S: ShardSource> NodeSource<LocatedRef> for LocatedSource<'_, '_, S> {
         if let Some(table) = self.table {
             table.check_inline(&reference.record)?;
         }
-        Ok(())
+        // A read unwraps the pack key for every blob, so a hit does too.
+        self.packs.check_openable(&reference.record)
     }
 
     fn sealed(&mut self, reference: &LocatedRef) -> Result<Vec<u8>, ReadError> {
@@ -51,5 +52,59 @@ impl<S: ShardSource> NodeSource<LocatedRef> for LocatedSource<'_, '_, S> {
             &loc_key,
             Some((reference.offset, reference.length)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crypthix_types::format_error::FormatError;
+
+    use super::*;
+    use crate::pack::PackKind;
+    use crate::table::test_support::{blob_ref, epoch, make_pack};
+    use crate::tree::test_support::ring;
+
+    fn located_of(record: crate::table::PackRecord) -> LocatedRef {
+        LocatedRef::new(blob_ref(1), record, 0, 200)
+    }
+
+    #[test]
+    fn a_hit_is_asked_what_a_read_is_asked_about_the_pack_key() {
+        let ring = ring();
+        let pack = make_pack(3, 1, PackKind::Meta, &[]);
+        let nothing = |_: &crypthix_types::id::ShardId| Err(ReadError::NotFound);
+        let mut source =
+            LocatedSource::new(PackReader::new(&ring, nothing), MetaKind::Location, None);
+        assert_eq!(source.validate(&located_of(pack.record.clone())), Ok(()));
+        // A pack whose key is wrapped under an epoch the ring does not hold.
+        let mut lost = pack.record.clone();
+        lost.wrap_epoch = epoch(9);
+        let asked = located_of(lost);
+        assert_eq!(
+            source.validate(&asked),
+            Err(ReadError::Format(FormatError::MissingKey))
+        );
+        assert_eq!(
+            source.sealed(&asked),
+            Err(ReadError::Format(FormatError::MissingKey))
+        );
+        // A wrap that does not open for this pack.
+        let mut wrong = pack.record.clone();
+        wrong.wrap[0] ^= 1;
+        let asked = located_of(wrong);
+        assert_eq!(
+            source.validate(&asked),
+            source.sealed(&asked).map(|_| ()),
+            "a bad wrap is the error of a read"
+        );
+        assert!(source.validate(&asked).is_err());
+        // A record that is not k = 1 and m = 0 is `Layout` before the key is asked for.
+        let mut shaped = pack.record;
+        shaped.k = 2;
+        let asked = located_of(shaped);
+        assert_eq!(
+            source.validate(&asked),
+            Err(ReadError::Format(FormatError::Layout))
+        );
     }
 }

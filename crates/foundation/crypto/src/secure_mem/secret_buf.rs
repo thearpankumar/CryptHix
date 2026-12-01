@@ -66,6 +66,22 @@ impl SecretBuf {
         Ok(buf)
     }
 
+    /// A copy of `bytes` in a mapping that is never locked: left out of core dumps and forked
+    /// children, between guard pages and wiped before it is freed, but charged to no share of
+    /// `RLIMIT_MEMLOCK`, so a long-lived holder of many such buffers (a cache) cannot take the
+    /// locked memory that file plaintext and zstd's contexts use. It is not recorded in
+    /// [`status`](fn@crate::secure_mem::status) as a fallback: the level is the request.
+    /// Off Linux and under Miri it is plain heap, wiped before it is freed.
+    ///
+    /// # Errors
+    ///
+    /// As for [`try_zeroed`](SecretBuf::try_zeroed).
+    pub fn try_copy_from_unlocked(bytes: &[u8]) -> Result<Self, MemError> {
+        let mut buf = Self(SecretVec::try_new_unlocked(bytes.len())?);
+        buf.as_mut_slice().copy_from_slice(bytes);
+        Ok(buf)
+    }
+
     /// The bytes.
     ///
     /// # Panics
@@ -144,6 +160,21 @@ mod tests {
             SecretBuf::try_zeroed(isize::MAX.unsigned_abs()).err(),
             Some(MemError::TooLarge)
         );
+    }
+
+    /// Never locked, whatever the limit allows, and the same bytes.
+    #[test]
+    fn an_unlocked_copy_is_dump_excluded_and_holds_the_bytes() {
+        let buf = SecretBuf::try_copy_from_unlocked(b"path names").expect("ten bytes can be had");
+        assert_eq!(buf.as_slice(), b"path names");
+        let expected = if cfg!(all(target_os = "linux", not(miri))) {
+            Level::DumpExcluded
+        } else {
+            Level::Heap
+        };
+        assert_eq!(buf.level(), Some(expected));
+        let empty = SecretBuf::try_copy_from_unlocked(&[]).expect("an empty buffer maps nothing");
+        assert_eq!(empty.level(), None);
     }
 
     #[test]

@@ -373,3 +373,60 @@ fn a_reader_of_the_uncached_mode_is_never_given_the_cache() {
         "an uncached reader was answered from the cache"
     );
 }
+
+/// Reads and commits with the default cache while the process may lock almost nothing: the
+/// cache holds no locked memory, and a full one never makes a commit or a read fail. The body
+/// runs in a child of this test binary whose `RLIMIT_MEMLOCK` is 64 KiB (the soft limit, which
+/// only lowers).
+#[test]
+fn a_full_cache_never_fails_a_commit_or_a_read_under_a_small_lock_limit() {
+    const CHILD: &str = "CRYPTHIX_TEST_SMALL_MEMLOCK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let exe = std::env::current_exe().expect("this test binary");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                "ulimit -S -l 64 && exec \"$0\" --exact \
+                 a_full_cache_never_fails_a_commit_or_a_read_under_a_small_lock_limit --nocapture",
+            )
+            .arg(exe)
+            .env(CHILD, "1")
+            .status()
+            .expect("runs sh");
+        assert!(
+            status.success(),
+            "the child with a small lock limit failed: {status}"
+        );
+        return;
+    }
+    let (vault, plain, root) = world(1_200);
+    let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
+    let cache = NodeCache::default();
+    let reader = open(&vault, &backend, &root, Some(&cache));
+    for i in (0..1_200).step_by(7) {
+        let path = format!("d{}/f{i:05}", i % 7);
+        assert!(reader.entry(path.as_bytes()).expect("reads").is_some());
+    }
+    assert!(!cache.is_empty());
+    let expected = if cfg!(target_os = "linux") {
+        crypthix_crypto::secure_mem::Level::DumpExcluded
+    } else {
+        crypthix_crypto::secure_mem::Level::Heap
+    };
+    assert_eq!(cache.weakest_level(), Some(expected));
+    // A commit and a file read still work with the cache full.
+    let file = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::After(&root),
+                vec![put_owned("d1/new", ObjectClass::Ordinary, vec![7; 5_000])],
+            )
+            .expect("commits"),
+    );
+    let second = vault.open_root(&file, &LastAccepted::Root(root.accepted()));
+    let bytes = vault
+        .read_file(&backend, &second, "d1/new", ReadMode::Cached, None)
+        .expect("reads");
+    assert_eq!(bytes, vec![7; 5_000]);
+}

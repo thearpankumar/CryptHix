@@ -44,6 +44,63 @@ fn a_commit_with_more_changes_than_the_limit_is_refused_before_anything_is_store
     assert!(exact.is_ok(), "{:?}", exact.map(|_| ()));
 }
 
+/// A change that expands (a removal or rename of a directory) holds one index change for each
+/// entry it moves: `max_changes` bounds those, at exactly its value, and a refusal stores nothing.
+#[test]
+fn a_removal_or_rename_of_a_directory_counts_every_entry_it_expands_to() {
+    use crypthix_core::write::Change;
+    use vault::{committed, path};
+    let tight = WriterLimits {
+        max_changes: 10,
+        ..WriterLimits::DEFAULT
+    };
+    for (what, files_ok) in [("remove", 9usize), ("rename", 4)] {
+        for files in [files_ok, files_ok + 1] {
+            let mut vault = TestVault::new();
+            let backend = MemoryBackend::new();
+            let file = committed(
+                vault
+                    .commit_to(
+                        &backend,
+                        Base::Empty,
+                        (0..files)
+                            .map(|i| {
+                                put_owned(&format!("d/f{i}"), ObjectClass::Ordinary, vec![1; 40])
+                            })
+                            .collect(),
+                    )
+                    .expect("commits"),
+            );
+            let root = vault.open_root(&file, &crypthix_core::root::LastAccepted::Nothing);
+            vault.limits = tight;
+            let before = backend.files();
+            let change = if what == "remove" {
+                Change::RemoveTree(path("d"))
+            } else {
+                Change::Rename {
+                    from: path("d"),
+                    to: path("e"),
+                }
+            };
+            let result = vault.commit_to(&backend, Base::After(&root), vec![change]);
+            if files == files_ok {
+                assert!(result.is_ok(), "{what} {files}: {:?}", result.map(|_| ()));
+            } else {
+                assert!(
+                    matches!(result, Err(WriteError::TooManyChanges)),
+                    "{what} {files}: {:?}",
+                    result.map(|_| ())
+                );
+                assert_eq!(
+                    backend.files(),
+                    before,
+                    "{what} {files}: a refusal stored nothing"
+                );
+            }
+        }
+    }
+}
+
 mod pack_table_limit {
     use crypthix_core::blob::ObjectClass;
     use crypthix_core::error::{ReadError, WriteError};
@@ -129,6 +186,13 @@ mod pack_table_limit {
                 .keys()
                 .any(|key| matches!(key, crypthix_types::store_key::StoreKey::Root(_))),
             "no root was put"
+        );
+        // It stops before it stores the pack that would pass the limit: the packs it stored
+        // before (unreferenced, as after any failed commit) are the ones the table has room for.
+        assert_eq!(
+            crate::vault::shard_count(&tight) as u64,
+            listed - 1,
+            "a pack past the limit was stored"
         );
         // A root that already lists the limit: the next commit is refused before it stores a byte.
         let before = backend.files();

@@ -3,7 +3,9 @@
 //! What it holds is a node that passed every check of a read: its hash against its reference, its
 //! seal under the epoch's key, its CBOR and structure, and its place (level, leaf count, first
 //! key and upper bound) under the parent that named it. The decrypted bytes (paths, wrapped keys)
-//! live in protected memory (`SecretBuf`, wiped when the entry leaves, on every path); the rest
+//! live in protected memory (`SecretBuf` made unlocked: dump-excluded and guarded but charged to no share of
+//! `RLIMIT_MEMLOCK`, so a cache that lives as long as a reader cannot take the locked memory
+//! that file plaintext uses; wiped when the entry leaves, on every path); the rest
 //! of an entry is its item offsets, the pack record of a located reference and the bookkeeping,
 //! none of it secret. A hit is searched in place: only the entries a binary search probes are
 //! decoded, never the node.
@@ -126,9 +128,17 @@ pub struct NodeCache {
 }
 
 impl NodeCache {
-    /// A cache of at most `limit` bytes, every overhead counted; 0 turns it off.
+    /// The most entries any limit allows: each entry is three memory areas (two guard pages and
+    /// its data) of the process's `vm.max_map_count` (65,530 by default), so a cache is clamped to
+    /// the bytes of this many of the smallest entries (about 26 MB), and a commit's three caches
+    /// can never use up the areas that later buffers need.
+    pub(crate) const MAX_ENTRIES: usize = 2048;
+
+    /// A cache of at most `limit` bytes, every overhead counted; 0 turns it off. A limit above
+    /// what [`MAX_ENTRIES`](Self::MAX_ENTRIES) of the smallest entries weigh is clamped to it.
     #[must_use]
     pub fn new(limit: usize) -> Self {
+        let limit = limit.min(Self::MAX_ENTRIES * Self::weight(1, 1, None));
         Self {
             limit,
             state: Mutex::new(State {
@@ -263,7 +273,7 @@ impl NodeCache {
             refuse(self);
             return;
         }
-        let Ok(secret) = SecretBuf::try_copy_from(plain) else {
+        let Ok(secret) = SecretBuf::try_copy_from_unlocked(plain) else {
             refuse(self);
             return;
         };

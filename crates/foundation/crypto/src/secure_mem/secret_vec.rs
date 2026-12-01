@@ -56,6 +56,23 @@ impl<T: Copy + Default> SecretVec<T> {
     ///   would pass `isize::MAX` bytes. No level is tried and no reason recorded.
     /// - [`MemError::MapFailed`] if every level was refused.
     pub(crate) fn try_new(len: usize) -> Result<Self, MemError> {
+        Self::try_new_in(len, Self::TIERS, true)
+    }
+
+    /// Like [`try_new`](Self::try_new) but never locked: charged to no share of the lock limit
+    /// and recorded as no fallback, since dump-excluded is what was asked for.
+    pub(crate) fn try_new_unlocked(len: usize) -> Result<Self, MemError> {
+        Self::try_new_in(len, Self::UNLOCKED_TIERS, false)
+    }
+
+    /// The levels of an unlocked vector (the heap only where nothing is mapped).
+    const UNLOCKED_TIERS: &[Level] = if cfg!(all(target_os = "linux", not(miri))) {
+        &[Level::DumpExcluded]
+    } else {
+        &[Level::DumpExcluded, Level::Heap]
+    };
+
+    fn try_new_in(len: usize, tiers: &[Level], record: bool) -> Result<Self, MemError> {
         let () = Self::ALIGNED;
         // Before anything is locked, so the share of `RLIMIT_MEMLOCK` kept for keys is that of
         // the pool every later key uses, and an `init` after this buffer is refused instead of
@@ -75,17 +92,19 @@ impl<T: Copy + Default> SecretVec<T> {
             return Err(MemError::TooLarge);
         }
         let mut last_refusal: Option<Refusal> = None;
-        for level in Self::TIERS {
+        for level in tiers {
             match Region::new(*level, pages, Budget::Buffers) {
                 Ok(region) => {
-                    let reason = Fallback::cause(*level, region.level(), last_refusal);
-                    buffer_level::record(region.level(), reason);
+                    if record {
+                        let reason = Fallback::cause(*level, region.level(), last_refusal);
+                        buffer_level::record(region.level(), reason);
+                    }
                     return Ok(Self::filled(region, len));
                 }
                 Err(refusal) => last_refusal = Some(refusal),
             }
         }
-        if let Some(refusal) = last_refusal {
+        if let (true, Some(refusal)) = (record, last_refusal) {
             buffer_level::record_refusal(refusal.fallback());
         }
         Err(MemError::MapFailed)

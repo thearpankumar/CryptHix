@@ -287,6 +287,7 @@ mod tests {
             locations: std::collections::BTreeMap::new(),
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
+            room: u64::MAX,
         };
         let mut packs = DataPacks::new(WriterLimits::DEFAULT);
         let handle = packs.begin_object(&store, &mut out, registered, ObjectClass::Ordinary, 2)?;
@@ -374,6 +375,7 @@ mod tests {
             locations: std::collections::BTreeMap::new(),
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
+            room: u64::MAX,
         };
         let mut packs = DataPacks::new(WriterLimits::DEFAULT);
         let handle = packs
@@ -434,6 +436,7 @@ mod tests {
             locations: std::collections::BTreeMap::new(),
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
+            room: u64::MAX,
         };
         let mut packs = DataPacks::new(limits);
         let handle = packs
