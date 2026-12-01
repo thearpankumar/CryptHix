@@ -162,6 +162,15 @@ impl Gate {
     }
 
     /// Whether anything of the previous version or the base trees may be reused.
+    ///
+    /// For a chunk of the previous version this is the first of two guards, and the second,
+    /// `blob_avoided` under `Gate::Closed`, always runs after it for every chunk that would be
+    /// reused: it answers "avoid" for any blob this commit did not store itself, and a blob of the
+    /// previous version was stored by an earlier commit, so with the first guard removed no chunk
+    /// is reused either; what the first guard saves is the work of listing the previous
+    /// version's chunks. The break that makes this always true therefore survives every test of
+    /// results, which is the proof that the first guard is redundant for the result and kept for
+    /// the work; the second guard is pinned on its own by tests that break it alone.
     pub(crate) const fn reuses(&self) -> bool {
         !matches!(self, Gate::Closed)
     }

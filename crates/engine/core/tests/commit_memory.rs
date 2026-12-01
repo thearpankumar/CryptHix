@@ -529,4 +529,70 @@ mod pack_table_limit {
             "one byte past it"
         );
     }
+
+    /// A root whose table already takes the limit is refused before the commit reads a source:
+    /// the refusal does not wait for the first pack it would store, and nothing of the change is
+    /// read, for the count and for the bytes alike.
+    #[test]
+    fn a_full_table_is_refused_before_a_source_of_the_commit_is_read() {
+        use std::io::Read;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(Arc<AtomicUsize>);
+        impl Read for Counting {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(0)
+            }
+        }
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let first = vault.open_root(&file, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&first),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let listed = vault.pack_records(&backend, &first).len() as u64;
+        let weight = reader.pack_table().weight();
+        for limits in [
+            WriterLimits {
+                pack_records: listed,
+                ..WriterLimits::DEFAULT
+            },
+            WriterLimits {
+                pack_table_bytes: weight,
+                ..WriterLimits::DEFAULT
+            },
+        ] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let writer = TestVault {
+                limits,
+                ..TestVault::new()
+            };
+            let result = writer.commit_to(
+                &backend,
+                Base::After(&first),
+                vec![crypthix_core::write::Change::PutFile {
+                    path: crate::vault::path("b"),
+                    class: ObjectClass::Ordinary,
+                    source: Box::new(Counting(Arc::clone(&reads))),
+                }],
+            );
+            assert!(
+                matches!(result, Err(WriteError::PackTableFull)),
+                "{:?}",
+                result.map(|_| ())
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 0, "a source was read");
+        }
+    }
 }

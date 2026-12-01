@@ -563,6 +563,57 @@ fn a_vault_whose_root_lists_more_than_the_limit_recovers_by_a_marking_commit() {
     }
 }
 
+/// A list of no entries is no list (FS-91): a first commit that names one has nothing to read it
+/// from and is not refused, and the commits after it reuse as if the root named none.
+#[test]
+fn a_candidate_tree_of_no_entries_is_no_list() {
+    use crate::table::BlobRef;
+    use crate::tree::TreeRoot;
+    use crypthix_crypto::hash::Hash32;
+    let empty = TreeRoot::new(
+        BlobRef {
+            blob_id: BlobId::try_from_bytes([5; 32]).expect("non-zero"),
+            blob_hash: Hash32::try_from_bytes([6; 32]).expect("non-zero"),
+            epoch: crypthix_types::id::Epoch::try_new(1).ok(),
+        },
+        0,
+        0,
+    );
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let file = |name: &str| vec![put_owned(name, ObjectClass::Ordinary, b"x".to_vec())];
+    let first = vault.commit_with(&backend, Base::Empty, file("a"), |extras| {
+        extras.gc_candidates = Some(empty.clone());
+    });
+    let first = committed(first.expect("a list of no entries is not read and not refused"));
+    let root = vault.open_root(&first, &LastAccepted::Nothing);
+    assert_eq!(root.gc_candidates().map(|tree| tree.count), Some(0));
+    // The next commit carries it and keeps the nodes it can, as with no list: two meta packs
+    // and the data pack, the same as a commit on a root that names none.
+    let plain = MemoryBackend::new();
+    let plain_first = committed(
+        vault
+            .commit_to(&plain, Base::Empty, file("a"))
+            .expect("commits"),
+    );
+    let plain_root = vault.open_root(&plain_first, &LastAccepted::Nothing);
+    let shards = |backend: &MemoryBackend| {
+        backend
+            .files()
+            .keys()
+            .filter(|key| matches!(key, StoreKey::Shard(_)))
+            .count()
+    };
+    let (before, plain_before) = (shards(&backend), shards(&plain));
+    let _carried = vault
+        .commit_to(&backend, Base::After(&root), file("b"))
+        .expect("commits");
+    let _plain = vault
+        .commit_to(&plain, Base::After(&plain_root), file("b"))
+        .expect("commits");
+    assert_eq!(shards(&backend) - before, shards(&plain) - plain_before);
+}
+
 #[test]
 fn a_commit_maps_one_chunker_window_for_all_its_objects() {
     // A window of 2 MiB per object cost half a millisecond of the 2.4 a small file took: one
