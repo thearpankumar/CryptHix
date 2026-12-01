@@ -51,21 +51,27 @@ pub struct WriterLimits {
     /// estimate. A commit makes up to three, each empty when it starts and none used by another:
     /// one for its lookups (the only one that decides reuse), one for the final check of the base
     /// trees and one for the check of the new roots, so it holds up to three times this much
-    /// (48 MiB at the default). 0 turns them off. Nodes are held in dump-excluded, guarded memory
-    /// that is never locked, so the caches take none of the memory-lock limit that file plaintext
-    /// uses, and a limit above what 2,048 of the smallest entries weigh (about 26 MB) is clamped
-    /// to it, since each entry is three memory areas of the process's `vm.max_map_count`.
+    /// (48 MiB at the default). 0 turns them off. A node is held in a locked buffer between guard
+    /// pages, charged to the one share of the lock limit that all node caches of the process draw
+    /// on together (`crypthix_crypto::secure_mem::WORKING_RESERVE` of the buffers' share stays
+    /// free for plaintext, the chunker window, zstd and passphrases), and a node that cannot be
+    /// locked within it is read and not cached, so under a small lock limit these caches hold
+    /// little or nothing, whatever this number is. A limit above what 2,048 of the smallest
+    /// entries weigh (about 26 MB) is clamped to it, since each entry is three memory areas of the
+    /// process's `vm.max_map_count`.
     pub node_cache_bytes: usize,
     /// Changes one commit may hold: a commit keeps its changes, the entries and key-table
     /// entries they make, their locations and the lists of its final check in memory until it
     /// ends, a measured few KiB for each object (the backlog has the figures). The limit counts
-    /// the changes given and the index changes that a removal or rename of a directory expands to
-    /// (one for each entry a removal takes away, two for each entry a rename moves, less the
-    /// change itself). A commit with more is refused with
+    /// the changes given and the folders the commit makes for their paths (an ancestor that does not
+    /// exist yet), each counted before it is kept. A commit with more is refused with
     /// [`TooManyChanges`](crate::error::WriteError::TooManyChanges): when only the changes given
-    /// are too many, before anything is stored; an expansion is found as the change is applied,
+    /// are too many, before anything is stored; a folder made is found as its change is applied,
     /// so earlier changes of the commit may have stored data packs that no root names (the
-    /// caller splits the commit; a commit is atomic, so the writer never does).
+    /// caller splits the commit; a commit is atomic, so the writer never does). What a removal
+    /// or rename of a directory expands to is not counted and not limited: it holds one index
+    /// change for each entry it removes and two for each entry it moves, so its memory grows with
+    /// the directory (the backlog has the measured bytes for each entry).
     pub max_changes: usize,
     /// Packs the pack table may list after a commit: the table is held whole in memory (about
     /// 270 bytes a record with one shard ID, measured, and twice during a commit), so a commit that would list more stops with

@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn the_cut_rule_counts_the_record_of_a_child_as_it_is_and_the_node_never_exceeds_it() {
-        // The review of part 7d1: with more than one shard (E9, or a kept child of
+        // The case of part 7d1: with more than one shard (E9, or a kept child of
         // another pack) the record is wider, and the cut rule counts it as it is.
         let ring = ring();
         let backend = MemoryBackend::new();
