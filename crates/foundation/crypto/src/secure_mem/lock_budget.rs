@@ -100,6 +100,7 @@ static CACHE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn forget_inherited() {
     KEYS.store(0, Ordering::Release);
+    // The same order as a release: the caches' part of `BUFFERS` never passes `CACHE`.
     BUFFERS.store(0, Ordering::Release);
     CACHE.store(0, Ordering::Release);
 }
@@ -130,17 +131,16 @@ pub(crate) fn forget_inherited() {
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
     let (limit, reserve) = (limit(), global::key_lock_reserve());
-    if !charge_on(counter(budget), bytes, share(budget, limit, reserve)) {
-        return false;
+    if budget == Budget::Cache {
+        return charge_cache_on(
+            &BUFFERS,
+            &CACHE,
+            bytes,
+            share(Budget::Buffers, limit, reserve),
+            share(Budget::Cache, limit, reserve),
+        );
     }
-    if budget == Budget::Cache
-        && !charge_on(&BUFFERS, bytes, share(Budget::Buffers, limit, reserve))
-    {
-        // The caches' bytes are buffer bytes too: without room there, the share is given back.
-        CACHE.fetch_sub(bytes, Ordering::AcqRel);
-        return false;
-    }
-    true
+    charge_on(counter(budget), bytes, share(budget, limit, reserve))
 }
 
 /// Whether the caches' share has room for `bytes` now: a hint that saves mapping memory that
@@ -168,9 +168,10 @@ pub(crate) fn cache_report() -> (usize, usize) {
 /// Returns `bytes` reserved by [`try_charge`] on `budget` when their mapping is freed.
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn release(budget: Budget, bytes: usize) {
-    counter(budget).fetch_sub(bytes, Ordering::AcqRel);
     if budget == Budget::Cache {
-        BUFFERS.fetch_sub(bytes, Ordering::AcqRel);
+        release_cache_on(&BUFFERS, &CACHE, bytes, || {});
+    } else {
+        counter(budget).fetch_sub(bytes, Ordering::AcqRel);
     }
 }
 
@@ -196,6 +197,55 @@ fn share(budget: Budget, limit: usize, reserve: usize) -> usize {
         Budget::Buffers => limit - keys,
         Budget::Cache => cache_share(limit, reserve),
     }
+}
+
+/// Charges `bytes` to the caches' count, then to the buffers' count, or to neither.
+///
+/// Order matters together with [`release_cache_on`]: the caches' part of `buffers` is the bytes
+/// charged to both counts, and it never passes `cache`, which never passes the caches' share. A
+/// charge adds to `cache` first and to `buffers` second, a release takes off `buffers` first and
+/// `cache` second, and a refusal by `buffers` takes back only `cache`, so at every point between
+/// two steps the part of `buffers` that caches hold is at most `cache`. The other order lets a
+/// second cache charge find room in `cache` that `buffers` still counts, so for a moment
+/// `buffers` holds the old and the new bytes at once and a working buffer, which has the room
+/// the share leaves, is refused and stays swappable for its whole life.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", not(miri)))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+fn charge_cache_on(
+    buffers: &AtomicUsize,
+    cache: &AtomicUsize,
+    bytes: usize,
+    buffers_limit: usize,
+    cache_limit: usize,
+) -> bool {
+    if !charge_on(cache, bytes, cache_limit) {
+        return false;
+    }
+    if !charge_on(buffers, bytes, buffers_limit) {
+        // The caches' bytes are buffer bytes too: without room there, the share is given back.
+        cache.fetch_sub(bytes, Ordering::AcqRel);
+        return false;
+    }
+    true
+}
+
+/// Gives `bytes` of a cache charge back: off `buffers` first, then off `cache` (see
+/// [`charge_cache_on`]). `between` runs after the first step, for a test that stops there.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", not(miri)))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+fn release_cache_on(
+    buffers: &AtomicUsize,
+    cache: &AtomicUsize,
+    bytes: usize,
+    between: impl FnOnce(),
+) {
+    buffers.fetch_sub(bytes, Ordering::AcqRel);
+    between();
+    cache.fetch_sub(bytes, Ordering::AcqRel);
 }
 
 /// Adds `bytes` to `counter` if the total stays within `limit`; `false` leaves it unchanged.
@@ -343,6 +393,57 @@ mod tests {
                 assert!(!std::ptr::eq(*one, *other));
             }
         }
+    }
+
+    /// A cache charge is in both counters, and a release takes it off both in two steps. Another
+    /// thread can run between them. The caches' part of the buffers' count must never pass the
+    /// caches' count, so room that is not yet given back in `buffers` is never offered in
+    /// `cache`, and a working buffer can charge what the caches' share leaves at every point.
+    #[test]
+    fn a_release_stopped_between_its_two_steps_offers_no_cache_room_twice() {
+        const LIMIT: usize = 10; // the buffers' share
+        const SHARE: usize = 5; // the caches' share of it
+        let (buffers, cache) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        assert!(charge_cache_on(&buffers, &cache, SHARE, LIMIT, SHARE));
+        let mut ran = false;
+        release_cache_on(&buffers, &cache, SHARE, || {
+            ran = true;
+            // Another thread caches again: it must not find room that `buffers` still counts.
+            assert!(
+                !charge_cache_on(&buffers, &cache, SHARE, LIMIT, SHARE),
+                "cache room was offered while the buffers' count still held it"
+            );
+            assert!(
+                cache.load(Ordering::Acquire) >= buffers.load(Ordering::Acquire),
+                "the caches' part of the buffers' count passed the caches' count"
+            );
+            // A working buffer takes what the share leaves, here.
+            assert!(charge_on(&buffers, LIMIT - SHARE, LIMIT));
+            charge_off(&buffers, LIMIT - SHARE);
+        });
+        assert!(ran, "the hook runs between the steps");
+        assert_eq!(buffers.load(Ordering::Acquire), 0);
+        assert_eq!(cache.load(Ordering::Acquire), 0);
+    }
+
+    /// A charge refused for lack of room in the buffers' count takes the caches' count back, so
+    /// neither counter moves.
+    #[test]
+    fn a_cache_charge_refused_by_the_buffers_changes_neither_count() {
+        let (buffers, cache) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        assert!(charge_on(&buffers, 8, 10));
+        assert!(!charge_cache_on(&buffers, &cache, 4, 10, 5));
+        assert_eq!(buffers.load(Ordering::Acquire), 8);
+        assert_eq!(cache.load(Ordering::Acquire), 0);
+        assert!(
+            !charge_cache_on(&buffers, &cache, 6, 20, 5),
+            "past the share"
+        );
+        assert_eq!(cache.load(Ordering::Acquire), 0);
+    }
+
+    fn charge_off(counter: &AtomicUsize, bytes: usize) {
+        counter.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     const MIB: usize = 1024 * 1024;
