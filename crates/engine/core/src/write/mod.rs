@@ -25,6 +25,9 @@ mod lost_changes_tests;
 mod meta_packs;
 mod node_links;
 mod object_writer;
+mod overlay;
+#[cfg(test)]
+mod overlay_tests;
 mod pack_store;
 mod reuse;
 

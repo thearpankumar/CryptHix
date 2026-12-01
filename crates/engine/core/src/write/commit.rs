@@ -14,13 +14,13 @@ use crypthix_types::store_key::StoreKey;
 use crate::blob::{MetaKind, ObjectClass};
 use crate::chunk::GearTable;
 use crate::compress::Compressor;
-use crate::error::{ReadError, WriteError};
+use crate::error::WriteError;
 use crate::index::{
-    BuildCheck, EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, SymlinkTarget,
+    BuildCheck, EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, MAX_PATH_LEN, SymlinkTarget,
 };
 use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
-use crate::read::{MANIFEST_LOC_KIND, TreeRoots, VaultReader, Written};
+use crate::read::{IndexChangeset, MANIFEST_LOC_KIND, TreeRoots, VaultReader, Written};
 use crate::root::{
     DeviceName, EpochEntry, OpenedRoot, Predecessor, RootContent, RootDraft, RootInputs,
     SealedRoot, SupersededShareSet, seal_root,
@@ -28,7 +28,6 @@ use crate::root::{
 use crate::table::{
     BlobRef, EpochKeyring, KeyEntry, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable,
 };
-use crate::tree::change_feed::MapFeed;
 #[cfg(test)]
 use crate::tree::fault;
 use crate::tree::{RebuildError, TreeRoot, TreeWriter};
@@ -39,6 +38,7 @@ use crate::write::limits::WriterLimits;
 use crate::write::located_placer::LocatedPlacer;
 use crate::write::meta_packs::MetaPacks;
 use crate::write::object_writer::{Ctx, State, put_object};
+use crate::write::overlay::Overlay;
 use crate::write::pack_store::{Outputs, PackStore};
 use crate::write::reuse::{Absent, Gate, Reuse};
 
@@ -323,8 +323,7 @@ impl<'a> Writer<'a> {
             gate,
         };
         // 1. chunk, compress, pad, seal, pack; data packs written and read back.
-        let mut overlay =
-            Overlay::new(base_reader.as_ref(), self.limits.max_changes, changes.len());
+        let mut overlay = Overlay::new(self.limits.max_changes, changes.len());
         let mut written = Vec::new();
         let mut origins = Vec::new();
         for change in changes {
@@ -362,7 +361,7 @@ impl<'a> Writer<'a> {
         // 4. read everything new back through the real read code, uncached.
         let stored = hand_over(
             state.out.nodes.stored(),
-            &overlay.changes,
+            &overlay,
             &key_changes,
             &new_locations,
             &new_records,
@@ -481,29 +480,24 @@ impl<'a> Writer<'a> {
         &self,
         ctx: &Ctx<'_>,
         state: &mut State<'_>,
-        overlay: &Overlay<'_>,
+        overlay: &Overlay,
         epoch: Epoch,
     ) -> Result<IndexRoot, WriteError> {
         let key = self.ring.get(epoch)?.meta_key(MetaKind::Index)?;
         let State { out, meta, .. } = state;
         let place = BlobPlacer::new(&ctx.store, out, meta, MetaKind::Index, key, epoch);
         if let Some(base) = ctx.base {
-            let wanted =
-                edit_hooks::faulted(Cow::Borrowed(&overlay.changes), |entry: &IndexEntry| {
-                    entry.path().as_bytes().to_vec()
-                });
-            let root = base.edit_index(
-                &MapFeed(&wanted),
-                place,
-                key.split_key(),
-                reuse_of(ctx, epoch),
-            )?;
+            let feed = overlay.feed(Some(base));
+            let wanted = edit_hooks::faulted_feed(&*feed, |entry: &IndexEntry| {
+                entry.path().as_bytes().to_vec()
+            });
+            let root = base.edit_index(&*wanted, place, key.split_key(), reuse_of(ctx, epoch))?;
             let root = edit_hooks::after_edit(MetaKind::Index, &base.roots.index, root, out);
             return Ok(root);
         }
         let mut check = BuildCheck::default();
         let mut writer = TreeWriter::new(place, key.split_key());
-        for entry in overlay.changes.values().flatten() {
+        for entry in overlay.explicit() {
             check.check(entry)?;
             writer.push(entry.clone())?;
         }
@@ -787,7 +781,7 @@ fn check_new_records(base: &PackTable, new: &[PackRecord]) -> Result<(), WriteEr
 /// see exactly what the check is given.
 fn hand_over<'w>(
     nodes: &'w std::collections::HashSet<(u8, crypthix_types::id::BlobId)>,
-    index: &'w BTreeMap<Vec<u8>, Option<IndexEntry>>,
+    index: &'w Overlay,
     key_table: &'w BTreeMap<Vec<u8>, Option<KeyEntry>>,
     locations: &'w BTreeMap<Vec<u8>, Option<LocationEntry>>,
     records: &'w [PackRecord],
@@ -805,151 +799,31 @@ fn hand_over<'w>(
     }
 }
 
-/// The index as the changes so far leave it: the base's entries, edited.
-struct Overlay<'r> {
-    base: Option<&'r VaultReader<'r>>,
-    changes: BTreeMap<Vec<u8>, Option<IndexEntry>>,
-    /// `WriterLimits::max_changes`, which bounds the changes the commit is given and the folders
-    /// it makes for their paths, together. What a removal or rename of a directory expands to is
-    /// not counted: a commit holds one index change for each entry it removes and two for each
-    /// it moves (a measured figure in the backlog), so that memory grows with the folder.
-    limit: usize,
-    /// How many changes the commit was given.
-    given: usize,
-    /// The folders made so far for the paths of the changes (`ensure_parents`).
-    made: usize,
-}
-
-impl<'r> Overlay<'r> {
-    const fn new(base: Option<&'r VaultReader<'r>>, limit: usize, given: usize) -> Self {
-        Self {
-            base,
-            changes: BTreeMap::new(),
-            limit,
-            given,
-            made: 0,
-        }
-    }
-
-    /// `TooManyChanges` once the changes given and the folders made for them pass the limit.
-    fn check_size(&self) -> Result<(), WriteError> {
-        if self.given.saturating_add(self.made) > self.limit {
-            return Err(WriteError::TooManyChanges);
-        }
-        Ok(())
-    }
-
-    fn get(&self, path: &[u8]) -> Result<Option<IndexEntry>, ReadError> {
-        match self.changes.get(path) {
-            Some(change) => Ok(change.clone()),
-            None => self.base.map_or(Ok(None), |base| base.entry(path)),
-        }
-    }
-
-    fn put(&mut self, entry: IndexEntry) {
-        self.changes
-            .insert(entry.path().as_bytes().to_vec(), Some(entry));
-    }
-
-    fn remove(&mut self, path: &[u8]) {
-        self.changes.insert(path.to_vec(), None);
-    }
-
-    /// Makes each missing ancestor of `path` a directory; an ancestor that is a file or a link
-    /// is `Path`. Each folder made is counted against the limit before it is kept.
-    fn ensure_parents(&mut self, path: &[u8]) -> Result<(), WriteError> {
-        for (at, byte) in path.iter().enumerate() {
-            if *byte != b'/' {
-                continue;
-            }
-            let ancestor = &path[..at];
-            match self.get(ancestor)? {
-                None => {
-                    self.made = self.made.saturating_add(1);
-                    self.check_size()?;
-                    self.put(IndexEntry::directory(IndexPath::try_new(ancestor)?));
-                }
-                Some(entry) if matches!(entry.kind(), EntryKind::Directory) => {}
-                Some(_) => return Err(FormatError::Path.into()),
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether any entry lies below `dir` as the changes leave them. The walk of the base stops
-    /// at the first entry that is still there, so a directory of any size costs the entries the
-    /// commit removed in front of it, and no listing is held.
-    fn has_below(&self, dir: &[u8]) -> Result<bool, WriteError> {
-        let mut prefix = dir.to_vec();
-        prefix.push(b'/');
-        for (path, change) in self.changes.range(prefix.clone()..) {
-            if !path.starts_with(&prefix) {
-                break;
-            }
-            if change.is_some() {
-                return Ok(true);
-            }
-        }
-        let Some(base) = self.base else {
-            return Ok(false);
-        };
-        let first = base.first_below(dir, |path| matches!(self.changes.get(path), Some(None)))?;
-        Ok(first.is_some())
-    }
-
-    /// A file, link or removed entry may not have entries below it (FS-96): `Path`, before
-    /// anything is written for the change.
-    fn check_nothing_below(&self, path: &[u8]) -> Result<(), WriteError> {
-        if self.has_below(path)? {
-            return Err(FormatError::Path.into());
-        }
-        Ok(())
-    }
-
-    /// The entries below `dir` as the changes leave them, all of them: a removal or rename of a
-    /// directory holds them as it holds its changes.
-    fn below(&self, dir: &[u8]) -> Result<Vec<IndexEntry>, WriteError> {
-        let mut found: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
-        if let Some(base) = self.base {
-            for entry in base.below(dir)? {
-                found.insert(entry.path().as_bytes().to_vec(), entry);
-            }
-        }
-        let mut prefix = dir.to_vec();
-        prefix.push(b'/');
-        for (path, change) in self.changes.range(prefix.clone()..) {
-            if !path.starts_with(&prefix) {
-                break;
-            }
-            match change {
-                Some(entry) => found.insert(path.clone(), entry.clone()),
-                None => found.remove(path),
-            };
-        }
-        Ok(found.into_values().collect())
-    }
-}
-
 /// An object ID and a version.
 type Version = (ObjectId, u64);
 
 fn apply(
     ctx: &Ctx<'_>,
     state: &mut State<'_>,
-    overlay: &mut Overlay<'_>,
+    overlay: &mut Overlay,
     written: &mut Vec<FileEntry>,
     origins: &mut Vec<(Version, Option<FileEntry>)>,
     change: Change<'_>,
 ) -> Result<(), WriteError> {
+    let base = ctx.base;
     match change {
         Change::PutFile {
             path,
             class,
             mut source,
         } => {
-            overlay.ensure_parents(path.as_bytes())?;
-            overlay.check_nothing_below(path.as_bytes())?;
-            let current = match overlay.get(path.as_bytes())?.as_ref().map(IndexEntry::kind) {
+            overlay.ensure_parents(base, path.as_bytes())?;
+            check_nothing_below(overlay, base, path.as_bytes())?;
+            let current = match overlay
+                .get(base, path.as_bytes())?
+                .as_ref()
+                .map(IndexEntry::kind)
+            {
                 Some(EntryKind::File(file)) => Some(*file),
                 _ => None,
             };
@@ -998,30 +872,38 @@ fn apply(
             overlay.put(IndexEntry::file(path, file));
         }
         Change::MakeDirectory(path) => {
-            overlay.ensure_parents(path.as_bytes())?;
-            match overlay.get(path.as_bytes())? {
+            overlay.ensure_parents(base, path.as_bytes())?;
+            match overlay.get(base, path.as_bytes())? {
                 None => overlay.put(IndexEntry::directory(path)),
                 Some(entry) if matches!(entry.kind(), EntryKind::Directory) => {}
                 Some(_) => return Err(FormatError::Path.into()),
             }
         }
         Change::PutSymlink { path, target } => {
-            overlay.ensure_parents(path.as_bytes())?;
-            overlay.check_nothing_below(path.as_bytes())?;
+            overlay.ensure_parents(base, path.as_bytes())?;
+            check_nothing_below(overlay, base, path.as_bytes())?;
             overlay.put(IndexEntry::symlink(path, target));
         }
         Change::Remove(path) => {
-            overlay.check_nothing_below(path.as_bytes())?;
-            overlay.remove(path.as_bytes());
+            check_nothing_below(overlay, base, path.as_bytes())?;
+            overlay.remove(base, path.as_bytes())?;
         }
-        Change::RemoveTree(path) => {
-            let below = overlay.below(path.as_bytes())?;
-            for entry in below {
-                overlay.remove(entry.path().as_bytes());
-            }
-            overlay.remove(path.as_bytes());
-        }
+        // One hole in what the base shows, whatever the folder holds.
+        Change::RemoveTree(path) => overlay.remove_tree(path.as_bytes()),
         Change::Rename { from, to } => rename(ctx, &state.out.locations, overlay, &from, &to)?,
+    }
+    Ok(())
+}
+
+/// A file, link or removed entry may not have entries below it (FS-96): `Path`, before anything
+/// is written for the change.
+fn check_nothing_below(
+    overlay: &Overlay,
+    base: Option<&VaultReader<'_>>,
+    path: &[u8],
+) -> Result<(), WriteError> {
+    if overlay.has_below(base, path)? {
+        return Err(FormatError::Path.into());
     }
     Ok(())
 }
@@ -1029,52 +911,43 @@ fn apply(
 fn rename(
     ctx: &Ctx<'_>,
     stored: &BTreeMap<Vec<u8>, Option<LocationEntry>>,
-    overlay: &mut Overlay<'_>,
+    overlay: &mut Overlay,
     from: &IndexPath,
     to: &IndexPath,
 ) -> Result<(), WriteError> {
+    let base = ctx.base;
     let (old, new) = (from.as_bytes(), to.as_bytes());
     let inside = new.len() > old.len() && new.starts_with(old) && new[old.len()] == b'/';
-    let Some(head) = overlay.get(old)? else {
+    let Some(head) = overlay.get(base, old)? else {
         return Err(FormatError::Path.into());
     };
-    if inside || new == old || overlay.get(new)?.is_some() {
+    if inside || new == old || overlay.get(base, new)?.is_some() {
         return Err(FormatError::Path.into());
     }
-    overlay.ensure_parents(new)?;
-    let mut moved = vec![head];
-    moved.extend(overlay.below(old)?);
-    // A renamed file keeps its manifest, which is not written again: if its pack has a candidate
-    // shard, the root would reference a pack that sweeping may delete (FS-91), and a manifest is
-    // not stored again here, so the commit is refused before any shard is written.
-    if let Some(base) = ctx.base {
-        for entry in &moved {
-            if let EntryKind::File(file) = entry.kind() {
-                let loc_key = LocKey::meta(MANIFEST_LOC_KIND, &file.manifest_ref.blob_id)?;
-                if ctx
-                    .gate
-                    .blob_avoided(base, &loc_key, Absent::SafeIfStored(stored))?
-                {
-                    return Err(WriteError::Candidate);
-                }
+    overlay.ensure_parents(base, new)?;
+    // The entries that move are read one at a time and never held. A renamed file keeps its
+    // manifest, which is not written again: if its pack has a candidate shard, the root would
+    // reference a pack that sweeping may delete (FS-91), and a manifest is not stored again
+    // here, so the commit is refused before any shard is written. Every new path must be a
+    // valid path (the longer name may make it too long).
+    let mut too_long = false;
+    for entry in std::iter::once(Ok(head)).chain(overlay.below(base, old)) {
+        let entry = entry?;
+        too_long |= new.len() + (entry.path().as_bytes().len() - old.len()) > MAX_PATH_LEN;
+        if let (Some(base), EntryKind::File(file)) = (base, entry.kind()) {
+            let loc_key = LocKey::meta(MANIFEST_LOC_KIND, &file.manifest_ref.blob_id)?;
+            if ctx
+                .gate
+                .blob_avoided(base, &loc_key, Absent::SafeIfStored(stored))?
+            {
+                return Err(WriteError::Candidate);
             }
         }
     }
-    for entry in &moved {
-        let mut path = new.to_vec();
-        path.extend_from_slice(&entry.path().as_bytes()[old.len()..]);
-        let path = IndexPath::try_new(&path)?;
-        let renamed = match entry.kind() {
-            EntryKind::File(file) => IndexEntry::file(path, *file),
-            EntryKind::Symlink(target) => IndexEntry::symlink(path, target.clone()),
-            _ => IndexEntry::directory(path),
-        };
-        overlay.put(renamed);
+    if too_long {
+        return Err(FormatError::Path.into());
     }
-    for entry in &moved {
-        overlay.remove(entry.path().as_bytes());
-    }
-    Ok(())
+    overlay.rename(old, new)
 }
 
 #[cfg(test)]

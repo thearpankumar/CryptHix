@@ -1,0 +1,473 @@
+//! The overlay against a plain map: whatever order and overlap of changes of folders, its
+//! answers (a lookup, a listing, whether anything lies below a path, the changes between the
+//! base and the result) are those of the changes applied one after the other, and a stream starts
+//! again from its first entry (F-053, F-058). Entries are links and folders: the overlay moves
+//! entries and does not look at what they hold.
+
+use crypthix_testkit::MemoryBackend;
+use crypthix_types::backend::ReadMode;
+
+use crate::error::WriteError;
+use crate::index::{EntryKind, IndexEntry, IndexPath, SymlinkTarget};
+use crate::read::{TreeRoots, VaultReader};
+use crate::root::LastAccepted;
+use crate::test_vault::{TestVault, committed, path};
+use crate::tree::NodeLimits;
+use crate::write::folder_model_tests::{Model, Node, Op, apply};
+use crate::write::overlay::Overlay;
+use crate::write::{Base, Change};
+
+const SMALL: NodeLimits = NodeLimits {
+    fanout: 6,
+    max_bytes: 1 << 21,
+    min_items: 3,
+    target_shift: 2,
+};
+
+fn link(path_text: &str, target: &[u8]) -> IndexEntry {
+    IndexEntry::symlink(
+        IndexPath::try_new(path_text.as_bytes()).expect("a path"),
+        SymlinkTarget::try_new(target).expect("a target"),
+    )
+}
+
+fn dir(path_text: &str) -> IndexEntry {
+    IndexEntry::directory(IndexPath::try_new(path_text.as_bytes()).expect("a path"))
+}
+
+/// The entry the model holds under a path.
+fn entry_of(path_text: &str, node: &Node) -> IndexEntry {
+    match node {
+        Node::Dir => dir(path_text),
+        Node::Link(target) => link(path_text, target),
+        Node::File { .. } => unreachable!("the overlay tests use links and folders"),
+    }
+}
+
+/// An entry as text, so a failure shows paths (test data only).
+fn show(entry: &IndexEntry) -> String {
+    let path = String::from_utf8_lossy(entry.path().as_bytes()).into_owned();
+    match entry.kind() {
+        EntryKind::Directory => format!("{path} dir"),
+        EntryKind::Symlink(target) => format!("{path} -> {:?}", target.as_bytes()),
+        EntryKind::File(_) => format!("{path} file"),
+    }
+}
+
+fn shown(entries: &[IndexEntry]) -> Vec<String> {
+    entries.iter().map(show).collect()
+}
+
+/// The base: folders `a`, `a-`, `a0`, `b` with links and a subfolder each.
+fn fill() -> Vec<Op> {
+    let mut ops = Vec::new();
+    for top in ["a", "a-", "a0", "b"] {
+        for n in 0..6u8 {
+            ops.push(Op::Link(format!("{top}/f{n}"), vec![n + 1; 3]));
+        }
+        for n in 0..3u8 {
+            ops.push(Op::Link(format!("{top}/s/g{n}"), vec![10 + n; 2]));
+        }
+    }
+    ops.push(Op::Link("z".to_string(), b"z".to_vec()));
+    ops
+}
+
+fn name(seed: u32) -> String {
+    let top = ["a", "a-", "a0", "b"][(seed % 4) as usize];
+    match (seed / 4) % 6 {
+        0 => top.to_string(),
+        1 => format!("{top}/f{}", (seed / 24) % 6),
+        2 => format!("{top}/s"),
+        3 => format!("{top}/s/g{}", (seed / 24) % 3),
+        4 => format!("{top}/n{}", (seed / 24) % 3),
+        _ => format!("{top}/n{}/m", (seed / 24) % 2),
+    }
+}
+
+fn op(kind: u8, a: u32, b: u32) -> Op {
+    let first = name(a);
+    match kind % 10 {
+        0..=2 => Op::Link(first, vec![(b % 250) as u8 + 1; 1 + (b % 5) as usize]),
+        3 => Op::Mkdir(first),
+        4 => Op::Remove(first),
+        5 | 6 => Op::RemoveTree(first),
+        _ => Op::Rename(first, name(b)),
+    }
+}
+
+/// One change applied to the overlay with the checks `apply` of the commit makes (FS-96):
+/// `Err(())` is the refusal.
+fn drive(overlay: &mut Overlay, base: Option<&VaultReader<'_>>, change: &Op) -> Result<(), ()> {
+    let bad = |_: WriteError| ();
+    match change {
+        Op::Link(p, target) => {
+            overlay.ensure_parents(base, p.as_bytes()).map_err(bad)?;
+            if overlay.has_below(base, p.as_bytes()).map_err(bad)? {
+                return Err(());
+            }
+            overlay.put(link(p, target));
+        }
+        Op::Mkdir(p) => {
+            overlay.ensure_parents(base, p.as_bytes()).map_err(bad)?;
+            match overlay.get(base, p.as_bytes()).expect("reads") {
+                None => overlay.put(dir(p)),
+                Some(entry) if matches!(entry.kind(), EntryKind::Directory) => {}
+                Some(_) => return Err(()),
+            }
+        }
+        Op::Remove(p) => {
+            if overlay.has_below(base, p.as_bytes()).map_err(bad)? {
+                return Err(());
+            }
+            overlay.remove(base, p.as_bytes()).expect("reads");
+        }
+        Op::RemoveTree(p) => overlay.remove_tree(p.as_bytes()),
+        Op::Rename(from, to) => {
+            let inside = to.starts_with(&format!("{from}/"));
+            if overlay.get(base, from.as_bytes()).expect("reads").is_none()
+                || inside
+                || from == to
+                || overlay.get(base, to.as_bytes()).expect("reads").is_some()
+            {
+                return Err(());
+            }
+            overlay.ensure_parents(base, to.as_bytes()).map_err(bad)?;
+            overlay
+                .rename(from.as_bytes(), to.as_bytes())
+                .map_err(bad)?;
+        }
+        Op::Put(..) => unreachable!("links only"),
+    }
+    Ok(())
+}
+
+fn universe(model: &Model, base: &Model) -> Vec<String> {
+    let mut names: std::collections::BTreeSet<String> = model.keys().cloned().collect();
+    names.extend(base.keys().cloned());
+    for seed in 0..288 {
+        names.insert(name(seed));
+    }
+    names.into_iter().collect()
+}
+
+/// Everything the overlay answers, against `model`, with `base_model` the base index.
+fn check(overlay: &Overlay, base: &VaultReader<'_>, model: &Model, base_model: &Model, what: &str) {
+    let base = Some(base);
+    for p in universe(model, base_model) {
+        let want = model.get(&p).map(|node| entry_of(&p, node));
+        assert_eq!(
+            overlay.get(base, p.as_bytes()).expect("reads"),
+            want,
+            "{what}: get {p}"
+        );
+        let prefix = format!("{p}/");
+        assert_eq!(
+            overlay.has_below(base, p.as_bytes()).expect("reads"),
+            model.keys().any(|k| k.starts_with(&prefix)),
+            "{what}: has_below {p}"
+        );
+        let below: Vec<IndexEntry> = overlay
+            .below(base, p.as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("reads");
+        let want: Vec<IndexEntry> = model
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, node)| entry_of(k, node))
+            .collect();
+        assert_eq!(shown(&below), shown(&want), "{what}: below {p}");
+    }
+    let everything: Vec<IndexEntry> = overlay
+        .below(base, b"")
+        .collect::<Result<_, _>>()
+        .expect("reads");
+    let want: Vec<IndexEntry> = model.iter().map(|(k, node)| entry_of(k, node)).collect();
+    assert_eq!(shown(&everything), shown(&want), "{what}: the whole index");
+    // The changes from the base to the result, in key order, each one that differs and no other,
+    // the same every time the stream starts.
+    let mut wanted: Vec<(Vec<u8>, Option<IndexEntry>)> = Vec::new();
+    let keys: std::collections::BTreeSet<&String> = model.keys().chain(base_model.keys()).collect();
+    for k in keys {
+        let (was, is) = (base_model.get(k), model.get(k));
+        if was != is {
+            wanted.push((k.as_bytes().to_vec(), is.map(|node| entry_of(k, node))));
+        }
+    }
+    for round in 0..2 {
+        let found: Vec<(Vec<u8>, Option<IndexEntry>)> = overlay
+            .changes(base)
+            .collect::<Result<_, _>>()
+            .expect("reads");
+        let text = |changes: &[(Vec<u8>, Option<IndexEntry>)]| -> Vec<String> {
+            changes
+                .iter()
+                .map(|(key, entry)| {
+                    format!(
+                        "{} {}",
+                        String::from_utf8_lossy(key),
+                        entry.as_ref().map_or("removed".to_string(), show)
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            text(&found),
+            text(&wanted),
+            "{what}: changes, start {round}"
+        );
+    }
+}
+
+fn base_of(vault: &TestVault, backend: &MemoryBackend, root: &crate::root::OpenedRoot) -> Model {
+    let _ = backend;
+    let reader = VaultReader::open(
+        backend,
+        &vault.ring,
+        TreeRoots::from(root),
+        ReadMode::Cached,
+        None,
+    )
+    .expect("opens");
+    reader
+        .below(b"")
+        .expect("walks")
+        .into_iter()
+        .map(|entry| {
+            let key = String::from_utf8(entry.path().as_bytes().to_vec()).expect("text");
+            let node = match entry.kind() {
+                EntryKind::Directory => Node::Dir,
+                EntryKind::Symlink(target) => Node::Link(target.as_bytes().to_vec()),
+                EntryKind::File(_) => unreachable!("links only"),
+            };
+            (key, node)
+        })
+        .collect()
+}
+
+/// Runs `rounds` of changes: each round starts from the base and applies its changes one at a
+/// time, checking the overlay against the model after each one.
+fn run(rounds: &[Vec<Op>]) {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = fill()
+            .iter()
+            .map(|change| match change {
+                Op::Link(p, t) => Change::PutSymlink {
+                    path: path(p),
+                    target: SymlinkTarget::try_new(t).expect("target"),
+                },
+                _ => unreachable!(),
+            })
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("the fill commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        let base_model = base_of(&vault, &backend, &root);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens");
+        for (n, round) in rounds.iter().enumerate() {
+            let mut overlay = Overlay::new(usize::MAX, 0);
+            let mut model = base_model.clone();
+            let mut token = 0;
+            for (at, change) in round.iter().enumerate() {
+                let mut next = model.clone();
+                let expected = apply(&mut next, change, &mut token);
+                let got = drive(&mut overlay, Some(&reader), change);
+                assert_eq!(got, expected, "round {n} change {at}: {change:?}");
+                if expected.is_ok() {
+                    model = next;
+                } else {
+                    break;
+                }
+                check(
+                    &overlay,
+                    &reader,
+                    &model,
+                    &base_model,
+                    &format!("round {n} after {at}: {change:?}"),
+                );
+            }
+        }
+    });
+}
+
+fn rename(from: &str, to: &str) -> Op {
+    Op::Rename(from.to_string(), to.to_string())
+}
+
+#[test]
+fn a_rename_there_and_back_and_of_a_renamed_folder() {
+    run(&[
+        vec![rename("a", "c"), rename("c", "a")],
+        vec![
+            rename("a", "c"),
+            rename("c", "d"),
+            rename("d", "e/f"),
+            rename("e/f", "g"),
+        ],
+        vec![
+            rename("a", "x"),
+            rename("x/s", "x/t"),
+            rename("x/t", "x/s"),
+            rename("x", "a"),
+        ],
+    ]);
+}
+
+#[test]
+fn names_that_sort_between_a_folder_and_its_children() {
+    run(&[
+        vec![rename("a", "a1")],
+        vec![rename("a-", "a/x")],
+        vec![
+            Op::RemoveTree("a0".to_string()),
+            Op::Link("a0".to_string(), b"t".to_vec()),
+        ],
+        vec![
+            Op::RemoveTree("a".to_string()),
+            Op::RemoveTree("a-".to_string()),
+        ],
+        vec![rename("a0", "a-/y"), Op::Mkdir("a0".to_string())],
+    ]);
+}
+
+#[test]
+fn changes_inside_a_moved_or_removed_folder_before_and_after_it() {
+    run(&[
+        vec![
+            Op::Link("a/f0".to_string(), b"new".to_vec()),
+            Op::Remove("a/f1".to_string()),
+            rename("a", "m"),
+            Op::Link("m/f2".to_string(), b"newer".to_vec()),
+            Op::Remove("m/s/g0".to_string()),
+            Op::Link("m/extra".to_string(), b"e".to_vec()),
+            rename("m", "n"),
+            Op::Remove("n/f3".to_string()),
+            Op::RemoveTree("n/s".to_string()),
+        ],
+        vec![
+            Op::RemoveTree("b".to_string()),
+            Op::Link("b/x".to_string(), b"x".to_vec()),
+            rename("b", "c"),
+            Op::RemoveTree("c".to_string()),
+        ],
+    ]);
+}
+
+#[test]
+fn a_removed_entry_is_not_held_for_a_path_the_base_never_had() {
+    run(&[vec![
+        Op::Remove("nope".to_string()),
+        Op::Link("fresh".to_string(), b"f".to_vec()),
+        Op::Remove("fresh".to_string()),
+        rename("a", "c"),
+        rename("c", "a"),
+        rename("a", "c"),
+        rename("c", "a"),
+    ]]);
+}
+
+/// A removal or a rename of a folder holds a few segments and holes and no entry, whatever the
+/// folder holds, and the same folder renamed over and over holds the same: where a removal was
+/// kept for every path of the folder and every rename grew it (F-053, F-058).
+#[test]
+fn a_change_of_a_folder_holds_a_few_segments_and_holes_and_no_entries() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = (0..40)
+            .map(|n| Change::PutSymlink {
+                path: path(&format!("d/f{n:02}")),
+                target: SymlinkTarget::try_new(b"t").expect("target"),
+            })
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens");
+        let base = Some(&reader);
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        overlay.remove_tree(b"d");
+        assert_eq!(overlay.held(), (0, 1, 1), "one hole, no entry removed");
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        overlay.rename(b"d", b"e").expect("renames");
+        assert_eq!(overlay.held(), (0, 2, 1), "one segment and one hole");
+        for round in 0..100 {
+            let (from, to) = if round % 2 == 0 {
+                ("e", "d")
+            } else {
+                ("d", "e")
+            };
+            overlay
+                .rename(from.as_bytes(), to.as_bytes())
+                .expect("renames");
+            let (explicit, segments, holes) = overlay.held();
+            assert!(
+                explicit == 0 && segments <= 3 && holes <= 3,
+                "round {round}: {explicit} entries, {segments} segments, {holes} holes"
+            );
+        }
+        // After 101 renames the folder is at `e`, with all its entries; one more and it is back.
+        assert_eq!(overlay.below(base, b"e").count(), 40);
+        assert_eq!(overlay.below(base, b"d").count(), 0);
+        overlay.rename(b"e", b"d").expect("renames");
+        assert_eq!(overlay.below(base, b"d").count(), 40);
+        assert_eq!(
+            overlay.changes(base).count(),
+            0,
+            "back where it was: no change"
+        );
+    });
+}
+
+mod random {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn cases(default: u32) -> u32 {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(default)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases(16)))]
+
+        #[test]
+        fn random_changes_of_folders_give_the_answers_of_a_map(
+            rounds in prop::collection::vec(
+                prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..10),
+                1..4,
+            ),
+        ) {
+            let rounds: Vec<Vec<Op>> = rounds
+                .into_iter()
+                .map(|round| round.into_iter().map(|(k, a, b)| op(k, a, b)).collect())
+                .collect();
+            run(&rounds);
+        }
+    }
+}

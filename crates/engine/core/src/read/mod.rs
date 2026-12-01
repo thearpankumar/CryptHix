@@ -16,4 +16,4 @@ pub use chunk_limits::{MAX_SEALED_CHUNK_LEN, MIN_SEALED_CHUNK_LEN, check_chunk_l
 pub use object_read::{ChunkPlaintext, ObjectRead, ReadComplete};
 pub use tree_roots::TreeRoots;
 pub use vault_reader::{TreeCounts, VaultReader};
-pub(crate) use verify_new::Written;
+pub(crate) use verify_new::{IndexChangeset, Written};

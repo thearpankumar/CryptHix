@@ -5,7 +5,11 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::blob::MetaKind;
+use crate::error::ReadError;
 use crate::table::PackRecord;
+#[cfg(test)]
+use crate::tree::change_feed::MapFeed;
+use crate::tree::change_feed::{ChangeFeed, Stream};
 use crate::write::pack_store::Outputs;
 
 /// The changes the edit of a tree is given, as an armed fault leaves them (the commit's own list,
@@ -18,6 +22,87 @@ pub(super) fn faulted<E: crate::tree::fault::Tamper>(
     let mut changes = changes.into_owned();
     crate::tree::fault::tamper(&mut changes, key_of);
     Cow::Owned(changes)
+}
+
+/// A feed handed on as it is.
+struct Pass<'a, E>(&'a dyn ChangeFeed<E>);
+
+impl<E> ChangeFeed<E> for Pass<'_, E> {
+    fn stream(&self) -> Stream<'_, E> {
+        self.0.stream()
+    }
+
+    fn change_at(&self, key: &[u8]) -> Result<Option<Option<E>>, ReadError> {
+        self.0.change_at(key)
+    }
+
+    fn put_below(&self, prefix: &[u8]) -> Result<bool, ReadError> {
+        self.0.put_below(prefix)
+    }
+
+    fn exact(&self) -> bool {
+        self.0.exact()
+    }
+}
+
+/// The changes the edit of a tree is given, as a feed. A test that armed a fault gets the
+/// changes read into a map and tampered with (the lists are small there), and then the edit
+/// filters what changes nothing as it does for any map; otherwise the feed is passed on as it
+/// is, and the commit's own feed, which the final check is given, is never touched.
+#[cfg(test)]
+pub(super) fn faulted_feed<'a, E: crate::tree::fault::Tamper + 'a>(
+    feed: &'a dyn ChangeFeed<E>,
+    key_of: impl Fn(&E) -> Vec<u8>,
+) -> Box<dyn ChangeFeed<E> + 'a> {
+    use crate::tree::fault::{self, Fault};
+    let armed = [Fault::Lose, Fault::Replace, Fault::Add]
+        .iter()
+        .any(|armed| fault::is_armed(E::KIND, *armed));
+    if !armed {
+        return Box::new(Pass(feed));
+    }
+    let mut changes: BTreeMap<Vec<u8>, Option<E>> = feed
+        .stream()
+        .collect::<Result<_, _>>()
+        .expect("the changes read");
+    fault::tamper(&mut changes, key_of);
+    Box::new(OwnedFeed(changes))
+}
+
+/// The changes the edit of a tree is given.
+#[cfg(not(test))]
+pub(super) fn faulted_feed<'a, E: Clone + 'a>(
+    feed: &'a dyn ChangeFeed<E>,
+    _key_of: impl Fn(&E) -> Vec<u8>,
+) -> Box<dyn ChangeFeed<E> + 'a> {
+    Box::new(Pass(feed))
+}
+
+/// A feed that owns its changes.
+#[cfg(test)]
+struct OwnedFeed<E>(BTreeMap<Vec<u8>, Option<E>>);
+
+#[cfg(test)]
+impl<E: Clone> ChangeFeed<E> for OwnedFeed<E> {
+    fn stream(&self) -> Stream<'_, E> {
+        Box::new(
+            self.0
+                .iter()
+                .map(|(key, change)| Ok((key.clone(), change.clone()))),
+        )
+    }
+
+    fn change_at(&self, key: &[u8]) -> Result<Option<Option<E>>, ReadError> {
+        MapFeed(&self.0).change_at(key)
+    }
+
+    fn put_below(&self, prefix: &[u8]) -> Result<bool, ReadError> {
+        MapFeed(&self.0).put_below(prefix)
+    }
+
+    fn exact(&self) -> bool {
+        false
+    }
 }
 
 /// The changes the edit of a tree is given.

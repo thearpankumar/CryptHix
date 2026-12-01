@@ -306,6 +306,27 @@ impl<'a> VaultReader<'a> {
         tree.walk(dir)?.collect()
     }
 
+    /// Up to `max` entries of the index from the first path at or above `start`, in path order:
+    /// one path of nodes is read, so a caller that streams the index takes it in batches and
+    /// holds one batch.
+    ///
+    /// # Errors
+    ///
+    /// The first failed check.
+    pub(crate) fn entries_from(
+        &self,
+        start: &[u8],
+        max: usize,
+    ) -> Result<Vec<IndexEntry>, ReadError> {
+        let mut locations = self.location_tree()?;
+        let source =
+            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        let mut tree =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
+                .with_nodes(self.node_cache());
+        tree.iter_from(start).take(max).collect()
+    }
+
     /// The first entry below `dir`, in path order, that `removed` does not say is gone, and no
     /// more: the walk stops there, so a directory with a million entries costs what its first
     /// surviving entry costs, plus the entries `removed` skips before it.
