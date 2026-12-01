@@ -3,6 +3,8 @@
 use std::fmt;
 use std::ops::Deref;
 
+use crate::secure_mem::lock_budget;
+use crate::secure_mem::region::Region;
 use crate::secure_mem::secret_vec::SecretVec;
 use crate::secure_mem::{Level, MemError};
 
@@ -66,20 +68,44 @@ impl SecretBuf {
         Ok(buf)
     }
 
-    /// A copy of `bytes` in a mapping that is never locked: left out of core dumps and forked
-    /// children, between guard pages and wiped before it is freed, but charged to no share of
-    /// `RLIMIT_MEMLOCK`, so a long-lived holder of many such buffers (a cache) cannot take the
-    /// locked memory that file plaintext and zstd's contexts use. It is not recorded in
-    /// [`status`](fn@crate::secure_mem::status) as a fallback: the level is the request.
-    /// Off Linux and under Miri it is plain heap, wiped before it is freed.
+    /// The bytes a buffer of `len` bytes maps: its data pages and its two guard pages, in the
+    /// system's page size; `None` if that overflows or passes `isize::MAX`.
+    #[must_use]
+    pub fn mapped_bytes(len: usize) -> Option<usize> {
+        lock_budget::mapped_bytes_with(Region::page_size(), len)
+    }
+
+    /// The bytes of the locked-memory limit a buffer of `len` bytes takes when it is locked: its
+    /// data pages, never its guard pages.
+    #[must_use]
+    pub fn locked_len_for(len: usize) -> usize {
+        len.div_ceil(Region::page_size())
+            .saturating_mul(Region::page_size())
+    }
+
+    /// The bytes of the locked-memory limit this buffer holds: its data pages if it is
+    /// [`Level::Locked`], else 0.
+    #[must_use]
+    pub fn locked_len(&self) -> usize {
+        match self.level() {
+            Some(Level::Locked) => Self::locked_len_for(self.len()),
+            _ => 0,
+        }
+    }
+
+    /// A copy of `bytes` for a long-lived cache, or `Ok(None)` if no locked memory is left in the
+    /// caches' share.
     ///
     /// # Errors
     ///
-    /// As for [`try_zeroed`](SecretBuf::try_zeroed).
-    pub fn try_copy_from_unlocked(bytes: &[u8]) -> Result<Self, MemError> {
-        let mut buf = Self(SecretVec::try_new_unlocked(bytes.len())?);
+    /// [`MemError::TooLarge`].
+    pub fn try_copy_for_cache(bytes: &[u8]) -> Result<Option<Self>, MemError> {
+        let Some(vec) = SecretVec::try_new_cached(bytes.len())? else {
+            return Ok(None);
+        };
+        let mut buf = Self(vec);
         buf.as_mut_slice().copy_from_slice(bytes);
-        Ok(buf)
+        Ok(Some(buf))
     }
 
     /// The bytes.
@@ -162,19 +188,21 @@ mod tests {
         );
     }
 
-    /// Never locked, whatever the limit allows, and the same bytes.
+    /// A cache copy is locked and holds the bytes, or is not made: never a weaker level.
     #[test]
-    fn an_unlocked_copy_is_dump_excluded_and_holds_the_bytes() {
-        let buf = SecretBuf::try_copy_from_unlocked(b"path names").expect("ten bytes can be had");
-        assert_eq!(buf.as_slice(), b"path names");
-        let expected = if cfg!(all(target_os = "linux", not(miri))) {
-            Level::DumpExcluded
-        } else {
-            Level::Heap
-        };
-        assert_eq!(buf.level(), Some(expected));
-        let empty = SecretBuf::try_copy_from_unlocked(&[]).expect("an empty buffer maps nothing");
-        assert_eq!(empty.level(), None);
+    fn a_cache_copy_is_locked_or_not_made() {
+        match SecretBuf::try_copy_for_cache(b"path names").expect("ten bytes are not too large") {
+            Some(buf) => {
+                assert_eq!(buf.as_slice(), b"path names");
+                assert_eq!(buf.level(), Some(Level::Locked));
+            }
+            None => assert!(
+                !cfg!(all(target_os = "linux", not(miri))) || SecretBuf::try_zeroed(1).is_ok(),
+                "only a share with no room or no locking gives nothing"
+            ),
+        }
+        let empty = SecretBuf::try_copy_for_cache(&[]).expect("an empty buffer maps nothing");
+        assert!(empty.is_none(), "an empty node is not cached");
     }
 
     #[test]

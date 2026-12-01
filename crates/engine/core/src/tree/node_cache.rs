@@ -3,9 +3,15 @@
 //! What it holds is a node that passed every check of a read: its hash against its reference, its
 //! seal under the epoch's key, its CBOR and structure, and its place (level, leaf count, first
 //! key and upper bound) under the parent that named it. The decrypted bytes (paths, wrapped keys)
-//! live in protected memory (`SecretBuf` made unlocked: dump-excluded and guarded but charged to no share of
-//! `RLIMIT_MEMLOCK`, so a cache that lives as long as a reader cannot take the locked memory
-//! that file plaintext uses; wiped when the entry leaves, on every path); the rest
+//! live in protected memory, one locked buffer for each node, between guard pages and wiped when
+//! the entry leaves, on every path. A node is cached only if its buffer is locked within the one
+//! share of the process's `RLIMIT_MEMLOCK` that all node caches together may take, which
+//! `crypthix-crypto` counts and reserves before it locks anything and which always leaves
+//! `WORKING_RESERVE` of the buffers' share to plaintext, the chunker window, zstd's contexts,
+//! passphrases and Argon2id (`SecretBuf::try_copy_for_cache`). Where that share has no room
+//! (a small or zero limit, a limit below the reserve, other caches or buffers holding it), or
+//! nothing can be locked (off Linux, under Miri), the node is read and not cached: slower, never
+//! weaker, and nothing in the cache is ever below `Locked`. The rest
 //! of an entry is its item offsets, the pack record of a located reference and the bookkeeping,
 //! none of it secret. A hit is searched in place: only the entries a binary search probes are
 //! decoded, never the node.
@@ -51,8 +57,6 @@ use crate::tree::{TreeEntry, TreeRef};
 /// The default bound of a [`NodeCache`]: 16 MiB.
 pub const DEFAULT_NODE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
-/// A page, the unit a protected buffer takes, and the guard page on each side of it.
-const PAGE: usize = 4096;
 /// What an entry costs beyond its pages, offsets and record: the map slots, the key, the headers,
 /// the recency list.
 const OVERHEAD: usize = 512;
@@ -116,6 +120,8 @@ pub(crate) struct CachedNode {
     count: u64,
     locator: Option<Locator>,
     weight: usize,
+    /// The bytes of the lock limit the node's buffer holds.
+    locked: usize,
 }
 
 struct Slot {
@@ -129,6 +135,8 @@ struct State {
     recency: BTreeMap<u64, NodeKey>,
     tick: u64,
     bytes: usize,
+    /// The bytes of the lock limit the held nodes take from the caches' share.
+    locked: usize,
     stats: NodeCacheStats,
 }
 
@@ -159,6 +167,7 @@ impl NodeCache {
                 recency: BTreeMap::new(),
                 tick: 0,
                 bytes: 0,
+                locked: 0,
                 stats: NodeCacheStats::default(),
             }),
         }
@@ -208,11 +217,18 @@ impl NodeCache {
             .min()
     }
 
+    /// The bytes of locked memory the held nodes take from the caches' share.
+    #[must_use]
+    pub fn locked_bytes(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.locked)
+    }
+
     /// Drops every node; each is wiped as its last holder lets it go.
     pub fn clear(&self) {
         let dropped = self.state.lock().map(|mut state| {
             state.recency.clear();
             state.bytes = 0;
+            state.locked = 0;
             std::mem::take(&mut state.map)
         });
         drop(dropped);
@@ -220,10 +236,8 @@ impl NodeCache {
 
     /// The bytes an entry of `len` bytes of CBOR with `items` items and `locator` counts.
     pub(crate) fn weight(len: usize, items: usize, locator: Option<&Locator>) -> usize {
-        len.div_ceil(PAGE)
-            .max(1)
-            .saturating_mul(PAGE)
-            .saturating_add(2 * PAGE)
+        SecretBuf::mapped_bytes(len.max(1))
+            .unwrap_or(usize::MAX)
             .saturating_add(items.saturating_mul(std::mem::size_of::<(u32, u32)>()))
             .saturating_add(locator.map_or(0, Locator::weight))
             .saturating_add(OVERHEAD)
@@ -281,19 +295,16 @@ impl NodeCache {
             refuse(self);
             return;
         }
-        #[cfg(test)]
-        if crate::fault::allocation().is_err() {
-            refuse(self);
-            return;
-        }
-        let Ok(secret) = SecretBuf::try_copy_from_unlocked(plain) else {
+        let Some(secret) = self.allocate(plain) else {
             refuse(self);
             return;
         };
+        let locked = secret.locked_len();
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         if state.map.contains_key(&key) {
+            // `secret` is dropped here and gives its share back.
             return;
         }
         let mut evicted = Vec::new();
@@ -303,6 +314,7 @@ impl NodeCache {
             };
             if let Some(slot) = state.map.remove(&oldest) {
                 state.bytes -= slot.node.weight;
+                state.locked -= slot.node.locked;
                 state.stats.evictions += 1;
                 evicted.push(slot.node);
             }
@@ -310,6 +322,7 @@ impl NodeCache {
         state.tick += 1;
         let tick = state.tick;
         state.bytes += weight;
+        state.locked += locked;
         state.stats.inserts += 1;
         state.recency.insert(tick, key.clone());
         state.map.insert(
@@ -322,6 +335,7 @@ impl NodeCache {
                     count,
                     locator,
                     weight,
+                    locked,
                 }),
                 tick,
             },
@@ -329,6 +343,64 @@ impl NodeCache {
         // The evicted nodes are wiped here, outside the lock.
         drop(state);
         drop(evicted);
+    }
+}
+
+impl NodeCache {
+    /// A locked buffer for `plain` within the caches' share of the lock limit, or `None`: the
+    /// share has no room, nothing can be locked here, or memory failed. When the share has no
+    /// room and this cache holds nodes that would free enough, its least recently used ones are
+    /// let go first, since the node being kept is the newest: their share comes back as they are
+    /// dropped, outside the lock, and the allocation is tried once more. Nothing is ever kept
+    /// below `Locked`.
+    fn allocate(&self, plain: &[u8]) -> Option<SecretBuf> {
+        // `Err` is memory failing, which letting go of nodes does not cure; `Ok(None)` is a
+        // share with no room.
+        match Self::allocate_once(plain) {
+            Ok(Some(secret)) => return Some(secret),
+            Ok(None) => {}
+            Err(()) => return None,
+        }
+        let need = SecretBuf::locked_len_for(plain.len());
+        let freed = {
+            let mut state = self.state.lock().ok()?;
+            if state.locked < need {
+                return None;
+            }
+            let mut freed = Vec::new();
+            let mut got = 0;
+            while got < need {
+                let (_, oldest) = state.recency.pop_first()?;
+                if let Some(slot) = state.map.remove(&oldest) {
+                    state.bytes -= slot.node.weight;
+                    state.locked -= slot.node.locked;
+                    state.stats.evictions += 1;
+                    got += slot.node.locked;
+                    freed.push(slot.node);
+                }
+            }
+            freed
+        };
+        // Wiped and unlocked here, outside the lock; a hit a reader still holds keeps its
+        // buffer, and its share, until the reader lets go.
+        drop(freed);
+        Self::allocate_once(plain).ok().flatten()
+    }
+
+    #[cfg(not(test))]
+    fn allocate_once(plain: &[u8]) -> Result<Option<SecretBuf>, ()> {
+        SecretBuf::try_copy_for_cache(plain).map_err(|_| ())
+    }
+
+    /// The unit tests of this crate run side by side in one process, where working buffers of
+    /// other tests hold the caches' share at any moment, so what they assert about hits and
+    /// reads must not depend on it: they get a buffer that is not counted in the share. The
+    /// real allocation, with the share, is what `tests/node_cache_share.rs` runs, in processes
+    /// of their own with the limits set for them.
+    #[cfg(test)]
+    fn allocate_once(plain: &[u8]) -> Result<Option<SecretBuf>, ()> {
+        crate::fault::allocation().map_err(|_| ())?;
+        SecretBuf::try_copy_from(plain).map(Some).map_err(|_| ())
     }
 }
 

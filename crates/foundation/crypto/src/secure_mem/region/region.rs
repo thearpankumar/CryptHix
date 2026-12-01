@@ -12,7 +12,7 @@ use zeroize::Zeroize;
 
 use crate::secure_mem::Level;
 use crate::secure_mem::fork_generation::{self, Generation};
-use crate::secure_mem::lock_budget::Budget;
+use crate::secure_mem::lock_budget::{self, Budget};
 use crate::secure_mem::region::Refusal;
 #[cfg(all(target_os = "linux", not(miri)))]
 use crate::secure_mem::region::mapping;
@@ -130,10 +130,7 @@ impl Region {
     fn sizes(pages: NonZeroUsize) -> Option<(usize, usize)> {
         let page = Self::page_size();
         let len = pages.get().checked_mul(page)?;
-        let total = page
-            .checked_mul(2)
-            .and_then(|guards| len.checked_add(guards))
-            .filter(|total| isize::try_from(*total).is_ok())?;
+        let total = lock_budget::mapped_bytes_with(page, len)?;
         Some((len, total))
     }
 

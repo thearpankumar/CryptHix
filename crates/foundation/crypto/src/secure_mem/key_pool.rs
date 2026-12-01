@@ -101,6 +101,8 @@ impl KeyPool {
             key_level: state.arenas.iter().map(|arena| arena.level()).min(),
             buffer_level: None,
             buffer_reason: None,
+            cache_share: 0,
+            cache_locked: 0,
             minimum: self.config.minimum(),
             key_slots_used: state.arenas.iter().map(|arena| arena.used()).sum(),
             key_slots_total: state.arenas.iter().map(|arena| arena.slots()).sum(),

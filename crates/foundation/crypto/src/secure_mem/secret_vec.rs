@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::num::NonZeroUsize;
 
-use crate::secure_mem::lock_budget::Budget;
+use crate::secure_mem::lock_budget::{self, Budget};
 use crate::secure_mem::region::{Refusal, Region};
 use crate::secure_mem::{Fallback, Level, MemError};
 use crate::secure_mem::{buffer_level, global};
@@ -59,18 +59,35 @@ impl<T: Copy + Default> SecretVec<T> {
         Self::try_new_in(len, Self::TIERS, true)
     }
 
-    /// Like [`try_new`](Self::try_new) but never locked: charged to no share of the lock limit
-    /// and recorded as no fallback, since dump-excluded is what was asked for.
-    pub(crate) fn try_new_unlocked(len: usize) -> Result<Self, MemError> {
-        Self::try_new_in(len, Self::UNLOCKED_TIERS, false)
+    /// `len` default values in a locked mapping charged to the caches' share of the lock limit
+    /// (`Budget::Cache`), or `Ok(None)`: when the share has no room, the kernel refuses the lock,
+    /// `len` is 0, or nothing can be locked here (off Linux and under Miri). A vector that is
+    /// not locked is never made, so the level recorded for it is always the real one.
+    pub(crate) fn try_new_cached(len: usize) -> Result<Option<Self>, MemError> {
+        let () = Self::ALIGNED;
+        global::set_up_pool();
+        let bytes = len
+            .checked_mul(mem::size_of::<T>())
+            .ok_or(MemError::TooLarge)?;
+        let Some(pages) = NonZeroUsize::new(bytes.div_ceil(Region::page_size())) else {
+            return Ok(None);
+        };
+        if !Region::fits(pages) {
+            return Err(MemError::TooLarge);
+        }
+        #[cfg(all(target_os = "linux", not(miri)))]
+        if !lock_budget::cache_has_room(pages.get() * Region::page_size()) {
+            return Ok(None);
+        }
+        match Region::new(Level::Locked, pages, Budget::Cache) {
+            Ok(region) if region.level() == Level::Locked => {
+                buffer_level::record(Level::Locked, None);
+                Ok(Some(Self::filled(region, len)))
+            }
+            // Dropped here: wiped, unmapped, and it charged nothing.
+            Ok(_) | Err(_) => Ok(None),
+        }
     }
-
-    /// The levels of an unlocked vector (the heap only where nothing is mapped).
-    const UNLOCKED_TIERS: &[Level] = if cfg!(all(target_os = "linux", not(miri))) {
-        &[Level::DumpExcluded]
-    } else {
-        &[Level::DumpExcluded, Level::Heap]
-    };
 
     fn try_new_in(len: usize, tiers: &[Level], record: bool) -> Result<Self, MemError> {
         let () = Self::ALIGNED;

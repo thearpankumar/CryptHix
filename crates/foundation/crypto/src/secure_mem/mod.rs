@@ -169,6 +169,7 @@ pub(crate) use global::take_key_slot;
 pub use global::{init, status};
 pub(crate) use key_slot::KeySlot;
 pub use level::Level;
+pub use lock_budget::WORKING_RESERVE;
 pub use mem_error::MemError;
 pub use secret_buf::SecretBuf;
 pub(crate) use secret_vec::SecretVec;

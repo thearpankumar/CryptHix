@@ -13,6 +13,16 @@ use crypthix_types::backend::ReadMode;
 use crypthix_types::store_key::StoreKey;
 use vault::{TestVault, committed, put_owned};
 
+/// The tests here count what the caches hold, which needs the caches' share of locked memory (a
+/// share of `RLIMIT_MEMLOCK` that every buffer of the process draws from), and a commit's working
+/// buffers hold most of it while they live: so the tests run one after the other.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A vault of `files` small files in one commit.
 fn world(files: usize) -> (TestVault, MemoryBackend, OpenedRoot) {
     let vault = TestVault::new();
@@ -57,6 +67,7 @@ fn open<'a>(
 
 #[test]
 fn a_warm_cache_answers_a_lookup_without_one_backend_read_and_with_the_same_answer() {
+    let _serial = serial();
     let (vault, plain, root) = world(1_500);
     let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
     let cache = NodeCache::default();
@@ -89,6 +100,7 @@ fn a_warm_cache_answers_a_lookup_without_one_backend_read_and_with_the_same_answ
 
 #[test]
 fn the_bound_is_never_passed_zero_turns_the_cache_off_and_an_item_over_it_is_not_kept() {
+    let _serial = serial();
     let (vault, plain, root) = world(1_500);
     let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
     for limit in [0usize, 1, 5_000, 40_000, 300_000] {
@@ -120,6 +132,7 @@ fn the_bound_is_never_passed_zero_turns_the_cache_off_and_an_item_over_it_is_not
 #[test]
 fn a_scrub_is_never_answered_by_a_cache_filled_before_and_a_hit_is_what_was_verified() {
     use crypthix_types::backend::{Backend, PutMode};
+    let _serial = serial();
     let (vault, plain, root) = world(600);
     let backend = MemoryBackend::from_files(plain.files());
     let packs = crypthix_core::table::PackCache::default();
@@ -243,6 +256,7 @@ mod late_lie {
 fn a_lie_that_comes_after_the_commits_own_reads_is_found_by_its_final_check() {
     use late_lie::LateLie;
     use std::sync::atomic::AtomicUsize;
+    let _serial = serial();
     let (vault, plain, root) = world(400);
     let changes = || {
         vec![
@@ -275,6 +289,7 @@ fn a_lie_that_comes_after_the_commits_own_reads_is_found_by_its_final_check() {
 
 #[test]
 fn a_located_reference_that_names_another_place_is_not_answered_from_the_cache() {
+    let _serial = serial();
     let (vault, plain, root) = world(600);
     let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
     let cache = NodeCache::default();
@@ -301,6 +316,7 @@ fn a_located_reference_that_names_another_place_is_not_answered_from_the_cache()
 
 #[test]
 fn a_node_the_location_tree_of_this_root_does_not_name_is_not_answered_from_the_cache() {
+    let _serial = serial();
     let (vault, plain, first) = world(300);
     let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
     let second = {
@@ -333,6 +349,7 @@ fn a_node_the_location_tree_of_this_root_does_not_name_is_not_answered_from_the_
 
 #[test]
 fn a_scrub_reads_every_node_from_the_medium_whatever_the_cache_holds() {
+    let _serial = serial();
     let (vault, plain, root) = world(900);
     let count_reads = |nodes: Option<&NodeCache>| {
         let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
@@ -357,6 +374,7 @@ fn a_scrub_reads_every_node_from_the_medium_whatever_the_cache_holds() {
 
 #[test]
 fn a_reader_of_the_uncached_mode_is_never_given_the_cache() {
+    let _serial = serial();
     let (vault, plain, root) = world(600);
     let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
     let cache = NodeCache::default();
@@ -388,6 +406,7 @@ fn a_reader_of_the_uncached_mode_is_never_given_the_cache() {
 #[test]
 fn a_full_cache_never_fails_a_commit_or_a_read_under_a_small_lock_limit() {
     const CHILD: &str = "CRYPTHIX_TEST_SMALL_MEMLOCK_CHILD";
+    let _serial = serial();
     if std::env::var_os(CHILD).is_none() {
         let exe = std::env::current_exe().expect("this test binary");
         let status = std::process::Command::new("sh")
@@ -414,13 +433,11 @@ fn a_full_cache_never_fails_a_commit_or_a_read_under_a_small_lock_limit() {
         let path = format!("d{}/f{i:05}", i % 7);
         assert!(reader.entry(path.as_bytes()).expect("reads").is_some());
     }
-    assert!(!cache.is_empty());
-    let expected = if cfg!(target_os = "linux") {
-        crypthix_crypto::secure_mem::Level::DumpExcluded
-    } else {
-        crypthix_crypto::secure_mem::Level::Heap
-    };
-    assert_eq!(cache.weakest_level(), Some(expected));
+    // With 64 KiB nothing can be locked in the caches' share: the nodes were read and not kept
+    // (off Linux nothing is locked either, so nothing is kept there).
+    assert!(cache.is_empty(), "{:?}", cache.stats());
+    assert_eq!(cache.weakest_level(), None);
+    assert!(cache.stats().refused > 0);
     // A commit and a file read still work with the cache full.
     let file = committed(
         vault

@@ -45,6 +45,39 @@ pub(crate) enum Budget {
     Keys,
     /// Plaintext buffers, up to what the key reserve leaves of the limit.
     Buffers,
+    /// Locked buffers of long-lived caches: counted here and in [`Budget::Buffers`], up to a
+    /// fixed share of it that leaves [`WORKING_RESERVE`] for working buffers.
+    Cache,
+}
+
+/// Bytes of the buffers' share of the lock limit that caches never lock, so working buffers
+/// (plaintext, the chunker window, zstd contexts, passphrases, Argon2id) always keep them.
+pub const WORKING_RESERVE: usize = 4 * 1024 * 1024;
+
+/// The most all caches of a process lock together, whatever the limit is.
+pub(crate) const CACHE_SHARE_MAX: usize = 32 * 1024 * 1024;
+
+/// The bytes caches may lock together under `limit` when `reserve` is kept for keys.
+pub(crate) fn cache_share(limit: usize, reserve: usize) -> usize {
+    let buffers = share(Budget::Buffers, limit, reserve);
+    buffers
+        .saturating_sub(WORKING_RESERVE)
+        .min(buffers / 2)
+        .min(CACHE_SHARE_MAX)
+}
+
+/// The bytes mapped for `len` bytes of data on pages of `page` bytes: the data pages and the
+/// two guard pages; `None` on overflow or above `isize::MAX`.
+pub(crate) fn mapped_bytes_with(page: usize, len: usize) -> Option<usize> {
+    if page == 0 {
+        return None;
+    }
+    let pages = len.div_ceil(page);
+    if pages == 0 {
+        return Some(0);
+    }
+    let total = pages.checked_mul(page)?.checked_add(page.checked_mul(2)?)?;
+    isize::try_from(total).ok().map(|_| total)
 }
 
 /// Locked and secret bytes charged by the live key arenas of this process.
@@ -55,6 +88,10 @@ static KEYS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(target_os = "linux", not(miri)))]
 static BUFFERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Locked bytes of the live cache buffers, which are also in [`BUFFERS`].
+#[cfg(all(target_os = "linux", not(miri)))]
+static CACHE: AtomicUsize = AtomicUsize::new(0);
+
 /// Zeroes both counts when a forked child takes its generation (see `fork_generation`): none of
 /// the parent's locked mappings exists in the child (`MADV_DONTFORK`, and `mlock` is not
 /// inherited), so its counts would refuse the child what its own limit allows. The reserve
@@ -64,6 +101,7 @@ static BUFFERS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn forget_inherited() {
     KEYS.store(0, Ordering::Release);
     BUFFERS.store(0, Ordering::Release);
+    CACHE.store(0, Ordering::Release);
 }
 
 /// Reserves `bytes` of `budget`'s share of the memory-lock limit, or returns `false` if they
@@ -91,10 +129,35 @@ pub(crate) fn forget_inherited() {
 /// [mainline]: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/secretmem.c
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
-    charge_on(
-        counter(budget),
-        bytes,
-        share(budget, limit(), global::key_lock_reserve()),
+    let (limit, reserve) = (limit(), global::key_lock_reserve());
+    if !charge_on(counter(budget), bytes, share(budget, limit, reserve)) {
+        return false;
+    }
+    if budget == Budget::Cache
+        && !charge_on(&BUFFERS, bytes, share(Budget::Buffers, limit, reserve))
+    {
+        // The caches' bytes are buffer bytes too: without room there, the share is given back.
+        CACHE.fetch_sub(bytes, Ordering::AcqRel);
+        return false;
+    }
+    true
+}
+
+/// Whether the caches' share has room for `bytes` now: a hint that saves mapping memory that
+/// cannot be locked; [`try_charge`] decides.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn cache_has_room(bytes: usize) -> bool {
+    share(Budget::Cache, limit(), global::key_lock_reserve())
+        .checked_sub(CACHE.load(Ordering::Acquire))
+        .is_some_and(|room| room >= bytes)
+}
+
+/// The caches' share under the current limit and the bytes they hold locked, for `status`.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn cache_report() -> (usize, usize) {
+    (
+        share(Budget::Cache, limit(), global::key_lock_reserve()),
+        CACHE.load(Ordering::Acquire),
     )
 }
 
@@ -102,6 +165,9 @@ pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn release(budget: Budget, bytes: usize) {
     counter(budget).fetch_sub(bytes, Ordering::AcqRel);
+    if budget == Budget::Cache {
+        BUFFERS.fetch_sub(bytes, Ordering::AcqRel);
+    }
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -109,6 +175,7 @@ fn counter(budget: Budget) -> &'static AtomicUsize {
     match budget {
         Budget::Keys => &KEYS,
         Budget::Buffers => &BUFFERS,
+        Budget::Cache => &CACHE,
     }
 }
 
@@ -123,6 +190,7 @@ fn share(budget: Budget, limit: usize, reserve: usize) -> usize {
     match budget {
         Budget::Keys => keys,
         Budget::Buffers => limit - keys,
+        Budget::Cache => cache_share(limit, reserve),
     }
 }
 
@@ -261,9 +329,88 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn each_budget_counts_on_its_own_counter() {
-        assert!(!std::ptr::eq(
+        let counters = [
             counter(Budget::Keys),
-            counter(Budget::Buffers)
-        ));
+            counter(Budget::Buffers),
+            counter(Budget::Cache),
+        ];
+        for (at, one) in counters.iter().enumerate() {
+            for other in &counters[at + 1..] {
+                assert!(!std::ptr::eq(*one, *other));
+            }
+        }
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// The caches' share is what the buffers' share leaves after the working reserve, never more
+    /// than half of it and never more than the fixed cap.
+    #[test]
+    fn the_cache_share_leaves_the_working_reserve_and_is_capped() {
+        assert_eq!(WORKING_RESERVE, 4 * MIB, "the stated reserve");
+        let keys = MIB + MIB / 2;
+        // This machine's 8 MiB: 6.5 MiB for buffers, 2.5 MiB for caches.
+        assert_eq!(cache_share(8 * MIB, keys), 5 * MIB / 2);
+        // Half of the buffers' share where that is less than what the reserve leaves.
+        assert_eq!(cache_share(keys + 6 * MIB, keys), 2 * MIB);
+        assert_eq!(cache_share(keys + 10 * MIB, keys), 5 * MIB);
+        // The reserve exactly, one page past it, and below it.
+        assert_eq!(cache_share(keys + WORKING_RESERVE, keys), 0);
+        assert_eq!(cache_share(keys + WORKING_RESERVE + 4096, keys), 4096);
+        assert_eq!(cache_share(keys + WORKING_RESERVE - 1, keys), 0);
+        assert_eq!(
+            cache_share(64 * 1024, keys),
+            0,
+            "a small limit caches nothing"
+        );
+        assert_eq!(cache_share(0, keys), 0);
+        assert_eq!(
+            cache_share(keys - 1, keys),
+            0,
+            "a limit below the key reserve"
+        );
+        // The cap, also for an unlimited limit.
+        assert_eq!(cache_share(keys + 200 * MIB, keys), CACHE_SHARE_MAX);
+        assert_eq!(cache_share(usize::MAX, keys), CACHE_SHARE_MAX);
+        assert_eq!(share(Budget::Cache, 8 * MIB, keys), 5 * MIB / 2);
+    }
+
+    /// Whatever the share is, buffers keep at least the reserve once caches have locked all of
+    /// theirs.
+    #[test]
+    fn caches_at_their_share_leave_buffers_the_reserve() {
+        let keys = MIB + MIB / 2;
+        for limit in [5 * MIB, 8 * MIB, 9 * MIB, 20 * MIB, 100 * MIB, usize::MAX] {
+            let buffers = share(Budget::Buffers, limit, keys);
+            let left = buffers - share(Budget::Cache, limit, keys);
+            assert!(
+                left >= WORKING_RESERVE.min(buffers),
+                "{limit}: {left} of {buffers}"
+            );
+        }
+    }
+
+    /// Data pages and two guard pages, for each page size, with checked arithmetic.
+    #[test]
+    fn mapped_bytes_count_data_and_both_guard_pages_for_any_page_size() {
+        for page in [4096_usize, 16 * 1024, 64 * 1024] {
+            assert_eq!(mapped_bytes_with(page, 0), Some(0), "nothing is mapped");
+            assert_eq!(mapped_bytes_with(page, 1), Some(3 * page));
+            assert_eq!(mapped_bytes_with(page, page), Some(3 * page));
+            assert_eq!(mapped_bytes_with(page, page + 1), Some(4 * page));
+            assert_eq!(mapped_bytes_with(page, 10 * page), Some(12 * page));
+        }
+        assert_eq!(mapped_bytes_with(4096, 1), Some(12288));
+        assert_eq!(mapped_bytes_with(16384, 1), Some(49152));
+        assert_eq!(mapped_bytes_with(65536, 1), Some(196_608));
+        assert_eq!(mapped_bytes_with(4096, usize::MAX), None, "overflow");
+        let most = usize::try_from(isize::MAX).expect("isize fits usize");
+        assert_eq!(
+            mapped_bytes_with(4096, most - 8192 + 1),
+            None,
+            "past isize::MAX"
+        );
+        let fits = (most - 8192) / 4096 * 4096;
+        assert_eq!(mapped_bytes_with(4096, fits), Some(fits + 8192));
     }
 }

@@ -47,6 +47,7 @@ regions_are_wiped_before_they_are_freed\
     | test(=a_secret_arena_refused_at_fault_time_falls_back_to_locked)
 ))
 | (binary_id(crypthix-crypto::zstd_memory_linux) & test(=a_small_context_is_locked_when_the_limit_has_room))
+| binary_id(crypthix-crypto::cache_share_linux)
 """
 success-output = "final"
 

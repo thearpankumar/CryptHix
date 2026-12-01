@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use crypthix_crypto::secure_mem::SecretBuf;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::BlobId;
 use proptest::prelude::*;
@@ -318,19 +319,30 @@ fn a_node_is_held_in_protected_memory_and_the_weight_counts_its_pages_and_overhe
         .expect("opens")
         .with_nodes(Some(&cache));
     reader.get(&key_bytes(30)).expect("reads");
-    // Dump-excluded and guarded, and never locked: a cache that lives as long as a reader must
-    // not spend the share of `RLIMIT_MEMLOCK` that file plaintext and zstd's contexts use.
-    let expected = if cfg!(target_os = "linux") {
-        crypthix_crypto::secure_mem::Level::DumpExcluded
-    } else {
-        crypthix_crypto::secure_mem::Level::Heap
-    };
-    assert_eq!(cache.weakest_level(), Some(expected));
-    // One page of data, two guard pages, the offsets and a fixed overhead, at least.
-    assert!(NodeCache::weight(1, 1, None) >= 3 * 4096 + 8);
+    // In protected memory, never the heap on Linux. That every cached node is `Locked`, within
+    // the caches' one share, is checked in `tests/node_cache_share.rs`, in processes of their own:
+    // the tests of this crate run side by side and hold that share by turns.
+    let level = cache.weakest_level().expect("a node is held");
+    assert!(
+        level >= crypthix_crypto::secure_mem::Level::DumpExcluded || cfg!(not(target_os = "linux"))
+    );
+    // The data pages and two guard pages in the system's page size, the offsets and a fixed
+    // overhead, at least.
+    let mapped = |len: usize| SecretBuf::mapped_bytes(len).expect("fits");
+    assert_eq!(NodeCache::weight(1, 0, None), mapped(1) + 512);
+    assert_eq!(
+        NodeCache::weight(0, 0, None),
+        mapped(1) + 512,
+        "an empty node maps one page"
+    );
+    assert!(NodeCache::weight(1, 1, None) >= mapped(1) + 8);
     assert!(NodeCache::weight(4097, 1, None) > NodeCache::weight(4096, 1, None));
     assert!(NodeCache::weight(100, 50, None) > NodeCache::weight(100, 1, None));
-    assert!(cache.bytes() >= cache.len() * 3 * 4096);
+    assert_eq!(
+        NodeCache::weight(100, 50, None) - NodeCache::weight(100, 1, None),
+        49 * std::mem::size_of::<(u32, u32)>()
+    );
+    assert!(cache.bytes() >= cache.len() * mapped(1));
     let debug = format!("{cache:?}");
     assert!(
         !debug.contains("Item") && debug.contains("nodes"),

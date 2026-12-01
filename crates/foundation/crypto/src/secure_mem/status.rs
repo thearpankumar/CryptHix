@@ -31,6 +31,11 @@ pub struct Status {
     /// and leaves it unchanged too. Off Linux and under Miri it is [`Fallback::Platform`] once
     /// a buffer exists.
     pub buffer_reason: Option<Fallback>,
+    /// The most bytes all cache buffers of this process may lock together under the current
+    /// limit (`SecretBuf::try_copy_for_cache`); 0 where nothing can be locked.
+    pub cache_share: usize,
+    /// The bytes cache buffers hold locked now.
+    pub cache_locked: usize,
     /// The minimum the pool enforces for keys; before it is set up (`initialised` is `false`),
     /// that of [`Config::default`](crate::secure_mem::Config::default).
     pub minimum: Level,
