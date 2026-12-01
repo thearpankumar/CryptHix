@@ -900,8 +900,10 @@ fn apply(
             overlay.put(IndexEntry::symlink(path, target));
         }
         Change::Remove(path) => {
-            check_nothing_below(overlay, base, path.as_bytes())?;
+            // The removal first: it reads the base from the path on, and the check below it
+            // then finds what it needs in the batch just read. A refusal drops the overlay.
             overlay.remove(base, path.as_bytes())?;
+            check_nothing_below(overlay, base, path.as_bytes())?;
         }
         // One hole in what the base shows, whatever the folder holds.
         Change::RemoveTree(path) => overlay.remove_tree(path.as_bytes()),
