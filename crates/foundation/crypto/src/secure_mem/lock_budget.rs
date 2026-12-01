@@ -979,4 +979,33 @@ mod tests {
             refused
         });
     }
+
+    /// A forked child does not inherit a wait of its parent: that thread is not in the child, so
+    /// a wait that stayed counted would refuse every cache charge there for good.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    #[expect(unsafe_code, reason = "fork and _exit have no safe interface")]
+    fn a_forked_child_starts_with_no_working_charge_waiting() {
+        // Takes the generation first, so the child's first look is the one that resets.
+        let _ = crate::secure_mem::fork_generation::current();
+        let wait = Waiting::begin(&WAITING);
+        // SAFETY: the child reads atomics and calls `_exit` only.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let _ = crate::secure_mem::fork_generation::current();
+            let none = WAITING.load(Ordering::SeqCst) == 0;
+            // SAFETY: ends the child at once, without unwinding into the copied harness.
+            unsafe { libc::_exit(i32::from(!none)) }
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above, writing only `status`.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        drop(wait);
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child still counted its parent's wait: {status}"
+        );
+    }
 }
