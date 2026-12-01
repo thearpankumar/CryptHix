@@ -51,8 +51,12 @@ thread_local! {
 
 /// Registers a cache. Only a weak reference is kept: a dropped cache is forgotten.
 pub fn register_reclaimer(cache: Weak<dyn Reclaim>) {
+    register_in(&REGISTRY, cache);
+}
+
+fn register_in(registry: &Mutex<Vec<Registered>>, cache: Weak<dyn Reclaim>) {
     let generation = fork_generation::current();
-    let Ok(mut registry) = REGISTRY.lock() else {
+    let Ok(mut registry) = registry.lock() else {
         return;
     };
     // Registrations of dead caches and of the parent of a forked child are dropped here.
@@ -67,12 +71,16 @@ pub fn register_reclaimer(cache: Weak<dyn Reclaim>) {
     expect(dead_code, reason = "only Linux locks memory")
 )]
 pub(crate) fn run(bytes: usize) -> usize {
+    run_in(&REGISTRY, bytes)
+}
+
+fn run_in(registry: &Mutex<Vec<Registered>>, bytes: usize) -> usize {
     if bytes == 0 || RECLAIMING.with(Cell::get) {
         return 0;
     }
     let generation = fork_generation::current();
     let caches: Vec<Arc<dyn Reclaim>> = {
-        let Ok(registry) = REGISTRY.lock() else {
+        let Ok(registry) = registry.lock() else {
             return 0;
         };
         registry
@@ -118,49 +126,40 @@ mod tests {
         }
     }
 
-    /// The list is one for the whole process, so the tests that read it run one at a time, each
-    /// from an empty list.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-    fn alone() -> std::sync::MutexGuard<'static, ()> {
-        let guard = ONE_AT_A_TIME.lock().expect("no test panicked holding it");
-        REGISTRY.lock().expect("lock").clear();
-        guard
-    }
-
     /// The list holds caches that are alive and drops the others when one more is registered.
+    /// (A list of the test's own: the process's list is touched by every refused charge.)
     #[test]
     fn the_list_keeps_live_caches_and_forgets_dropped_ones() {
-        let _alone = alone();
-        let size = || REGISTRY.lock().expect("lock").len();
+        let list = Mutex::new(Vec::new());
+        let size = || list.lock().expect("lock").len();
         let first: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
         let second: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
-        register_reclaimer(Arc::downgrade(&first));
-        register_reclaimer(Arc::downgrade(&second));
+        register_in(&list, Arc::downgrade(&first));
+        register_in(&list, Arc::downgrade(&second));
         assert_eq!(size(), 2);
         drop(second);
         let third: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
-        register_reclaimer(Arc::downgrade(&third));
+        register_in(&list, Arc::downgrade(&third));
         assert_eq!(size(), 2, "the dropped one was forgotten");
         drop((first, third));
     }
 
     /// A cache registered in another process (a forked child's parent) is never asked, and the
-    /// ones of this process are, in order.
+    /// ones of this process are.
     #[test]
     fn a_cache_of_another_process_is_not_asked() {
-        let _alone = alone();
+        let list = Mutex::new(Vec::new());
         let ours = Arc::new(Counting(AtomicUsize::new(0)));
         let theirs = Arc::new(Counting(AtomicUsize::new(0)));
         let weak_ours: Weak<dyn Reclaim> = Arc::downgrade(&ours) as _;
         let weak_theirs: Weak<dyn Reclaim> = Arc::downgrade(&theirs) as _;
-        register_reclaimer(weak_ours);
+        register_in(&list, weak_ours);
         // Pushed after, since registering drops the entries of other processes too.
-        REGISTRY.lock().expect("lock").push(Registered {
+        list.lock().expect("lock").push(Registered {
             generation: fork_generation::current().of_another_process(),
             cache: weak_theirs,
         });
-        assert_eq!(run(1), 0);
+        assert_eq!(run_in(&list, 1), 0);
         assert_eq!(ours.0.load(Ordering::Acquire), 1, "asked once");
         assert_eq!(
             theirs.0.load(Ordering::Acquire),
