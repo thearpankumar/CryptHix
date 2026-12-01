@@ -133,6 +133,10 @@ impl PackTable {
         let mut bytes = 0_u64;
         for record in reader.iter() {
             let record = record?;
+            // Dead for a table whose nodes agree with its root: the leaf counts add up to
+            // `root.count` (checked as each node is read, `Merkle` otherwise), which the check
+            // above holds to `limits.records`, so no more records than that can be yielded. Kept
+            // so that the bound on what is held does not rest on another module's check.
             if records.len() as u64 >= limits.records {
                 return Err(FormatError::Limit.into());
             }
@@ -141,7 +145,6 @@ impl PackTable {
         }
         drop(reader);
         let mut table = Self::from_records(records)?;
-        table.weight = bytes;
         table.inline_weight = inline_bytes;
         for record in inline.values() {
             if table
