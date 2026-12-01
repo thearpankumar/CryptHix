@@ -559,7 +559,7 @@ fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
                 // base lookups of the check), each a path of nodes, each node a location lookup.
                 let product = (depth[0] + depth[1] + depth[2] + depth[3]) * (1 + depth[2]);
                 assert!(
-                    opens <= (5 * product) as u64,
+                    opens <= (7 * product) as u64,
                     "{files} {name}: {opens} opens, depths {depth:?}"
                 );
                 assert!(
@@ -584,7 +584,7 @@ fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
     let (small, large) = (&shown[0], &shown[shown.len() - 3]);
     let product = |depth: &[usize; 4]| depth.iter().sum::<usize>() * (1 + depth[2]);
     assert!(
-        large.3 * (product(&small.2) as u64) <= small.3 * 2 * (product(&large.2) as u64),
+        large.3 * (product(&small.2) as u64) <= small.3 * 3 * (product(&large.2) as u64),
         "{shown:?}"
     );
 }

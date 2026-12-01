@@ -148,7 +148,7 @@ impl NodeCache {
     pub(crate) const MAX_ENTRIES: usize = 2048;
 
     /// A cache of at most `limit` bytes, every overhead counted; 0 turns it off. A limit above
-    /// what [`MAX_ENTRIES`](Self::MAX_ENTRIES) of the smallest entries weigh is clamped to it.
+    /// what 2,048 of the smallest entries weigh is clamped to it.
     #[must_use]
     pub fn new(limit: usize) -> Self {
         let limit = limit.min(Self::MAX_ENTRIES * Self::weight(1, 1, None));
