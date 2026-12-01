@@ -107,6 +107,13 @@ fn the_bound_is_never_passed_zero_turns_the_cache_off_and_an_item_over_it_is_not
             assert!(cache.is_empty(), "limit {limit}");
             assert_eq!(cache.stats().hits, 0);
         }
+        if limit == 0 {
+            // Off is no cache: the reader never asks it, so it counts no miss either.
+            assert_eq!(
+                cache.stats(),
+                crypthix_core::tree::NodeCacheStats::default()
+            );
+        }
     }
 }
 

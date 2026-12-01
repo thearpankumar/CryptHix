@@ -101,6 +101,43 @@ fn a_removal_or_rename_of_a_directory_counts_every_entry_it_expands_to() {
     }
 }
 
+/// A directory with more entries below it than the limit allows changes still has entries below
+/// it: removing it alone is `Path` (FS-96 rule 3), not a refusal for its size.
+#[test]
+fn a_plain_removal_of_a_directory_with_more_entries_than_the_limit_is_still_path() {
+    use vault::{committed, path};
+    let mut vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let file = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                (0..12)
+                    .map(|i| put_owned(&format!("d/f{i}"), ObjectClass::Ordinary, vec![1; 40]))
+                    .collect(),
+            )
+            .expect("commits"),
+    );
+    let root = vault.open_root(&file, &crypthix_core::root::LastAccepted::Nothing);
+    vault.limits.max_changes = 10;
+    let result = vault.commit_to(
+        &backend,
+        Base::After(&root),
+        vec![crypthix_core::write::Change::Remove(path("d"))],
+    );
+    assert!(
+        matches!(
+            result,
+            Err(WriteError::Format(
+                crypthix_types::format_error::FormatError::Path
+            ))
+        ),
+        "{:?}",
+        result.map(|_| ())
+    );
+}
+
 mod pack_table_limit {
     use crypthix_core::blob::ObjectClass;
     use crypthix_core::error::{ReadError, WriteError};
