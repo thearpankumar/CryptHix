@@ -475,6 +475,26 @@ mod scripts {
     }
 
     #[test]
+    fn a_path_put_below_a_removed_folder_and_renamed_moves_only_what_was_put() {
+        let refused = rounds(&[
+            vec![
+                Op::RemoveTree(p("a")),
+                Op::Mkdir(p("a")),
+                Op::Link(p("a/s"), b"t".to_vec()),
+                rename("a/s", "x"),
+            ],
+            vec![
+                Op::RemoveTree(p("a")),
+                Op::Mkdir(p("a")),
+                Op::Link(p("a/n"), b"t".to_vec()),
+                rename("a/n", "y"),
+                rename("y", "a/s"),
+            ],
+        ]);
+        assert_eq!(refused, 0);
+    }
+
+    #[test]
     fn a_folder_moved_into_another_that_is_moved_keeps_what_was_removed_from_it() {
         let refused = rounds(&[
             vec![
