@@ -787,6 +787,39 @@ mod share_model {
         assert_eq!(cache.recount_locked(), cache.locked_bytes());
     }
 
+    /// Nodes that no reader holds but that would not free enough for the new one are not let go:
+    /// the retry could not succeed, and the cache would lose them for nothing.
+    #[test]
+    fn nodes_that_would_not_cover_the_need_are_not_let_go() {
+        let (full, calls) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let cache = NodeCache::with_allocator(usize::MAX, allocator(&full, &calls));
+        put(&cache, 1);
+        put(&cache, 2);
+        full.store(true, Ordering::SeqCst);
+        // A node of several pages needs more locked bytes than the two small ones hold together.
+        // (A two-byte string length holds it where a page is under 32 KiB, as on x86-64 and most
+        // Arm systems; with larger pages two small nodes already lock more than this one.)
+        if 2 * SecretBuf::page_size() + 1 > 60_000 {
+            return;
+        }
+        let big = vec![0_u8; 2 * SecretBuf::page_size() + 1];
+        let mut cbor = vec![0xa2, 0x20, 0x00, 0x21, 0x81, 0x59];
+        cbor.extend_from_slice(&u16::try_from(big.len()).expect("small").to_be_bytes());
+        cbor.extend_from_slice(&big);
+        assert!(SecretBuf::locked_len_for(cbor.len()) > cache.locked_bytes());
+        cache.insert(key(9), &cbor, 0, 1, None);
+        assert_eq!(
+            cache.stats().refused,
+            1,
+            "the node was refused for want of room"
+        );
+        assert_eq!((cache.len(), cache.stats().evictions), (2, 0));
+        assert_eq!(cache.recount_locked(), cache.locked_bytes());
+    }
+
     #[test]
     fn a_node_already_kept_makes_no_buffer_and_lets_nothing_go() {
         let (full, calls) = (

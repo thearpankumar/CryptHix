@@ -36,7 +36,9 @@
 //! does not have; the protected pages, which dominate, are exact). Entries held by a reader that has not yet let go of a hit are not counted
 //! (they left the map): at most one node for each reader thread beyond the bound. An entry whose weight passes the bound is read and not kept. Eviction is least
 //! recently used, one entry at a time, only when an entry that passed every check is about to be
-//! kept, so a failed read evicts nothing; a reader who picks what to read can only replace the
+//! kept, so a failed read evicts nothing, and when the caches' share has no room only nodes that no
+//! reader holds are let go (a held one would free nothing), and none if those would not cover the
+//! node, once for each insert; a reader who picks what to read can only replace the
 //! cache's content, never grow it or slow a read below what it costs without the cache. A memory
 //! failure while keeping an entry is not an error: the entry is not kept.
 

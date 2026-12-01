@@ -546,6 +546,59 @@ mod pack_table_limit {
         );
     }
 
+    /// The inline records the base table already carries count against the limit, taken as all
+    /// kept: a limit equal to what the base carries leaves no room for a pack of the new table,
+    /// and one that adds the commit's own packs on top of it passes.
+    #[test]
+    fn a_commit_on_a_base_counts_the_inline_records_the_base_table_carries() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let first = vault.open_root(&file, &LastAccepted::Nothing);
+        let inline = |root: &crypthix_core::root::OpenedRoot, backend: &MemoryBackend| {
+            VaultReader::open(
+                backend,
+                &vault.ring,
+                TreeRoots::from(root),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens")
+            .pack_table()
+            .inline_weight()
+        };
+        let base_inline = inline(&first, &backend);
+        let again = MemoryBackend::from_files(backend.files());
+        let second = committed(
+            vault
+                .commit_to(&again, Base::After(&first), put("b"))
+                .expect("commits"),
+        );
+        let second_root = vault.open_root(&second, &LastAccepted::Root(first.accepted()));
+        let total = inline(&second_root, &again);
+        let on = |bytes: u64| {
+            let copy = MemoryBackend::from_files(backend.files());
+            TestVault {
+                limits: WriterLimits {
+                    pack_inline_bytes: bytes,
+                    ..WriterLimits::DEFAULT
+                },
+                ..TestVault::new()
+            }
+            .commit_to(&copy, Base::After(&first), put("b"))
+            .map(|_| ())
+        };
+        assert!(
+            matches!(on(base_inline), Err(WriteError::PackTableFull)),
+            "the base's inline records leave no room"
+        );
+        assert!(on(base_inline + total).is_ok(), "room for both");
+    }
+
     #[test]
     fn a_root_whose_table_already_takes_the_byte_limit_is_refused_before_anything_is_stored() {
         let vault = TestVault::new();
