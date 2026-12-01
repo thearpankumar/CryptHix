@@ -7,8 +7,6 @@
 //! the new tree from the medium, comparing the whole entry; and it works out the count the new
 //! root must have from the verified base root's count and the changes, with checked arithmetic.
 
-use std::collections::BTreeMap;
-
 use crypthix_types::format_error::FormatError;
 
 use crate::blob::MetaKind;
@@ -17,6 +15,7 @@ use crate::index::IndexEntry;
 use crate::read::verify_new::Written;
 use crate::read::{TreeRoots, VaultReader};
 use crate::table::{BlobRef, IndirectSource, KeyEntry};
+use crate::tree::change_feed::{ChangeFeed, MapFeed};
 use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 
 /// Whether the base tree holds exactly this entry under this key.
@@ -28,7 +27,7 @@ pub(crate) type InBase<'a, E> = dyn FnMut(&[u8], &E) -> Result<bool, ReadError> 
 /// tree holds exactly the entry under its key (no base: never).
 pub(crate) fn check_leaf<E>(
     entries: &[E],
-    changes: &BTreeMap<Vec<u8>, Option<E>>,
+    changes: &dyn ChangeFeed<E>,
     in_base: &mut InBase<'_, E>,
 ) -> Result<(), ReadError>
 where
@@ -36,8 +35,8 @@ where
 {
     for entry in entries {
         let key = entry.key();
-        let holds = match changes.get(key.as_ref()) {
-            Some(Some(wanted)) => wanted == entry,
+        let holds = match changes.change_at(key.as_ref())? {
+            Some(Some(wanted)) => wanted == *entry,
             Some(None) => false,
             None => in_base(key.as_ref(), entry)?,
         };
@@ -56,7 +55,7 @@ where
 fn check_tree<E, R, S>(
     new: &mut TreeReader<'_, E, R, S>,
     was_there: &mut dyn FnMut(&[u8]) -> Result<bool, ReadError>,
-    changes: &BTreeMap<Vec<u8>, Option<E>>,
+    changes: &dyn ChangeFeed<E>,
     base_count: u64,
     new_count: u64,
 ) -> Result<(), ReadError>
@@ -67,11 +66,12 @@ where
 {
     let mut expected = base_count;
     let mut leaf = None;
-    for (key, wanted) in changes {
-        if !new.lookup(key, &mut leaf, |found| found == wanted.as_ref())? {
+    for item in changes.stream() {
+        let (key, wanted) = item?;
+        if !new.lookup(&key, &mut leaf, |found| found == wanted.as_ref())? {
             return Err(FormatError::Binding.into());
         }
-        match (wanted.is_some(), was_there(key)?) {
+        match (wanted.is_some(), was_there(&key)?) {
             (true, false) => expected = expected.checked_add(1).ok_or(FormatError::Merkle)?,
             (false, true) => expected = expected.checked_sub(1).ok_or(FormatError::Merkle)?,
             _ => {}
@@ -118,7 +118,7 @@ impl VaultReader<'_> {
             base,
             MetaKind::Index,
             |roots| roots.index.into(),
-            written.index,
+            &*written.index.feed(base),
         )
     }
 
@@ -131,7 +131,7 @@ impl VaultReader<'_> {
             base,
             MetaKind::KeyTable,
             |roots| roots.key_table.clone(),
-            written.key_table,
+            &MapFeed(written.key_table),
         )
     }
 
@@ -142,7 +142,7 @@ impl VaultReader<'_> {
         base: Option<&VaultReader<'_>>,
         kind: MetaKind,
         root_of: impl Fn(&TreeRoots) -> TreeRoot<BlobRef>,
-        changes: &BTreeMap<Vec<u8>, Option<E>>,
+        changes: &dyn ChangeFeed<E>,
     ) -> Result<(), ReadError>
     where
         E: TreeEntry + PartialEq,
@@ -181,7 +181,7 @@ impl VaultReader<'_> {
             return check_tree(
                 &mut new,
                 &mut |_| Ok(false),
-                written.locations,
+                &MapFeed(written.locations),
                 0,
                 new_count,
             );
@@ -191,7 +191,7 @@ impl VaultReader<'_> {
         check_tree(
             &mut new,
             &mut |key| old.lookup(key, &mut old_leaf, |found| found.is_some()),
-            written.locations,
+            &MapFeed(written.locations),
             base.roots.location.count,
             new_count,
         )
@@ -502,33 +502,67 @@ mod tests {
         changes.insert(keyed(&one), Some(one.clone()));
         let never = &mut |_: &[u8], _: &LocationEntry| Ok(false);
         assert_eq!(
-            check_leaf(std::slice::from_ref(&one), &changes, never),
+            check_leaf(
+                std::slice::from_ref(&one),
+                &crate::tree::change_feed::MapFeed(&changes),
+                never
+            ),
             Ok(())
         );
         // The same key with another value.
-        assert_eq!(check_leaf(&[entry(1, 9)], &changes, never), BINDING);
+        assert_eq!(
+            check_leaf(
+                &[entry(1, 9)],
+                &crate::tree::change_feed::MapFeed(&changes),
+                never
+            ),
+            BINDING
+        );
         // A removed key still in the leaf.
         changes.insert(keyed(&two), None);
         assert_eq!(
-            check_leaf(std::slice::from_ref(&two), &changes, never),
+            check_leaf(
+                std::slice::from_ref(&two),
+                &crate::tree::change_feed::MapFeed(&changes),
+                never
+            ),
             BINDING
         );
         // No change names it: only the base can vouch for it.
         let third = entry(3, 1);
         assert_eq!(
-            check_leaf(std::slice::from_ref(&third), &changes, never),
+            check_leaf(
+                std::slice::from_ref(&third),
+                &crate::tree::change_feed::MapFeed(&changes),
+                never
+            ),
             BINDING
         );
         let vouches = &mut |_: &[u8], e: &LocationEntry| Ok(*e == third);
         assert_eq!(
-            check_leaf(std::slice::from_ref(&third), &changes, vouches),
+            check_leaf(
+                std::slice::from_ref(&third),
+                &crate::tree::change_feed::MapFeed(&changes),
+                vouches
+            ),
             Ok(())
         );
-        assert_eq!(check_leaf(&[entry(4, 1)], &changes, vouches), BINDING);
+        assert_eq!(
+            check_leaf(
+                &[entry(4, 1)],
+                &crate::tree::change_feed::MapFeed(&changes),
+                vouches
+            ),
+            BINDING
+        );
         // A failing lookup of the base is the lookup's error.
         let fails = &mut |_: &[u8], _: &LocationEntry| Err(ReadError::NotFound);
         assert_eq!(
-            check_leaf(&[third], &changes, fails),
+            check_leaf(
+                &[third],
+                &crate::tree::change_feed::MapFeed(&changes),
+                fails
+            ),
             Err(ReadError::NotFound)
         );
     }

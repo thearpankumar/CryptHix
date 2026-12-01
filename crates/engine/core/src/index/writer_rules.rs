@@ -6,13 +6,14 @@
 //! change, and a rename is the removal of the old paths and the entries of the new ones, with
 //! the same file entries, in one change). Readers do not check these rules.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use crypthix_types::format_error::FormatError;
 
 use crate::error::{ReadError, WriteError};
 use crate::index::{EntryKind, IndexEntry};
 use crate::table::BlobRef;
+use crate::tree::change_feed::ChangeFeed;
 use crate::tree::{NodeSource, RebuildError, TreeReader};
 
 /// The proper ancestors of `path`, shortest first: `a/b/c` has `a` and `a/b`.
@@ -46,34 +47,28 @@ impl BuildCheck {
     }
 }
 
-type Changes = BTreeMap<Vec<u8>, Option<IndexEntry>>;
-
-/// Whether `path` is a directory once `changes` are applied to `old`.
+/// Whether `path` is a directory once the changes are applied to `old`.
 fn is_directory<S: NodeSource<BlobRef>>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
-    changes: &Changes,
+    changes: &dyn ChangeFeed<IndexEntry>,
     path: &[u8],
 ) -> Result<bool, ReadError> {
-    let entry = match changes.get(path) {
-        Some(change) => change.clone(),
+    let entry = match changes.change_at(path)? {
+        Some(change) => change,
         None => old.get(path)?,
     };
     Ok(entry.is_some_and(|entry| matches!(entry.kind(), EntryKind::Directory)))
 }
 
-/// Whether any entry below `directory` is left once `changes` are applied to `old`.
+/// Whether any entry below `directory` is left once the changes are applied to `old`.
 fn survivors_below<S: NodeSource<BlobRef>>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
-    changes: &Changes,
+    changes: &dyn ChangeFeed<IndexEntry>,
     directory: &[u8],
 ) -> Result<bool, ReadError> {
     let mut prefix = directory.to_vec();
     prefix.push(b'/');
-    let added = changes
-        .range(prefix.clone()..)
-        .take_while(|(key, _)| key.starts_with(&prefix))
-        .any(|(_, change)| change.is_some());
-    if added {
+    if changes.put_below(&prefix)? {
         return Ok(true);
     }
     for entry in old.iter_from(&prefix) {
@@ -83,30 +78,41 @@ fn survivors_below<S: NodeSource<BlobRef>>(
             break;
         }
         // An entry below that is changed is either counted above (put) or gone (removed).
-        if !changes.contains_key(key) {
+        if changes.change_at(key)?.is_none() {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Checks that applying `changes` to `old` leaves every changed path with a directory for each
-/// ancestor, and nothing below a path that is gone or is not a directory.
+/// Checks that applying the changes to `old` leaves every changed path with a directory for each
+/// ancestor, and nothing below a path that is gone or is not a directory. The changes are read
+/// as a stream, in path order, so the ancestors the last path had are known to be directories
+/// for the next one and nothing the size of the changes is held.
 pub(crate) fn check_changes<S: NodeSource<BlobRef>>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
-    changes: &Changes,
+    changes: &dyn ChangeFeed<IndexEntry>,
 ) -> Result<(), RebuildError> {
-    for (path, change) in changes {
+    let mut known: Vec<Vec<u8>> = Vec::new();
+    for item in changes.stream() {
+        let (path, change) = item?;
         let leaves_directory =
-            matches!(change, Some(entry) if matches!(entry.kind(), EntryKind::Directory));
+            matches!(&change, Some(entry) if matches!(entry.kind(), EntryKind::Directory));
         if change.is_some() {
-            for ancestor in ancestors(path) {
-                if !is_directory(old, changes, ancestor)? {
-                    return Err(WriteError::Format(FormatError::Path).into());
+            let mut depth = 0;
+            for ancestor in ancestors(&path) {
+                if known.get(depth).is_none_or(|checked| checked != ancestor) {
+                    known.truncate(depth);
+                    if !is_directory(old, changes, ancestor)? {
+                        return Err(WriteError::Format(FormatError::Path).into());
+                    }
+                    known.push(ancestor.to_vec());
                 }
+                depth += 1;
             }
+            known.truncate(depth);
         }
-        if !leaves_directory && survivors_below(old, changes, path)? {
+        if !leaves_directory && survivors_below(old, changes, &path)? {
             return Err(WriteError::Format(FormatError::Path).into());
         }
     }

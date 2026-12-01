@@ -12,8 +12,34 @@ use crate::index::IndexEntry;
 use crate::read::verify_changes::check_leaf;
 use crate::read::{TreeRoots, VaultReader};
 use crate::table::{BlobRef, IndirectSource, KeyEntry, LocatedSource, LocationEntry, PackRecord};
+use crate::tree::change_feed::{ChangeFeed, MapFeed};
 use crate::tree::edit::BaseNodes;
 use crate::tree::{TreeEntry, TreeReader, TreeRoot};
+
+/// What the commit meant to put into the path index. It is the commit's own input to the edit
+/// (never what the edit returned), and the check makes the feed of changes from it over its own
+/// fresh reader of the base tree, so the changes are worked out again from the verified base.
+pub(crate) trait IndexChangeset {
+    /// The feed of the changes, over `base` (`None` for a first commit).
+    fn feed<'a, 'r>(
+        &'a self,
+        base: Option<&'a VaultReader<'r>>,
+    ) -> Box<dyn ChangeFeed<IndexEntry> + 'a>
+    where
+        'r: 'a;
+}
+
+impl IndexChangeset for BTreeMap<Vec<u8>, Option<IndexEntry>> {
+    fn feed<'a, 'r>(
+        &'a self,
+        _base: Option<&'a VaultReader<'r>>,
+    ) -> Box<dyn ChangeFeed<IndexEntry> + 'a>
+    where
+        'r: 'a,
+    {
+        Box::new(MapFeed(self))
+    }
+}
 
 /// What a commit stored, as it counted it while writing.
 pub(crate) struct Written<'w> {
@@ -21,7 +47,7 @@ pub(crate) struct Written<'w> {
     pub(crate) nodes: &'w HashSet<(u8, BlobId)>,
     /// What the commit meant to put into the path index (`None`: remove), as it gave it to the
     /// tree edit and not as the edit returned it.
-    pub(crate) index: &'w BTreeMap<Vec<u8>, Option<IndexEntry>>,
+    pub(crate) index: &'w dyn IndexChangeset,
     /// The same for the key table.
     pub(crate) key_table: &'w BTreeMap<Vec<u8>, Option<KeyEntry>>,
     /// Every new or changed location entry (`None`: removed).
@@ -85,7 +111,7 @@ impl VaultReader<'_> {
             written,
             MetaKind::Index,
             |roots| roots.index.into(),
-            written.index,
+            &*written.index.feed(base),
         )
     }
 
@@ -99,7 +125,7 @@ impl VaultReader<'_> {
             written,
             MetaKind::KeyTable,
             |roots| roots.key_table.clone(),
-            written.key_table,
+            &MapFeed(written.key_table),
         )
     }
 
@@ -112,7 +138,7 @@ impl VaultReader<'_> {
         written: &Written<'_>,
         kind: MetaKind,
         root_of: impl Fn(&TreeRoots) -> TreeRoot<BlobRef>,
-        changes: &BTreeMap<Vec<u8>, Option<E>>,
+        changes: &dyn ChangeFeed<E>,
     ) -> Result<(), ReadError>
     where
         E: TreeEntry + PartialEq,
@@ -187,7 +213,7 @@ impl VaultReader<'_> {
                         }
                         Ok(says)
                     },
-                    &mut |entries| check_leaf(entries, written.locations, &mut in_base),
+                    &mut |entries| check_leaf(entries, &MapFeed(written.locations), &mut in_base),
                 )?
             }
             None => tree.walk_new(
@@ -195,7 +221,9 @@ impl VaultReader<'_> {
                 written.active,
                 false,
                 &mut |_, _| Ok(None),
-                &mut |entries| check_leaf(entries, written.locations, &mut |_, _| Ok(false)),
+                &mut |entries| {
+                    check_leaf(entries, &MapFeed(written.locations), &mut |_, _| Ok(false))
+                },
             )?,
         };
         all_reached(&new, &reached)
@@ -245,7 +273,7 @@ impl VaultReader<'_> {
                     written.active,
                     unchanged,
                     &mut |level, child| finder.says(level, child),
-                    &mut |entries| check_leaf(entries, &changes, &mut in_base),
+                    &mut |entries| check_leaf(entries, &MapFeed(&changes), &mut in_base),
                 )?
             }
             None => tree.walk_new(
@@ -253,7 +281,7 @@ impl VaultReader<'_> {
                 written.active,
                 false,
                 &mut |_, _| Ok(None),
-                &mut |entries| check_leaf(entries, &changes, &mut |_, _| Ok(false)),
+                &mut |entries| check_leaf(entries, &MapFeed(&changes), &mut |_, _| Ok(false)),
             )?,
         };
         all_reached(&new, &reached)

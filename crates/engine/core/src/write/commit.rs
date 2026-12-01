@@ -16,7 +16,7 @@ use crate::chunk::GearTable;
 use crate::compress::Compressor;
 use crate::error::{ReadError, WriteError};
 use crate::index::{
-    BuildCheck, EntryKind, FileEntry, IndexChanges, IndexEntry, IndexPath, IndexRoot, SymlinkTarget,
+    BuildCheck, EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, SymlinkTarget,
 };
 use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
@@ -28,6 +28,7 @@ use crate::root::{
 use crate::table::{
     BlobRef, EpochKeyring, KeyEntry, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable,
 };
+use crate::tree::change_feed::MapFeed;
 #[cfg(test)]
 use crate::tree::fault;
 use crate::tree::{RebuildError, TreeRoot, TreeWriter};
@@ -491,14 +492,12 @@ impl<'a> Writer<'a> {
                 edit_hooks::faulted(Cow::Borrowed(&overlay.changes), |entry: &IndexEntry| {
                     entry.path().as_bytes().to_vec()
                 });
-            let mut changes = IndexChanges::new();
-            for (path, change) in wanted.iter() {
-                match change {
-                    Some(entry) => changes.put(entry.clone()),
-                    None => changes.remove(&IndexPath::try_new(path)?),
-                }
-            }
-            let root = base.edit_index(changes, place, key.split_key(), reuse_of(ctx, epoch))?;
+            let root = base.edit_index(
+                &MapFeed(&wanted),
+                place,
+                key.split_key(),
+                reuse_of(ctx, epoch),
+            )?;
             let root = edit_hooks::after_edit(MetaKind::Index, &base.roots.index, root, out);
             return Ok(root);
         }

@@ -378,7 +378,9 @@ fn a_change_of_a_whole_level_holds_a_few_old_nodes_and_not_the_level() {
             )
         })
         .collect();
-    let out = editor.edit_level(0, changes).expect("edits");
+    let out = editor
+        .edit_level(0, Box::new(changes.into_iter()))
+        .expect("edits");
     let nodes = out.whole.map_or(0, |whole| whole.len());
     assert!(nodes > 100, "a level of {nodes} nodes");
     assert!(

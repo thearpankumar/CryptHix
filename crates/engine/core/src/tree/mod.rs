@@ -20,6 +20,7 @@
 //! width is known, a level falls by exactly one per step, so no loop is possible, and a key
 //! range is handed down so a node shared by two parents cannot repeat keys.
 
+pub(crate) mod change_feed;
 pub(crate) mod edit;
 #[cfg(test)]
 pub(crate) mod fault;
@@ -63,6 +64,8 @@ pub use node_cache::{DEFAULT_NODE_CACHE_BYTES, Locator, NodeCache, NodeCacheStat
 pub use node_placer::NodePlacer;
 pub(crate) use node_placer::sealed;
 pub use node_source::NodeSource;
+pub(crate) use rebuild::rebuild_feed;
+#[cfg(test)]
 pub(crate) use rebuild::rebuild_with_limits;
 pub use rebuild::{RebuildError, rebuild};
 pub use tree_entry::TreeEntry;

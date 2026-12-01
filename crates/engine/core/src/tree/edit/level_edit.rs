@@ -26,9 +26,14 @@ pub(crate) enum Item<E, R, H> {
 
 pub(super) type Changes<E, R, H> = BTreeMap<Vec<u8>, Option<Item<E, R, H>>>;
 
+/// The changes of a level in key order, as a stream: the changes of level 0 are not held (a
+/// removal or a rename of a folder is one change for each entry in it), those of the levels above
+/// are the nodes the level below replaced.
+pub(super) type LevelChanges<'a, E, R, H> =
+    Box<dyn Iterator<Item = (Vec<u8>, Option<Item<E, R, H>>)> + 'a>;
+
 /// The changes of a level not applied yet, in key order.
-type Pending<E, R, H> =
-    Peekable<std::collections::btree_map::IntoIter<Vec<u8>, Option<Item<E, R, H>>>>;
+type Pending<'a, E, R, H> = Peekable<LevelChanges<'a, E, R, H>>;
 
 /// The whole new level: each node and, for an old node that came out the same, its record.
 pub(super) type Whole<R, H> = Vec<(Child<H>, Option<Rec<R>>)>;
@@ -128,7 +133,7 @@ where
     /// end of the level looking for old cuts.
     pub(super) fn real_changes(
         &mut self,
-        changes: BTreeMap<Vec<u8>, Option<E>>,
+        changes: impl Iterator<Item = (Vec<u8>, Option<E>)>,
     ) -> Result<BTreeMap<Vec<u8>, Option<E>>, RebuildError> {
         let mut real = BTreeMap::new();
         for (key, change) in changes {
@@ -157,9 +162,9 @@ where
     pub(super) fn edit_level(
         &mut self,
         level: u8,
-        changes: Changes<E, R, P::Handle>,
+        changes: LevelChanges<'_, E, R, P::Handle>,
     ) -> Result<LevelOut<E, R, P::Handle>, RebuildError> {
-        let mut changes = changes.into_iter().peekable();
+        let mut changes = changes.peekable();
         let mut next: Changes<E, R, P::Handle> = BTreeMap::new();
         let mut regions = 0usize;
         let mut whole: Option<Whole<R, P::Handle>> = None;
@@ -350,7 +355,7 @@ where
         level: u8,
         start: Option<&Rec<R>>,
         solo: bool,
-        changes: &mut Pending<E, R, P::Handle>,
+        changes: &mut Pending<'_, E, R, P::Handle>,
     ) -> Result<Region<E, R, P::Handle>, RebuildError> {
         let mut open: OpenNode<Item<E, R, P::Handle>> = OpenNode::new();
         let mut emitted: Vec<Emitted<R, P::Handle>> = Vec::new();
@@ -463,7 +468,7 @@ where
         rec: &Rec<R>,
         items: &[Item<E, R, P::Handle>],
         run: &Run<'_, E, R, P::Handle>,
-        changes: &mut Pending<E, R, P::Handle>,
+        changes: &mut Pending<'_, E, R, P::Handle>,
     ) -> Result<bool, RebuildError> {
         let Run {
             open,

@@ -1,5 +1,6 @@
 //! Building a changed tree from an old one.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -8,6 +9,7 @@ use crypthix_types::format_error::FormatError;
 
 use crate::blob::SplitKey;
 use crate::error::{ReadError, WriteError};
+use crate::tree::change_feed::{ChangeFeed, Checked, MapFeed};
 use crate::tree::{
     NodeLimits, NodePlacer, NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter,
 };
@@ -84,7 +86,7 @@ pub fn rebuild<E, R, S, P>(
     split: &SplitKey,
 ) -> Result<TreeRoot<R>, RebuildError>
 where
-    E: TreeEntry,
+    E: TreeEntry + Clone,
     R: TreeRef,
     S: NodeSource<R>,
     P: NodePlacer<Ref = R>,
@@ -102,7 +104,7 @@ pub(crate) fn rebuild_with_fanout<E, R, S, P>(
     fanout: usize,
 ) -> Result<TreeRoot<R>, RebuildError>
 where
-    E: TreeEntry,
+    E: TreeEntry + Clone,
     R: TreeRef,
     S: NodeSource<R>,
     P: NodePlacer<Ref = R>,
@@ -111,6 +113,10 @@ where
 }
 
 /// [`rebuild`] with both bounds of a node given, to test size splits with small nodes.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the changes are given by value, as every caller owns them; the feed reads them by reference"
+)]
 pub(crate) fn rebuild_with_limits<E, R, S, P>(
     old: &mut TreeReader<'_, E, R, S>,
     changes: BTreeMap<Vec<u8>, Option<E>>,
@@ -119,7 +125,7 @@ pub(crate) fn rebuild_with_limits<E, R, S, P>(
     limits: NodeLimits,
 ) -> Result<TreeRoot<R>, RebuildError>
 where
-    E: TreeEntry,
+    E: TreeEntry + Clone,
     R: TreeRef,
     S: NodeSource<R>,
     P: NodePlacer<Ref = R>,
@@ -131,8 +137,27 @@ where
     }) {
         return Err(WriteError::Format(FormatError::Schema).into());
     }
+    rebuild_feed(old, &MapFeed(&changes), place, split, limits)
+}
+
+/// [`rebuild_with_limits`] over a feed of changes read as a stream: the old tree and the stream
+/// are merged in key order and nothing but the node being written is held.
+pub(crate) fn rebuild_feed<E, R, S, P>(
+    old: &mut TreeReader<'_, E, R, S>,
+    feed: &dyn ChangeFeed<E>,
+    place: P,
+    split: &SplitKey,
+    limits: NodeLimits,
+) -> Result<TreeRoot<R>, RebuildError>
+where
+    E: TreeEntry + Clone,
+    R: TreeRef,
+    S: NodeSource<R>,
+    P: NodePlacer<Ref = R>,
+{
+    let failure: Cell<Option<RebuildError>> = Cell::new(None);
     let mut writer = TreeWriter::with_limits(place, split, limits);
-    let mut changes = changes.into_iter().peekable();
+    let mut changes = Checked::new(feed.stream(), &failure).peekable();
     for entry in old.iter() {
         let entry = entry?;
         let key: Vec<u8> = entry.key().into_owned();
@@ -151,6 +176,9 @@ where
         if let Some(added) = change {
             writer.push(added)?;
         }
+    }
+    if let Some(error) = failure.take() {
+        return Err(error);
     }
     Ok(writer.finish()?)
 }

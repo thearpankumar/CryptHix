@@ -9,8 +9,10 @@ use crate::error::WriteError;
 use crate::index::writer_rules::{BuildCheck, check_changes};
 use crate::index::{IndexChanges, IndexEntry, IndexRoot};
 use crate::table::BlobRef;
+use crate::tree::change_feed::{ChangeFeed, MapFeed};
+use crate::tree::edit::edit_feed;
 use crate::tree::{
-    NodePlacer, NodeSource, RebuildError, TreeReader, edit, rebuild, write_sealed_tree,
+    NodeLimits, NodePlacer, NodeSource, RebuildError, TreeReader, rebuild_feed, write_sealed_tree,
 };
 
 /// Builds the index of `entries`, which must come in strictly increasing path order, and seals
@@ -62,6 +64,10 @@ pub fn build_index(
 ///
 /// [`RebuildError::Read`] for the first error of the old index, [`RebuildError::Write`] for an
 /// error of the writer or of `place`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the changes are given by value, as every caller owns them; the feed reads them by reference"
+)]
 pub fn rebuild_index<S, P>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
     changes: IndexChanges,
@@ -72,8 +78,26 @@ where
     S: NodeSource<BlobRef>,
     P: NodePlacer<Ref = BlobRef>,
 {
-    check_changes(old, &changes.changes)?;
-    Ok(rebuild(old, changes.changes, place, split)?.into())
+    rebuild_index_feed(old, &MapFeed(&changes.changes), place, split)
+}
+
+/// [`rebuild_index`] over a feed of changes, read as a stream.
+///
+/// # Errors
+///
+/// As [`rebuild_index`], and the read error of the stream.
+pub(crate) fn rebuild_index_feed<S, P>(
+    old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
+    changes: &dyn ChangeFeed<IndexEntry>,
+    place: P,
+    split: &SplitKey,
+) -> Result<IndexRoot, RebuildError>
+where
+    S: NodeSource<BlobRef>,
+    P: NodePlacer<Ref = BlobRef>,
+{
+    check_changes(old, changes)?;
+    Ok(rebuild_feed(old, changes, place, split, NodeLimits::for_writing())?.into())
 }
 
 /// Applies `changes` to the index of `old`, writing only the nodes they touch (see
@@ -84,6 +108,10 @@ where
 ///
 /// [`RebuildError::Read`] for the first error of the old index, [`RebuildError::Write`] for an
 /// error of the writer or of `place`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the changes are given by value, as every caller owns them; the feed reads them by reference"
+)]
 pub fn edit_index<S, P>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
     changes: IndexChanges,
@@ -95,29 +123,38 @@ where
     S: NodeSource<BlobRef>,
     P: NodePlacer<Ref = BlobRef>,
 {
-    check_changes(old, &changes.changes)?;
-    Ok(edit(old, changes.changes, place, split, active)?.into())
+    edit_index_feed(old, &MapFeed(&changes.changes), place, split, active, None)
 }
 
-/// [`edit_index`] that keeps no node `avoid` names (FS-91): such an index is built whole.
+/// [`edit_index`] over a feed of changes, read as a stream, that keeps no node `avoid` names
+/// (FS-91) if one is given.
 ///
 /// # Errors
 ///
-/// As [`edit_index`], and [`RebuildError::Read`] for an error of `avoid`.
-pub(crate) fn edit_index_avoiding<S, P>(
+/// As [`edit_index`], and the read error of the stream.
+pub(crate) fn edit_index_feed<S, P>(
     old: &mut TreeReader<'_, IndexEntry, BlobRef, S>,
-    changes: IndexChanges,
+    changes: &dyn ChangeFeed<IndexEntry>,
     place: P,
     split: &SplitKey,
     active: Epoch,
-    avoid: &dyn Fn(&BlobRef) -> Result<bool, crate::error::ReadError>,
+    avoid: crate::tree::edit::Avoid<'_, BlobRef>,
 ) -> Result<IndexRoot, RebuildError>
 where
     S: NodeSource<BlobRef>,
     P: NodePlacer<Ref = BlobRef>,
 {
-    check_changes(old, &changes.changes)?;
-    Ok(crate::tree::edit_avoiding(old, changes.changes, place, split, active, Some(avoid))?.into())
+    check_changes(old, changes)?;
+    let root = edit_feed(
+        old,
+        changes,
+        place,
+        split,
+        NodeLimits::for_writing(),
+        active,
+        avoid,
+    )?;
+    Ok(root.into())
 }
 
 #[cfg(test)]

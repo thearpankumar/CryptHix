@@ -1208,3 +1208,260 @@ fn an_edit_that_changes_the_first_key_of_a_node_is_edited_like_a_build_in_the_in
         }
     }
 }
+
+mod feeds {
+    //! Edits over a stream of changes, not a map: the same trees, the errors of the stream, and a
+    //! stream read again by the rebuild an edit falls back to.
+
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::error::ReadError;
+    use crate::tree::change_feed::{ChangeFeed, Stream};
+
+    /// An exact feed over a list; the stream fails at item `fail_at` if given, and counts how
+    /// many times it was started.
+    struct ListFeed {
+        items: Vec<(Vec<u8>, Option<Item>)>,
+        fail_at: Option<usize>,
+        streams: Cell<usize>,
+    }
+
+    impl ListFeed {
+        fn new(items: Vec<(Vec<u8>, Option<Item>)>) -> Self {
+            Self {
+                items,
+                fail_at: None,
+                streams: Cell::new(0),
+            }
+        }
+    }
+
+    impl ChangeFeed<Item> for ListFeed {
+        fn stream(&self) -> Stream<'_, Item> {
+            self.streams.set(self.streams.get() + 1);
+            Box::new(self.items.iter().enumerate().map(|(at, (key, change))| {
+                if self.fail_at == Some(at) {
+                    Err(ReadError::NotFound)
+                } else {
+                    Ok((key.clone(), *change))
+                }
+            }))
+        }
+
+        fn change_at(&self, key: &[u8]) -> Result<Option<Option<Item>>, ReadError> {
+            Ok(self.items.iter().find(|(k, _)| k == key).map(|(_, c)| *c))
+        }
+
+        fn put_below(&self, prefix: &[u8]) -> Result<bool, ReadError> {
+            Ok(self
+                .items
+                .iter()
+                .any(|(key, change)| key.starts_with(prefix) && change.is_some()))
+        }
+
+        fn exact(&self) -> bool {
+            true
+        }
+    }
+
+    /// The changes of `batch` that change `model`, as a feed would give them.
+    fn real(model: &BTreeMap<u32, Item>, batch: &BTreeMap<u32, Option<u8>>) -> ListFeed {
+        let mut items = Vec::new();
+        for (key, change) in batch {
+            let entry = change.map(|variant| Item {
+                key: *key,
+                value: variant,
+            });
+            if model.get(key).copied() != entry {
+                items.push((key.to_be_bytes().to_vec(), entry));
+            }
+        }
+        ListFeed::new(items)
+    }
+
+    fn edit_by_feed(
+        fixture: &Fixture<Item>,
+        feed: &ListFeed,
+        active: u32,
+    ) -> Result<EditOutcome<BlobRef>, crate::tree::RebuildError> {
+        let keys = ring();
+        let mut reader = TreeReader::with_limits(
+            fixture.root.clone(),
+            &keys,
+            fixture.store.source(),
+            fixture.limits,
+        )
+        .expect("opens");
+        super::super::edit_tree_feed(
+            &mut reader,
+            feed,
+            placer(&fixture.store),
+            fixture.split,
+            fixture.limits,
+            crate::table::test_support::epoch(active),
+            None,
+        )
+    }
+
+    #[test]
+    fn an_exact_feed_edits_exactly_as_the_map_does() {
+        for seed in 0..8 {
+            let mut fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..60).map(|k| k * 2));
+            let mut rng = Lcg(seed);
+            for batch in 0..20 {
+                let mut changes: BTreeMap<u32, Option<u8>> = BTreeMap::new();
+                for _ in 0..=rng.next(6) {
+                    let key = rng.next(200);
+                    let change = match rng.next(3) {
+                        0 => None,
+                        _ => Some(u8::try_from(rng.next(250)).expect("small")),
+                    };
+                    changes.insert(key, change);
+                }
+                let feed = real(&fixture.model, &changes);
+                let before = fixture.model.clone();
+                for (key, change) in &changes {
+                    match change {
+                        Some(variant) => fixture.model.insert(
+                            *key,
+                            Item {
+                                key: *key,
+                                value: *variant,
+                            },
+                        ),
+                        None => fixture.model.remove(key),
+                    };
+                }
+                let what = format!("seed {seed} batch {batch}");
+                let outcome = edit_by_feed(&fixture, &feed, 2).expect("edits");
+                assert_eq!(
+                    matches!(outcome, EditOutcome::Unchanged),
+                    before == fixture.model,
+                    "{what}"
+                );
+                if let EditOutcome::Changed(root) = outcome {
+                    fixture.root = root;
+                }
+                fixture.check(&what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_feed_without_changes_leaves_the_tree_unchanged_and_writes_nothing() {
+        let fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..60).map(|k| k * 2));
+        let before = fixture.store.len();
+        let outcome = edit_by_feed(&fixture, &ListFeed::new(Vec::new()), 2).expect("edits");
+        assert!(matches!(outcome, EditOutcome::Unchanged));
+        assert_eq!(fixture.store.len(), before);
+    }
+
+    #[test]
+    fn the_error_of_the_stream_is_the_edits_error() {
+        let fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..60).map(|k| k * 2));
+        for fail_at in 0..3 {
+            let mut feed = ListFeed::new(
+                [1u32, 41, 99]
+                    .iter()
+                    .map(|k| (k.to_be_bytes().to_vec(), Some(item(*k))))
+                    .collect(),
+            );
+            feed.fail_at = Some(fail_at);
+            let result = edit_by_feed(&fixture, &feed, 2);
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::tree::RebuildError::Read(ReadError::NotFound))
+                ),
+                "fail at {fail_at}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_listed_under_another_key_is_schema() {
+        let fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..60).map(|k| k * 2));
+        let feed = ListFeed::new(vec![(1u32.to_be_bytes().to_vec(), Some(item(3)))]);
+        let result = edit_by_feed(&fixture, &feed, 2);
+        assert!(
+            matches!(
+                result,
+                Err(crate::tree::RebuildError::Write(WriteError::Format(
+                    crypthix_types::format_error::FormatError::Schema
+                )))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn the_rebuild_after_an_edit_gives_up_reads_the_same_stream_again() {
+        // A tree whose root and inner nodes name epoch 3 and whose leaves still name epoch 2
+        // (a re-seal part way, FS-90): the edit stores nodes and gives up at a leaf, and the
+        // rebuild that follows reads the stream from its start.
+        let mut both = ring();
+        both.insert(
+            crate::table::EpochKeys::derive(
+                &crate::table::epoch_keys_tests::kek(5),
+                crate::table::epoch_keys_tests::vault(),
+                crate::table::test_support::epoch(3),
+            )
+            .expect("derives"),
+        )
+        .expect("inserts");
+        let key3 = crate::blob::MetaKey::derive(
+            &crate::table::epoch_keys_tests::kek(5),
+            crate::blob::MetaContext::new(
+                crate::table::epoch_keys_tests::vault(),
+                crate::blob::MetaKind::KeyTable,
+                crate::table::test_support::epoch(3),
+            ),
+        )
+        .expect("derives");
+        let store = Store::default();
+        let model: BTreeMap<u32, Item> = (0..400).map(|k| (k * 2, item(k * 2))).collect();
+        let mut writer = TreeWriter::with_limits(
+            |level: u8, cbor: &[u8]| -> Result<BlobRef, WriteError> {
+                if level == 0 {
+                    Ok(store.put(seal_meta_blob(&node_key(), cbor)?))
+                } else {
+                    Ok(store.put_in(seal_meta_blob(&key3, cbor)?, 3))
+                }
+            },
+            split(),
+            SMALL,
+        );
+        for entry in model.values() {
+            writer.push(*entry).expect("pushes");
+        }
+        let root = writer.finish().expect("finishes");
+        let feed = ListFeed::new(vec![(7u32.to_be_bytes().to_vec(), Some(item(7)))]);
+        let mut reader =
+            TreeReader::<Item, BlobRef, _>::with_limits(root, &both, store.source(), SMALL)
+                .expect("opens");
+        let edited = super::super::edit_feed(
+            &mut reader,
+            &feed,
+            placer(&store),
+            split(),
+            SMALL,
+            crate::table::test_support::epoch(3),
+            None,
+        )
+        .expect("rebuilds");
+        assert_eq!(
+            feed.streams.get(),
+            2,
+            "the edit read it, and so did the rebuild"
+        );
+        let mut model = model;
+        model.insert(7, item(7));
+        let fresh_store = Store::default();
+        let fresh = build(&fresh_store, SMALL, split(), &model);
+        assert_eq!(
+            shape::<Item>(&store, &edited, SMALL),
+            shape::<Item>(&fresh_store, &fresh, SMALL)
+        );
+    }
+}

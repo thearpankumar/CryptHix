@@ -8,7 +8,7 @@ use crypthix_types::id::{DekId, ObjectId};
 
 use crate::blob::{MetaKind, SplitKey};
 use crate::error::ReadError;
-use crate::index::{FileEntry, IndexChanges, IndexEntry, IndexRoot};
+use crate::index::{FileEntry, IndexEntry, IndexRoot};
 use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
 use crate::read::{CandidateSet, ObjectRead, TreeRoots};
@@ -16,6 +16,7 @@ use crate::table::{
     BackendShards, BlobRef, Dek, EpochKeyring, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
     LocationEntry, PackCache, PackLimits, PackReader, PackTable,
 };
+use crate::tree::change_feed::ChangeFeed;
 use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
 use crate::write::record_has_candidate;
 use crate::write::{Absent, Reuse};
@@ -394,7 +395,7 @@ impl<'a> VaultReader<'a> {
     /// Edits the path index with `changes`, handing each new node to `place`.
     pub(crate) fn edit_index<P>(
         &self,
-        changes: IndexChanges,
+        changes: &dyn ChangeFeed<IndexEntry>,
         place: P,
         split: &SplitKey,
         reuse: Reuse<'_>,
@@ -410,14 +411,21 @@ impl<'a> VaultReader<'a> {
                 .with_nodes(self.node_cache());
         match reuse {
             Reuse::Nodes(active) => {
-                crate::index::edit_index(&mut index, changes, place, split, active)
+                crate::index::edit_index_feed(&mut index, changes, place, split, active, None)
             }
             Reuse::Avoiding(active, set) => {
                 let avoid =
                     |node: &BlobRef| self.node_pack_has_candidate(set, MetaKind::Index, node);
-                crate::index::edit_index_avoiding(&mut index, changes, place, split, active, &avoid)
+                crate::index::edit_index_feed(
+                    &mut index,
+                    changes,
+                    place,
+                    split,
+                    active,
+                    Some(&avoid),
+                )
             }
-            Reuse::Nothing => crate::index::rebuild_index(&mut index, changes, place, split),
+            Reuse::Nothing => crate::index::rebuild_index_feed(&mut index, changes, place, split),
         }
     }
 
