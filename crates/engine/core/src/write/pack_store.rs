@@ -27,6 +27,10 @@ pub(crate) struct Outputs {
     /// How many more packs the commit's pack table has room to list: a pack that would pass it
     /// is refused before it is stored (`PackTableFull`).
     pub(crate) room: u64,
+    /// How many more bytes of records the pack table has room for, each counted as encoded: a
+    /// pack whose record would pass it is refused before it is stored (`PackTableFull`), so the
+    /// table a commit writes is one a reader with the same limit accepts (FS-87).
+    pub(crate) byte_room: u64,
 }
 
 /// The tree nodes a commit stored, in the order it stored them, and the ones an edit gave up.
@@ -148,6 +152,11 @@ impl PackStore<'_> {
             wrap: epoch_keys.wrap_pack_key(&pack_id, &pack_key)?,
             pack_kind: kind,
         };
+        // The reader's rule on the table's bytes, applied to this record before its pack is stored.
+        let weight = u64::try_from(record.encoded_len()?).map_err(|_| WriteError::PackTableFull)?;
+        if weight > out.byte_room {
+            return Err(WriteError::PackTableFull);
+        }
         // Created or AlreadyExists: either way the file is read back below, which is what the
         // contract of `put` asks of a caller that gets AlreadyExists.
         let _outcome = self.backend.put(
@@ -157,6 +166,7 @@ impl PackStore<'_> {
         )?;
         self.read_back(&record, pack.entries(), blobs, &mut verify)?;
         out.next_seq += 1;
+        out.byte_room -= weight;
         for (loc_key, _) in blobs {
             out.locations.insert(
                 loc_key.as_bytes().to_vec(),
@@ -236,6 +246,7 @@ mod tests {
             nodes: StoredNodes::default(),
             next_seq: 1,
             room: u64::MAX,
+            byte_room: u64::MAX,
         };
         let pack_id = PackId::try_from_bytes([9; 16]).expect("non-zero");
         for n in [1u8, 2] {

@@ -288,6 +288,7 @@ mod tests {
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
             room: u64::MAX,
+            byte_room: u64::MAX,
         };
         let mut packs = DataPacks::new(WriterLimits::DEFAULT);
         let handle = packs.begin_object(&store, &mut out, registered, ObjectClass::Ordinary, 2)?;
@@ -376,6 +377,7 @@ mod tests {
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
             room: u64::MAX,
+            byte_room: u64::MAX,
         };
         let mut packs = DataPacks::new(WriterLimits::DEFAULT);
         let handle = packs
@@ -437,6 +439,7 @@ mod tests {
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
             room: u64::MAX,
+            byte_room: u64::MAX,
         };
         let mut packs = DataPacks::new(limits);
         let handle = packs

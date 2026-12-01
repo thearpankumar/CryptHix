@@ -399,7 +399,10 @@ impl<'a> Writer<'a> {
     /// A root that already lists as many packs as the limit allows has no room for the commit's
     /// own: refused before anything is stored.
     fn refuse_full_table(&self, base: Option<&VaultReader<'_>>) -> Result<(), WriteError> {
-        if base.is_some_and(|reader| reader.roots.pack_table.count >= self.limits.pack_records) {
+        if base.is_some_and(|reader| {
+            reader.roots.pack_table.count >= self.limits.pack_records
+                || reader.table.weight() >= self.limits.pack_table_bytes
+        }) {
             return Err(WriteError::PackTableFull);
         }
         Ok(())
@@ -423,6 +426,10 @@ impl<'a> Writer<'a> {
                     .limits
                     .pack_records
                     .saturating_sub(base.map_or(0, |reader| reader.roots.pack_table.count)),
+                byte_room: self
+                    .limits
+                    .pack_table_bytes
+                    .saturating_sub(base.map_or(0, |reader| reader.table.weight())),
             },
             data: DataPacks::new(self.limits),
             meta: MetaPacks::new(self.limits, self.ring, epoch, verifying, device_id),
@@ -648,6 +655,7 @@ impl<'a> Writer<'a> {
         let new_records: Vec<PackRecord> = std::mem::take(&mut state.out.records);
         // The pack table's own packs are not listed in it: no room to keep.
         state.out.room = u64::MAX;
+        state.out.byte_room = u64::MAX;
         let place = LocatedPlacer::new(
             &ctx.store,
             &mut state.out,

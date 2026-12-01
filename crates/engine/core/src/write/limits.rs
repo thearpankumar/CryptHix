@@ -68,7 +68,7 @@ pub struct WriterLimits {
     /// caller splits the commit; a commit is atomic, so the writer never does).
     pub max_changes: usize,
     /// Packs the pack table may list after a commit: the table is held whole in memory (about
-    /// 270 bytes a record, measured, and twice during a commit), so a commit that would list more stops with
+    /// 270 bytes a record with one shard ID, measured, and twice during a commit), so a commit that would list more stops with
     /// [`PackTableFull`](crate::error::WriteError::PackTableFull) before the pack that would
     /// pass the limit is stored (the packs stored before it stay, named by no root, until garbage
     /// collection; the volume of a commit is known only as its sources are read, so no limit can
@@ -76,6 +76,14 @@ pub struct WriterLimits {
     /// before anything is stored. At most
     /// [`MAX_PACK_RECORDS`](crate::table::MAX_PACK_RECORDS), which is what a reader accepts.
     pub pack_records: u64,
+    /// The bytes the records of the pack table may take after a commit, each counted as encoded
+    /// ([`PackRecord::encoded_len`](crate::table::PackRecord::encoded_len)): the rule a reader
+    /// applies to a table it loads (FS-87), so a commit never writes a table a reader refuses.
+    /// A commit that would pass it stops before the pack that would pass it is stored, and a root
+    /// that already takes this much is refused before anything is stored
+    /// ([`PackTableFull`](crate::error::WriteError::PackTableFull)). At most
+    /// [`MAX_PACK_TABLE_BYTES`](crate::table::MAX_PACK_TABLE_BYTES).
+    pub pack_table_bytes: u64,
 }
 
 impl WriterLimits {
@@ -92,6 +100,7 @@ impl WriterLimits {
         node_cache_bytes: crate::tree::DEFAULT_NODE_CACHE_BYTES,
         max_changes: 131_072,
         pack_records: crate::table::MAX_PACK_RECORDS,
+        pack_table_bytes: crate::table::MAX_PACK_TABLE_BYTES,
     };
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.
@@ -107,6 +116,8 @@ impl WriterLimits {
             && self.max_changes >= 1
             && self.pack_records >= 1
             && self.pack_records <= crate::table::MAX_PACK_RECORDS
+            && self.pack_table_bytes >= 1
+            && self.pack_table_bytes <= crate::table::MAX_PACK_TABLE_BYTES
     }
 }
 

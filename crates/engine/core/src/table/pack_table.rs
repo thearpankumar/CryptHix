@@ -11,12 +11,46 @@ use crate::table::{EpochKeyring, LocatedRef, LocatedSource, PackReader, PackReco
 use crate::tree::{NodePlacer, NodeSource, TreeReader, TreeRoot, TreeWriter};
 
 /// The most packs one root's pack table may list: 2^20. The table is held whole in memory by a
-/// reader and a writer (a pack is found by its ID and the tree is sorted by sequence number), at
-/// a measured few hundred bytes a record, so a root that names more is refused with `Limit`
-/// before any node is read, and a commit that would name more stops with
-/// [`PackTableFull`](crate::error::WriteError::PackTableFull). At the smallest packs (256 KiB)
-/// that is 256 GiB of packs and about 290 MB of table (about 270 bytes a record, held twice during a commit); at the default 4 MiB, 4 TiB.
+/// reader and a writer (a pack is found by its ID and the tree is sorted by sequence number), so
+/// a root that names more is refused with `Limit` before any node is read, and a commit that
+/// would name more stops with [`PackTableFull`](crate::error::WriteError::PackTableFull). The
+/// count alone does not bound the memory, since a record lists `k + m` shard IDs (1 to 255):
+/// [`MAX_PACK_TABLE_BYTES`] bounds the bytes of the records too. A record held in memory takes
+/// about 270 bytes with one shard ID (a measured sum of `size_of` and the heap it owns, the
+/// `by_id` slot included) and 32 more for each further ID, against 209 to 221 bytes as encoded;
+/// at the smallest packs (256 KiB) 2^20 records of one shard are 256 GiB of packs and about
+/// 290 MB of table, held twice during a commit; at the default 4 MiB, 4 TiB.
 pub const MAX_PACK_RECORDS: u64 = 1 << 20;
+
+/// What a pack table may hold, checked before each record or inline copy is kept (FS-87).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PackLimits {
+    /// Records.
+    pub records: u64,
+    /// The bytes of all records, each counted as it is encoded ([`PackRecord::encoded_len`]).
+    pub bytes: u64,
+    /// The bytes of the inline records of the located refs met while reading, one for each
+    /// distinct pack, counted the same way.
+    pub inline_bytes: u64,
+}
+
+impl PackLimits {
+    /// The limits of format 0.
+    pub const FORMAT_0: Self = Self {
+        records: MAX_PACK_RECORDS,
+        bytes: MAX_PACK_TABLE_BYTES,
+        inline_bytes: MAX_PACK_INLINE_BYTES,
+    };
+}
+
+/// The most bytes the records of one pack table may take, each counted as it is encoded (its
+/// deterministic CBOR without unknown keys, FS-87): 2^28, 256 MiB, of which 2^20 records of one
+/// shard (221 bytes at most) use 221 MiB, so the count limit is the one a table of Phase 1 packs
+/// reaches first, and which fits 30,000 records of the widest layout (255 shards, 8,860 bytes).
+pub const MAX_PACK_TABLE_BYTES: u64 = 1 << 28;
+
+/// The most bytes the inline records of a pack table's located refs may take: 2^28.
+pub const MAX_PACK_INLINE_BYTES: u64 = 1 << 28;
 
 /// The records of the pack table, read whole and checked: in `pack_seq` order (the tree's key
 /// order), with every `pack_id` once (FS-58). The table is read whole because a pack is found
@@ -26,6 +60,19 @@ pub const MAX_PACK_RECORDS: u64 = 1 << 20;
 pub struct PackTable {
     records: Vec<PackRecord>,
     by_id: HashMap<PackId, usize>,
+    /// The bytes of the records, each as encoded.
+    weight: u64,
+    /// The bytes of the inline records the located refs carried, when the table was read.
+    inline_weight: u64,
+}
+
+/// `used` plus the encoded length of `record`, if that stays within `limit`; `Limit` if not,
+/// before the record is kept.
+fn charge(used: u64, record: &PackRecord, limit: u64) -> Result<u64, FormatError> {
+    let len = u64::try_from(record.encoded_len()?).map_err(|_| FormatError::Limit)?;
+    used.checked_add(len)
+        .filter(|total| *total <= limit)
+        .ok_or(FormatError::Limit)
 }
 
 impl PackTable {
@@ -44,30 +91,58 @@ impl PackTable {
         keys: &EpochKeyring,
         shards: S,
     ) -> Result<Self, ReadError> {
+        Self::load_within(root, keys, shards, PackLimits::FORMAT_0)
+    }
+
+    /// [`load`](Self::load) under `limits`.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load), and `Limit` if the table passes `limits`.
+    pub fn load_within<S: ShardSource>(
+        root: TreeRoot<LocatedRef>,
+        keys: &EpochKeyring,
+        shards: S,
+        limits: PackLimits,
+    ) -> Result<Self, ReadError> {
         // The root's count is signed and known before any node is read: a table over the limit
         // is refused here, so a hostile root cannot make a reader hold it (T-39).
-        if root.count > MAX_PACK_RECORDS {
+        if root.count > limits.records {
             return Err(FormatError::Limit.into());
         }
         let mut located =
             LocatedSource::new(PackReader::new(keys, shards), MetaKind::PackTable, None);
-        // The inline record of every located ref met on the way, by pack.
+        // The inline record of every located ref met on the way, by pack, each counted by its
+        // encoded length before it is kept.
         let mut inline: HashMap<PackId, PackRecord> = HashMap::new();
+        let mut inline_bytes = 0_u64;
         let source = |reference: &LocatedRef| {
-            let seen = inline
-                .entry(reference.record.pack_id)
-                .or_insert_with(|| reference.record.clone());
-            if *seen != reference.record {
-                return Err(FormatError::Binding.into());
+            if let Some(seen) = inline.get(&reference.record.pack_id) {
+                if *seen != reference.record {
+                    return Err(FormatError::Binding.into());
+                }
+            } else {
+                inline_bytes = charge(inline_bytes, &reference.record, limits.inline_bytes)?;
+                inline.insert(reference.record.pack_id, reference.record.clone());
             }
             located.sealed(reference)
         };
         let mut reader = TreeReader::<PackRecord, LocatedRef, _>::new(root, keys, source)?;
-        let records = reader
-            .iter()
-            .collect::<Result<Vec<PackRecord>, ReadError>>()?;
+        // Each record is counted before it is kept: the count and the bytes, checked arithmetic.
+        let mut records: Vec<PackRecord> = Vec::new();
+        let mut bytes = 0_u64;
+        for record in reader.iter() {
+            let record = record?;
+            if records.len() as u64 >= limits.records {
+                return Err(FormatError::Limit.into());
+            }
+            bytes = charge(bytes, &record, limits.bytes)?;
+            records.push(record);
+        }
         drop(reader);
-        let table = Self::from_records(records)?;
+        let mut table = Self::from_records(records)?;
+        table.weight = bytes;
+        table.inline_weight = inline_bytes;
         for record in inline.values() {
             if table
                 .record(&record.pack_id)
@@ -96,7 +171,15 @@ impl PackTable {
                 return Err(FormatError::Binding);
             }
         }
-        Ok(Self { records, by_id })
+        let weight = records
+            .iter()
+            .try_fold(0_u64, |used, record| charge(used, record, u64::MAX))?;
+        Ok(Self {
+            records,
+            by_id,
+            weight,
+            inline_weight: 0,
+        })
     }
 
     /// Writes the table as a tree whose nodes `place` stores (see [`TreeWriter`]), cut under
@@ -121,6 +204,19 @@ impl PackTable {
     #[must_use]
     pub fn record(&self, pack_id: &PackId) -> Option<&PackRecord> {
         self.by_id.get(pack_id).map(|index| &self.records[*index])
+    }
+
+    /// The bytes of the records, each counted as encoded, as the limit counts them.
+    #[must_use]
+    pub const fn weight(&self) -> u64 {
+        self.weight
+    }
+
+    /// The bytes of the inline records the located refs of the tree carried, one for each
+    /// distinct pack, as the limit counts them.
+    #[must_use]
+    pub const fn inline_weight(&self) -> u64 {
+        self.inline_weight
     }
 
     /// The records in `pack_seq` order.
@@ -235,6 +331,188 @@ mod tests {
             load(records, 100).map(|_| ()),
             Err(ReadError::Format(FormatError::Binding))
         );
+    }
+
+    /// A record of pack `n` in sequence `seq` that lists `ids` shard IDs (k = ids, m = 0).
+    fn wide(n: u8, seq: u64, ids: usize) -> PackRecord {
+        PackRecord {
+            k: u8::try_from(ids).expect("at most 255"),
+            shard_ids: (0..ids)
+                .map(|i| {
+                    crypthix_types::id::ShardId::try_from_bytes(
+                        [u8::try_from(i % 250).expect("small") + 1; 32],
+                    )
+                    .expect("non-zero")
+                })
+                .collect(),
+            ..record(n, seq)
+        }
+    }
+
+    fn weight_of(records: &[PackRecord]) -> u64 {
+        records
+            .iter()
+            .map(|record| u64::try_from(record.encoded_len().expect("encodes")).expect("fits"))
+            .sum()
+    }
+
+    /// Loads `records` as a tree whose nodes are packs of their own, under `limits`; the number
+    /// of shard fetches comes with the result.
+    fn load_within(
+        records: Vec<PackRecord>,
+        limits: PackLimits,
+    ) -> (Result<PackTable, ReadError>, usize, u64) {
+        let (packs, root) = located_tree(records, &pack_table_key(), 211);
+        let nodes = weight_of(
+            &packs
+                .iter()
+                .map(|pack| pack.record.clone())
+                .collect::<Vec<_>>(),
+        );
+        let shards = Shards::new(&packs.iter().collect::<Vec<_>>());
+        let loaded = PackTable::load_within(root, &ring(), shards.source(), limits);
+        (loaded, shards.reads.get(), nodes)
+    }
+
+    const FREE: PackLimits = PackLimits {
+        records: u64::MAX,
+        bytes: u64::MAX,
+        inline_bytes: u64::MAX,
+    };
+
+    /// The bytes of the records are counted as they are encoded, with 255 shard IDs in some of
+    /// them, and the limit is exact: the table at the limit loads, one byte under it does not.
+    #[test]
+    fn the_byte_limit_is_exact_for_records_with_255_shard_ids() {
+        let records = vec![
+            wide(1, 1, 255),
+            record(2, 2),
+            wide(3, 3, 255),
+            wide(4, 4, 24),
+            wide(5, 5, 255),
+        ];
+        let total = weight_of(&records);
+        let (loaded, _, _) = load_within(
+            records.clone(),
+            PackLimits {
+                bytes: total,
+                ..FREE
+            },
+        );
+        let table = loaded.expect("a table at the limit loads");
+        assert_eq!(table.weight(), total);
+        assert_eq!(table.len(), 5);
+        let (refused, _, _) = load_within(
+            records,
+            PackLimits {
+                bytes: total - 1,
+                ..FREE
+            },
+        );
+        assert_eq!(
+            refused.map(|_| ()),
+            Err(ReadError::Format(FormatError::Limit))
+        );
+    }
+
+    /// The count limit stays: a root that names more records than the limit is refused before
+    /// any node is fetched, and one at the limit loads.
+    #[test]
+    fn the_count_limit_is_exact_and_refuses_before_any_node_is_read() {
+        let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n))).collect();
+        let at = PackLimits { records: 6, ..FREE };
+        assert!(load_within(records.clone(), at).0.is_ok());
+        let (refused, reads, _) = load_within(records, PackLimits { records: 5, ..FREE });
+        assert_eq!(
+            refused.map(|_| ()),
+            Err(ReadError::Format(FormatError::Limit))
+        );
+        assert_eq!(reads, 0, "refused from the signed count, before a fetch");
+    }
+
+    /// The inline record of each located ref met is counted too, and the limit on them is exact.
+    #[test]
+    fn the_inline_records_are_counted_and_their_limit_is_exact() {
+        let records: Vec<PackRecord> = (1..=200).map(|n| record(n, u64::from(n))).collect();
+        let (probe, _, nodes) = load_within(records.clone(), FREE);
+        let table = probe.expect("loads");
+        assert!(nodes > 0 && table.inline_weight() == nodes, "{nodes}");
+        let (at, _, _) = load_within(
+            records.clone(),
+            PackLimits {
+                inline_bytes: nodes,
+                ..FREE
+            },
+        );
+        assert!(at.is_ok(), "the clones at the limit load");
+        let (over, _, _) = load_within(
+            records,
+            PackLimits {
+                inline_bytes: nodes - 1,
+                ..FREE
+            },
+        );
+        assert_eq!(over.map(|_| ()), Err(ReadError::Format(FormatError::Limit)));
+    }
+
+    /// A located ref whose inline record alone passes the limit is refused before that clone is
+    /// kept and before its pack is fetched.
+    #[test]
+    fn an_inline_record_past_the_limit_is_refused_before_it_is_kept_or_fetched() {
+        let records: Vec<PackRecord> = (1..=3).map(|n| record(n, u64::from(n))).collect();
+        let (packs, mut root) = located_tree(records, &pack_table_key(), 100);
+        root.reference.record = wide(200, 200, 255);
+        let shards = Shards::new(&packs.iter().collect::<Vec<_>>());
+        let one_id = u64::try_from(record(1, 1).encoded_len().expect("encodes")).expect("fits");
+        let loaded = PackTable::load_within(
+            root,
+            &ring(),
+            shards.source(),
+            PackLimits {
+                inline_bytes: one_id * 40,
+                ..FREE
+            },
+        );
+        assert_eq!(
+            loaded.map(|_| ()),
+            Err(ReadError::Format(FormatError::Limit))
+        );
+        assert_eq!(shards.reads.get(), 0, "no fetch for the refused clone");
+    }
+
+    /// The widest record of `ids` shard IDs (k and m from 24 on, the widest numbers): the
+    /// arithmetic of the figures in FS-87.
+    fn widest(ids: u64) -> u64 {
+        221 + 34 * (ids - 1) + if ids >= 24 { 3 } else { 0 }
+    }
+
+    /// The most nodes a tree of `count` entries has (FS-95 item 5: every level has at most
+    /// `(n - 1) / 16 + 1` nodes for `n` items below), summed over its levels.
+    fn most_nodes(count: u64) -> u64 {
+        let (mut total, mut items) = (0, count);
+        while items > 1 {
+            items = (items - 1) / 16 + 1;
+            total += items;
+        }
+        total + 1
+    }
+
+    /// The limits leave room: the count limit is the one a table of Phase 1 packs (one shard
+    /// each) reaches first; the layouts planned for E9 (k + m of 14, 29 and up to 255) fit tens
+    /// of thousands to hundreds of thousands of packs; and the inline records of any tree a
+    /// writer makes (a located ref per node, one record per pack that holds table nodes, one
+    /// shard each in Phase 1) stay far under their limit.
+    #[test]
+    fn the_limits_leave_room_for_phase_1_tables_and_for_the_layouts_planned_for_e9() {
+        assert!(MAX_PACK_RECORDS * widest(1) <= MAX_PACK_TABLE_BYTES);
+        assert!(MAX_PACK_TABLE_BYTES / widest(14) >= 400_000);
+        assert!(MAX_PACK_TABLE_BYTES / widest(29) >= 200_000);
+        assert!(MAX_PACK_TABLE_BYTES / widest(255) >= 30_000);
+        assert_eq!(widest(255), 8_860);
+        let nodes = most_nodes(MAX_PACK_RECORDS);
+        assert!(nodes <= 70_000, "{nodes}");
+        assert!(nodes * widest(1) <= MAX_PACK_INLINE_BYTES / 16);
+        assert!(nodes * widest(99) <= MAX_PACK_INLINE_BYTES);
     }
 
     #[test]

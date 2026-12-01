@@ -43,6 +43,18 @@ pub struct PackRecord {
 }
 
 impl PackRecord {
+    /// The bytes of the record as a writer writes it (deterministic CBOR, FS-08, without unknown
+    /// keys): what the limit on a pack table's size counts (FS-87).
+    ///
+    /// # Errors
+    ///
+    /// As [`write`](Self::write).
+    pub fn encoded_len(&self) -> Result<usize, FormatError> {
+        let mut encoder = Encoder::new();
+        self.write(&mut encoder)?;
+        Ok(encoder.finish(&Limits::FORMAT_0)?.len())
+    }
+
     /// Writes the map.
     ///
     /// # Errors
@@ -220,6 +232,68 @@ mod tests {
         assert_eq!((parsed.k, parsed.m, parsed.size_class), (1, 0, 18));
         assert_eq!(parsed.pack_kind, PackKind::Meta);
         assert_eq!(parsed.pack_seq, 1);
+    }
+
+    /// The weight of a record is the length of its bytes as written, for any number of shard
+    /// IDs and any widths of its numbers, and the figures of the spec are right: 221 bytes with
+    /// one shard ID in the widest widths and 8,860 for the widest record of 255 IDs, as FS-95 item 1 says.
+    #[test]
+    fn the_encoded_length_is_the_length_of_the_bytes_written() {
+        let bytes = |record: &PackRecord| {
+            let mut encoder = Encoder::new();
+            record.write(&mut encoder).expect("writes");
+            encoder.finish(&Limits::FORMAT_0).expect("one item").len()
+        };
+        let with_ids = |ids: usize, seq: u64, epoch_number: u32| PackRecord {
+            k: u8::try_from(ids).expect("at most 255"),
+            m: 0,
+            shard_ids: (0..ids)
+                .map(|i| {
+                    crypthix_types::id::ShardId::try_from_bytes(
+                        [u8::try_from(i % 250).expect("small") + 1; 32],
+                    )
+                    .expect("non-zero")
+                })
+                .collect(),
+            pack_seq: seq,
+            wrap_epoch: crypthix_types::id::Epoch::try_new(epoch_number).expect("non-zero"),
+            ..record(7, 1)
+        };
+        for (ids, seq, epoch_number) in [
+            (1, 1, 2),
+            (1, 300, 2),
+            (1, u64::MAX, u32::MAX),
+            (2, 70_000, 9),
+            (23, 1, 1),
+            (24, 1, 1),
+            (255, 1, 1),
+            (255, u64::MAX, u32::MAX),
+        ] {
+            let record = with_ids(ids, seq, epoch_number);
+            assert_eq!(
+                record.encoded_len(),
+                Ok(bytes(&record)),
+                "{ids} IDs, sequence {seq}, epoch {epoch_number}"
+            );
+        }
+        // 209 bytes with one shard ID and small numbers, 221 with the widest numbers; every
+        // further ID takes 34 bytes, and from 24 IDs the array head takes one byte more, as `k`
+        // and `m` do from 24 each.
+        assert_eq!(with_ids(1, 1, 2).encoded_len(), Ok(209));
+        assert_eq!(with_ids(1, u64::MAX, u32::MAX).encoded_len(), Ok(221));
+        assert_eq!(with_ids(23, 1, 2).encoded_len(), Ok(209 + 22 * 34));
+        assert_eq!(with_ids(24, 1, 2).encoded_len(), Ok(209 + 23 * 34 + 2));
+        assert_eq!(
+            with_ids(255, u64::MAX, u32::MAX).encoded_len(),
+            Ok(221 + 254 * 34 + 2)
+        );
+        // The widest record of the format (FS-95 item 1): k and m both from 24 on.
+        let widest = PackRecord {
+            k: 128,
+            m: 127,
+            ..with_ids(255, u64::MAX, u32::MAX)
+        };
+        assert_eq!(widest.encoded_len(), Ok(8_860));
     }
 
     #[test]

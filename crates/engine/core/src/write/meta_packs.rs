@@ -438,6 +438,7 @@ mod tests {
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
             room: u64::MAX,
+            byte_room: u64::MAX,
         };
         let mut packs = packs(&ring, 18);
         let first = packs
@@ -468,6 +469,7 @@ mod tests {
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
             room: u64::MAX,
+            byte_room: u64::MAX,
         };
         let mut packs = packs(&ring, 18);
         // 60 blobs: a 61st makes a header of up to 61 entries, 61 × 64 + 64 + 72 = 4,040 bytes,
@@ -510,6 +512,7 @@ mod tests {
                 nodes: crate::write::pack_store::StoredNodes::default(),
                 next_seq: 1,
                 room: u64::MAX,
+                byte_room: u64::MAX,
             };
             let mut packs = packs(&ring, 18);
             let key = ring

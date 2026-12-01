@@ -285,6 +285,7 @@ mod tests {
             nodes: crate::write::pack_store::StoredNodes::default(),
             next_seq: 1,
             room: u64::MAX,
+            byte_room: u64::MAX,
         }
     }
 

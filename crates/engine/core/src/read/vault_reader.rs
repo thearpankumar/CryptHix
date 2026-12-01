@@ -14,7 +14,7 @@ use crate::pack::LocKey;
 use crate::read::{CandidateSet, ObjectRead, TreeRoots};
 use crate::table::{
     BackendShards, BlobRef, Dek, EpochKeyring, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
-    LocationEntry, PackCache, PackReader, PackTable,
+    LocationEntry, PackCache, PackLimits, PackReader, PackTable,
 };
 use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
 use crate::write::record_has_candidate;
@@ -57,13 +57,30 @@ impl<'a> VaultReader<'a> {
         mode: ReadMode,
         cache: Option<&'a PackCache>,
     ) -> Result<Self, ReadError> {
+        Self::open_within(backend, ring, roots, mode, cache, PackLimits::FORMAT_0)
+    }
+
+    /// [`open`](Self::open) with the limits on the pack table of `limits`, which a test makes
+    /// small; a reader of format 0 uses [`PackLimits::FORMAT_0`].
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open), and `Limit` if the table passes `limits`.
+    pub fn open_within(
+        backend: &'a dyn Backend,
+        ring: &'a EpochKeyring,
+        roots: TreeRoots,
+        mode: ReadMode,
+        cache: Option<&'a PackCache>,
+        limits: PackLimits,
+    ) -> Result<Self, ReadError> {
         // The cache is for ordinary reads only; the read-back of FS-88 must see the medium.
         let cache = match mode {
             ReadMode::Cached => cache,
             ReadMode::Uncached => None,
         };
         let shards = BackendShards::new(backend, mode);
-        let table = PackTable::load(roots.pack_table.clone(), ring, shards)?;
+        let table = PackTable::load_within(roots.pack_table.clone(), ring, shards, limits)?;
         Ok(Self {
             backend,
             ring,

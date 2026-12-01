@@ -143,12 +143,13 @@ mod pack_table_limit {
     use crypthix_core::error::{ReadError, WriteError};
     use crypthix_core::read::{TreeRoots, VaultReader};
     use crypthix_core::root::LastAccepted;
-    use crypthix_core::table::MAX_PACK_RECORDS;
+    use crypthix_core::table::{MAX_PACK_RECORDS, PackLimits};
     use crypthix_core::tree::TreeRoot;
     use crypthix_core::write::{Base, WriterLimits};
     use crypthix_testkit::MemoryBackend;
     use crypthix_types::backend::ReadMode;
     use crypthix_types::format_error::FormatError;
+    use crypthix_types::store_key::StoreKey;
 
     use crate::vault::{TestVault, committed, put_owned};
 
@@ -234,6 +235,120 @@ mod pack_table_limit {
         // A root that already lists the limit: the next commit is refused before it stores a byte.
         let before = backend.files();
         let full = with(listed).commit_to(&backend, Base::After(&first), put("b"));
+        assert!(
+            matches!(full, Err(WriteError::PackTableFull)),
+            "{:?}",
+            full.map(|_| ())
+        );
+        assert_eq!(backend.files(), before, "a refused commit stored nothing");
+    }
+
+    /// The rule of a reader and the rule of a writer are one: a table of exactly the limit is
+    /// written and read, a table one byte over is neither, and a writer never puts a root that a
+    /// reader with the same limit refuses.
+    #[test]
+    fn a_writer_and_a_reader_agree_on_the_byte_limit_at_the_limit_and_one_byte_past_it() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let first = vault.open_root(&file, &LastAccepted::Nothing);
+        let listed = vault.pack_records(&backend, &first).len() as u64;
+        let reader = |roots: TreeRoots, bytes: u64| {
+            VaultReader::open_within(
+                &backend,
+                &vault.ring,
+                roots,
+                ReadMode::Uncached,
+                None,
+                PackLimits {
+                    bytes,
+                    ..PackLimits::FORMAT_0
+                },
+            )
+        };
+        let weight = reader(TreeRoots::from(&first), u64::MAX)
+            .expect("opens")
+            .pack_table()
+            .weight();
+        assert!(weight >= listed * 200, "{weight} for {listed} records");
+        assert!(
+            reader(TreeRoots::from(&first), weight).is_ok(),
+            "at the limit"
+        );
+        assert_eq!(
+            reader(TreeRoots::from(&first), weight - 1).map(|_| ()),
+            Err(ReadError::Format(FormatError::Limit)),
+            "one byte past it"
+        );
+        // The writer: the same commit with the limit at the weight passes, one byte less stops,
+        // and a commit that stops stored no root.
+        let with = |bytes: u64| TestVault {
+            limits: WriterLimits {
+                pack_table_bytes: bytes,
+                ..WriterLimits::DEFAULT
+            },
+            ..TestVault::new()
+        };
+        assert!(
+            with(weight)
+                .commit_to(&MemoryBackend::new(), Base::Empty, put("a"))
+                .is_ok()
+        );
+        let tight = MemoryBackend::new();
+        let stopped = with(weight - 1).commit_to(&tight, Base::Empty, put("a"));
+        assert!(
+            matches!(stopped, Err(WriteError::PackTableFull)),
+            "{:?}",
+            stopped.map(|_| ())
+        );
+        assert!(
+            !tight
+                .files()
+                .keys()
+                .any(|key| matches!(key, StoreKey::Root(_))),
+            "no root was put"
+        );
+        // It stops before it stores the pack that would pass the limit.
+        assert_eq!(
+            crate::vault::shard_count(&tight) as u64,
+            listed - 1,
+            "a pack past the limit was stored"
+        );
+    }
+
+    #[test]
+    fn a_root_whose_table_already_takes_the_byte_limit_is_refused_before_anything_is_stored() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let first = vault.open_root(&file, &LastAccepted::Nothing);
+        let weight = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&first),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens")
+        .pack_table()
+        .weight();
+        let before = backend.files();
+        let writer = TestVault {
+            limits: WriterLimits {
+                pack_table_bytes: weight,
+                ..WriterLimits::DEFAULT
+            },
+            ..TestVault::new()
+        };
+        let full = writer.commit_to(&backend, Base::After(&first), put("b"));
         assert!(
             matches!(full, Err(WriteError::PackTableFull)),
             "{:?}",
