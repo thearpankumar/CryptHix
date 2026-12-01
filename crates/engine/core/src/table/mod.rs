@@ -46,5 +46,5 @@ pub use pack_cache::{
 };
 pub use pack_reader::PackReader;
 pub use pack_record::PackRecord;
-pub use pack_table::PackTable;
+pub use pack_table::{MAX_PACK_RECORDS, PackTable};
 pub use shard_source::ShardSource;

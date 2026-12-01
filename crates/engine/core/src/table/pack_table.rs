@@ -10,6 +10,14 @@ use crate::error::{ReadError, WriteError};
 use crate::table::{EpochKeyring, LocatedRef, LocatedSource, PackReader, PackRecord, ShardSource};
 use crate::tree::{NodePlacer, NodeSource, TreeReader, TreeRoot, TreeWriter};
 
+/// The most packs one root's pack table may list: 2^20. The table is held whole in memory by a
+/// reader and a writer (a pack is found by its ID and the tree is sorted by sequence number), at
+/// a measured few hundred bytes a record, so a root that names more is refused with `Limit`
+/// before any node is read, and a commit that would name more stops with
+/// [`PackTableFull`](crate::error::WriteError::PackTableFull). At the smallest packs (256 KiB)
+/// that is 256 GiB of packs and about 400 MB of table; at the default 4 MiB, 4 TiB.
+pub const MAX_PACK_RECORDS: u64 = 1 << 20;
+
 /// The records of the pack table, read whole and checked: in `pack_seq` order (the tree's key
 /// order), with every `pack_id` once (FS-58). The table is read whole because a pack is found
 /// by ID, which is not its sort key; its size is the number of packs, each of a size class of at
@@ -36,6 +44,11 @@ impl PackTable {
         keys: &EpochKeyring,
         shards: S,
     ) -> Result<Self, ReadError> {
+        // The root's count is signed and known before any node is read: a table over the limit
+        // is refused here, so a hostile root cannot make a reader hold it (T-39).
+        if root.count > MAX_PACK_RECORDS {
+            return Err(FormatError::Limit.into());
+        }
         let mut located =
             LocatedSource::new(PackReader::new(keys, shards), MetaKind::PackTable, None);
         // The inline record of every located ref met on the way, by pack.

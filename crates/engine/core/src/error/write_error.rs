@@ -75,6 +75,15 @@ pub enum WriteError {
     /// again). Nothing was written; the candidate is the marker's to remove, or the file is put
     /// again instead of renamed.
     Candidate,
+    /// The commit has more changes than [`WriterLimits::max_changes`](crate::write::WriterLimits):
+    /// what it holds in memory grows with its changes, so it is refused before anything is
+    /// stored. Split it into commits, each of at most that many changes (a commit is atomic, so
+    /// the writer never splits one itself).
+    TooManyChanges,
+    /// The pack table would list more packs than a reader accepts
+    /// ([`MAX_PACK_RECORDS`](crate::table::MAX_PACK_RECORDS)): the vault holds as many packs as
+    /// one root can name. Splitting the commit does not help; the vault needs compaction.
+    PackTableFull,
 }
 
 impl fmt::Display for WriteError {
@@ -92,6 +101,10 @@ impl fmt::Display for WriteError {
             WriteError::Input(_) => "the source of the file could not be read",
             WriteError::PackTable(_) => "the pack records to add break a rule of the pack table",
             WriteError::Candidate => "a blob to keep lies in a pack the root lists as a candidate",
+            WriteError::TooManyChanges => "the commit has more changes than the limit: split it",
+            WriteError::PackTableFull => {
+                "the pack table would hold more packs than a reader accepts"
+            }
         })
     }
 }
@@ -109,7 +122,9 @@ impl Error for WriteError {
             WriteError::Sequence
             | WriteError::ReadBack
             | WriteError::Input(_)
-            | WriteError::Candidate => None,
+            | WriteError::Candidate
+            | WriteError::TooManyChanges
+            | WriteError::PackTableFull => None,
         }
     }
 }

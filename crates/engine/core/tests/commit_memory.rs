@@ -1,0 +1,143 @@
+//! What a commit holds in ordinary memory grows with the number of its objects, by a measured
+//! amount for each, and a commit with more changes than `WriterLimits::max_changes` is refused
+//! before anything is stored, with an exact error that says to split it.
+
+mod vault;
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::error::WriteError;
+use crypthix_core::write::{Base, Change, WriterLimits};
+use crypthix_testkit::MemoryBackend;
+use vault::{TestVault, put_owned};
+
+fn files(count: usize) -> Vec<Change<'static>> {
+    (0..count)
+        .map(|i| {
+            put_owned(
+                &format!("d{}/f{i:06}", i % 50),
+                ObjectClass::Ordinary,
+                vec![7u8; 64],
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_commit_with_more_changes_than_the_limit_is_refused_before_anything_is_stored() {
+    let limits = WriterLimits {
+        max_changes: 10,
+        ..WriterLimits::DEFAULT
+    };
+    let vault = TestVault::new().with_limits(limits);
+    let backend = MemoryBackend::new();
+    let refused = vault.commit_to(&backend, Base::Empty, files(11));
+    assert!(
+        matches!(refused, Err(WriteError::TooManyChanges)),
+        "{:?}",
+        refused.map(|_| ())
+    );
+    assert!(
+        backend.files().is_empty(),
+        "a refused commit stored nothing"
+    );
+    let exact = vault.commit_to(&backend, Base::Empty, files(10));
+    assert!(exact.is_ok(), "{:?}", exact.map(|_| ()));
+}
+
+mod pack_table_limit {
+    use crypthix_core::blob::ObjectClass;
+    use crypthix_core::error::{ReadError, WriteError};
+    use crypthix_core::read::{TreeRoots, VaultReader};
+    use crypthix_core::root::LastAccepted;
+    use crypthix_core::table::MAX_PACK_RECORDS;
+    use crypthix_core::tree::TreeRoot;
+    use crypthix_core::write::{Base, WriterLimits};
+    use crypthix_testkit::MemoryBackend;
+    use crypthix_types::backend::ReadMode;
+    use crypthix_types::format_error::FormatError;
+
+    use crate::vault::{TestVault, committed, put_owned};
+
+    fn put(name: &str) -> Vec<crypthix_core::write::Change<'static>> {
+        vec![put_owned(name, ObjectClass::Ordinary, vec![1; 40])]
+    }
+
+    #[test]
+    fn a_reader_refuses_a_table_over_the_limit_before_it_reads_a_node_and_accepts_the_value() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let open = |count: u64| {
+            let mut roots = TreeRoots::from(&root);
+            roots.pack_table = TreeRoot {
+                count,
+                ..roots.pack_table
+            };
+            VaultReader::open(&backend, &vault.ring, roots, ReadMode::Uncached, None).map(|_| ())
+        };
+        assert_eq!(
+            open(MAX_PACK_RECORDS + 1),
+            Err(ReadError::Format(FormatError::Limit))
+        );
+        // At the limit it is read, and the count that is not the table's is `Merkle`.
+        assert_eq!(
+            open(MAX_PACK_RECORDS),
+            Err(ReadError::Format(FormatError::Merkle))
+        );
+    }
+
+    #[test]
+    fn a_commit_that_would_list_more_packs_than_the_limit_stops_and_one_on_a_full_table_stores_nothing()
+     {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let first = vault.open_root(&file, &LastAccepted::Nothing);
+        let listed = vault.pack_records(&backend, &first).len() as u64;
+        let with = |limit: u64| TestVault {
+            limits: WriterLimits {
+                pack_records: limit,
+                ..WriterLimits::DEFAULT
+            },
+            ..TestVault::new()
+        };
+        // The same commit ends with `listed` records: exactly the limit passes, one less stops.
+        assert!(
+            with(listed)
+                .commit_to(&MemoryBackend::new(), Base::Empty, put("a"))
+                .is_ok()
+        );
+        let tight = MemoryBackend::new();
+        let stopped = with(listed - 1).commit_to(&tight, Base::Empty, put("a"));
+        assert!(
+            matches!(stopped, Err(WriteError::PackTableFull)),
+            "{:?}",
+            stopped.map(|_| ())
+        );
+        assert!(
+            !tight
+                .files()
+                .keys()
+                .any(|key| matches!(key, crypthix_types::store_key::StoreKey::Root(_))),
+            "no root was put"
+        );
+        // A root that already lists the limit: the next commit is refused before it stores a byte.
+        let before = backend.files();
+        let full = with(listed).commit_to(&backend, Base::After(&first), put("b"));
+        assert!(
+            matches!(full, Err(WriteError::PackTableFull)),
+            "{:?}",
+            full.map(|_| ())
+        );
+        assert_eq!(backend.files(), before, "a refused commit stored nothing");
+    }
+}

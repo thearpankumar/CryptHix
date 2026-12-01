@@ -273,6 +273,7 @@ impl<'a> Writer<'a> {
         if candidates.is_some_and(|list| list.len() as u64 > self.limits.candidate_entries) {
             return Err(FormatError::Limit.into());
         }
+        let changes = self.bounded(changes)?;
         let epoch = params.inputs.active_epoch.epoch();
         let verifying = params.signer.verifying_key();
         let own = ManifestSigner::from_verified(&verifying, params.device_id);
@@ -305,6 +306,7 @@ impl<'a> Writer<'a> {
             ),
             Base::Empty => None,
         };
+        self.refuse_full_table(base_reader.as_ref())?;
         let next_seq = next_pack_seq(base_reader.as_ref());
         let mut state = self.new_state(next_seq, epoch, verifying, params.device_id)?;
         let gate = self.gate(base, base_reader.as_ref(), params, candidates.is_some())?;
@@ -365,6 +367,11 @@ impl<'a> Writer<'a> {
             &new_records,
             epoch,
         );
+        // A table that a reader would refuse is never put in a root (the packs stored stay
+        // unreferenced, as after any failed commit).
+        if roots.pack_table.count > self.limits.pack_records {
+            return Err(WriteError::PackTableFull);
+        }
         // The final check reads the medium: no pack or node kept earlier in this commit answers it.
         if let Some(base) = base_reader.as_ref() {
             base.start_final_check();
@@ -372,6 +379,30 @@ impl<'a> Writer<'a> {
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params, candidate_root)
+    }
+
+    /// The commit's changes, at most `max_changes`: what a commit holds grows with them, so the
+    /// number is bounded before anything is stored (one more than the limit is enough to know,
+    /// however long the iterator is).
+    fn bounded<'c>(
+        &self,
+        changes: impl IntoIterator<Item = Change<'c>>,
+    ) -> Result<Vec<Change<'c>>, WriteError> {
+        let limit = self.limits.max_changes;
+        let changes: Vec<Change<'c>> = changes.into_iter().take(limit.saturating_add(1)).collect();
+        if changes.len() > limit {
+            return Err(WriteError::TooManyChanges);
+        }
+        Ok(changes)
+    }
+
+    /// A root that already lists as many packs as the limit allows has no room for the commit's
+    /// own: refused before anything is stored.
+    fn refuse_full_table(&self, base: Option<&VaultReader<'_>>) -> Result<(), WriteError> {
+        if base.is_some_and(|reader| reader.roots.pack_table.count >= self.limits.pack_records) {
+            return Err(WriteError::PackTableFull);
+        }
+        Ok(())
     }
 
     /// What a commit builds up as objects are written: nothing yet.

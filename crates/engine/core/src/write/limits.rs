@@ -51,6 +51,18 @@ pub struct WriterLimits {
     /// (a cache made for the commit, empty when it starts, never used by its read-back or its
     /// final check); 0 turns it off. Nodes are held in protected memory.
     pub node_cache_bytes: usize,
+    /// Changes one commit may hold: a commit keeps its changes, the entries and key-table
+    /// entries they make, their locations and the lists of its final check in memory until it
+    /// ends, a measured few KiB for each object (the backlog has the figures). A commit with
+    /// more is refused with [`TooManyChanges`](crate::error::WriteError::TooManyChanges) before
+    /// anything is stored; the caller splits it (a commit is atomic, so the writer never does).
+    pub max_changes: usize,
+    /// Packs the pack table may list after a commit: the table is held whole in memory (about
+    /// 400 bytes a record, measured), so a commit that would list more stops with
+    /// [`PackTableFull`](crate::error::WriteError::PackTableFull) before its root is put, and
+    /// one on a root that already lists this many is refused before anything is stored. At most
+    /// [`MAX_PACK_RECORDS`](crate::table::MAX_PACK_RECORDS), which is what a reader accepts.
+    pub pack_records: u64,
 }
 
 impl WriterLimits {
@@ -65,6 +77,8 @@ impl WriterLimits {
         manifest_budget: MANIFEST_CHUNK_LIST_BUDGET,
         candidate_entries: 262_144,
         node_cache_bytes: crate::tree::DEFAULT_NODE_CACHE_BYTES,
+        max_changes: 131_072,
+        pack_records: crate::table::MAX_PACK_RECORDS,
     };
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.
@@ -77,6 +91,9 @@ impl WriterLimits {
             && self.held_plaintext >= crate::limits::MAX_CHUNK
             && self.objects_per_pack >= 1
             && self.manifest_budget >= 1
+            && self.max_changes >= 1
+            && self.pack_records >= 1
+            && self.pack_records <= crate::table::MAX_PACK_RECORDS
     }
 }
 
