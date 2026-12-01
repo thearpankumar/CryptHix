@@ -24,8 +24,8 @@ pub(crate) struct Outputs {
     /// check reads.
     pub(crate) nodes: StoredNodes,
     pub(crate) next_seq: u64,
-    /// How many more packs the commit's pack table has room to list: a pack that would pass it
-    /// is refused before it is stored (`PackTableFull`).
+    /// How many more packs the commit's pack table has room to list, used up by each pack stored:
+    /// a pack that would pass it is refused before it is stored (`PackTableFull`).
     pub(crate) room: u64,
     /// How many more bytes of records the pack table has room for, each counted as encoded: a
     /// pack whose record would pass it is refused before it is stored (`PackTableFull`), so the
@@ -128,7 +128,7 @@ impl PackStore<'_> {
         pack_id: Option<PackId>,
         mut verify: impl FnMut(usize, u64, &[u8]) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
-        if out.records.len() as u64 >= out.room {
+        if out.room == 0 {
             return Err(WriteError::PackTableFull);
         }
         let pack_key = KdfKey::random()?;
@@ -167,6 +167,7 @@ impl PackStore<'_> {
         self.read_back(&record, pack.entries(), blobs, &mut verify)?;
         out.next_seq += 1;
         out.byte_room -= weight;
+        out.room -= 1;
         for (loc_key, _) in blobs {
             out.locations.insert(
                 loc_key.as_bytes().to_vec(),
