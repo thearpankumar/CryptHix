@@ -171,6 +171,50 @@ fn a_folder_has_below_it_what_the_changes_leave_and_not_what_they_removed() {
     );
 }
 
+/// A file put at a path that an earlier change of the same commit put an entry below is refused
+/// as the change is applied, before its source is read (FS-96 rule 6), not by the check at the
+/// end of the commit.
+#[test]
+fn an_entry_put_below_a_path_in_the_same_commit_refuses_a_file_put_there_before_its_source_is_read()
+{
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counting(Arc<AtomicUsize>);
+    impl Read for Counting {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+    }
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let result = vault.commit_to(
+        &backend,
+        Base::Empty,
+        vec![
+            put_owned("d/x", ObjectClass::Ordinary, vec![1; 40]),
+            Change::PutFile {
+                path: vault::path("d"),
+                class: ObjectClass::Ordinary,
+                source: Box::new(Counting(Arc::clone(&reads))),
+            },
+        ],
+    );
+    assert!(
+        matches!(
+            result,
+            Err(WriteError::Format(
+                crypthix_types::format_error::FormatError::Path
+            ))
+        ),
+        "{:?}",
+        result.map(|_| ())
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "the source was read");
+}
+
 /// The folders a commit makes for the paths it is given are index changes it holds too: they
 /// count with the changes given, at exactly the limit, and a refusal stores nothing.
 #[test]
