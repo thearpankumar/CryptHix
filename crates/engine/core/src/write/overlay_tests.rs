@@ -1,7 +1,7 @@
 //! The overlay against a plain map: whatever order and overlap of changes of folders, its
 //! answers (a lookup, a listing, whether anything lies below a path, the changes between the
 //! base and the result) are those of the changes applied one after the other, and a stream starts
-//! again from its first entry (F-053, F-058). Entries are links and folders: the overlay moves
+//! again from its first entry. Entries are links and folders: the overlay moves
 //! entries and does not look at what they hold.
 
 use crypthix_testkit::MemoryBackend;
@@ -395,6 +395,27 @@ fn a_rename_of_a_path_put_over_a_removed_folder_moves_only_what_was_put() {
     ]);
 }
 
+/// A folder moved into another that is then moved takes the holes cut out of it along: what was
+/// removed from it after the first move stays removed after the second.
+#[test]
+fn a_folder_moved_into_another_that_is_moved_keeps_what_was_removed_from_it() {
+    run(&[
+        vec![
+            rename("b", "a/n0"),
+            Op::RemoveTree("a/n0/s".to_string()),
+            Op::Remove("a/n0/f1".to_string()),
+            rename("a", "c"),
+        ],
+        vec![
+            rename("b", "a-/n0"),
+            Op::Remove("a-/n0/f2".to_string()),
+            rename("a-", "a0/m"),
+            rename("a0", "d"),
+            Op::Link("d/m/n0/f2".to_string(), b"again".to_vec()),
+        ],
+    ]);
+}
+
 #[test]
 fn a_removed_entry_is_not_held_for_a_path_the_base_never_had() {
     run(&[vec![
@@ -409,7 +430,7 @@ fn a_removed_entry_is_not_held_for_a_path_the_base_never_had() {
 }
 
 /// The three placed checks that `run` cannot see: what the overlay holds after removals of
-/// paths the base never had or the commit made itself (nothing: F-058), what `put_below` says
+/// paths the base never had or the commit made itself (nothing), what `put_below` says
 /// of explicit and moved entries, and that a removed folder is skipped by one seek and not by
 /// walking its entries.
 #[test]
@@ -555,7 +576,7 @@ fn a_feed_looks_a_changed_path_up_in_the_base_once_however_often_it_is_read() {
 
 /// A removal or a rename of a folder holds a few segments and holes and no entry, whatever the
 /// folder holds, and the same folder renamed over and over holds the same: where a removal was
-/// kept for every path of the folder and every rename grew it (F-053, F-058).
+/// kept for every path of the folder and every rename grew it.
 #[test]
 fn a_change_of_a_folder_holds_a_few_segments_and_holes_and_no_entries() {
     NodeLimits::writing_with(SMALL, || {

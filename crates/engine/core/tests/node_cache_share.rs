@@ -305,7 +305,7 @@ fn many_threads_with_caches_never_pass_the_share_and_give_it_all_back() {
 
 /// A working buffer that fits the buffers' share alone but not beside full caches (more than
 /// the `WORKING_RESERVE` the caches leave: Argon2id's blocks are such a buffer) is locked: the
-/// caches give back what no reader holds (F-057). Caches that readers hold keep their nodes.
+/// caches give back what no reader holds. Caches that readers hold keep their nodes.
 #[test]
 fn a_working_buffer_larger_than_the_reserve_is_locked_beside_full_caches() {
     in_child(

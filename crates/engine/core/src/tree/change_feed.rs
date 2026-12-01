@@ -1,5 +1,5 @@
 //! The changes an edit, a rebuild and the final check are given: a restartable stream in key
-//! order, never a list the size of the folder a commit changes (F-053).
+//! order, never a list the size of the folder a commit changes.
 //!
 //! A feed answers two questions. `stream` gives the changes in ascending key order each time it
 //! is called, the same entries every time, so an edit that gives up and a rebuild that follows

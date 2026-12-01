@@ -1,5 +1,5 @@
 //! A working buffer is never given a lower level because caches hold locked memory it could
-//! have (T-31, F-057): caches give back what no reader holds when a working charge is refused.
+//! have (T-31): caches give back what no reader holds when a working charge is refused.
 //! Processes of their own, whose `RLIMIT_MEMLOCK` is set for the child only (this machine's is
 //! 8 MiB, which cannot lock a real Argon2id derivation of 256 MiB: the sizes here are the same
 //! arithmetic at the smallest size that shows it, and the unit tests of `lock_budget` run it at

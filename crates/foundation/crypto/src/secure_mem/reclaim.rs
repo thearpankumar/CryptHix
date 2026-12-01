@@ -1,4 +1,4 @@
-//! Caches give back locked memory when a working buffer is refused (F-057).
+//! Caches give back locked memory when a working buffer is refused.
 //!
 //! Caches (the node caches of `crypthix-core`) lock memory within their own share of the
 //! buffers' part of `RLIMIT_MEMLOCK` (`Budget::Cache`), which leaves

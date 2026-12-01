@@ -243,6 +243,37 @@ mod tests {
         }));
     }
 
+    /// The directories a path was found to have are not taken for the next path's: a path after
+    /// one with another parent at the same depth has that parent checked too.
+    #[test]
+    fn the_parents_of_each_path_are_checked_and_not_those_of_the_path_before() {
+        let old = [dir("a"), file("z", 1)];
+        assert!(apply(&old, |c| c.put(file("a/x", 2))).is_ok());
+        // `b` does not exist, `z` is a file: each is refused after a path with a good parent.
+        refused(apply(&old, |c| {
+            c.put(file("a/x", 2));
+            c.put(file("b/y", 3));
+        }));
+        refused(apply(&old, |c| {
+            c.put(file("a/x", 2));
+            c.put(file("z/y", 3));
+        }));
+        // Two parents of one path at depths 0 and 1, the second missing, after a path that has
+        // the first.
+        refused(apply(&old, |c| {
+            c.put(file("a/x", 2));
+            c.put(file("a/m/n", 3));
+        }));
+        assert!(
+            apply(&old, |c| {
+                c.put(dir("b"));
+                c.put(file("a/x", 2));
+                c.put(file("b/y", 3));
+            })
+            .is_ok()
+        );
+    }
+
     #[test]
     fn a_directory_is_removed_only_with_everything_below_it() {
         let old = [

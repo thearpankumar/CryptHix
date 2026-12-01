@@ -1,5 +1,5 @@
 //! The index as the changes of a commit so far leave it, in memory that does not grow with the
-//! entries a removal or a rename of a folder covers (F-053, F-058).
+//! entries a removal or a rename of a folder covers.
 //!
 //! The overlay is the base index seen through a short list of *segments* and a map of *explicit*
 //! entries. A segment says that every base entry whose path is `src` or lies below it shows at
@@ -796,7 +796,7 @@ impl Overlay {
         let window = &mut *self.window.borrow_mut();
         for segment in &mut self.segments {
             // A hole only where the base has an entry to take out, so a removal of a path the
-            // base never had holds nothing (F-058).
+            // base never had holds nothing.
             if segment.shows(path) {
                 let source = segment.src_of(path);
                 let there = window

@@ -1,7 +1,7 @@
 //! The final check against a commit whose edit of the index goes wrong while it applies a
 //! removal or a rename of a folder (the seam of `tree::fault`): one seeded fault at a time, in
-//! each kind of change, must stop the commit before the root is put, by the check alone (FS-88,
-//! F-053). The changes of a folder are read as a stream of changes, so a fault here is a change
+//! each kind of change, must stop the commit before the root is put, by the check alone
+//! (FS-88). The changes of a folder are read as a stream of changes, so a fault here is a change
 //! lost, replaced or added in the stream, an old root returned, a node stored that no link
 //! reaches, or an old entry altered, swapped or invented in a new leaf.
 
@@ -296,5 +296,28 @@ fn a_rename_that_makes_a_path_too_long_is_refused_and_one_that_fits_is_not() {
             result.map(|_| ())
         );
         assert_eq!(roots_stored(&backend3), before, "a root was put");
+        // Refused as the change is applied, so nothing was stored for a put before it either:
+        // a refusal found later, when the result is read, would come after the data pack of the
+        // put was written.
+        let shards = crate::test_vault::shard_count(&backend);
+        let backend4 = backend.clone();
+        let result = vault.commit_to(
+            &backend4,
+            Base::After(&base),
+            vec![
+                put_owned("fresh", ObjectClass::Ordinary, vec![5; 3000]),
+                rename(format!("{fits}n")),
+            ],
+        );
+        assert!(
+            matches!(result, Err(WriteError::Format(FormatError::Path))),
+            "{:?}",
+            result.map(|_| ())
+        );
+        assert_eq!(
+            crate::test_vault::shard_count(&backend4),
+            shards,
+            "a shard was stored for a change that was refused"
+        );
     });
 }

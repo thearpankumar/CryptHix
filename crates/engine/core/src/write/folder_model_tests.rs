@@ -475,6 +475,20 @@ mod scripts {
     }
 
     #[test]
+    fn a_folder_moved_into_another_that_is_moved_keeps_what_was_removed_from_it() {
+        let refused = rounds(&[
+            vec![
+                rename("b", "a/n0"),
+                Op::RemoveTree(p("a/n0/s")),
+                Op::Remove(p("a/n0/f1")),
+                rename("a", "c"),
+            ],
+            vec![rename("c", "a"), put("a/n0/f1", 7), rename("a/n0", "q")],
+        ]);
+        assert_eq!(refused, 0);
+    }
+
+    #[test]
     fn a_path_put_twice_continues_the_committed_version_once() {
         let refused = rounds(&[
             vec![put("a/f0", 1), put("a/f0", 2), put("new", 3), put("new", 4)],
