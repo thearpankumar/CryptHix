@@ -358,3 +358,96 @@ fn a_cache_that_cannot_get_protected_memory_never_fails_a_read() {
         assert!(!cache.is_empty());
     }
 }
+
+#[test]
+fn a_node_kept_for_one_epoch_is_not_answered_for_another() {
+    use crate::table::test_support::epoch;
+    let (store, root) = world();
+    // A keyring that holds epochs 2 and 3: the same blob named under epoch 3 is not the node that
+    // epoch 2 opened.
+    let mut both = ring();
+    both.insert(EpochKeys::derive(&kek(5), vault(), epoch(3)).expect("derives"))
+        .expect("inserts");
+    let cache = NodeCache::default();
+    let mut reader = Reader::new(root.clone(), &both, store.source())
+        .expect("opens")
+        .with_nodes(Some(&cache));
+    reader.get(&key_bytes(30)).expect("fills");
+    let mut other = root;
+    other.reference.epoch = Some(epoch(3));
+    let mut elsewhere = Reader::new(other, &both, store.source())
+        .expect("opens")
+        .with_nodes(Some(&cache));
+    assert_eq!(
+        elsewhere.get(&key_bytes(30)),
+        Err(ReadError::Format(FormatError::Decrypt))
+    );
+}
+
+#[test]
+fn the_least_recently_used_node_leaves_first_and_a_hit_renews_a_node() {
+    use crate::tree::test_support::leaf_cbor;
+    let plain = leaf_cbor(&[1, 2, 3]);
+    let weight = NodeCache::weight(plain.len(), 3, None);
+    let cache = NodeCache::new(2 * weight);
+    let key = |n: u8| NodeKey {
+        vault: vault(),
+        kind: 0x04,
+        blob_id: BlobId::try_from_bytes([n; 32]).expect("non-zero"),
+        blob_hash: [n; 32],
+        epoch: epoch(2),
+    };
+    cache.insert(key(1), &plain, 0, 3, None);
+    cache.insert(key(2), &plain, 0, 3, None);
+    assert_eq!(cache.len(), 2);
+    // Node 1 is the older; a hit renews it, so room for node 3 is made by dropping node 2.
+    assert!(cache.lookup(&key(1)).is_some());
+    cache.insert(key(3), &plain, 0, 3, None);
+    assert!(
+        cache.lookup(&key(2)).is_none(),
+        "the least recently used node stayed"
+    );
+    assert!(cache.lookup(&key(1)).is_some());
+    assert!(cache.lookup(&key(3)).is_some());
+    assert_eq!(cache.stats().evictions, 1);
+    assert!(cache.bytes() <= cache.limit());
+}
+
+#[test]
+fn a_check_that_fails_on_the_place_keeps_nothing() {
+    let (store, root) = world();
+    let ring = ring();
+    let cache = NodeCache::default();
+    let mut reader = Reader::new(root.clone(), &ring, store.source())
+        .expect("opens")
+        .with_nodes(Some(&cache));
+    // The root read under a count that is not its own: it fails after the seal opened.
+    let wrong = reader.load(&root.reference, root.level, None, None, root.count + 1);
+    assert_eq!(
+        wrong.map(|_| ()),
+        Err(ReadError::Format(FormatError::Merkle))
+    );
+    assert!(cache.is_empty(), "a node that failed a check was kept");
+}
+
+#[test]
+fn a_lookup_in_a_kept_node_checks_the_level_the_parent_gives() {
+    let (store, root) = world();
+    let ring = ring();
+    let cache = NodeCache::default();
+    let mut reader = Reader::new(root.clone(), &ring, store.source())
+        .expect("opens")
+        .with_nodes(Some(&cache));
+    reader.get(&key_bytes(30)).expect("fills");
+    // A root that claims one level more than the root node has: a lookup through the kept node
+    // must refuse it as a read does (`Merkle`), not search a node of another level.
+    let mut taller = root;
+    taller.level += 1;
+    let mut liar = Reader::new(taller, &ring, store.source())
+        .expect("opens")
+        .with_nodes(Some(&cache));
+    assert_eq!(
+        liar.get(&key_bytes(30)),
+        Err(ReadError::Format(FormatError::Merkle))
+    );
+}

@@ -552,3 +552,39 @@ fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
         "{shown:?}"
     );
 }
+
+/// The cache of verified nodes of a commit (its lookups and its final check, each with a cache
+/// that starts empty) cuts the node opens of a commit: each new file is read whole by the final
+/// check through the trees, and without the cache every read opens the same nodes again.
+#[test]
+fn the_node_caches_of_a_commit_cut_its_node_opens() {
+    use crate::tree::{DEFAULT_NODE_CACHE_BYTES, node_opens};
+    let opens = |bytes: usize| {
+        NodeLimits::writing_with(SMALL, || {
+            let mut vault = TestVault::new();
+            vault.limits.node_cache_bytes = bytes;
+            let backend = MemoryBackend::new();
+            let changes: Vec<Change<'static>> = (0..120usize)
+                .map(|i| {
+                    put_owned(
+                        &format!("d{}/f{i:04}", i % 5),
+                        ObjectClass::Ordinary,
+                        vec![7; 16],
+                    )
+                })
+                .collect();
+            let before = node_opens();
+            committed(
+                vault
+                    .commit_to(&backend, Base::Empty, changes)
+                    .expect("commits"),
+            );
+            node_opens() - before
+        })
+    };
+    let (with, without) = (opens(DEFAULT_NODE_CACHE_BYTES), opens(0));
+    assert!(
+        with * 2 <= without,
+        "{with} node opens with the caches, {without} without"
+    );
+}

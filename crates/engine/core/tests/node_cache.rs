@@ -265,3 +265,111 @@ fn a_lie_that_comes_after_the_commits_own_reads_is_found_by_its_final_check() {
         "the final check missed a lie in the base trees"
     );
 }
+
+#[test]
+fn a_located_reference_that_names_another_place_is_not_answered_from_the_cache() {
+    let (vault, plain, root) = world(600);
+    let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
+    let cache = NodeCache::default();
+    let reader = open(&vault, &backend, &root, Some(&cache));
+    assert!(reader.entry(b"d1/f00001").expect("reads").is_some());
+    // The same location tree under a root whose reference puts its root node one byte further in
+    // its pack: what the cache holds was verified at the place the true root names.
+    for (what, change) in [("offset", 1u64), ("length", 2u64)] {
+        let mut roots = TreeRoots::from(&root);
+        if what == "offset" {
+            roots.location.reference.offset += change;
+        } else {
+            roots.location.reference.length += change;
+        }
+        let liar = VaultReader::open(&backend, &vault.ring, roots, ReadMode::Cached, None)
+            .expect("opens")
+            .with_node_cache(&cache);
+        assert!(
+            liar.entry(b"d1/f00001").is_err(),
+            "a node verified at one place was answered for {what} another"
+        );
+    }
+}
+
+#[test]
+fn a_node_the_location_tree_of_this_root_does_not_name_is_not_answered_from_the_cache() {
+    let (vault, plain, first) = world(300);
+    let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
+    let second = {
+        let file = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::After(&first),
+                    vec![put_owned("zz/new", ObjectClass::Ordinary, b"new".to_vec())],
+                )
+                .expect("commits"),
+        );
+        vault.open_root(&file, &LastAccepted::Root(first.accepted()))
+    };
+    let cache = NodeCache::default();
+    let reader = open(&vault, &backend, &second, Some(&cache));
+    assert!(reader.entry(b"zz/new").expect("reads").is_some());
+    // The new index with the old root's location tree and pack table: the new index root is not
+    // in that location tree, so this root cannot find it, whatever the cache holds.
+    let mut roots = TreeRoots::from(&first);
+    roots.index = *second.index();
+    let liar = VaultReader::open(&backend, &vault.ring, roots, ReadMode::Cached, None)
+        .expect("opens")
+        .with_node_cache(&cache);
+    assert!(
+        liar.entry(b"zz/new").is_err(),
+        "a node this root's location tree does not name was answered from the cache"
+    );
+}
+
+#[test]
+fn a_scrub_reads_every_node_from_the_medium_whatever_the_cache_holds() {
+    let (vault, plain, root) = world(900);
+    let count_reads = |nodes: Option<&NodeCache>| {
+        let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
+        let reader = open(&vault, &backend, &root, nodes);
+        if nodes.is_some() {
+            // Warm: every path the index lists, so the index and location nodes are kept.
+            let _all = reader.below(b"").expect("walks");
+            for i in (0..900).step_by(7) {
+                let name = format!("d{}/f{i:05}", i % 7);
+                assert!(reader.entry(name.as_bytes()).expect("reads").is_some());
+            }
+        }
+        let before = backend.ops();
+        reader.verify_trees().expect("the trees verify");
+        backend.ops() - before
+    };
+    let cache = NodeCache::default();
+    let (cold, warm) = (count_reads(None), count_reads(Some(&cache)));
+    assert!(!cache.is_empty());
+    assert_eq!(warm, cold, "the scrub read less with a cache than without");
+}
+
+#[test]
+fn a_reader_of_the_uncached_mode_is_never_given_the_cache() {
+    let (vault, plain, root) = world(600);
+    let backend = FaultBackend::new(MemoryBackend::from_files(plain.files()), Fault::None);
+    let cache = NodeCache::default();
+    let warm = open(&vault, &backend, &root, Some(&cache));
+    assert!(warm.entry(b"d1/f00001").expect("reads").is_some());
+    // The read-back reads the medium: a reader that asks the backend to bypass its caches keeps
+    // nothing and answers from nothing, even when a cache is offered.
+    let reader = VaultReader::open(
+        &backend,
+        &vault.ring,
+        TreeRoots::from(&root),
+        ReadMode::Uncached,
+        None,
+    )
+    .expect("opens")
+    .with_node_cache(&cache);
+    let before = backend.ops();
+    assert!(reader.entry(b"d1/f00001").expect("reads").is_some());
+    assert!(
+        backend.ops() > before,
+        "an uncached reader was answered from the cache"
+    );
+}

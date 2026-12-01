@@ -163,6 +163,19 @@ fn reusable(
         .collect()
 }
 
+/// What a read of a chunk offered for reuse means: the sealed blob; nothing, so the chunk is
+/// written again (the base cannot give the blob, a check failed, or the store does not hold the
+/// shard); or the commit's failure (a key the ring lacks, a failing backend or memory), never
+/// hidden as "no reuse".
+fn reusable_blob(read: Result<Option<Vec<u8>>, ReadError>) -> Result<Option<Vec<u8>>, WriteError> {
+    match read {
+        Ok(sealed) => Ok(sealed),
+        Err(ReadError::Format(FormatError::MissingKey)) => Err(FormatError::MissingKey.into()),
+        Err(ReadError::Format(_) | ReadError::NotFound) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Whether the stored blob of a candidate for reuse is still there and opens, from the medium,
 /// to exactly the chunk that is being written (FS-55, FS-88): its length and hash against the
 /// manifest, then the checks of FS-56, then the plaintext against the source.
@@ -186,16 +199,9 @@ fn reuse_holds(
     {
         return Ok(false);
     }
-    let sealed = match base.read_blob(&LocKey::data(object_id, blob_id), known.ct_len) {
-        Ok(Some(sealed)) => sealed,
-        // A blob the base cannot give, a failed check, or a shard the store does not hold means
-        // this chunk is written again; a key the ring lacks, a failing backend or memory is the
-        // commit's failure, never hidden as "no reuse".
-        Err(ReadError::Format(FormatError::MissingKey)) => {
-            return Err(FormatError::MissingKey.into());
-        }
-        Ok(None) | Err(ReadError::Format(_) | ReadError::NotFound) => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let read = base.read_blob(&LocKey::data(object_id, blob_id), known.ct_len);
+    let Some(sealed) = reusable_blob(read)? else {
+        return Ok(false);
     };
     if hash::hash(HashLabel::Blob, &sealed) != known.ct_hash {
         return Ok(false);
@@ -446,6 +452,33 @@ mod tests {
     //! other-class previous version, so only the function can be given one.
 
     use super::*;
+
+    #[test]
+    fn a_read_for_reuse_means_the_blob_nothing_or_the_commits_failure() {
+        use crypthix_types::backend::BackendError;
+        let blob = vec![1u8, 2, 3];
+        assert_eq!(reusable_blob(Ok(Some(blob.clone()))), Ok(Some(blob)));
+        assert_eq!(reusable_blob(Ok(None)), Ok(None));
+        assert_eq!(reusable_blob(Err(ReadError::NotFound)), Ok(None));
+        for error in [
+            FormatError::ShardHash,
+            FormatError::Binding,
+            FormatError::Decrypt,
+        ] {
+            assert_eq!(
+                reusable_blob(Err(ReadError::Format(error))),
+                Ok(None),
+                "{error:?}"
+            );
+        }
+        // A key the ring lacks and a failing backend are the commit's failure.
+        assert_eq!(
+            reusable_blob(Err(ReadError::Format(FormatError::MissingKey))),
+            Err(WriteError::Format(FormatError::MissingKey))
+        );
+        let failing = ReadError::from(BackendError::Unavailable);
+        assert!(reusable_blob(Err(failing)).is_err());
+    }
 
     fn id(n: u8) -> Identity {
         Identity {

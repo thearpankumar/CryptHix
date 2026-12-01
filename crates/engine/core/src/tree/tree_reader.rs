@@ -382,7 +382,18 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
             return Err(FormatError::Binding.into());
         }
         self.source.validate(reference)?;
-        if hit.level() != level || hit.count() != count {
+        // The order of a read: the size, then the level, then the width (the reader's own
+        // bounds, which may be narrower than those the node was kept under), then the count.
+        if hit.bytes().len() > self.limits.max_bytes {
+            return Err(FormatError::Limit.into());
+        }
+        if hit.level() != level {
+            return Err(FormatError::Merkle.into());
+        }
+        if hit.width() > self.limits.fanout {
+            return Err(FormatError::Limit.into());
+        }
+        if hit.count() != count {
             return Err(FormatError::Merkle.into());
         }
         let first_ok = match first {

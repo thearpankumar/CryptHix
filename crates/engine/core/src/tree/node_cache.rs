@@ -363,6 +363,11 @@ impl CachedNode {
         self.count
     }
 
+    /// The items the node holds.
+    pub(crate) const fn width(&self) -> usize {
+        self.items.len()
+    }
+
     pub(crate) const fn locator(&self) -> Option<&Locator> {
         self.locator.as_ref()
     }
