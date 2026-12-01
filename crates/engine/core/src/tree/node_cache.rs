@@ -239,15 +239,21 @@ impl NodeCache {
         count: u64,
         locator: Option<Locator>,
     ) {
-        let Ok(items) = item_ranges(plain) else {
-            return;
-        };
-        let weight = Self::weight(plain.len(), items.len(), locator.as_ref());
         let refuse = |this: &Self| {
             if let Ok(mut state) = this.state.lock() {
                 state.stats.refused += 1;
             }
         };
+        // What the entry weighs at least, before the node is parsed for its items: a cache that
+        // is off (0) or too small for a node costs a read nothing more.
+        if Self::weight(plain.len(), 0, locator.as_ref()) > self.limit {
+            refuse(self);
+            return;
+        }
+        let Ok(items) = item_ranges(plain) else {
+            return;
+        };
+        let weight = Self::weight(plain.len(), items.len(), locator.as_ref());
         if weight > self.limit {
             refuse(self);
             return;
