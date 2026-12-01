@@ -1,4 +1,4 @@
-//! A cache of verified tree nodes, bounded in bytes (F-014, F-023, T-31, T-39).
+//! A cache of verified tree nodes, bounded in bytes (T-31, T-39).
 //!
 //! What it holds is a node that passed every check of a read: its hash against its reference, its
 //! seal under the epoch's key, its CBOR and structure, and its place (level, leaf count, first

@@ -1,5 +1,5 @@
 //! The lengths a manifest may give for a chunk, checked before anything is allocated or fetched
-//! for it (F-013, T-39).
+//! for it (T-39).
 
 use crypthix_crypto::cx_aead;
 use crypthix_types::format_error::FormatError;

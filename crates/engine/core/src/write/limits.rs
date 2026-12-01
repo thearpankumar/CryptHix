@@ -14,7 +14,7 @@ const MANIFEST_FIXED_MIN: usize = 156;
 /// The chunk list of the largest manifest, at its loosest: the body less the smallest fixed part
 /// and the five-byte head of an array of 65,536 or more items. It never refuses a list that
 /// fits, so a writer stops only past the point where the exact check of `seal_manifest` would
-/// refuse too, and an object of 212,313 chunks of 79 bytes passes (format spec 2.2, F-010).
+/// refuse too, and an object of 212,313 chunks of 79 bytes passes (format spec 2.2).
 pub(crate) const MANIFEST_CHUNK_LIST_BUDGET: usize = MANIFEST_BODY_MAX - MANIFEST_FIXED_MIN - 5;
 
 /// What a writer holds in memory, by counted bytes, so that memory follows the size of a chunk
@@ -38,7 +38,7 @@ pub struct WriterLimits {
     /// it the commit fails with `Limit`, before it stores more.
     pub pending_meta_bytes: usize,
     /// Bytes of chunk list one manifest may reach before the object is refused with `Limit`:
-    /// the manifest of one version must fit one blob in one pack (format spec 2.2, F-010), about
+    /// the manifest of one version must fit one blob in one pack (format spec 2.2), about
     /// 212,000 chunks. A writer stops at the first chunk past it, before it stores more.
     pub manifest_budget: usize,
     /// Candidates a root may name for this commit to read them (FS-91): a commit reads the whole

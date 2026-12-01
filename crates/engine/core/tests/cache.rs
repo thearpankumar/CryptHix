@@ -1,4 +1,4 @@
-//! The pack cache (F-014): fewer pack opens for the same reads, bounded in bytes, never
+//! The pack cache: fewer pack opens for the same reads, bounded in bytes, never
 //! answering what it must not.
 
 mod vault;

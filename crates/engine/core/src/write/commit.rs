@@ -60,7 +60,7 @@ fn reuse_of<'c>(ctx: &'c Ctx<'_>, epoch: Epoch) -> Reuse<'c> {
 /// One change to the vault, applied in order. A path's parents are made as directories when
 /// they are missing, and a change that would leave an entry without a directory above it, a file
 /// with entries below it or a directory removed with entries still below it is refused with
-/// `Path` (FS-96, F-015), as the change is applied and before any shard is written for it.
+/// `Path` (FS-96), as the change is applied and before any shard is written for it.
 #[non_exhaustive]
 pub enum Change<'a> {
     /// A file: a new object, or the next version of the file already at the path (of the same

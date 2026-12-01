@@ -1,4 +1,4 @@
-//! Tree nodes share packs (FS-58, FS-59, FS-95 item 7, part 7d1, F-029): how many packs a
+//! Tree nodes share packs (FS-58, FS-59, FS-95 item 7, part 7d1): how many packs a
 //! commit stores for its meta blobs, and what they hold.
 
 mod vault;

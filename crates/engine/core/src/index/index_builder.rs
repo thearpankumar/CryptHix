@@ -317,7 +317,7 @@ mod tests {
         );
     }
 
-    /// F-016: entries as large as the format allows no longer make a node too big to seal.
+    /// Entries as large as the format allows no longer make a node too big to seal.
     mod worst_case {
         use std::collections::BTreeMap;
 

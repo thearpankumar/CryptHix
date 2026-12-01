@@ -128,7 +128,7 @@ impl<'a> ObjectRead<'a> {
             &file.manifest_ref.blob_id,
             &file.manifest_ref.blob_hash,
         )?;
-        // The whole chunk list is checked before any chunk is fetched (F-013, FS-93).
+        // The whole chunk list is checked before any chunk is fetched (FS-93).
         for chunk in &manifest.chunks {
             check_chunk_lengths(chunk)?;
         }
@@ -257,7 +257,7 @@ fn open_with_any(
 mod tests {
     //! Inputs the public API cannot build: a store written by a real commit, then one field of the
     //! manifest or of the index entry the reader holds made wrong, so each check is reached with
-    //! every check before it passing (F-025).
+    //! every check before it passing.
 
     use crypthix_testkit::MemoryBackend;
     use crypthix_types::backend::ReadMode;

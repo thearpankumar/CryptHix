@@ -19,7 +19,7 @@ use crate::tree::{NodeSource, TreeReader};
 /// node's own pack: a lookup in a key table of depth `d` over a location tree of depth `l` opens
 /// about `d × (l + 1)` packs, bounded by the depth limit of 16 for each tree (T-39). A reader
 /// made with [`PackReader::with_cache`] keeps each verified pack within a byte bound, so each
-/// pack is fetched once while it stays in the cache (F-014).
+/// pack is fetched once while it stays in the cache.
 pub struct IndirectSource<'tree, 'keys, S, L> {
     packs: PackReader<'keys, S>,
     kind: MetaKind,
@@ -58,7 +58,7 @@ impl<'tree, 'keys, S: ShardSource, L: NodeSource<LocatedRef>> IndirectSource<'tr
     }
 
     /// Like [`read`](Self::read) for a blob whose sealed length a signed list gives: a pack
-    /// entry of another length is `Binding` before the blob is copied out of the pack (F-013).
+    /// entry of another length is `Binding` before the blob is copied out of the pack.
     ///
     /// # Errors
     ///

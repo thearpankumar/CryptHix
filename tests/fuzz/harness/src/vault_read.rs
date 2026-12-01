@@ -25,6 +25,7 @@ use crypthix_core::root::{
     VerifiedDeviceSet,
 };
 use crypthix_core::table::{CandidateEntry, EpochKeyring, EpochKeys};
+use crypthix_core::tree::NodeCache;
 use crypthix_core::write::{
     Base, Change, CommitOutcome, CommitParams, RootExtras, Writer, WriterLimits,
 };
@@ -297,16 +298,29 @@ fn build(candidates: Option<&[CandidateEntry]>) -> World {
 }
 
 /// Reads everything from `stored`, and returns what each file read as (`None` for an error).
-fn read_all(world: &World, stored: BTreeMap<StoreKey, Vec<u8>>) -> Vec<Option<Vec<u8>>> {
+fn read_all(
+    world: &World,
+    stored: BTreeMap<StoreKey, Vec<u8>>,
+    nodes: Option<&NodeCache>,
+) -> Vec<Option<Vec<u8>>> {
     let backend = Files(Mutex::new(stored));
+    let mode = if nodes.is_some() {
+        ReadMode::Cached
+    } else {
+        ReadMode::Uncached
+    };
     let Ok(reader) = VaultReader::open(
         &backend,
         &world.ring,
         TreeRoots::from(&world.root),
-        ReadMode::Uncached,
+        mode,
         None,
     ) else {
         return vec![None; FILES.len()];
+    };
+    let reader = match nodes {
+        Some(nodes) => reader.with_node_cache(nodes),
+        None => reader,
     };
     // The sweep reaches every node; a file's read does not depend on its outcome.
     let _swept = reader.verify_trees();
@@ -343,7 +357,18 @@ fn read_all(world: &World, stored: BTreeMap<StoreKey, Vec<u8>>) -> Vec<Option<Ve
 pub fn vault_read(data: &[u8]) {
     let world = world();
     let (stored, edited) = edit_shards(world, data);
-    let results = read_all(world, stored);
+    let results = read_all(world, stored.clone(), None);
+    // The same store read through a cache of verified nodes of a size the input picks (none, one
+    // node, a few, many), twice: what a file reads as must not change.
+    let cache = NodeCache::new([0, 20_000, 120_000, 4_000_000][data.len() % 4]);
+    for pass in 0..2 {
+        let with = read_all(world, stored.clone(), Some(&cache));
+        assert_eq!(
+            with, results,
+            "a cache changed what a file reads as (pass {pass})"
+        );
+        assert!(cache.bytes() <= cache.limit());
+    }
     for ((name, _, len, seed), result) in FILES.iter().zip(results) {
         match result {
             Some(bytes) => assert_eq!(bytes, noise(*len, *seed), "{name} read as other data"),

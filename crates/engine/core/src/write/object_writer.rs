@@ -92,7 +92,7 @@ fn identity(ctx: &Ctx<'_>, existing: Option<&FileEntry>) -> Result<Identity, Wri
         let dek = base.dek(&file.object_id, &file.manifest_ref.dek_id)?;
         // The previous manifest is opened with every check. A version that fails a check, that
         // the store does not hold or whose author is not a signer given is the commit's failure
-        // (F-024): the history is never dropped silently. Replacing a file on purpose is a
+        // The history is never dropped silently. Replacing a file on purpose is a
         // `Remove` and then a `PutFile` of the path, which makes a new object.
         let read = base.open_file(file, ctx.signers)?;
         return Ok(Identity {
@@ -443,7 +443,7 @@ pub(crate) fn put_object(
 mod tests {
     //! The rules of which blobs of a previous version are candidates for reuse (FS-55), with the
     //! earlier checks of a commit out of the way: the commit itself never offers a secret or
-    //! other-class previous version, so only the function can be given one (F-025).
+    //! other-class previous version, so only the function can be given one.
 
     use super::*;
 

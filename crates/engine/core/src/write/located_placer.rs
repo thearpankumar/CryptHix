@@ -180,7 +180,7 @@ impl NodePlacer for LocatedPlacer<'_, '_, '_> {
     type Handle = PlacedRef;
 
     fn cut_len(&self, handle: &PlacedRef) -> Result<usize, FormatError> {
-        // A kept child counts by its own record, k and m included (F-030); a child this commit
+        // A kept child counts by its own record, k and m included; a child this commit
         // writes by the format 0 writer's pack, whose record has one shard.
         if let Some(record) = &handle.kept {
             return LocatedRef::new(handle.reference, record.clone(), 0, 0).cut_len();
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_kept_child_is_counted_by_the_length_of_its_own_record() {
-        // F-030: k = 30 and m = 30 are two bytes each, where a stub of k = 1 and m = n - 1
+        // k = 30 and m = 30 are two bytes each, where a stub of k = 1 and m = n - 1
         // counted one byte for k, so the placer was a byte short.
         let ring = ring();
         let backend = MemoryBackend::new();
@@ -475,7 +475,7 @@ mod tests {
 
     #[test]
     fn the_cut_rule_counts_the_record_of_a_child_as_it_is_and_the_node_never_exceeds_it() {
-        // F-028 and the review of part 7d1: with more than one shard (E9, or a kept child of
+        // The review of part 7d1: with more than one shard (E9, or a kept child of
         // another pack) the record is wider, and the cut rule counts it as it is.
         let ring = ring();
         let backend = MemoryBackend::new();

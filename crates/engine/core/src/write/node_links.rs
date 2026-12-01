@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn a_child_in_this_pack_must_be_one_of_its_blobs_at_its_place_with_its_hash() {
-        // F-031: the lie that the read-back test used (an ID that is in the pack) is a different
+        // The lie that the read-back test used (an ID that is in the pack) is a different
         // check from a child that names this pack but is not one of its blobs.
         let pack_id = PackId::try_from_bytes([4; 16]).expect("non-zero");
         let (view, first) = view_of(pack_id);

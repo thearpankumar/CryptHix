@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(zstd_probe::frees_and_unwiped().1, 0);
     }
 
-    /// A failed `compress2` ends the session (F-021): a parameter libzstd refuses mid-frame
+    /// A failed `compress2` ends the session: a parameter libzstd refuses mid-frame
     /// (`stage_wrong`) can be set right after, and the next frame is still right.
     #[test]
     #[cfg_attr(miri, ignore = "calls into libzstd")]

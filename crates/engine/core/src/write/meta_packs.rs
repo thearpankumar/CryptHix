@@ -89,7 +89,7 @@ impl Group {
 /// are counted and bounded ([`WriterLimits::pending_meta_bytes`]). After it a pack is written as
 /// soon as the next one is opened, so at most one pack is held, whatever the size of the trees,
 /// and the nodes of the trees, which grow with the vault, never count against that bound: only
-/// what the commit itself must hold does (F-022). Blobs are written in the order they were
+/// what the commit itself must hold does. Blobs are written in the order they were
 /// added, so the manifests come first and a child node before its parent, and the root is put
 /// last.
 ///
@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn a_located_node_is_compared_with_the_plaintext_that_was_sealed() {
-        // F-031: the read-back compares the sealed bytes first, so a node whose plaintext hash
+        // The read-back compares the sealed bytes first, so a node whose plaintext hash
         // differs is reached only when the sealed bytes were swapped for another valid seal of
         // the same ID: the hash of the plaintext that was sealed must still be compared.
         use crate::blob::seal_meta_blob;

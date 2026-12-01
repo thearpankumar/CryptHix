@@ -13,7 +13,7 @@ use crate::table::{CachedPack, EpochKeyring, PackCache, PackCacheKey, PackRecord
 /// fetched, hashed and opened for every blob read; with one ([`with_cache`](Self::with_cache))
 /// a pack that passed every check is kept, within the cache's byte bound, and later reads of it
 /// repeat only the pack-key unwrap, so a keyring that cannot open the pack gets nothing from the
-/// cache (F-014).
+/// cache.
 pub struct PackReader<'keys, S> {
     keys: &'keys EpochKeyring,
     shards: S,
@@ -31,7 +31,7 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
     }
 
     /// A reader that keeps the packs it verified in `cache` and answers later reads of them
-    /// from it (F-014). A cache is only ever offered by a caller that may be answered from one:
+    /// from it. A cache is only ever offered by a caller that may be answered from one:
     /// the read-back of FS-88 never gets it.
     pub const fn with_cache(keys: &'keys EpochKeyring, shards: S, cache: &'keys PackCache) -> Self {
         Self {
@@ -70,7 +70,7 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
     }
 
     /// Like [`blob`](Self::blob), for a blob whose sealed length the caller knows from a signed
-    /// list: an entry of another length is `Binding` before any byte of it is copied (F-013).
+    /// list: an entry of another length is `Binding` before any byte of it is copied.
     ///
     /// # Errors
     ///
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_signed_length_that_is_not_the_entry_is_binding_before_the_blob_is_copied() {
-        // F-013, FS-67: the entry of key 2 is 300 bytes. Every other length, from the
+        // FS-67: the entry of key 2 is 300 bytes. Every other length, from the
         // uncached path and from a warm cache, is `Binding`; the right one reads.
         let pack = make_pack(3, 1, PackKind::Meta, &blobs());
         let ring = ring();

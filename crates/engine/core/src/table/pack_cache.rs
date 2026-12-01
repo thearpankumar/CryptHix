@@ -1,4 +1,4 @@
-//! A cache of verified packs, bounded in bytes (F-014, T-39).
+//! A cache of verified packs, bounded in bytes (T-39).
 
 use std::cell::RefCell;
 use std::collections::HashMap;

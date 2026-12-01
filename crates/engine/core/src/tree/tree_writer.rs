@@ -538,7 +538,7 @@ mod tests {
             merkle,
             "across a node boundary"
         );
-        // F-028: a key that goes back across a node boundary, above the first key of the
+        // A key that goes back across a node boundary, above the first key of the
         // previous node and not above its last, passes the check inside each node and the
         // order of the children above, so only `push`'s own check refuses it.
         for keys in [&[1u32, 2, 3, 4, 3][..], &[1, 2, 3, 4, 2], &[1, 2, 3, 4, 1]] {
@@ -552,7 +552,7 @@ mod tests {
         }
     }
 
-    /// An entry that writes what its own reader refuses (F-028: the leaf is read back through
+    /// An entry that writes what its own reader refuses (the leaf is read back through
     /// the reader's checks before it is placed).
     #[derive(Clone, PartialEq, Eq, Debug)]
     struct Odd(u32);

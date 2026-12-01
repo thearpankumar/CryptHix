@@ -8,7 +8,8 @@ use crypthix_core::blob::{MetaContext, MetaKey, MetaKind};
 use crypthix_core::error::ReadError;
 use crypthix_core::table::{BlobRef, EpochKeyring, EpochKeys, KeyEntry};
 use crypthix_core::tree::{
-    ShapeLimits, TreeEntry, TreeReader, TreeRoot, write_sealed_tree, write_sealed_tree_with,
+    NodeCache, ShapeLimits, TreeEntry, TreeReader, TreeRoot, write_sealed_tree,
+    write_sealed_tree_with,
 };
 use crypthix_crypto::key::KdfKey;
 use crypthix_types::format_error::FormatError;
@@ -85,7 +86,9 @@ fn fixture(by_size: bool) -> &'static Fixture {
 }
 
 /// The input is a mode byte (bit 0: 0 lists every entry, 1 looks one up; bit 1: the tree cut by
-/// size instead of the tree cut at keyed boundaries), a two-byte number that picks
+/// size instead of the tree cut at keyed boundaries; bits 2 and 3: the size of a cache of
+/// verified nodes that a second reader of the same source uses, which must give the same answer,
+/// errors included, as the reader without one), a two-byte number that picks
 /// the key to look up, and then edits of three bytes each: a blob, a position in it and a value
 /// to xor into the byte there. Edited blobs are what the source gives.
 ///
@@ -93,7 +96,8 @@ fn fixture(by_size: bool) -> &'static Fixture {
 ///
 /// If the tree reads and is not the tree that was built, an edit that changed a blob read is
 /// not `Binding`, more nodes are fetched than the tree has, or a lookup fetches more than one
-/// node per level (the root's level plus one).
+/// node per level (the root's level plus one), or a reader with a cache answers differently from
+/// the reader without one.
 pub fn tree_read(data: &[u8]) {
     let by_size = data.first().is_some_and(|mode| mode & 2 != 0);
     let fixture = fixture(by_size);
@@ -128,8 +132,31 @@ pub fn tree_read(data: &[u8]) {
     let mut tree =
         TreeReader::<KeyEntry, BlobRef, _>::new(fixture.root.clone(), &fixture.ring, source)
             .expect("the root is of level 1");
+    // The same source read through a cache of verified nodes: one node, four nodes, many nodes
+    // or none.
+    let sizes = [0, 1, 4, 64];
+    let weight = |nodes: usize| nodes * 3 * 4096 + nodes * 3000;
+    let cache = NodeCache::new(weight(sizes[usize::from(mode >> 2) % 4]));
+    let cached_source = |reference: &BlobRef| {
+        blobs
+            .iter()
+            .find(|(id, _)| *id == reference.blob_id)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or(ReadError::NotFound)
+    };
+    let mut cached =
+        TreeReader::<KeyEntry, BlobRef, _>::new(fixture.root.clone(), &fixture.ring, cached_source)
+            .expect("the root is of level 1")
+            .with_nodes(Some(&cache));
     if mode % 2 == 0 {
         let read: Result<Vec<KeyEntry>, ReadError> = tree.iter().collect();
+        for pass in 0..2 {
+            let with: Result<Vec<KeyEntry>, ReadError> = cached.iter().collect();
+            assert_eq!(
+                with, read,
+                "a cache changed the answer of a walk (pass {pass})"
+            );
+        }
         match read {
             Ok(entries) => {
                 assert!(
@@ -153,7 +180,16 @@ pub fn tree_read(data: &[u8]) {
     } else {
         let wanted = entry(u32::from(pick) % 4200);
         let key = wanted.key().into_owned();
-        match tree.get(&key) {
+        let plain = tree.get(&key);
+        for pass in 0..2 {
+            assert_eq!(
+                cached.get(&key),
+                plain,
+                "a cache changed the answer of a lookup (pass {pass})"
+            );
+        }
+        assert!(cache.bytes() <= cache.limit());
+        match plain {
             Ok(found) => assert_eq!(found.is_some(), fixture.keys.contains(&key)),
             Err(error) => {
                 assert!(changed.iter().any(|c| *c), "{error:?} from an intact tree");

@@ -107,7 +107,7 @@ fn path_end_to_end(c: &mut Criterion) {
         });
         // The same reads with the default pack cache: what is left is the work on nodes (a
         // hash, an AEAD open and a decode of each node on the way), which a cache of verified
-        // nodes would remove (F-014).
+        // nodes would remove.
         let cache = PackCache::default();
         group.bench_function(BenchmarkId::new("read-pack-cache", name), |b| {
             b.iter(|| {

@@ -631,7 +631,7 @@ fn a_node_of_another_epoch_is_never_kept_and_its_tree_is_rebuilt_whole() {
 
 /// A tree whose root and inner nodes name epoch 3 but whose leaves still name epoch 2 (a re-seal
 /// that stopped half way, FS-90): a commit edits it whatever its nodes name, by rebuilding it
-/// whole, and never fails with a format error (quality-1, security-2).
+/// whole, and never fails with a format error.
 #[test]
 fn a_tree_that_is_part_way_through_a_re_seal_is_rebuilt_and_not_refused() {
     let mut both = ring();

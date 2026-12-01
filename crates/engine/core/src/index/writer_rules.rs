@@ -1,4 +1,4 @@
-//! What a writer may put in an index: parents, files with entries below them, removal (F-015).
+//! What a writer may put in an index: parents, files with entries below them, removal.
 //!
 //! FS-96: an index a writer makes holds a directory entry for every proper ancestor of every
 //! entry, so a file never has entries below it, and a directory entry is removed only when

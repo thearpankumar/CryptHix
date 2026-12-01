@@ -1,6 +1,6 @@
 //! Rules of one commit through the public API: a path put twice, refused changes that store
 //! nothing, the writer's limits at their value and one above, garbage-collection candidates and
-//! previous versions that do not verify (FS-55, FS-91, FS-96, F-010).
+//! previous versions that do not verify (FS-55, FS-91, FS-96).
 
 mod vault;
 
@@ -441,7 +441,7 @@ fn a_previous_version_no_signer_vouches_for_fails_the_commit_and_stores_nothing(
     );
     assert!(
         matches!(result, Err(WriteError::Format(_))),
-        "F-024: history is never dropped silently: {:?}",
+        "history is never dropped silently: {:?}",
         result.map(|_| ())
     );
     assert_eq!(backend.files(), before, "no shard is written for it");
@@ -511,7 +511,7 @@ fn replacing_a_file_on_purpose_is_a_remove_then_a_put_and_reuses_nothing() {
 
 #[test]
 fn a_previous_manifest_that_is_missing_or_damaged_never_starts_a_new_object_silently() {
-    // F-024: every lie of the store, at every read of the second commit, either fails the
+    // Every lie of the store, at every read of the second commit, either fails the
     // commit or leaves the file chained to its committed version, never a new object.
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
@@ -561,7 +561,7 @@ fn a_previous_manifest_that_is_missing_or_damaged_never_starts_a_new_object_sile
 
 #[test]
 fn a_manifest_that_is_damaged_or_gone_gives_its_own_error_and_stores_nothing() {
-    // F-024, exactly: the shards of commit 1 are damaged or deleted one at a time, the manifest
+    // Exactly: the shards of commit 1 are damaged or deleted one at a time, the manifest
     // of `f` among them (the trees of the second root do not use the others).
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
@@ -796,7 +796,7 @@ fn dirs(range: std::ops::Range<usize>) -> Vec<Change<'static>> {
 
 #[test]
 fn a_vault_far_past_the_hold_limit_still_commits_changes_that_are_small() {
-    // F-022 (a): only what a commit itself must hold counts against `pending_meta_bytes`, not
+    // Only what a commit itself must hold counts against `pending_meta_bytes`, not
     // the size of the vault's trees, which are written as meta packs as they fill.
     let vault = TestVault::new().with_limits(WriterLimits {
         pending_meta_bytes: HOLD,
@@ -897,7 +897,7 @@ fn one_large_commit_is_bounded_by_the_manifests_it_holds_and_not_by_the_trees() 
 
 #[test]
 fn chunks_of_the_previous_version_are_reused_and_one_that_does_not_read_back_is_written_again() {
-    // F-025: a file of many chunks, so keyed blob IDs; a version with one changed byte reuses
+    // A file of many chunks, so keyed blob IDs; a version with one changed byte reuses
     // the others, and when a stored blob of the previous version is damaged or gone the chunk
     // is written again and the commit still reads back.
     let vault = TestVault::new();

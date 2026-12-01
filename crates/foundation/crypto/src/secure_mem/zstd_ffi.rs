@@ -198,7 +198,7 @@ mod tests {
     /// takes from `zstd-sys`'s own report (`DEP_ZSTD_INCLUDE`).
     const HEADER: &str = include_str!(env!("CRYPTHIX_ZSTD_HEADER"));
 
-    /// `Owned::new` refuses every version but the pinned one before it makes a context (F-021):
+    /// `Owned::new` refuses every version but the pinned one before it makes a context:
     /// the seam takes the linked version, nothing is allocated for another one, and the pinned
     /// one still works.
     #[test]
