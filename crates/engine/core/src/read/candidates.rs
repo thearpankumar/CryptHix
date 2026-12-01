@@ -81,7 +81,8 @@ impl VaultReader<'_> {
             &mut locations,
             &self.table,
         );
-        let mut tree = TreeReader::<CandidateEntry, _, _>::new(root.clone(), self.ring, source)?;
+        let mut tree = TreeReader::<CandidateEntry, _, _>::new(root.clone(), self.ring, source)?
+            .with_nodes(self.node_cache());
         let mut shards = HashSet::new();
         for entry in tree.iter() {
             shards.insert(entry?.shard_id);

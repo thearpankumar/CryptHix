@@ -32,6 +32,9 @@ mod new_walk;
 #[cfg(test)]
 mod new_walk_tests;
 pub(crate) mod node;
+pub(crate) mod node_cache;
+#[cfg(test)]
+mod node_cache_tests;
 mod node_placer;
 mod node_source;
 mod open_node;
@@ -56,6 +59,7 @@ pub use limits::{MAX_DEPTH, MAX_FANOUT, MAX_NODE_BYTES, MIN_NODE_ITEMS, TARGET_S
 pub use node::Child;
 #[cfg(feature = "vectors")]
 pub use node::node_count;
+pub use node_cache::{DEFAULT_NODE_CACHE_BYTES, Locator, NodeCache, NodeCacheStats};
 pub use node_placer::NodePlacer;
 pub(crate) use node_placer::sealed;
 pub use node_source::NodeSource;

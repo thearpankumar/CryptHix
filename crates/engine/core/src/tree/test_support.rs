@@ -114,6 +114,11 @@ impl Store {
         self.blobs.borrow().keys().copied().collect()
     }
 
+    /// A copy of every blob, for a source that several threads each own.
+    pub(crate) fn snapshot(&self) -> HashMap<BlobId, Vec<u8>> {
+        self.blobs.borrow().clone()
+    }
+
     /// The number of blobs stored.
     pub(crate) fn len(&self) -> usize {
         self.blobs.borrow().len()

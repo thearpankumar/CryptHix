@@ -1,6 +1,7 @@
 //! Reading a tree.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::vec;
 
 use crypthix_crypto::cx_aead::OVERHEAD;
@@ -10,6 +11,7 @@ use crate::blob::open_meta_blob;
 use crate::error::ReadError;
 use crate::table::EpochKeyring;
 use crate::tree::node::{Body, Child, Node};
+use crate::tree::node_cache::{CachedNode, NodeCache, NodeKey};
 use crate::tree::{MAX_DEPTH, NodeLimits, NodeSource, TreeEntry, TreeRef, TreeRoot};
 
 /// Reads a tree through a source of sealed nodes, checking every node it reads (FS-72).
@@ -27,6 +29,7 @@ pub struct TreeReader<'keys, E, R, S> {
     keys: &'keys EpochKeyring,
     source: S,
     limits: NodeLimits,
+    nodes: Option<&'keys NodeCache>,
     marker: PhantomData<E>,
 }
 
@@ -95,8 +98,18 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
             keys,
             source,
             limits,
+            nodes: None,
             marker: PhantomData,
         })
+    }
+
+    /// This reader with a cache of verified nodes (or none): a node it has verified before, under
+    /// the same vault, kind, blob, hash and epoch, is answered from the cache after the checks
+    /// that depend on the place (see [`NodeCache`]).
+    #[must_use]
+    pub fn with_nodes(mut self, nodes: Option<&'keys NodeCache>) -> Self {
+        self.nodes = nodes;
+        self
     }
 
     /// The entry with `key`, or `None`.
@@ -110,9 +123,47 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
     ///
     /// On Linux, in a child forked without `exec` after a key was made.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<E>, ReadError> {
+        if self.nodes.is_some() {
+            return self.get_in_place(key);
+        }
         let (mut entries, ..) = self.find_leaf(key)?;
         let found = entries.binary_search_by(|entry| entry.key().as_ref().cmp(key));
         Ok(found.ok().map(|index| entries.swap_remove(index)))
+    }
+
+    /// [`get`](Self::get) for a reader with a cache: a node that hits is searched where it lies,
+    /// so a lookup decodes the entries a binary search probes and never a whole node; a node
+    /// that misses is read, checked, kept and walked as usual.
+    fn get_in_place(&mut self, key: &[u8]) -> Result<Option<E>, ReadError> {
+        let mut level = self.root.level;
+        let mut reference = self.root.reference.clone();
+        let (mut first, mut hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+        let mut count = self.root.count;
+        loop {
+            let step = self.step(&reference, level, first.as_deref(), hi.as_deref(), count)?;
+            let (child, next) = match step {
+                Step::Hit(node) if level == 0 => return node.find_entry::<E>(key),
+                Step::Hit(node) => node.find_child::<R>(key, &reference)?,
+                Step::Read(node) => match node.body {
+                    Body::Leaf(mut entries) => {
+                        let found = entries.binary_search_by(|entry| entry.key().as_ref().cmp(key));
+                        return Ok(found.ok().map(|index| entries.swap_remove(index)));
+                    }
+                    Body::Inner(mut children) => {
+                        let after =
+                            children.partition_point(|child| child.first_key.as_slice() <= key);
+                        let index = after.saturating_sub(1);
+                        let next = children.get(index + 1).map(|next| next.first_key.clone());
+                        (children.swap_remove(index), next)
+                    }
+                },
+            };
+            hi = next.or(hi);
+            level -= 1;
+            first = Some(child.first_key);
+            reference = child.reference;
+            count = child.count;
+        }
     }
 
     /// The leaf that holds `key` if the tree holds it, with the range of keys the leaf covers:
@@ -219,10 +270,55 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         hi: Option<&[u8]>,
         count: u64,
     ) -> Result<Node<E, R>, ReadError> {
+        match self.step(reference, level, first, hi, count)? {
+            Step::Read(node) => Ok(node),
+            Step::Hit(hit) => {
+                // The caller wants the whole node: decode the verified bytes (the node was
+                // checked against this place when it hit).
+                Ok(Node::<E, R>::decode_under(
+                    hit.bytes(),
+                    level,
+                    self.limits,
+                    Some(reference),
+                )?)
+            }
+        }
+    }
+
+    /// [`load`](Self::load), but a node answered from the cache is handed back as it is kept.
+    ///
+    /// On every hit the epoch's key is still required of the keyring, the cached node's level and
+    /// count are those the parent gives, its first and last keys fit the range the parent gives,
+    /// a located reference's pack record, offset and length are those the node was verified
+    /// under, and the source confirms what does not depend on the bytes (where the blob lies, the
+    /// record against the pack table): the checks of a read, minus the fetch, the hash, the seal
+    /// and the decoding, which the cached bytes already passed. A node is kept only after every
+    /// check of a read passed.
+    fn step(
+        &mut self,
+        reference: &R,
+        level: u8,
+        first: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        count: u64,
+    ) -> Result<Step<E, R>, ReadError> {
         let blob = *reference.blob();
         let epoch = blob.epoch.ok_or(FormatError::Schema)?;
         let keys = self.keys;
         let key = keys.get(epoch)?.meta_key(E::KIND)?;
+        let cache_key = NodeKey {
+            vault: *keys.vault_id(),
+            kind: E::KIND.code(),
+            blob_id: blob.blob_id,
+            blob_hash: *blob.blob_hash.as_bytes(),
+            epoch,
+        };
+        if let Some(nodes) = self.nodes
+            && let Some(hit) = nodes.lookup(&cache_key)
+        {
+            self.check_hit(&hit, reference, level, first, hi, count)?;
+            return Ok(Step::Hit(hit));
+        }
         let sealed = self.source.sealed(reference)?;
         if !blob.matches(&sealed) {
             return Err(FormatError::Binding.into());
@@ -245,8 +341,56 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
         if node.count != count || !first_ok || !last_ok {
             return Err(FormatError::Merkle.into());
         }
-        Ok(node)
+        if let Some(nodes) = self.nodes {
+            nodes.insert(
+                cache_key,
+                plaintext.as_slice(),
+                level,
+                node.count,
+                reference.locator(),
+            );
+        }
+        Ok(Step::Read(node))
     }
+
+    /// The checks a hit repeats for its place.
+    fn check_hit(
+        &mut self,
+        hit: &CachedNode,
+        reference: &R,
+        level: u8,
+        first: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        count: u64,
+    ) -> Result<(), ReadError> {
+        if hit.locator() != reference.locator().as_ref() {
+            // Another pack record, offset or length than the node was verified under.
+            return Err(FormatError::Binding.into());
+        }
+        self.source.validate(reference)?;
+        if hit.level() != level || hit.count() != count {
+            return Err(FormatError::Merkle.into());
+        }
+        let first_ok = match first {
+            Some(first) => hit.first_key::<E>()?.as_deref() == Some(first),
+            None => true,
+        };
+        let last_ok = match (hi, hit.last_key::<E>()?) {
+            (Some(hi), Some(last)) => last.as_slice() < hi,
+            _ => true,
+        };
+        if first_ok && last_ok {
+            Ok(())
+        } else {
+            Err(FormatError::Merkle.into())
+        }
+    }
+}
+
+/// A node as `step` returns it: read and checked now, or answered from the cache.
+enum Step<E, R> {
+    Read(Node<E, R>),
+    Hit(Arc<CachedNode>),
 }
 
 impl<E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeIter<'_, '_, E, R, S> {

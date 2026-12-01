@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use crypthix_crypto::sign::SigningKey;
+use crypthix_crypto::sign::{SigningKey, VerifyingKey};
 use crypthix_types::backend::{Backend, BackendError, ByteRange, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceId, Epoch, KeyringGen, ObjectId};
@@ -287,35 +287,24 @@ impl<'a> Writer<'a> {
         // Reads of the base root bypass the backend's caches, and what they verify is kept for
         // this commit only.
         let commit_cache = PackCache::default();
+        let final_cache = PackCache::default();
+        // Empty at the start, so what decides reuse is read and verified in this commit (FS-91).
+        let commit_nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
         let base_reader = match base {
-            Base::After(root) => Some(VaultReader::open_for_commit(
-                self.backend,
-                self.ring,
-                TreeRoots::from(root),
-                &commit_cache,
-            )?),
+            Base::After(root) => Some(
+                VaultReader::open_for_commit(
+                    self.backend,
+                    self.ring,
+                    TreeRoots::from(root),
+                    &commit_cache,
+                )?
+                .with_commit_nodes(&commit_nodes)
+                .with_final_cache(&final_cache),
+            ),
             Base::Empty => None,
         };
-        let next_seq = base_reader.as_ref().map_or(1, |reader| {
-            reader
-                .pack_table()
-                .iter()
-                .map(|record| record.pack_seq)
-                .max()
-                .map_or(1, |seq| seq + 1)
-        });
-        let mut state = State {
-            out: Outputs {
-                records: Vec::new(),
-                locations: BTreeMap::new(),
-                nodes: crate::write::pack_store::StoredNodes::default(),
-                next_seq,
-            },
-            data: DataPacks::new(self.limits),
-            meta: MetaPacks::new(self.limits, self.ring, epoch, verifying, params.device_id),
-            key_entries: BTreeMap::new(),
-            compressor: Compressor::new()?,
-        };
+        let next_seq = next_pack_seq(base_reader.as_ref());
+        let mut state = self.new_state(next_seq, epoch, verifying, params.device_id)?;
         let gate = self.gate(base, base_reader.as_ref(), params, candidates.is_some())?;
         let ctx = Ctx {
             store,
@@ -374,9 +363,35 @@ impl<'a> Writer<'a> {
             &new_records,
             epoch,
         );
+        // The final check reads the medium: no pack or node kept earlier in this commit answers it.
+        if let Some(base) = base_reader.as_ref() {
+            base.start_final_check();
+        }
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params, candidate_root)
+    }
+
+    /// What a commit builds up as objects are written: nothing yet.
+    fn new_state(
+        &self,
+        next_seq: u64,
+        epoch: Epoch,
+        verifying: VerifyingKey,
+        device_id: DeviceId,
+    ) -> Result<State<'_>, WriteError> {
+        Ok(State {
+            out: Outputs {
+                records: Vec::new(),
+                locations: BTreeMap::new(),
+                nodes: crate::write::pack_store::StoredNodes::default(),
+                next_seq,
+            },
+            data: DataPacks::new(self.limits),
+            meta: MetaPacks::new(self.limits, self.ring, epoch, verifying, device_id),
+            key_entries: BTreeMap::new(),
+            compressor: Compressor::new()?,
+        })
     }
 
     fn seal_and_put(
@@ -677,6 +692,18 @@ impl<'a> Writer<'a> {
             Err(error) => Err(WriteError::Backend(error)),
         }
     }
+}
+
+/// The sequence number of the first pack a commit adds: one past the highest of the base table.
+fn next_pack_seq(base: Option<&VaultReader<'_>>) -> u64 {
+    base.map_or(1, |reader| {
+        reader
+            .pack_table()
+            .iter()
+            .map(|record| record.pack_seq)
+            .max()
+            .map_or(1, |seq| seq + 1)
+    })
 }
 
 /// The records a commit adds to a pack table that lists `base`: each follows every old record in

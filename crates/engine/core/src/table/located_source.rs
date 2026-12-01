@@ -34,6 +34,13 @@ impl<'keys, 'table, S: ShardSource> LocatedSource<'keys, 'table, S> {
 }
 
 impl<S: ShardSource> NodeSource<LocatedRef> for LocatedSource<'_, '_, S> {
+    fn validate(&mut self, reference: &LocatedRef) -> Result<(), ReadError> {
+        if let Some(table) = self.table {
+            table.check_inline(&reference.record)?;
+        }
+        Ok(())
+    }
+
     fn sealed(&mut self, reference: &LocatedRef) -> Result<Vec<u8>, ReadError> {
         if let Some(table) = self.table {
             table.check_inline(&reference.record)?;

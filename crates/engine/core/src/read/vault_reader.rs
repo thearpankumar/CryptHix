@@ -33,6 +33,13 @@ pub struct VaultReader<'a> {
     pub(crate) roots: TreeRoots,
     pub(crate) table: PackTable,
     pub(crate) cache: Option<&'a PackCache>,
+    pub(crate) nodes: Option<&'a crate::tree::NodeCache>,
+    /// The caches a commit's final check reads through, made for it alone and empty when it
+    /// starts (FS-88): from [`start_final_check`](Self::start_final_check) on, this reader's
+    /// reads of the base trees use `final_cache` and no cache of verified nodes, so nothing an
+    /// earlier read of the same commit kept can answer them.
+    final_cache: Option<&'a PackCache>,
+    final_phase: std::sync::atomic::AtomicBool,
     pub(crate) mode: ReadMode,
 }
 
@@ -62,8 +69,30 @@ impl<'a> VaultReader<'a> {
             roots,
             table,
             cache,
+            nodes: None,
+            final_cache: None,
+            final_phase: std::sync::atomic::AtomicBool::new(false),
             mode,
         })
+    }
+
+    /// This reader with a cache of verified nodes: a node it has verified before is answered
+    /// without reading the backend again ([`NodeCache`](crate::tree::NodeCache) says what is
+    /// checked on every hit and what a hit returns after the store changed). Only a reader of
+    /// [`ReadMode::Cached`] takes one, like the pack cache, and `verify_trees` never uses it.
+    #[must_use]
+    pub fn with_node_cache(mut self, nodes: &'a crate::tree::NodeCache) -> Self {
+        if self.mode == ReadMode::Cached {
+            self.nodes = Some(nodes);
+        }
+        self
+    }
+
+    /// A reader for a commit's own use with a cache `nodes` made for this commit alone: it starts
+    /// empty in the commit, so every node in it was read and verified during the commit.
+    pub(crate) fn with_commit_nodes(mut self, nodes: &'a crate::tree::NodeCache) -> Self {
+        self.nodes = Some(nodes);
+        self
     }
 
     /// A reader for a commit's own use: [`ReadMode::Uncached`], but with a `cache` made for this
@@ -78,6 +107,33 @@ impl<'a> VaultReader<'a> {
         let mut reader = Self::open(backend, ring, roots, ReadMode::Uncached, None)?;
         reader.cache = Some(cache);
         Ok(reader)
+    }
+
+    /// Gives this reader the packs' cache for the final check of the commit it is made for.
+    pub(crate) const fn with_final_cache(mut self, cache: &'a PackCache) -> Self {
+        self.final_cache = Some(cache);
+        self
+    }
+
+    /// From now on this reader reads through the cache made for the final check and uses no cache
+    /// of verified nodes: the final check reads the medium, never what an earlier read of the
+    /// same commit kept (FS-88).
+    pub(crate) fn start_final_check(&self) {
+        self.final_phase
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn in_final_check(&self) -> bool {
+        self.final_phase.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The cache that may answer now.
+    pub(crate) fn node_cache(&self) -> Option<&'a crate::tree::NodeCache> {
+        if self.in_final_check() {
+            None
+        } else {
+            self.nodes
+        }
     }
 
     /// The sealed blob `loc_key`: its pack from the location tree, the record from the pack
@@ -98,9 +154,22 @@ impl<'a> VaultReader<'a> {
         self.packs().blob_of_len(record, loc_key, len).map(Some)
     }
 
+    /// A pack reader that keeps and answers from nothing: for a scrub, which reads the medium.
+    pub(crate) fn packs_uncached(&self) -> PackReader<'a, BackendShards<'a>> {
+        PackReader::new(
+            self.ring,
+            BackendShards::new(self.backend, ReadMode::Uncached),
+        )
+    }
+
     pub(crate) fn packs(&self) -> PackReader<'a, BackendShards<'a>> {
         let shards = BackendShards::new(self.backend, self.mode);
-        match self.cache {
+        let cache = if self.in_final_check() {
+            self.final_cache.or(self.cache)
+        } else {
+            self.cache
+        };
+        match cache {
             Some(cache) => PackReader::with_cache(self.ring, shards, cache),
             None => PackReader::new(self.ring, shards),
         }
@@ -117,6 +186,24 @@ impl<'a> VaultReader<'a> {
         'a: 'r,
     {
         let source = LocatedSource::new(self.packs(), MetaKind::Location, Some(&self.table));
+        Ok(
+            TreeReader::new(self.roots.location.clone(), self.ring, source)?
+                .with_nodes(self.node_cache()),
+        )
+    }
+
+    /// The location tree reader that never uses the cache of verified nodes: for a scrub.
+    pub(crate) fn location_tree_uncached<'r>(
+        &'r self,
+    ) -> Result<
+        TreeReader<'r, LocationEntry, LocatedRef, LocatedSource<'r, 'r, BackendShards<'r>>>,
+        ReadError,
+    >
+    where
+        'a: 'r,
+    {
+        let source =
+            LocatedSource::new(self.packs_uncached(), MetaKind::Location, Some(&self.table));
         TreeReader::new(self.roots.location.clone(), self.ring, source)
     }
 
@@ -137,7 +224,9 @@ impl<'a> VaultReader<'a> {
         let mut locations = self.location_tree()?;
         let source =
             IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
-        TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?.entry(path)
+        TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
+            .with_nodes(self.node_cache())
+            .entry(path)
     }
 
     /// The DEK of an object.
@@ -154,6 +243,7 @@ impl<'a> VaultReader<'a> {
             &self.table,
         );
         TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?
+            .with_nodes(self.node_cache())
             .dek(self.ring, object_id, dek_id)
     }
 
@@ -182,7 +272,8 @@ impl<'a> VaultReader<'a> {
         let source =
             IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
         let mut tree =
-            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
+                .with_nodes(self.node_cache());
         tree.walk(dir)?.collect()
     }
 
@@ -195,15 +286,19 @@ impl<'a> VaultReader<'a> {
     ///
     /// The first failed check.
     pub fn verify_trees(&self) -> Result<TreeCounts, ReadError> {
-        let mut locations = self.location_tree()?;
+        let mut locations = self.location_tree_uncached()?;
         let mut located = 0u64;
         for entry in locations.iter() {
             entry?;
             located += 1;
         }
-        let mut locations = self.location_tree()?;
-        let source =
-            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        let mut locations = self.location_tree_uncached()?;
+        let source = IndirectSource::new(
+            self.packs_uncached(),
+            MetaKind::Index,
+            &mut locations,
+            &self.table,
+        );
         let mut index =
             TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
         let mut indexed = 0u64;
@@ -211,9 +306,9 @@ impl<'a> VaultReader<'a> {
             entry?;
             indexed += 1;
         }
-        let mut locations = self.location_tree()?;
+        let mut locations = self.location_tree_uncached()?;
         let source = IndirectSource::new(
-            self.packs(),
+            self.packs_uncached(),
             MetaKind::KeyTable,
             &mut locations,
             &self.table,
@@ -256,7 +351,8 @@ impl<'a> VaultReader<'a> {
         let source =
             IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
         let mut index =
-            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?;
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
+                .with_nodes(self.node_cache());
         match reuse {
             Reuse::Nodes(active) => {
                 crate::index::edit_index(&mut index, changes, place, split, active)
@@ -289,7 +385,8 @@ impl<'a> VaultReader<'a> {
             &self.table,
         );
         let mut keys =
-            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?;
+            TreeReader::<KeyEntry, _, _>::new(self.roots.key_table.clone(), self.ring, source)?
+                .with_nodes(self.node_cache());
         reuse.apply(&mut keys, changes, place, split, |node: &_, set: &_| {
             self.node_pack_has_candidate(set, MetaKind::KeyTable, node)
         })
@@ -317,7 +414,8 @@ impl<'a> VaultReader<'a> {
             self.roots.pack_table.clone(),
             self.ring,
             source,
-        )?;
+        )?
+        .with_nodes(self.node_cache());
         reuse.apply(&mut table, changes, place, split, |node: &_, set: &_| {
             Ok(located_has_candidate(node, set))
         })

@@ -48,6 +48,12 @@ pub trait TreeRef: Sized + Clone {
 
     /// The blob the reference names: its ID, hash and epoch.
     fn blob(&self) -> &BlobRef;
+
+    /// Where the reference says its node lies, if it says (a located ref: pack record, offset and
+    /// length), which a cache of verified nodes compares again on every hit.
+    fn locator(&self) -> Option<crate::tree::node_cache::Locator> {
+        None
+    }
 }
 
 impl TreeRef for BlobRef {
@@ -85,6 +91,14 @@ impl TreeRef for LocatedRef {
 
     fn cut_len(&self) -> Result<usize, FormatError> {
         LocatedRef::cut_len(self)
+    }
+
+    fn locator(&self) -> Option<crate::tree::node_cache::Locator> {
+        Some(crate::tree::node_cache::Locator {
+            record: self.record.clone(),
+            offset: self.offset,
+            length: self.length,
+        })
     }
 
     fn blob(&self) -> &BlobRef {

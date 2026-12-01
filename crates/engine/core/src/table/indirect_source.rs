@@ -77,6 +77,15 @@ impl<S: ShardSource, L: NodeSource<LocatedRef>> NodeSource<BlobRef>
         let loc_key = LocKey::meta(self.kind.code(), &reference.blob_id)?;
         self.read(&loc_key)
     }
+
+    fn validate(&mut self, reference: &BlobRef) -> Result<(), ReadError> {
+        // The location tree must name a pack for the blob and the table must list it: the same
+        // lookups `sealed` makes, without opening the pack.
+        let loc_key = LocKey::meta(self.kind.code(), &reference.blob_id)?;
+        let pack_id = self.locations.pack_of(&loc_key)?;
+        self.table.record(&pack_id).ok_or(FormatError::MissingKey)?;
+        Ok(())
+    }
 }
 
 impl<S: ShardSource, L: NodeSource<LocatedRef>> NodeSource<BlobRef>
@@ -84,5 +93,9 @@ impl<S: ShardSource, L: NodeSource<LocatedRef>> NodeSource<BlobRef>
 {
     fn sealed(&mut self, reference: &BlobRef) -> Result<Vec<u8>, ReadError> {
         (**self).sealed(reference)
+    }
+
+    fn validate(&mut self, reference: &BlobRef) -> Result<(), ReadError> {
+        (**self).validate(reference)
     }
 }

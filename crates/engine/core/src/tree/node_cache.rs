@@ -1,0 +1,475 @@
+//! A cache of verified tree nodes, bounded in bytes (F-014, F-023, T-31, T-39).
+//!
+//! What it holds is a node that passed every check of a read: its hash against its reference, its
+//! seal under the epoch's key, its CBOR and structure, and its place (level, leaf count, first
+//! key and upper bound) under the parent that named it. The decrypted bytes (paths, wrapped keys)
+//! live in protected memory (`SecretBuf`, wiped when the entry leaves, on every path); the rest
+//! of an entry is its item offsets, the pack record of a located reference and the bookkeeping,
+//! none of it secret. A hit is searched in place: only the entries a binary search probes are
+//! decoded, never the node.
+//!
+//! The key is the vault, the kind of tree, the blob ID, the blob hash and the epoch. What differs
+//! with the parent (level, count, first key, upper bound) and with a located reference (its pack
+//! record, offset and length) is checked again on every hit, so nothing is answered for another
+//! vault, kind, epoch or reference. A reader checks on every hit that its keyring still holds
+//! the epoch's key.
+//!
+//! A hit returns the node as it was verified, even if the store has since lost or changed the
+//! pack: the reference's hash commits to the bytes, so the answer is the one the signed root names
+//! and not what the store holds now. That is right for reading and for the lookups of a commit;
+//! it is wrong for anything whose purpose is to look at the store: the read-back and the final
+//! check of a commit (FS-88), `verify_trees` and a scrub never get a cache, and the commit's own
+//! cache starts empty in the commit, so what decides reuse is read and verified in it (FS-91).
+//!
+//! The bound counts, for each entry, the pages of its protected buffer and its two guard pages,
+//! its offsets, its pack record and a fixed amount for the map slots, the key and the headers
+//! (`overhead`). An entry whose weight passes the bound is read and not kept. Eviction is least
+//! recently used, one entry at a time, only when an entry that passed every check is about to be
+//! kept, so a failed read evicts nothing; a reader who picks what to read can only replace the
+//! cache's content, never grow it or slow a read below what it costs without the cache. A memory
+//! failure while keeping an entry is not an error: the entry is not kept.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use crypthix_crypto::secure_mem::SecretBuf;
+use crypthix_types::cbor::{Document, Limits};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{BlobId, Epoch, VaultId};
+
+use crate::error::ReadError;
+use crate::table::PackRecord;
+use crate::tree::node::Child;
+use crate::tree::{TreeEntry, TreeRef};
+
+/// The default bound of a [`NodeCache`]: 16 MiB.
+pub const DEFAULT_NODE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// A page, the unit a protected buffer takes, and the guard page on each side of it.
+const PAGE: usize = 4096;
+/// What an entry costs beyond its pages, offsets and record: the map slots, the key, the headers,
+/// the recency list.
+const OVERHEAD: usize = 512;
+
+/// What a [`NodeCache`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NodeCacheStats {
+    /// Reads answered from the cache.
+    pub hits: u64,
+    /// Reads that went to the source.
+    pub misses: u64,
+    /// Nodes kept.
+    pub inserts: u64,
+    /// Nodes that left to make room.
+    pub evictions: u64,
+    /// Nodes read and not kept: over the bound, or no protected memory.
+    pub refused: u64,
+}
+
+/// What was verified about a node: the vault, the kind of tree, the blob, its hash and its epoch.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct NodeKey {
+    pub(crate) vault: VaultId,
+    pub(crate) kind: u8,
+    pub(crate) blob_id: BlobId,
+    pub(crate) blob_hash: [u8; 32],
+    pub(crate) epoch: Epoch,
+}
+
+/// Where a located reference said its node lies: its pack record, offset and length, which a
+/// cached node is compared with on every hit.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Locator {
+    pub(crate) record: PackRecord,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+}
+
+impl Locator {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>() + self.record.shard_ids.len() * 32 + self.record.wrap.len()
+    }
+}
+
+/// A node that passed every check, kept as its verified CBOR plus where its items lie.
+pub(crate) struct CachedNode {
+    plain: SecretBuf,
+    /// The byte range of each item of the node's array.
+    items: Vec<(u32, u32)>,
+    level: u8,
+    count: u64,
+    locator: Option<Locator>,
+    weight: usize,
+}
+
+struct Slot {
+    node: Arc<CachedNode>,
+    tick: u64,
+}
+
+struct State {
+    map: HashMap<NodeKey, Slot>,
+    /// Entries from the least recently used (smallest tick) to the most.
+    recency: BTreeMap<u64, NodeKey>,
+    tick: u64,
+    bytes: usize,
+    stats: NodeCacheStats,
+}
+
+/// A cache of verified tree nodes, bounded in bytes: see the [module](self) for what it holds,
+/// what it never answers and what it counts. It is shared by threads (`&NodeCache`); no lock is
+/// held while a backend is read or a caller's code runs.
+pub struct NodeCache {
+    limit: usize,
+    state: Mutex<State>,
+}
+
+impl NodeCache {
+    /// A cache of at most `limit` bytes, every overhead counted; 0 turns it off.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(State {
+                map: HashMap::new(),
+                recency: BTreeMap::new(),
+                tick: 0,
+                bytes: 0,
+                stats: NodeCacheStats::default(),
+            }),
+        }
+    }
+
+    /// The bound.
+    #[must_use]
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// The bytes held, every overhead counted: never more than [`limit`](Self::limit).
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.bytes)
+    }
+
+    /// The nodes held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.map.len())
+    }
+
+    /// Whether nothing is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// What the cache did so far.
+    #[must_use]
+    pub fn stats(&self) -> NodeCacheStats {
+        self.state
+            .lock()
+            .map_or_else(|_| NodeCacheStats::default(), |state| state.stats)
+    }
+
+    /// The weakest protection level of the nodes held, `None` if it holds none: a node's bytes
+    /// are in a protected buffer, never on the heap (T-31).
+    #[must_use]
+    pub fn weakest_level(&self) -> Option<crypthix_crypto::secure_mem::Level> {
+        let state = self.state.lock().ok()?;
+        state
+            .map
+            .values()
+            .filter_map(|slot| slot.node.plain.level())
+            .min()
+    }
+
+    /// Drops every node; each is wiped as its last holder lets it go.
+    pub fn clear(&self) {
+        let dropped = self.state.lock().map(|mut state| {
+            state.recency.clear();
+            state.bytes = 0;
+            std::mem::take(&mut state.map)
+        });
+        drop(dropped);
+    }
+
+    /// The bytes an entry of `len` bytes of CBOR with `items` items and `locator` counts.
+    pub(crate) fn weight(len: usize, items: usize, locator: Option<&Locator>) -> usize {
+        len.div_ceil(PAGE)
+            .max(1)
+            .saturating_mul(PAGE)
+            .saturating_add(2 * PAGE)
+            .saturating_add(items.saturating_mul(std::mem::size_of::<(u32, u32)>()))
+            .saturating_add(locator.map_or(0, Locator::weight))
+            .saturating_add(OVERHEAD)
+    }
+
+    /// The node for `key`, marked as used; `None` for a miss. No lock is held afterwards.
+    pub(crate) fn lookup(&self, key: &NodeKey) -> Option<Arc<CachedNode>> {
+        let mut state = self.state.lock().ok()?;
+        state.tick += 1;
+        let tick = state.tick;
+        let State {
+            map,
+            recency,
+            stats,
+            ..
+        } = &mut *state;
+        if let Some(slot) = map.get_mut(key) {
+            recency.remove(&slot.tick);
+            recency.insert(tick, key.clone());
+            slot.tick = tick;
+            stats.hits += 1;
+            return Some(Arc::clone(&slot.node));
+        }
+        stats.misses += 1;
+        None
+    }
+
+    /// Keeps a node that passed every check: `plain` is its verified CBOR. Nothing is kept, and
+    /// nothing is evicted, if it is over the bound, if protected memory cannot be had or if the
+    /// node cannot be indexed; none of that is an error.
+    pub(crate) fn insert(
+        &self,
+        key: NodeKey,
+        plain: &[u8],
+        level: u8,
+        count: u64,
+        locator: Option<Locator>,
+    ) {
+        let Ok(items) = item_ranges(plain) else {
+            return;
+        };
+        let weight = Self::weight(plain.len(), items.len(), locator.as_ref());
+        let refuse = |this: &Self| {
+            if let Ok(mut state) = this.state.lock() {
+                state.stats.refused += 1;
+            }
+        };
+        if weight > self.limit {
+            refuse(self);
+            return;
+        }
+        #[cfg(test)]
+        if crate::fault::allocation().is_err() {
+            refuse(self);
+            return;
+        }
+        let Ok(secret) = SecretBuf::try_copy_from(plain) else {
+            refuse(self);
+            return;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.map.contains_key(&key) {
+            return;
+        }
+        let mut evicted = Vec::new();
+        while state.bytes + weight > self.limit {
+            let Some((_, oldest)) = state.recency.pop_first() else {
+                break;
+            };
+            if let Some(slot) = state.map.remove(&oldest) {
+                state.bytes -= slot.node.weight;
+                state.stats.evictions += 1;
+                evicted.push(slot.node);
+            }
+        }
+        state.tick += 1;
+        let tick = state.tick;
+        state.bytes += weight;
+        state.stats.inserts += 1;
+        state.recency.insert(tick, key.clone());
+        state.map.insert(
+            key,
+            Slot {
+                node: Arc::new(CachedNode {
+                    plain: secret,
+                    items,
+                    level,
+                    count,
+                    locator,
+                    weight,
+                }),
+                tick,
+            },
+        );
+        // The evicted nodes are wiped here, outside the lock.
+        drop(state);
+        drop(evicted);
+    }
+}
+
+impl Default for NodeCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_NODE_CACHE_BYTES)
+    }
+}
+
+/// Prints the sizes, never a node.
+impl fmt::Debug for NodeCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeCache")
+            .field("limit", &self.limit)
+            .field("bytes", &self.bytes())
+            .field("nodes", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for CachedNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedNode")
+            .field("level", &self.level)
+            .field("items", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The byte range of each item of the array of the node `plain`: one parse, at insertion.
+fn item_ranges(plain: &[u8]) -> Result<Vec<(u32, u32)>, FormatError> {
+    let document = Document::parse(plain, &Limits::FORMAT_0)?;
+    let mut map = document.root().map()?;
+    let _level = map.required(-1)?.uint()?;
+    let items = map.required(-2)?.array()?;
+    let base = plain.as_ptr() as usize;
+    let mut ranges = Vec::with_capacity(items.len());
+    for item in items {
+        let bytes = item?.raw().as_bytes();
+        let start = (bytes.as_ptr() as usize)
+            .checked_sub(base)
+            .ok_or(FormatError::Layout)?;
+        let end = start.checked_add(bytes.len()).ok_or(FormatError::Layout)?;
+        if end > plain.len() {
+            return Err(FormatError::Layout);
+        }
+        ranges.push((
+            u32::try_from(start).map_err(|_| FormatError::Limit)?,
+            u32::try_from(end).map_err(|_| FormatError::Limit)?,
+        ));
+    }
+    Ok(ranges)
+}
+
+impl CachedNode {
+    pub(crate) const fn level(&self) -> u8 {
+        self.level
+    }
+
+    pub(crate) const fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub(crate) const fn locator(&self) -> Option<&Locator> {
+        self.locator.as_ref()
+    }
+
+    /// The verified CBOR.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.plain.as_slice()
+    }
+
+    fn item(&self, at: usize) -> Result<Document<'_>, FormatError> {
+        let (start, end) = *self.items.get(at).ok_or(FormatError::Merkle)?;
+        let bytes = self
+            .bytes()
+            .get(start as usize..end as usize)
+            .ok_or(FormatError::Merkle)?;
+        Document::parse(bytes, &Limits::FORMAT_0)
+    }
+
+    /// The first key of child `at` of an inner node.
+    fn child_key(&self, at: usize) -> Result<Vec<u8>, FormatError> {
+        let item = self.item(at)?;
+        let mut fields = item.root().map()?;
+        Ok(fields.required(-1)?.bytes()?.to_vec())
+    }
+
+    /// The key of entry `at` of a leaf.
+    fn entry_key<E: TreeEntry>(&self, at: usize) -> Result<Vec<u8>, FormatError> {
+        let item = self.item(at)?;
+        Ok(E::read(item.root())?.key().into_owned())
+    }
+
+    /// The first key of the node: its first item's key; `None` for an empty leaf.
+    pub(crate) fn first_key<E: TreeEntry>(&self) -> Result<Option<Vec<u8>>, FormatError> {
+        self.edge_key::<E>(0)
+    }
+
+    /// The last key of a leaf, or the first key of the last child: what the node shows without
+    /// reading a child.
+    pub(crate) fn last_key<E: TreeEntry>(&self) -> Result<Option<Vec<u8>>, FormatError> {
+        match self.items.len() {
+            0 => Ok(None),
+            len => self.edge_key::<E>(len - 1),
+        }
+    }
+
+    fn edge_key<E: TreeEntry>(&self, at: usize) -> Result<Option<Vec<u8>>, FormatError> {
+        if self.items.is_empty() {
+            return Ok(None);
+        }
+        if self.level == 0 {
+            self.entry_key::<E>(at).map(Some)
+        } else {
+            self.child_key(at).map(Some)
+        }
+    }
+
+    /// The entry of a leaf with `key`, searched in place.
+    pub(crate) fn find_entry<E: TreeEntry>(&self, key: &[u8]) -> Result<Option<E>, ReadError> {
+        let (mut lo, mut hi) = (0usize, self.items.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let item = self.item(mid)?;
+            let entry = E::read(item.root())?;
+            match entry.key().as_ref().cmp(key) {
+                std::cmp::Ordering::Equal => return Ok(Some(entry)),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Ok(None)
+    }
+
+    /// The child of an inner node under which `key` lies (a key below the first child's goes to
+    /// the first child), and the first key of the next child if there is one: searched in place.
+    pub(crate) fn find_child<R: TreeRef>(
+        &self,
+        key: &[u8],
+        parent: &R,
+    ) -> Result<(Child<R>, Option<Vec<u8>>), ReadError> {
+        // The number of children whose first key is at most `key`.
+        let (mut lo, mut hi) = (0usize, self.items.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.child_key(mid)?.as_slice() <= key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let index = lo.saturating_sub(1);
+        let item = self.item(index)?;
+        let mut fields = item.root().map()?;
+        let first_key = fields.required(-1)?.bytes()?.to_vec();
+        let reference = R::read_child(fields.required(-2)?, Some(parent))?;
+        let count = fields.required(-3)?.uint()?;
+        let next = if index + 1 < self.items.len() {
+            Some(self.child_key(index + 1)?)
+        } else {
+            None
+        };
+        Ok((
+            Child {
+                first_key,
+                reference,
+                count,
+            },
+            next,
+        ))
+    }
+}

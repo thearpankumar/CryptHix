@@ -47,6 +47,10 @@ pub struct WriterLimits {
     /// 17 MB at the default; a root that names more is refused with `Limit` before anything is
     /// read.
     pub candidate_entries: u64,
+    /// Bytes of verified tree nodes a commit keeps for its own lookups, every overhead counted
+    /// (a cache made for the commit, empty when it starts, never used by its read-back or its
+    /// final check); 0 turns it off. Nodes are held in protected memory.
+    pub node_cache_bytes: usize,
 }
 
 impl WriterLimits {
@@ -60,6 +64,7 @@ impl WriterLimits {
         pending_meta_bytes: 128 * 1024 * 1024,
         manifest_budget: MANIFEST_CHUNK_LIST_BUDGET,
         candidate_entries: 262_144,
+        node_cache_bytes: crate::tree::DEFAULT_NODE_CACHE_BYTES,
     };
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.

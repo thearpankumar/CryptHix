@@ -17,6 +17,19 @@ pub trait NodeSource<R> {
     /// [`ReadError::NotFound`] if the source does not hold it, or any error of a failed
     /// pack-level check.
     fn sealed(&mut self, reference: &R) -> Result<Vec<u8>, ReadError>;
+
+    /// The checks of [`sealed`](Self::sealed) that do not depend on the blob's bytes, for a node
+    /// answered from a cache of verified nodes: that this reader can find the blob where the
+    /// reference says and that the record it carries is the table's. The default checks nothing
+    /// (a plain closure has nothing to check).
+    ///
+    /// # Errors
+    ///
+    /// The error `sealed` would give for the same fault.
+    fn validate(&mut self, reference: &R) -> Result<(), ReadError> {
+        let _ = reference;
+        Ok(())
+    }
 }
 
 impl<R, F> NodeSource<R> for F
