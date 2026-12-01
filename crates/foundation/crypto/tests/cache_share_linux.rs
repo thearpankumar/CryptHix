@@ -1,4 +1,4 @@
-//! The locked memory that caches may take together (T-31, F-050), in processes of their own
+//! The locked memory that caches may take together (T-31), in processes of their own
 //! whose `RLIMIT_MEMLOCK` is set for the child only.
 #![cfg(all(target_os = "linux", not(miri)))]
 

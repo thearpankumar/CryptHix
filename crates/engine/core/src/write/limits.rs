@@ -90,6 +90,14 @@ pub struct WriterLimits {
     /// ([`PackTableFull`](crate::error::WriteError::PackTableFull)). At most
     /// [`MAX_PACK_TABLE_BYTES`](crate::table::MAX_PACK_TABLE_BYTES).
     pub pack_table_bytes: u64,
+    /// The bytes of the inline records the located refs of the new pack table carry, one for each
+    /// pack that holds a node of the table (the reader's `PackLimits::inline_bytes`, FS-87): the
+    /// packs of the table's own nodes are counted against it as they are stored, and with a base
+    /// the inline records its table carries are counted as if all were kept, so a commit never
+    /// writes a table a reader with the same limit refuses (it may stop one the reader would
+    /// accept, never the other way). At most
+    /// [`MAX_PACK_INLINE_BYTES`](crate::table::MAX_PACK_INLINE_BYTES).
+    pub pack_inline_bytes: u64,
 }
 
 impl WriterLimits {
@@ -107,6 +115,7 @@ impl WriterLimits {
         max_changes: 131_072,
         pack_records: crate::table::MAX_PACK_RECORDS,
         pack_table_bytes: crate::table::MAX_PACK_TABLE_BYTES,
+        pack_inline_bytes: crate::table::MAX_PACK_INLINE_BYTES,
     };
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.
@@ -124,6 +133,8 @@ impl WriterLimits {
             && self.pack_records <= crate::table::MAX_PACK_RECORDS
             && self.pack_table_bytes >= 1
             && self.pack_table_bytes <= crate::table::MAX_PACK_TABLE_BYTES
+            && self.pack_inline_bytes >= 1
+            && self.pack_inline_bytes <= crate::table::MAX_PACK_INLINE_BYTES
     }
 }
 

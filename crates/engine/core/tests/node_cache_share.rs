@@ -22,12 +22,38 @@ use vault::{TestVault, committed, put_owned};
 const CHILD: &str = "CRYPTHIX_TEST_CHILD";
 const CHILD_DONE: &str = "child checks passed:";
 
+/// Whether the hard `RLIMIT_MEMLOCK` lets a child raise its soft limit to `kib` KiB. Where it
+/// does not the test skips and says so on standard error, and fails where
+/// `CRYPTHIX_REQUIRE_SECRETMEM=1` says the system has what the check needs (CI sets it).
+#[expect(clippy::print_stderr, reason = "a skipped check says so")]
+fn hard_limit_allows(kib: u64) -> bool {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -H -l")
+        .output()
+        .expect("runs sh");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let hard = text.trim();
+    if hard == "unlimited" || hard.parse::<u64>().is_ok_and(|hard| hard >= kib) {
+        return true;
+    }
+    assert!(
+        std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_none_or(|value| value != "1"),
+        "the hard RLIMIT_MEMLOCK is {hard} KiB, below the {kib} KiB the check needs, but CRYPTHIX_REQUIRE_SECRETMEM=1"
+    );
+    eprintln!("skipped: the hard RLIMIT_MEMLOCK ({hard} KiB) is below {kib} KiB");
+    false
+}
+
 /// Runs `body` in a process of its own with the soft `RLIMIT_MEMLOCK` at `kib` KiB.
 #[expect(clippy::print_stdout, reason = "tells the parent test the checks ran")]
 fn in_child(name: &str, kib: u64, body: fn()) {
     if std::env::var_os(CHILD).is_some_and(|child| child == name) {
         body();
         println!("{CHILD_DONE} {name}");
+        return;
+    }
+    if !hard_limit_allows(kib) {
         return;
     }
     let exe = std::env::current_exe().expect("test binary");

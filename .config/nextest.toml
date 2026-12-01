@@ -48,6 +48,7 @@ regions_are_wiped_before_they_are_freed\
 ))
 | (binary_id(crypthix-crypto::zstd_memory_linux) & test(=a_small_context_is_locked_when_the_limit_has_room))
 | binary_id(crypthix-crypto::cache_share_linux)
+| binary_id(crypthix-core::node_cache_share)
 """
 success-output = "final"
 

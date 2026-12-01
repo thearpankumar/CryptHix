@@ -655,9 +655,15 @@ impl<'a> Writer<'a> {
         );
         own.release();
         let new_records: Vec<PackRecord> = std::mem::take(&mut state.out.records);
-        // The pack table's own packs are not listed in it: no room to keep.
+        // The pack table's own packs are not listed in it, so they take no record room; each of
+        // them is cloned inline by the located refs of its nodes, which a reader counts against
+        // its inline limit (FS-87): the inline records of the base's table, all of them taken as
+        // kept, and each own pack as it is stored.
         state.out.room = u64::MAX;
-        state.out.byte_room = u64::MAX;
+        state.out.byte_room = self
+            .limits
+            .pack_inline_bytes
+            .saturating_sub(base.map_or(0, |reader| reader.table.inline_weight()));
         let place = LocatedPlacer::new(
             &ctx.store,
             &mut state.out,

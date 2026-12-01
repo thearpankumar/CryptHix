@@ -681,3 +681,125 @@ mod leaving {
         assert_eq!(copies(&marker) - base, 0, "dropped with the cache");
     }
 }
+
+/// The eviction that makes room when the caches' share has none, run on the cache's own
+/// accounting with a model of the share in place of the allocator: the real allocator and the
+/// share are run by `tests/node_cache_share.rs`, in processes of their own.
+mod share_model {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crypthix_crypto::secure_mem::SecretBuf;
+    use crypthix_types::id::BlobId;
+
+    use crate::table::epoch_keys_tests::vault;
+    use crate::table::test_support::epoch;
+    use crate::tree::node_cache::{Allocator, NodeCache, NodeKey};
+
+    fn key(n: u8) -> NodeKey {
+        NodeKey {
+            vault: vault(),
+            kind: 4,
+            blob_id: BlobId::try_from_bytes([n; 32]).expect("non-zero"),
+            blob_hash: [n; 32],
+            epoch: epoch(2),
+        }
+    }
+
+    fn node(n: u8) -> Vec<u8> {
+        let mut cbor = vec![0xa2, 0x20, 0x00, 0x21, 0x81, 0x58, 0x28];
+        cbor.extend_from_slice(&[n; 40]);
+        cbor
+    }
+
+    fn put(cache: &NodeCache, n: u8) {
+        cache.insert(key(n), &node(n), 0, 1, None);
+    }
+
+    /// An allocator whose share is full while `full` is set, and that counts its calls.
+    fn allocator(full: &Arc<AtomicBool>, calls: &Arc<AtomicUsize>) -> Allocator {
+        let (full, calls) = (Arc::clone(full), Arc::clone(calls));
+        Box::new(move |plain| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if full.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            SecretBuf::try_copy_from(plain).map(Some).map_err(|_| ())
+        })
+    }
+
+    #[test]
+    fn a_node_a_reader_holds_is_not_let_go_to_make_room_that_it_would_not_free() {
+        let (full, calls) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let cache = NodeCache::with_allocator(usize::MAX, allocator(&full, &calls));
+        for n in 1..=3 {
+            put(&cache, n);
+        }
+        let held: Vec<_> = (1..=3)
+            .map(|n| cache.lookup(&key(n)).expect("kept"))
+            .collect();
+        full.store(true, Ordering::SeqCst);
+        // The share is full and every node is held: letting one go would free nothing.
+        put(&cache, 4);
+        assert_eq!((cache.len(), cache.stats().evictions), (3, 0));
+        assert_eq!(cache.recount_locked(), cache.locked_bytes());
+        // One reader lets go: only that node is let go, and the retry still finds no room.
+        let mut held = held;
+        drop(held.remove(0));
+        put(&cache, 5);
+        assert_eq!((cache.len(), cache.stats().evictions), (2, 1));
+        assert_eq!(cache.recount_locked(), cache.locked_bytes());
+        assert!(cache.lookup(&key(5)).is_none() && cache.lookup(&key(4)).is_none());
+    }
+
+    #[test]
+    fn a_share_that_frees_up_after_an_eviction_keeps_the_new_node_and_one_eviction_is_all() {
+        let (full, calls) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let armed = Arc::new(AtomicBool::new(false));
+        let inner = allocator(&full, &calls);
+        let alloc: Allocator = {
+            let armed = Arc::clone(&armed);
+            Box::new(move |plain| {
+                if armed.swap(false, Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                inner(plain)
+            })
+        };
+        let cache = NodeCache::with_allocator(usize::MAX, alloc);
+        for n in 1..=3 {
+            put(&cache, n);
+        }
+        armed.store(true, Ordering::SeqCst);
+        put(&cache, 4);
+        assert_eq!(
+            (cache.len(), cache.stats().evictions),
+            (3, 1),
+            "the oldest left"
+        );
+        assert!(cache.lookup(&key(1)).is_none() && cache.lookup(&key(4)).is_some());
+        assert_eq!(cache.recount_locked(), cache.locked_bytes());
+    }
+
+    #[test]
+    fn a_node_already_kept_makes_no_buffer_and_lets_nothing_go() {
+        let (full, calls) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let cache = NodeCache::with_allocator(usize::MAX, allocator(&full, &calls));
+        put(&cache, 1);
+        put(&cache, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        full.store(true, Ordering::SeqCst);
+        put(&cache, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no buffer for a node kept");
+        assert_eq!((cache.len(), cache.stats().evictions), (2, 0));
+    }
+}

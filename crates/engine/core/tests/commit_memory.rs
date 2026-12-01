@@ -483,6 +483,69 @@ mod pack_table_limit {
         );
     }
 
+    /// The inline records of the located refs of the table's own nodes are bounded by one rule for
+    /// the reader and the writer: a table at the limit is written and read, one byte past it is
+    /// neither, and a writer never puts a root that a reader with the same limit refuses.
+    #[test]
+    fn a_writer_and_a_reader_agree_on_the_inline_limit_at_the_limit_and_one_byte_past_it() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let first = vault.open_root(&file, &LastAccepted::Nothing);
+        let read = |bytes: u64| {
+            VaultReader::open_within(
+                &backend,
+                &vault.ring,
+                TreeRoots::from(&first),
+                ReadMode::Uncached,
+                None,
+                PackLimits {
+                    inline_bytes: bytes,
+                    ..PackLimits::FORMAT_0
+                },
+            )
+        };
+        let inline = read(u64::MAX).expect("opens").pack_table().inline_weight();
+        assert!(inline >= 200, "{inline}");
+        assert!(read(inline).is_ok(), "at the limit");
+        assert_eq!(
+            read(inline - 1).map(|_| ()),
+            Err(ReadError::Format(FormatError::Limit)),
+            "one byte past it"
+        );
+        let with = |bytes: u64| TestVault {
+            limits: WriterLimits {
+                pack_inline_bytes: bytes,
+                ..WriterLimits::DEFAULT
+            },
+            ..TestVault::new()
+        };
+        assert!(
+            with(inline)
+                .commit_to(&MemoryBackend::new(), Base::Empty, put("a"))
+                .is_ok(),
+            "at the limit"
+        );
+        let tight = MemoryBackend::new();
+        let stopped = with(inline - 1).commit_to(&tight, Base::Empty, put("a"));
+        assert!(
+            matches!(stopped, Err(WriteError::PackTableFull)),
+            "{:?}",
+            stopped.map(|_| ())
+        );
+        assert!(
+            !tight
+                .files()
+                .keys()
+                .any(|key| matches!(key, StoreKey::Root(_))),
+            "no root was put"
+        );
+    }
+
     #[test]
     fn a_root_whose_table_already_takes_the_byte_limit_is_refused_before_anything_is_stored() {
         let vault = TestVault::new();

@@ -146,7 +146,16 @@ struct State {
 pub struct NodeCache {
     limit: usize,
     state: Mutex<State>,
+    alloc: Allocator,
 }
+
+/// What gives a node its buffer: a locked one within the caches' share, `Ok(None)` if the share
+/// has no room or nothing can be locked, `Err` if memory failed. The cache's own accounting (the
+/// eviction that makes room, the bytes it counts, the refusals) is the same whatever fills this
+/// place; a unit test puts a model of the share here, because unit tests run side by side in
+/// one process whose working buffers hold the share at any moment, and the real allocator is
+/// run by `tests/node_cache_share.rs`, in processes of their own with their own limits.
+pub(crate) type Allocator = Box<dyn Fn(&[u8]) -> Result<Option<SecretBuf>, ()> + Send + Sync>;
 
 impl NodeCache {
     /// The most entries any limit allows: each entry is three memory areas (two guard pages and
@@ -159,8 +168,14 @@ impl NodeCache {
     /// what 2,048 of the smallest entries weigh is clamped to it.
     #[must_use]
     pub fn new(limit: usize) -> Self {
+        Self::with_allocator(limit, Self::default_allocator())
+    }
+
+    /// A cache whose nodes get their buffers from `alloc`.
+    pub(crate) fn with_allocator(limit: usize, alloc: Allocator) -> Self {
         let limit = limit.min(Self::MAX_ENTRIES * Self::weight(1, 1, None));
         Self {
+            alloc,
             limit,
             state: Mutex::new(State {
                 map: HashMap::new(),
@@ -306,6 +321,14 @@ impl NodeCache {
             refuse(self);
             return;
         }
+        // A node already kept costs nothing: no buffer is made, and nothing is let go for it.
+        if self
+            .state
+            .lock()
+            .is_ok_and(|state| state.map.contains_key(&key))
+        {
+            return;
+        }
         let Some(secret) = self.allocate(plain) else {
             refuse(self);
             return;
@@ -360,14 +383,14 @@ impl NodeCache {
 impl NodeCache {
     /// A locked buffer for `plain` within the caches' share of the lock limit, or `None`: the
     /// share has no room, nothing can be locked here, or memory failed. When the share has no
-    /// room and this cache holds nodes that would free enough, its least recently used ones are
-    /// let go first, since the node being kept is the newest: their share comes back as they are
-    /// dropped, outside the lock, and the allocation is tried once more. Nothing is ever kept
-    /// below `Locked`.
+    /// room, this cache lets go of its least recently used nodes that no reader holds, if those
+    /// free enough, and tries once more; a node a reader still holds frees nothing when it
+    /// leaves the map, so none is let go for nothing, and nothing is evicted at all when the
+    /// unheld nodes would not cover the need. Nothing is ever kept below `Locked`.
     fn allocate(&self, plain: &[u8]) -> Option<SecretBuf> {
         // `Err` is memory failing, which letting go of nodes does not cure; `Ok(None)` is a
         // share with no room.
-        match Self::allocate_once(plain) {
+        match (self.alloc)(plain) {
             Ok(Some(secret)) => return Some(secret),
             Ok(None) => {}
             Err(()) => return None,
@@ -375,39 +398,41 @@ impl NodeCache {
         let need = SecretBuf::locked_len_for(plain.len());
         let freed = {
             let mut state = self.state.lock().ok()?;
-            if state.locked < need {
+            let mut chosen = Vec::new();
+            let mut got = 0_usize;
+            for (tick, key) in &state.recency {
+                if got >= need {
+                    break;
+                }
+                if let Some(slot) = state.map.get(key)
+                    && Arc::strong_count(&slot.node) == 1
+                {
+                    got += slot.node.locked;
+                    chosen.push((*tick, key.clone()));
+                }
+            }
+            if got < need {
                 return None;
             }
             let mut freed = Vec::new();
-            let mut got = 0;
-            while got < need {
-                let (_, oldest) = state.recency.pop_first()?;
-                if let Some(slot) = state.map.remove(&oldest) {
+            for (tick, key) in chosen {
+                state.recency.remove(&tick);
+                if let Some(slot) = state.map.remove(&key) {
                     state.bytes -= slot.node.weight;
                     state.locked -= slot.node.locked;
                     state.stats.evictions += 1;
-                    got += slot.node.locked;
                     freed.push(slot.node);
                 }
             }
             freed
         };
-        // Wiped and unlocked here, outside the lock; a hit a reader still holds keeps its
-        // buffer, and its share, until the reader lets go.
+        // Wiped and unlocked here, outside the lock.
         drop(freed);
-        Self::allocate_once(plain).ok().flatten()
+        (self.alloc)(plain).ok().flatten()
     }
 
-    /// The bytes of the lock limit `secret` holds.
-    #[cfg(not(test))]
-    fn locked_of(secret: &SecretBuf) -> usize {
-        secret.locked_len()
-    }
-
-    /// In the unit tests the buffers are not counted in the share (see `allocate_once`), so what
-    /// they would hold if they were is counted instead: the accounting of this cache is the same
-    /// arithmetic whatever the other tests of the process hold.
-    #[cfg(test)]
+    /// The bytes of the lock limit `secret` holds: every buffer the allocator gives is locked,
+    /// so its data pages.
     fn locked_of(secret: &SecretBuf) -> usize {
         SecretBuf::locked_len_for(secret.len())
     }
@@ -420,9 +445,10 @@ impl NodeCache {
         })
     }
 
+    /// The real allocation: a copy locked within the caches' share.
     #[cfg(not(test))]
-    fn allocate_once(plain: &[u8]) -> Result<Option<SecretBuf>, ()> {
-        SecretBuf::try_copy_for_cache(plain).map_err(|_| ())
+    fn default_allocator() -> Allocator {
+        Box::new(|plain| SecretBuf::try_copy_for_cache(plain).map_err(|_| ()))
     }
 
     /// The unit tests of this crate run side by side in one process, where working buffers of
@@ -431,9 +457,11 @@ impl NodeCache {
     /// real allocation, with the share, is what `tests/node_cache_share.rs` runs, in processes
     /// of their own with the limits set for them.
     #[cfg(test)]
-    fn allocate_once(plain: &[u8]) -> Result<Option<SecretBuf>, ()> {
-        crate::fault::allocation().map_err(|_| ())?;
-        SecretBuf::try_copy_from(plain).map(Some).map_err(|_| ())
+    fn default_allocator() -> Allocator {
+        Box::new(|plain| {
+            crate::fault::allocation().map_err(|_| ())?;
+            SecretBuf::try_copy_from(plain).map(Some).map_err(|_| ())
+        })
     }
 }
 
