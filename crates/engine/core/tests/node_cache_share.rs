@@ -302,3 +302,38 @@ fn many_threads_with_caches_never_pass_the_share_and_give_it_all_back() {
         },
     );
 }
+
+/// A working buffer that fits the buffers' share alone but not beside full caches (more than
+/// the `WORKING_RESERVE` the caches leave: Argon2id's blocks are such a buffer) is locked: the
+/// caches give back what no reader holds (F-057). Caches that readers hold keep their nodes.
+#[test]
+fn a_working_buffer_larger_than_the_reserve_is_locked_beside_full_caches() {
+    in_child(
+        "a_working_buffer_larger_than_the_reserve_is_locked_beside_full_caches",
+        8 * 1024,
+        || {
+            let files = 9_000;
+            let (vault, backend, root) = world(files);
+            let mut caches: Vec<NodeCache> = Vec::new();
+            while caches.last().is_none_or(|last| last.stats().refused == 0) {
+                assert!(caches.len() < 8, "the share is never spent");
+                caches.push(small_cache());
+                let last = caches.last().expect("just pushed");
+                let step = if caches.len() == 1 { 1 } else { 40 };
+                read_paths(&open(&vault, &backend, &root, last), files, 0, step);
+            }
+            let status = secure_mem::status();
+            assert!(status.cache_locked > status.cache_share / 2, "{status:?}");
+            // 6 MiB beside 2.5 MiB of caches in 6.5 MiB: 4 MiB is all the reserve promises.
+            let big = SecretBuf::try_zeroed(6 * 1024 * 1024).expect("working buffer");
+            assert_eq!(big.level(), Some(Level::Locked));
+            assert!(secure_mem::status().cache_locked < status.cache_locked);
+            // The caches still work and still hold what is left.
+            let first = caches.first().expect("a cache");
+            read_paths(&open(&vault, &backend, &root, first), files, 0, 7);
+            drop(big);
+            drop(caches);
+            assert_eq!(secure_mem::status().cache_locked, 0);
+        },
+    );
+}

@@ -36,7 +36,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(all(target_os = "linux", not(miri)))]
-use crate::secure_mem::global;
+use crate::secure_mem::{global, reclaim};
 
 /// Which share of the limit a mapping is charged to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,12 +46,17 @@ pub(crate) enum Budget {
     /// Plaintext buffers, up to what the key reserve leaves of the limit.
     Buffers,
     /// Locked buffers of long-lived caches: counted here and in [`Budget::Buffers`], up to a
-    /// fixed share of it that leaves [`WORKING_RESERVE`] for working buffers.
+    /// fixed share of it that leaves [`WORKING_RESERVE`] for working buffers; a larger working
+    /// buffer is made room for by the caches giving back (see `reclaim`).
     Cache,
 }
 
-/// Bytes of the buffers' share of the lock limit that caches never lock, so working buffers
-/// (plaintext, the chunker window, zstd contexts, passphrases, Argon2id) always keep them.
+/// Bytes of the buffers' share of the lock limit that caches never lock, so working buffers of
+/// up to this size (plaintext, the chunker window, zstd contexts, passphrases) find them free
+/// without asking anyone. It does not cover Argon2id, which needs 256 MiB to 4 GiB: a larger
+/// working buffer is not given a lower level for a cache, because a refused working charge makes
+/// the registered caches give back what no reader holds and is then tried again
+/// ([`reclaim`](crate::secure_mem::register_reclaimer)).
 pub const WORKING_RESERVE: usize = 4 * 1024 * 1024;
 
 /// The most all caches of a process lock together, whatever the limit is.
@@ -140,7 +145,36 @@ pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
             share(Budget::Cache, limit, reserve),
         );
     }
-    charge_on(counter(budget), bytes, share(budget, limit, reserve))
+    let (counter, room) = (counter(budget), share(budget, limit, reserve));
+    if charge_on(counter, bytes, room) {
+        return true;
+    }
+    // A working buffer is never given a lower level for memory a cache could give back: the
+    // caches are asked for the shortfall, then the charge is tried once more (see `reclaim`).
+    // Keys have a share of their own that no cache draws on.
+    if budget != Budget::Buffers {
+        return false;
+    }
+    let charged = counter.load(Ordering::Acquire);
+    let Some(need) = reclaim_need(charged, CACHE.load(Ordering::Acquire), bytes, room) else {
+        return false;
+    };
+    reclaim::run(need) > 0 && charge_on(counter, bytes, room)
+}
+
+/// What the caches must give back for a working charge of `bytes` to fit `room` on top of
+/// `charged` (all buffer bytes, `cached` of them the caches'): `None` if it would not fit with
+/// the caches empty either, since giving cache memory back then helps nothing.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", not(miri)))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+fn reclaim_need(charged: usize, cached: usize, bytes: usize, room: usize) -> Option<usize> {
+    let others = charged.saturating_sub(cached);
+    if others.checked_add(bytes).is_none_or(|total| total > room) {
+        return None;
+    }
+    Some(charged.saturating_add(bytes).saturating_sub(room))
 }
 
 /// Whether the caches' share has room for `bytes` now: a hint that saves mapping memory that
@@ -440,6 +474,51 @@ mod tests {
             "past the share"
         );
         assert_eq!(cache.load(Ordering::Acquire), 0);
+    }
+
+    /// Argon2id at its smallest (256 MiB) and its largest (4 GiB), at the real sizes: the
+    /// buffers' share is what the limit leaves of the key reserve, the caches hold their whole
+    /// share, and what must be given back is exactly what makes the derivation fit.
+    #[test]
+    fn what_caches_give_back_for_argon2id_at_the_real_sizes() {
+        const GIB: usize = 1024 * MIB;
+        let keys = MIB + MIB / 2;
+        for (limit, bytes) in [
+            (270 * MIB, 256 * MIB),
+            (256 * MIB + keys, 256 * MIB),
+            (4 * GIB + 100 * MIB, 4 * GIB),
+        ] {
+            let room = share(Budget::Buffers, limit, keys);
+            let cached = share(Budget::Cache, limit, keys);
+            // Caches full, nothing else held.
+            let need = reclaim_need(cached, cached, bytes, room);
+            let expect = (cached + bytes).saturating_sub(room);
+            assert_eq!(need, Some(expect), "limit {limit}, derivation {bytes}");
+            assert!(expect <= cached);
+        }
+        // The example of the finding: 270 MiB limit, 1.5 MiB key reserve, 32 MiB of caches:
+        // 268.5 MiB for buffers, 236.5 left, so 19.5 MiB must come back.
+        let room = share(Budget::Buffers, 270 * MIB, keys);
+        assert_eq!(room, 268 * MIB + MIB / 2);
+        assert_eq!(
+            reclaim_need(32 * MIB, 32 * MIB, 256 * MIB, room),
+            Some(19 * MIB + MIB / 2)
+        );
+        // It fits already: nothing to give back.
+        assert_eq!(reclaim_need(0, 0, 256 * MIB, room), Some(0));
+        // Larger than the share even with empty caches: giving back helps nothing.
+        assert_eq!(reclaim_need(32 * MIB, 32 * MIB, 269 * MIB, room), None);
+        // Other working buffers count against it, caches do not: 10 MiB of them and 250 MiB
+        // wanted leave 8.5 MiB of room beside no cache, so only what is needed comes back.
+        assert_eq!(
+            reclaim_need(10 * MIB + 32 * MIB, 32 * MIB, 250 * MIB, room),
+            Some(23 * MIB + MIB / 2)
+        );
+        assert_eq!(
+            reclaim_need(100 * MIB + 32 * MIB, 32 * MIB, 200 * MIB, room),
+            None,
+            "other working buffers leave too little even with the caches empty"
+        );
     }
 
     fn charge_off(counter: &AtomicUsize, bytes: usize) {

@@ -35,7 +35,7 @@
 //! The key pool is process-wide, and so is the state that goes with it: on Linux the lock budget's
 //! counts of locked bytes (the share kept for keys is read from the pool), the weakest level a buffer got and why the
 //! latest fell below locked, for [`status`](fn@status), and the fork generation with its marker
-//! page. These atomics are the crate's only global state (backlog rule 6).
+//! page, and the list of caches that [`register_reclaimer`] keeps (weak references, so a dropped cache is forgotten), which a refused working charge asks for locked memory before a buffer falls a level. These are the crate's only global state (backlog rule 6).
 //!
 //! An app calls [`init`] once at startup, before its first key or plaintext buffer, with the
 //! weakest level it accepts, and shows [`status`](fn@status), which may come before `init`. While a secret page exists the kernel refuses to hibernate, and key
@@ -151,6 +151,7 @@ mod lock_budget;
 mod mem_error;
 #[cfg(all(target_os = "linux", not(miri)))]
 mod memfd_secret;
+mod reclaim;
 mod region;
 mod secret_buf;
 mod secret_vec;
@@ -171,6 +172,7 @@ pub(crate) use key_slot::KeySlot;
 pub use level::Level;
 pub use lock_budget::WORKING_RESERVE;
 pub use mem_error::MemError;
+pub use reclaim::{Reclaim, register_reclaimer};
 pub use secret_buf::SecretBuf;
 pub(crate) use secret_vec::SecretVec;
 pub use status::Status;

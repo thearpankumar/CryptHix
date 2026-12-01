@@ -6,9 +6,14 @@
 //! live in protected memory, one locked buffer for each node, between guard pages and wiped when
 //! the entry leaves, on every path. A node is cached only if its buffer is locked within the one
 //! share of the process's `RLIMIT_MEMLOCK` that all node caches together may take, which
-//! `crypthix-crypto` counts and reserves before it locks anything and which always leaves
-//! `WORKING_RESERVE` of the buffers' share to plaintext, the chunker window, zstd's contexts,
-//! passphrases and Argon2id (`SecretBuf::try_copy_for_cache`). Where that share has no room
+//! `crypthix-crypto` counts and reserves before it locks anything (`SecretBuf::try_copy_for_cache`)
+//! and which leaves `WORKING_RESERVE` of the buffers' share to plaintext, the chunker window,
+//! zstd's contexts and passphrases without any cache giving anything back. A working buffer
+//! larger than what is left (Argon2id's blocks, 256 MiB to 4 GiB) is not refused for a cache:
+//! the cache is registered with `secure_mem::register_reclaimer` and lets go of the nodes no
+//! reader holds when a working charge would not fit (`Shared::reclaim`), so the buffer is locked
+//! wherever it would fit without the cache; a node a reader still holds frees nothing and stays.
+//! Where that share has no room
 //! (a small or zero limit, a limit below the reserve, other caches or buffers holding it), or
 //! nothing can be locked (off Linux, under Miri), the node is read and not cached: slower, never
 //! weaker, and nothing in the cache is ever below `Locked`. The rest
@@ -46,7 +51,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crypthix_crypto::secure_mem::SecretBuf;
+use crypthix_crypto::secure_mem::{Reclaim, SecretBuf};
 use crypthix_types::cbor::{Document, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, Epoch, VaultId};
@@ -147,8 +152,13 @@ struct State {
 /// held while a backend is read or a caller's code runs.
 pub struct NodeCache {
     limit: usize,
-    state: Mutex<State>,
+    shared: Arc<Shared>,
     alloc: Allocator,
+}
+
+/// What the process's caches may ask this cache to give back (`secure_mem::Reclaim`): its state.
+struct Shared {
+    state: Mutex<State>,
 }
 
 /// What gives a node its buffer: a locked one within the caches' share, `Ok(None)` if the share
@@ -170,7 +180,15 @@ impl NodeCache {
     /// what 2,048 of the smallest entries weigh is clamped to it.
     #[must_use]
     pub fn new(limit: usize) -> Self {
-        Self::with_allocator(limit, Self::default_allocator())
+        let cache = Self::with_allocator(limit, Self::default_allocator());
+        // Only a cache whose buffers are counted in the caches' share can give share back; the
+        // unit tests' uncounted buffers are not asked to (they would lose entries at random).
+        #[cfg(not(test))]
+        {
+            let weak: std::sync::Weak<Shared> = Arc::downgrade(&cache.shared);
+            crypthix_crypto::secure_mem::register_reclaimer(weak);
+        }
+        cache
     }
 
     /// A cache whose nodes get their buffers from `alloc`.
@@ -179,13 +197,15 @@ impl NodeCache {
         Self {
             alloc,
             limit,
-            state: Mutex::new(State {
-                map: HashMap::new(),
-                recency: BTreeMap::new(),
-                tick: 0,
-                bytes: 0,
-                locked: 0,
-                stats: NodeCacheStats::default(),
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    map: HashMap::new(),
+                    recency: BTreeMap::new(),
+                    tick: 0,
+                    bytes: 0,
+                    locked: 0,
+                    stats: NodeCacheStats::default(),
+                }),
             }),
         }
     }
@@ -199,13 +219,13 @@ impl NodeCache {
     /// The bytes held, every overhead counted: never more than [`limit`](Self::limit).
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.state.lock().map_or(0, |state| state.bytes)
+        self.shared.state.lock().map_or(0, |state| state.bytes)
     }
 
     /// The nodes held.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.state.lock().map_or(0, |state| state.map.len())
+        self.shared.state.lock().map_or(0, |state| state.map.len())
     }
 
     /// Whether nothing is held.
@@ -217,7 +237,8 @@ impl NodeCache {
     /// What the cache did so far.
     #[must_use]
     pub fn stats(&self) -> NodeCacheStats {
-        self.state
+        self.shared
+            .state
             .lock()
             .map_or_else(|_| NodeCacheStats::default(), |state| state.stats)
     }
@@ -226,7 +247,7 @@ impl NodeCache {
     /// are in a protected buffer, never on the heap (T-31).
     #[must_use]
     pub fn weakest_level(&self) -> Option<crypthix_crypto::secure_mem::Level> {
-        let state = self.state.lock().ok()?;
+        let state = self.shared.state.lock().ok()?;
         state
             .map
             .values()
@@ -237,12 +258,12 @@ impl NodeCache {
     /// The bytes of locked memory the held nodes take from the caches' share.
     #[must_use]
     pub fn locked_bytes(&self) -> usize {
-        self.state.lock().map_or(0, |state| state.locked)
+        self.shared.state.lock().map_or(0, |state| state.locked)
     }
 
     /// Drops every node; each is wiped as its last holder lets it go.
     pub fn clear(&self) {
-        let dropped = self.state.lock().map(|mut state| {
+        let dropped = self.shared.state.lock().map(|mut state| {
             state.recency.clear();
             state.bytes = 0;
             state.locked = 0;
@@ -273,7 +294,7 @@ impl NodeCache {
 
     /// The node for `key`, marked as used; `None` for a miss. No lock is held afterwards.
     pub(crate) fn lookup(&self, key: &NodeKey) -> Option<Arc<CachedNode>> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = self.shared.state.lock().ok()?;
         state.tick += 1;
         let tick = state.tick;
         let State {
@@ -305,7 +326,7 @@ impl NodeCache {
         locator: Option<Locator>,
     ) {
         let refuse = |this: &Self| {
-            if let Ok(mut state) = this.state.lock() {
+            if let Ok(mut state) = this.shared.state.lock() {
                 state.stats.refused += 1;
             }
         };
@@ -325,6 +346,7 @@ impl NodeCache {
         }
         // A node already kept costs nothing: no buffer is made, and nothing is let go for it.
         if self
+            .shared
             .state
             .lock()
             .is_ok_and(|state| state.map.contains_key(&key))
@@ -336,7 +358,7 @@ impl NodeCache {
             return;
         };
         let locked = Self::locked_of(&secret);
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut state) = self.shared.state.lock() else {
             return;
         };
         if state.map.contains_key(&key) {
@@ -399,7 +421,7 @@ impl NodeCache {
         }
         let need = SecretBuf::locked_len_for(plain.len());
         let freed = {
-            let mut state = self.state.lock().ok()?;
+            let mut state = self.shared.state.lock().ok()?;
             let mut chosen = Vec::new();
             let mut got = 0_usize;
             for (tick, key) in &state.recency {
@@ -442,7 +464,7 @@ impl NodeCache {
     /// The bytes of the nodes held, counted again from the nodes: what `locked_bytes` must equal.
     #[cfg(test)]
     pub(crate) fn recount_locked(&self) -> usize {
-        self.state.lock().map_or(0, |state| {
+        self.shared.state.lock().map_or(0, |state| {
             state.map.values().map(|slot| slot.node.locked).sum()
         })
     }
@@ -640,5 +662,45 @@ impl CachedNode {
             },
             next,
         ))
+    }
+}
+
+impl Reclaim for Shared {
+    /// Lets go of the least recently used nodes that no reader holds until `bytes` of locked
+    /// memory are free; a node a reader holds frees nothing when it leaves the map, so it stays.
+    /// The nodes are wiped and unlocked after the lock is released.
+    fn reclaim(&self, bytes: usize) -> usize {
+        let freed = {
+            let Ok(mut state) = self.state.lock() else {
+                return 0;
+            };
+            let mut chosen = Vec::new();
+            let mut got = 0_usize;
+            for (tick, key) in &state.recency {
+                if got >= bytes {
+                    break;
+                }
+                if let Some(slot) = state.map.get(key)
+                    && Arc::strong_count(&slot.node) == 1
+                {
+                    got += slot.node.locked;
+                    chosen.push((*tick, key.clone()));
+                }
+            }
+            let mut freed = Vec::new();
+            for (tick, key) in chosen {
+                state.recency.remove(&tick);
+                if let Some(slot) = state.map.remove(&key) {
+                    state.bytes -= slot.node.weight;
+                    state.locked -= slot.node.locked;
+                    state.stats.evictions += 1;
+                    freed.push(slot.node);
+                }
+            }
+            freed
+        };
+        let given = freed.iter().map(|node| node.locked).sum();
+        drop(freed);
+        given
     }
 }

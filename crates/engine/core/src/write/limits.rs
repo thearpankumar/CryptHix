@@ -54,7 +54,8 @@ pub struct WriterLimits {
     /// (48 MiB at the default). 0 turns them off. A node is held in a locked buffer between guard
     /// pages, charged to the one share of the lock limit that all node caches of the process draw
     /// on together (`crypthix_crypto::secure_mem::WORKING_RESERVE` of the buffers' share stays
-    /// free for plaintext, the chunker window, zstd and passphrases), and a node that cannot be
+    /// free for plaintext, the chunker window, zstd and passphrases, and a larger working buffer
+    /// such as Argon2id's makes the caches give back the nodes no reader holds), and a node that cannot be
     /// locked within it is read and not cached, so under a small lock limit these caches hold
     /// little or nothing, whatever this number is. A limit above what 2,048 of the smallest
     /// entries weigh (about 26 MB) is clamped to it, since each entry is three memory areas of the
