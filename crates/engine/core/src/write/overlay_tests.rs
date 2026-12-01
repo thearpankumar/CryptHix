@@ -468,6 +468,62 @@ fn removals_of_missing_paths_hold_nothing_and_put_below_sees_what_changes_put() 
     });
 }
 
+/// The base is asked once for a path the changes name, however often the feed is read: the
+/// checks of the writer rules, the edit and the final check each read the stream (the first two
+/// of one feed), and a point change costs the base a lookup each time otherwise.
+#[test]
+fn a_feed_looks_a_changed_path_up_in_the_base_once_however_often_it_is_read() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = (0..100)
+            .map(|n| Change::PutSymlink {
+                path: path(&format!("d/f{n:03}")),
+                target: SymlinkTarget::try_new(b"t").expect("target"),
+            })
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        overlay.put(link("d/f050", b"changed"));
+        overlay.put(link("d/new", b"new"));
+        let feed = OverlayFeed::new(&overlay, Some(&reader));
+        let read = |feed: &OverlayFeed<'_, '_>| -> (Vec<String>, u64) {
+            let before = crate::tree::node_opens();
+            let changes: Vec<_> = feed
+                .stream()
+                .map(|change| change.expect("reads"))
+                .map(|(key, entry)| {
+                    format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&key),
+                        entry.as_ref().map_or("removed".to_string(), show)
+                    )
+                })
+                .collect();
+            (changes, crate::tree::node_opens() - before)
+        };
+        let (first, first_opens) = read(&feed);
+        let (second, second_opens) = read(&feed);
+        assert_eq!(first, second, "the same changes every time");
+        assert_eq!(first.len(), 2);
+        assert!(first_opens > 0, "the base was read: {first_opens}");
+        assert_eq!(second_opens, 0, "and not again: {second_opens}");
+    });
+}
+
 /// A removal or a rename of a folder holds a few segments and holes and no entry, whatever the
 /// folder holds, and the same folder renamed over and over holds the same: where a removal was
 /// kept for every path of the folder and every rename grew it (F-053, F-058).

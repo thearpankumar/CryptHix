@@ -604,16 +604,35 @@ struct Changes<'a, 'r> {
     base: Base<'a, 'r>,
     intervals: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
     join: Option<Join<'a, 'r>>,
+    /// What the base held at the paths a change names, kept by a feed that is read again, so the
+    /// base is asked for each once.
+    memo: Option<&'a BaseEntries>,
+    window: Window,
     failed: bool,
 }
 
+/// What a feed has found in the base under the paths of its point changes.
+type BaseEntries = std::cell::RefCell<std::collections::HashMap<Vec<u8>, Option<IndexEntry>>>;
+
 impl Changes<'_, '_> {
     /// The change at one path, if the result differs from the base there.
-    fn point(&self, key: &[u8]) -> Result<Option<Change>, ReadError> {
+    fn point(&mut self, key: &[u8]) -> Result<Option<Change>, ReadError> {
         let now = self.overlay.get(self.base, key)?;
-        let was = match self.base {
-            Some(base) => base.entry(key)?,
-            None => None,
+        let known = self.memo.and_then(|memo| memo.borrow().get(key).cloned());
+        let was = match (known, self.base) {
+            (Some(was), _) => was,
+            (None, Some(base)) => {
+                let was = self
+                    .window
+                    .first_from(key, &mut |start, max| base.entries_from(start, max))?
+                    .filter(|entry| entry.path().as_bytes() == key)
+                    .cloned();
+                if let Some(memo) = self.memo {
+                    memo.borrow_mut().insert(key.to_vec(), was.clone());
+                }
+                was
+            }
+            (None, None) => None,
         };
         Ok((now != was).then(|| (key.to_vec(), now)))
     }
@@ -671,6 +690,9 @@ pub(crate) struct Overlay {
     given: usize,
     /// The folders made so far for the paths of the changes (`ensure_parents`).
     made: usize,
+    /// The batch of the base the last lookup read: changes of many paths in key order cost a
+    /// batch for each 64 entries and not a path of nodes for each.
+    window: std::cell::RefCell<Window>,
 }
 
 impl Overlay {
@@ -681,6 +703,7 @@ impl Overlay {
             limit,
             given,
             made: 0,
+            window: std::cell::RefCell::new(Window::default()),
         }
     }
 
@@ -723,7 +746,7 @@ impl Overlay {
         base: Base<'_, '_>,
         path: &[u8],
     ) -> Result<Option<IndexEntry>, ReadError> {
-        self.get_in(base, path, None)
+        self.get_in(base, path, Some(&mut self.window.borrow_mut()))
     }
 
     /// [`get`](Self::get) that reads the base through `window` if one is given: a run of
@@ -770,11 +793,18 @@ impl Overlay {
         let Some(base) = base else {
             return Ok(());
         };
+        let window = &mut *self.window.borrow_mut();
         for segment in &mut self.segments {
             // A hole only where the base has an entry to take out, so a removal of a path the
             // base never had holds nothing (F-058).
-            if segment.shows(path) && base.entry(&segment.src_of(path))?.is_some() {
-                segment.add_hole(Hole::Key(path.to_vec()));
+            if segment.shows(path) {
+                let source = segment.src_of(path);
+                let there = window
+                    .first_from(&source, &mut |start, max| base.entries_from(start, max))?
+                    .is_some_and(|entry| entry.path().as_bytes() == source.as_slice());
+                if there {
+                    segment.add_hole(Hole::Key(path.to_vec()));
+                }
             }
         }
         Ok(())
@@ -884,11 +914,21 @@ impl Overlay {
     /// first entry that is still there, so a directory of any size costs the entries the
     /// commit removed in front of it.
     pub(crate) fn has_below(&self, base: Base<'_, '_>, dir: &[u8]) -> Result<bool, WriteError> {
-        match self.below(base, dir).next() {
-            None => Ok(false),
-            Some(Ok(_)) => Ok(true),
-            Some(Err(error)) => Err(error.into()),
+        let (lo, hi) = if dir.is_empty() {
+            (Vec::new(), vec![0xff; crate::index::MAX_PATH_LEN + 1])
+        } else {
+            (below_start(dir), after_region(dir))
+        };
+        if self.explicit.range(lo.clone()..hi.clone()).next().is_some() {
+            return Ok(true);
         }
+        let mut window = self.window.borrow_mut();
+        for segment in &self.segments {
+            if segment.shows_any(base, &lo, &hi, &mut window)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The entries below `dir` as the changes leave them, in path order; every entry for the
@@ -969,12 +1009,24 @@ impl Overlay {
     /// The changes from the base to the result, in key order: `Some(entry)` where the result
     /// has another entry than the base or one the base lacks, `None` where the base has one and
     /// the result has none. Every call starts again from the first.
+    #[cfg(test)]
     pub(crate) fn changes<'a>(&'a self, base: Base<'a, '_>) -> Stream<'a, IndexEntry> {
+        self.changes_with(base, None, self.dirty())
+    }
+
+    fn changes_with<'a>(
+        &'a self,
+        base: Base<'a, '_>,
+        memo: Option<&'a BaseEntries>,
+        dirty: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Stream<'a, IndexEntry> {
         Box::new(Changes {
             overlay: self,
             base,
-            intervals: self.dirty().into_iter(),
+            intervals: dirty.into_iter(),
             join: None,
+            memo,
+            window: Window::default(),
             failed: false,
         })
     }
@@ -989,6 +1041,8 @@ pub(crate) struct OverlayFeed<'a, 'r> {
     window: std::cell::RefCell<Window>,
     /// The same for `put_below`, which looks at other places.
     probe: std::cell::RefCell<Window>,
+    /// What the base held at the paths of the point changes, found once.
+    found: BaseEntries,
 }
 
 impl<'a, 'r> OverlayFeed<'a, 'r> {
@@ -999,6 +1053,7 @@ impl<'a, 'r> OverlayFeed<'a, 'r> {
             dirty: overlay.dirty(),
             window: std::cell::RefCell::new(Window::default()),
             probe: std::cell::RefCell::new(Window::default()),
+            found: BaseEntries::default(),
         }
     }
 
@@ -1010,7 +1065,8 @@ impl<'a, 'r> OverlayFeed<'a, 'r> {
 
 impl ChangeFeed<IndexEntry> for OverlayFeed<'_, '_> {
     fn stream(&self) -> Stream<'_, IndexEntry> {
-        self.overlay.changes(self.base)
+        self.overlay
+            .changes_with(self.base, Some(&self.found), self.dirty.clone())
     }
 
     fn change_at(&self, key: &[u8]) -> Result<Option<Option<IndexEntry>>, ReadError> {
