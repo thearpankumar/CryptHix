@@ -105,31 +105,67 @@ impl Drop for EndOfRound {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
-    struct Nothing;
+    struct Counting(AtomicUsize);
 
-    impl Reclaim for Nothing {
+    impl Reclaim for Counting {
         fn reclaim(&self, _bytes: usize) -> usize {
+            self.0.fetch_add(1, Ordering::AcqRel);
             0
         }
     }
 
+    /// The list is one for the whole process, so the tests that read it run one at a time, each
+    /// from an empty list.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        let guard = ONE_AT_A_TIME.lock().expect("no test panicked holding it");
+        REGISTRY.lock().expect("lock").clear();
+        guard
+    }
+
     /// The list holds caches that are alive and drops the others when one more is registered.
-    /// (Nothing else of this crate's unit tests registers a cache, so the list is this test's.)
     #[test]
     fn the_list_keeps_live_caches_and_forgets_dropped_ones() {
+        let _alone = alone();
         let size = || REGISTRY.lock().expect("lock").len();
-        let first: Arc<dyn Reclaim> = Arc::new(Nothing);
-        let second: Arc<dyn Reclaim> = Arc::new(Nothing);
+        let first: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
+        let second: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
         register_reclaimer(Arc::downgrade(&first));
         register_reclaimer(Arc::downgrade(&second));
         assert_eq!(size(), 2);
         drop(second);
-        let third: Arc<dyn Reclaim> = Arc::new(Nothing);
+        let third: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
         register_reclaimer(Arc::downgrade(&third));
         assert_eq!(size(), 2, "the dropped one was forgotten");
         drop((first, third));
+    }
+
+    /// A cache registered in another process (a forked child's parent) is never asked, and the
+    /// ones of this process are, in order.
+    #[test]
+    fn a_cache_of_another_process_is_not_asked() {
+        let _alone = alone();
+        let ours = Arc::new(Counting(AtomicUsize::new(0)));
+        let theirs = Arc::new(Counting(AtomicUsize::new(0)));
+        let weak_ours: Weak<dyn Reclaim> = Arc::downgrade(&ours) as _;
+        let weak_theirs: Weak<dyn Reclaim> = Arc::downgrade(&theirs) as _;
+        register_reclaimer(weak_ours);
+        // Pushed after, since registering drops the entries of other processes too.
+        REGISTRY.lock().expect("lock").push(Registered {
+            generation: fork_generation::current().of_another_process(),
+            cache: weak_theirs,
+        });
+        assert_eq!(run(1), 0);
+        assert_eq!(ours.0.load(Ordering::Acquire), 1, "asked once");
+        assert_eq!(
+            theirs.0.load(Ordering::Acquire),
+            0,
+            "the other process's was not"
+        );
     }
 }
