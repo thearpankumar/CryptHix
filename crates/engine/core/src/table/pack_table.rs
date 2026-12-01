@@ -144,7 +144,7 @@ impl PackTable {
             records.push(record);
         }
         drop(reader);
-        let mut table = Self::from_records(records)?;
+        let mut table = Self::from_parts(records, bytes)?;
         table.inline_weight = inline_bytes;
         for record in inline.values() {
             if table
@@ -165,6 +165,14 @@ impl PackTable {
     ///
     /// `Merkle` if `pack_seq` does not strictly increase, `Binding` if a `pack_id` repeats.
     pub fn from_records(records: Vec<PackRecord>) -> Result<Self, FormatError> {
+        let weight = records
+            .iter()
+            .try_fold(0_u64, |used, record| charge(used, record, u64::MAX))?;
+        Self::from_parts(records, weight)
+    }
+
+    /// A table of `records` whose weight is already known (`load_within` counted it as it read).
+    fn from_parts(records: Vec<PackRecord>, weight: u64) -> Result<Self, FormatError> {
         let mut by_id: HashMap<PackId, usize> = HashMap::with_capacity(records.len());
         for (index, record) in records.iter().enumerate() {
             if index > 0 && records[index - 1].pack_seq >= record.pack_seq {
@@ -174,9 +182,6 @@ impl PackTable {
                 return Err(FormatError::Binding);
             }
         }
-        let weight = records
-            .iter()
-            .try_fold(0_u64, |used, record| charge(used, record, u64::MAX))?;
         Ok(Self {
             records,
             by_id,
