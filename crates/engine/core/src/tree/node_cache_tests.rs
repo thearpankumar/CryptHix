@@ -339,6 +339,21 @@ fn a_node_is_held_in_protected_memory_and_the_weight_counts_its_pages_and_overhe
 }
 
 #[test]
+fn a_locator_prints_no_pack_record() {
+    let record = crate::table::test_support::record(9, 1);
+    let locator = crate::tree::node_cache::Locator {
+        record,
+        offset: 7,
+        length: 300,
+    };
+    let text = format!("{locator:?}");
+    assert!(text.contains("offset") && text.contains("300"), "{text}");
+    for secret in ["wrap", "shard", "pack_id", "pack_hash", "9, 9"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
+#[test]
 fn a_huge_limit_is_clamped_so_the_memory_areas_of_a_cache_stay_bounded() {
     // Each entry is three memory areas (two guard pages and its data) and the process has about
     // 65,530 of them: no limit may allow more than `MAX_ENTRIES` entries, whatever it says.

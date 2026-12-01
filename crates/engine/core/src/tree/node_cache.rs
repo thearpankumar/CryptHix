@@ -24,8 +24,11 @@
 //! cache starts empty in the commit, so what decides reuse is read and verified in it (FS-91).
 //!
 //! The bound counts, for each entry, the pages of its protected buffer and its two guard pages,
-//! its offsets, its pack record and a fixed amount for the map slots, the key and the headers
-//! (`overhead`). An entry whose weight passes the bound is read and not kept. Eviction is least
+//! its offsets, its pack record and a fixed estimate for the map slots, the key and the headers
+//! (`OVERHEAD`, 512 bytes: about what the map slot, the key, the recency entry and the headers
+//! take; not measured by an allocator, since a counting allocator needs `unsafe`, which this crate
+//! does not have; the protected pages, which dominate, are exact). Entries held by a reader that has not yet let go of a hit are not counted
+//! (they left the map): at most one node for each reader thread beyond the bound. An entry whose weight passes the bound is read and not kept. Eviction is least
 //! recently used, one entry at a time, only when an entry that passed every check is about to be
 //! kept, so a failed read evicts nothing; a reader who picks what to read can only replace the
 //! cache's content, never grow it or slow a read below what it costs without the cache. A memory
@@ -81,11 +84,21 @@ pub(crate) struct NodeKey {
 
 /// Where a located reference said its node lies: its pack record, offset and length, which a
 /// cached node is compared with on every hit.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Locator {
     pub(crate) record: PackRecord,
     pub(crate) offset: u64,
     pub(crate) length: u64,
+}
+
+/// Prints no record: it holds the wrapped pack key and the shard IDs.
+impl fmt::Debug for Locator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Locator")
+            .field("offset", &self.offset)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Locator {

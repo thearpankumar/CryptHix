@@ -324,8 +324,18 @@ mod history {
     }
 
     fn run(limits: NodeLimits, fill: usize, rounds: &[Vec<(u8, u32, u32)>]) {
+        run_with_cache(limits, crate::tree::DEFAULT_NODE_CACHE_BYTES, fill, rounds);
+    }
+
+    fn run_with_cache(
+        limits: NodeLimits,
+        cache: usize,
+        fill: usize,
+        rounds: &[Vec<(u8, u32, u32)>],
+    ) {
         NodeLimits::writing_with(limits, || {
-            let vault = TestVault::new();
+            let mut vault = TestVault::new();
+            vault.limits.node_cache_bytes = cache;
             let backend = MemoryBackend::new();
             let mut model = Model::new();
             // The first commit makes enough files for trees of three levels or more.
@@ -382,6 +392,17 @@ mod history {
             rounds in prop::collection::vec(ops(), 1..5),
         ) {
             run(SMALL, fill, &rounds);
+        }
+
+        /// A cache of verified nodes that is off, holds one node or a few: every history gives
+        /// the same files as with the default cache (the check against the map is the same).
+        #[test]
+        fn histories_of_commits_equal_a_map_with_a_cache_of_any_size(
+            cache in prop::sample::select(vec![0usize, 1, 14_000, 40_000, 200_000]),
+            fill in 40usize..60,
+            rounds in prop::collection::vec(ops(), 1..4),
+        ) {
+            run_with_cache(SMALL, cache, fill, &rounds);
         }
 
         /// Nodes cut by size and count only (no natural cuts): every cut forced.

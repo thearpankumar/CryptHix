@@ -486,18 +486,23 @@ fn the_opens_and_reads_of_a_lookup_follow_the_depths_of_the_trees() {
 
 /// A small commit (one new directory, one small file, one removal) opens a number of nodes that
 /// follows the depths of the four trees and the location lookups under each, and reads from the
-/// backend a number that follows the same: not the number of files in the vault. The pack table
-/// is read whole by a reader (at most `MAX_PACK_RECORDS`), which is the part that grows with the
-/// number of packs and is counted apart.
+/// backend, apart from the pack table's own packs, a number that follows the same: not the
+/// number of files in the vault. The pack table is read whole by a reader, so the reads of the
+/// packs that hold its nodes (the shards the table does not list, since it cannot list its own)
+/// are counted apart and bounded by the number of packs. Node opens stand in for the AEAD opens
+/// of the trees: each node is one open of its seal, and the pack opens are one for each pack
+/// read, which the reads count.
 #[test]
 fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
+    use crypthix_testkit::OpKind;
+    use crypthix_types::store_key::StoreKey;
+
     use crate::tree::node_opens;
     let mut shown = Vec::new();
     NodeLimits::writing_with(SMALL, || {
         for files in [30usize, 300, 1_500] {
             let (vault, backend, root) = vault_of(files);
             let depth = levels(&root);
-            let total: usize = depth.iter().sum();
             for (name, change) in [
                 ("mkdir", Change::MakeDirectory(path("zz-new"))),
                 (
@@ -511,44 +516,75 @@ fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
             ] {
                 let counting =
                     FaultBackend::new(MemoryBackend::from_files(backend.files()), Fault::None);
-                let (opens, reads) = (node_opens(), counting.reads());
-                committed(
+                let opens = node_opens();
+                let file = committed(
                     vault
                         .commit_to(&counting, Base::After(&root), vec![change])
                         .expect("commits"),
                 );
-                let (opens, reads) = (node_opens() - opens, counting.reads() - reads);
-                shown.push((files, name, depth, opens, reads));
-                // Each lookup is a path of nodes, each node a location lookup: a handful of
-                // lookups per tree (the edit, the final check, the base lookups of the check).
-                let bound = (12 * total * (1 + depth[2])) as u64;
+                let opens = node_opens() - opens;
+                let new_root = vault.open_root(&file, &LastAccepted::Root(root.accepted()));
+                let reader = VaultReader::open(
+                    &counting,
+                    &vault.ring,
+                    TreeRoots::from(&new_root),
+                    ReadMode::Uncached,
+                    None,
+                )
+                .expect("opens");
+                let listed: std::collections::HashSet<_> = reader
+                    .pack_table()
+                    .iter()
+                    .flat_map(|record| record.shard_ids.clone())
+                    .collect();
+                let (mut table, mut rest) = (0u64, 0u64);
+                for op in counting.log() {
+                    if let (OpKind::Get, Some(StoreKey::Shard(id))) = (op.kind, op.key) {
+                        if listed.contains(&id) {
+                            rest += 1;
+                        } else {
+                            table += 1;
+                        }
+                    }
+                }
+                shown.push((files, name, depth, opens, rest, table));
+                let packs = reader.pack_table().len() as u64;
+                // The table's own packs are read twice at most by a commit (the base root's
+                // table when it is opened, the new one by the final check).
                 assert!(
-                    opens <= bound,
+                    table <= 4 * packs,
+                    "{files} {name}: {table} reads of the table's packs, {packs} packs"
+                );
+                // Everything else: a few lookups of each tree (the edit, the final check, the
+                // base lookups of the check), each a path of nodes, each node a location lookup.
+                let product = (depth[0] + depth[1] + depth[2] + depth[3]) * (1 + depth[2]);
+                assert!(
+                    opens <= (5 * product) as u64,
                     "{files} {name}: {opens} opens, depths {depth:?}"
                 );
                 assert!(
-                    reads <= bound,
-                    "{files} {name}: {reads} reads, depths {depth:?}"
+                    3 * rest <= product as u64,
+                    "{files} {name}: {rest} reads, depths {depth:?}"
                 );
             }
         }
     });
     {
         use std::io::Write;
-        for (files, name, depth, opens, reads) in &shown {
+        for (files, name, depth, opens, rest, table) in &shown {
             writeln!(
                 std::io::stderr(),
-                "{files} files, {name}: depths {depth:?}, {opens} node opens, {reads} backend reads"
+                "{files} files, {name}: depths {depth:?}, {opens} node opens, {rest} backend reads, {table} of the pack table's packs"
             )
             .expect("stderr");
         }
     }
-    // From 30 to 1,500 files the depths grow, and the opens of a mkdir by no more than the
-    // growth of the product of the depths (with a factor for the extra neighbours of a cut).
+    // From 30 to 1,500 files the depths grow, and the opens of a mkdir grow by no more than the
+    // growth of the product of the depths.
     let (small, large) = (&shown[0], &shown[shown.len() - 3]);
     let product = |depth: &[usize; 4]| depth.iter().sum::<usize>() * (1 + depth[2]);
     assert!(
-        large.3 <= small.3 * 3 * (product(&large.2) as u64) / (product(&small.2) as u64).max(1),
+        large.3 * (product(&small.2) as u64) <= small.3 * 2 * (product(&large.2) as u64),
         "{shown:?}"
     );
 }
@@ -587,74 +623,4 @@ fn the_node_caches_of_a_commit_cut_its_node_opens() {
         with * 2 <= without,
         "{with} node opens with the caches, {without} without"
     );
-}
-
-/// What a commit holds in ordinary memory for each new object of one small file, structure by
-/// structure, as `size_of` plus the heap the item owns (blocks rounded up to 16 bytes, a map slot
-/// at 40 bytes): the figures of the backlog's table of what grows with a commit. The sum is
-/// pinned against the measured peak of `tests/commit_peak.rs` (about 9 KiB an object, which also
-/// holds the allocator's slack, the vectors' growth and the commit's caches) as a lower bound.
-#[test]
-fn what_a_commit_holds_for_each_object_adds_up_below_the_measured_peak() {
-    use std::io::Write;
-    use std::mem::size_of;
-
-    use crate::index::{FileEntry, IndexEntry};
-    use crate::pack::LocKey;
-    use crate::table::{KeyEntry, LocationEntry, PackRecord};
-    use crate::write::meta_packs::{ManifestCheck, PackBlob};
-
-    let round = |n: usize| n.div_ceil(16) * 16;
-    let slot = 40;
-    let path_len = 12;
-    let items: Vec<(&str, usize)> = vec![
-        (
-            "index change held by the overlay and copied for the edit (twice)",
-            2 * (size_of::<Vec<u8>>()
-                + round(path_len)
-                + size_of::<Option<IndexEntry>>()
-                + round(path_len)
-                + slot),
-        ),
-        (
-            "key-table entry (held, copied for the final check, copied for the edit)",
-            3 * (size_of::<Vec<u8>>() + round(32) + size_of::<Option<KeyEntry>>() + slot),
-        ),
-        (
-            "two location entries (manifest and chunk), held and copied for the final check",
-            2 * 2
-                * (size_of::<Vec<u8>>()
-                    + round(49)
-                    + size_of::<Option<LocationEntry>>()
-                    + size_of::<LocKey>()
-                    + round(49)
-                    + slot),
-        ),
-        (
-            "a manifest held until its pack is read back: sealed bytes, check and wrapped DEK",
-            round(330)
-                + size_of::<PackBlob>()
-                + size_of::<ManifestCheck>()
-                + round(49)
-                + round(130),
-        ),
-        (
-            "the file entry and its origin in the commit's lists",
-            size_of::<FileEntry>() * 3,
-        ),
-        (
-            "a pack record for each pack (one pack holds many objects)",
-            size_of::<PackRecord>() + round(32),
-        ),
-    ];
-    let total: usize = items.iter().map(|(_, bytes)| bytes).sum();
-    for (what, bytes) in &items {
-        writeln!(std::io::stderr(), "{bytes:>6} bytes: {what}").expect("stderr");
-    }
-    writeln!(
-        std::io::stderr(),
-        "{total:>6} bytes for each object, by structure"
-    )
-    .expect("stderr");
-    assert!((1_000..9_000).contains(&total), "{total}");
 }

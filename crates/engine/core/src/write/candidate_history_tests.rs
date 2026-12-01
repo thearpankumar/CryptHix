@@ -267,7 +267,13 @@ struct Tally {
 
 #[allow(clippy::too_many_lines, reason = "one history, step by step")]
 fn history(seed: u64, steps: usize) -> Tally {
-    let vault = TestVault::new();
+    history_with_cache(seed, steps, crate::tree::DEFAULT_NODE_CACHE_BYTES)
+}
+
+#[allow(clippy::too_many_lines, reason = "one history, step by step")]
+fn history_with_cache(seed: u64, steps: usize, cache: usize) -> Tally {
+    let mut vault = TestVault::new();
+    vault.limits.node_cache_bytes = cache;
     let backend = MemoryBackend::new();
     let mut rng = Lcg(seed * 7 + 1);
     let mut model: BTreeMap<String, Vec<u8>> = (0..30)
@@ -457,6 +463,26 @@ fn history(seed: u64, steps: usize) -> Tally {
         }
     }
     tally
+}
+
+/// The same histories with a cache of verified nodes that is off, holds about one node or a few:
+/// the exact reuse rule decides from what the commit read, whatever the cache could keep.
+#[test]
+fn histories_with_changing_candidates_hold_with_a_cache_of_any_size() {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [0usize, 14_000, 60_000]
+            .into_iter()
+            .zip(10u64..)
+            .map(|(cache, seed)| {
+                scope.spawn(move || {
+                    NodeLimits::writing_with(SMALL, || history_with_cache(seed, 10, cache))
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("a history passes");
+        }
+    });
 }
 
 #[test]

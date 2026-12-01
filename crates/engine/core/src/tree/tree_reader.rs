@@ -120,7 +120,9 @@ impl<'keys, E: TreeEntry, R: TreeRef, S: NodeSource<R>> TreeReader<'keys, E, R, 
     /// that depend on the place (see [`NodeCache`]).
     #[must_use]
     pub fn with_nodes(mut self, nodes: Option<&'keys NodeCache>) -> Self {
-        self.nodes = nodes;
+        // A cache that is off (a limit of 0) is no cache: the reader takes the same path as
+        // one with none, so "off" and "absent" are one code path.
+        self.nodes = nodes.filter(|nodes| nodes.limit() > 0);
         self
     }
 

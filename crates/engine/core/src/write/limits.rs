@@ -47,20 +47,33 @@ pub struct WriterLimits {
     /// 17 MB at the default; a root that names more is refused with `Limit` before anything is
     /// read.
     pub candidate_entries: u64,
-    /// Bytes of verified tree nodes a commit keeps for its own lookups, every overhead counted
-    /// (a cache made for the commit, empty when it starts, never used by its read-back or its
-    /// final check); 0 turns it off. Nodes are held in protected memory.
+    /// Bytes of verified tree nodes each of a commit's caches keeps, the overheads counted as an
+    /// estimate. A commit makes up to three, each empty when it starts and none used by another:
+    /// one for its lookups (the only one that decides reuse), one for the final check of the base
+    /// trees and one for the check of the new roots, so it holds up to three times this much
+    /// (48 MiB at the default). 0 turns them off. Nodes are held in dump-excluded, guarded memory
+    /// that is never locked, so the caches take none of the memory-lock limit that file plaintext
+    /// uses, and a limit above what 2,048 of the smallest entries weigh (about 26 MB) is clamped
+    /// to it, since each entry is three memory areas of the process's `vm.max_map_count`.
     pub node_cache_bytes: usize,
     /// Changes one commit may hold: a commit keeps its changes, the entries and key-table
     /// entries they make, their locations and the lists of its final check in memory until it
-    /// ends, a measured few KiB for each object (the backlog has the figures). A commit with
-    /// more is refused with [`TooManyChanges`](crate::error::WriteError::TooManyChanges) before
-    /// anything is stored; the caller splits it (a commit is atomic, so the writer never does).
+    /// ends, a measured few KiB for each object (the backlog has the figures). The limit counts
+    /// the changes given and the index changes that a removal or rename of a directory expands to
+    /// (one for each entry a removal takes away, two for each entry a rename moves, less the
+    /// change itself). A commit with more is refused with
+    /// [`TooManyChanges`](crate::error::WriteError::TooManyChanges): when only the changes given
+    /// are too many, before anything is stored; an expansion is found as the change is applied,
+    /// so earlier changes of the commit may have stored data packs that no root names (the
+    /// caller splits the commit; a commit is atomic, so the writer never does).
     pub max_changes: usize,
     /// Packs the pack table may list after a commit: the table is held whole in memory (about
     /// 270 bytes a record, measured, and twice during a commit), so a commit that would list more stops with
-    /// [`PackTableFull`](crate::error::WriteError::PackTableFull) before its root is put, and
-    /// one on a root that already lists this many is refused before anything is stored. At most
+    /// [`PackTableFull`](crate::error::WriteError::PackTableFull) before the pack that would
+    /// pass the limit is stored (the packs stored before it stay, named by no root, until garbage
+    /// collection; the volume of a commit is known only as its sources are read, so no limit can
+    /// be exact before the first pack), and one on a root that already lists this many is refused
+    /// before anything is stored. At most
     /// [`MAX_PACK_RECORDS`](crate::table::MAX_PACK_RECORDS), which is what a reader accepts.
     pub pack_records: u64,
 }

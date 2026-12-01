@@ -622,6 +622,18 @@ fn every_lie_on_every_read_of_a_commit_that_edits_and_keeps_nodes_is_caught() {
     lies_on_every_read_of_an_editing_commit(&vault, &backend, &root1);
 }
 
+/// The same lies with a cache of verified nodes that is off, holds about one node, or a few: the
+/// commit's lookups see evictions on every read and still fail before the root or read right.
+#[test]
+fn every_lie_on_an_editing_commit_is_caught_with_a_small_node_cache() {
+    for bytes in [0usize, 20_000, 80_000] {
+        let mut vault = TestVault::new();
+        vault.limits.node_cache_bytes = bytes;
+        let (backend, root1) = big_vault(&vault);
+        lies_on_every_read_of_an_editing_commit(&vault, &backend, &root1);
+    }
+}
+
 /// The same commit on a root that names garbage-collection candidates, which it reads (the tree
 /// of kind 0x08, through the location tree and the pack table) before it writes anything: a lie
 /// on any of those reads, or on any later one, is caught or leaves a root that reads right.
