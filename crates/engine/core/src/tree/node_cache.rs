@@ -310,7 +310,7 @@ impl NodeCache {
             refuse(self);
             return;
         };
-        let locked = secret.locked_len();
+        let locked = Self::locked_of(&secret);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -396,6 +396,28 @@ impl NodeCache {
         // buffer, and its share, until the reader lets go.
         drop(freed);
         Self::allocate_once(plain).ok().flatten()
+    }
+
+    /// The bytes of the lock limit `secret` holds.
+    #[cfg(not(test))]
+    fn locked_of(secret: &SecretBuf) -> usize {
+        secret.locked_len()
+    }
+
+    /// In the unit tests the buffers are not counted in the share (see `allocate_once`), so what
+    /// they would hold if they were is counted instead: the accounting of this cache is the same
+    /// arithmetic whatever the other tests of the process hold.
+    #[cfg(test)]
+    fn locked_of(secret: &SecretBuf) -> usize {
+        SecretBuf::locked_len_for(secret.len())
+    }
+
+    /// The bytes of the nodes held, counted again from the nodes: what `locked_bytes` must equal.
+    #[cfg(test)]
+    pub(crate) fn recount_locked(&self) -> usize {
+        self.state.lock().map_or(0, |state| {
+            state.map.values().map(|slot| slot.node.locked).sum()
+        })
     }
 
     #[cfg(not(test))]

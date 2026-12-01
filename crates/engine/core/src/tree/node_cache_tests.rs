@@ -444,6 +444,26 @@ fn the_weight_follows_the_page_size_of_the_system() {
     );
 }
 
+/// The bytes of the lock limit a cache counts are those of the nodes it holds, after every
+/// insertion, eviction and the clear: the share is given back exactly.
+#[test]
+fn the_locked_bytes_a_cache_counts_are_those_of_its_nodes_through_evictions_and_clear() {
+    let (store, root) = world();
+    let ring = ring();
+    let cache = NodeCache::new(2 * NodeCache::weight(9_000, 50, None));
+    let mut reader = Reader::new(root, &ring, store.source())
+        .expect("opens")
+        .with_nodes(Some(&cache));
+    for key in [30, 33, 600, 1_200, 2_000, 3, 900, 1_500, 1_800] {
+        reader.get(&key_bytes(key)).expect("reads");
+        assert_eq!(cache.locked_bytes(), cache.recount_locked(), "key {key}");
+    }
+    assert!(cache.stats().evictions > 0, "{:?}", cache.stats());
+    assert!(cache.locked_bytes() > 0 && cache.locked_bytes() <= cache.len() * 64 * 1024);
+    cache.clear();
+    assert_eq!((cache.locked_bytes(), cache.recount_locked()), (0, 0));
+}
+
 #[test]
 fn a_node_kept_for_one_epoch_is_not_answered_for_another() {
     use crate::table::test_support::epoch;

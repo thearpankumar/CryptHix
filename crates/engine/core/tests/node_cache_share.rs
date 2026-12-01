@@ -140,7 +140,13 @@ fn with_8_mib_two_caches_lock_within_their_share_and_the_reserve_stays_free() {
             );
             // The first cache reads more than it holds: its oldest nodes make room for the newest
             // (only its own share is given back, the others' is not touched).
+            let evictions = one.stats().evictions;
             read_paths(&a, files, 1, 25);
+            assert!(
+                one.stats().evictions > evictions,
+                "with the share spent by others the cache lets its oldest nodes go for the newest: {:?}",
+                one.stats()
+            );
             let status = secure_mem::status();
             assert!(status.cache_locked <= status.cache_share, "{status:?}");
             let held: usize = more.iter().map(NodeCache::locked_bytes).sum();

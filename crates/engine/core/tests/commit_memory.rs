@@ -102,6 +102,75 @@ fn a_removal_or_rename_of_a_directory_is_not_refused_for_the_entries_it_expands_
     }
 }
 
+/// A folder that every entry was removed from one by one in the commit has nothing below it any
+/// more: removing it then works (FS-96 rule 3), and an entry that the commit put below it keeps it
+/// from being removed.
+#[test]
+fn a_folder_has_below_it_what_the_changes_leave_and_not_what_they_removed() {
+    use crypthix_core::write::Change;
+    use vault::{committed, path};
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let file = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                ["a", "b", "c"]
+                    .iter()
+                    .map(|name| put_owned(&format!("d/{name}"), ObjectClass::Ordinary, vec![1; 40]))
+                    .collect(),
+            )
+            .expect("commits"),
+    );
+    let root = vault.open_root(&file, &crypthix_core::root::LastAccepted::Nothing);
+    let gone = |names: &[&str]| -> Vec<Change<'static>> {
+        let mut changes: Vec<Change<'static>> = names
+            .iter()
+            .map(|name| Change::Remove(path(&format!("d/{name}"))))
+            .collect();
+        changes.push(Change::Remove(path("d")));
+        changes
+    };
+    // Every entry removed first: the folder goes too.
+    let file = committed(
+        vault
+            .commit_to(&backend, Base::After(&root), gone(&["a", "b", "c"]))
+            .expect("a folder with nothing left below it is removed"),
+    );
+    let after = vault.open_root(
+        &file,
+        &crypthix_core::root::LastAccepted::Root(root.accepted()),
+    );
+    assert_eq!(vault.paths(&backend, &after), Vec::<String>::new());
+    // One entry left, in the base: `Path`.
+    let left = vault.commit_to(&backend, Base::After(&root), gone(&["a", "b"]));
+    assert!(
+        matches!(
+            left,
+            Err(WriteError::Format(
+                crypthix_types::format_error::FormatError::Path
+            ))
+        ),
+        "{:?}",
+        left.map(|_| ())
+    );
+    // An entry put below it in the same commit: `Path` as well.
+    let mut put_below = gone(&["a", "b", "c"]);
+    put_below.insert(3, put_owned("d/new", ObjectClass::Ordinary, vec![2; 40]));
+    let put = vault.commit_to(&backend, Base::After(&root), put_below);
+    assert!(
+        matches!(
+            put,
+            Err(WriteError::Format(
+                crypthix_types::format_error::FormatError::Path
+            ))
+        ),
+        "{:?}",
+        put.map(|_| ())
+    );
+}
+
 /// The folders a commit makes for the paths it is given are index changes it holds too: they
 /// count with the changes given, at exactly the limit, and a refusal stores nothing.
 #[test]
@@ -405,5 +474,59 @@ mod pack_table_limit {
             full.map(|_| ())
         );
         assert_eq!(backend.files(), before, "a refused commit stored nothing");
+    }
+
+    /// The bytes the base table already takes count: a commit on a base ends with the limit's
+    /// worth, exactly, and one byte less stops it before the pack that would pass it.
+    #[test]
+    fn a_commit_on_a_base_counts_the_bytes_the_base_table_already_takes() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, put("a"))
+                .expect("commits"),
+        );
+        let first = vault.open_root(&file, &LastAccepted::Nothing);
+        let table_weight = |root: &crypthix_core::root::OpenedRoot, backend: &MemoryBackend| {
+            VaultReader::open(
+                backend,
+                &vault.ring,
+                TreeRoots::from(root),
+                ReadMode::Uncached,
+                None,
+            )
+            .expect("opens")
+            .pack_table()
+            .weight()
+        };
+        let base_weight = table_weight(&first, &backend);
+        let again = MemoryBackend::from_files(backend.files());
+        let second = committed(
+            vault
+                .commit_to(&again, Base::After(&first), put("b"))
+                .expect("commits"),
+        );
+        let second_root = vault.open_root(&second, &LastAccepted::Root(first.accepted()));
+        let total = table_weight(&second_root, &again);
+        assert!(total > base_weight);
+        let with = |bytes: u64| TestVault {
+            limits: WriterLimits {
+                pack_table_bytes: bytes,
+                ..WriterLimits::DEFAULT
+            },
+            ..TestVault::new()
+        };
+        let on = |bytes: u64| {
+            let copy = MemoryBackend::from_files(backend.files());
+            with(bytes)
+                .commit_to(&copy, Base::After(&first), put("b"))
+                .map(|_| ())
+        };
+        assert!(on(total).is_ok(), "at the limit");
+        assert!(
+            matches!(on(total - 1), Err(WriteError::PackTableFull)),
+            "one byte past it"
+        );
     }
 }
