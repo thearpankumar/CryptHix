@@ -31,8 +31,17 @@ pub(super) fn secret(
     if !lock_budget::try_charge(budget, total) {
         return Err(Refusal::LockLimit);
     }
-    // On failure no region holds the charge yet, so it is returned here.
-    map_secret(len, total, budget, generation).inspect_err(|_| lock_budget::release(budget, total))
+    // The kernel may refuse at the first touch what the count allowed, since it counts memory
+    // that this crate does not (see `lock_budget::retry_after_reclaim`): the caches are asked
+    // to give back, and the mapping is tried again, never for a cache's own budget. On failure
+    // no region holds the charge yet, so it is returned here.
+    lock_budget::retry_after_reclaim(
+        budget,
+        total,
+        || map_secret(len, total, budget, generation),
+        |refusal| *refusal == Refusal::LockLimit,
+    )
+    .inspect_err(|_| lock_budget::release(budget, total))
 }
 
 fn map_secret(
@@ -285,8 +294,18 @@ fn lock(region: &Region, budget: Budget) -> bool {
     if !lock_budget::try_charge(budget, region.len) {
         return false;
     }
-    // SAFETY: the data pages belong to `region`'s mapping.
-    let locked = unsafe { mm::mlock(region.as_ptr().cast(), region.len) }.is_ok();
+    // The kernel counts memory that the crate's own count does not (a library's `mlock`), so a
+    // refusal for the limit asks the caches to give back and tries again, with the charge kept
+    // (`ENOMEM` is also what a bad range gives, `EAGAIN` what a partial lock gives: both are
+    // tried again, at most twice, and a retry that gives back nothing ends at once).
+    let locked = lock_budget::retry_after_reclaim(
+        budget,
+        region.len,
+        // SAFETY: the data pages belong to `region`'s mapping.
+        || unsafe { mm::mlock(region.as_ptr().cast(), region.len) },
+        |error| matches!(*error, rustix::io::Errno::NOMEM | rustix::io::Errno::AGAIN),
+    )
+    .is_ok();
     if !locked {
         lock_budget::release(budget, region.len);
     }

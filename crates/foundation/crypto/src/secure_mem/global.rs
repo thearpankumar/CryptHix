@@ -22,8 +22,11 @@ use crate::secure_mem::{
 /// that comes too late to set it is refused instead of silently getting less.
 ///
 /// This is one of the crate's process-wide statics, all in `secure_mem` and all atomics (backlog
-/// rule 6): this pool; on Linux, the lock budget's two counters of locked bytes, `KEYS` and
-/// `BUFFERS`, which mirror a limit that is itself per process, and the fork generation
+/// rule 6): this pool; on Linux, the lock budget's counters of locked bytes, `KEYS`, `BUFFERS`
+/// and `CACHE`, which mirror a limit that is itself per process, and `WAITING`, the working
+/// charges that wait for caches to give memory back; the registry of caches (`reclaim`: one
+/// object for each fork generation behind an atomic pointer, as this pool is, so a child never
+/// waits on a lock its parent's thread held at the fork); and the fork generation
 /// (`fork_generation`: its marker page, the latest generation and a fork count); and `WEAKEST`
 /// and `REASON`, the weakest level a plaintext buffer got and why the latest buffer fell below
 /// locked, for [`status`].

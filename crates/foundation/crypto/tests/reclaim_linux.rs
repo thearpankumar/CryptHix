@@ -387,3 +387,79 @@ fn a_forked_child_with_a_refused_charge_does_not_ask_the_parents_caches() {
         },
     );
 }
+
+/// Locks `bytes` with a direct `mlock`, which the kernel counts and this crate's own count does
+/// not (as a library or another part of the process would).
+#[expect(unsafe_code, reason = "mmap and mlock have no safe interface")]
+fn lock_outside_the_budget(bytes: usize) -> *mut core::ffi::c_void {
+    use rustix::mm::{MapFlags, ProtFlags, mlock, mmap_anonymous};
+    // SAFETY: a new private anonymous mapping that nothing else uses; it is never unmapped.
+    let base = unsafe {
+        mmap_anonymous(
+            core::ptr::null_mut(),
+            bytes,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::PRIVATE,
+        )
+    }
+    .expect("map");
+    // SAFETY: the mapping made above, `bytes` long.
+    unsafe { mlock(base, bytes) }.expect("lock within the limit");
+    base
+}
+
+/// The count lets a working buffer through but the kernel refuses its `mlock`, since something
+/// else locked memory that only the kernel counts: the caches are asked to give back, and the
+/// lock is tried again, so the buffer is locked as it would be with no cache at all.
+#[test]
+fn a_working_buffer_the_kernel_refuses_is_locked_after_the_caches_give_back() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_working_buffer_the_kernel_refuses_is_locked_after_the_caches_give_back",
+        || {
+            set_memlock(8 * MIB, 8 * MIB);
+            let cache = Cache::filled();
+            let cached = cache.locked();
+            assert!(cached > 2 * 1024 * 1024, "the share is full");
+            // 5 MiB outside the count, 2.5 MiB of caches: 7.5 of the kernel's 8 MiB.
+            lock_outside_the_budget(5 * 1024 * 1024);
+            let buf = SecretBuf::try_zeroed(1024 * 1024).expect("a working buffer");
+            assert_eq!(
+                buf.level(),
+                Some(Level::Locked),
+                "the kernel refused the first lock and the caches gave memory back"
+            );
+            assert!(cache.reclaims.load(Ordering::Acquire) > 0);
+            assert!(cache.locked() < cached);
+        },
+    );
+}
+
+/// With every entry held by a reader nothing can be given back, so the buffer falls a level:
+/// what the guarantee does not cover.
+#[test]
+fn a_buffer_the_kernel_refuses_falls_when_readers_hold_every_entry() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_buffer_the_kernel_refuses_falls_when_readers_hold_every_entry",
+        || {
+            set_memlock(8 * MIB, 8 * MIB);
+            let cache = Cache::filled();
+            let held: Vec<Arc<SecretBuf>> = cache
+                .entries
+                .lock()
+                .expect("lock")
+                .iter()
+                .cloned()
+                .collect();
+            lock_outside_the_budget(5 * 1024 * 1024);
+            let buf = SecretBuf::try_zeroed(1024 * 1024).expect("a working buffer");
+            assert_eq!(buf.level(), Some(Level::DumpExcluded));
+            drop(held);
+        },
+    );
+}

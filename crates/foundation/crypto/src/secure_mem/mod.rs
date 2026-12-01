@@ -35,7 +35,7 @@
 //! The key pool is process-wide, and so is the state that goes with it: on Linux the lock budget's
 //! counts of locked bytes (the share kept for keys is read from the pool), the weakest level a buffer got and why the
 //! latest fell below locked, for [`status`](fn@status), and the fork generation with its marker
-//! page, and the list of caches that [`register_reclaimer`] keeps (weak references, so a dropped cache is forgotten), which a refused working charge asks for locked memory before a buffer falls a level. These are the crate's only global state (backlog rule 6).
+//! page, and the list of caches that [`register_reclaimer`] keeps (weak references, so a dropped cache is forgotten; one list for each fork generation behind an atomic pointer, so a forked child never waits on its parent's lock), which a refused working charge asks for locked memory before a buffer falls a level, and the count of working charges that wait for it. These are the crate's only global state (backlog rule 6).
 //!
 //! An app calls [`init`] once at startup, before its first key or plaintext buffer, with the
 //! weakest level it accepts, and shows [`status`](fn@status), which may come before `init`. While a secret page exists the kernel refuses to hibernate, and key

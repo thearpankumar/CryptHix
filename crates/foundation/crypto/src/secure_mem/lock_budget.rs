@@ -55,8 +55,10 @@ pub(crate) enum Budget {
 /// up to this size (plaintext, the chunker window, zstd contexts, passphrases) find them free
 /// without asking anyone. It does not cover Argon2id, which needs 256 MiB to 4 GiB: a larger
 /// working buffer is not given a lower level for a cache, because a refused working charge makes
-/// the registered caches give back what no reader holds and is then tried again
-/// ([`reclaim`](crate::secure_mem::register_reclaimer)).
+/// the registered caches give back what no reader holds, with new cache charges refused
+/// meanwhile, and is then tried again in a bounded number of rounds
+/// ([`reclaim`](crate::secure_mem::register_reclaimer)); entries a reader holds are not given
+/// back, and what the guarantee leaves out is stated there.
 pub const WORKING_RESERVE: usize = 4 * 1024 * 1024;
 
 /// The most all caches of a process lock together, whatever the limit is.
@@ -97,7 +99,13 @@ static BUFFERS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(target_os = "linux", not(miri)))]
 static CACHE: AtomicUsize = AtomicUsize::new(0);
 
-/// Zeroes both counts when a forked child takes its generation (see `fork_generation`): none of
+/// Working charges (and retried `mlock`s) of this process that wait for caches to give memory
+/// back. While it is above 0 no cache charge succeeds (`charge_cache_gated`), so the memory a
+/// round of reclaiming frees goes to the working buffer and not to the next cache insert.
+#[cfg(all(target_os = "linux", not(miri)))]
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Zeroes the counts when a forked child takes its generation (see `fork_generation`): none of
 /// the parent's locked mappings exists in the child (`MADV_DONTFORK`, and `mlock` is not
 /// inherited), so its counts would refuse the child what its own limit allows. The reserve
 /// needs no reset: the child reads it from a pool of its own. Only atomic stores, so a
@@ -108,6 +116,8 @@ pub(crate) fn forget_inherited() {
     // The same order as a release: the caches' part of `BUFFERS` never passes `CACHE`.
     BUFFERS.store(0, Ordering::Release);
     CACHE.store(0, Ordering::Release);
+    // A waiter of the parent is not a thread of the child.
+    WAITING.store(0, Ordering::Release);
 }
 
 /// Reserves `bytes` of `budget`'s share of the memory-lock limit, or returns `false` if they
@@ -137,7 +147,8 @@ pub(crate) fn forget_inherited() {
 pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
     let (limit, reserve) = (limit(), global::key_lock_reserve());
     if budget == Budget::Cache {
-        return charge_cache_on(
+        return charge_cache_gated(
+            &WAITING,
             &BUFFERS,
             &CACHE,
             bytes,
@@ -150,16 +161,144 @@ pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
         return true;
     }
     // A working buffer is never given a lower level for memory a cache could give back: the
-    // caches are asked for the shortfall, then the charge is tried once more (see `reclaim`).
-    // Keys have a share of their own that no cache draws on.
-    if budget != Budget::Buffers {
+    // caches are asked for the shortfall and the charge is tried again, in rounds, with new
+    // cache charges refused meanwhile (see `reclaim`). Keys have a share of their own that no
+    // cache draws on.
+    if budget != Budget::Buffers || reclaim::reclaiming_here() {
         return false;
     }
-    let charged = counter.load(Ordering::Acquire);
-    let Some(need) = reclaim_need(charged, CACHE.load(Ordering::Acquire), bytes, room) else {
+    charge_after_reclaim(&WAITING, counter, &CACHE, bytes, room, reclaim::run)
+}
+
+/// Rounds a working charge makes before it gives up: each asks the caches for the shortfall and
+/// tries again, and a round that finds nothing to give yields the thread, so a cache charge that
+/// was already past the gate gets to insert its entry, which the next round can then give back.
+const RECLAIM_ROUNDS: usize = 16;
+
+/// Ends a wait on drop, also when a callback panics, so no wait is left counted.
+struct Waiting<'count>(&'count AtomicUsize);
+
+impl<'count> Waiting<'count> {
+    fn begin(count: &'count AtomicUsize) -> Self {
+        // `SeqCst` with the loads of `charge_cache_gated`: a cache charge that read 0 here came
+        // before this wait, so the counts the first round reads include it.
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A working charge of `bytes` to `buffers` (limit `room`) that the plain charge refused: while
+/// it waits, cache charges are refused, and in each of at most [`RECLAIM_ROUNDS`] rounds it
+/// reads the counts again, asks `ask` for the shortfall (whatever the cache part is: a round that
+/// finds the shortfall 0 only tries the charge) and tries the charge. It stops early only when
+/// the buffers that are not caches' leave no room, even with the caches empty.
+///
+/// The shortfall is worked out from `buffers` alone, so the order of the two reads never makes
+/// it too small; the early stop uses the larger of two reads of `cache`, so a cache that gives
+/// bytes back between the reads cannot make the buffers that are not caches' look larger than
+/// they are. What this does not guarantee: bytes that are neither in a cache entry the caches
+/// can give back (an entry a reader holds, bytes another working buffer holds) and the room
+/// that a cache's charge made before the wait began takes until its entry is inserted, which the
+/// rounds wait for with a yield and not for ever.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", not(miri)))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+fn charge_after_reclaim(
+    waiting: &AtomicUsize,
+    buffers: &AtomicUsize,
+    cache: &AtomicUsize,
+    bytes: usize,
+    room: usize,
+    mut ask: impl FnMut(usize) -> usize,
+) -> bool {
+    let _wait = Waiting::begin(waiting);
+    for _ in 0..RECLAIM_ROUNDS {
+        let before = cache.load(Ordering::SeqCst);
+        let charged = buffers.load(Ordering::SeqCst);
+        let cached = before.max(cache.load(Ordering::SeqCst));
+        let Some(need) = reclaim_need(charged, cached, bytes, room) else {
+            return charge_on(buffers, bytes, room);
+        };
+        let given = if need == 0 { 0 } else { ask(need) };
+        if charge_on(buffers, bytes, room) {
+            return true;
+        }
+        if given == 0 {
+            std::thread::yield_now();
+        }
+    }
+    false
+}
+
+/// A cache charge that is refused while a working charge waits, and that gives its bytes back if
+/// one began to wait after it charged, so memory freed for a working buffer goes to it.
+///
+/// The second look closes the gap between the first and the charge: the waiting side raises its
+/// count before it reads the counts, this side reads the count after it charged both, so one of
+/// the two sees the other. A charge that read 0 afterwards is in the counts the waiting side
+/// reads, and the bytes are given back when its entry is evicted by a round.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", not(miri)))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+fn charge_cache_gated(
+    waiting: &AtomicUsize,
+    buffers: &AtomicUsize,
+    cache: &AtomicUsize,
+    bytes: usize,
+    buffers_limit: usize,
+    cache_limit: usize,
+) -> bool {
+    if waiting.load(Ordering::SeqCst) > 0 {
         return false;
-    };
-    reclaim::run(need) > 0 && charge_on(counter, bytes, room)
+    }
+    if !charge_cache_on(buffers, cache, bytes, buffers_limit, cache_limit) {
+        return false;
+    }
+    if waiting.load(Ordering::SeqCst) > 0 {
+        release_cache_on(buffers, cache, bytes, || {});
+        return false;
+    }
+    true
+}
+
+/// After a refusal by the kernel (`mlock` or a secret mapping at its first touch) that this
+/// crate's count did not predict (something else in the process locks memory too, and the
+/// kernel counts it), asks the caches for `bytes` and runs `attempt` again, at most twice, with
+/// new cache charges refused meanwhile. `is_limit` says which errors may be the lock limit.
+/// Only for a budget that is not the caches' own: a cache entry that cannot be locked is not
+/// made. The charge stays with the caller throughout.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn retry_after_reclaim<T, E>(
+    budget: Budget,
+    bytes: usize,
+    mut attempt: impl FnMut() -> Result<T, E>,
+    is_limit: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let first = attempt();
+    let Err(error) = &first else { return first };
+    if budget == Budget::Cache || !is_limit(error) || reclaim::reclaiming_here() {
+        return first;
+    }
+    let _wait = Waiting::begin(&WAITING);
+    let mut last = first;
+    for _ in 0..2 {
+        if reclaim::run(bytes) == 0 {
+            break;
+        }
+        last = attempt();
+        if last.is_ok() {
+            break;
+        }
+    }
+    last
 }
 
 /// What the caches must give back for a working charge of `bytes` to fit `room` on top of
@@ -539,7 +678,7 @@ mod tests {
             assert_eq!(need, Some(expect), "limit {limit}, derivation {bytes}");
             assert!(expect <= cached);
         }
-        // The example of the finding: 270 MiB limit, 1.5 MiB key reserve, 32 MiB of caches:
+        // The example: 270 MiB limit, 1.5 MiB key reserve, 32 MiB of caches:
         // 268.5 MiB for buffers, 236.5 left, so 19.5 MiB must come back.
         let room = share(Budget::Buffers, 270 * MIB, keys);
         assert_eq!(room, 268 * MIB + MIB / 2);
@@ -639,5 +778,205 @@ mod tests {
         );
         let fits = (most - 8192) / 4096 * 4096;
         assert_eq!(mapped_bytes_with(4096, fits), Some(fits + 8192));
+    }
+
+    /// The caches give back and the charge is tried again whatever they report: when bytes were
+    /// released after the plain charge failed, the shortfall is 0, nobody is asked, and the
+    /// charge still goes through.
+    #[test]
+    fn a_charge_that_fits_by_the_time_the_counts_are_read_is_tried_again() {
+        let (waiting, buffers, cache) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        assert!(charge_after_reclaim(
+            &waiting,
+            &buffers,
+            &cache,
+            6,
+            10,
+            |_| { unreachable!("nothing is missing, so nobody is asked") }
+        ));
+        assert_eq!(buffers.load(Ordering::Acquire), 6);
+        assert_eq!(waiting.load(Ordering::Acquire), 0, "the wait ended");
+    }
+
+    /// The caches give back exactly what is missing, and the charge fits after it.
+    #[test]
+    fn the_caches_are_asked_for_the_shortfall_and_the_charge_then_fits() {
+        let (waiting, buffers, cache) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(8),
+            AtomicUsize::new(8),
+        );
+        let mut asked = Vec::new();
+        assert!(charge_after_reclaim(
+            &waiting,
+            &buffers,
+            &cache,
+            6,
+            10,
+            |need| {
+                asked.push(need);
+                release_cache_on(&buffers, &cache, need, || {});
+                need
+            }
+        ));
+        assert_eq!(asked, [4], "8 held, 6 wanted, room 10");
+        assert_eq!(buffers.load(Ordering::Acquire), 10);
+    }
+
+    /// Another thread takes part of what was given back (a cache insert that was past its check,
+    /// or another working buffer): the shortfall is worked out again and the next round asks for
+    /// the rest.
+    #[test]
+    fn a_round_that_another_charge_undoes_is_followed_by_another() {
+        let (waiting, buffers, cache) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(8),
+            AtomicUsize::new(8),
+        );
+        let mut rounds = 0;
+        assert!(charge_after_reclaim(
+            &waiting,
+            &buffers,
+            &cache,
+            6,
+            10,
+            |need| {
+                rounds += 1;
+                release_cache_on(&buffers, &cache, need, || {});
+                if rounds == 1 {
+                    // A cache insert past its gate takes 3 of the freed bytes.
+                    assert!(charge_cache_on(&buffers, &cache, 3, 10, 10));
+                }
+                need
+            }
+        ));
+        assert_eq!(rounds, 2, "asked again for the 3 that were taken");
+        assert_eq!(buffers.load(Ordering::Acquire), 10);
+    }
+
+    /// The wait ends: when nothing can be given back the rounds are bounded and the charge is
+    /// refused, with the wait count back at 0.
+    #[test]
+    fn the_rounds_end_and_the_charge_is_refused_when_nothing_is_given() {
+        let (waiting, buffers, cache) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(8),
+            AtomicUsize::new(8),
+        );
+        let mut asked = 0;
+        assert!(!charge_after_reclaim(
+            &waiting,
+            &buffers,
+            &cache,
+            6,
+            10,
+            |_| {
+                asked += 1;
+                0
+            }
+        ));
+        assert_eq!(asked, RECLAIM_ROUNDS);
+        assert_eq!(
+            buffers.load(Ordering::Acquire),
+            8,
+            "the refusal took nothing"
+        );
+        assert_eq!(waiting.load(Ordering::Acquire), 0);
+    }
+
+    /// Buffers that are not the caches' leave no room even with the caches empty: nobody is
+    /// asked, and the caches keep their entries.
+    #[test]
+    fn the_caches_are_not_emptied_for_a_charge_that_cannot_fit_anyway() {
+        let (waiting, buffers, cache) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(9),
+            AtomicUsize::new(2),
+        );
+        assert!(!charge_after_reclaim(
+            &waiting,
+            &buffers,
+            &cache,
+            6,
+            10,
+            |_| { unreachable!("7 held by others, 6 wanted, room 10") }
+        ));
+    }
+
+    /// A wait that panics in its callback still ends.
+    #[test]
+    fn a_callback_that_panics_leaves_no_wait_counted() {
+        let (waiting, buffers, cache) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(8),
+            AtomicUsize::new(8),
+        );
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            charge_after_reclaim(&waiting, &buffers, &cache, 6, 10, |_| panic!("callback"))
+        }));
+        assert!(caught.is_err());
+        assert_eq!(waiting.load(Ordering::Acquire), 0);
+    }
+
+    /// While a working charge waits no cache charge succeeds, and one that began before the wait
+    /// and ends after it is given back: the memory the round frees is the buffer's.
+    #[test]
+    fn no_cache_charge_succeeds_while_a_working_charge_waits() {
+        let (waiting, buffers, cache) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(8),
+            AtomicUsize::new(8),
+        );
+        assert!(charge_cache_gated(
+            &waiting,
+            &buffers,
+            &AtomicUsize::new(0),
+            1,
+            10,
+            10
+        ));
+        let mut tried = false;
+        assert!(charge_after_reclaim(
+            &waiting,
+            &buffers,
+            &cache,
+            6,
+            10,
+            |need| {
+                tried = true;
+                release_cache_on(&buffers, &cache, need, || {});
+                assert!(
+                    !charge_cache_gated(&waiting, &buffers, &cache, 1, 10, 10),
+                    "a cache charge got the room that a working charge waits for"
+                );
+                need
+            }
+        ));
+        assert!(tried);
+        // A charge that passed the gate before the wait and checks after it: given back.
+        let (buffers, cache) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let waiting = AtomicUsize::new(0);
+        let mut at = 0;
+        let counted = |bytes: &AtomicUsize| bytes.load(Ordering::Acquire);
+        // Run the two steps of a cache charge by hand with the wait beginning in between.
+        assert!(charge_cache_on(&buffers, &cache, 4, 10, 10));
+        {
+            let _wait = Waiting::begin(&waiting);
+            at += 1;
+            // The gate's second look.
+            assert!(waiting.load(Ordering::SeqCst) > 0);
+            release_cache_on(&buffers, &cache, 4, || {});
+        }
+        assert_eq!((at, counted(&buffers), counted(&cache)), (1, 0, 0));
+        assert!(!{
+            let held = Waiting::begin(&waiting);
+            let refused = charge_cache_gated(&waiting, &buffers, &cache, 1, 10, 10);
+            drop(held);
+            refused
+        });
     }
 }

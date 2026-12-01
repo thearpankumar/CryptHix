@@ -6,14 +6,22 @@
 //! can be larger than that reserve, Argon2id's blocks (256 MiB to 4 GiB) above all, and then a
 //! full cache would push it a level down although it fits without the cache. So when the budget
 //! refuses a working charge, every registered cache is asked for the shortfall, and the charge is
-//! tried once more before any lower level is used. A working buffer never gets a lower level
-//! because of memory a cache could give back.
+//! tried again, in a bounded number of rounds, before any lower level is used. While it waits, no
+//! cache charge succeeds, so the memory a round frees goes to the working buffer and not to the
+//! next cache insert; a charge that was past that check when the wait began inserts its entry
+//! within a round or two and the next round gives it back. The same asking and trying again
+//! follows a refusal by the kernel that the crate's own count did not predict (memory that
+//! something else in the process locks, which only the kernel counts): the lock is tried again
+//! after the caches gave back, for working buffers and key arenas alike.
 //!
 //! **What this guarantees:** every entry no reader holds is given back, as far as the shortfall
-//! needs it, before a working buffer falls. **What it does not:** an entry a reader still holds
-//! frees nothing when the cache lets go of it, so caches do not give it up and the buffer falls as
-//! it did before; locked memory held by other working buffers or keys; and a limit that cannot
-//! fit the buffer alone.
+//! needs it, before a working buffer falls, also while other threads insert into caches or
+//! allocate (the rounds are bounded: a thread that keeps winning the memory a round freed can
+//! still end the rounds with the buffer refused). **What it does not:** an entry a reader still
+//! holds frees nothing when the cache lets go of it, so caches do not give it up and the buffer
+//! falls as it did before; locked memory held by other working buffers or keys; a limit that
+//! cannot fit the buffer alone; and a refusal by the kernel for a reason other than the lock
+//! limit.
 //!
 //! **Why it cannot deadlock or run where it must not.** The callback runs only on the thread whose
 //! working charge was refused, never in a `Drop` (a release only subtracts from a count), never in
@@ -22,10 +30,20 @@
 //! buffer, and no cache lock may be held across a working allocation: the registry lock is held
 //! only to copy the list, never across a callback, and a callback that itself asks for a working
 //! buffer finds the thread already reclaiming and gets no second round. A child made by `fork`
-//! never calls its parent's caches, whose memory it does not hold: each registration records the
-//! fork generation, and a stale one is skipped.
+//! never calls its parent's caches, whose memory it does not hold, and never waits on a lock a
+//! thread of the parent held at the fork: the registry belongs to one fork generation and is
+//! published through an atomic pointer, like the key pool (`global`), and a child that finds the
+//! one of an earlier generation makes its own before it touches any lock, leaving the inherited
+//! registry, and the lock inside it, alone for good.
+
+#![expect(
+    unsafe_code,
+    reason = "a lock-free pointer to the registry, so a forked child never waits on a lock"
+)]
 
 use std::cell::Cell;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::secure_mem::fork_generation::{self, Generation};
@@ -38,30 +56,73 @@ pub trait Reclaim: Send + Sync {
     fn reclaim(&self, bytes: usize) -> usize;
 }
 
-struct Registered {
+/// The caches of one fork generation. Never freed, so a pointer to one stays valid for the life
+/// of the process; the one a forked child inherits is only read for its generation.
+struct Registry {
     generation: Generation,
-    cache: Weak<dyn Reclaim>,
+    caches: Mutex<Vec<Weak<dyn Reclaim>>>,
 }
 
-static REGISTRY: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
+/// The registry of this process: null, or one from [`Box::into_raw`] in [`registry_in`] that is
+/// never freed. An atomic rather than a `Mutex` or `OnceLock` for the reason the key pool's
+/// pointer is: another thread of the parent may hold the lock at the fork.
+static REGISTRY: AtomicPtr<Registry> = AtomicPtr::new(ptr::null_mut());
 
 thread_local! {
     static RECLAIMING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Registers a cache. Only a weak reference is kept: a dropped cache is forgotten.
-pub fn register_reclaimer(cache: Weak<dyn Reclaim>) {
-    register_in(&REGISTRY, cache);
+/// The registry of the running process's generation in `published`, made and published if there
+/// is none or the one there belongs to an earlier generation (a forked child's parent's), whose
+/// lock is never taken.
+fn registry_in(published: &AtomicPtr<Registry>) -> &'static Registry {
+    let generation = fork_generation::current();
+    loop {
+        let seen = published.load(Ordering::Acquire);
+        // SAFETY: null, or a registry that is never freed (see `REGISTRY`); in a forked child it
+        // points into the child's own copy of the parent's heap, valid memory of which only the
+        // generation is read here.
+        if let Some(registry) = unsafe { seen.as_ref() }
+            && registry.generation == generation
+        {
+            return registry;
+        }
+        let new = Box::into_raw(Box::new(Registry {
+            generation,
+            caches: Mutex::new(Vec::new()),
+        }));
+        match published.compare_exchange(seen, new, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: `new` is a live allocation from `Box::into_raw` just above, now published
+            // and never freed.
+            Ok(_) => return unsafe { &*new },
+            // SAFETY: another thread published first, so `new` was never shared; this reclaims
+            // the only owner of the allocation made above.
+            Err(_) => drop(unsafe { Box::from_raw(new) }),
+        }
+    }
 }
 
-fn register_in(registry: &Mutex<Vec<Registered>>, cache: Weak<dyn Reclaim>) {
-    let generation = fork_generation::current();
-    let Ok(mut registry) = registry.lock() else {
+/// Registers a cache. Only a weak reference is kept: a dropped cache is forgotten.
+pub fn register_reclaimer(cache: Weak<dyn Reclaim>) {
+    register_in(registry_in(&REGISTRY), cache);
+}
+
+fn register_in(registry: &Registry, cache: Weak<dyn Reclaim>) {
+    let Ok(mut caches) = registry.caches.lock() else {
         return;
     };
-    // Registrations of dead caches and of the parent of a forked child are dropped here.
-    registry.retain(|entry| entry.generation == generation && entry.cache.strong_count() > 0);
-    registry.push(Registered { generation, cache });
+    // Registrations of dead caches are dropped here.
+    caches.retain(|entry| entry.strong_count() > 0);
+    caches.push(cache);
+}
+
+/// Whether this thread is inside a cache's `reclaim`, where no second round is made.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+pub(crate) fn reclaiming_here() -> bool {
+    RECLAIMING.with(Cell::get)
 }
 
 /// Asks the registered caches for `bytes`, in registration order, until they gave that many;
@@ -71,23 +132,18 @@ fn register_in(registry: &Mutex<Vec<Registered>>, cache: Weak<dyn Reclaim>) {
     expect(dead_code, reason = "only Linux locks memory")
 )]
 pub(crate) fn run(bytes: usize) -> usize {
-    run_in(&REGISTRY, bytes)
+    run_in(registry_in(&REGISTRY), bytes)
 }
 
-fn run_in(registry: &Mutex<Vec<Registered>>, bytes: usize) -> usize {
-    if bytes == 0 || RECLAIMING.with(Cell::get) {
+fn run_in(registry: &Registry, bytes: usize) -> usize {
+    if bytes == 0 || reclaiming_here() {
         return 0;
     }
-    let generation = fork_generation::current();
     let caches: Vec<Arc<dyn Reclaim>> = {
-        let Ok(registry) = registry.lock() else {
+        let Ok(caches) = registry.caches.lock() else {
             return 0;
         };
-        registry
-            .iter()
-            .filter(|entry| entry.generation == generation)
-            .filter_map(|entry| entry.cache.upgrade())
-            .collect()
+        caches.iter().filter_map(Weak::upgrade).collect()
     };
     RECLAIMING.with(|flag| flag.set(true));
     let _end = EndOfRound;
@@ -112,8 +168,7 @@ impl Drop for EndOfRound {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -126,45 +181,110 @@ mod tests {
         }
     }
 
+    /// A registry of the test's own: the process's is touched by every refused charge.
+    fn own_registry() -> Registry {
+        Registry {
+            generation: fork_generation::current(),
+            caches: Mutex::new(Vec::new()),
+        }
+    }
+
     /// The list holds caches that are alive and drops the others when one more is registered.
-    /// (A list of the test's own: the process's list is touched by every refused charge.)
     #[test]
     fn the_list_keeps_live_caches_and_forgets_dropped_ones() {
-        let list = Mutex::new(Vec::new());
-        let size = || list.lock().expect("lock").len();
+        let registry = own_registry();
+        let size = || registry.caches.lock().expect("lock").len();
         let first: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
         let second: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
-        register_in(&list, Arc::downgrade(&first));
-        register_in(&list, Arc::downgrade(&second));
+        register_in(&registry, Arc::downgrade(&first));
+        register_in(&registry, Arc::downgrade(&second));
         assert_eq!(size(), 2);
         drop(second);
         let third: Arc<dyn Reclaim> = Arc::new(Counting(AtomicUsize::new(0)));
-        register_in(&list, Arc::downgrade(&third));
+        register_in(&registry, Arc::downgrade(&third));
         assert_eq!(size(), 2, "the dropped one was forgotten");
         drop((first, third));
     }
 
-    /// A cache registered in another process (a forked child's parent) is never asked, and the
-    /// ones of this process are.
+    /// The registry of an earlier generation is never used: a new one is published in its place,
+    /// without its caches, which a forked child's memory does not hold.
     #[test]
-    fn a_cache_of_another_process_is_not_asked() {
-        let list = Mutex::new(Vec::new());
+    fn a_registry_of_another_generation_is_replaced_and_not_asked() {
+        let published = AtomicPtr::new(ptr::null_mut());
         let ours = Arc::new(Counting(AtomicUsize::new(0)));
-        let theirs = Arc::new(Counting(AtomicUsize::new(0)));
-        let weak_ours: Weak<dyn Reclaim> = Arc::downgrade(&ours) as _;
-        let weak_theirs: Weak<dyn Reclaim> = Arc::downgrade(&theirs) as _;
-        register_in(&list, weak_ours);
-        // Pushed after, since registering drops the entries of other processes too.
-        list.lock().expect("lock").push(Registered {
+        let stale = Box::into_raw(Box::new(Registry {
             generation: fork_generation::current().of_another_process(),
-            cache: weak_theirs,
-        });
-        assert_eq!(run_in(&list, 1), 0);
+            caches: Mutex::new(Vec::new()),
+        }));
+        published.store(stale, Ordering::Release);
+        let theirs = Arc::new(Counting(AtomicUsize::new(0)));
+        let weak_theirs: Weak<dyn Reclaim> = Arc::downgrade(&theirs) as _;
+        // SAFETY: `stale` is the live allocation made above.
+        register_in(unsafe { &*stale }, weak_theirs);
+        let current = registry_in(&published);
+        assert!(!ptr::eq(current, stale), "a registry of this generation");
+        let weak_ours: Weak<dyn Reclaim> = Arc::downgrade(&ours) as _;
+        register_in(current, weak_ours);
+        assert_eq!(run_in(current, 1), 0);
         assert_eq!(ours.0.load(Ordering::Acquire), 1, "asked once");
-        assert_eq!(
-            theirs.0.load(Ordering::Acquire),
-            0,
-            "the other process's was not"
+        assert_eq!(theirs.0.load(Ordering::Acquire), 0, "the other one was not");
+        assert!(
+            ptr::eq(registry_in(&published), current),
+            "the one of this generation stays"
+        );
+    }
+
+    /// A thread of the parent holds the registry lock at the fork. The child registers a cache
+    /// and runs a round, and neither waits for a lock the child can never see released. The
+    /// alarm kills a child that does wait.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    #[expect(unsafe_code, reason = "fork and _exit have no safe interface")]
+    fn a_child_forked_while_the_registry_lock_is_held_does_not_wait_on_it() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        static PUBLISHED: AtomicPtr<Registry> = AtomicPtr::new(ptr::null_mut());
+        let registry = registry_in(&PUBLISHED);
+        let holding = Arc::new(AtomicBool::new(false));
+        let (release, released) = mpsc::channel::<()>();
+        let holder = {
+            let holding = Arc::clone(&holding);
+            std::thread::spawn(move || {
+                let guard = registry.caches.lock().expect("lock");
+                holding.store(true, Ordering::Release);
+                released.recv().expect("released");
+                drop(guard);
+            })
+        };
+        while !holding.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // SAFETY: the child only registers, runs a round and calls `_exit`; the allocator and
+        // the registry are the only things it touches, both fork-safe here (glibc resets its own
+        // locks in its fork handlers, and the registry is the point of the test).
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: a plain system call.
+            unsafe { libc::alarm(10) };
+            let cache = Arc::new(Counting(AtomicUsize::new(0)));
+            let weak: Weak<dyn Reclaim> = Arc::downgrade(&cache) as _;
+            register_in(registry_in(&PUBLISHED), weak);
+            let _ = run_in(registry_in(&PUBLISHED), 1);
+            let asked = cache.0.load(Ordering::Acquire) == 1;
+            // SAFETY: ends the child at once, without unwinding into the copied harness.
+            unsafe { libc::_exit(i32::from(!asked)) }
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above, writing only `status`.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        release.send(()).expect("the holder waits");
+        holder.join().expect("holder");
+        assert_eq!(waited, pid, "waitpid");
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child waited on the registry lock or did not ask its cache: {status}"
         );
     }
 }
