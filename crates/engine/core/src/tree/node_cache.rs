@@ -117,7 +117,7 @@ struct State {
     stats: NodeCacheStats,
 }
 
-/// A cache of verified tree nodes, bounded in bytes: see the [module](self) for what it holds,
+/// A cache of verified tree nodes, bounded in bytes: see the module documentation for what it holds,
 /// what it never answers and what it counts. It is shared by threads (`&NodeCache`); no lock is
 /// held while a backend is read or a caller's code runs.
 pub struct NodeCache {

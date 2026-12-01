@@ -20,7 +20,7 @@ mod gear_table;
 mod masks;
 mod object_shape;
 mod stream_chunker;
-#[cfg(test)]
+#[cfg(all(test, feature = "vectors"))]
 pub(crate) use stream_chunker::windows_mapped;
 mod stream_error;
 

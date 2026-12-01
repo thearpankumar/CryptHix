@@ -55,6 +55,7 @@ pub(crate) fn extra_candidates() -> Vec<crypthix_types::id::ShardId> {
 }
 
 /// Runs `body` with `shards` added to every candidate list a commit reads on this thread.
+#[cfg(feature = "vectors")]
 pub(crate) fn with_extra_candidates<T>(
     shards: Vec<crypthix_types::id::ShardId>,
     body: impl FnOnce() -> T,

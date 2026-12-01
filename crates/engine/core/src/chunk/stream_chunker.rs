@@ -16,7 +16,7 @@ thread_local! {
 }
 
 /// The windows mapped on this thread so far.
-#[cfg(test)]
+#[cfg(all(test, feature = "vectors"))]
 pub(crate) fn windows_mapped() -> usize {
     WINDOWS.with(std::cell::Cell::get)
 }
