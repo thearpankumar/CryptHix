@@ -210,3 +210,43 @@ fn duplicate(change: &Change<'static>) -> Change<'static> {
         _ => unreachable!("the lists of this test hold only these changes"),
     }
 }
+
+/// What the commit holds for a folder it removes or moves is counted, not argued: the lists it
+/// hands to its final check hold no entry of the folder (before, one removal for each of its 63
+/// entries, and a put for each too for a rename), and the commit still has the result of the
+/// change.
+#[test]
+fn the_commit_holds_no_entry_of_a_folder_it_removes_or_moves() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let (backend, root) = history(&vault);
+        for (what, change, left) in [
+            ("a removal", Change::RemoveTree(path("d")), 0),
+            (
+                "a rename",
+                Change::Rename {
+                    from: path("d"),
+                    to: path("e"),
+                },
+                63,
+            ),
+        ] {
+            fault::disarm();
+            let backend = backend.clone();
+            let file = committed(
+                vault
+                    .commit_to(&backend, Base::After(&root), vec![change])
+                    .expect("commits"),
+            );
+            let [held, ..] = fault::last_handover();
+            assert_eq!(held, 0, "{what}: index entries held for the final check");
+            let now = vault.open_root(&file, &LastAccepted::Nothing);
+            let kept = vault
+                .paths(&backend, &now)
+                .iter()
+                .filter(|p| p.starts_with('d') || p.starts_with('e'))
+                .count();
+            assert_eq!(kept, left, "{what}");
+        }
+    });
+}

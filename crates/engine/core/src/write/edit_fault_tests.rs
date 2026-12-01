@@ -427,3 +427,37 @@ fn a_pack_record_that_does_not_follow_the_table_is_a_writer_error_and_stops_the_
         assert_eq!(roots_stored(&backend), before);
     });
 }
+
+/// The packs a commit keeps for its reads are bounded by `WriterLimits::pack_cache_bytes`, for
+/// each of its three caches: a commit that streams a large folder reads far more packs than it
+/// holds, and what it holds is a bound and not the folder.
+#[test]
+fn the_packs_a_commit_keeps_are_bounded_by_the_limit() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let (backend, root) = history(&vault);
+        let run = |limit: usize| {
+            let mut vault = TestVault::new();
+            vault.limits.pack_cache_bytes = limit;
+            let backend = backend.clone();
+            let file = vault.commit_to(&backend, Base::After(&root), changes());
+            assert!(file.is_ok(), "{file:?}");
+            fault::last_pack_caches()
+        };
+        let unbounded = run(64 << 20);
+        assert!(
+            unbounded.iter().all(|held| *held > 0),
+            "every cache holds packs: {unbounded:?}"
+        );
+        let most = unbounded.into_iter().max().expect("three");
+        for limit in [most / 2, most / 4, 300_000] {
+            let held = run(limit);
+            assert!(
+                held.iter().all(|held| *held <= limit),
+                "limit {limit}: {held:?}"
+            );
+        }
+        // A cache of nothing is valid: every read fetches again, and the commit works.
+        assert_eq!(run(0), [0, 0, 0]);
+    });
+}

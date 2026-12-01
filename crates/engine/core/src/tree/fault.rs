@@ -45,6 +45,7 @@ thread_local! {
     static HANDED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     static EXTRA_CANDIDATES: RefCell<Vec<crypthix_types::id::ShardId>> = const { RefCell::new(Vec::new()) };
     static FINAL_CACHES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static PACK_CACHES: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
     static PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -87,6 +88,21 @@ pub(crate) fn last_final_check_caches() -> [usize; 2] {
 /// The final check ended with these many nodes in its own cache and in the commit's.
 pub(crate) fn note_final_check_caches(lens: [usize; 2]) {
     FINAL_CACHES.with(|caches| caches.set(lens));
+}
+
+/// The bytes the commit's three caches of packs held when they were last read (its lookups, the
+/// final check's reads of the base and the check of the new roots).
+pub(crate) fn last_pack_caches() -> [usize; 3] {
+    PACK_CACHES.with(std::cell::Cell::get)
+}
+
+/// The cache `which` (0 to 2) of the commit holds `bytes` of packs.
+pub(crate) fn note_pack_cache(which: usize, bytes: usize) {
+    PACK_CACHES.with(|caches| {
+        let mut held = caches.get();
+        held[which] = bytes;
+        caches.set(held);
+    });
 }
 
 /// Arms `fault` for the next edit of the tree of `kind` on this thread.

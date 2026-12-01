@@ -70,9 +70,11 @@ pub struct WriterLimits {
     /// are too many, before anything is stored; a folder made is found as its change is applied,
     /// so earlier changes of the commit may have stored data packs that no root names (the
     /// caller splits the commit; a commit is atomic, so the writer never does). What a removal
-    /// or rename of a directory expands to is not counted and not limited: it holds one index
-    /// change for each entry it removes and two for each entry it moves, so its memory grows with
-    /// the directory (the backlog has the measured bytes for each entry).
+    /// or rename of a directory covers is not counted and not limited, and not held either: the
+    /// commit keeps a segment or a hole for it, and the index entries it removes or moves are read
+    /// from the base as a stream when the tree is edited and again when it is checked, so the
+    /// memory of such a change follows the nodes it writes and not the entries in the directory
+    /// (the backlog has the measured figures).
     pub max_changes: usize,
     /// Packs the pack table may list after a commit: the table is held whole in memory (about
     /// 270 bytes a record with one shard ID, measured, and twice during a commit), so a commit that would list more stops with
@@ -99,6 +101,11 @@ pub struct WriterLimits {
     /// accept, never the other way). At most
     /// [`MAX_PACK_INLINE_BYTES`](crate::table::MAX_PACK_INLINE_BYTES).
     pub pack_inline_bytes: u64,
+    /// Bytes of verified packs each of a commit's three pack caches keeps (its lookups, the
+    /// final check's reads of the base and the check of the new roots), 16 MiB at the default: a
+    /// commit that streams a folder of any size reads more packs than that and holds this much.
+    /// A pack over the bound is read and not kept; 0 keeps none, which is correct and slower.
+    pub pack_cache_bytes: usize,
 }
 
 impl WriterLimits {
@@ -117,6 +124,7 @@ impl WriterLimits {
         pack_records: crate::table::MAX_PACK_RECORDS,
         pack_table_bytes: crate::table::MAX_PACK_TABLE_BYTES,
         pack_inline_bytes: crate::table::MAX_PACK_INLINE_BYTES,
+        pack_cache_bytes: 16 * 1024 * 1024,
     };
 
     /// Whether the limits are usable: classes in range, room for one largest chunk.

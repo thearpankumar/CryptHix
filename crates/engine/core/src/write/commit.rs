@@ -288,8 +288,8 @@ impl<'a> Writer<'a> {
         };
         // Reads of the base root bypass the backend's caches, and what they verify is kept for
         // this commit only.
-        let commit_cache = PackCache::default();
-        let final_cache = PackCache::default();
+        let caches = || PackCache::new(self.limits.pack_cache_bytes);
+        let (commit_cache, final_cache) = (caches(), caches());
         let final_nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
         // Empty at the start, so what decides reuse is read and verified in this commit (FS-91).
         let commit_nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
@@ -378,7 +378,7 @@ impl<'a> Writer<'a> {
         }
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
         #[cfg(test)]
-        fault::note_final_check_caches([final_nodes.len(), commit_nodes.len()]);
+        note_caches(&final_nodes, &commit_nodes, &commit_cache, &final_cache);
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params, candidate_root)
     }
@@ -704,7 +704,7 @@ impl<'a> Writer<'a> {
         // Every pack is fetched from the backend uncached at its first read here; the cache is
         // made for this check alone, so a pack that holds many nodes is fetched once and nothing
         // from an earlier read or another commit can answer it (FS-88).
-        let cache = PackCache::default();
+        let cache = PackCache::new(self.limits.pack_cache_bytes);
         // Empty at the start of the check: a node it keeps was read from the medium in it.
         let nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
         let reader = VaultReader::open_for_commit(self.backend, self.ring, roots.clone(), &cache)?
@@ -715,6 +715,8 @@ impl<'a> Writer<'a> {
             while read.next_chunk()?.is_some() {}
             let _complete = read.finish()?;
         }
+        #[cfg(test)]
+        fault::note_pack_cache(2, cache.bytes());
         Ok(())
     }
 
@@ -744,6 +746,19 @@ impl<'a> Writer<'a> {
             Err(error) => Err(WriteError::Backend(error)),
         }
     }
+}
+
+/// What a test reads of the commit's caches when its final check is done.
+#[cfg(test)]
+fn note_caches(
+    final_nodes: &crate::tree::NodeCache,
+    commit_nodes: &crate::tree::NodeCache,
+    commit_cache: &PackCache,
+    final_cache: &PackCache,
+) {
+    fault::note_final_check_caches([final_nodes.len(), commit_nodes.len()]);
+    fault::note_pack_cache(0, commit_cache.bytes());
+    fault::note_pack_cache(1, final_cache.bytes());
 }
 
 /// The sequence number of the first pack a commit adds: one past the highest of the base table.

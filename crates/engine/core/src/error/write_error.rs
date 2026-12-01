@@ -76,11 +76,11 @@ pub enum WriteError {
     /// again instead of renamed.
     Candidate,
     /// The commit has more changes than [`WriterLimits::max_changes`](crate::write::WriterLimits):
-    /// what it holds in memory grows with its changes (and with the entries a removal or rename
-    /// of a directory expands to), so it is refused before anything is stored when the changes
-    /// given are too many, and as the change is applied when an expansion is. Split it into
-    /// commits, each of at most that many changes (a commit is atomic, so the writer never
-    /// splits one itself).
+    /// what it holds in memory grows with its changes (and the folders it makes for their
+    /// paths; the entries a removal or rename of a directory covers are streamed from the base
+    /// and not held), so it is refused before anything is stored when the changes given are too
+    /// many, and as the change is applied when the folders made are. Split it into commits, each
+    /// of at most that many changes (a commit is atomic, so the writer never splits one itself).
     TooManyChanges,
     /// The pack table would list more packs than a reader accepts
     /// ([`MAX_PACK_RECORDS`](crate::table::MAX_PACK_RECORDS)): the vault holds as many packs as
