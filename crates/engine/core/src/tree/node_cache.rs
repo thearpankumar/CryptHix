@@ -236,7 +236,18 @@ impl NodeCache {
 
     /// The bytes an entry of `len` bytes of CBOR with `items` items and `locator` counts.
     pub(crate) fn weight(len: usize, items: usize, locator: Option<&Locator>) -> usize {
-        SecretBuf::mapped_bytes(len.max(1))
+        Self::weight_on(SecretBuf::page_size(), len, items, locator)
+    }
+
+    /// [`weight`](Self::weight) on pages of `page` bytes: what an entry costs where the system's
+    /// pages are that size, so the arithmetic is tested for 4, 16 and 64 KiB on any machine.
+    pub(crate) fn weight_on(
+        page: usize,
+        len: usize,
+        items: usize,
+        locator: Option<&Locator>,
+    ) -> usize {
+        SecretBuf::mapped_bytes_on(page, len.max(1))
             .unwrap_or(usize::MAX)
             .saturating_add(items.saturating_mul(std::mem::size_of::<(u32, u32)>()))
             .saturating_add(locator.map_or(0, Locator::weight))

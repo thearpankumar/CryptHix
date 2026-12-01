@@ -403,6 +403,47 @@ fn a_cache_that_cannot_get_protected_memory_never_fails_a_read() {
     }
 }
 
+/// The weight of an entry is the pages the system maps for it, data and both guard pages, so it
+/// is right where pages are 16 KiB or 64 KiB too (a node of 1 byte maps 192 KiB there), tested
+/// here on any machine; on this one it is the weight of the real page size.
+#[test]
+fn the_weight_follows_the_page_size_of_the_system() {
+    let overhead = |items: usize| items * std::mem::size_of::<(u32, u32)>() + 512;
+    for page in [4096_usize, 16 * 1024, 64 * 1024] {
+        assert_eq!(
+            NodeCache::weight_on(page, 1, 0, None),
+            3 * page + 512,
+            "{page}"
+        );
+        assert_eq!(
+            NodeCache::weight_on(page, page, 3, None),
+            3 * page + overhead(3)
+        );
+        assert_eq!(
+            NodeCache::weight_on(page, page + 1, 3, None),
+            4 * page + overhead(3)
+        );
+        assert_eq!(
+            NodeCache::weight_on(page, 0, 0, None),
+            3 * page + 512,
+            "an empty node maps a page"
+        );
+    }
+    assert_eq!(
+        NodeCache::weight_on(64 * 1024, 1, 0, None),
+        192 * 1024 + 512
+    );
+    assert_eq!(
+        NodeCache::weight_on(0, 1, 0, None),
+        usize::MAX,
+        "no page, no cache entry"
+    );
+    assert_eq!(
+        NodeCache::weight(100, 5, None),
+        NodeCache::weight_on(SecretBuf::page_size(), 100, 5, None)
+    );
+}
+
 #[test]
 fn a_node_kept_for_one_epoch_is_not_answered_for_another() {
     use crate::table::test_support::epoch;

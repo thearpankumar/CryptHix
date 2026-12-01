@@ -305,31 +305,31 @@ impl<'a> VaultReader<'a> {
         tree.walk(dir)?.collect()
     }
 
-    /// Like [`below`](Self::below) but stops as soon as more than `max` entries are found:
-    /// `None` then, so what is held never passes `max` entries however many lie below.
+    /// The first entry below `dir`, in path order, that `removed` does not say is gone, and no
+    /// more: the walk stops there, so a directory with a million entries costs what its first
+    /// surviving entry costs, plus the entries `removed` skips before it.
     ///
     /// # Errors
     ///
     /// The first failed check.
-    pub fn below_at_most(
+    pub fn first_below(
         &self,
         dir: &[u8],
-        max: usize,
-    ) -> Result<Option<Vec<IndexEntry>>, ReadError> {
+        mut removed: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Option<IndexEntry>, ReadError> {
         let mut locations = self.location_tree()?;
         let source =
             IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
         let mut tree =
             TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
                 .with_nodes(self.node_cache());
-        let mut found = Vec::new();
         for entry in tree.walk(dir)? {
-            if found.len() == max {
-                return Ok(None);
+            let entry = entry?;
+            if !removed(entry.path().as_bytes()) {
+                return Ok(Some(entry));
             }
-            found.push(entry?);
         }
-        Ok(Some(found))
+        Ok(None)
     }
 
     /// Reads every node of the path index, the key table and the location tree, which checks
@@ -615,6 +615,55 @@ mod tests {
             faulty.ops() > before,
             "the final check was answered by a cache filled before it"
         );
+    }
+
+    /// `first_below` stops at the first entry that survives: with nothing removed it looks at one
+    /// entry of a directory of 3,000, with the first 2,000 removed it looks at 2,001, and with all
+    /// of them removed it has looked at every one and finds none.
+    #[test]
+    fn the_first_entry_below_a_directory_is_found_without_walking_the_rest() {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<_> = (0..3_000)
+            .map(|i| put(&format!("d/f{i:04}"), ObjectClass::Ordinary, b"x"))
+            .collect();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let look = |gone: usize| {
+            let mut looked = 0;
+            let found = reader
+                .first_below(b"d", |path| {
+                    looked += 1;
+                    let number: usize = std::str::from_utf8(&path[3..])
+                        .expect("text")
+                        .parse()
+                        .expect("number");
+                    number < gone
+                })
+                .expect("reads");
+            (found.map(|entry| entry.path().as_bytes().to_vec()), looked)
+        };
+        assert_eq!(look(0), (Some(b"d/f0000".to_vec()), 1));
+        assert_eq!(look(2_000), (Some(b"d/f2000".to_vec()), 2_001));
+        assert_eq!(look(3_000), (None, 3_000));
+        assert_eq!(
+            reader.first_below(b"missing", |_| false).expect("reads"),
+            None
+        );
+        // A directory is its own prefix only: `d-x/f` does not lie below `d`.
+        assert_eq!(look(0).1, 1);
     }
 
     /// The nodes of the location tree and the pack table are told by the record their reference

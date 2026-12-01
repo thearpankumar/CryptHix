@@ -68,6 +68,20 @@ impl SecretBuf {
         Ok(buf)
     }
 
+    /// The system's page size, which buffers are mapped and locked in.
+    #[must_use]
+    pub fn page_size() -> usize {
+        Region::page_size()
+    }
+
+    /// [`mapped_bytes`](Self::mapped_bytes) on pages of `page` bytes, for arithmetic that must
+    /// hold on systems with other page sizes (some arm64 Linux systems have 16 KiB or 64 KiB
+    /// pages); `None` for a page of 0, an overflow, or more than `isize::MAX`.
+    #[must_use]
+    pub fn mapped_bytes_on(page: usize, len: usize) -> Option<usize> {
+        lock_budget::mapped_bytes_with(page, len)
+    }
+
     /// The bytes a buffer of `len` bytes maps: its data pages and its two guard pages, in the
     /// system's page size; `None` if that overflows or passes `isize::MAX`.
     #[must_use]

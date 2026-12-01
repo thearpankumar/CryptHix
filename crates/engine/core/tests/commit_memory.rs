@@ -14,7 +14,8 @@ fn files(count: usize) -> Vec<Change<'static>> {
     (0..count)
         .map(|i| {
             put_owned(
-                &format!("d{}/f{i:06}", i % 50),
+                // At the root: no folder is made, so only the changes given count.
+                &format!("f{i:06}"),
                 ObjectClass::Ordinary,
                 vec![7u8; 64],
             )
@@ -44,61 +45,110 @@ fn a_commit_with_more_changes_than_the_limit_is_refused_before_anything_is_store
     assert!(exact.is_ok(), "{:?}", exact.map(|_| ()));
 }
 
-/// A change that expands (a removal or rename of a directory) holds one index change for each
-/// entry it moves: `max_changes` bounds those, at exactly its value, and a refusal stores nothing.
+/// A removal or rename of a directory is one change given, whatever it expands to: its size is
+/// not refused (nothing that worked at 106ee01 is), and the tree after it is the model's.
 #[test]
-fn a_removal_or_rename_of_a_directory_counts_every_entry_it_expands_to() {
+fn a_removal_or_rename_of_a_directory_is_not_refused_for_the_entries_it_expands_to() {
     use crypthix_core::write::Change;
     use vault::{committed, path};
     let tight = WriterLimits {
         max_changes: 10,
         ..WriterLimits::DEFAULT
     };
-    for (what, files_ok) in [("remove", 9usize), ("rename", 4)] {
-        for files in [files_ok, files_ok + 1] {
-            let mut vault = TestVault::new();
-            let backend = MemoryBackend::new();
-            let file = committed(
-                vault
-                    .commit_to(
-                        &backend,
-                        Base::Empty,
-                        (0..files)
-                            .map(|i| {
-                                put_owned(&format!("d/f{i}"), ObjectClass::Ordinary, vec![1; 40])
-                            })
-                            .collect(),
-                    )
-                    .expect("commits"),
-            );
-            let root = vault.open_root(&file, &crypthix_core::root::LastAccepted::Nothing);
-            vault.limits = tight;
-            let before = backend.files();
-            let change = if what == "remove" {
-                Change::RemoveTree(path("d"))
-            } else {
-                Change::Rename {
-                    from: path("d"),
-                    to: path("e"),
-                }
-            };
-            let result = vault.commit_to(&backend, Base::After(&root), vec![change]);
-            if files == files_ok {
-                assert!(result.is_ok(), "{what} {files}: {:?}", result.map(|_| ()));
-            } else {
-                assert!(
-                    matches!(result, Err(WriteError::TooManyChanges)),
-                    "{what} {files}: {:?}",
-                    result.map(|_| ())
-                );
-                assert_eq!(
-                    backend.files(),
-                    before,
-                    "{what} {files}: a refusal stored nothing"
-                );
+    for what in ["remove", "rename"] {
+        let mut vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let file = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    (0..40)
+                        .map(|i| put_owned(&format!("d/f{i}"), ObjectClass::Ordinary, vec![1; 40]))
+                        .collect(),
+                )
+                .expect("commits"),
+        );
+        let root = vault.open_root(&file, &crypthix_core::root::LastAccepted::Nothing);
+        vault.limits = tight;
+        let change = if what == "remove" {
+            Change::RemoveTree(path("d"))
+        } else {
+            Change::Rename {
+                from: path("d"),
+                to: path("e"),
             }
+        };
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::After(&root), vec![change])
+                .unwrap_or_else(|error| panic!("{what}: {error:?}")),
+        );
+        let after = vault.open_root(
+            &file,
+            &crypthix_core::root::LastAccepted::Root(root.accepted()),
+        );
+        let mut expected: Vec<String> = if what == "remove" {
+            Vec::new()
+        } else {
+            let mut names: Vec<String> = (0..40).map(|i| format!("e/f{i}")).collect();
+            names.push("e".into());
+            names
+        };
+        expected.sort();
+        let mut found = vault.paths(&backend, &after);
+        found.sort();
+        assert_eq!(found, expected, "{what}");
+    }
+}
+
+/// The folders a commit makes for the paths it is given are index changes it holds too: they
+/// count with the changes given, at exactly the limit, and a refusal stores nothing.
+#[test]
+fn the_folders_made_for_a_path_count_with_the_changes_given() {
+    use vault::path;
+    // `a/b/c/d/f` is one change and makes four folders: five in all.
+    for (limit, ok) in [(5usize, true), (4, false)] {
+        let vault = TestVault::new().with_limits(WriterLimits {
+            max_changes: limit,
+            ..WriterLimits::DEFAULT
+        });
+        let backend = MemoryBackend::new();
+        let result = vault.commit_to(
+            &backend,
+            Base::Empty,
+            vec![put_owned("a/b/c/d/f", ObjectClass::Ordinary, vec![1; 10])],
+        );
+        if ok {
+            assert!(result.is_ok(), "{limit}: {:?}", result.map(|_| ()));
+        } else {
+            assert!(
+                matches!(result, Err(WriteError::TooManyChanges)),
+                "{limit}: {:?}",
+                result.map(|_| ())
+            );
+            assert!(backend.files().is_empty(), "a refusal stored nothing");
         }
     }
+    // A folder that exists already is not made again and not counted.
+    let vault = TestVault::new().with_limits(WriterLimits {
+        max_changes: 2,
+        ..WriterLimits::DEFAULT
+    });
+    let backend = MemoryBackend::new();
+    let result = vault.commit_to(
+        &backend,
+        Base::Empty,
+        vec![
+            put_owned("a/f", ObjectClass::Ordinary, vec![1; 10]),
+            put_owned("a/g", ObjectClass::Ordinary, vec![1; 10]),
+        ],
+    );
+    assert!(
+        matches!(result, Err(WriteError::TooManyChanges)),
+        "two given and one folder made"
+    );
+    let _ = path;
 }
 
 /// A directory with more entries below it than the limit allows changes still has entries below
