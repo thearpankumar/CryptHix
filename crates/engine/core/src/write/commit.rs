@@ -377,6 +377,8 @@ impl<'a> Writer<'a> {
             base.start_final_check();
         }
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
+        #[cfg(test)]
+        fault::note_final_check_caches([final_nodes.len(), commit_nodes.len()]);
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params, candidate_root)
     }

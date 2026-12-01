@@ -44,6 +44,7 @@ thread_local! {
     static ARMED: RefCell<Vec<(MetaKind, Fault)>> = const { RefCell::new(Vec::new()) };
     static HANDED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     static EXTRA_CANDIDATES: RefCell<Vec<crypthix_types::id::ShardId>> = const { RefCell::new(Vec::new()) };
+    static FINAL_CACHES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     static PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -75,6 +76,17 @@ pub(crate) fn last_handover() -> [usize; 4] {
 /// The commit gave its final check lists of these lengths.
 pub(crate) fn note_handover(lens: [usize; 4]) {
     HANDED.with(|handed| handed.set(lens));
+}
+
+/// How many nodes the final check's own cache and the commit's cache held when the final check
+/// was done (the lookups of the commit and the check use different caches, FS-88).
+pub(crate) fn last_final_check_caches() -> [usize; 2] {
+    FINAL_CACHES.with(std::cell::Cell::get)
+}
+
+/// The final check ended with these many nodes in its own cache and in the commit's.
+pub(crate) fn note_final_check_caches(lens: [usize; 2]) {
+    FINAL_CACHES.with(|caches| caches.set(lens));
 }
 
 /// Arms `fault` for the next edit of the tree of `kind` on this thread.

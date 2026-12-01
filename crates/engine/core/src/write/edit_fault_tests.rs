@@ -145,6 +145,42 @@ fn the_commit_hands_its_final_check_the_changes_it_made() {
     });
 }
 
+/// The final check reads through a cache of nodes of its own, which starts empty and holds what the
+/// check verified from the medium, never the commit's: after a commit on a base both hold nodes,
+/// and they are two caches (FS-88).
+#[test]
+fn the_final_check_keeps_the_nodes_it_verified_in_a_cache_of_its_own() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let first = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                (0..20)
+                    .map(|i| put_owned(&format!("d/f{i}"), ObjectClass::Ordinary, vec![1; 16]))
+                    .collect(),
+            )
+            .expect("commits"),
+    );
+    let root = vault.open_root(&first, &LastAccepted::Nothing);
+    let second = vault.commit_to(
+        &backend,
+        Base::After(&root),
+        vec![put_owned("d/new", ObjectClass::Ordinary, vec![2; 16])],
+    );
+    assert!(second.is_ok(), "{second:?}");
+    let [final_nodes, commit_nodes] = fault::last_final_check_caches();
+    assert!(
+        final_nodes > 0,
+        "the check kept nothing it verified: {final_nodes}"
+    );
+    assert!(
+        commit_nodes > 0,
+        "the commit's lookups kept nothing: {commit_nodes}"
+    );
+}
+
 /// Each fault in each tree: the commit fails, and no root is put.
 #[test]
 fn an_edit_that_loses_replaces_adds_or_keeps_the_old_root_stops_the_commit_in_every_tree() {
