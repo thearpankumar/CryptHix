@@ -7,7 +7,7 @@ mod candidate_history_tests;
 mod candidate_tests;
 mod commit;
 #[cfg(test)]
-mod cost_tests;
+pub(crate) mod cost_tests;
 mod data_packs;
 #[cfg(test)]
 mod edit_fault_tests;

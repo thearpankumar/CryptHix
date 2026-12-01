@@ -50,7 +50,7 @@ fn nodes_of<E: TreeEntry, R: TreeRef, S: NodeSource<R>>(
 }
 
 /// The nodes of the four trees of a root: index, key table, location tree, pack table.
-pub(super) fn all_nodes(
+pub(crate) fn all_nodes(
     vault: &TestVault,
     backend: &MemoryBackend,
     root: &OpenedRoot,

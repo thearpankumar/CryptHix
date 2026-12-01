@@ -144,7 +144,11 @@ pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
 }
 
 /// Whether the caches' share has room for `bytes` now: a hint that saves mapping memory that
-/// cannot be locked; [`try_charge`] decides.
+/// cannot be locked; [`try_charge`] decides. Redundant for the result, which is why a test cannot
+/// tell it from "always yes": a refused charge makes `Region::new` return an unlocked region,
+/// which `try_new_cached` drops (wiped and unmapped, nothing charged) and answers `None`, exactly
+/// what the hint answers without mapping. It is kept for the work: with a spent share every read
+/// of a node would otherwise map, guard and unmap a region first.
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn cache_has_room(bytes: usize) -> bool {
     share(Budget::Cache, limit(), global::key_lock_reserve())

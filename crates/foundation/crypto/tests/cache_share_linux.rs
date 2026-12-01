@@ -95,6 +95,115 @@ fn fill(into: &mut Vec<SecretBuf>) -> usize {
     taken
 }
 
+/// Takes working buffers of 64 KiB until one is not locked, keeps the locked ones in `into` and
+/// drops that one: the bytes the buffers' share had room for.
+fn fill_working(into: &mut Vec<SecretBuf>) -> usize {
+    let mut locked = 0;
+    loop {
+        let buf = SecretBuf::try_zeroed(64 * 1024).expect("a working buffer");
+        if buf.level() != Some(Level::Locked) {
+            return locked;
+        }
+        locked += buf.locked_len();
+        into.push(buf);
+        assert!(into.len() < 1_000, "the share has no end");
+    }
+}
+
+/// Cache buffers count against the buffers' share too: with the caches' share full, working
+/// buffers get that much less, and when the cache buffers are freed they get it all back.
+#[test]
+fn cache_buffers_take_from_the_buffers_share_and_give_it_back() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "cache_buffers_take_from_the_buffers_share_and_give_it_back",
+        || {
+            set_memlock(8 * MIB, 8 * MIB);
+            let mut held = Vec::new();
+            let whole = fill_working(&mut held);
+            held.clear();
+            assert!(whole > 0);
+            let mut cache = Vec::new();
+            let _ = fill(&mut cache);
+            let cached = secure_mem::status().cache_locked;
+            assert!(cached > 0);
+            let mut working = Vec::new();
+            let left = fill_working(&mut working);
+            assert!(
+                cached + left <= whole,
+                "{cached} cached and {left} working past the buffers' share of {whole}"
+            );
+            assert!(left >= WORKING_RESERVE, "the reserve was taken: {left}");
+            working.clear();
+            cache.clear();
+            let mut again = Vec::new();
+            assert_eq!(
+                fill_working(&mut again),
+                whole,
+                "all of the share came back"
+            );
+        },
+    );
+}
+
+/// With the buffers' share spent by working buffers a cache buffer is refused, not made unlocked,
+/// and nothing stays charged to the caches' share.
+#[test]
+fn a_cache_buffer_is_refused_when_working_buffers_hold_the_share_and_charges_nothing() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_cache_buffer_is_refused_when_working_buffers_hold_the_share_and_charges_nothing",
+        || {
+            set_memlock(8 * MIB, 8 * MIB);
+            let mut held = Vec::new();
+            let _ = fill_working(&mut held);
+            for _ in 0..4 {
+                assert!(
+                    SecretBuf::try_copy_for_cache(&[7; ENTRY])
+                        .expect("size")
+                        .is_none(),
+                    "a cache buffer where the buffers' share is spent"
+                );
+            }
+            assert_eq!(
+                secure_mem::status().cache_locked,
+                0,
+                "a refusal charged the share"
+            );
+            held.clear();
+            assert!(
+                SecretBuf::try_copy_for_cache(&[7; ENTRY])
+                    .expect("size")
+                    .is_some()
+            );
+        },
+    );
+}
+
+/// A cache buffer is a buffer: the first one of a process is what `status` reports.
+#[test]
+fn the_first_cache_buffer_is_what_status_reports_for_buffers() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "the_first_cache_buffer_is_what_status_reports_for_buffers",
+        || {
+            set_memlock(8 * MIB, 8 * MIB);
+            assert_eq!(secure_mem::status().buffer_level, None);
+            let buf = SecretBuf::try_copy_for_cache(&[7; ENTRY])
+                .expect("size")
+                .expect("room");
+            assert_eq!(buf.level(), Some(Level::Locked));
+            assert_eq!(secure_mem::status().buffer_level, Some(Level::Locked));
+        },
+    );
+}
+
 #[test]
 fn with_8_mib_two_caches_fill_their_share_and_working_buffers_keep_the_reserve() {
     if !has_8_mib() {
@@ -204,6 +313,10 @@ fn no_cache_under(limit: u64) {
     let level = working.level().expect("mapped");
     let status = secure_mem::status();
     assert_eq!(status.buffer_level, Some(level), "{status:?}");
+    // An unlocked buffer holds none of the lock limit.
+    if level != Level::Locked {
+        assert_eq!(working.locked_len(), 0);
+    }
     if limit == 0 {
         assert_eq!(level, Level::DumpExcluded);
     }

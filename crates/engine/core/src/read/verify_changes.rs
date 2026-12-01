@@ -397,6 +397,142 @@ mod tests {
     const MERKLE: Result<(), ReadError> = Err(ReadError::Format(FormatError::Merkle));
     const BINDING: Result<(), ReadError> = Err(ReadError::Format(FormatError::Binding));
 
+    /// The first commit of three files, the walk of every new node with its leaf check
+    /// (`verify_new`, no base), over the changes of the commit after `tamper` altered them.
+    fn check_first_commit_walk(tamper: impl FnOnce(&mut Lists)) -> Result<(), ReadError> {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let one = committed(
+            vault
+                .commit_to(
+                    &backend,
+                    Base::Empty,
+                    vec![
+                        put("a", ObjectClass::Ordinary, &noise(3000, 1)),
+                        put("b", ObjectClass::Ordinary, &noise(3000, 2)),
+                        put("c", ObjectClass::Ordinary, &noise(3000, 3)),
+                    ],
+                )
+                .expect("commits"),
+        );
+        let root = vault.open_root(&one, &LastAccepted::Nothing);
+        let new = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let mut changes = lists(None, &new);
+        tamper(&mut changes);
+        let kinds = [
+            MetaKind::Index,
+            MetaKind::KeyTable,
+            MetaKind::Location,
+            MetaKind::PackTable,
+        ];
+        let nodes: HashSet<(u8, crypthix_types::id::BlobId)> =
+            crate::write::cost_tests::all_nodes(&vault, &backend, &root)
+                .into_iter()
+                .zip(kinds)
+                .flat_map(|(ids, kind)| ids.into_iter().map(move |id| (kind.code(), id)))
+                .collect();
+        new.verify_new(
+            None,
+            &Written {
+                nodes: &nodes,
+                index: &changes.index,
+                key_table: &changes.key_table,
+                locations: &changes.locations,
+                records: &changes.records,
+                active: vault.epoch,
+            },
+        )
+    }
+
+    /// With no base every entry of a new leaf must be named by a change: the leaf check refuses
+    /// one that none names with `Binding`, before the count check could say `Merkle`.
+    #[test]
+    fn an_entry_of_a_tree_with_no_base_that_no_change_names_is_binding_in_every_tree() {
+        assert_eq!(check_first_commit_walk(|_| {}), Ok(()));
+        assert_eq!(
+            check_first_commit_walk(|l| {
+                l.index.remove(b"b".as_slice());
+            }),
+            BINDING,
+            "index"
+        );
+        assert_eq!(
+            check_first_commit_walk(|l| {
+                let key = l.key_table.keys().next().expect("one").clone();
+                l.key_table.remove(&key);
+            }),
+            BINDING,
+            "key table"
+        );
+        assert_eq!(
+            check_first_commit_walk(|l| {
+                let key = l.locations.keys().next().expect("one").clone();
+                l.locations.remove(&key);
+            }),
+            BINDING,
+            "location tree"
+        );
+    }
+
+    /// `check_leaf` itself: an entry equal to the change under its key, or to the base's when no
+    /// change names it, passes; a different value, a removed key and (with no base) an entry that
+    /// no change names do not.
+    #[test]
+    fn a_leaf_entry_must_equal_the_change_or_the_base_entry_and_not_a_removed_key() {
+        use super::check_leaf;
+        let id = |n: u8| crypthix_types::id::PackId::try_from_bytes([n; 16]).expect("non-zero");
+        let entry = |n: u8, pack: u8| LocationEntry {
+            loc_key: crate::pack::LocKey::meta(
+                0x03,
+                &crypthix_types::id::BlobId::try_from_bytes([n; 32]).expect("non-zero"),
+            )
+            .expect("key"),
+            pack_id: id(pack),
+        };
+        let keyed = |e: &LocationEntry| e.loc_key.as_bytes().to_vec();
+        let (one, two) = (entry(1, 1), entry(2, 1));
+        let mut changes = BTreeMap::new();
+        changes.insert(keyed(&one), Some(one.clone()));
+        let never = &mut |_: &[u8], _: &LocationEntry| Ok(false);
+        assert_eq!(
+            check_leaf(std::slice::from_ref(&one), &changes, never),
+            Ok(())
+        );
+        // The same key with another value.
+        assert_eq!(check_leaf(&[entry(1, 9)], &changes, never), BINDING);
+        // A removed key still in the leaf.
+        changes.insert(keyed(&two), None);
+        assert_eq!(
+            check_leaf(std::slice::from_ref(&two), &changes, never),
+            BINDING
+        );
+        // No change names it: only the base can vouch for it.
+        let third = entry(3, 1);
+        assert_eq!(
+            check_leaf(std::slice::from_ref(&third), &changes, never),
+            BINDING
+        );
+        let vouches = &mut |_: &[u8], e: &LocationEntry| Ok(*e == third);
+        assert_eq!(
+            check_leaf(std::slice::from_ref(&third), &changes, vouches),
+            Ok(())
+        );
+        assert_eq!(check_leaf(&[entry(4, 1)], &changes, vouches), BINDING);
+        // A failing lookup of the base is the lookup's error.
+        let fails = &mut |_: &[u8], _: &LocationEntry| Err(ReadError::NotFound);
+        assert_eq!(
+            check_leaf(&[third], &changes, fails),
+            Err(ReadError::NotFound)
+        );
+    }
+
     #[test]
     fn the_changes_a_commit_made_pass_with_and_without_a_base() {
         assert_eq!(check(false, |_, _| {}), Ok(()));
