@@ -250,3 +250,51 @@ fn the_commit_holds_no_entry_of_a_folder_it_removes_or_moves() {
         }
     });
 }
+
+/// A rename whose new name makes a path of a moved entry longer than a path may be is refused
+/// with `Path` before any root is put (FS-71), and one that makes it exactly as long as one may
+/// be is not.
+#[test]
+fn a_rename_that_makes_a_path_too_long_is_refused_and_one_that_fits_is_not() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        // d/<255>/<255>/.../x of 4,000 bytes: 15 folders of 255 bytes and a name.
+        let mut long = String::from("d");
+        for _ in 0..15 {
+            long.push('/');
+            long.push_str(&"a".repeat(255));
+        }
+        long.push_str("/x");
+        let room = 4096 - long.len();
+        let file = committed(
+            vault
+                .commit_to(&backend, Base::Empty, vec![link(&long)])
+                .expect("commits"),
+        );
+        let base = vault.open_root(&file, &LastAccepted::Nothing);
+        let before = roots_stored(&backend);
+        let rename = |to: String| Change::Rename {
+            from: path("d"),
+            to: path(&to),
+        };
+        // `d` becomes `n` (1 byte), `room` more bytes and the path is exactly 4,096; one more
+        // byte is past it.
+        let fits = "n".repeat(1 + room);
+        let backend2 = backend.clone();
+        let result = vault.commit_to(&backend2, Base::After(&base), vec![rename(fits.clone())]);
+        assert!(result.is_ok(), "{room}: {:?}", result.map(|_| ()));
+        let backend3 = backend.clone();
+        let result = vault.commit_to(
+            &backend3,
+            Base::After(&base),
+            vec![rename(format!("{fits}n"))],
+        );
+        assert!(
+            matches!(result, Err(WriteError::Format(FormatError::Path))),
+            "{:?}",
+            result.map(|_| ())
+        );
+        assert_eq!(roots_stored(&backend3), before, "a root was put");
+    });
+}

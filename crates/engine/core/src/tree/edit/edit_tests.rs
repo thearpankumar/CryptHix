@@ -1395,6 +1395,57 @@ mod feeds {
         );
     }
 
+    /// A feed that says it is exact but holds a change that changes nothing (an entry equal to
+    /// the one the tree has, a removal of a key it lacks) still gives the old tree, and not an
+    /// error: the edit ends where no node of the level changed.
+    #[test]
+    fn a_change_that_changes_nothing_in_an_exact_feed_leaves_the_tree_unchanged() {
+        let fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..60).map(|k| k * 2));
+        let before = fixture.store.len();
+        let feed = ListFeed::new(vec![
+            (1u32.to_be_bytes().to_vec(), None),
+            (10u32.to_be_bytes().to_vec(), Some(fixture.model[&10])),
+            (200u32.to_be_bytes().to_vec(), None),
+        ]);
+        let outcome = edit_by_feed(&fixture, &feed, 2).expect("edits");
+        assert!(matches!(outcome, EditOutcome::Unchanged));
+        assert_eq!(fixture.store.len(), before, "nothing written");
+    }
+
+    /// The error of a stream is the error of the rebuild an edit falls back to, too.
+    #[test]
+    fn the_error_of_the_stream_is_the_rebuilds_error_too() {
+        let fixture: Fixture<Item> =
+            Fixture::new(NodeLimits::FORMAT_0, split(), (0..3000).map(|k| k * 2));
+        let keys = ring();
+        let mut feed = ListFeed::new(vec![(7u32.to_be_bytes().to_vec(), Some(item(7)))]);
+        feed.fail_at = Some(0);
+        let mut reader = TreeReader::with_limits(
+            fixture.root.clone(),
+            &keys,
+            fixture.store.source(),
+            NodeLimits::FORMAT_0,
+        )
+        .expect("opens");
+        // Epoch 3 is active and the tree is of epoch 2: the tree is rebuilt, not edited.
+        let result = super::super::edit_feed(
+            &mut reader,
+            &feed,
+            placer(&fixture.store),
+            split(),
+            NodeLimits::FORMAT_0,
+            crate::table::test_support::epoch(3),
+            None,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(crate::tree::RebuildError::Read(ReadError::NotFound))
+            ),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn the_rebuild_after_an_edit_gives_up_reads_the_same_stream_again() {
         // A tree whose root and inner nodes name epoch 3 and whose leaves still name epoch 2

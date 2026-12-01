@@ -13,8 +13,9 @@ use crate::read::{TreeRoots, VaultReader};
 use crate::root::LastAccepted;
 use crate::test_vault::{TestVault, committed, path};
 use crate::tree::NodeLimits;
+use crate::tree::change_feed::ChangeFeed;
 use crate::write::folder_model_tests::{Model, Node, Op, apply};
-use crate::write::overlay::Overlay;
+use crate::write::overlay::{Overlay, OverlayFeed};
 use crate::write::{Base, Change};
 
 const SMALL: NodeLimits = NodeLimits {
@@ -376,6 +377,95 @@ fn a_removed_entry_is_not_held_for_a_path_the_base_never_had() {
         rename("a", "c"),
         rename("c", "a"),
     ]]);
+}
+
+/// The three placed checks that `run` cannot see: what the overlay holds after removals of
+/// paths the base never had or the commit made itself (nothing: F-058), what `put_below` says
+/// of explicit and moved entries, and that a removed folder is skipped by one seek and not by
+/// walking its entries.
+#[test]
+fn removals_of_missing_paths_hold_nothing_and_put_below_sees_what_changes_put() {
+    NodeLimits::writing_with(SMALL, || {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = (0..1000)
+            .map(|n| Change::PutSymlink {
+                path: path(&format!("d/f{n:04}")),
+                target: SymlinkTarget::try_new(b"t").expect("target"),
+            })
+            .chain(std::iter::once(Change::PutSymlink {
+                path: path("z"),
+                target: SymlinkTarget::try_new(b"t").expect("target"),
+            }))
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens");
+        let base = Some(&reader);
+        // Removals of paths the base does not have hold no hole; one it has holds one.
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        overlay.remove(base, b"nope").expect("reads");
+        overlay.remove(base, b"d/nope").expect("reads");
+        overlay.put(link("fresh", b"f"));
+        overlay.remove(base, b"fresh").expect("reads");
+        assert_eq!(overlay.held(), (0, 1, 0), "nothing held");
+        overlay.remove(base, b"z").expect("reads");
+        assert_eq!(
+            overlay.held(),
+            (0, 1, 1),
+            "one hole for the entry of the base"
+        );
+        // What `put_below` says, through the feed the checks are given.
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        overlay.rename(b"d", b"e").expect("renames");
+        overlay.put(link("g/x", b"x"));
+        let feed = OverlayFeed::new(&overlay, base);
+        assert!(
+            feed.put_below(b"e/").expect("reads"),
+            "a moved entry is a put"
+        );
+        assert!(
+            feed.put_below(b"g/").expect("reads"),
+            "an explicit entry is a put"
+        );
+        assert!(
+            !feed.put_below(b"e/f100/").expect("reads"),
+            "no entry below a file name"
+        );
+        assert!(
+            !feed.put_below(b"d/").expect("reads"),
+            "nothing shows at the old place"
+        );
+        assert!(!feed.put_below(b"h/").expect("reads"));
+        // A removed folder of 1,000 entries is skipped by a seek: the first entry after it costs
+        // a few batches (about 100 node opens here, with the location lookups of small nodes),
+        // where walking its entries takes more than four times that.
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        overlay.remove_tree(b"d");
+        let before = crate::tree::node_opens();
+        let first: Vec<IndexEntry> = overlay
+            .below(base, b"")
+            .take(1)
+            .collect::<Result<_, _>>()
+            .expect("reads");
+        let opens = crate::tree::node_opens() - before;
+        assert_eq!(shown(&first), vec!["z -> [116]".to_string()]);
+        assert!(
+            opens <= 200,
+            "{opens} node opens for the first entry after a removed folder"
+        );
+    });
 }
 
 /// A removal or a rename of a folder holds a few segments and holes and no entry, whatever the
