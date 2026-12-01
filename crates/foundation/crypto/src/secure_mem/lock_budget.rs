@@ -254,9 +254,27 @@ fn charge_cache_on(
     buffers_limit: usize,
     cache_limit: usize,
 ) -> bool {
+    charge_cache_between(buffers, cache, bytes, buffers_limit, cache_limit, || {})
+}
+
+/// [`charge_cache_on`] with `between` run after the first of its two steps, for a test that
+/// stops there.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", not(miri)))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+fn charge_cache_between(
+    buffers: &AtomicUsize,
+    cache: &AtomicUsize,
+    bytes: usize,
+    buffers_limit: usize,
+    cache_limit: usize,
+    between: impl FnOnce(),
+) -> bool {
     if !charge_on(cache, bytes, cache_limit) {
         return false;
     }
+    between();
     if !charge_on(buffers, bytes, buffers_limit) {
         // The caches' bytes are buffer bytes too: without room there, the share is given back.
         cache.fetch_sub(bytes, Ordering::AcqRel);
@@ -458,6 +476,31 @@ mod tests {
         assert!(ran, "the hook runs between the steps");
         assert_eq!(buffers.load(Ordering::Acquire), 0);
         assert_eq!(cache.load(Ordering::Acquire), 0);
+    }
+
+    /// A charge stopped between its two steps has charged the caches' count and not yet the
+    /// buffers': the caches' part of the buffers' count never passes the caches' count there
+    /// (with no other buffer, the buffers' count is at most the caches').
+    #[test]
+    fn a_charge_stopped_between_its_two_steps_has_not_charged_the_buffers_first() {
+        let (buffers, cache) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut ran = false;
+        assert!(charge_cache_between(&buffers, &cache, 4, 10, 5, || {
+            ran = true;
+            assert!(
+                buffers.load(Ordering::Acquire) <= cache.load(Ordering::Acquire),
+                "the buffers' count held bytes the caches' count did not"
+            );
+            assert_eq!(cache.load(Ordering::Acquire), 4);
+        }));
+        assert!(ran);
+        assert_eq!(
+            (
+                buffers.load(Ordering::Acquire),
+                cache.load(Ordering::Acquire)
+            ),
+            (4, 4)
+        );
     }
 
     /// A charge refused for lack of room in the buffers' count takes the caches' count back, so

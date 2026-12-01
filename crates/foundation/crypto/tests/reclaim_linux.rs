@@ -307,3 +307,83 @@ fn a_buffer_larger_than_the_share_leaves_the_caches_alone() {
         },
     );
 }
+
+/// A reclaimer that counts the times it is asked.
+struct Counting(AtomicUsize);
+
+impl Reclaim for Counting {
+    fn reclaim(&self, _bytes: usize) -> usize {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        0
+    }
+}
+
+/// The caches are asked in turn only until enough came back: one that gave the whole shortfall
+/// leaves the next one alone.
+#[test]
+fn the_caches_are_asked_only_until_enough_came_back() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child("the_caches_are_asked_only_until_enough_came_back", || {
+        set_memlock(8 * MIB, 8 * MIB);
+        let cache = Cache::filled();
+        let counting = Arc::new(Counting(AtomicUsize::new(0)));
+        let weak: std::sync::Weak<dyn Reclaim> = Arc::downgrade(&counting) as _;
+        secure_mem::register_reclaimer(weak);
+        let big = SecretBuf::try_zeroed(BIG).expect("buffer");
+        assert_eq!(big.level(), Some(Level::Locked));
+        assert!(cache.reclaims.load(Ordering::Acquire) > 0);
+        assert_eq!(
+            counting.0.load(Ordering::Acquire),
+            0,
+            "the first cache gave enough, so the second was not asked"
+        );
+    });
+}
+
+/// A forked child whose own working charge is refused does not ask its parent's caches, whose
+/// memory it does not hold: asking would drop nodes that are not mapped there.
+#[test]
+fn a_forked_child_with_a_refused_charge_does_not_ask_the_parents_caches() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_forked_child_with_a_refused_charge_does_not_ask_the_parents_caches",
+        || {
+            set_memlock(8 * MIB, 8 * MIB);
+            let cache = Cache::filled();
+            let _ = secure_mem::status();
+            let before = cache.reclaims.load(Ordering::Acquire);
+            // SAFETY: this process runs only this test on one thread; the child ends in `_exit`.
+            #[expect(unsafe_code, reason = "fork has no safe interface")]
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                // The child's own caches fill its own share, then a working buffer is refused.
+                let mut own = Vec::new();
+                while let Ok(Some(buf)) = SecretBuf::try_copy_for_cache(&[7; ENTRY]) {
+                    own.push(buf);
+                }
+                let big = SecretBuf::try_zeroed(BIG);
+                let asked = cache.reclaims.load(Ordering::Acquire) != before;
+                let ok = big.is_ok() && !own.is_empty() && !asked;
+                // SAFETY: ends the child at once without running the parent's destructors.
+                #[expect(unsafe_code, reason = "_exit has no safe interface")]
+                unsafe {
+                    libc::_exit(if ok { 0 } else { 3 })
+                }
+            }
+            let mut status = 0;
+            // SAFETY: waits for our own child with a valid out pointer.
+            #[expect(unsafe_code, reason = "waitpid has no safe interface here")]
+            let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            assert_eq!(waited, pid);
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "{status}"
+            );
+        },
+    );
+}

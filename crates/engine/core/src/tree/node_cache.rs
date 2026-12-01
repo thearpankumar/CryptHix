@@ -461,6 +461,13 @@ impl NodeCache {
         SecretBuf::locked_len_for(secret.len())
     }
 
+    /// What the caches' share would get back if `bytes` were asked for (the call of
+    /// `Reclaim::reclaim` a refused working buffer makes), for the tests.
+    #[cfg(test)]
+    pub(crate) fn give_back(&self, bytes: usize) -> usize {
+        Reclaim::reclaim(&*self.shared, bytes)
+    }
+
     /// The bytes of the nodes held, counted again from the nodes: what `locked_bytes` must equal.
     #[cfg(test)]
     pub(crate) fn recount_locked(&self) -> usize {

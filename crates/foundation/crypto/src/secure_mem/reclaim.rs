@@ -101,3 +101,35 @@ impl Drop for EndOfRound {
         RECLAIMING.with(|flag| flag.set(false));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    struct Nothing;
+
+    impl Reclaim for Nothing {
+        fn reclaim(&self, _bytes: usize) -> usize {
+            0
+        }
+    }
+
+    /// The list holds caches that are alive and drops the others when one more is registered.
+    /// (Nothing else of this crate's unit tests registers a cache, so the list is this test's.)
+    #[test]
+    fn the_list_keeps_live_caches_and_forgets_dropped_ones() {
+        let size = || REGISTRY.lock().expect("lock").len();
+        let first: Arc<dyn Reclaim> = Arc::new(Nothing);
+        let second: Arc<dyn Reclaim> = Arc::new(Nothing);
+        register_reclaimer(Arc::downgrade(&first));
+        register_reclaimer(Arc::downgrade(&second));
+        assert_eq!(size(), 2);
+        drop(second);
+        let third: Arc<dyn Reclaim> = Arc::new(Nothing);
+        register_reclaimer(Arc::downgrade(&third));
+        assert_eq!(size(), 2, "the dropped one was forgotten");
+        drop((first, third));
+    }
+}

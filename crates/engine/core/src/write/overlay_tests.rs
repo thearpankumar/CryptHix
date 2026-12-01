@@ -366,6 +366,35 @@ fn changes_inside_a_moved_or_removed_folder_before_and_after_it() {
     ]);
 }
 
+/// A path put over a removed folder and then renamed moves only what was put: the entries the
+/// removal took out do not come back at the new place (a rename of a region a hole already
+/// took out has nothing to carve).
+#[test]
+fn a_rename_of_a_path_put_over_a_removed_folder_moves_only_what_was_put() {
+    run(&[
+        vec![
+            Op::RemoveTree("a".to_string()),
+            Op::Link("a".to_string(), b"t".to_vec()),
+            rename("a", "x"),
+        ],
+        vec![
+            Op::RemoveTree("a/s".to_string()),
+            Op::Link("a/s".to_string(), b"t".to_vec()),
+            rename("a", "x"),
+            rename("x", "y"),
+        ],
+        vec![
+            Op::RemoveTree("b".to_string()),
+            Op::Mkdir("b".to_string()),
+            Op::Link("b/new".to_string(), b"n".to_vec()),
+            rename("b", "c"),
+            Op::RemoveTree("c".to_string()),
+            Op::Mkdir("c".to_string()),
+            rename("c", "b"),
+        ],
+    ]);
+}
+
 #[test]
 fn a_removed_entry_is_not_held_for_a_path_the_base_never_had() {
     run(&[vec![
@@ -556,6 +585,10 @@ fn a_change_of_a_folder_holds_a_few_segments_and_holes_and_no_entries() {
         let mut overlay = Overlay::new(usize::MAX, 0);
         overlay.remove_tree(b"d");
         assert_eq!(overlay.held(), (0, 1, 1), "one hole, no entry removed");
+        // The same folder again, and a path inside it, are out already: no second hole.
+        overlay.remove_tree(b"d");
+        overlay.remove_tree(b"d/f01");
+        assert_eq!(overlay.held(), (0, 1, 1), "a hole is held once");
         let mut overlay = Overlay::new(usize::MAX, 0);
         overlay.rename(b"d", b"e").expect("renames");
         assert_eq!(overlay.held(), (0, 2, 1), "one segment and one hole");

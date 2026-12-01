@@ -644,6 +644,40 @@ mod leaving {
         cbor.fill(0);
     }
 
+    /// A cache that is asked for locked memory by a refused working buffer lets go of the nodes
+    /// no reader holds and keeps the one a reader holds (it would free nothing), until the
+    /// reader lets go.
+    #[test]
+    fn a_cache_asked_for_memory_lets_go_of_what_no_reader_holds_and_keeps_what_one_holds() {
+        let cache = NodeCache::default();
+        for n in 1..=4 {
+            insert(&cache, n, &[n; 40]);
+        }
+        let held = cache.lookup(&key(2)).expect("kept");
+        let given = cache.give_back(usize::MAX);
+        assert!(given > 0, "something was given back");
+        assert_eq!(cache.len(), 1, "only the held node is left");
+        assert_eq!(cache.locked_bytes(), cache.recount_locked());
+        for n in [1, 3, 4] {
+            assert!(cache.lookup(&key(n)).is_none(), "node {n} was let go");
+        }
+        assert!(cache.lookup(&key(2)).is_some(), "the held node stays");
+        // Asked for nothing, it gives nothing; asked for one node's worth, it gives one.
+        assert_eq!(cache.give_back(0), 0);
+        drop(held);
+        let more = cache.give_back(1);
+        assert!(
+            more > 0 && cache.is_empty(),
+            "the node is let go once nobody holds it"
+        );
+        for n in 1..=4 {
+            insert(&cache, n, &[n; 40]);
+        }
+        let one = cache.give_back(1);
+        assert_eq!(cache.len(), 3, "one node's worth was enough");
+        assert!(one > 0);
+    }
+
     #[test]
     fn an_entry_that_leaves_by_eviction_clear_or_drop_leaves_no_copy_and_a_held_one_lives_until_let_go()
      {
