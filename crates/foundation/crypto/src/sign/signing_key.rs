@@ -6,7 +6,7 @@ use ed25519_dalek::Signer;
 
 use crate::key::KeyError;
 use crate::key::KeyMaterial;
-use crate::key::sealed::{self, Sealed, Token};
+use crate::key::sealed::{self, KeyKind, Sealed, Token};
 use crate::label::SigLabel;
 use crate::secure_mem::{self, KeySlot, Level, MemError};
 use crate::sign::sig_input;
@@ -110,6 +110,8 @@ impl fmt::Debug for SigningKey {
 }
 
 impl Sealed for SigningKey {
+    const KIND: KeyKind = KeyKind::SigningKey;
+
     fn zeroed(_: Token) -> Result<Self, MemError> {
         secure_mem::take_key_slot().map(Self)
     }

@@ -63,6 +63,8 @@ macro_rules! secret_key {
         }
 
         impl crate::key::sealed::Sealed for $name {
+            const KIND: crate::key::sealed::KeyKind = crate::key::sealed::KeyKind::$name;
+
             fn zeroed(
                 _: crate::key::sealed::Token,
             ) -> Result<Self, crate::secure_mem::MemError> {

@@ -75,7 +75,7 @@ pub fn open_key<K: KeyMaterial>(key: &SealKey, aad: &Aad, sealed: &[u8]) -> Resu
         len if len > WRAPPED_KEY_LEN => return Err(FormatError::TrailingBytes.into()),
         _ => {}
     }
-    if !aad.label().is_some_and(AadLabel::is_key_wrap) {
+    if aad.label().and_then(AadLabel::wrapped_kind) != Some(K::KIND) {
         return Err(FormatError::Decrypt.into());
     }
     sealed::new_with(|material| {

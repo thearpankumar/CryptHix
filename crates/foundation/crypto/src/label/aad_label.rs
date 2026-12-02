@@ -1,5 +1,6 @@
 //! AAD labels: the first field of every CX-AEAD associated data (FS-12).
 
+use crate::key::sealed::KeyKind;
 use crate::label::labels::labels;
 
 labels! {
@@ -56,5 +57,22 @@ impl AadLabel {
                 | AadLabel::PackKeyWrap
                 | AadLabel::LogKey
         )
+    }
+
+    /// The one kind of key a wrap under this label holds, or `None` for a label that is not a
+    /// key wrap. [`seal_key`](crate::cx_aead::seal_key) and
+    /// [`open_key`](crate::cx_aead::open_key) refuse any other kind (FS-25): a DEK wrap cannot
+    /// open as a seal, MAC, XOF or signing key.
+    #[must_use]
+    pub(crate) const fn wrapped_kind(self) -> Option<KeyKind> {
+        match self {
+            AadLabel::Keyring
+            | AadLabel::Epoch
+            | AadLabel::DekWrap
+            | AadLabel::PackKeyWrap
+            | AadLabel::LogKey => Some(KeyKind::KdfKey),
+            AadLabel::VaultSignKey | AadLabel::DeviceKey => Some(KeyKind::SigningKey),
+            _ => None,
+        }
     }
 }

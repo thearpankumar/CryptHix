@@ -57,22 +57,22 @@ pub fn seal(
 ///
 /// On Linux, in a child forked without `exec` after `key` or `key_to_wrap` was made
 /// ([`secure_mem`](crate::secure_mem#fork)).
-pub fn seal_key(
+pub fn seal_key<K: KeyMaterial>(
     key: &SealKey,
     aad: &Aad,
-    key_to_wrap: &impl KeyMaterial,
+    key_to_wrap: &K,
 ) -> Result<Vec<u8>, SealError> {
     seal_key_drawing(key, aad, key_to_wrap, random::fill)
 }
 
 /// [`seal_key`] with its randomness drawn by `draw`, so tests can check the wrap's nonce.
-fn seal_key_drawing(
+fn seal_key_drawing<K: KeyMaterial>(
     key: &SealKey,
     aad: &Aad,
-    key_to_wrap: &impl KeyMaterial,
+    key_to_wrap: &K,
     draw: impl FnOnce(&mut [u8]) -> Result<(), RandomError>,
 ) -> Result<Vec<u8>, SealError> {
-    if !aad.label().is_some_and(AadLabel::is_key_wrap) {
+    if aad.label().and_then(AadLabel::wrapped_kind) != Some(K::KIND) {
         return Err(SealError::WrongLabel);
     }
     let material = sealed::material(key_to_wrap);
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn a_key_wrap_uses_a_hedged_nonce() {
-        let wrapped: SealKey = sealed::from_material([6; 32]);
+        let wrapped: crate::key::KdfKey = sealed::from_material([6; 32]);
         let wrap = seal_key_drawing(&key(), &wrap_aad(), &wrapped, constant(0x33));
         let a = hash::hash(HashLabel::CxAad, wrap_aad().as_bytes());
         let nonce = nonce::hedged_nonce(&key(), &a, &[6; 32], &[0x33; 32]);

@@ -19,11 +19,35 @@ pub struct Token(#[expect(dead_code, reason = "only its non-zero niche matters")
 /// The token, for this crate's own calls.
 pub(crate) const TOKEN: Token = Token(NonZeroU8::MIN);
 
+/// The kind of a 32-byte value. A wrap label names exactly one kind
+/// ([`AadLabel::wrapped_kind`](crate::label::AadLabel::wrapped_kind)), so a wrap of one kind of
+/// key cannot be opened as another (FS-25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyKind {
+    /// A [`SealKey`](crate::key::SealKey).
+    SealKey,
+    /// A [`KdfKey`](crate::key::KdfKey): a keyring key, epoch KEK, DEK, pack key or log key.
+    KdfKey,
+    /// A [`MacKey`](crate::key::MacKey).
+    MacKey,
+    /// A [`ShardNonceKey`](crate::key::ShardNonceKey).
+    ShardNonceKey,
+    /// An [`XofKey`](crate::key::XofKey).
+    XofKey,
+    /// An Ed25519 seed, a [`SigningKey`](crate::sign::SigningKey).
+    SigningKey,
+    /// A public hash, never a key.
+    Hash,
+}
+
 /// Access to the 32 bytes of a key or derived value, for this crate only.
 ///
 /// A key is made zeroed in its protected slot and then filled in place, so its bytes are never
 /// moved through a by-value array on the stack.
 pub trait Sealed: Sized {
+    /// What kind of key this is, for the binding of a wrap's label to its key type (FS-25).
+    const KIND: KeyKind;
+
     /// A value of 32 zero bytes, in protected memory for a key (O1).
     ///
     /// # Errors
