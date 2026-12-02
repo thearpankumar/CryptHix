@@ -1,0 +1,283 @@
+//! The complete verified walk of a root: which shards it references (FS-91, FS-88).
+
+mod vault;
+
+use std::collections::BTreeSet;
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::manifest::ManifestSigner;
+use crypthix_core::read::{WalkLimits, referenced_shards};
+use crypthix_core::root::{LastAccepted, OpenedRoot};
+use crypthix_core::write::{Base, Change};
+use crypthix_testkit::MemoryBackend;
+use crypthix_types::backend::Backend;
+use crypthix_types::id::ShardId;
+use crypthix_types::store_key::StoreKey;
+use vault::{TestVault, committed, noise, path, put_owned};
+
+fn all_shards(backend: &MemoryBackend) -> BTreeSet<ShardId> {
+    backend
+        .files()
+        .keys()
+        .filter_map(|key| match key {
+            StoreKey::Shard(id) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn walk(vault: &TestVault, backend: &dyn Backend, root: &OpenedRoot) -> BTreeSet<ShardId> {
+    let verifying = vault.signer.verifying_key();
+    let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
+    referenced_shards(backend, &vault.ring, root, &signers, WalkLimits::DEFAULT).expect("walks")
+}
+
+fn commit(
+    vault: &TestVault,
+    backend: &MemoryBackend,
+    base: Option<&OpenedRoot>,
+    changes: Vec<Change<'static>>,
+) -> OpenedRoot {
+    let file = committed(
+        vault
+            .commit_to(backend, base.map_or(Base::Empty, Base::After), changes)
+            .expect("commits"),
+    );
+    vault.open_root(&file, &LastAccepted::Nothing)
+}
+
+#[test]
+fn a_walk_of_a_fresh_vault_references_every_shard() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let root = commit(
+        &vault,
+        &backend,
+        None,
+        vec![
+            put_owned("a.txt", ObjectClass::Ordinary, noise(300_000, 1)),
+            put_owned("d/b.txt", ObjectClass::Ordinary, noise(9_000, 2)),
+        ],
+    );
+    let referenced = walk(&vault, &backend, &root);
+    assert!(!referenced.is_empty(), "walk");
+    assert_eq!(referenced, all_shards(&backend));
+}
+
+#[test]
+fn what_a_newer_root_dropped_is_unreferenced_by_it_and_still_by_the_old_one() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let old = commit(
+        &vault,
+        &backend,
+        None,
+        vec![put_owned("big", ObjectClass::Ordinary, noise(600_000, 3))],
+    );
+    let new = commit(
+        &vault,
+        &backend,
+        Some(&old),
+        vec![
+            Change::Remove(path("big")),
+            put_owned("small", ObjectClass::Ordinary, noise(5_000, 4)),
+        ],
+    );
+    let (of_old, of_new) = (walk(&vault, &backend, &old), walk(&vault, &backend, &new));
+    let everything = all_shards(&backend);
+    assert_eq!(
+        of_old.union(&of_new).copied().collect::<BTreeSet<_>>(),
+        everything,
+        "together they reference what was stored"
+    );
+    let only_old: Vec<_> = of_old.difference(&of_new).collect();
+    assert!(
+        !only_old.is_empty(),
+        "the data pack of the removed file belongs to the old root alone"
+    );
+    assert!(of_new.iter().all(|s| everything.contains(s)));
+}
+
+#[test]
+fn the_walk_does_not_depend_on_what_a_root_lists_as_candidates() {
+    // Every stored shard marked, as a hostile or faulty marker could: the walk still says which
+    // are referenced, since it reads the trees and not the list.
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let first = commit(
+        &vault,
+        &backend,
+        None,
+        vec![put_owned("f", ObjectClass::Ordinary, noise(200_000, 5))],
+    );
+    let data: BTreeSet<ShardId> = vault
+        .pack_records(&backend, &first)
+        .iter()
+        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Data)
+        .flat_map(|record| record.shard_ids.clone())
+        .collect();
+    assert!(!data.is_empty(), "data packs");
+    let entries: Vec<_> = all_shards(&backend)
+        .into_iter()
+        .map(|shard_id| crypthix_core::table::CandidateEntry {
+            shard_id,
+            marked_at_seq: 1,
+            marked_at_time: 0,
+        })
+        .collect();
+    let file = committed(
+        vault
+            .commit_marked(&backend, Base::After(&first), Vec::new(), &entries)
+            .expect("marks"),
+    );
+    let marked = vault.open_root(&file, &LastAccepted::Nothing);
+    let walked = walk(&vault, &backend, &marked);
+    assert!(
+        data.is_subset(&walked),
+        "the data pack of a file the root keeps is referenced although it is listed as a candidate"
+    );
+    let unreferenced: Vec<_> = all_shards(&backend).difference(&walked).copied().collect();
+    assert!(
+        unreferenced.iter().all(|shard| !data.contains(shard)),
+        "only superseded nodes are left over"
+    );
+}
+
+fn try_walk(
+    vault: &TestVault,
+    backend: &dyn Backend,
+    root: &OpenedRoot,
+) -> Result<BTreeSet<ShardId>, crypthix_core::error::ReadError> {
+    let verifying = vault.signer.verifying_key();
+    let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
+    referenced_shards(backend, &vault.ring, root, &signers, WalkLimits::DEFAULT)
+}
+
+#[test]
+fn the_walk_reaches_what_the_last_commit_never_touched() {
+    // The commit's own check stops at the links it makes (FS-91): the manifests and chunks of
+    // files it does not touch, and the nodes below a node it keeps, stay unread. The walk reads
+    // them, so damage there is an error and nothing may be concluded.
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let first = commit(
+        &vault,
+        &backend,
+        None,
+        vec![
+            put_owned("untouched", ObjectClass::Ordinary, noise(400_000, 7)),
+            put_owned("other", ObjectClass::Ordinary, noise(5_000, 8)),
+        ],
+    );
+    let second = commit(
+        &vault,
+        &backend,
+        Some(&first),
+        vec![put_owned("new", ObjectClass::Ordinary, noise(3_000, 9))],
+    );
+    assert!(try_walk(&vault, &backend, &second).is_ok());
+    let data: Vec<ShardId> = vault
+        .pack_records(&backend, &second)
+        .iter()
+        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Data)
+        .flat_map(|record| record.shard_ids.clone())
+        .collect();
+    assert!(data.len() >= 2, "{data:?}");
+    for shard in data {
+        let key = StoreKey::Shard(shard);
+        let mut files = backend.files();
+        // Lost.
+        let lost = {
+            files.remove(&key);
+            MemoryBackend::from_files(files.clone())
+        };
+        assert!(
+            try_walk(&vault, &lost, &second).is_err(),
+            "a lost data shard"
+        );
+        // Flipped.
+        let mut files = backend.files();
+        if let Some(bytes) = files.get_mut(&key) {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+        }
+        let flipped = MemoryBackend::from_files(files);
+        assert!(
+            try_walk(&vault, &flipped, &second).is_err(),
+            "a damaged data shard"
+        );
+    }
+}
+
+#[test]
+fn a_lost_node_pack_is_an_error_too() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let root = commit(
+        &vault,
+        &backend,
+        None,
+        vec![put_owned("f", ObjectClass::Ordinary, noise(5_000, 1))],
+    );
+    let meta: Vec<ShardId> = vault
+        .pack_records(&backend, &root)
+        .iter()
+        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Meta)
+        .flat_map(|record| record.shard_ids.clone())
+        .collect();
+    assert!(!meta.is_empty(), "meta packs");
+    for shard in meta {
+        let mut files = backend.files();
+        files.remove(&StoreKey::Shard(shard));
+        let damaged = MemoryBackend::from_files(files);
+        assert!(
+            try_walk(&vault, &damaged, &root).is_err(),
+            "a lost meta shard"
+        );
+    }
+}
+
+#[test]
+fn the_marked_entries_of_a_root_are_read_back_whole() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let first = commit(
+        &vault,
+        &backend,
+        None,
+        vec![put_owned("f", ObjectClass::Ordinary, noise(2_000, 5))],
+    );
+    let entries: Vec<_> = (1..=3u8)
+        .map(|n| crypthix_core::table::CandidateEntry {
+            shard_id: ShardId::try_from_bytes([n; 32]).expect("non-zero"),
+            marked_at_seq: u64::from(n),
+            marked_at_time: 1_000 + u64::from(n),
+        })
+        .collect();
+    let file = committed(
+        vault
+            .commit_marked(&backend, Base::After(&first), Vec::new(), &entries)
+            .expect("marks"),
+    );
+    let marked = vault.open_root(&file, &LastAccepted::Nothing);
+    let reader = crypthix_core::read::VaultReader::open(
+        &backend,
+        &vault.ring,
+        crypthix_core::read::TreeRoots::from(&marked),
+        crypthix_types::backend::ReadMode::Cached,
+        None,
+    )
+    .expect("opens");
+    let read = reader
+        .candidate_entries(marked.gc_candidates(), 100)
+        .expect("reads the list");
+    assert_eq!(read, entries);
+    assert_eq!(
+        reader.candidate_entries(first.gc_candidates(), 100),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        reader.candidate_entries(marked.gc_candidates(), 2),
+        Err(crypthix_types::format_error::FormatError::Limit.into())
+    );
+}

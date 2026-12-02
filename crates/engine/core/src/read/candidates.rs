@@ -45,6 +45,47 @@ impl CandidateSet {
 }
 
 impl VaultReader<'_> {
+    /// The entries of the candidate tree `root` names, in shard ID order, with the sequence and
+    /// time each was marked at: what the sweep needs to know when a shard may go (FS-91). The
+    /// same checks and bounds as [`candidates`](Self::candidates); no tree and a count of 0 are
+    /// no entries.
+    ///
+    /// # Errors
+    ///
+    /// As [`candidates`](Self::candidates).
+    pub fn candidate_entries(
+        &self,
+        root: Option<&TreeRoot<BlobRef>>,
+        max_entries: u64,
+    ) -> Result<Vec<CandidateEntry>, ReadError> {
+        let Some(root) = root.filter(|tree| tree.count > 0) else {
+            return Ok(Vec::new());
+        };
+        if root.count > max_entries {
+            return Err(FormatError::Limit.into());
+        }
+        let mut locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::GcCandidate,
+            &mut locations,
+            &self.table,
+        );
+        let mut tree = TreeReader::<CandidateEntry, _, _>::new(root.clone(), self.ring, source)?
+            .with_nodes(self.node_cache());
+        let mut entries = Vec::new();
+        for entry in tree.iter() {
+            entries.push(entry?);
+            if u64::try_from(entries.len()).map_or(true, |len| len > max_entries) {
+                return Err(FormatError::Limit.into());
+            }
+        }
+        if u64::try_from(entries.len()).ok() != Some(root.count) {
+            return Err(FormatError::Merkle.into());
+        }
+        Ok(entries)
+    }
+
     /// Reads the candidate tree `root` names (`None` or a count of 0: no candidates, nothing is read), every node
     /// through the checks of every tree (hash before decryption, kind 0x08 and the epoch's key,
     /// level, first keys, counts, strictly increasing shard IDs, the depth), found through this

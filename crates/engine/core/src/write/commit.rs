@@ -240,16 +240,24 @@ impl<'a> Writer<'a> {
         self.commit_inner(base, changes, params, None)
     }
 
-    /// [`commit`](Self::commit) that also writes a tree of `candidates` (kind 0x08 nodes, FS-95)
-    /// and names it in the root, in place of the caller's `extras.gc_candidates`: the way a test
-    /// or a generator makes a root that lists garbage-collection candidates. Which shards to mark
-    /// and when to sweep them is the local storage item's; nothing here decides that. An empty
-    /// list names no tree.
+    /// The marking commit of garbage collection (FS-91): [`commit`](Self::commit) that also
+    /// writes a tree of `candidates` (kind 0x08 nodes, FS-95) and names it in the root, in place
+    /// of the caller's `extras.gc_candidates`. Unmarking is the same commit with a shorter
+    /// list, and an empty list names no tree, which is how a vault whose root lists more than
+    /// `candidate_entries` recovers: a marking commit never reads the base root's list, so the
+    /// list it replaces is not read, and it writes every tree whole (nothing is reused, since
+    /// the gate is closed whenever the list changes).
+    ///
+    /// Which shards to mark and when to sweep them is decided by the caller from a complete
+    /// verified walk ([`referenced_shards`](crate::read::referenced_shards)), and the sweep
+    /// walks again under the lock before it deletes anything; nothing here decides it. A list
+    /// longer than `WriterLimits::candidate_entries` is `Limit` before anything is stored, so
+    /// the marking step never writes a list a reader refuses: what does not fit waits for a
+    /// later mark.
     ///
     /// # Errors
     ///
-    /// As [`commit`](Self::commit).
-    #[cfg(feature = "vectors")]
+    /// As [`commit`](Self::commit), and `Limit` for a list longer than the writer's limit.
     pub fn commit_with_candidates<'c>(
         &self,
         base: Base<'_>,
