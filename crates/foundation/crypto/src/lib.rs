@@ -58,9 +58,12 @@ pub mod cx_aead;
 pub mod hash;
 pub mod kdf;
 pub mod key;
+pub mod key_provider;
 pub mod label;
 pub mod mac;
 pub mod random;
+pub mod recovery;
+pub mod root_secret;
 pub mod secure_mem;
 pub mod sign;
 #[cfg(feature = "test-rng")]

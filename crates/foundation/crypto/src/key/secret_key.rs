@@ -49,6 +49,24 @@ macro_rules! secret_key {
                 *self.0.bytes()
             }
 
+            /// A second key with the same bytes, in a slot of its own (what a bounded cache of
+            /// keys hands out; the original keeps its slot).
+            ///
+            /// # Errors
+            ///
+            /// [`KeyError::Memory`](crate::key::KeyError::Memory) if no protected memory is free.
+            ///
+            /// # Panics
+            ///
+            /// On Linux, in a child forked without `exec` after the key was made
+            /// ([`secure_mem`](crate::secure_mem#fork)).
+            pub fn duplicate(&self) -> Result<Self, crate::key::KeyError> {
+                crate::key::sealed::new_with(|material| {
+                    material.copy_from_slice(self.0.bytes());
+                    Ok::<(), crate::key::KeyError>(())
+                })
+            }
+
             /// The protection the key's memory got.
             #[must_use]
             pub fn level(&self) -> crate::secure_mem::Level {
