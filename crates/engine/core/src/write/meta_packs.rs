@@ -490,6 +490,58 @@ mod tests {
         );
     }
 
+    /// A node of the index, key table or candidate tree is compared with the plaintext that was
+    /// sealed too: a read-back that opened a node of the right ID but other content is refused.
+    #[test]
+    fn a_node_is_compared_with_the_plaintext_that_was_sealed() {
+        use crate::blob::seal_meta_blob;
+        use crate::table::LocationEntry;
+        use crate::tree::node::encode_leaf;
+        for wrong in [false, true] {
+            let ring = ring();
+            let backend = crypthix_testkit::MemoryBackend::new();
+            let store = PackStore {
+                backend: &backend,
+                ring: &ring,
+                epoch: epoch(2),
+            };
+            let mut out = Outputs {
+                records: Vec::new(),
+                locations: BTreeMap::new(),
+                nodes: crate::write::pack_store::StoredNodes::default(),
+                next_seq: 1,
+                room: u64::MAX,
+                byte_room: u64::MAX,
+            };
+            let mut packs = packs(&ring, 18);
+            let key = ring
+                .get(epoch(2))
+                .expect("epoch")
+                .meta_key(MetaKind::Index)
+                .expect("key");
+            let cbor = encode_leaf::<LocationEntry>(&[]).expect("encodes");
+            let sealed = seal_meta_blob(key, &cbor).expect("seals");
+            let blob_id = *sealed.blob_id();
+            let plain_hash = hash::hash(HashLabel::Blob, if wrong { b"other" } else { &cbor[..] });
+            let blob = PackBlob {
+                loc_key: LocKey::meta(MetaKind::Index.code(), &blob_id).expect("key"),
+                blob_id,
+                sealed: sealed.into_sealed(),
+                expect: Expect::Node {
+                    kind: MetaKind::Index,
+                    plain_hash,
+                },
+            };
+            packs.add(&store, &mut out, blob, false).expect("adds");
+            let written = packs.flush(&store, &mut out);
+            if wrong {
+                assert!(matches!(written, Err(WriteError::ReadBack)), "{written:?}");
+            } else {
+                written.expect("the right hash passes");
+            }
+        }
+    }
+
     #[test]
     fn a_located_node_is_compared_with_the_plaintext_that_was_sealed() {
         // The read-back compares the sealed bytes first, so a node whose plaintext hash

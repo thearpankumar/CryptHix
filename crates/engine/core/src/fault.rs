@@ -13,6 +13,8 @@
 
 use std::cell::Cell;
 
+use crypthix_crypto::hash::{self, Hash32};
+use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::secure_mem::{MemError, ZstdFailure};
 
 /// A fault to inject.
@@ -30,6 +32,8 @@ pub(crate) enum Fault {
 thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
     static MANIFEST_LIE: Cell<Option<ManifestLie>> = const { Cell::new(None) };
+    static EXPECTED_LIE: Cell<bool> = const { Cell::new(false) };
+    static PREVIOUS_HASH_LIE: Cell<bool> = const { Cell::new(false) };
     static BEFORE_FINAL_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -51,12 +55,15 @@ pub(crate) fn run_before_final_check() {
 /// Lengths a hostile signer puts in the first chunk entry of every manifest it makes: only a
 /// device holding a signing key can sign such a manifest, so a test cannot ask the writer for one
 /// and a seam makes it (the writer itself never gives a length out of the format's limits).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ManifestLie {
     /// The first chunk's `plain_len`, if it is to be changed.
     pub(crate) plain_len: Option<u64>,
     /// The first chunk's `ct_len`, if it is to be changed.
     pub(crate) ct_len: Option<u64>,
+    /// Whether the `plaintext_mac` is not the one of the source (a writer that computed it from
+    /// something else).
+    pub(crate) mac: bool,
 }
 
 /// Makes every manifest this thread seals carry `lie`, until the guard is dropped.
@@ -71,11 +78,32 @@ pub(crate) fn lie_in_manifests(lie: ManifestLie) -> impl Drop {
     Guard
 }
 
+/// Makes the manifest the writer expects to read back differ from the one it sealed, until the
+/// guard is dropped: the read-back compares them, and a commit under this lie must fail there.
+pub(crate) fn lie_about_the_manifest_written() -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EXPECTED_LIE.with(|lie| lie.set(false));
+        }
+    }
+    EXPECTED_LIE.with(|lie| lie.set(true));
+    Guard
+}
+
+/// Changes the manifest a writer expects to read back, if [`lie_about_the_manifest_written`].
+pub(crate) fn tamper_expected(manifest: &mut crate::manifest::Manifest) {
+    if EXPECTED_LIE.with(Cell::get) {
+        manifest.plaintext_len = manifest.plaintext_len.wrapping_add(1);
+    }
+}
+
 /// Applies the injected [`ManifestLie`] to a manifest's chunk list (and keeps the plaintext
 /// length equal to the sum, so the list is otherwise a valid one).
 pub(crate) fn tamper_manifest(
     chunks: &mut [crate::manifest::ManifestChunk],
     plaintext_len: &mut u64,
+    plaintext_mac: &mut Hash32,
 ) {
     let Some(lie) = MANIFEST_LIE.with(Cell::get) else {
         return;
@@ -85,6 +113,31 @@ pub(crate) fn tamper_manifest(
         first.ct_len = lie.ct_len.unwrap_or(first.ct_len);
     }
     *plaintext_len = chunks.iter().map(|chunk| chunk.plain_len).sum();
+    if lie.mac {
+        *plaintext_mac = hash::hash(HashLabel::Blob, b"not the plaintext of the source");
+    }
+}
+
+/// Makes the hash a writer takes from a previous manifest for a chunk's blob another one, until
+/// the guard is dropped: a blob that is not the one the manifest names must not be reused.
+pub(crate) fn lie_about_the_previous_hash() -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PREVIOUS_HASH_LIE.with(|lie| lie.set(false));
+        }
+    }
+    PREVIOUS_HASH_LIE.with(|lie| lie.set(true));
+    Guard
+}
+
+/// `hash`, or another hash if [`lie_about_the_previous_hash`] is on.
+pub(crate) fn previous_hash(hash: Hash32) -> Hash32 {
+    if PREVIOUS_HASH_LIE.with(Cell::get) {
+        self::hash::hash(HashLabel::Blob, b"not the hash of the blob")
+    } else {
+        hash
+    }
 }
 
 /// Clears the injected fault when dropped.

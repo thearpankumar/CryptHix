@@ -229,6 +229,10 @@ impl<'a> ObjectRead<'a> {
 
 impl Drop for ObjectRead<'_> {
     fn drop(&mut self) {
+        // Said twice on purpose: the decompressor frees its context (wiped on free) when the
+        // field drops after this, so a test cannot tell this call from its absence (removing it
+        // passes every test); `tests/wipe.rs` pins the result, that nothing of a read stays in
+        // zstd's memory when a reader is dropped early, whichever of the two does it.
         self.decompressor.wipe();
     }
 }

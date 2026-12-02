@@ -196,6 +196,11 @@ impl PackStore<'_> {
         let reader = PackReader::with_cache(self.ring, shards, &local);
         for (index, ((loc_key, written), entry)) in blobs.iter().zip(entries).enumerate() {
             let read = reader.blob(record, loc_key, Some((entry.offset(), entry.length())))?;
+            // The pack was hashed whole against its record before this blob came out of it, so
+            // these bytes equal what `build_pack` laid at this offset, and a test cannot tell this
+            // comparison from its absence unless `build_pack` placed a blob under another entry;
+            // that is what the vectors of TV-11 (`PackBuild`: blob `i` is its own length of the
+            // byte `i + 1`) and the tests of `build_pack` pin. Kept as the second line against it.
             if read.as_slice() != *written {
                 return Err(WriteError::ReadBack);
             }

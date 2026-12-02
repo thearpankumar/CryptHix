@@ -163,6 +163,9 @@ fn reusable(
                 chunk.blob_id,
                 Known {
                     ct_len: chunk.ct_len,
+                    #[cfg(test)]
+                    ct_hash: crate::fault::previous_hash(chunk.ct_hash),
+                    #[cfg(not(test))]
                     ct_hash: chunk.ct_hash,
                 },
             )
@@ -216,6 +219,12 @@ fn reuse_holds(
     let opener = ObjectOpener::new(keys, shape.class(), shape.kind_count());
     let entry = ChunkEntry::new(*blob_id, plain.len() as u64);
     match opener.open(decompressor, &entry, &sealed) {
+        // A reuse is offered only for a keyed blob ID, and `open` recomputes a keyed ID from the
+        // chunk it opened and compares it (FS-56 step 6, `Binding`): an `Ok` is a chunk whose
+        // keyed MAC is this blob's ID, which is the ID of the chunk being written, so the
+        // plaintexts are equal unless the keyed hash collides. No behaviour test can tell this
+        // comparison from its absence; TV-07 (a blob that opens to another blob ID is `Binding`)
+        // and the opener's tests pin the check that always runs.
         Ok(chunk) => Ok(chunk.as_slice() == plain),
         Err(ReadError::Format(_)) => Ok(false),
         Err(error) => Err(error.into()),
@@ -403,7 +412,11 @@ pub(crate) fn put_object(
     #[cfg_attr(not(test), expect(unused_mut, reason = "only a test seam changes it"))]
     let mut written = write_chunks(ctx, state, &id, class, source)?;
     #[cfg(test)]
-    crate::fault::tamper_manifest(&mut written.chunks, &mut written.plaintext_len);
+    crate::fault::tamper_manifest(
+        &mut written.chunks,
+        &mut written.plaintext_len,
+        &mut written.plaintext_mac,
+    );
     let context = BlobContext::new(ctx.vault_id, id.object_id, id.dek_id);
     let manifest_keys = ManifestKeys::derive(&id.dek, &id.salt, context)?;
     // Held wrapped until the manifest's pack is read back (see `ManifestCheck`).
@@ -437,6 +450,12 @@ pub(crate) fn put_object(
         ManifestRef::new(*envelope.blob_id(), blob_ref.blob_hash, id.dek_id),
         class,
     )?;
+    #[cfg(test)]
+    let manifest = {
+        let mut expected = manifest;
+        crate::fault::tamper_expected(&mut expected);
+        expected
+    };
     state.meta.add(
         &ctx.store,
         &mut state.out,
