@@ -19,10 +19,12 @@ mod certificate;
 mod config;
 mod device_set;
 mod envelope;
+mod select;
 
 pub use certificate::{CertificateParams, seal_certificate};
 pub use config::{ConfigFile, ConfigParams, seal_config};
 pub use device_set::{DeviceSetParams, seal_device_set};
+pub use select::select_certificates;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,650 @@
+{
+  "set": "TV-16",
+  "structure": "share",
+  "formatVersion": 0,
+  "suiteId": 1,
+  "generator": "crypthix-vector-gen, seeded test-rng stream, independent section 7 code",
+  "seed": "678306b89358652aab06ae9a6945c210c2847371f4dfc8eac4fa30936bc7505d",
+  "notes": {
+    "RecoveryText": {
+      "cites": [
+        "FS-45",
+        "M-35",
+        "M-18"
+      ],
+      "description": "The recovery text is 47 words of the SLIP-39 list: 44 of data and an RS1024 checksum whose customisation string is `crypthix-v0` and the vault ID. Case and spacing are ignored."
+    },
+    "Checksum": {
+      "cites": [
+        "FS-45",
+        "T-80",
+        "M-18"
+      ],
+      "description": "Any text that is not 47 words of the list with a valid checksum for this vault is `Checksum`, so a sheet of another vault fails."
+    },
+    "ShareFields": {
+      "cites": [
+        "FS-43",
+        "M-18",
+        "T-33"
+      ],
+      "description": "x must be in 1..=n and distinct, t at most n and n at most 16."
+    },
+    "ScalarCheck": {
+      "cites": [
+        "FS-31",
+        "FS-43",
+        "T-33"
+      ],
+      "description": "y must be a canonical scalar below the group order; t = 1 shares are all the secret."
+    },
+    "ZeroKey": {
+      "cites": [
+        "FS-03",
+        "FS-43",
+        "T-33"
+      ],
+      "description": "A share of zero, or an ID or version of zero, is refused."
+    },
+    "Combine": {
+      "cites": [
+        "FS-42",
+        "FS-43",
+        "M-18"
+      ],
+      "description": "In Phase 1 shares combine only for t = 1, where each is the secret."
+    },
+    "ShareMix": {
+      "cites": [
+        "FS-43",
+        "M-18",
+        "T-33"
+      ],
+      "description": "Shares of different sets, versions or sizes are never combined."
+    },
+    "RootCommit": {
+      "cites": [
+        "FS-43",
+        "M-18",
+        "T-33"
+      ],
+      "description": "The recovered secret must give the root commitment of the signed config."
+    },
+    "SharePlaintext": {
+      "cites": [
+        "FS-42",
+        "M-18"
+      ],
+      "description": "A share plaintext is exactly `x ‖ slot_kind ‖ y` in 34 bytes."
+    }
+  },
+  "testGroups": [
+    {
+      "type": "RecoveryText",
+      "tests": [
+        {
+          "tcId": 1,
+          "comment": "a sheet",
+          "flags": [
+            "RecoveryText"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course script"
+          },
+          "expect": "Ok",
+          "shareSetId": "eef3dd43bfaf3db68e100b3e956269d0",
+          "version": 2,
+          "x": 2,
+          "t": 1,
+          "n": 2,
+          "y": "e8e62d45c6b94b1cd349ada59a76c30786a2fe501ec678b0ca4b71d74153d602"
+        },
+        {
+          "tcId": 2,
+          "comment": "case, spacing and line breaks are ignored",
+          "flags": [
+            "RecoveryText"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "  UNIVERSE  SMELL  SPEND  UNWRAP  PROCESS  VOCAL  GUMS  LILAC  ANIMAL  WELFARE  FIREFLY  OASIS  SMOKING  ACADEMIC  ACADEMIC  ACNE  ADEQUATE  AGAIN  DAMAGE  DISTANCE\ncurious\tborn\thealth\tfancy\tcalcium\texceed\tobject\thamster\toasis\tsuitable\tdebris\ttenant\tpayment\twealthy\tadapt\tpunish\tivory\tsatisfy\tpencil\tsurvive\tstandard\tairline\tdrove\tlearn\toasis\tcourse\tscript  "
+          },
+          "expect": "Ok",
+          "shareSetId": "eef3dd43bfaf3db68e100b3e956269d0",
+          "version": 2,
+          "x": 2,
+          "t": 1,
+          "n": 2,
+          "y": "e8e62d45c6b94b1cd349ada59a76c30786a2fe501ec678b0ca4b71d74153d602"
+        },
+        {
+          "tcId": 3,
+          "comment": "the widest set: x, t and n of 16",
+          "flags": [
+            "RecoveryText"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid away echo august distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn daisy station favorite"
+          },
+          "expect": "Ok",
+          "shareSetId": "eef3dd43bfaf3db68e100b3e956269d0",
+          "version": 1,
+          "x": 16,
+          "t": 16,
+          "n": 16,
+          "y": "e8e62d45c6b94b1cd349ada59a76c30786a2fe501ec678b0ca4b71d74153d602"
+        },
+        {
+          "tcId": 4,
+          "comment": "y one below the group order is canonical",
+          "flags": [
+            "RecoveryText"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid acrobat again dance desktop vintage hush pharmacy scatter float forecast smell transfer tactics total temple academic academic academic academic academic academic academic academic academic academic academic academic again avoid season thunder"
+          },
+          "expect": "Ok",
+          "shareSetId": "eef3dd43bfaf3db68e100b3e956269d0",
+          "version": 1,
+          "x": 1,
+          "t": 1,
+          "n": 2,
+          "y": "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+        },
+        {
+          "tcId": 5,
+          "comment": "a sheet for another vault",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "3329fe6ba56ade5d336978f46e967d55",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course script"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 6,
+          "comment": "two words swapped",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend process unwrap vocal gums lilac animal welfare firefly oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course script"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 7,
+          "comment": "one word changed",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare academic oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course script"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 8,
+          "comment": "a word that is not on the list",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "crypthix smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course script"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 9,
+          "comment": "a token of more than eight letters",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "academicians smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course script"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 10,
+          "comment": "46 words",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 11,
+          "comment": "48 words",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acne adequate again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn oasis course script academic"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 12,
+          "comment": "no words",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": ""
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 13,
+          "comment": "x of 0, with a valid checksum",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid academic again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn become stadium theory"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 14,
+          "comment": "x above n",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid adult again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn freshman tracks general"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 15,
+          "comment": "t above n",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid acrobat apart damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn aircraft knife organize"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 16,
+          "comment": "t of 0",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid acrobat academic damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn drove bulb cage"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 17,
+          "comment": "n of 17",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid acrobat agency carbon distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn level have amuse"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 18,
+          "comment": "y equal to the group order",
+          "flags": [
+            "ScalarCheck"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid acrobat again dance inform vintage hush pharmacy scatter float forecast smell transfer tactics total temple academic academic academic academic academic academic academic academic academic academic academic academic again kernel item check"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 19,
+          "comment": "y of 2^256 - 1",
+          "flags": [
+            "ScalarCheck"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid acrobat again deadline zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero yoga often bike"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 20,
+          "comment": "y of 0",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic acid acrobat again category academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic climate teammate prospect"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 21,
+          "comment": "a share set ID of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "academic academic academic academic academic academic academic academic academic academic academic academic academic academic academic acid acrobat again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn duke pulse divorce"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 22,
+          "comment": "a share set version of 0",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "vaultId": "b5f7e235a3e20aa810501b602b7493f3",
+            "text": "universe smell spend unwrap process vocal gums lilac animal welfare firefly oasis smoking academic academic academic acrobat again damage distance curious born health fancy calcium exceed object hamster oasis suitable debris tenant payment wealthy adapt punish ivory satisfy pencil survive standard airline drove learn leader coding critical"
+          },
+          "expect": "ZeroValue"
+        }
+      ]
+    },
+    {
+      "type": "Combine",
+      "tests": [
+        {
+          "tcId": 23,
+          "comment": "one share of a 1-of-2 set",
+          "flags": [
+            "Combine"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "Ok",
+          "y": "56c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+        },
+        {
+          "tcId": 24,
+          "comment": "both shares of a 1-of-2 set",
+          "flags": [
+            "Combine"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06bdf28d64618eb7809a6a7bfa6b34ea5d0000000102010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "Ok",
+          "y": "56c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+        },
+        {
+          "tcId": 25,
+          "comment": "no shares",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "shares": ""
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 26,
+          "comment": "x above n",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000103010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 27,
+          "comment": "the same x twice",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 28,
+          "comment": "shares of two sets",
+          "flags": [
+            "ShareMix"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06e2dc69f2f6eb65aa116ad12cdd6bee380000000102010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "ShareMix"
+        },
+        {
+          "tcId": 29,
+          "comment": "shares of two versions",
+          "flags": [
+            "ShareMix"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06bdf28d64618eb7809a6a7bfa6b34ea5d0000000202010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "ShareMix"
+        },
+        {
+          "tcId": 30,
+          "comment": "shares of sets of another size",
+          "flags": [
+            "ShareMix"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06bdf28d64618eb7809a6a7bfa6b34ea5d0000000102010356c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "ShareMix"
+        },
+        {
+          "tcId": 31,
+          "comment": "a threshold above 1, not yet supported",
+          "flags": [
+            "Combine"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101020356c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06"
+          },
+          "expect": "Feature"
+        },
+        {
+          "tcId": 32,
+          "comment": "two t = 1 shares with different secrets",
+          "flags": [
+            "ScalarCheck"
+          ],
+          "inputs": {
+            "shares": "bdf28d64618eb7809a6a7bfa6b34ea5d0000000101010256c5f3e0f12e2eb402e9b19d2b8b4a5e0ea219f1dc02ca51c0a712d6d530ce06bdf28d64618eb7809a6a7bfa6b34ea5d00000001020102109d88299a59d8cc5d0852c3577e4fb0f3ebc2c8003f43492532606915e29703"
+          },
+          "expect": "ShareInvalid"
+        }
+      ]
+    },
+    {
+      "type": "RootCommit",
+      "tests": [
+        {
+          "tcId": 33,
+          "comment": "the recovered secret gives the commitment",
+          "flags": [
+            "RootCommit"
+          ],
+          "inputs": {
+            "vaultId": "82e4702ab8ec00e1b22ddd354cd7f13a",
+            "y": "8cd03a32f59b79e327f5ecc0bab42bbf9ef88a33a76310dfd6519d7c0a243c01",
+            "rootCommit": "bd0b0357c6997235bbc75d421a6e73ba1be310be1e52e7504fa519ca23837e46"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 34,
+          "comment": "the commitment of another secret",
+          "flags": [
+            "RootCommit"
+          ],
+          "inputs": {
+            "vaultId": "82e4702ab8ec00e1b22ddd354cd7f13a",
+            "y": "8cd03a32f59b79e327f5ecc0bab42bbf9ef88a33a76310dfd6519d7c0a243c01",
+            "rootCommit": "e16569794a63ecfc56be509991a265198a2d21501d019e5f7212e67c7c40bbc9"
+          },
+          "expect": "RootCommit"
+        },
+        {
+          "tcId": 35,
+          "comment": "the commitment of another vault",
+          "flags": [
+            "RootCommit"
+          ],
+          "inputs": {
+            "vaultId": "82e4702ab8ec00e1b22ddd354cd7f13a",
+            "y": "8cd03a32f59b79e327f5ecc0bab42bbf9ef88a33a76310dfd6519d7c0a243c01",
+            "rootCommit": "f6ab68cbc8aa9640ae3f392daae3883693ea69ee9779aa28f09e16fa0d5dab21"
+          },
+          "expect": "RootCommit"
+        },
+        {
+          "tcId": 36,
+          "comment": "the secret read for another vault",
+          "flags": [
+            "RootCommit"
+          ],
+          "inputs": {
+            "vaultId": "349bd0baeb7a904eed1ad38f4045c70e",
+            "y": "8cd03a32f59b79e327f5ecc0bab42bbf9ef88a33a76310dfd6519d7c0a243c01",
+            "rootCommit": "bd0b0357c6997235bbc75d421a6e73ba1be310be1e52e7504fa519ca23837e46"
+          },
+          "expect": "RootCommit"
+        }
+      ]
+    },
+    {
+      "type": "SharePlaintext",
+      "tests": [
+        {
+          "tcId": 37,
+          "comment": "a share of 34 bytes",
+          "flags": [
+            "SharePlaintext"
+          ],
+          "inputs": {
+            "key": "c488fa63c7130f7248c3ac34ffd906b726041ff006bd16f3b87a008c9332d107",
+            "aad": "9f04cd89c4b29024bb2a74d6fa6eaa1d7c171d05326d6c0b725123086feeb518b71bae632b8ca510",
+            "sealed": "3b5344312f6bd06d2d9b7c9a3f5398b3725ef8dafb82dd8d1894c84ed0fd1a3cb7e7b17369c9a443b0ba63f5f4330e2af4179ce05dc017c745fe4f9744e00d08fa3b4fcba97cdae8afc3561b5a91c1c468b321c72ce35fe2f5afd8861988d9fca4202eff7993563d7e77"
+          },
+          "expect": "Ok",
+          "x": 1,
+          "slotKind": 1,
+          "y": "704c1e7e8e7e6863348d40cb9b58a783b09b8267350b9ef805e1d17f115fdf01"
+        },
+        {
+          "tcId": 38,
+          "comment": "a flipped byte",
+          "flags": [
+            "SharePlaintext"
+          ],
+          "inputs": {
+            "key": "c488fa63c7130f7248c3ac34ffd906b726041ff006bd16f3b87a008c9332d107",
+            "aad": "9f04cd89c4b29024bb2a74d6fa6eaa1d7c171d05326d6c0b725123086feeb518b71bae632b8ca510",
+            "sealed": "3b5344312f6bd06d2d9b7c9a3f5398b3725ef8dafb82dd8d1894c84ed0fd1a3cb7e7b17369c9a443b0ba63f5f4330e2af4179ce05dc017c745fe4f9744e00d08fa3b4fcba97cdae8afc3561b5a91c1c468b321c72ce35fe2f5afd8861988d9fca4202eff7993563d7e76"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 39,
+          "comment": "33 bytes of plaintext",
+          "flags": [
+            "SharePlaintext"
+          ],
+          "inputs": {
+            "key": "c488fa63c7130f7248c3ac34ffd906b726041ff006bd16f3b87a008c9332d107",
+            "aad": "9f04cd89c4b29024bb2a74d6fa6eaa1d7c171d05326d6c0b725123086feeb518b71bae632b8ca510",
+            "sealed": "1a4664aa7592fdd28b55165d920e14d6bf858adc187bea0e3bb89956632cef14bdddc33de5f3e0d51406d463acd5ca3df31efc8e0bcaaca3a027812dc14f969f43d337e0855a5f7ee2440c6000ce4572a9111d1a897e3792d6b613b56f98bc3fe0953029979a945aae"
+          },
+          "expect": "Truncated"
+        },
+        {
+          "tcId": 40,
+          "comment": "35 bytes of plaintext",
+          "flags": [
+            "SharePlaintext"
+          ],
+          "inputs": {
+            "key": "c488fa63c7130f7248c3ac34ffd906b726041ff006bd16f3b87a008c9332d107",
+            "aad": "9f04cd89c4b29024bb2a74d6fa6eaa1d7c171d05326d6c0b725123086feeb518b71bae632b8ca510",
+            "sealed": "ffa447974eba70d4c87de30391637676e27f044089202fa2f50f6e18b0474d29bb518a242e5e9eab8fb20ad2027248aa58b04bf7278045edbc7634f5404b33346fe192b5c06d7b3c340df2ae0c4c8275d219d70c59b68b76acbf2234f57dcc167f1e4a39de6d1fee138774"
+          },
+          "expect": "TrailingBytes"
+        },
+        {
+          "tcId": 41,
+          "comment": "x of 0",
+          "flags": [
+            "ShareFields"
+          ],
+          "inputs": {
+            "key": "c488fa63c7130f7248c3ac34ffd906b726041ff006bd16f3b87a008c9332d107",
+            "aad": "9f04cd89c4b29024bb2a74d6fa6eaa1d7c171d05326d6c0b725123086feeb518b71bae632b8ca510",
+            "sealed": "a908c5717f2d46da69af51cc06c4072c0e9cb9bb343eae354e8c33983f81b4483b780deb9773456924b655d46b80553017c4d13c1c65553d272c295580fe09ad42f3e0ac9fad745fa7feb0318ed7503d187baca96e4b3dc25a175c9d66c07b539e9c8fcbef4da7cf1ba0"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 42,
+          "comment": "y equal to the group order",
+          "flags": [
+            "ScalarCheck"
+          ],
+          "inputs": {
+            "key": "c488fa63c7130f7248c3ac34ffd906b726041ff006bd16f3b87a008c9332d107",
+            "aad": "9f04cd89c4b29024bb2a74d6fa6eaa1d7c171d05326d6c0b725123086feeb518b71bae632b8ca510",
+            "sealed": "5a32eed8fc36b6ae95f346c6d91d48916df8edad309f2d4b56d28bf32e0036850b065e3368e9c0802eb48233e93721f7019ac346d62407d95ac549d467f887557864604ce0c7e3b034c360b7d26a0d905a5ade1e304146fcb9f9cdbfb3be5cd09f1b2d37006459a4f116"
+          },
+          "expect": "ShareInvalid"
+        },
+        {
+          "tcId": 43,
+          "comment": "y of 0",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "key": "c488fa63c7130f7248c3ac34ffd906b726041ff006bd16f3b87a008c9332d107",
+            "aad": "9f04cd89c4b29024bb2a74d6fa6eaa1d7c171d05326d6c0b725123086feeb518b71bae632b8ca510",
+            "sealed": "0a4a9adc5ba0ad8c27e780da42bce7292c316be3dc9b5c1a14ff1fd4ce91e3b218935beb28c302a197d0b8b0bcc981896eefa868a3a38b6f37bee1e012ba68db8a327e2016dda6137f5c36197639b9e9fcc948577d48fa915eab85ea27f52fb397b182833f5951bc1e87"
+          },
+          "expect": "ZeroValue"
+        }
+      ]
+    }
+  ],
+  "numberOfTests": 43
+}

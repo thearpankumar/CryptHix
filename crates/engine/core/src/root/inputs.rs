@@ -65,7 +65,9 @@ impl VerifiedConfig {
         Self(facts)
     }
 
-    pub(crate) const fn facts(&self) -> &ConfigFacts {
+    /// What the config says that a root is checked against.
+    #[must_use]
+    pub const fn facts(&self) -> &ConfigFacts {
         &self.0
     }
 }
@@ -123,7 +125,9 @@ impl VerifiedDeviceSet {
         Self(facts)
     }
 
-    pub(crate) const fn facts(&self) -> &DeviceSetFacts {
+    /// What the device set says that a root is checked against.
+    #[must_use]
+    pub const fn facts(&self) -> &DeviceSetFacts {
         &self.0
     }
 }
@@ -200,23 +204,33 @@ impl VerifiedCertificate {
         Ok(ManifestSigner::new(&self.key, self.device_id))
     }
 
-    pub(crate) const fn key(&self) -> &VerifyingKey {
+    /// The certificate's `sig_pk`.
+    #[must_use]
+    pub const fn key(&self) -> &VerifyingKey {
         &self.key
     }
 
-    pub(crate) const fn vault_id(&self) -> &VaultId {
+    /// The vault the certificate is of.
+    #[must_use]
+    pub const fn vault_id(&self) -> &VaultId {
         &self.vault_id
     }
 
-    pub(crate) const fn device_id(&self) -> &DeviceId {
+    /// The device the certificate is of.
+    #[must_use]
+    pub const fn device_id(&self) -> &DeviceId {
         &self.device_id
     }
 
-    pub(crate) const fn cert_hash(&self) -> &Hash32 {
+    /// `H(hash/file, certificate file)`, which the device set names.
+    #[must_use]
+    pub const fn cert_hash(&self) -> &Hash32 {
         &self.cert_hash
     }
 
-    pub(crate) const fn capabilities(&self) -> u64 {
+    /// The capability bits (13.2).
+    #[must_use]
+    pub const fn capabilities(&self) -> u64 {
         self.capabilities
     }
 }

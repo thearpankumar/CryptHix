@@ -19,7 +19,11 @@ description = "Generated format vectors: keys drawn from the public seed in each
 paths = [
     '''^tests/test-vectors/crypthix/v0/tv-04-domain-separation\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-05-cx-aead\.json$''',
+    '''^tests/test-vectors/crypthix/v0/tv-06-key-wraps\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-07-chunk-blob\.json$''',
+    '''^tests/test-vectors/crypthix/v0/tv-09-epoch-files\.json$''',
+    '''^tests/test-vectors/crypthix/v0/tv-14-trust-files\.json$''',
+    '''^tests/test-vectors/crypthix/v0/tv-16-shares\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-10-tables\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-11-pack\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-22-table-reads\.json$''',

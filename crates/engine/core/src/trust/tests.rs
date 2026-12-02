@@ -534,3 +534,89 @@ fn a_root_is_written_and_read_through_checked_files_only() {
         FileType::VaultRoot
     );
 }
+
+fn cert_of(device: u8, seq: u64, key_seed: u8) -> Vec<u8> {
+    let params = CertificateParams {
+        device_id: DeviceId::try_from_bytes([device; 16]).expect("id"),
+        ..cert_params(CAPABILITY_SIGN_ROOT, seq)
+    };
+    let key = SigningKey::from_seed(&[key_seed; 32]).expect("seed");
+    seal_certificate(&master(), &key, &params).expect("certificate")
+}
+
+fn set_naming(certs: &[(u8, &[u8])]) -> VerifiedDeviceSet {
+    let devices = certs
+        .iter()
+        .map(|(device, file)| {
+            (
+                DeviceSetEntry {
+                    device_id: DeviceId::try_from_bytes([*device; 16]).expect("id"),
+                    cert_hash: file_hash(file),
+                    status: DeviceStatus::Active,
+                },
+                None,
+            )
+        })
+        .collect();
+    open_set(&seal_device_set(&master(), &set_params(devices)).expect("set")).expect("opens")
+}
+
+fn select(files: &[&[u8]], set: &VerifiedDeviceSet) -> Result<Vec<u8>, FormatError> {
+    match select_certificates(files, &master().verifying_key(), &vault(), set) {
+        Ok(chosen) => Ok(chosen.iter().map(|c| c.device_id().as_bytes()[0]).collect()),
+        Err(ReadError::Format(error)) => Err(error),
+        Err(other) => panic!("not a format error: {other:?}"),
+    }
+}
+
+#[test]
+fn the_certificate_a_root_is_checked_against_is_the_newest_the_set_names() {
+    let (a1, a2, b1) = (cert_of(1, 1, 11), cert_of(1, 2, 11), cert_of(2, 1, 12));
+    let set = set_naming(&[(1, &a2), (2, &b1)]);
+    assert_eq!(
+        select(&[&a1, &a2, &b1], &set),
+        Ok(vec![1, 2]),
+        "the newest of device 1"
+    );
+    assert_eq!(select(&[&b1, &a2], &set), Ok(vec![1, 2]), "in set order");
+    let stale = set_naming(&[(1, &a1), (2, &b1)]);
+    assert_eq!(
+        select(&[&a1, &a2, &b1], &stale),
+        Err(FormatError::CertChain),
+        "the set names a certificate with a newer one in the store"
+    );
+    assert_eq!(
+        select(&[&a1, &b1], &stale),
+        Ok(vec![1, 2]),
+        "the stale one alone is the newest held"
+    );
+    assert_eq!(
+        select(&[&a2], &set),
+        Err(FormatError::CertChain),
+        "no certificate for device 2"
+    );
+    let unlisted = set_naming(&[(1, &a2)]);
+    assert_eq!(
+        select(&[&a2, &b1], &unlisted),
+        Ok(vec![1]),
+        "a device the set does not list is dropped"
+    );
+    let same_seq = cert_of(1, 2, 13);
+    assert_eq!(
+        select(&[&a2, &same_seq], &set),
+        Err(FormatError::CertChain),
+        "two certificates of one device with one cert_seq"
+    );
+    let shared_key = cert_of(2, 1, 11);
+    let two_devices = set_naming(&[(1, &a2), (2, &shared_key)]);
+    assert_eq!(
+        select(&[&a2, &shared_key], &two_devices),
+        Err(FormatError::CertChain),
+        "two devices certifying one key"
+    );
+    assert_eq!(
+        select(&[&a2[..a2.len() - 1], &b1], &set),
+        Err(FormatError::Truncated),
+        "a file that does not open is its own error"
+    );
+}

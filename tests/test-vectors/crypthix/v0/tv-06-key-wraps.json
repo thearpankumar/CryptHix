@@ -1,0 +1,771 @@
+{
+  "set": "TV-06",
+  "structure": "key-wrap",
+  "formatVersion": 0,
+  "suiteId": 1,
+  "generator": "crypthix-vector-gen, seeded test-rng stream, independent section 7 code",
+  "seed": "6ecfc0e6ac0bb4de87aa113542e0a5b18ebd971afe25fc5212d916faf19cc3c6",
+  "notes": {
+    "KeyWrap": {
+      "cites": [
+        "FS-32",
+        "FS-33",
+        "FS-36",
+        "FS-37",
+        "FS-50",
+        "M-9"
+      ],
+      "description": "A wrap opens to its key under the key and AAD of section 9."
+    },
+    "WrapMoved": {
+      "cites": [
+        "FS-50",
+        "M-8",
+        "T-35"
+      ],
+      "description": "A wrap does not open for another object, DEK, salt, pack, epoch, generation, device or vault, nor with a changed byte."
+    },
+    "WrongLabel": {
+      "cites": [
+        "FS-25",
+        "FS-28",
+        "FS-50",
+        "M-37"
+      ],
+      "description": "A wrap of one purpose is never opened as another."
+    },
+    "ZeroKey": {
+      "cites": [
+        "FS-03",
+        "FS-04",
+        "T-39"
+      ],
+      "description": "A wrapped key of zeros, or a counter of 0, is refused."
+    },
+    "UncoveredKey": {
+      "cites": [
+        "FS-20",
+        "FS-40",
+        "T-83"
+      ],
+      "description": "The AAD of these files covers none of the clear map, so an extra key is refused rather than left unauthenticated (format spec v0.32)."
+    },
+    "ReservedKey": {
+      "cites": [
+        "FS-20",
+        "FS-46",
+        "M-38"
+      ],
+      "description": "The reserved device wraps of an epoch file are signed on their own and ride along."
+    },
+    "KeyBinding": {
+      "cites": [
+        "FS-36",
+        "FS-37",
+        "M-14"
+      ],
+      "description": "The seed must give the public key the file states."
+    },
+    "WeakKey": {
+      "cites": [
+        "FS-14",
+        "M-37"
+      ],
+      "description": "A public key of small order is never accepted."
+    },
+    "Protector": {
+      "cites": [
+        "FS-37",
+        "M-14"
+      ],
+      "description": "A device key file needs exactly one protector of kind 1 in Phase 1."
+    }
+  },
+  "testGroups": [
+    {
+      "type": "KeyringFile",
+      "tests": [
+        {
+          "tcId": 1,
+          "comment": "a keyring file",
+          "flags": [
+            "KeyWrap"
+          ],
+          "inputs": {
+            "rootKey": "c4ea9e9373159f74941eba6c9215aa9abf811fcbad9898aa98977f50374d8acc",
+            "vaultId": "5e15e834859a1ad4041756a99c0e1da7",
+            "file": "894348580d0a1a0a00000001030100000000006ea22003215868a9b5560c070c9e44949981e8800b1e474db762952955a3f3785c400ae3f8e49d54a1275fdf2b5eee8fe1b429986b71523d4e46413dc7102c46d957ca216dad1f6625bef7dc6ea83407eed9e9bcc1c0d171e0f2e3c8e7929818fbf3f221127fa5a7860896ba30def8"
+          },
+          "expect": "Ok",
+          "key": "ec57148ed308abfa7da0bfc505cfab9d7622b7a506053888f1eb64d16f68e15e"
+        },
+        {
+          "tcId": 2,
+          "comment": "opened under another root key",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "6cd67e865c9379c28ecaec85c0e764b4a317d1a06d4ca89fe21d3f2527f4837a",
+            "vaultId": "5e15e834859a1ad4041756a99c0e1da7",
+            "file": "894348580d0a1a0a00000001030100000000006ea22003215868a9b5560c070c9e44949981e8800b1e474db762952955a3f3785c400ae3f8e49d54a1275fdf2b5eee8fe1b429986b71523d4e46413dc7102c46d957ca216dad1f6625bef7dc6ea83407eed9e9bcc1c0d171e0f2e3c8e7929818fbf3f221127fa5a7860896ba30def8"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 3,
+          "comment": "opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "c4ea9e9373159f74941eba6c9215aa9abf811fcbad9898aa98977f50374d8acc",
+            "vaultId": "682f763d06a56a3b090592b9592c7a92",
+            "file": "894348580d0a1a0a00000001030100000000006ea22003215868a9b5560c070c9e44949981e8800b1e474db762952955a3f3785c400ae3f8e49d54a1275fdf2b5eee8fe1b429986b71523d4e46413dc7102c46d957ca216dad1f6625bef7dc6ea83407eed9e9bcc1c0d171e0f2e3c8e7929818fbf3f221127fa5a7860896ba30def8"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 4,
+          "comment": "the generation in the clear changed",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "c4ea9e9373159f74941eba6c9215aa9abf811fcbad9898aa98977f50374d8acc",
+            "vaultId": "5e15e834859a1ad4041756a99c0e1da7",
+            "file": "894348580d0a1a0a00000001030100000000006ea22004215868a9b5560c070c9e44949981e8800b1e474db762952955a3f3785c400ae3f8e49d54a1275fdf2b5eee8fe1b429986b71523d4e46413dc7102c46d957ca216dad1f6625bef7dc6ea83407eed9e9bcc1c0d171e0f2e3c8e7929818fbf3f221127fa5a7860896ba30def8"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 5,
+          "comment": "the last byte of the wrap flipped",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "c4ea9e9373159f74941eba6c9215aa9abf811fcbad9898aa98977f50374d8acc",
+            "vaultId": "5e15e834859a1ad4041756a99c0e1da7",
+            "file": "894348580d0a1a0a00000001030100000000006ea22003215868a9b5560c070c9e44949981e8800b1e474db762952955a3f3785c400ae3f8e49d54a1275fdf2b5eee8fe1b429986b71523d4e46413dc7102c46d957ca216dad1f6625bef7dc6ea83407eed9e9bcc1c0d171e0f2e3c8e7929818fbf3f221127fa5a7860896ba30def9"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 6,
+          "comment": "a wrapped key of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "rootKey": "c4ea9e9373159f74941eba6c9215aa9abf811fcbad9898aa98977f50374d8acc",
+            "vaultId": "5e15e834859a1ad4041756a99c0e1da7",
+            "file": "894348580d0a1a0a00000001030100000000006ea22003215868a39789545224fdb627f2f3f31c535efbef859b6078fd2e4b8d05d70080438d8bbb0a08a67422d2e1ef5bab42ea064ff7d679a6895c8a423f07a847cbef2d972603f63d25b883b636931942bf2506949eb76365e353dcfce26ef33d877a5589eaae2e6590d1aa1420"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 7,
+          "comment": "generation 0",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "rootKey": "c4ea9e9373159f74941eba6c9215aa9abf811fcbad9898aa98977f50374d8acc",
+            "vaultId": "5e15e834859a1ad4041756a99c0e1da7",
+            "file": "894348580d0a1a0a00000001030100000000006ea220002158687c67b830e9b2f4c7884c6433ead9bf34c080de696cad0b5be6fc334287d446215c8736b452ed3438ddd254e8c7684df74b9c07fb95660dc6a2bbeb35eacdd1a1acf43f92cb8e97f4dcef1a88f4e817e9926c1ee79be5c22a011df4ad906d4524768c0a8c0f6756e0"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 8,
+          "comment": "an entry the AAD does not cover",
+          "flags": [
+            "UncoveredKey"
+          ],
+          "inputs": {
+            "rootKey": "c4ea9e9373159f74941eba6c9215aa9abf811fcbad9898aa98977f50374d8acc",
+            "vaultId": "5e15e834859a1ad4041756a99c0e1da7",
+            "file": "894348580d0a1a0a000000010301000000000073a31903e841aa2003215868a9b5560c070c9e44949981e8800b1e474db762952955a3f3785c400ae3f8e49d54a1275fdf2b5eee8fe1b429986b71523d4e46413dc7102c46d957ca216dad1f6625bef7dc6ea83407eed9e9bcc1c0d171e0f2e3c8e7929818fbf3f221127fa5a7860896ba30def8"
+          },
+          "expect": "Schema"
+        }
+      ]
+    },
+    {
+      "type": "EpochFile",
+      "tests": [
+        {
+          "tcId": 9,
+          "comment": "an epoch file",
+          "flags": [
+            "KeyWrap"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a000000010401000000000076a420022101221a6553f100235868a857617faf840ce0a905f87dcfd7de434c06ae6ba04680c3b474226ff73cb0bf03c25b64c5af25bfde325c0512556c053d222bb54ab2deb9971e1ab96a035273308d8c2e1985d73688b2dcafdefda5756fa494c7d54f51af3966330d8cc4d5cad530118b70727262"
+          },
+          "expect": "Ok",
+          "key": "1ac341efcede1b19927e6a2ca5bfdabd0bc14ecbd6f09f27529314ec2415f8d1"
+        },
+        {
+          "tcId": 10,
+          "comment": "opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "d69fb0d3fa10203407b9c123c645665f",
+            "file": "894348580d0a1a0a000000010401000000000076a420022101221a6553f100235868a857617faf840ce0a905f87dcfd7de434c06ae6ba04680c3b474226ff73cb0bf03c25b64c5af25bfde325c0512556c053d222bb54ab2deb9971e1ab96a035273308d8c2e1985d73688b2dcafdefda5756fa494c7d54f51af3966330d8cc4d5cad530118b70727262"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 11,
+          "comment": "the epoch in the clear changed",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a000000010401000000000076a420032101221a6553f100235868a857617faf840ce0a905f87dcfd7de434c06ae6ba04680c3b474226ff73cb0bf03c25b64c5af25bfde325c0512556c053d222bb54ab2deb9971e1ab96a035273308d8c2e1985d73688b2dcafdefda5756fa494c7d54f51af3966330d8cc4d5cad530118b70727262"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 12,
+          "comment": "the keyring generation in the clear changed",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a000000010401000000000076a420022102221a6553f100235868a857617faf840ce0a905f87dcfd7de434c06ae6ba04680c3b474226ff73cb0bf03c25b64c5af25bfde325c0512556c053d222bb54ab2deb9971e1ab96a035273308d8c2e1985d73688b2dcafdefda5756fa494c7d54f51af3966330d8cc4d5cad530118b70727262"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 13,
+          "comment": "the creation time in the clear changed",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a000000010401000000000076a420022101221a6553f101235868a857617faf840ce0a905f87dcfd7de434c06ae6ba04680c3b474226ff73cb0bf03c25b64c5af25bfde325c0512556c053d222bb54ab2deb9971e1ab96a035273308d8c2e1985d73688b2dcafdefda5756fa494c7d54f51af3966330d8cc4d5cad530118b70727262"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 14,
+          "comment": "a wrapped KEK of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a000000010401000000000076a420022101221a6553f100235868733e51e8f407b0a0e7301fbec9e27084f0e98fd36c7da21d04a92d023547a3646e788ad208f05343d1ffbe5553c71decd0b912d4d5bd646f35b9a7f204ee3df16cc171cf035680375c4e6304c9adda06410bfb51f386e6f79b2453088bc7422d109eaa1dcef4e476"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 15,
+          "comment": "epoch 0",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a000000010401000000000076a420002101221a6553f1002358681b9ffa56a4067881fd3372b655979734489beac61c526200251fa32a905e5e5d13dc8dfae1a8b65854554491ca6e27a661605381730b921fcc8e3a972e0b863d411c597de42bd28728a30c88252c8fa2de6d069a0438b0ccdfe244090aa5d58f148aaf08f35d7dde"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 16,
+          "comment": "key 1, device_wraps (reserved P4), rides along",
+          "flags": [
+            "ReservedKey"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a000000010401000000000079a50141aa20022101221a6553f100235868a857617faf840ce0a905f87dcfd7de434c06ae6ba04680c3b474226ff73cb0bf03c25b64c5af25bfde325c0512556c053d222bb54ab2deb9971e1ab96a035273308d8c2e1985d73688b2dcafdefda5756fa494c7d54f51af3966330d8cc4d5cad530118b70727262"
+          },
+          "expect": "Ok",
+          "key": "1ac341efcede1b19927e6a2ca5bfdabd0bc14ecbd6f09f27529314ec2415f8d1"
+        },
+        {
+          "tcId": 17,
+          "comment": "an unknown entry the AAD does not cover",
+          "flags": [
+            "UncoveredKey"
+          ],
+          "inputs": {
+            "keyringKey": "05994f09b03363251809a9723da0ffb5a97404043f6d0a76df9b4d4990a391b8",
+            "vaultId": "7d1b71d714d1ce949c39c53adf7acbbe",
+            "file": "894348580d0a1a0a00000001040100000000007ba51903e841aa20022101221a6553f100235868a857617faf840ce0a905f87dcfd7de434c06ae6ba04680c3b474226ff73cb0bf03c25b64c5af25bfde325c0512556c053d222bb54ab2deb9971e1ab96a035273308d8c2e1985d73688b2dcafdefda5756fa494c7d54f51af3966330d8cc4d5cad530118b70727262"
+          },
+          "expect": "Schema"
+        }
+      ]
+    },
+    {
+      "type": "VaultSignFile",
+      "tests": [
+        {
+          "tcId": 18,
+          "comment": "a vault signing key file",
+          "flags": [
+            "KeyWrap"
+          ],
+          "inputs": {
+            "rootKey": "704cfd1d92b2b31cfb7b0c8501744f9710100e485725e35fe616fa0a2afb1cc6",
+            "vaultId": "df11e4d8ec7ee1f943420c1bca0fba25",
+            "file": "894348580d0a1a0a00000001050100000000008fa22058200858997f1cac146434ad1f06e02964bcba864256e61405cb1d6d7f8de591c6d8215868cd8ee0b107b53c5fdb6080b704d7f98608b482865b4725e4fb07f56faf4bbd89d6004d606f0f5661f4469c6f0799fc43a659b4adb998760e6271a7c40a6bb99216c2835df31c2a3291c36a5068f0c8860dd9b40b679b31133b9d4ccffc21301f5dd430d86f0c7aa6"
+          },
+          "expect": "Ok",
+          "key": "a47b557955cc71d21a754cb2d1ce1eced816203d0cfb8f28dbc71e120fee8b91"
+        },
+        {
+          "tcId": 19,
+          "comment": "opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "704cfd1d92b2b31cfb7b0c8501744f9710100e485725e35fe616fa0a2afb1cc6",
+            "vaultId": "5b0c2f91876898831df3676dc9073d04",
+            "file": "894348580d0a1a0a00000001050100000000008fa22058200858997f1cac146434ad1f06e02964bcba864256e61405cb1d6d7f8de591c6d8215868cd8ee0b107b53c5fdb6080b704d7f98608b482865b4725e4fb07f56faf4bbd89d6004d606f0f5661f4469c6f0799fc43a659b4adb998760e6271a7c40a6bb99216c2835df31c2a3291c36a5068f0c8860dd9b40b679b31133b9d4ccffc21301f5dd430d86f0c7aa6"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 20,
+          "comment": "the public key in the clear swapped",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "704cfd1d92b2b31cfb7b0c8501744f9710100e485725e35fe616fa0a2afb1cc6",
+            "vaultId": "df11e4d8ec7ee1f943420c1bca0fba25",
+            "file": "894348580d0a1a0a00000001050100000000008fa220582011dc041e1dd0cd2e625c2b78e5212b3906b26587b7f1d591e728e045dd5c5d47215868cd8ee0b107b53c5fdb6080b704d7f98608b482865b4725e4fb07f56faf4bbd89d6004d606f0f5661f4469c6f0799fc43a659b4adb998760e6271a7c40a6bb99216c2835df31c2a3291c36a5068f0c8860dd9b40b679b31133b9d4ccffc21301f5dd430d86f0c7aa6"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 21,
+          "comment": "a seed that does not give the stated public key",
+          "flags": [
+            "KeyBinding"
+          ],
+          "inputs": {
+            "rootKey": "704cfd1d92b2b31cfb7b0c8501744f9710100e485725e35fe616fa0a2afb1cc6",
+            "vaultId": "df11e4d8ec7ee1f943420c1bca0fba25",
+            "file": "894348580d0a1a0a00000001050100000000008fa22058200858997f1cac146434ad1f06e02964bcba864256e61405cb1d6d7f8de591c6d8215868b3e960842510d97d44a2b6a27b8b38dadabc388ed511d3012cc0e4001f4deaf0f8c950c99f721f73d025a9b6450497c1f5a6c0a935d3fc6a0732fde27b59442c69e1e2ed8063042cbbb00a7d49e2a96672414d94317fc59da255ebce95f9c5d6290732d03c73ed6d"
+          },
+          "expect": "Binding"
+        },
+        {
+          "tcId": 22,
+          "comment": "a public key of small order",
+          "flags": [
+            "WeakKey"
+          ],
+          "inputs": {
+            "rootKey": "704cfd1d92b2b31cfb7b0c8501744f9710100e485725e35fe616fa0a2afb1cc6",
+            "vaultId": "df11e4d8ec7ee1f943420c1bca0fba25",
+            "file": "894348580d0a1a0a00000001050100000000008fa2205820010000000000000000000000000000000000000000000000000000000000000021586823d3086826dc586de11ddaa5a68dc0fa212e68cc0964608f6778ef2ac450b359f33986ec95da3bad2108c48af47ba6f0a1dbe6a3feb9fc424b3f2f6433c6c17d87efe18ebdd5f2d6f1975e824e04cbd123f633691e8ab5b5eb68d2ef440f690d82399b814ed759a2"
+          },
+          "expect": "WeakKey"
+        },
+        {
+          "tcId": 23,
+          "comment": "an unknown entry the AAD does not cover",
+          "flags": [
+            "UncoveredKey"
+          ],
+          "inputs": {
+            "rootKey": "704cfd1d92b2b31cfb7b0c8501744f9710100e485725e35fe616fa0a2afb1cc6",
+            "vaultId": "df11e4d8ec7ee1f943420c1bca0fba25",
+            "file": "894348580d0a1a0a000000010501000000000092a30741aa2058200858997f1cac146434ad1f06e02964bcba864256e61405cb1d6d7f8de591c6d8215868cd8ee0b107b53c5fdb6080b704d7f98608b482865b4725e4fb07f56faf4bbd89d6004d606f0f5661f4469c6f0799fc43a659b4adb998760e6271a7c40a6bb99216c2835df31c2a3291c36a5068f0c8860dd9b40b679b31133b9d4ccffc21301f5dd430d86f0c7aa6"
+          },
+          "expect": "Schema"
+        }
+      ]
+    },
+    {
+      "type": "DeviceKeyFile",
+      "tests": [
+        {
+          "tcId": 24,
+          "comment": "a device key file",
+          "flags": [
+            "KeyWrap"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "1f7f6a60e5397f9b435ebc40abca8047",
+            "file": "894348580d0a1a0a0000000107010000000000a6a3205087df9c6eda433fa7de3ae2b928130714215820615ded940f73b72361632cf2e02afcfb0f030a064d1a0df0aa1ec3b70a719f182281a22001215868dfa9cf341e39bfff8d5e72853b2b225d64f60452481dd44e5b4cee52308d54c77f9559b90b82f495e629362b509487194300defbebf91a412bd530691cee85aad63367d31a590c795d32681f2d27cb2bf4f6f3e92bb2a85ab81407e9203498110f8eddcd021ff19f"
+          },
+          "expect": "Ok",
+          "key": "8a1f6505fe0dfb4eb850e69ee372fb2f258f30a0c981249949590728655f97ad",
+          "deviceId": "87df9c6eda433fa7de3ae2b928130714"
+        },
+        {
+          "tcId": 25,
+          "comment": "opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "f8724e8056e4b9fd104f28bfff3dc664",
+            "file": "894348580d0a1a0a0000000107010000000000a6a3205087df9c6eda433fa7de3ae2b928130714215820615ded940f73b72361632cf2e02afcfb0f030a064d1a0df0aa1ec3b70a719f182281a22001215868dfa9cf341e39bfff8d5e72853b2b225d64f60452481dd44e5b4cee52308d54c77f9559b90b82f495e629362b509487194300defbebf91a412bd530691cee85aad63367d31a590c795d32681f2d27cb2bf4f6f3e92bb2a85ab81407e9203498110f8eddcd021ff19f"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 26,
+          "comment": "the device ID in the clear changed",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "1f7f6a60e5397f9b435ebc40abca8047",
+            "file": "894348580d0a1a0a0000000107010000000000a6a320507670a5efe685f0b7a9439ca273042dc3215820615ded940f73b72361632cf2e02afcfb0f030a064d1a0df0aa1ec3b70a719f182281a22001215868dfa9cf341e39bfff8d5e72853b2b225d64f60452481dd44e5b4cee52308d54c77f9559b90b82f495e629362b509487194300defbebf91a412bd530691cee85aad63367d31a590c795d32681f2d27cb2bf4f6f3e92bb2a85ab81407e9203498110f8eddcd021ff19f"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 27,
+          "comment": "only a TPM protector (reserved P3) is listed",
+          "flags": [
+            "Protector"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "1f7f6a60e5397f9b435ebc40abca8047",
+            "file": "894348580d0a1a0a0000000107010000000000a6a3205087df9c6eda433fa7de3ae2b928130714215820615ded940f73b72361632cf2e02afcfb0f030a064d1a0df0aa1ec3b70a719f182281a22002215868dfa9cf341e39bfff8d5e72853b2b225d64f60452481dd44e5b4cee52308d54c77f9559b90b82f495e629362b509487194300defbebf91a412bd530691cee85aad63367d31a590c795d32681f2d27cb2bf4f6f3e92bb2a85ab81407e9203498110f8eddcd021ff19f"
+          },
+          "expect": "MissingKey"
+        },
+        {
+          "tcId": 28,
+          "comment": "two protectors of kind 1",
+          "flags": [
+            "Protector"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "1f7f6a60e5397f9b435ebc40abca8047",
+            "file": "894348580d0a1a0a000000010701000000000114a3205087df9c6eda433fa7de3ae2b928130714215820615ded940f73b72361632cf2e02afcfb0f030a064d1a0df0aa1ec3b70a719f182282a22001215868dfa9cf341e39bfff8d5e72853b2b225d64f60452481dd44e5b4cee52308d54c77f9559b90b82f495e629362b509487194300defbebf91a412bd530691cee85aad63367d31a590c795d32681f2d27cb2bf4f6f3e92bb2a85ab81407e9203498110f8eddcd021ff19fa22001215868dfa9cf341e39bfff8d5e72853b2b225d64f60452481dd44e5b4cee52308d54c77f9559b90b82f495e629362b509487194300defbebf91a412bd530691cee85aad63367d31a590c795d32681f2d27cb2bf4f6f3e92bb2a85ab81407e9203498110f8eddcd021ff19f"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 29,
+          "comment": "a seed that does not give the stated public key",
+          "flags": [
+            "KeyBinding"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "1f7f6a60e5397f9b435ebc40abca8047",
+            "file": "894348580d0a1a0a0000000107010000000000a6a3205087df9c6eda433fa7de3ae2b928130714215820615ded940f73b72361632cf2e02afcfb0f030a064d1a0df0aa1ec3b70a719f182281a22001215868fda0b67cece230898322098aa39b628ef8019ebbadaf590a16efe0a30594074fd11117fafc356e2e53a5f5d712a7dd57e8f787bbc528d8e8820801a06d6960b1b21e8ddf4244d0ed22895b29c027b0bdf175a4fb2e9daf5c423ba0da306d41d298e00fe5e42a2d6f"
+          },
+          "expect": "Binding"
+        },
+        {
+          "tcId": 30,
+          "comment": "a public key of small order",
+          "flags": [
+            "WeakKey"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "1f7f6a60e5397f9b435ebc40abca8047",
+            "file": "894348580d0a1a0a0000000107010000000000a6a3205087df9c6eda433fa7de3ae2b92813071421582001000000000000000000000000000000000000000000000000000000000000002281a2200121586823b0876dcab4fb94817f70f16d7982c75e4e989de2d28f16e9758dccc20bfc6e13d8a1fc53760ce56e6c09ef56a055ca104ebdc972a13fe7947767364d2fb881531a1a380de80d2f2b0692bdcb06003c2d5c42dbb928c297c79af3937cdbf39284174daafaf02e96"
+          },
+          "expect": "WeakKey"
+        },
+        {
+          "tcId": 31,
+          "comment": "an unknown entry the AAD does not cover",
+          "flags": [
+            "UncoveredKey"
+          ],
+          "inputs": {
+            "rootKey": "6bf108b5a7b26a44de991fd0cfbe2b0fe92a5ba3bf8234d7c00cfbd826cca450",
+            "vaultId": "1f7f6a60e5397f9b435ebc40abca8047",
+            "file": "894348580d0a1a0a0000000107010000000000a9a40541aa205087df9c6eda433fa7de3ae2b928130714215820615ded940f73b72361632cf2e02afcfb0f030a064d1a0df0aa1ec3b70a719f182281a22001215868dfa9cf341e39bfff8d5e72853b2b225d64f60452481dd44e5b4cee52308d54c77f9559b90b82f495e629362b509487194300defbebf91a412bd530691cee85aad63367d31a590c795d32681f2d27cb2bf4f6f3e92bb2a85ab81407e9203498110f8eddcd021ff19f"
+          },
+          "expect": "Schema"
+        }
+      ]
+    },
+    {
+      "type": "DekWrap",
+      "tests": [
+        {
+          "tcId": 32,
+          "comment": "a DEK wrap",
+          "flags": [
+            "KeyWrap"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 3,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "b15dd5da37a6bccd518bc5b2fe85766e63d8ab351c88a61ab768507d1029baabc911dd65f2bfa847000b65101985606e9ce6f5ec41a44574a45a2aa4acf4de32850d53f47103f98135293f0070f4de48b8955db59fcf672c26ecfadf2c8511afbcf8546f0e964af4"
+          },
+          "expect": "Ok",
+          "key": "3b71cd79794b0a4d6b6f1e3868e77d776934b9ba61de52884d9f3873a42b2e6f"
+        },
+        {
+          "tcId": 33,
+          "comment": "opened for another object",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 3,
+            "objectId": "a1e901f29911c783bee29471c70a9d42",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "b15dd5da37a6bccd518bc5b2fe85766e63d8ab351c88a61ab768507d1029baabc911dd65f2bfa847000b65101985606e9ce6f5ec41a44574a45a2aa4acf4de32850d53f47103f98135293f0070f4de48b8955db59fcf672c26ecfadf2c8511afbcf8546f0e964af4"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 34,
+          "comment": "opened for another DEK ID",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 3,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "4683c218e80c592dde88f4852349e071",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "b15dd5da37a6bccd518bc5b2fe85766e63d8ab351c88a61ab768507d1029baabc911dd65f2bfa847000b65101985606e9ce6f5ec41a44574a45a2aa4acf4de32850d53f47103f98135293f0070f4de48b8955db59fcf672c26ecfadf2c8511afbcf8546f0e964af4"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 35,
+          "comment": "opened with another salt",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 3,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "f5d8219eba821ac536202e5af06125bcae006829c6c3a7acbbd3bbbd1726601e",
+            "wrap": "b15dd5da37a6bccd518bc5b2fe85766e63d8ab351c88a61ab768507d1029baabc911dd65f2bfa847000b65101985606e9ce6f5ec41a44574a45a2aa4acf4de32850d53f47103f98135293f0070f4de48b8955db59fcf672c26ecfadf2c8511afbcf8546f0e964af4"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 36,
+          "comment": "opened for another epoch",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 4,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "b15dd5da37a6bccd518bc5b2fe85766e63d8ab351c88a61ab768507d1029baabc911dd65f2bfa847000b65101985606e9ce6f5ec41a44574a45a2aa4acf4de32850d53f47103f98135293f0070f4de48b8955db59fcf672c26ecfadf2c8511afbcf8546f0e964af4"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 37,
+          "comment": "opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "2ce4eac86f99e2d23f99a5c6669a3a2a",
+            "epoch": 3,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "b15dd5da37a6bccd518bc5b2fe85766e63d8ab351c88a61ab768507d1029baabc911dd65f2bfa847000b65101985606e9ce6f5ec41a44574a45a2aa4acf4de32850d53f47103f98135293f0070f4de48b8955db59fcf672c26ecfadf2c8511afbcf8546f0e964af4"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 38,
+          "comment": "the last byte flipped",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 3,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "b15dd5da37a6bccd518bc5b2fe85766e63d8ab351c88a61ab768507d1029baabc911dd65f2bfa847000b65101985606e9ce6f5ec41a44574a45a2aa4acf4de32850d53f47103f98135293f0070f4de48b8955db59fcf672c26ecfadf2c8511afbcf8546f0e964af5"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 39,
+          "comment": "a pack-key wrap offered as a DEK wrap",
+          "flags": [
+            "WrongLabel"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 3,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "05ad519449cf3e100f033ae8d75338963cc64569c614fce0212f927a04ccb985b8ae7d288d585e85f8a3d298a3afc699db152d4ccfb1399a5228f9afe03262811fd5c29739a4836b1153fa0913343a0ee2b5291bdf3c5beec323eebda887d9918eb20fbd0a5cfb66"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 40,
+          "comment": "a wrapped DEK of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "kek": "c7b6c9794636a4e7b58f6cbcc20aecd764135f3058cdb3f4c83e06763eaa2e65",
+            "vaultId": "8398b82fa58cbaec8b560e35f08c4e3b",
+            "epoch": 3,
+            "objectId": "5d8c7e838bbcaf9ba61bd12d2218bef6",
+            "dekId": "ddfc5ff2418859068fba907ecc2de734",
+            "dekSalt": "01f58b381655e7ecd7698907a4e771b2525121931bbc6ec6afac60ecedf84b8e",
+            "wrap": "542702665d648c4eb07f8196c28f07efec9e008957810e9f1bbcfa445cea821f3d2b8355176fd6e931c02f8faa32cbb4d1ae574debd3927b66ac740d19ad42e6659eecb38947332b35829191e9b30355cab096c4c3099abee33ef047d8f5f695c8f702bf4a8fb22d"
+          },
+          "expect": "ZeroValue"
+        }
+      ]
+    },
+    {
+      "type": "PackKeyWrap",
+      "tests": [
+        {
+          "tcId": 41,
+          "comment": "a pack-key wrap",
+          "flags": [
+            "KeyWrap"
+          ],
+          "inputs": {
+            "kek": "46f32750ca6882d94986d7f294c0b795d95f68e34df776cd47a44b4703593a61",
+            "vaultId": "e4db3d8d53b97e75f74ec08eb88d6a1e",
+            "epoch": 5,
+            "packId": "c126f3657495856316cb4e162a1249eb",
+            "wrap": "e922452b6fb35e0418e83ec001164b18ce81e157b8d6d89caf9e5e7afd73d84b5691145d8dc32b9888f820263a37d4527fe24b66dfa462c675d676f7c1caa1249c4647a451a09a3b0b2e19d05bc92df28b7f9ec63660cec5e6c545eac9635e8a20c99eee32e78b1c"
+          },
+          "expect": "Ok",
+          "key": "183368c746d7c44821138ef6dc47da8afb399cf9dafcc6cf64b5a68512bf8713"
+        },
+        {
+          "tcId": 42,
+          "comment": "opened for another pack",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "46f32750ca6882d94986d7f294c0b795d95f68e34df776cd47a44b4703593a61",
+            "vaultId": "e4db3d8d53b97e75f74ec08eb88d6a1e",
+            "epoch": 5,
+            "packId": "6d7ce2556a5fe5d8929d4045aadbd3dd",
+            "wrap": "e922452b6fb35e0418e83ec001164b18ce81e157b8d6d89caf9e5e7afd73d84b5691145d8dc32b9888f820263a37d4527fe24b66dfa462c675d676f7c1caa1249c4647a451a09a3b0b2e19d05bc92df28b7f9ec63660cec5e6c545eac9635e8a20c99eee32e78b1c"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 43,
+          "comment": "opened for another epoch",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "46f32750ca6882d94986d7f294c0b795d95f68e34df776cd47a44b4703593a61",
+            "vaultId": "e4db3d8d53b97e75f74ec08eb88d6a1e",
+            "epoch": 6,
+            "packId": "c126f3657495856316cb4e162a1249eb",
+            "wrap": "e922452b6fb35e0418e83ec001164b18ce81e157b8d6d89caf9e5e7afd73d84b5691145d8dc32b9888f820263a37d4527fe24b66dfa462c675d676f7c1caa1249c4647a451a09a3b0b2e19d05bc92df28b7f9ec63660cec5e6c545eac9635e8a20c99eee32e78b1c"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 44,
+          "comment": "opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "kek": "46f32750ca6882d94986d7f294c0b795d95f68e34df776cd47a44b4703593a61",
+            "vaultId": "31a8ecf300f0383d70c7eba376a2e9f0",
+            "epoch": 5,
+            "packId": "c126f3657495856316cb4e162a1249eb",
+            "wrap": "e922452b6fb35e0418e83ec001164b18ce81e157b8d6d89caf9e5e7afd73d84b5691145d8dc32b9888f820263a37d4527fe24b66dfa462c675d676f7c1caa1249c4647a451a09a3b0b2e19d05bc92df28b7f9ec63660cec5e6c545eac9635e8a20c99eee32e78b1c"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 45,
+          "comment": "a DEK wrap offered as a pack-key wrap",
+          "flags": [
+            "WrongLabel"
+          ],
+          "inputs": {
+            "kek": "46f32750ca6882d94986d7f294c0b795d95f68e34df776cd47a44b4703593a61",
+            "vaultId": "e4db3d8d53b97e75f74ec08eb88d6a1e",
+            "epoch": 5,
+            "packId": "c126f3657495856316cb4e162a1249eb",
+            "wrap": "18d0dfb8dac36eda2758341a207d0856691a934b38272dc1b3f608cc0c029510ee048949824285bcdc3bf0f0af7ae4cdca07f05ad3ea99add476de60f150044edceddf5dffc2e4ead159131f7f19c3ba3251f7d117b0868aa0bf5062131129dca5bb80c2817008dd"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 46,
+          "comment": "a wrapped pack key of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "kek": "46f32750ca6882d94986d7f294c0b795d95f68e34df776cd47a44b4703593a61",
+            "vaultId": "e4db3d8d53b97e75f74ec08eb88d6a1e",
+            "epoch": 5,
+            "packId": "c126f3657495856316cb4e162a1249eb",
+            "wrap": "8397e6c9b33ec07ad0909570d8dae4c16300330b9811ea87d9a29b7e8f4ea0154cea051d6241e8de8b484a3539e9128a1619617520f33877cca7bc71e61a95ec9af3bc26d819400d8b7713b05cce1e4875e94badb88274a472147e6c809d01de0e3c7cc8a7df838a"
+          },
+          "expect": "ZeroValue"
+        }
+      ]
+    }
+  ],
+  "numberOfTests": 46
+}
