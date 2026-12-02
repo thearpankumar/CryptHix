@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use common::scratch;
 use crypthix_store::{
     Candidate, GcError, GcPolicy, Retention, RootSource, VaultDir, WriterLock, plan_mark,
-    retained_roots, sweep,
+    plan_mark_dropping_list, retained_roots, sweep,
 };
 use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::{Backend, BackendError, ByteRange, Capabilities, DeleteOutcome};
@@ -166,7 +166,7 @@ fn retention_keeps_the_newest_week_and_sixteen_and_never_past_thirty_days() {
 
 #[test]
 fn a_mark_lists_what_no_retained_root_references_and_takes_referenced_ones_off() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let backend = store(&[1, 2, 3, 4, 5, 6], &[1, 2, 3]);
     let source = Roots::default()
         .root(1, NOW - 40 * DAY, &[4])
@@ -180,7 +180,16 @@ fn a_mark_lists_what_no_retained_root_references_and_takes_referenced_ones_off()
                 mark(9, 2, 0),
             ],
         );
-    let plan = plan_mark(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3)).expect("plans");
+    let plan = plan_mark(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    )
+    .expect("plans");
     assert_eq!(
         plan.list,
         vec![mark(4, 4, NOW), mark(5, 2, NOW - 2 * DAY), mark(6, 4, NOW)],
@@ -196,7 +205,7 @@ fn a_mark_lists_what_no_retained_root_references_and_takes_referenced_ones_off()
 
 #[test]
 fn a_mark_never_lists_more_than_the_limit_and_defers_the_rest() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let backend = store(&[1, 2, 3, 4, 5], &[1]);
     let source = Roots::default()
         .root(1, NOW, &[])
@@ -205,14 +214,10 @@ fn a_mark_never_lists_more_than_the_limit_and_defers_the_rest() {
         max_candidates: 3,
         ..GcPolicy::DEFAULT
     };
-    let plan = plan_mark(&backend, &source, &lock, policy, NOW, seq(1)).expect("plans");
+    let plan = plan_mark(&backend, &source, &vault, &lock, policy, NOW, seq(1)).expect("plans");
     assert_eq!(
         plan.list,
         vec![mark(1, 2, NOW), mark(2, 2, NOW), mark(5, 1, 7)]
-            .into_iter()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
     );
     assert_eq!(plan.list.len(), 3);
     assert_eq!((plan.newly_marked, plan.deferred), (2, 2));
@@ -222,20 +227,28 @@ fn a_mark_never_lists_more_than_the_limit_and_defers_the_rest() {
         max_candidates: 0,
         ..GcPolicy::DEFAULT
     };
-    let none = plan_mark(&backend, &source, &lock, zero, NOW, seq(1)).expect("plans");
+    let none = plan_mark(&backend, &source, &vault, &lock, zero, NOW, seq(1)).expect("plans");
     assert_eq!(none.list, Vec::<Candidate>::new());
     assert_eq!(none.deferred, 5, "nothing fits, so everything waits");
 }
 
 #[test]
 fn a_mark_that_cannot_walk_a_retained_root_marks_nothing() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let backend = store(&[1, 2], &[1, 2]);
     let source = Roots::default()
         .root(1, NOW, &[1])
         .root(2, NOW, &[1])
         .broken(1);
-    let plan = plan_mark(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(2));
+    let plan = plan_mark(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(2),
+    );
     assert!(matches!(plan, Err(GcError::Source(_))), "{plan:?}");
 }
 
@@ -258,9 +271,18 @@ fn due_fixture() -> (Roots, MemoryBackend) {
 
 #[test]
 fn a_sweep_deletes_what_is_due_and_unreferenced_and_keeps_what_a_root_still_needs() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let (source, backend) = due_fixture();
-    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3)).expect("sweeps");
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    )
+    .expect("sweeps");
     assert_eq!(out.deleted, vec![id(2), id(3)]);
     assert_eq!(
         out.referenced,
@@ -273,12 +295,21 @@ fn a_sweep_deletes_what_is_due_and_unreferenced_and_keeps_what_a_root_still_need
 
 #[test]
 fn nothing_is_deleted_before_the_grace_has_passed() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let backend = store(&[1, 2], &[1]);
     let source = Roots::default()
         .root(1, NOW, &[1])
         .list(1, vec![mark(2, 1, NOW - DAY + 1)]);
-    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(1)).expect("sweeps");
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(1),
+    )
+    .expect("sweeps");
     assert_eq!((out.deleted.len(), out.not_due), (0, 1));
     assert_eq!(out.remaining, vec![mark(2, 1, NOW - DAY + 1)]);
     assert_eq!(shards_of(&backend), ids(&[1, 2]));
@@ -286,17 +317,34 @@ fn nothing_is_deleted_before_the_grace_has_passed() {
         source.walked().is_empty(),
         "no walk is made when nothing is due"
     );
-    let due = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW + 1, seq(1)).expect("sweeps");
+    let due = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW + 1,
+        seq(1),
+    )
+    .expect("sweeps");
     assert_eq!(due.deleted, vec![id(2)], "exactly at the grace it is due");
 }
 
 #[test]
 fn any_failed_walk_means_nothing_is_deleted() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     for broken in [1u64, 2, 3] {
         let (source, backend) = due_fixture();
         let source = source.broken(broken);
-        let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3));
+        let out = sweep(
+            &backend,
+            &source,
+            &vault,
+            &lock,
+            GcPolicy::DEFAULT,
+            NOW,
+            seq(3),
+        );
         assert!(
             matches!(out, Err(GcError::Source(_))),
             "root {broken}: {out:?}"
@@ -307,7 +355,7 @@ fn any_failed_walk_means_nothing_is_deleted() {
 
 #[test]
 fn every_root_since_the_mark_is_walked_even_when_retention_would_drop_it() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let backend = store(&[1, 2], &[1, 2, 3]);
     // Retention keeps only the newest (every root is old), but root 2 was committed after the
     // mark (at seq 1) and references the candidate.
@@ -316,7 +364,16 @@ fn every_root_since_the_mark_is_walked_even_when_retention_would_drop_it() {
         .root(2, NOW - 59 * DAY, &[1, 2])
         .root(3, NOW - 58 * DAY, &[1])
         .list(3, vec![mark(2, 1, NOW - 50 * DAY)]);
-    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3)).expect("sweeps");
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    )
+    .expect("sweeps");
     assert_eq!(out.deleted, Vec::<ShardId>::new());
     assert_eq!(out.referenced, vec![id(2)]);
     assert_eq!(
@@ -335,12 +392,20 @@ fn every_root_since_the_mark_is_walked_even_when_retention_would_drop_it() {
 
 #[test]
 fn a_sweep_on_a_stale_root_does_nothing() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let (source, backend) = due_fixture();
     let _ = backend
         .put(&StoreKey::Root(seq(4)), b"newer", PutMode::IfAbsent)
         .expect("puts");
-    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3));
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    );
     assert_eq!(out, Err(GcError::Stale));
     assert_eq!(shards_of(&backend), ids(&[1, 2, 3, 4]));
 }
@@ -382,7 +447,7 @@ impl Backend for Refusing<'_> {
 
 #[test]
 fn a_retention_lock_is_not_an_error_and_a_missing_shard_is_counted() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let backend = store(&[1, 2, 3], &[1]);
     let source = Roots::default().root(1, NOW, &[1]).list(
         1,
@@ -397,7 +462,16 @@ fn a_retention_lock_is_not_an_error_and_a_missing_shard_is_counted() {
         locked: id(2),
         fail: None,
     };
-    let out = sweep(&refusing, &source, &lock, GcPolicy::DEFAULT, NOW, seq(1)).expect("sweeps");
+    let out = sweep(
+        &refusing,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(1),
+    )
+    .expect("sweeps");
     assert_eq!(
         (out.deleted.clone(), out.locked, out.missing),
         (vec![id(3)], 1, 1)
@@ -411,7 +485,7 @@ fn a_retention_lock_is_not_an_error_and_a_missing_shard_is_counted() {
 
 #[test]
 fn a_failed_delete_stops_the_sweep_with_the_error() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let backend = store(&[1, 2, 3], &[1]);
     let source = Roots::default().root(1, NOW, &[1]).list(
         1,
@@ -422,7 +496,15 @@ fn a_failed_delete_stops_the_sweep_with_the_error() {
         locked: id(200),
         fail: Some(id(3)),
     };
-    let out = sweep(&failing, &source, &lock, GcPolicy::DEFAULT, NOW, seq(1));
+    let out = sweep(
+        &failing,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(1),
+    );
     assert_eq!(out, Err(GcError::Backend(BackendError::Unavailable)));
 }
 
@@ -450,13 +532,152 @@ impl RootSource for Racing<'_> {
 
 #[test]
 fn a_root_that_appears_while_the_walks_run_stops_the_sweep_before_a_delete() {
-    let (_vault, lock) = lock();
+    let (vault, lock) = lock();
     let (inner, backend) = due_fixture();
     let racing = Racing {
         inner,
         backend: &backend,
     };
-    let out = sweep(&backend, &racing, &lock, GcPolicy::DEFAULT, NOW, seq(3));
+    let out = sweep(
+        &backend,
+        &racing,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    );
     assert_eq!(out, Err(GcError::Stale));
     assert_eq!(shards_of(&backend), ids(&[1, 2, 3, 4]));
+}
+
+#[test]
+fn an_old_list_over_the_limit_keeps_the_oldest_marks_and_counts_the_rest_as_deferred() {
+    let (vault, lock) = lock();
+    let backend = store(&[1, 2, 3, 4, 5], &[1]);
+    // Five listed, the limit is three: the marks of the lowest sequences stay (closest to their
+    // grace), whatever the shard IDs are, and the two newest wait.
+    let list = vec![
+        mark(1, 9, 90),
+        mark(2, 3, 30),
+        mark(3, 7, 70),
+        mark(4, 2, 20),
+        mark(5, 5, 50),
+    ];
+    let source = Roots::default().root(1, NOW, &[]).list(1, list);
+    let policy = GcPolicy {
+        max_candidates: 3,
+        ..GcPolicy::DEFAULT
+    };
+    let plan = plan_mark(&backend, &source, &vault, &lock, policy, NOW, seq(1)).expect("plans");
+    assert_eq!(
+        plan.list,
+        vec![mark(2, 3, 30), mark(4, 2, 20), mark(5, 5, 50)]
+    );
+    assert_eq!((plan.deferred, plan.newly_marked, plan.unmarked), (2, 0, 0));
+}
+
+#[test]
+fn a_lock_of_another_vault_is_refused_by_the_mark_and_the_sweep() {
+    let (vault, _lock) = lock();
+    let (_other_vault, other_lock) = lock();
+    assert!(!other_lock.guards(&vault));
+    let (source, backend) = due_fixture();
+    let policy = GcPolicy::DEFAULT;
+    assert_eq!(
+        plan_mark(&backend, &source, &vault, &other_lock, policy, NOW, seq(3)).err(),
+        Some(GcError::WrongLock)
+    );
+    assert_eq!(
+        sweep(&backend, &source, &vault, &other_lock, policy, NOW, seq(3)).err(),
+        Some(GcError::WrongLock)
+    );
+    assert_eq!(
+        shards_of(&backend),
+        ids(&[1, 2, 3, 4]),
+        "nothing was deleted"
+    );
+    assert!(source.walked().is_empty(), "and nothing was walked");
+    assert!(vault.writer_backend(&other_lock).is_err());
+}
+
+#[test]
+fn a_signed_sequence_or_date_cannot_take_a_root_out_of_the_sweep_walk() {
+    // A signer who writes a high `marked_at_seq` on the candidate and a date from long ago on
+    // root 3 would leave root 3 neither marked-since nor retained: every root from the oldest
+    // retained one to the newest is walked whatever either says.
+    let (vault, lock) = lock();
+    let backend = store(&[1, 9], &[1, 2, 3, 4, 5]);
+    let source = Roots::default()
+        .root(1, NOW - DAY, &[1])
+        .root(2, NOW - DAY, &[1])
+        .root(3, NOW - 100 * DAY, &[1, 9])
+        .root(4, NOW - DAY, &[1])
+        .root(5, NOW, &[1])
+        .list(5, vec![mark(9, 5, NOW - 2 * DAY)]);
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(5),
+    )
+    .expect("sweeps");
+    assert_eq!(out.deleted, Vec::<ShardId>::new());
+    assert_eq!(out.referenced, vec![id(9)], "root 3 references it");
+    assert!(source.walked().contains(&3));
+    assert_eq!(shards_of(&backend), ids(&[1, 9]));
+}
+
+#[test]
+fn a_clock_that_went_back_deletes_nothing_early() {
+    // `now` is older than the newest root: roots count as new and grace has not passed.
+    let (vault, lock) = lock();
+    let (source, backend) = due_fixture();
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW - 10 * DAY,
+        seq(3),
+    )
+    .expect("sweeps");
+    assert_eq!((out.deleted.len(), out.not_due), (0, 3));
+    assert_eq!(shards_of(&backend), ids(&[1, 2, 3, 4]));
+}
+
+#[test]
+fn a_root_that_lists_more_than_a_reader_accepts_recovers_by_a_plan_that_drops_the_list() {
+    struct TooLong(Roots);
+    impl RootSource for TooLong {
+        fn issued_at(&self, s: RootSeq) -> Result<u64, GcError> {
+            self.0.issued_at(s)
+        }
+        fn referenced(&self, s: RootSeq) -> Result<BTreeSet<ShardId>, GcError> {
+            self.0.referenced(s)
+        }
+        fn candidates(&self, _: RootSeq) -> Result<Vec<Candidate>, GcError> {
+            Err(GcError::Source("the list is over the limit".into()))
+        }
+    }
+    let (vault, lock) = lock();
+    let backend = store(&[1, 2, 3], &[1]);
+    let source = TooLong(Roots::default().root(1, NOW, &[1]));
+    let policy = GcPolicy::DEFAULT;
+    assert!(plan_mark(&backend, &source, &vault, &lock, policy, NOW, seq(1)).is_err());
+    let plan = plan_mark_dropping_list(&backend, &source, &vault, &lock, policy, NOW, seq(1))
+        .expect("plans");
+    assert_eq!(plan.list, vec![mark(2, 2, NOW), mark(3, 2, NOW)]);
+    assert_eq!((plan.unmarked, plan.deferred), (0, 0));
+    let tight = GcPolicy {
+        max_candidates: 1,
+        ..policy
+    };
+    let plan = plan_mark_dropping_list(&backend, &source, &vault, &lock, tight, NOW, seq(1))
+        .expect("plans");
+    assert_eq!((plan.list.len(), plan.deferred), (1, 1), "within the limit");
 }

@@ -21,20 +21,24 @@ fn key(n: u8) -> MacKey {
 }
 
 fn state(seq: u64, hash: u8) -> DeviceState {
-    DeviceState {
-        last_root_seq: RootSeq::try_new(seq).expect("non-zero"),
-        last_root_hash: Hash32::try_from_bytes([hash; 32]).expect("non-zero"),
-        max_min_format_version: 0,
-        last_config_seq: ConfigSeq::try_new(1).expect("non-zero"),
-        last_device_set_seq: DeviceSetSeq::try_new(3).expect("non-zero"),
-        features_seen: Features::EMPTY,
-        slot_params: vec![SlotParams {
+    DeviceState::new(
+        (
+            RootSeq::try_new(seq).expect("non-zero"),
+            Hash32::try_from_bytes([hash; 32]).expect("non-zero"),
+        ),
+        0,
+        (
+            ConfigSeq::try_new(1).expect("non-zero"),
+            DeviceSetSeq::try_new(3).expect("non-zero"),
+        ),
+        Features::EMPTY,
+        vec![SlotParams {
             slot_id: SlotId::try_from_bytes([7; 16]).expect("non-zero"),
             m_cost: 262_144,
             t_cost: 3,
             p: 4,
         }],
-    }
+    )
 }
 
 #[test]
@@ -234,4 +238,49 @@ fn a_completed_update_is_durable() {
         read_state(&after, &key(1), true),
         Ok(StateRead::Known(s)) if s == state(6, 10)
     ));
+}
+
+#[test]
+fn a_state_file_that_is_damaged_or_replaced_is_a_lost_state_whatever_the_damage() {
+    // FS-81: whoever truncates or swaps the file must not hide the loss behind Magic or
+    // Truncated, which would not offer the explicit re-trust.
+    let good = state(5, 9).to_file(&key(1)).expect("encodes");
+    let truncated_body = good[..good.len() - 1].to_vec();
+    let damaged: [&[u8]; 5] = [
+        b"",
+        b"\x89CH",
+        &good[..19],
+        b"not a state file at all, nope",
+        &truncated_body,
+    ];
+    for bytes in damaged {
+        for enrolled in [false, true] {
+            let fs = fs_with_enrolment();
+            fs.plant("device/state.chx", bytes);
+            assert!(
+                matches!(
+                    read_state(&fs, &key(1), enrolled),
+                    Err(StateError::Format(FormatError::StateLost))
+                ),
+                "{} bytes, enrolled {enrolled}",
+                bytes.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_errors_of_the_state_say_what_failed_and_chain_their_cause() {
+    use std::error::Error;
+    let error = StateError::Format(FormatError::StateLost);
+    assert!(error.source().is_some());
+    assert!(error.to_string().contains("device state"));
+    let io = StateError::Io(std::io::Error::other("secret/path/state.chx"));
+    assert!(io.source().is_some());
+    assert!(!io.to_string().contains("secret"), "no path in the text");
+    let held = crypthix_store::LockError::Held;
+    assert!(held.source().is_none());
+    let io = crypthix_store::LockError::Io(std::io::Error::other("secret/path"));
+    assert!(io.source().is_some());
+    assert!(!io.to_string().contains("secret"));
 }

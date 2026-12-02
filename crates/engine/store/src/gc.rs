@@ -15,7 +15,7 @@ use crypthix_types::backend::{Backend, BackendError, DeleteOutcome, ListEntry};
 use crypthix_types::id::{RootSeq, ShardId};
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 
-use crate::vault_dir::WriterLock;
+use crate::vault_dir::{VaultDir, WriterLock};
 
 /// One marked shard: `[shard_id, marked_at_seq, marked_at_time]` of the candidate tree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,6 +66,8 @@ pub enum GcError {
     /// The roots of the store are not what the caller planned on: a newer root appeared, or a
     /// root name is not canonical.
     Stale,
+    /// The writer lock is not the lock of the vault being collected.
+    WrongLock,
 }
 
 impl fmt::Display for GcError {
@@ -74,6 +76,7 @@ impl fmt::Display for GcError {
             GcError::Source(what) => write!(f, "a root could not be walked: {what}"),
             GcError::Backend(error) => write!(f, "backend: {error}"),
             GcError::Stale => f.write_str("the roots of the store changed"),
+            GcError::WrongLock => f.write_str("the writer lock is not this vault's"),
         }
     }
 }
@@ -212,6 +215,7 @@ fn newest_is(backend: &dyn Backend, current: RootSeq) -> Result<Vec<RootSeq>, Gc
 }
 
 /// What a marking commit should write.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MarkPlan {
     /// The whole candidate list of the new root, sorted by shard ID.
@@ -235,17 +239,80 @@ pub struct MarkPlan {
 pub fn plan_mark(
     backend: &dyn Backend,
     source: &dyn RootSource,
-    _lock: &WriterLock,
+    vault: &VaultDir,
+    lock: &WriterLock,
     policy: GcPolicy,
     now: u64,
     current: RootSeq,
 ) -> Result<MarkPlan, GcError> {
+    plan(
+        backend,
+        source,
+        (vault, lock),
+        policy,
+        now,
+        current,
+        ExistingList::Read,
+    )
+}
+
+/// Plans the marking commit for a vault whose root lists more candidates than a reader accepts
+/// (`Limit`, so [`plan_mark`] cannot read the list and every commit that carries it fails): the
+/// list is dropped, and every unreferenced shard is marked again from `now`, within the limit.
+/// A commit that drops a list never reads it, so this is the recovery (FS-91). The shards of
+/// the dropped list stay stored, so dropping only keeps data longer; a later mark lists them
+/// again and their grace starts over.
+///
+/// # Errors
+///
+/// [`GcError`]; when a retained root cannot be walked nothing is marked.
+pub fn plan_mark_dropping_list(
+    backend: &dyn Backend,
+    source: &dyn RootSource,
+    vault: &VaultDir,
+    lock: &WriterLock,
+    policy: GcPolicy,
+    now: u64,
+    current: RootSeq,
+) -> Result<MarkPlan, GcError> {
+    plan(
+        backend,
+        source,
+        (vault, lock),
+        policy,
+        now,
+        current,
+        ExistingList::Drop,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistingList {
+    Read,
+    Drop,
+}
+
+fn plan(
+    backend: &dyn Backend,
+    source: &dyn RootSource,
+    (vault, lock): (&VaultDir, &WriterLock),
+    policy: GcPolicy,
+    now: u64,
+    current: RootSeq,
+    existing_list: ExistingList,
+) -> Result<MarkPlan, GcError> {
+    if !lock.guards(vault) {
+        return Err(GcError::WrongLock);
+    }
     let roots = newest_is(backend, current)?;
     let mut referenced = BTreeSet::new();
     for seq in retained(source, &roots, now, policy.retention)? {
         referenced.extend(source.referenced(seq)?);
     }
-    let existing = source.candidates(current)?;
+    let existing = match existing_list {
+        ExistingList::Read => source.candidates(current)?,
+        ExistingList::Drop => Vec::new(),
+    };
     let stored = list_shards(backend)?;
     let unmarked = existing
         .iter()
@@ -256,7 +323,9 @@ pub fn plan_mark(
         .filter(|c| !referenced.contains(&c.shard_id) && stored.contains(&c.shard_id))
         .copied()
         .collect();
-    kept.sort_by_key(|c| c.shard_id);
+    // When the old list is already over the limit the oldest marks stay, since they are the
+    // ones closest to their grace; the others wait for a later mark.
+    kept.sort_by_key(|c| (c.marked_at_seq, c.shard_id));
     let mut deferred = kept.len().saturating_sub(policy.max_candidates);
     kept.truncate(policy.max_candidates);
     let listed: BTreeSet<ShardId> = existing.iter().map(|c| c.shard_id).collect();
@@ -288,6 +357,7 @@ pub fn plan_mark(
 }
 
 /// What a sweep did.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SweepOutcome {
     /// Shards deleted.
@@ -313,6 +383,13 @@ pub struct SweepOutcome {
 /// candidate that a walk finds referenced is not deleted and leaves the list. A refusal because
 /// of a retention lock is not an error (FS-91).
 ///
+/// The clock: `now` is the caller's own clock and is never raised to a root's signed
+/// `issued_at`, which would let a signer with a date in the future make grace pass. A clock
+/// that went back is safe (a root dated after `now` counts as new, and grace has not passed). A
+/// clock that jumps forward retires roots early and makes grace pass early (T-77); the format
+/// has no other proof of time (AS-8), so that is an accepted limit, and the walk of every root
+/// since the oldest retained one is what keeps a deletion safe whatever the clock says.
+///
 /// # Errors
 ///
 /// [`GcError`]; [`GcError::Stale`] if `current` is not the newest root, before or after the
@@ -320,11 +397,15 @@ pub struct SweepOutcome {
 pub fn sweep(
     backend: &dyn Backend,
     source: &dyn RootSource,
-    _lock: &WriterLock,
+    vault: &VaultDir,
+    lock: &WriterLock,
     policy: GcPolicy,
     now: u64,
     current: RootSeq,
 ) -> Result<SweepOutcome, GcError> {
+    if !lock.guards(vault) {
+        return Err(GcError::WrongLock);
+    }
     let roots = newest_is(backend, current)?;
     let all = source.candidates(current)?;
     let (due, waiting): (Vec<Candidate>, Vec<Candidate>) = all.iter().partition(|c| {
@@ -340,10 +421,15 @@ pub fn sweep(
     let Some(oldest_mark) = due.iter().map(|c| c.marked_at_seq).min() else {
         return Ok(out);
     };
-    let mut to_walk: BTreeSet<RootSeq> = retained(source, &roots, now, policy.retention)?
-        .into_iter()
-        .collect();
-    to_walk.extend(roots.iter().filter(|seq| seq.get() >= oldest_mark));
+    // Every root from the oldest one that is retained or marked since: the signed
+    // `marked_at_seq` and `issued_at` only ever add roots to this walk, so a signer who lies in
+    // either cannot take a root out of it.
+    let retained_now = retained(source, &roots, now, policy.retention)?;
+    let from = retained_now
+        .first()
+        .map_or(oldest_mark, |oldest| oldest.get().min(oldest_mark));
+    let mut to_walk: BTreeSet<RootSeq> = retained_now.into_iter().collect();
+    to_walk.extend(roots.iter().filter(|seq| seq.get() >= from));
     to_walk.insert(current);
     let mut referenced = BTreeSet::new();
     for seq in to_walk {

@@ -1,5 +1,7 @@
 //! The device state: what one device remembers of the newest root it accepted (FS-81, FS-82).
 
+use std::error::Error;
+use std::fmt;
 use std::io;
 use std::path::Path;
 
@@ -33,7 +35,9 @@ pub struct SlotParams {
     pub p: u32,
 }
 
-/// The content of `device/state.chx`.
+/// The content of `device/state.chx`. Later phases add fields (`last_log`, `tpm_nv_index`,
+/// `max_head_age`, format spec 14.2), so a caller makes one with [`DeviceState::new`].
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DeviceState {
     /// `root_seq` of the newest root this device accepted.
@@ -74,6 +78,24 @@ pub enum StateError {
     Io(io::Error),
 }
 
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StateError::Format(error) => write!(f, "device state: {error}"),
+            StateError::Io(_) => f.write_str("the device state could not be read or written"),
+        }
+    }
+}
+
+impl Error for StateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            StateError::Format(error) => Some(error),
+            StateError::Io(error) => Some(error),
+        }
+    }
+}
+
 /// `K_state = KDF(RK, -, kdf/device-state, vault_id ‖ device_id)` (FS-38).
 ///
 /// # Errors
@@ -109,6 +131,26 @@ fn pair(item: Decoder<'_>) -> Result<(Decoder<'_>, Decoder<'_>), FormatError> {
 }
 
 impl DeviceState {
+    /// A state with the phase 1 fields of format spec 14.2.
+    #[must_use]
+    pub fn new(
+        last_root: (RootSeq, Hash32),
+        max_min_format_version: u16,
+        last_seen: (ConfigSeq, DeviceSetSeq),
+        features_seen: Features,
+        slot_params: Vec<SlotParams>,
+    ) -> Self {
+        Self {
+            last_root_seq: last_root.0,
+            last_root_hash: last_root.1,
+            max_min_format_version,
+            last_config_seq: last_seen.0,
+            last_device_set_seq: last_seen.1,
+            features_seen,
+            slot_params,
+        }
+    }
+
     fn map_bytes(&self) -> Result<Vec<u8>, FormatError> {
         if self.slot_params.len() > MAX_SLOT_PARAMS {
             return Err(FormatError::Limit);
@@ -301,7 +343,11 @@ const STATE_PATH: &str = "device/state.chx";
 const DEVICE_KEY_PATH: &str = "device/device-key.chx";
 
 /// Reads `device/state.chx`. A missing state of an enrolled device (`enrolled`) is `StateLost`,
-/// never zeros (go-tuf CVE-2022-29173), and so is one whose MAC does not match.
+/// never zeros (go-tuf CVE-2022-29173), and so is one that is there and cannot be used: a wrong
+/// MAC, and also a truncated or replaced file (`Magic`, `Truncated`, a bad body). Whoever can
+/// damage the file must not be able to hide the loss behind another error, so the one answer
+/// is the one that offers the explicit re-trust (FS-81). [`DeviceState::from_file`] itself still
+/// tells the causes apart.
 ///
 /// # Errors
 ///
@@ -320,7 +366,7 @@ pub fn read_state(fs: &dyn Fs, key: &MacKey, enrolled: bool) -> Result<StateRead
     };
     DeviceState::from_file(&bytes, key)
         .map(StateRead::Known)
-        .map_err(StateError::Format)
+        .map_err(|_| StateError::Format(FormatError::StateLost))
 }
 
 /// Whether the device holds its device key file, which is what enrolment leaves.

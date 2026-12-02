@@ -28,6 +28,10 @@ pub(crate) fn shard(first: u8, rest: u8) -> StoreKey {
     StoreKey::Shard(ShardId::try_from_bytes(bytes).expect("non-zero"))
 }
 
+pub(crate) fn slot(n: u8) -> StoreKey {
+    StoreKey::Slot(crypthix_types::id::SlotId::try_from_bytes([n; 16]).expect("non-zero"))
+}
+
 pub(crate) fn root(seq: u64) -> StoreKey {
     StoreKey::Root(RootSeq::try_new(seq).expect("non-zero"))
 }
@@ -201,6 +205,72 @@ pub(crate) mod counting_fs {
         }
         fn list_dir(&self, dir: &Path, visit: &mut dyn FnMut(FsEntry) -> bool) -> io::Result<()> {
             self.lists.fetch_add(1, Ordering::Relaxed);
+            self.inner.list_dir(dir, visit)
+        }
+    }
+}
+
+/// A file system whose fsync of a folder fails with `EIO` while `fail_sync` is set and whose path
+/// ends with `suffix`: the fsyncgate case, a name that landed with nobody knowing it is durable.
+pub(crate) mod failing_sync_fs {
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crypthix_store::{Fs, FsEntry, FsMeta};
+
+    #[derive(Debug)]
+    pub(crate) struct FailingSyncFs<F: Fs> {
+        pub(crate) inner: F,
+        pub(crate) suffix: &'static str,
+        pub(crate) fail_sync: AtomicBool,
+    }
+
+    impl<F: Fs> FailingSyncFs<F> {
+        pub(crate) fn new(inner: F, suffix: &'static str) -> Self {
+            Self {
+                inner,
+                suffix,
+                fail_sync: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl<F: Fs> Fs for FailingSyncFs<F> {
+        fn mkdir(&self, dir: &Path) -> io::Result<bool> {
+            self.inner.mkdir(dir)
+        }
+        fn create_synced(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            self.inner.create_synced(path, bytes)
+        }
+        fn link_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.link_new(from, to)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            if self.fail_sync.load(Ordering::Relaxed) && dir.ends_with(self.suffix) {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            self.inner.sync_dir(dir)
+        }
+        fn remove(&self, path: &Path) -> io::Result<bool> {
+            self.inner.remove(path)
+        }
+        fn read_at(
+            &self,
+            path: &Path,
+            start: u64,
+            len: u64,
+            uncached: bool,
+        ) -> io::Result<Vec<u8>> {
+            self.inner.read_at(path, start, len, uncached)
+        }
+        fn stat(&self, path: &Path) -> io::Result<Option<FsMeta>> {
+            self.inner.stat(path)
+        }
+        fn list_dir(&self, dir: &Path, visit: &mut dyn FnMut(FsEntry) -> bool) -> io::Result<()> {
             self.inner.list_dir(dir, visit)
         }
     }

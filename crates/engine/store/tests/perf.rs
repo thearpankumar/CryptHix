@@ -403,7 +403,8 @@ fn mark_and_sweep(packs: u64) -> (Duration, Duration, u64, u64) {
     };
     let mut plan = None;
     let (mark_time, mark_kib) = measure(&mut || {
-        plan = Some(plan_mark(&backend, &source, &lock, policy, 1_000_000, seq).expect("plans"));
+        plan =
+            Some(plan_mark(&backend, &source, &dir, &lock, policy, 1_000_000, seq).expect("plans"));
     });
     let plan = plan.expect("planned");
     assert_eq!(
@@ -422,7 +423,8 @@ fn mark_and_sweep(packs: u64) -> (Duration, Duration, u64, u64) {
         .collect();
     let mut outcome = None;
     let (sweep_time, sweep_kib) = measure(&mut || {
-        outcome = Some(sweep(&backend, &source, &lock, policy, 1_000_000, seq).expect("sweeps"));
+        outcome =
+            Some(sweep(&backend, &source, &dir, &lock, policy, 1_000_000, seq).expect("sweeps"));
     });
     assert_eq!(outcome.expect("swept").deleted.len(), plan.list.len());
     (mark_time, sweep_time, mark_kib, sweep_kib)

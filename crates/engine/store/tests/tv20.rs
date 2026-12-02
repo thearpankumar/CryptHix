@@ -237,7 +237,7 @@ fn the_sweep() {
             ..GcPolicy::DEFAULT
         };
         let before: BTreeSet<StoreKey> = backend.files().keys().copied().collect();
-        let out = sweep(&backend, &source, &lock, policy, NOW, seq(newest));
+        let out = sweep(&backend, &source, &dir, &lock, policy, NOW, seq(newest));
         let shards = |list: &[ShardId]| -> Vec<u32> {
             list.iter()
                 .map(|s| u32::from_be_bytes(s.as_bytes()[..4].try_into().expect("4")))

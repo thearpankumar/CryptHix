@@ -3,7 +3,7 @@
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crypthix_types::backend::{Backend, BackendError, ByteRange, Capabilities, DeleteOutcome};
 use crypthix_types::backend::{ListEntry, ObjectMeta, PutMode, PutOutcome, ReadMode};
@@ -21,15 +21,46 @@ pub(crate) const TMP_DIR: &str = "device/tmp";
 /// temporary file is written and fsynced, linked to its name without replacing anything (the
 /// compare-and-swap for roots), and the directory is fsynced. The share slots alone are
 /// replaced, by a rename.
+///
+/// A folder fsync that fails leaves a name whose durability nobody knows, and a retry of the
+/// fsync can report success without the data being on disk (fsyncgate). The backend therefore
+/// stops for good: every later call fails with `Io(Other)` until the process opens the vault
+/// again and reads what is really there. A commit whose root put failed this way reads the root
+/// back, fails that read too, and so is never reported as committed.
 #[derive(Debug)]
 pub struct LocalBackend<F: Fs> {
     fs: F,
+    failed: AtomicBool,
 }
 
 impl<F: Fs> LocalBackend<F> {
     /// A backend over `fs`, rooted at the vault folder.
     pub fn new(fs: F) -> Self {
-        Self { fs }
+        Self {
+            fs,
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a folder fsync failed, which makes the backend refuse every call (see the type).
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn check_alive(&self) -> Result<(), BackendError> {
+        if self.has_failed() {
+            Err(BackendError::Io(io::ErrorKind::Other))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Fsyncs a folder; a failure stops the backend (never retried: fsyncgate).
+    fn sync(&self, dir: &Path) -> Result<(), BackendError> {
+        self.fs.sync_dir(dir).map_err(|error| {
+            self.failed.store(true, Ordering::Release);
+            map_error(error)
+        })
     }
 
     /// The file operations underneath.
@@ -71,8 +102,12 @@ fn map_error(error: io::Error) -> BackendError {
 }
 
 /// `EPERM` from a link is what a file system without hard links answers (link(2)).
+pub(crate) fn is_no_links(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error())
+}
+
 fn link_error(error: io::Error) -> BackendError {
-    if error.raw_os_error() == Some(1) {
+    if is_no_links(&error) {
         BackendError::Unsupported
     } else {
         map_error(error)
@@ -112,16 +147,20 @@ impl<F: Fs> LocalBackend<F> {
             // fsynced too (FS-87).
             let fanout = Self::parent(dest);
             if self.fs.mkdir(fanout).map_err(map_error)? {
-                self.fs.sync_dir(Self::parent(fanout)).map_err(map_error)?;
+                self.sync(Self::parent(fanout))?;
             }
             result = self.fs.link_new(tmp, dest);
         }
         match result {
             Ok(()) => {
-                self.fs.sync_dir(Self::parent(dest)).map_err(map_error)?;
+                self.sync(Self::parent(dest))?;
                 Ok(PutOutcome::Created)
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // The name may be an earlier put's whose folder fsync never ran (a crash
+                // between link and fsync, or a failed one that stopped another process): the
+                // answer "it exists" is given only once the folder is durable.
+                self.sync(Self::parent(dest))?;
                 Ok(PutOutcome::AlreadyExists)
             }
             Err(error) => Err(link_error(error)),
@@ -140,7 +179,7 @@ impl<F: Fs> LocalBackend<F> {
             let _ = self.fs.remove(&tmp);
             return done.map(|()| PutOutcome::Created);
         }
-        self.fs.sync_dir(Self::parent(&dest)).map_err(map_error)?;
+        self.sync(Self::parent(&dest))?;
         Ok(PutOutcome::Created)
     }
 
@@ -192,6 +231,7 @@ impl<F: Fs> Backend for LocalBackend<F> {
         range: ByteRange,
         read: ReadMode,
     ) -> Result<Vec<u8>, BackendError> {
+        self.check_alive()?;
         let uncached = read == ReadMode::Uncached;
         let bytes = self
             .fs
@@ -202,6 +242,7 @@ impl<F: Fs> Backend for LocalBackend<F> {
     }
 
     fn stat(&self, key: &StoreKey) -> Result<Option<ObjectMeta>, BackendError> {
+        self.check_alive()?;
         match self.fs.stat(&store_path(key)).map_err(map_error)? {
             None => Ok(None),
             Some(meta) if meta.regular => Ok(Some(ObjectMeta::new(meta.len))),
@@ -210,13 +251,17 @@ impl<F: Fs> Backend for LocalBackend<F> {
     }
 
     fn put(&self, key: &StoreKey, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, BackendError> {
+        self.check_alive()?;
         let too_big = u64::try_from(bytes.len()).map_or(true, |len| len > key.max_file_len());
         if too_big {
             return Err(BackendError::Io(io::ErrorKind::InvalidInput));
         }
         match mode {
             PutMode::IfAbsent => self.put_new(key, bytes),
-            PutMode::Replace => self.put_replace(key, bytes),
+            // Only share slots are replaced (FS-87): a root, shard, config, key or device file
+            // is written once, so a replace of one is refused with nothing written.
+            PutMode::Replace if matches!(key, StoreKey::Slot(_)) => self.put_replace(key, bytes),
+            // A replace of any other file, and any mode this backend does not know.
             _ => Err(BackendError::Unsupported),
         }
     }
@@ -226,6 +271,7 @@ impl<F: Fs> Backend for LocalBackend<F> {
         prefix: StorePrefix,
         visit: &mut dyn FnMut(ListEntry) -> ControlFlow<()>,
     ) -> Result<(), BackendError> {
+        self.check_alive()?;
         match prefix {
             StorePrefix::Shards => {
                 let mut fanouts: Vec<String> = Vec::new();
@@ -256,6 +302,12 @@ impl<F: Fs> Backend for LocalBackend<F> {
     }
 
     fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
+        self.check_alive()?;
+        // The sweep deletes shards and nothing else; a root, config or key is never deleted
+        // (FS-80: a root sequence is never reused).
+        if !matches!(key, StoreKey::Shard(_)) {
+            return Err(BackendError::Unsupported);
+        }
         // No folder fsync: only garbage is ever deleted (the sweep proved nothing references the
         // shard), so a delete a crash loses leaves the shard stored and unreferenced, which the
         // next mark lists again. A sweep of 100,000 shards makes no fsync (FS-91).

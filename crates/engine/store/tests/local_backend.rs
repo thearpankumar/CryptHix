@@ -6,7 +6,7 @@ mod common;
 use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 
-use common::{root, scratch, shard};
+use common::{root, scratch, shard, slot};
 use crypthix_store::{LocalBackend, RealFs};
 use crypthix_types::backend::{Backend, BackendError, ByteRange, DeleteOutcome, ListEntry};
 use crypthix_types::backend::{PutMode, PutOutcome, ReadMode};
@@ -81,9 +81,9 @@ fn ranges_are_bounded_and_missing_is_not_found() {
 }
 
 #[test]
-fn replace_swaps_the_whole_file() {
+fn replace_swaps_the_whole_file_of_a_slot() {
     let (b, _) = backend("replace");
-    let key = root(9);
+    let key = slot(9);
     let _ = b.put(&key, b"one", PutMode::Replace).expect("creates");
     let _ = b.put(&key, b"two!", PutMode::Replace).expect("replaces");
     assert_eq!(
@@ -206,7 +206,7 @@ fn an_uncached_get_asks_the_file_system_to_bypass_its_caches() {
 fn a_replace_is_durable_when_it_returns() {
     use common::sim_fs::{Image, SimFs};
     let b = LocalBackend::new(SimFs::with_layout());
-    let key = root(7);
+    let key = slot(7);
     let _ = b.put(&key, b"old", PutMode::Replace).expect("creates");
     let _ = b.put(&key, b"newer", PutMode::Replace).expect("replaces");
     let after = LocalBackend::new(b.fs().image(Image::Lost));
@@ -257,4 +257,123 @@ fn a_file_over_the_cap_of_its_type_is_refused_before_anything_is_written() {
     let _ = b
         .put(&key, &vec![0u8; cap], PutMode::IfAbsent)
         .expect("the cap itself is stored");
+}
+
+#[test]
+fn only_a_share_slot_is_replaced_and_every_other_file_is_written_once() {
+    // FS-87, FS-80: a root, config, shard, key file or device file is never replaced, so a
+    // replace of one is refused and the old file stays (M-44: no bypass of the link CAS).
+    use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, Epoch, KeyringGen};
+    use crypthix_types::store_key::StoreKey;
+    let (b, _) = backend("replace-refused");
+    let keys = [
+        root(3),
+        shard(0x41, 2),
+        StoreKey::Config(ConfigSeq::try_new(1).expect("non-zero")),
+        StoreKey::Keyring(KeyringGen::try_new(1).expect("non-zero")),
+        StoreKey::Epoch(Epoch::try_new(1).expect("non-zero")),
+        StoreKey::VaultSigningKey,
+        StoreKey::DeviceCertificate(DeviceId::try_from_bytes([5; 16]).expect("non-zero")),
+        StoreKey::DeviceSet(DeviceSetSeq::try_new(1).expect("non-zero")),
+    ];
+    for key in &keys {
+        let _ = b.put(key, b"first", PutMode::IfAbsent).expect("creates");
+        assert_eq!(
+            b.put(key, b"second", PutMode::Replace),
+            Err(BackendError::Unsupported),
+            "{key}"
+        );
+        assert_eq!(
+            b.get(key, all(), ReadMode::Cached).as_deref(),
+            Ok(&b"first"[..]),
+            "{key}: the old file stays"
+        );
+    }
+}
+
+#[test]
+fn only_a_shard_is_deleted_a_root_and_the_other_files_never_are() {
+    // FS-80: a root sequence is never reused, so a delete of one must not succeed.
+    let (b, _) = backend("delete-refused");
+    let key = root(4);
+    let _ = b.put(&key, b"signed root", PutMode::IfAbsent).expect("put");
+    assert_eq!(b.delete(&key), Err(BackendError::Unsupported));
+    assert_eq!(
+        b.put(&key, b"another root", PutMode::IfAbsent),
+        Ok(PutOutcome::AlreadyExists),
+        "the sequence is not free again"
+    );
+    assert_eq!(
+        b.get(&key, all(), ReadMode::Cached).as_deref(),
+        Ok(&b"signed root"[..])
+    );
+    assert_eq!(b.delete(&slot(1)), Err(BackendError::Unsupported));
+}
+
+#[test]
+fn a_failed_folder_fsync_of_roots_is_never_a_committed_root() {
+    // fsyncgate: the link landed, the fsync of `roots/` failed with EIO. The put reports the
+    // error, and the backend then refuses everything, so a caller that reads the root back to
+    // tell a lost reply from a lost race cannot take the root for durable. A retry of the
+    // fsync would report success without a promise.
+    use common::failing_sync_fs::FailingSyncFs;
+    use std::sync::atomic::Ordering;
+    let dir = scratch("sync-fails");
+    for sub in ["store/roots", "store/shards", "device/tmp"] {
+        std::fs::create_dir_all(dir.join(sub)).expect("layout");
+    }
+    let b = LocalBackend::new(FailingSyncFs::new(RealFs::new(dir), "store/roots"));
+    let key = root(1);
+    assert!(matches!(
+        b.put(&key, b"signed root", PutMode::IfAbsent),
+        Err(BackendError::Io(_))
+    ));
+    assert!(b.has_failed());
+    b.fs().fail_sync.store(false, Ordering::Relaxed);
+    assert!(
+        b.get(&key, all(), ReadMode::Uncached).is_err(),
+        "no read-back"
+    );
+    assert!(b.stat(&key).is_err());
+    assert!(
+        b.put(&key, b"signed root", PutMode::IfAbsent).is_err(),
+        "no AlreadyExists"
+    );
+    assert!(b.put(&shard(0x42, 1), b"x", PutMode::IfAbsent).is_err());
+    assert!(b.delete(&shard(0x42, 1)).is_err());
+}
+
+#[test]
+fn a_put_that_finds_the_name_taken_syncs_the_folder_before_it_says_so() {
+    // The name may come from an earlier put whose fsync never ran: "it exists" is answered only
+    // once the folder is durable.
+    use common::counting_fs::CountingFs;
+    use std::sync::atomic::Ordering;
+    let dir = scratch("exists-syncs");
+    for sub in ["store/roots", "device/tmp"] {
+        std::fs::create_dir_all(dir.join(sub)).expect("layout");
+    }
+    let b = LocalBackend::new(CountingFs::new(RealFs::new(dir)));
+    let key = root(1);
+    let _ = b.put(&key, b"one", PutMode::IfAbsent).expect("creates");
+    let before = b.fs().dir_syncs.load(Ordering::Relaxed);
+    assert_eq!(
+        b.put(&key, b"two", PutMode::IfAbsent),
+        Ok(PutOutcome::AlreadyExists)
+    );
+    assert_eq!(b.fs().dir_syncs.load(Ordering::Relaxed) - before, 1);
+}
+
+#[test]
+fn a_read_has_no_room_to_spare() {
+    // R-27: a pack read by growing a vector holds up to twice its bytes for a while.
+    let (b, _) = backend("capacity");
+    let key = shard(0x43, 1);
+    let bytes = vec![7u8; 3_000_001];
+    let _ = b.put(&key, &bytes, PutMode::IfAbsent).expect("put");
+    let read = b
+        .get(&key, ByteRange::prefix(1 << 24), ReadMode::Uncached)
+        .expect("reads");
+    assert_eq!(read.len(), bytes.len());
+    assert_eq!(read.capacity(), read.len());
 }

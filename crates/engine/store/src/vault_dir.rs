@@ -1,5 +1,7 @@
 //! The folder of one vault and its single-writer lock (FS-89, FS-92).
 
+use std::error::Error;
+use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -18,10 +20,41 @@ pub enum LockError {
     Io(io::Error),
 }
 
+impl fmt::Display for LockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LockError::Held => f.write_str("another writer holds the vault lock"),
+            LockError::Io(_) => f.write_str("the vault folder could not be used"),
+        }
+    }
+}
+
+impl Error for LockError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            LockError::Held => None,
+            LockError::Io(error) => Some(error),
+        }
+    }
+}
+
 /// The one writer of a vault. The lock is released when this is dropped or the process dies.
 #[derive(Debug)]
 pub struct WriterLock {
     _file: File,
+    /// Device and inode of the lock file, so the lock is known to belong to one vault.
+    identity: (u64, u64),
+}
+
+impl WriterLock {
+    /// Whether this lock is the one on `vault`'s `device/lock`, and not a lock of another
+    /// vault: a sweep or a marking commit under the wrong vault's lock would run with no
+    /// protection against that vault's writer.
+    #[must_use]
+    pub fn guards(&self, vault: &VaultDir) -> bool {
+        fs::symlink_metadata(vault.root.join("device/lock"))
+            .is_ok_and(|named| (named.dev(), named.ino()) == self.identity)
+    }
 }
 
 /// A vault folder on disk.
@@ -48,17 +81,7 @@ const FOLDERS: [&str; 11] = [
 
 /// Opens without following a symlink: a lock file that is a link would let anyone who can
 /// plant one point two vaults at one file, or one vault at a file nobody holds.
-const NOFOLLOW: i32 = {
-    // O_NOFOLLOW on Linux; the value is the same on every architecture Linux runs on here.
-    #[cfg(target_os = "linux")]
-    {
-        rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
-};
+const NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
 
 impl VaultDir {
     /// Makes the layout of a new vault under `root`.
@@ -111,7 +134,7 @@ impl VaultDir {
             let link = tmp.join("probe-link");
             match fs::hard_link(&one, &link) {
                 Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(1) => {
+                Err(error) if crate::local::is_no_links(&error) => {
                     return Err(io::ErrorKind::Unsupported.into());
                 }
                 Err(error) => return Err(error),
@@ -140,7 +163,24 @@ impl VaultDir {
         File::open(&self.root)?.sync_all()
     }
 
-    /// The backend over `store/`.
+    /// The backend over `store/`, for a caller that holds the writer lock: it refuses a lock of
+    /// another vault. The backend must not outlive the lock (the daemon owns that rule; the
+    /// type does not tie them).
+    ///
+    /// # Errors
+    ///
+    /// [`LockError::Io`] if `lock` is not this vault's.
+    pub fn writer_backend(&self, lock: &WriterLock) -> Result<LocalBackend<RealFs>, LockError> {
+        if lock.guards(self) {
+            Ok(self.backend())
+        } else {
+            Err(LockError::Io(io::Error::other(
+                "the lock belongs to another vault",
+            )))
+        }
+    }
+
+    /// The backend over `store/` for reading and for what needs no lock (a reader, `init`).
     #[must_use]
     pub fn backend(&self) -> LocalBackend<RealFs> {
         LocalBackend::new(RealFs::new(self.root.clone()))
@@ -186,7 +226,10 @@ impl VaultDir {
             )));
         }
         self.clean_temp_files().map_err(LockError::Io)?;
-        Ok(WriterLock { _file: file })
+        Ok(WriterLock {
+            _file: file,
+            identity: (ours.dev(), ours.ino()),
+        })
     }
 
     /// Removes what a writer that died left in `device/tmp`. Only the lock holder calls it.

@@ -218,7 +218,16 @@ fn an_end_to_end_collection_deletes_the_garbage_and_nothing_a_root_needs() {
     let source = fx.source(&backend);
     let policy = GcPolicy::DEFAULT;
     // Mark: what root 2 does not reference, which is what only root 1 needed.
-    let plan = plan_mark(&backend, &source, &fx.lock, policy, LATER, r2.root_seq()).expect("plans");
+    let plan = plan_mark(
+        &backend,
+        &source,
+        &fx.dir,
+        &fx.lock,
+        policy,
+        LATER,
+        r2.root_seq(),
+    )
+    .expect("plans");
     assert!(
         plan.newly_marked > 0,
         "root 1's data pack and nodes are garbage"
@@ -236,6 +245,7 @@ fn an_end_to_end_collection_deletes_the_garbage_and_nothing_a_root_needs() {
     let early = sweep(
         &backend,
         &source,
+        &fx.dir,
         &fx.lock,
         policy,
         LATER + DAY - 1,
@@ -252,6 +262,7 @@ fn an_end_to_end_collection_deletes_the_garbage_and_nothing_a_root_needs() {
     let out = sweep(
         &backend,
         &source,
+        &fx.dir,
         &fx.lock,
         policy,
         LATER + DAY,
@@ -300,6 +311,7 @@ fn a_marker_that_lists_live_shards_deletes_none_of_them() {
     let out = sweep(
         &backend,
         &source,
+        &fx.dir,
         &fx.lock,
         GcPolicy::DEFAULT,
         LATER,
@@ -364,6 +376,7 @@ fn a_damaged_vault_deletes_nothing() {
     let out = sweep(
         &backend,
         &source,
+        &fx.dir,
         &fx.lock,
         GcPolicy::DEFAULT,
         LATER,
@@ -484,6 +497,7 @@ fn a_sweep_crashed_at_every_step_leaves_the_vault_whole() {
     let plan = plan_mark(
         &backend,
         &source_of(&fx.vault, &backend),
+        &fx.dir,
         &fx.lock,
         GcPolicy::DEFAULT,
         LATER,
@@ -518,6 +532,7 @@ fn a_sweep_crashed_at_every_step_leaves_the_vault_whole() {
     let out = sweep(
         &dry,
         &source_of(&fx.vault, &dry),
+        &fx.dir,
         &fx.lock,
         GcPolicy::DEFAULT,
         due,
@@ -531,6 +546,7 @@ fn a_sweep_crashed_at_every_step_leaves_the_vault_whole() {
         let _ = sweep(
             &crashed,
             &source_of(&fx.vault, &crashed),
+            &fx.dir,
             &fx.lock,
             GcPolicy::DEFAULT,
             due,

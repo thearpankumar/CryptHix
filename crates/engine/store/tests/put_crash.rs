@@ -6,7 +6,7 @@
 mod common;
 
 use common::sim_fs::{IMAGES, Image, SimFs};
-use common::{root, shard};
+use common::{root, shard, slot};
 use crypthix_store::LocalBackend;
 use crypthix_types::backend::{Backend, ByteRange, PutMode, PutOutcome, ReadMode};
 use crypthix_types::store_key::StoreKey;
@@ -54,8 +54,9 @@ fn fsyncs_are_a_fixed_function_of_the_files_written() {
             last.file_syncs - again.file_syncs,
             last.dir_syncs - again.dir_syncs
         ),
-        (2, 1),
-        "a refused put still made its temporary file durable and syncs no folder"
+        (2, 2),
+        "a refused put still made its temporary file durable and syncs the folder, so that \"it \
+         exists\" is only answered once the name is durable"
     );
     // The formula for a commit of `s` shards in `f` new folders, `k` key files and a root.
     let fsyncs = |s: u64, f: u64, k: u64| 2 * (s + k + 1) + f;
@@ -128,7 +129,7 @@ fn a_root_that_survives_a_crash_names_shards_that_survive_whole() {
 
 #[test]
 fn a_crashed_replace_leaves_the_old_file_or_the_new_one() {
-    let slot = root(7);
+    let slot = slot(7);
     let setup = || {
         let fs = SimFs::with_layout();
         fs.plant(&format!("store/{slot}"), b"old slot bytes");

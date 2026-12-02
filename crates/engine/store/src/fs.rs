@@ -219,15 +219,21 @@ impl Fs for RealFs {
             }
             Err(error) => return Err(error),
         };
-        if !file.metadata()?.is_file() {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             return Err(not_regular());
         }
         if uncached {
             fadvise(&file, 0, None, Advice::DontNeed).map_err(io::Error::from)?;
         }
         file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
+        // Sized from the file, so the vector has no room to spare: a 16 MiB pack read by growing
+        // would briefly hold up to twice its bytes (R-27).
+        let want = len.min(meta.len().saturating_sub(start));
+        let mut bytes =
+            Vec::with_capacity(usize::try_from(want).map_err(|_| io::ErrorKind::OutOfMemory)?);
         file.take(len).read_to_end(&mut bytes)?;
+        bytes.shrink_to_fit();
         Ok(bytes)
     }
 

@@ -22,7 +22,7 @@ pub use fs::{Fs, FsEntry, FsMeta, NotRegular};
 #[cfg(target_os = "linux")]
 pub use gc::{
     Candidate, GcError, GcPolicy, MarkPlan, Retention, RootSource, SweepOutcome, plan_mark,
-    retained_roots, sweep,
+    plan_mark_dropping_list, retained_roots, sweep,
 };
 pub use local::LocalBackend;
 #[cfg(target_os = "linux")]
