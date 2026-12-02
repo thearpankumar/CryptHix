@@ -26,6 +26,8 @@ pub enum KeysError {
     Random(RandomError),
     /// The backend failed.
     Backend(BackendError),
+    /// A file that is written once already exists under its name (FS-87).
+    AlreadyExists,
     /// The device has too little memory for the Argon2id working memory the parameters ask for
     /// (they are within the ceilings, so this is not the file's fault).
     ArgonMemory,
@@ -39,6 +41,7 @@ impl fmt::Display for KeysError {
             KeysError::Random(_) => "no randomness for a key",
             KeysError::Backend(_) => "the backend failed",
             KeysError::ArgonMemory => "not enough memory for Argon2id",
+            KeysError::AlreadyExists => "a key file already exists",
         })
     }
 }
@@ -50,7 +53,7 @@ impl Error for KeysError {
             KeysError::Memory(error) => Some(error),
             KeysError::Random(error) => Some(error),
             KeysError::Backend(error) => Some(error),
-            KeysError::ArgonMemory => None,
+            KeysError::ArgonMemory | KeysError::AlreadyExists => None,
         }
     }
 }

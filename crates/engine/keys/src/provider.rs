@@ -85,6 +85,15 @@ impl VaultKeys {
         self.epochs.keys().copied()
     }
 
+    /// A copy of the KEK of `epoch`, or `MissingKey` (FS-30).
+    ///
+    /// # Errors
+    ///
+    /// [`MISSING_KEY`] if no KEK of that epoch is held; a memory error if the copy fails.
+    pub fn epoch_kek(&self, epoch: Epoch) -> Result<KdfKey, KeyError> {
+        self.kek(epoch)?.duplicate()
+    }
+
     fn kek(&self, epoch: Epoch) -> Result<&KdfKey, KeyError> {
         self.epochs.get(&epoch).ok_or(MISSING_KEY)
     }
