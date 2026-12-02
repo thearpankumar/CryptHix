@@ -184,3 +184,77 @@ fn the_backend_declares_what_it_does() {
     assert!(caps.contains(crypthix_types::backend::Capabilities::ATOMIC_CREATE));
     assert!(caps.contains(crypthix_types::backend::Capabilities::UNCACHED_READ));
 }
+
+#[test]
+fn an_uncached_get_asks_the_file_system_to_bypass_its_caches() {
+    use common::counting_fs::CountingFs;
+    use std::sync::atomic::Ordering;
+    let dir = scratch("uncached");
+    for sub in ["store/roots", "device/tmp"] {
+        std::fs::create_dir_all(dir.join(sub)).expect("layout");
+    }
+    let b = LocalBackend::new(CountingFs::new(RealFs::new(dir)));
+    let key = root(1);
+    let _ = b.put(&key, b"hello", PutMode::IfAbsent).expect("put");
+    let _ = b.get(&key, all(), ReadMode::Cached).expect("reads");
+    assert_eq!(b.fs().uncached.load(Ordering::Relaxed), 0);
+    let _ = b.get(&key, all(), ReadMode::Uncached).expect("reads");
+    assert_eq!(b.fs().uncached.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_replace_is_durable_when_it_returns() {
+    use common::sim_fs::{Image, SimFs};
+    let b = LocalBackend::new(SimFs::with_layout());
+    let key = root(7);
+    let _ = b.put(&key, b"old", PutMode::Replace).expect("creates");
+    let _ = b.put(&key, b"newer", PutMode::Replace).expect("replaces");
+    let after = LocalBackend::new(b.fs().image(Image::Lost));
+    assert_eq!(
+        after.get(&key, all(), ReadMode::Cached).as_deref(),
+        Ok(&b"newer"[..])
+    );
+}
+
+#[test]
+fn a_symlink_under_a_real_name_is_reported_and_is_not_a_file_of_the_store() {
+    let (b, dir) = backend("symlink-list");
+    let target = dir.join("elsewhere");
+    std::fs::write(&target, b"secret").expect("target");
+    let key = root(5);
+    std::os::unix::fs::symlink(&target, dir.join("store").join(key.to_string())).expect("link");
+    let (mut files, mut odd) = (0, 0);
+    b.list(StorePrefix::Roots, &mut |entry| {
+        match entry {
+            ListEntry::File { .. } => files += 1,
+            ListEntry::NonCanonical => odd += 1,
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    })
+    .expect("lists");
+    assert_eq!((files, odd), (0, 1));
+    assert_eq!(b.stat(&key), Err(BackendError::NotRegularFile));
+}
+
+#[test]
+fn a_file_over_the_cap_of_its_type_is_refused_before_anything_is_written() {
+    let (b, dir) = backend("too-big");
+    let key = root(9);
+    let cap = usize::try_from(key.max_file_len()).expect("fits");
+    let refused = b.put(&key, &vec![0u8; cap + 1], PutMode::IfAbsent);
+    assert_eq!(
+        refused,
+        Err(BackendError::Io(std::io::ErrorKind::InvalidInput))
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.join("device/tmp"))
+            .expect("tmp")
+            .count(),
+        0
+    );
+    assert_eq!(b.stat(&key), Ok(None));
+    let _ = b
+        .put(&key, &vec![0u8; cap], PutMode::IfAbsent)
+        .expect("the cap itself is stored");
+}

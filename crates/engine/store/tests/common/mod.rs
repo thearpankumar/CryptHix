@@ -132,6 +132,7 @@ pub(crate) mod counting_fs {
         pub(crate) dir_syncs: AtomicU64,
         pub(crate) lists: AtomicU64,
         pub(crate) opens: AtomicU64,
+        pub(crate) uncached: AtomicU64,
         /// Nanoseconds spent in each kind of call: create, `sync_dir`, link, read, remove.
         pub(crate) nanos: [AtomicU64; 5],
     }
@@ -144,6 +145,7 @@ pub(crate) mod counting_fs {
                 dir_syncs: AtomicU64::new(0),
                 lists: AtomicU64::new(0),
                 opens: AtomicU64::new(0),
+                uncached: AtomicU64::new(0),
                 nanos: [const { AtomicU64::new(0) }; 5],
             }
         }
@@ -190,6 +192,8 @@ pub(crate) mod counting_fs {
             uncached: bool,
         ) -> io::Result<Vec<u8>> {
             self.opens.fetch_add(1, Ordering::Relaxed);
+            self.uncached
+                .fetch_add(u64::from(uncached), Ordering::Relaxed);
             self.timed(3, || self.inner.read_at(path, start, len, uncached))
         }
         fn stat(&self, path: &Path) -> io::Result<Option<FsMeta>> {

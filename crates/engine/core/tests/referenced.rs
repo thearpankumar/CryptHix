@@ -302,3 +302,107 @@ fn the_name_a_root_was_stored_under_must_be_its_sequence() {
         Err(crypthix_types::format_error::FormatError::NameMismatch)
     );
 }
+
+#[test]
+fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
+    // Small packs, so the nodes of each tree lie in packs of their own: a tree the walk does not
+    // read would leave its packs out of the set.
+    use crypthix_core::write::WriterLimits;
+    let vault = TestVault::new().with_limits(
+        WriterLimits::DEFAULT
+            .with_meta_pack_class(18)
+            .with_data_pack_class(18),
+    );
+    let backend = MemoryBackend::new();
+    let mut root: Option<OpenedRoot> = None;
+    for batch in 0..4u64 {
+        let changes = (0..150u64)
+            .map(|n| {
+                let id = batch * 150 + n;
+                put_owned(
+                    &format!("dir{}/file-{id:04}", id % 7),
+                    ObjectClass::Ordinary,
+                    noise(300, id),
+                )
+            })
+            .collect();
+        root = Some(commit(&vault, &backend, root.as_ref(), changes));
+    }
+    let root = root.expect("committed");
+    let records = vault.pack_records(&backend, &root);
+    let meta = records
+        .iter()
+        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Meta)
+        .count();
+    assert!(meta >= 6, "the nodes of the trees span packs: {meta}");
+    let newest = walk(&vault, &backend, &root);
+    let stored = all_shards(&backend);
+    let live: BTreeSet<ShardId> = newest.clone();
+    assert!(live.is_subset(&stored));
+    // Everything the newest root references is read; what it leaves out is only what the older
+    // roots' superseded nodes took.
+    let data: BTreeSet<ShardId> = records
+        .iter()
+        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Data)
+        .flat_map(|record| record.shard_ids.clone())
+        .collect();
+    assert!(data.is_subset(&newest), "every data pack of kept files");
+    let listed: BTreeSet<ShardId> = records
+        .iter()
+        .flat_map(|record| record.shard_ids.clone())
+        .collect();
+    let unreferenced: Vec<_> = listed.difference(&newest).collect();
+    assert!(!unreferenced.is_empty(), "older nodes were superseded");
+    // The most recent commit's own packs are all referenced.
+    let latest_meta = records
+        .iter()
+        .rev()
+        .find(|record| record.pack_kind == crypthix_core::pack::PackKind::Meta)
+        .expect("a meta pack");
+    assert!(latest_meta.shard_ids.iter().all(|s| newest.contains(s)));
+}
+
+#[test]
+fn a_candidate_list_over_the_walks_limit_stops_the_walk() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let first = commit(
+        &vault,
+        &backend,
+        None,
+        vec![put_owned("f", ObjectClass::Ordinary, noise(2_000, 5))],
+    );
+    let entries: Vec<_> = (1..=3u8)
+        .map(|n| crypthix_core::table::CandidateEntry {
+            shard_id: ShardId::try_from_bytes([n; 32]).expect("non-zero"),
+            marked_at_seq: 2,
+            marked_at_time: 1,
+        })
+        .collect();
+    let file = committed(
+        vault
+            .commit_marked(&backend, Base::After(&first), Vec::new(), &entries)
+            .expect("marks"),
+    );
+    let marked = vault.open_root(&file, &LastAccepted::Nothing);
+    let verifying = vault.signer.verifying_key();
+    let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
+    let tight = WalkLimits {
+        candidate_entries: 2,
+        ..WalkLimits::DEFAULT
+    };
+    assert_eq!(
+        referenced_shards(&backend, &vault.ring, &marked, &signers, tight),
+        Err(crypthix_types::format_error::FormatError::Limit.into())
+    );
+    assert!(
+        referenced_shards(
+            &backend,
+            &vault.ring,
+            &marked,
+            &signers,
+            WalkLimits::DEFAULT
+        )
+        .is_ok()
+    );
+}
