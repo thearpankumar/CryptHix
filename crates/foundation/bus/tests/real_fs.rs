@@ -188,3 +188,124 @@ fn the_folder_lock_cannot_be_freed_by_removing_files_in_the_folder() {
         "the lock puts no file in the folder"
     );
 }
+
+/// `{1: n zeros}` sized so that the sealed job's file is the preamble and 2^20 bytes.
+fn largest_payload() -> Vec<u8> {
+    // `{1: n zeros}` sized so that the file is the preamble and 2^20 bytes.
+    let payload = |n: usize| {
+        [
+            vec![0xa1, 0x01, 0x5a],
+            u32::try_from(n).expect("small").to_be_bytes().to_vec(),
+            vec![0; n],
+        ]
+        .concat()
+    };
+    let made = |n: usize| {
+        let request = crypthix_bus::Publish::new(
+            (common::id(1), common::recipient()),
+            (
+                crypthix_bus::JobKind::Scrub,
+                crypthix_types::id::Epoch::try_new(2).expect("epoch"),
+            ),
+            3_600,
+            payload(n),
+        );
+        let job = crypthix_bus::Job::new(
+            (request.sender, crypthix_types::id::JobSeq::FIRST),
+            (1_000, 4_600),
+            (common::vault(), request.recipient),
+            (request.epoch, request.kind),
+            request.payload,
+        );
+        crypthix_bus::envelope::seal_job(&job, &common::key())
+            .expect("seals")
+            .len()
+    };
+    let want = 20 + (1 << 20);
+    payload(100_000 + want - made(100_000))
+}
+
+#[test]
+fn a_queue_on_the_real_disk_with_empty_and_largest_jobs_and_tampered_files() {
+    // End to end through the public API on real files: an empty payload map, a job whose file
+    // is exactly the cap, a flipped byte, a truncated file, a restart in between.
+    let dir = folder("e2e");
+    let clock = TestClock::at(1_000);
+    let (queue, _) = open(RealQueueFs::new(&dir).expect("opens"), &clock);
+    let largest = largest_payload();
+    let publish = |sender: u8, payload: Vec<u8>| {
+        queue
+            .publish(&[crypthix_bus::Publish::new(
+                (common::id(sender), common::recipient()),
+                (
+                    crypthix_bus::JobKind::Alert,
+                    crypthix_types::id::Epoch::try_new(2).expect("epoch"),
+                ),
+                3_600,
+                payload,
+            )])
+            .expect("publishes")[0]
+    };
+    publish(1, vec![0xa0]);
+    let big = publish(2, largest.clone());
+    let flipped = publish(3, common::payload(3));
+    let cut = publish(4, common::payload(4));
+    let name = |id: crypthix_bus::JobId| format!("{}-{}.chx", id.sender, id.seq);
+    assert_eq!(
+        fs::metadata(dir.join(name(big))).expect("exists").len(),
+        20 + (1 << 20)
+    );
+    drop(queue);
+    // Tampering while the daemon is down.
+    let path = dir.join(name(flipped));
+    let mut bytes = fs::read(&path).expect("reads");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&path, bytes).expect("writes");
+    let path = dir.join(name(cut));
+    let bytes = fs::read(&path).expect("reads");
+    fs::write(&path, &bytes[..bytes.len() - 1]).expect("writes");
+    let (queue, report) = open(RealQueueFs::new(&dir).expect("opens"), &clock);
+    assert_eq!(report.queued, 4);
+    let received = queue.receive(10).expect("receives");
+    let mut delivered: Vec<_> = received.deliveries.iter().map(|d| d.job.sender).collect();
+    delivered.sort();
+    assert_eq!(delivered, [common::id(1), common::id(2)]);
+    let empty_job = received
+        .deliveries
+        .iter()
+        .find(|d| d.job.sender == common::id(1))
+        .expect("the empty job");
+    assert_eq!(empty_job.job.payload, [0xa0], "an empty payload map");
+    let big_job = received
+        .deliveries
+        .iter()
+        .find(|d| d.job.sender == common::id(2))
+        .expect("the largest job");
+    assert_eq!(big_job.job.payload, largest);
+    let mut refused: Vec<_> = received
+        .refused
+        .iter()
+        .map(|r| (r.id.sender, r.error))
+        .collect();
+    refused.sort_by_key(|(sender, _)| *sender);
+    assert_eq!(
+        refused,
+        [
+            (
+                common::id(3),
+                crypthix_types::format_error::FormatError::Signature
+            ),
+            (
+                common::id(4),
+                crypthix_types::format_error::FormatError::Truncated
+            ),
+        ]
+    );
+    let tokens: Vec<_> = received.deliveries.iter().map(|d| d.token).collect();
+    queue.acknowledge(&tokens).expect("acknowledges");
+    assert_eq!(queue.receive(10).expect("receives").deliveries.len(), 0);
+    drop(queue);
+    let (_, report) = open(RealQueueFs::new(&dir).expect("opens"), &clock);
+    assert_eq!((report.queued, report.in_flight), (0, 0));
+}
