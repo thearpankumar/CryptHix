@@ -543,8 +543,8 @@ mod tests {
     fn valid_frame() -> impl Strategy<Value = ValidFrame> {
         prop_oneof![
             vec(0u8..4, 0..4_000).prop_map(|plain| {
-                let inner = Compressor::new()
-                    .expect("context")
+                let mut compressor = Compressor::new().expect("context");
+                let inner = compressor
                     .encode_chunk(&plain, ObjectClass::Ordinary)
                     .expect("encodes");
                 let view = inner::decode_inner(&inner).expect("well formed");

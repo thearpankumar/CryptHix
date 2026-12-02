@@ -1484,7 +1484,7 @@ fn a_root_is_read_at_the_largest_sequence_number() {
     let opened = fx.open(&at_top, &NOTHING).expect("opens");
     assert_eq!(opened.root_seq(), top);
     assert_eq!(opened.chain(), Chain::Unanchored);
-    // No root can follow it (the writer stops: `a_writer_stops_at_a_sequence_that_would_wrap`).
+    // No root can follow it (the writer stops: `a_writer_stops_at_a_sequence_that_would_wrap_and_at_a_body_over_the_cap`).
     let last = LastAccepted::Root(opened.accepted());
     assert_eq!(code(&fx.open(&file, &last)), fail(FormatError::Rollback));
 }

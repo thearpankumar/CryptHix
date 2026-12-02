@@ -266,7 +266,7 @@ fn check_compress(test: &Value, compressor: &mut Compressor) {
     );
     if test.get("inner").is_some() {
         assert_eq!(
-            inner.as_slice(),
+            &inner[..],
             common::output(test, "inner"),
             "{}",
             comment(test)
@@ -346,7 +346,10 @@ fn check_data_seal(test: &Value, compressor: &mut Compressor, decompressor: &mut
     }
     let id = blob_id(expected_id);
 
-    let inner = compressor.encode_chunk(&chunk, class).expect("encodes");
+    let inner = compressor
+        .encode_chunk(&chunk, class)
+        .expect("encodes")
+        .to_vec();
     assert_eq!(
         inner.as_slice(),
         common::output(test, "inner"),

@@ -78,6 +78,7 @@ fn every_live_zstd_allocation_is_protected_after_a_write_and_a_read() {
             "guard pages"
         );
     }
+    drop(encoded);
     drop((compressor, decompressor));
     assert_eq!(zstd_probe::live_blocks().len(), 0);
 }
@@ -221,7 +222,7 @@ fn a_wiped_compressor_leaves_no_copy_of_its_last_chunk() {
         inner::decode_inner(&encoded).map(|view| view.comp()),
         Ok(Comp::Zstd)
     );
-    let known = [range_of(encoded.as_slice())];
+    let known = [range_of(&encoded)];
     let blocks = zstd_probe::live_blocks();
     let kept = copies_outside(&marker, &baseline, &known);
     assert!(
@@ -235,6 +236,7 @@ fn a_wiped_compressor_leaves_no_copy_of_its_last_chunk() {
             mapping_line(*at)
         );
     }
+    drop(encoded);
     compressor.wipe();
     let after = copies_outside(&marker, &baseline, &known);
     assert!(after.is_empty(), "plaintext left after wipe: {after:x?}");
@@ -244,8 +246,8 @@ fn a_wiped_compressor_leaves_no_copy_of_its_last_chunk() {
 fn a_wiped_decompressor_leaves_no_copy_of_its_last_frame() {
     let marker = marker();
     let chunk = letters_with(&marker, 300_000);
-    let encoded = Compressor::new()
-        .expect("context")
+    let mut compressor = Compressor::new().expect("context");
+    let encoded = compressor
         .encode_chunk(&chunk, ObjectClass::Ordinary)
         .expect("encodes");
     let view = inner::decode_inner(&encoded).expect("well formed");
@@ -254,7 +256,7 @@ fn a_wiped_decompressor_leaves_no_copy_of_its_last_frame() {
     let plain = decompressor
         .decode(view.payload(), chunk.len() as u64)
         .expect("decodes");
-    let known = [range_of(plain.as_slice()), range_of(encoded.as_slice())];
+    let known = [range_of(plain.as_slice()), range_of(&encoded)];
     let blocks = zstd_probe::live_blocks();
     let kept = copies_outside(&marker, &baseline, &known);
     assert!(

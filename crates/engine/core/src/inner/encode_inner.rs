@@ -27,31 +27,76 @@ use crate::pad;
 /// - [`WriteError::Format`] with `Limit` if `payload` is longer than 1 MiB.
 /// - [`WriteError::Memory`] if protected memory cannot be allocated for the result.
 pub fn encode_inner(comp: Comp, payload: &[u8]) -> Result<SecretBuf, WriteError> {
+    let total = inner_len(payload)?;
+    #[cfg(test)]
+    crate::fault::allocation()?;
+    let mut inner = SecretBuf::try_zeroed(total)?;
+    write_inner(inner.as_mut_slice(), comp, payload)?;
+    Ok(inner)
+}
+
+/// The inner plaintext of `payload` written into `kept`, which is mapped again only if it is
+/// missing or shorter than the result: the length of the result, which is at the start of `kept`.
+/// The bytes of `kept` past the payload up to that length are zeroed here, so what a longer
+/// earlier use left there is never in the pad.
+///
+/// # Errors
+///
+/// As [`encode_inner`].
+pub(crate) fn encode_inner_into(
+    kept: &mut Option<SecretBuf>,
+    comp: Comp,
+    payload: &[u8],
+) -> Result<usize, WriteError> {
+    let total = inner_len(payload)?;
+    let buffer = match kept {
+        Some(buffer) if buffer.len() >= total => buffer,
+        slot => {
+            // The old buffer, if any, is wiped and unmapped by its drop before the larger one is
+            // mapped.
+            *slot = None;
+            #[cfg(test)]
+            crate::fault::allocation()?;
+            slot.insert(SecretBuf::try_zeroed(total)?)
+        }
+    };
+    let into = buffer
+        .as_mut_slice()
+        .get_mut(..total)
+        .ok_or(FormatError::Limit)?;
+    write_inner(into, comp, payload)?;
+    Ok(total)
+}
+
+/// `padme(6 + len)`: the length of the inner plaintext of `payload` (FS-54).
+fn inner_len(payload: &[u8]) -> Result<usize, WriteError> {
     let payload_len = payload.len() as u64;
     if payload_len > MAX_PAYLOAD_LEN {
         return Err(FormatError::Limit.into());
     }
-    let header_len = u32::try_from(payload.len()).map_err(|_| FormatError::Limit)?;
-    let total = pad::padme(payload_len + INNER_HEADER_LEN as u64)
+    pad::padme(payload_len + INNER_HEADER_LEN as u64)
         .and_then(|total| usize::try_from(total).ok())
-        .ok_or(FormatError::Limit)?;
-    #[cfg(test)]
-    crate::fault::allocation()?;
-    let mut inner = SecretBuf::try_zeroed(total)?;
+        .ok_or_else(|| FormatError::Limit.into())
+}
+
+/// Writes `comp ‖ 0 ‖ u32be(len) ‖ payload ‖ zero pad` over the whole of `into`.
+fn write_inner(into: &mut [u8], comp: Comp, payload: &[u8]) -> Result<(), WriteError> {
+    let header_len = u32::try_from(payload.len()).map_err(|_| FormatError::Limit)?;
     // `padme(6 + len) >= 6 + len`, so both splits succeed; failing instead keeps this
     // panic-free.
-    let (header, rest) = inner
-        .as_mut_slice()
+    let (header, rest) = into
         .split_first_chunk_mut::<INNER_HEADER_LEN>()
         .ok_or(FormatError::Limit)?;
     let [code, rsv, len @ ..] = header;
     *code = comp.code();
     *rsv = 0;
     *len = header_len.to_be_bytes();
-    rest.get_mut(..payload.len())
-        .ok_or(FormatError::Limit)?
-        .copy_from_slice(payload);
-    Ok(inner)
+    let (body, pad) = rest
+        .split_at_mut_checked(payload.len())
+        .ok_or(FormatError::Limit)?;
+    body.copy_from_slice(payload);
+    pad.fill(0);
+    Ok(())
 }
 
 #[cfg(test)]

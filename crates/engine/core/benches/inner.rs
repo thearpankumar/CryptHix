@@ -136,18 +136,25 @@ fn inner(c: &mut Criterion) {
         group.throughput(Throughput::Bytes(len as u64));
         for (name, chunk) in [("compressible", &text), ("random", &random)] {
             group.bench_function(format!("encode/{name}/{len}"), |b| {
-                b.iter(|| compressor.encode_chunk(black_box(chunk), ObjectClass::Ordinary));
+                b.iter(|| {
+                    compressor
+                        .encode_chunk(black_box(chunk), ObjectClass::Ordinary)
+                        .map(|inner| inner.len())
+                });
             });
             group.bench_function(format!("encode+wipe/{name}/{len}"), |b| {
                 b.iter(|| {
-                    let inner = compressor.encode_chunk(black_box(chunk), ObjectClass::Ordinary);
+                    let inner = compressor
+                        .encode_chunk(black_box(chunk), ObjectClass::Ordinary)
+                        .map(|inner| inner.len());
                     compressor.wipe();
                     inner
                 });
             });
             let encoded = compressor
                 .encode_chunk(chunk, ObjectClass::Ordinary)
-                .expect("encodes");
+                .expect("encodes")
+                .to_vec();
             group.bench_function(format!("decode+wipe/{name}/{len}"), |b| {
                 b.iter(|| {
                     let view = inner::decode_inner(black_box(&encoded)).expect("well formed");

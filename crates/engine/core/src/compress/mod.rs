@@ -39,6 +39,6 @@ mod frame_check;
 mod keep_compressed;
 
 pub use compress_error::CompressError;
-pub use compressor::Compressor;
+pub use compressor::{Compressor, InnerPlaintext};
 pub use decompressor::Decompressor;
 pub use keep_compressed::keep_compressed;

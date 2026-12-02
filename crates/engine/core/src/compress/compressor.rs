@@ -11,8 +11,8 @@ use crate::error::WriteError;
 use crate::inner::{self, Comp};
 use crate::limits::{MAX_CHUNK, WINDOW_LOG, ZSTD_LEVEL};
 
-/// Turns chunks into inner plaintexts (FS-53, FS-54), reusing one zstd context and one scratch
-/// buffer of protected memory for the frame.
+/// Turns chunks into inner plaintexts (FS-53, FS-54), reusing one zstd context, one scratch
+/// buffer of protected memory for the frame and one for the inner plaintext.
 ///
 /// The frame is one zstd frame at level 3 with its content size, no checksum, no dictionary
 /// ID and a window of at most 1 MiB. It is kept only if `16 × frame ≤ 15 × chunk`
@@ -24,6 +24,8 @@ pub struct Compressor {
     /// Large enough for the frame of a maximum chunk. The part zstd is given, the bound of the
     /// chunk, is wiped after each use.
     scratch: SecretBuf,
+    /// The inner plaintext of the chunk being sealed, kept between chunks.
+    inner: Option<SecretBuf>,
 }
 
 impl Compressor {
@@ -45,6 +47,7 @@ impl Compressor {
         Ok(Self {
             cctx: Some(cctx),
             scratch,
+            inner: None,
         })
     }
 
@@ -77,7 +80,9 @@ impl Compressor {
     }
 
     /// The inner plaintext of `chunk`: its zstd frame where that is kept, else the chunk itself
-    /// (FS-53, FS-54). Objects of the secret class are never compressed.
+    /// (FS-53, FS-54). Objects of the secret class are never compressed. It is written into the
+    /// compressor's own buffer of protected memory, which is mapped again only for a longer chunk,
+    /// and the bytes used are zeroed when the [`InnerPlaintext`] is let go.
     ///
     /// # Errors
     ///
@@ -89,14 +94,20 @@ impl Compressor {
         &mut self,
         chunk: &[u8],
         class: ObjectClass,
-    ) -> Result<SecretBuf, WriteError> {
+    ) -> Result<InnerPlaintext<'_>, WriteError> {
         if chunk.len() > MAX_CHUNK {
             return Err(FormatError::Limit.into());
         }
-        match class {
-            ObjectClass::Secret => return inner::encode_inner(Comp::Raw, chunk),
-            ObjectClass::Ordinary => {}
-        }
+        let len = match class {
+            ObjectClass::Secret => inner::encode_inner_into(&mut self.inner, Comp::Raw, chunk)?,
+            ObjectClass::Ordinary => self.encode_ordinary(chunk)?,
+        };
+        let buffer = self.inner.as_mut().ok_or(FormatError::Limit)?;
+        Ok(InnerPlaintext { buffer, len })
+    }
+
+    /// The inner plaintext of a chunk of the ordinary class, in `self.inner`: its length.
+    fn encode_ordinary(&mut self, chunk: &[u8]) -> Result<usize, WriteError> {
         // zstd is given only the bound of this chunk, so the slice to wipe afterwards grows with
         // the chunk, not with the buffer. The scratch buffer holds the bound of a maximum chunk,
         // so this cannot fail; failing instead keeps this panic-free.
@@ -120,9 +131,9 @@ impl Compressor {
                 Some(frame)
                     if compress::keep_compressed(frame.len() as u64, chunk.len() as u64) =>
                 {
-                    inner::encode_inner(Comp::Zstd, frame)
+                    inner::encode_inner_into(&mut self.inner, Comp::Zstd, frame)
                 }
-                Some(_) => inner::encode_inner(Comp::Raw, chunk),
+                Some(_) => inner::encode_inner_into(&mut self.inner, Comp::Raw, chunk),
                 None => Err(CompressError::Zstd("frame longer than its buffer").into()),
             },
             Err(failure) => Err(failure.into()),
@@ -133,6 +144,37 @@ impl Compressor {
         // only the frame.
         scratch.fill(0);
         inner
+    }
+}
+
+/// The inner plaintext of one chunk, in the compressor's buffer, which it wipes when it is let
+/// go: the buffer is mapped once and serves every chunk that fits it, since a mapping costs more
+/// than the work on a small chunk (about 11 µs at 4 KiB, 450 µs at 1 MiB).
+pub struct InnerPlaintext<'c> {
+    buffer: &'c mut SecretBuf,
+    len: usize,
+}
+
+impl std::ops::Deref for InnerPlaintext<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.buffer.get(..self.len).unwrap_or_default()
+    }
+}
+
+impl Drop for InnerPlaintext<'_> {
+    fn drop(&mut self) {
+        if let Some(used) = self.buffer.as_mut_slice().get_mut(..self.len) {
+            used.fill(0);
+        }
+    }
+}
+
+/// Prints nothing of the plaintext.
+impl fmt::Debug for InnerPlaintext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InnerPlaintext(..)")
     }
 }
 
@@ -169,7 +211,8 @@ mod tests {
         let chunk = text(100_000);
         let inner = compressor
             .encode_chunk(&chunk, ObjectClass::Ordinary)
-            .expect("encodes");
+            .expect("encodes")
+            .to_vec();
         let view = inner::decode_inner(&inner).expect("well formed");
         assert_eq!(view.comp(), Comp::Zstd);
         assert!(view.payload().len() < 1_000);
@@ -179,11 +222,7 @@ mod tests {
         let again = compressor
             .encode_chunk(&chunk, ObjectClass::Ordinary)
             .expect("encodes");
-        assert_eq!(
-            inner.as_slice(),
-            again.as_slice(),
-            "the encoder is deterministic"
-        );
+        assert_eq!(&inner[..], &again[..], "the encoder is deterministic");
     }
 
     #[test]
@@ -247,11 +286,13 @@ mod tests {
             inner::decode_inner(&inner).map(|view| view.comp()),
             Ok(Comp::Zstd)
         );
+        drop(inner);
         let random = pseudo_random(2, MAX_CHUNK);
         let raw = compressor
             .encode_chunk(&random, ObjectClass::Ordinary)
             .expect("1 MiB");
         assert_eq!(raw.len(), MAX_CHUNK + (1 << 15));
+        drop(raw);
         for class in [ObjectClass::Ordinary, ObjectClass::Secret] {
             let over = text(MAX_CHUNK + 1);
             assert_eq!(
@@ -462,8 +503,11 @@ mod tests {
         let mut after = 0;
         loop {
             let guard = zstd_probe::fail_allocation(after);
-            let outcome = Compressor::new()
-                .and_then(|mut compressor| compressor.encode_chunk(&chunk, ObjectClass::Ordinary));
+            let outcome = Compressor::new().and_then(|mut compressor| {
+                compressor
+                    .encode_chunk(&chunk, ObjectClass::Ordinary)
+                    .map(|inner| inner.len())
+            });
             let failed = zstd_probe::failures();
             drop(guard);
             assert_eq!(zstd_probe::live_blocks().len(), 0, "leak after {after}");
@@ -513,7 +557,8 @@ mod tests {
         let chunk = text(70_000);
         let before = compressor
             .encode_chunk(&chunk, ObjectClass::Ordinary)
-            .expect("encodes");
+            .expect("encodes")
+            .to_vec();
         assert_ne!(zstd_probe::live_blocks().len(), 0);
         compressor.wipe();
         assert_eq!(
@@ -525,11 +570,7 @@ mod tests {
         let after = compressor
             .encode_chunk(&chunk, ObjectClass::Ordinary)
             .expect("a context is made again");
-        assert_eq!(
-            before.as_slice(),
-            after.as_slice(),
-            "TV-07 bytes, wiped or not"
-        );
+        assert_eq!(&before[..], &after[..], "TV-07 bytes, wiped or not");
         assert_ne!(zstd_probe::live_blocks().len(), 0);
     }
 
@@ -558,12 +599,84 @@ mod tests {
             inner::decode_inner(&inner).map(|view| view.comp()),
             Ok(Comp::Zstd)
         );
+        drop(inner);
         // The secret class never needs a context.
         compressor.wipe();
         compressor
             .encode_chunk(&chunk, ObjectClass::Secret)
             .expect("raw");
         assert_eq!(zstd_probe::live_blocks().len(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn chunks_that_fit_the_inner_buffer_map_no_memory() {
+        // One mapping for the inner plaintext serves every chunk that fits it, of either class:
+        // a mapping costs about 11 µs at 4 KiB and 450 µs at 1 MiB, more than the reuse.
+        let mut compressor = Compressor::new().expect("context");
+        let big = pseudo_random(9, 200_000);
+        let first = compressor
+            .encode_chunk(&big, ObjectClass::Ordinary)
+            .expect("encodes")
+            .to_vec();
+        let _guard = fault::inject(Fault::Allocation(0));
+        for (chunk, class) in [
+            (big.clone(), ObjectClass::Ordinary),
+            (text(100_000), ObjectClass::Ordinary),
+            (text(10), ObjectClass::Secret),
+        ] {
+            let inner = compressor
+                .encode_chunk(&chunk, class)
+                .expect("no new mapping");
+            let view = inner::decode_inner(&inner).expect("well formed after a longer chunk");
+            assert!(view.payload().len() + 6 <= inner.len());
+            assert!(
+                inner[6 + view.payload().len()..]
+                    .iter()
+                    .all(|byte| *byte == 0),
+                "the pad is zero after a longer chunk"
+            );
+        }
+        assert_eq!(
+            compressor
+                .encode_chunk(&big, ObjectClass::Ordinary)
+                .expect("encodes")
+                .to_vec(),
+            first
+        );
+        assert!(!fault::fired());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn the_pad_is_zero_even_if_a_longer_chunk_was_never_wiped() {
+        // A forgotten guard never zeroes its bytes: the next, shorter chunk zeroes its own pad.
+        let mut compressor = Compressor::new().expect("context");
+        std::mem::forget(
+            compressor
+                .encode_chunk(&pseudo_random(4, 60_000), ObjectClass::Secret)
+                .expect("encodes"),
+        );
+        let inner = compressor
+            .encode_chunk(b"short", ObjectClass::Secret)
+            .expect("encodes");
+        assert_eq!(
+            &inner[..],
+            &[0, 0, 0, 0, 0, 5, b's', b'h', b'o', b'r', b't', 0]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn the_inner_buffer_is_wiped_when_its_chunk_is_let_go() {
+        let mut compressor = Compressor::new().expect("context");
+        let len = compressor
+            .encode_chunk(&pseudo_random(3, 50_000), ObjectClass::Ordinary)
+            .expect("encodes")
+            .len();
+        assert!(len > 50_000);
+        let held = compressor.inner.as_ref().expect("kept");
+        assert!(held.as_slice().iter().all(|byte| *byte == 0));
     }
 
     #[test]
