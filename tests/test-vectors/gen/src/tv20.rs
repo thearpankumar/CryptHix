@@ -1,0 +1,489 @@
+//! TV-20: store names (FS-92), root retention and the sweep of garbage collection (FS-91).
+//!
+//! Not in this set yet: the golden tiny vault (a whole `store/` directory) and the crash
+//! vectors; the crash points are exercised by `crates/engine/store/tests` instead.
+
+use crate::test_case::{Input, TestCase};
+use crate::vector_set::VectorSet;
+
+fn hex_of(byte: u8, len: usize) -> String {
+    format!("{byte:02x}").repeat(len)
+}
+
+fn name_case(
+    comment: &'static str,
+    flags: &[&'static str],
+    expect: &'static str,
+    name: &str,
+    kind: &'static str,
+) -> TestCase {
+    TestCase::new(comment, flags, expect, vec![("name", Input::text(name))])
+        .with_extra_output("kind", Input::text(kind))
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn name_tests() -> Vec<TestCase> {
+    let ok = ["Names"];
+    let bad = ["NameMismatch"];
+    let shard = |fan: &str, stem: &str| format!("shards/{fan}/{stem}.chx");
+    let lower = hex_of(0xab, 32);
+    let upper = lower.to_uppercase();
+    vec![
+        name_case(
+            "a root, 20 digits",
+            &ok,
+            "Ok",
+            "roots/00000000000000000001.chx",
+            "root",
+        ),
+        name_case(
+            "a root of 19 digits",
+            &bad,
+            "NameMismatch",
+            "roots/0000000000000000001.chx",
+            "",
+        ),
+        name_case(
+            "a root of 21 digits",
+            &bad,
+            "NameMismatch",
+            "roots/000000000000000000001.chx",
+            "",
+        ),
+        name_case(
+            "root 0",
+            &bad,
+            "NameMismatch",
+            "roots/00000000000000000000.chx",
+            "",
+        ),
+        name_case(
+            "a root without padding",
+            &bad,
+            "NameMismatch",
+            "roots/1.chx",
+            "",
+        ),
+        name_case(
+            "a name that fits no pattern is ignored",
+            &ok,
+            "Ok",
+            "roots/notes.txt",
+            "ignored",
+        ),
+        name_case(
+            "a root with a letter among the digits is ignored",
+            &ok,
+            "Ok",
+            "roots/0000000000000000000a.chx",
+            "ignored",
+        ),
+        name_case("a config", &ok, "Ok", "configs/1.chx", "config"),
+        name_case(
+            "a config with a leading zero",
+            &bad,
+            "NameMismatch",
+            "configs/01.chx",
+            "",
+        ),
+        name_case("an epoch file", &ok, "Ok", "keys/epoch-2.chx", "epoch"),
+        name_case(
+            "an epoch with a leading zero",
+            &bad,
+            "NameMismatch",
+            "keys/epoch-02.chx",
+            "",
+        ),
+        name_case("a keyring", &ok, "Ok", "keys/keyring-1.chx", "keyring"),
+        name_case(
+            "the vault signing key",
+            &ok,
+            "Ok",
+            "keys/vault-sign.chx",
+            "vault-sign",
+        ),
+        name_case(
+            "an unknown key file is ignored",
+            &ok,
+            "Ok",
+            "keys/other.chx",
+            "ignored",
+        ),
+        name_case(
+            "a slot in lowercase hex",
+            &ok,
+            "Ok",
+            &format!("keys/slot-{}.chx", hex_of(0x5a, 16)),
+            "slot",
+        ),
+        name_case(
+            "a slot in uppercase hex",
+            &bad,
+            "NameMismatch",
+            &format!(
+                "keys/slot-{}.chx",
+                hex_of(0x5a, 16).to_uppercase().replace("5A", "AA")
+            ),
+            "",
+        ),
+        name_case("a device set", &ok, "Ok", "devices/set-3.chx", "device-set"),
+        name_case(
+            "a device set with a leading zero",
+            &bad,
+            "NameMismatch",
+            "devices/set-03.chx",
+            "",
+        ),
+        name_case(
+            "a device certificate",
+            &ok,
+            "Ok",
+            &format!("devices/{}.chx", hex_of(0x01, 16)),
+            "certificate",
+        ),
+        name_case(
+            "a shard in lowercase hex",
+            &ok,
+            "Ok",
+            &shard("ab", &lower),
+            "shard",
+        ),
+        name_case(
+            "a shard in uppercase hex",
+            &bad,
+            "NameMismatch",
+            &shard("AB", &upper),
+            "",
+        ),
+        name_case(
+            "a shard in a folder that is not its first two characters",
+            &bad,
+            "NameMismatch",
+            &shard("cd", &lower),
+            "",
+        ),
+        name_case(
+            "a shard in a folder of one character",
+            &bad,
+            "NameMismatch",
+            &shard("a", &lower),
+            "",
+        ),
+        name_case(
+            "a shard of zeros",
+            &bad,
+            "NameMismatch",
+            &shard("00", &hex_of(0, 32)),
+            "",
+        ),
+    ]
+}
+
+/// A reference reading of FS-91: which of `roots` (seq, `issued_at`) are kept at `now`.
+fn kept(roots: &[(u64, u64)], now: u64, min_age: u64, min_count: usize, max_age: u64) -> Vec<u64> {
+    let mut order: Vec<(u64, u64)> = roots.to_vec();
+    order.sort_by_key(|root| std::cmp::Reverse(root.0));
+    let mut out: Vec<u64> = Vec::new();
+    for (rank, (seq, issued)) in order.iter().enumerate() {
+        let age = now.saturating_sub(*issued);
+        let newest = rank == 0;
+        if newest || (age <= max_age && (age <= min_age || rank < min_count)) {
+            out.push(*seq);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+const DAY: u64 = 86_400;
+const NOW: u64 = 100 * DAY;
+
+fn retention_case(comment: &'static str, ages_days: &[u64]) -> TestCase {
+    let roots: Vec<(u64, u64)> = ages_days
+        .iter()
+        .enumerate()
+        .map(|(i, days)| (i as u64 + 1, NOW - days * DAY))
+        .collect();
+    let seqs: Vec<i64> = roots.iter().map(|r| r.0.cast_signed()).collect();
+    let issued: Vec<i64> = roots.iter().map(|r| r.1.cast_signed()).collect();
+    let keep: Vec<i64> = kept(&roots, NOW, 7 * DAY, 16, 30 * DAY)
+        .into_iter()
+        .map(u64::cast_signed)
+        .collect();
+    TestCase::new(
+        comment,
+        &["Retention"],
+        "Ok",
+        vec![
+            ("now", Input::Int(NOW.cast_signed())),
+            ("seqs", Input::Ints(seqs)),
+            ("issued", Input::Ints(issued)),
+        ],
+    )
+    .with_extra_output("kept", Input::Ints(keep))
+}
+
+fn retention_tests() -> Vec<TestCase> {
+    let sixteen_old: Vec<u64> = vec![10; 20];
+    vec![
+        retention_case("twenty roots under a week old: all kept", &[0; 20]),
+        retention_case("twenty roots of ten days: the last sixteen", &sixteen_old),
+        retention_case("older than thirty days: only the newest", &[40; 20]),
+        retention_case("exactly a week old: kept", &[7, 7, 7]),
+        retention_case("thirty days old is kept, thirty-one is not", &[31, 30, 9]),
+        retention_case("one root of any age is kept", &[50]),
+        retention_case("one root, brand new", &[0]),
+        retention_case("seventeen roots a second past a week: the last sixteen", &{
+            let mut v = vec![7; 17];
+            v[0] = 8;
+            v
+        }),
+        retention_case("a fresh root after old ones", &[45, 44, 43, 0]),
+    ]
+}
+
+/// The decision of a sweep, by the rules of FS-91, from a plain description.
+struct Scenario {
+    /// (seq, issued days ago, shards the root references, whether its walk fails)
+    roots: Vec<(u64, u64, Vec<u32>, bool)>,
+    /// (shard, marked at seq, marked this many days ago)
+    candidates: Vec<(u32, u64, u64)>,
+    grace_days: u64,
+}
+
+impl Scenario {
+    fn text(&self) -> (String, String) {
+        let roots = self
+            .roots
+            .iter()
+            .map(|(seq, days, shards, broken)| {
+                let list: Vec<String> = shards.iter().map(u32::to_string).collect();
+                format!(
+                    "{seq}@{days}{}={}",
+                    if *broken { "!" } else { "" },
+                    list.join(",")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        let candidates = self
+            .candidates
+            .iter()
+            .map(|(shard, seq, days)| format!("{shard}@{seq}@{days}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        (roots, candidates)
+    }
+
+    /// (result, deleted, referenced, remaining) by the rules of FS-91.
+    fn decide(&self) -> (&'static str, Vec<u32>, Vec<u32>, Vec<u32>) {
+        let grace = self.grace_days * DAY;
+        let due = |marked_days: u64| marked_days * DAY >= grace;
+        let due_marks: Vec<u64> = self
+            .candidates
+            .iter()
+            .filter(|c| due(c.2))
+            .map(|c| c.1)
+            .collect();
+        let all: Vec<u32> = self.candidates.iter().map(|c| c.0).collect();
+        let Some(oldest) = due_marks.iter().min().copied() else {
+            return ("ok", vec![], vec![], all);
+        };
+        let issued: Vec<(u64, u64)> = self.roots.iter().map(|r| (r.0, NOW - r.1 * DAY)).collect();
+        let mut walk = kept(&issued, NOW, 7 * DAY, 16, 30 * DAY);
+        walk.extend(self.roots.iter().map(|r| r.0).filter(|seq| *seq >= oldest));
+        walk.sort_unstable();
+        walk.dedup();
+        let mut referenced: Vec<u32> = Vec::new();
+        for root in self.roots.iter().filter(|r| walk.contains(&r.0)) {
+            if root.3 {
+                return ("refused", vec![], vec![], all);
+            }
+            referenced.extend(root.2.iter().copied());
+        }
+        let mut deleted = Vec::new();
+        let mut kept_referenced = Vec::new();
+        let mut remaining = Vec::new();
+        for (shard, _, days) in &self.candidates {
+            if !due(*days) {
+                remaining.push(*shard);
+            } else if referenced.contains(shard) {
+                kept_referenced.push(*shard);
+            } else {
+                deleted.push(*shard);
+            }
+        }
+        ("ok", deleted, kept_referenced, remaining)
+    }
+}
+
+fn join(list: &[u32]) -> String {
+    list.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn sweep_case(comment: &'static str, flags: &[&'static str], scenario: &Scenario) -> TestCase {
+    let (roots, candidates) = scenario.text();
+    let (result, deleted, referenced, remaining) = scenario.decide();
+    TestCase::new(
+        comment,
+        flags,
+        "Ok",
+        vec![
+            ("roots", Input::text(&roots)),
+            ("candidates", Input::text(&candidates)),
+            ("graceDays", Input::Int(scenario.grace_days.cast_signed())),
+        ],
+    )
+    .with_outputs(vec![
+        ("result", Input::text(result)),
+        ("deleted", Input::text(&join(&deleted))),
+        ("referenced", Input::text(&join(&referenced))),
+        ("remaining", Input::text(&join(&remaining))),
+    ])
+}
+
+fn sweep_tests() -> Vec<TestCase> {
+    let sweep = ["Sweep"];
+    let s = |roots: Vec<(u64, u64, Vec<u32>, bool)>, candidates: Vec<(u32, u64, u64)>| Scenario {
+        roots,
+        candidates,
+        grace_days: 1,
+    };
+    vec![
+        sweep_case(
+            "a due candidate that no root references is deleted",
+            &sweep,
+            &s(vec![(2, 0, vec![1], false)], vec![(5, 2, 2)]),
+        ),
+        sweep_case(
+            "a candidate whose grace has not passed stays, whatever the roots say",
+            &["Sweep", "Grace"],
+            &s(vec![(2, 0, vec![1], false)], vec![(5, 2, 0)]),
+        ),
+        sweep_case(
+            "exactly one day after the mark it is due",
+            &["Sweep", "Grace"],
+            &s(vec![(2, 0, vec![1], false)], vec![(5, 2, 1)]),
+        ),
+        sweep_case(
+            "a due candidate that the newest root references is kept and unmarked",
+            &["Sweep", "Referenced"],
+            &s(vec![(2, 0, vec![1, 5], false)], vec![(5, 2, 3)]),
+        ),
+        sweep_case(
+            "a retained older root that references it keeps it",
+            &["Sweep", "Referenced"],
+            &s(
+                vec![(1, 5, vec![5], false), (2, 0, vec![1], false)],
+                vec![(5, 2, 3)],
+            ),
+        ),
+        sweep_case(
+            "a root older than the retention is not consulted when it was before the mark",
+            &["Sweep"],
+            &s(
+                vec![(1, 60, vec![5], false), (3, 0, vec![1], false)],
+                vec![(5, 3, 3)],
+            ),
+        ),
+        sweep_case(
+            "a root committed since the mark is consulted even when it is out of the retention",
+            &["Sweep", "Since"],
+            &s(
+                vec![
+                    (1, 60, vec![1], false),
+                    (2, 59, vec![5], false),
+                    (3, 58, vec![1], false),
+                ],
+                vec![(5, 1, 50)],
+            ),
+        ),
+        sweep_case(
+            "a walk that fails stops the sweep with nothing deleted",
+            &["Sweep", "Failed"],
+            &s(
+                vec![(1, 0, vec![1], true), (2, 0, vec![1], false)],
+                vec![(5, 2, 3), (6, 2, 3)],
+            ),
+        ),
+        sweep_case(
+            "a failed walk of a root that is neither retained nor since the mark does not matter",
+            &["Sweep"],
+            &s(
+                vec![(1, 60, vec![1], true), (3, 0, vec![1], false)],
+                vec![(5, 3, 3)],
+            ),
+        ),
+        sweep_case(
+            "several candidates: some deleted, some referenced, some waiting",
+            &["Sweep", "Referenced", "Grace"],
+            &s(
+                vec![(4, 0, vec![1, 7], false)],
+                vec![(5, 4, 3), (6, 4, 3), (7, 4, 3), (8, 4, 0)],
+            ),
+        ),
+    ]
+}
+
+pub(crate) fn set() -> VectorSet {
+    VectorSet {
+        file: "tv-20-store-and-collection.json",
+        set: "TV-20",
+        structure: "store",
+        seed: None,
+        extra: vec![(
+            "world",
+            "now is day 100; retention 7 days, 16 roots, 30 days; candidates are shard numbers; a root is `seq@days ago=shards`, `!` marks a root whose walk fails",
+        )],
+        notes: vec![
+            (
+                "Names",
+                &["FS-92", "M-44", "T-90"],
+                "A name of a known pattern in canonical form, or one that fits no pattern and is ignored.",
+            ),
+            (
+                "NameMismatch",
+                &["FS-92", "FS-06", "T-90"],
+                "A name of a known shape that is not canonical: uppercase hex, a leading zero, a root that is not 20 digits, a zero value or a folder that is not the first two characters.",
+            ),
+            (
+                "Retention",
+                &["FS-91", "M-44", "T-22"],
+                "At least 7 days and at least the last 16 roots, at most 30 days, the newest always.",
+            ),
+            (
+                "Sweep",
+                &["FS-91", "M-44", "T-22"],
+                "A candidate is deleted only after the grace, and only if no root that could need it references it by a complete walk.",
+            ),
+            (
+                "Grace",
+                &["FS-91", "M-44", "T-22"],
+                "A candidate is due once the grace has passed since it was marked.",
+            ),
+            (
+                "Referenced",
+                &["FS-91", "M-44", "T-22"],
+                "A due candidate that a root references is not deleted and leaves the list.",
+            ),
+            (
+                "Since",
+                &["FS-91", "M-44", "T-22"],
+                "Every root committed since the mark is walked, whatever the retention says.",
+            ),
+            (
+                "Failed",
+                &["FS-91", "M-44", "T-22"],
+                "Any walk that fails means nothing is deleted.",
+            ),
+        ],
+        groups: vec![
+            ("Names", name_tests()),
+            ("Retention", retention_tests()),
+            ("Sweep", sweep_tests()),
+        ],
+    }
+}

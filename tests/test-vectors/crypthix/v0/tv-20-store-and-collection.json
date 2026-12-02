@@ -1,0 +1,950 @@
+{
+  "set": "TV-20",
+  "structure": "store",
+  "formatVersion": 0,
+  "suiteId": 1,
+  "generator": "hand-written (crypthix-vector-gen reproduces it)",
+  "world": "now is day 100; retention 7 days, 16 roots, 30 days; candidates are shard numbers; a root is `seq@days ago=shards`, `!` marks a root whose walk fails",
+  "notes": {
+    "Names": {
+      "cites": [
+        "FS-92",
+        "M-44",
+        "T-90"
+      ],
+      "description": "A name of a known pattern in canonical form, or one that fits no pattern and is ignored."
+    },
+    "NameMismatch": {
+      "cites": [
+        "FS-92",
+        "FS-06",
+        "T-90"
+      ],
+      "description": "A name of a known shape that is not canonical: uppercase hex, a leading zero, a root that is not 20 digits, a zero value or a folder that is not the first two characters."
+    },
+    "Retention": {
+      "cites": [
+        "FS-91",
+        "M-44",
+        "T-22"
+      ],
+      "description": "At least 7 days and at least the last 16 roots, at most 30 days, the newest always."
+    },
+    "Sweep": {
+      "cites": [
+        "FS-91",
+        "M-44",
+        "T-22"
+      ],
+      "description": "A candidate is deleted only after the grace, and only if no root that could need it references it by a complete walk."
+    },
+    "Grace": {
+      "cites": [
+        "FS-91",
+        "M-44",
+        "T-22"
+      ],
+      "description": "A candidate is due once the grace has passed since it was marked."
+    },
+    "Referenced": {
+      "cites": [
+        "FS-91",
+        "M-44",
+        "T-22"
+      ],
+      "description": "A due candidate that a root references is not deleted and leaves the list."
+    },
+    "Since": {
+      "cites": [
+        "FS-91",
+        "M-44",
+        "T-22"
+      ],
+      "description": "Every root committed since the mark is walked, whatever the retention says."
+    },
+    "Failed": {
+      "cites": [
+        "FS-91",
+        "M-44",
+        "T-22"
+      ],
+      "description": "Any walk that fails means nothing is deleted."
+    }
+  },
+  "testGroups": [
+    {
+      "type": "Names",
+      "tests": [
+        {
+          "tcId": 1,
+          "comment": "a root, 20 digits",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "roots/00000000000000000001.chx"
+          },
+          "expect": "Ok",
+          "kind": "root"
+        },
+        {
+          "tcId": 2,
+          "comment": "a root of 19 digits",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "roots/0000000000000000001.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 3,
+          "comment": "a root of 21 digits",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "roots/000000000000000000001.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 4,
+          "comment": "root 0",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "roots/00000000000000000000.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 5,
+          "comment": "a root without padding",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "roots/1.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 6,
+          "comment": "a name that fits no pattern is ignored",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "roots/notes.txt"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 7,
+          "comment": "a root with a letter among the digits is ignored",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "roots/0000000000000000000a.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 8,
+          "comment": "a config",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "configs/1.chx"
+          },
+          "expect": "Ok",
+          "kind": "config"
+        },
+        {
+          "tcId": 9,
+          "comment": "a config with a leading zero",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "configs/01.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 10,
+          "comment": "an epoch file",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "keys/epoch-2.chx"
+          },
+          "expect": "Ok",
+          "kind": "epoch"
+        },
+        {
+          "tcId": 11,
+          "comment": "an epoch with a leading zero",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "keys/epoch-02.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 12,
+          "comment": "a keyring",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "keys/keyring-1.chx"
+          },
+          "expect": "Ok",
+          "kind": "keyring"
+        },
+        {
+          "tcId": 13,
+          "comment": "the vault signing key",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "keys/vault-sign.chx"
+          },
+          "expect": "Ok",
+          "kind": "vault-sign"
+        },
+        {
+          "tcId": 14,
+          "comment": "an unknown key file is ignored",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "keys/other.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 15,
+          "comment": "a slot in lowercase hex",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "keys/slot-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a.chx"
+          },
+          "expect": "Ok",
+          "kind": "slot"
+        },
+        {
+          "tcId": 16,
+          "comment": "a slot in uppercase hex",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "keys/slot-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 17,
+          "comment": "a device set",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "devices/set-3.chx"
+          },
+          "expect": "Ok",
+          "kind": "device-set"
+        },
+        {
+          "tcId": 18,
+          "comment": "a device set with a leading zero",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "devices/set-03.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 19,
+          "comment": "a device certificate",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "devices/01010101010101010101010101010101.chx"
+          },
+          "expect": "Ok",
+          "kind": "certificate"
+        },
+        {
+          "tcId": 20,
+          "comment": "a shard in lowercase hex",
+          "flags": [
+            "Names"
+          ],
+          "inputs": {
+            "name": "shards/ab/abababababababababababababababababababababababababababababababab.chx"
+          },
+          "expect": "Ok",
+          "kind": "shard"
+        },
+        {
+          "tcId": 21,
+          "comment": "a shard in uppercase hex",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "shards/AB/ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 22,
+          "comment": "a shard in a folder that is not its first two characters",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "shards/cd/abababababababababababababababababababababababababababababababab.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 23,
+          "comment": "a shard in a folder of one character",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "shards/a/abababababababababababababababababababababababababababababababab.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 24,
+          "comment": "a shard of zeros",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "name": "shards/00/0000000000000000000000000000000000000000000000000000000000000000.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        }
+      ]
+    },
+    {
+      "type": "Retention",
+      "tests": [
+        {
+          "tcId": 25,
+          "comment": "twenty roots under a week old: all kept",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              16,
+              17,
+              18,
+              19,
+              20
+            ],
+            "issued": [
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000,
+              8640000
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20
+          ]
+        },
+        {
+          "tcId": 26,
+          "comment": "twenty roots of ten days: the last sixteen",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              16,
+              17,
+              18,
+              19,
+              20
+            ],
+            "issued": [
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000,
+              7776000
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20
+          ]
+        },
+        {
+          "tcId": 27,
+          "comment": "older than thirty days: only the newest",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              16,
+              17,
+              18,
+              19,
+              20
+            ],
+            "issued": [
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000,
+              5184000
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            20
+          ]
+        },
+        {
+          "tcId": 28,
+          "comment": "exactly a week old: kept",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1,
+              2,
+              3
+            ],
+            "issued": [
+              8035200,
+              8035200,
+              8035200
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "tcId": 29,
+          "comment": "thirty days old is kept, thirty-one is not",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1,
+              2,
+              3
+            ],
+            "issued": [
+              5961600,
+              6048000,
+              7862400
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            2,
+            3
+          ]
+        },
+        {
+          "tcId": 30,
+          "comment": "one root of any age is kept",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1
+            ],
+            "issued": [
+              4320000
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            1
+          ]
+        },
+        {
+          "tcId": 31,
+          "comment": "one root, brand new",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1
+            ],
+            "issued": [
+              8640000
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            1
+          ]
+        },
+        {
+          "tcId": 32,
+          "comment": "seventeen roots a second past a week: the last sixteen",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              16,
+              17
+            ],
+            "issued": [
+              7948800,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200,
+              8035200
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17
+          ]
+        },
+        {
+          "tcId": 33,
+          "comment": "a fresh root after old ones",
+          "flags": [
+            "Retention"
+          ],
+          "inputs": {
+            "now": 8640000,
+            "seqs": [
+              1,
+              2,
+              3,
+              4
+            ],
+            "issued": [
+              4752000,
+              4838400,
+              4924800,
+              8640000
+            ]
+          },
+          "expect": "Ok",
+          "kept": [
+            4
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Sweep",
+      "tests": [
+        {
+          "tcId": 34,
+          "comment": "a due candidate that no root references is deleted",
+          "flags": [
+            "Sweep"
+          ],
+          "inputs": {
+            "roots": "2@0=1",
+            "candidates": "5@2@2",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "5",
+          "referenced": "",
+          "remaining": ""
+        },
+        {
+          "tcId": 35,
+          "comment": "a candidate whose grace has not passed stays, whatever the roots say",
+          "flags": [
+            "Sweep",
+            "Grace"
+          ],
+          "inputs": {
+            "roots": "2@0=1",
+            "candidates": "5@2@0",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "",
+          "referenced": "",
+          "remaining": "5"
+        },
+        {
+          "tcId": 36,
+          "comment": "exactly one day after the mark it is due",
+          "flags": [
+            "Sweep",
+            "Grace"
+          ],
+          "inputs": {
+            "roots": "2@0=1",
+            "candidates": "5@2@1",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "5",
+          "referenced": "",
+          "remaining": ""
+        },
+        {
+          "tcId": 37,
+          "comment": "a due candidate that the newest root references is kept and unmarked",
+          "flags": [
+            "Sweep",
+            "Referenced"
+          ],
+          "inputs": {
+            "roots": "2@0=1,5",
+            "candidates": "5@2@3",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "",
+          "referenced": "5",
+          "remaining": ""
+        },
+        {
+          "tcId": 38,
+          "comment": "a retained older root that references it keeps it",
+          "flags": [
+            "Sweep",
+            "Referenced"
+          ],
+          "inputs": {
+            "roots": "1@5=5;2@0=1",
+            "candidates": "5@2@3",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "",
+          "referenced": "5",
+          "remaining": ""
+        },
+        {
+          "tcId": 39,
+          "comment": "a root older than the retention is not consulted when it was before the mark",
+          "flags": [
+            "Sweep"
+          ],
+          "inputs": {
+            "roots": "1@60=5;3@0=1",
+            "candidates": "5@3@3",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "5",
+          "referenced": "",
+          "remaining": ""
+        },
+        {
+          "tcId": 40,
+          "comment": "a root committed since the mark is consulted even when it is out of the retention",
+          "flags": [
+            "Sweep",
+            "Since"
+          ],
+          "inputs": {
+            "roots": "1@60=1;2@59=5;3@58=1",
+            "candidates": "5@1@50",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "",
+          "referenced": "5",
+          "remaining": ""
+        },
+        {
+          "tcId": 41,
+          "comment": "a walk that fails stops the sweep with nothing deleted",
+          "flags": [
+            "Sweep",
+            "Failed"
+          ],
+          "inputs": {
+            "roots": "1@0!=1;2@0=1",
+            "candidates": "5@2@3,6@2@3",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "refused",
+          "deleted": "",
+          "referenced": "",
+          "remaining": "5,6"
+        },
+        {
+          "tcId": 42,
+          "comment": "a failed walk of a root that is neither retained nor since the mark does not matter",
+          "flags": [
+            "Sweep"
+          ],
+          "inputs": {
+            "roots": "1@60!=1;3@0=1",
+            "candidates": "5@3@3",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "5",
+          "referenced": "",
+          "remaining": ""
+        },
+        {
+          "tcId": 43,
+          "comment": "several candidates: some deleted, some referenced, some waiting",
+          "flags": [
+            "Sweep",
+            "Referenced",
+            "Grace"
+          ],
+          "inputs": {
+            "roots": "4@0=1,7",
+            "candidates": "5@4@3,6@4@3,7@4@3,8@4@0",
+            "graceDays": 1
+          },
+          "expect": "Ok",
+          "result": "ok",
+          "deleted": "5,6",
+          "referenced": "7",
+          "remaining": "8"
+        }
+      ]
+    }
+  ],
+  "numberOfTests": 43
+}
