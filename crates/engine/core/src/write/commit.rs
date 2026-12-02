@@ -762,6 +762,8 @@ fn start_final_check(
     let held = (commit_nodes.len(), commit_cache.bytes());
     commit_cache.clear();
     commit_nodes.clear();
+    #[cfg(test)]
+    fault::note_commit_caches_after_clear((commit_nodes.len(), commit_cache.bytes()));
     held
 }
 

@@ -256,12 +256,39 @@ fn charge_cache_gated(
     buffers_limit: usize,
     cache_limit: usize,
 ) -> bool {
+    charge_cache_gated_between(
+        waiting,
+        buffers,
+        cache,
+        bytes,
+        buffers_limit,
+        cache_limit,
+        || {},
+    )
+}
+
+/// [`charge_cache_gated`] with `between` run after the charge and before the second look, for a
+/// test that starts a wait there.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", not(miri)))),
+    expect(dead_code, reason = "only Linux locks memory")
+)]
+fn charge_cache_gated_between(
+    waiting: &AtomicUsize,
+    buffers: &AtomicUsize,
+    cache: &AtomicUsize,
+    bytes: usize,
+    buffers_limit: usize,
+    cache_limit: usize,
+    between: impl FnOnce(),
+) -> bool {
     if waiting.load(Ordering::SeqCst) > 0 {
         return false;
     }
     if !charge_cache_on(buffers, cache, bytes, buffers_limit, cache_limit) {
         return false;
     }
+    between();
     if waiting.load(Ordering::SeqCst) > 0 {
         release_cache_on(buffers, cache, bytes, || {});
         return false;
@@ -1006,6 +1033,53 @@ mod tests {
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "the child still counted its parent's wait: {status}"
+        );
+    }
+
+    /// A cache charge that finds a working charge waiting is refused before it charges anything,
+    /// and one that was past that look when the wait began is given back at the second look: in
+    /// both the counts end where they were, and in the second the charge was made and undone.
+    #[test]
+    fn a_cache_charge_is_refused_before_a_wait_and_given_back_after_one_began() {
+        let waiting = AtomicUsize::new(1);
+        let (buffers, cache) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut reached = false;
+        assert!(!charge_cache_gated_between(
+            &waiting,
+            &buffers,
+            &cache,
+            4,
+            10,
+            10,
+            || reached = true
+        ));
+        assert!(
+            !reached,
+            "a waiting charge stops the cache charge before it charges"
+        );
+        let waiting = AtomicUsize::new(0);
+        let mut began = false;
+        assert!(!charge_cache_gated_between(
+            &waiting,
+            &buffers,
+            &cache,
+            4,
+            10,
+            10,
+            || {
+                began = true;
+                assert_eq!(cache.load(Ordering::Acquire), 4, "charged");
+                waiting.store(1, Ordering::SeqCst);
+            }
+        ));
+        assert!(began);
+        assert_eq!(
+            (
+                buffers.load(Ordering::Acquire),
+                cache.load(Ordering::Acquire)
+            ),
+            (0, 0),
+            "given back at the second look"
         );
     }
 }

@@ -44,6 +44,8 @@ thread_local! {
     static ARMED: RefCell<Vec<(MetaKind, Fault)>> = const { RefCell::new(Vec::new()) };
     static HANDED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     static EXTRA_CANDIDATES: RefCell<Vec<crypthix_types::id::ShardId>> = const { RefCell::new(Vec::new()) };
+    static AFTER_CLEAR: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((usize::MAX, usize::MAX)) };
     static FINAL_CACHES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     static PACK_CACHES: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
     static PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -88,6 +90,17 @@ pub(crate) fn last_final_check_caches() -> [usize; 2] {
 /// The final check ended with these many nodes in its own cache and in the commit's.
 pub(crate) fn note_final_check_caches(lens: [usize; 2]) {
     FINAL_CACHES.with(|caches| caches.set(lens));
+}
+
+/// The nodes and pack bytes the commit's own caches held right after the final check began and
+/// let go of them (`usize::MAX` twice if no commit ran on this thread).
+pub(crate) fn last_commit_caches_after_clear() -> (usize, usize) {
+    AFTER_CLEAR.with(std::cell::Cell::get)
+}
+
+/// The commit's own caches held these many nodes and pack bytes after they were let go of.
+pub(crate) fn note_commit_caches_after_clear(held: (usize, usize)) {
+    AFTER_CLEAR.with(|cell| cell.set(held));
 }
 
 /// The bytes the commit's three caches of packs held when they were last read (its lookups, the

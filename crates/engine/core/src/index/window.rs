@@ -164,4 +164,20 @@ mod tests {
         };
         assert_eq!(first(&mut window, &mut source, &key(1)), Some(key(1)));
     }
+
+    /// A cleared window answers nothing it held: the next lookup reads a batch again.
+    #[test]
+    fn a_cleared_window_reads_again() {
+        let mut source = Source {
+            count: 10,
+            fetches: 0,
+        };
+        let mut window = Window::default();
+        assert_eq!(first(&mut window, &mut source, &key(3)), Some(key(3)));
+        assert_eq!(first(&mut window, &mut source, &key(4)), Some(key(4)));
+        assert_eq!(source.fetches, 1, "the batch answered the second");
+        window.clear();
+        assert_eq!(first(&mut window, &mut source, &key(4)), Some(key(4)));
+        assert_eq!(source.fetches, 2, "a cleared window reads again");
+    }
 }

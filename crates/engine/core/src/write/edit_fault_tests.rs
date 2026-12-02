@@ -179,6 +179,13 @@ fn the_final_check_keeps_the_nodes_it_verified_in_a_cache_of_its_own() {
         commit_nodes > 0,
         "the commit's lookups kept nothing: {commit_nodes}"
     );
+    // And they are let go of when the check begins: it never reads them, and they are not held
+    // through it.
+    assert_eq!(
+        fault::last_commit_caches_after_clear(),
+        (0, 0),
+        "the commit's own caches were kept through the final check"
+    );
 }
 
 /// Each fault in each tree: the commit fails, and no root is put.
