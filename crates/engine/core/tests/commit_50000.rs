@@ -10,7 +10,7 @@ use crypthix_testkit::MemoryBackend;
 use vault::{TestVault, committed, put_owned};
 
 #[test]
-#[ignore = "slow: 50,000 objects in one commit take about a minute"]
+#[ignore = "slow: 50,000 objects in one commit take about seven minutes"]
 fn one_commit_of_fifty_thousand_new_objects_succeeds() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
