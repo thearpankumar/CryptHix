@@ -1,6 +1,7 @@
 //! Making, unlocking and rotating a vault's keys through the `Backend` trait (FS-31 to FS-39).
 //! Each vault costs Argon2id at its 256 MiB floor, so these run with `--ignored`.
 
+use std::io::Write;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -340,7 +341,7 @@ fn rotation_gives_a_vault_that_opens_with_the_new_root_and_not_the_old() {
 }
 
 #[test]
-#[ignore = "slow: Argon2id, and a store of 200,000 shard files"]
+#[ignore = "slow: Argon2id, and a store of 1,000,000 shard files"]
 fn rotation_reads_and_writes_the_same_whatever_the_size_of_the_vault() {
     let measure = |objects: usize| {
         let backend = MemoryBackend::new();
@@ -375,7 +376,12 @@ fn rotation_reads_and_writes_the_same_whatever_the_size_of_the_vault() {
         )
     };
     let (small_puts, small_bytes, small_time) = measure(1_000);
-    let (large_puts, large_bytes, large_time) = measure(200_000);
+    let (large_puts, large_bytes, large_time) = measure(1_000_000);
+    writeln!(
+        std::io::stdout(),
+
+        "rotation of a vault of 1,000 and of 1,000,000 shards: {small_puts} and {large_puts} writes, {small_bytes} and {large_bytes} bytes, {small_time:?} and {large_time:?}"
+    ).expect("stdout");
     assert_eq!(small_puts, 4);
     assert_eq!(large_puts, small_puts, "the number of writes");
     let (low, high) = (small_bytes * 9 / 10, small_bytes * 11 / 10);
