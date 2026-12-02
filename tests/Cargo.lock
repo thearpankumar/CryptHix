@@ -301,6 +301,7 @@ dependencies = [
 name = "crypthix-vector-gen"
 version = "0.0.0"
 dependencies = [
+ "argon2",
  "blake3",
  "chacha20poly1305",
  "crypthix-crypto",

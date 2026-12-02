@@ -21,6 +21,7 @@ paths = [
     '''^tests/test-vectors/crypthix/v0/tv-05-cx-aead\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-06-key-wraps\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-07-chunk-blob\.json$''',
+    '''^tests/test-vectors/crypthix/v0/tv-08-share-slots\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-09-epoch-files\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-14-trust-files\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-16-shares\.json$''',

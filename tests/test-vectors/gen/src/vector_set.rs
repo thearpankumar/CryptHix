@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use crate::json::Json;
 use crate::test_case::TestCase;
 use crate::{
-    tv02, tv03, tv04, tv05, tv06, tv07, tv09, tv10, tv11, tv12, tv13, tv14, tv16, tv17, tv21, tv22,
+    tv02, tv03, tv04, tv05, tv06, tv07, tv08, tv09, tv10, tv11, tv12, tv13, tv14, tv16, tv17, tv21,
+    tv22,
 };
 
 /// What the generator writes into the `generator` field of a set with no randomness.
@@ -127,6 +128,7 @@ pub fn sets() -> Vec<VectorSet> {
         tv05::set(),
         tv06::set(),
         tv07::set(),
+        tv08::set(),
         tv09::set(),
         tv10::set(),
         tv22::set(),

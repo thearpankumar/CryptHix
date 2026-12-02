@@ -47,7 +47,7 @@ allow-wildcard-paths = true
 # (tests/deny.toml must equal this file), so each sees a few wrappers that only the other uses.
 deny = [
     { crate = "aes-gcm", wrappers = ["crypthix-crypto"] },
-    { crate = "argon2", wrappers = ["crypthix-crypto"] },
+    { crate = "argon2", wrappers = ["crypthix-crypto", "crypthix-vector-gen"], reason = "the generator derives the TV-08 slot keys with its own call, from RFC 9106" },
     { crate = "aws-lc-rs", wrappers = ["crypthix-crypto"] },
     { crate = "blake2", wrappers = ["argon2"], reason = "only inside Argon2id" },
     { crate = "blake3", wrappers = ["crypthix-crypto", "crypthix-vector-gen"] },

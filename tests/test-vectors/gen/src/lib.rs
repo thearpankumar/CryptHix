@@ -27,6 +27,7 @@ mod tv04;
 mod tv05;
 mod tv06;
 mod tv07;
+mod tv08;
 mod tv09;
 mod tv10;
 mod tv10_candidates;

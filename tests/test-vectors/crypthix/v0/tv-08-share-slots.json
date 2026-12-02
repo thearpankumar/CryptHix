@@ -1,0 +1,585 @@
+{
+  "set": "TV-08",
+  "structure": "share-slot",
+  "formatVersion": 0,
+  "suiteId": 1,
+  "generator": "crypthix-vector-gen, seeded test-rng stream, independent section 7 code",
+  "seed": "e8033cf399ba8ef3b3caaf84c3eaadfc0b635b1cb5c9f3295e7efd736cf9aa82",
+  "notes": {
+    "SlotParse": {
+      "cites": [
+        "FS-40",
+        "FS-41",
+        "M-10"
+      ],
+      "description": "A slot's clear fields are checked, the KDF parameters among them, before any KDF runs."
+    },
+    "Floor": {
+      "cites": [
+        "FS-41",
+        "M-10",
+        "T-26"
+      ],
+      "description": "An Argon2id parameter below its floor is `KdfBelowFloor`, which a tampered file could ask for to weaken the KDF."
+    },
+    "Ceiling": {
+      "cites": [
+        "FS-41",
+        "M-10",
+        "T-26"
+      ],
+      "description": "A parameter above its ceiling, or m × t above 16 GiB·passes, is `KdfAboveCeiling`, which stops a tampered file from hanging the daemon; the values at the ceilings are accepted."
+    },
+    "SlotFields": {
+      "cites": [
+        "FS-40",
+        "FS-20",
+        "M-10"
+      ],
+      "description": "A slot needs a passphrase kind, Argon2id version 19, a threshold of 1 in Phase 1 and the fields of 9.1."
+    },
+    "ZeroKey": {
+      "cites": [
+        "FS-03",
+        "FS-04",
+        "T-26"
+      ],
+      "description": "A zero salt, ID or version is refused."
+    },
+    "SlotOpen": {
+      "cites": [
+        "FS-40",
+        "M-10",
+        "T-26"
+      ],
+      "description": "A slot opens with its passphrase, which is the Argon2id of the salt and parameters it states; slow: Argon2id at the floor."
+    },
+    "Normalization": {
+      "cites": [
+        "FS-41",
+        "M-10",
+        "T-25"
+      ],
+      "description": "A passphrase is normalized with NFKC (section 9.1) before the KDF, so composed and decomposed text open the same slot."
+    },
+    "KdfBound": {
+      "cites": [
+        "FS-40",
+        "M-10",
+        "T-26"
+      ],
+      "description": "The wrap's AAD covers every clear field, the whole KDF block and unknown keys included, so changing any of them fails the wrap."
+    },
+    "WrapMoved": {
+      "cites": [
+        "FS-40",
+        "M-8",
+        "T-35"
+      ],
+      "description": "A slot does not open for another vault."
+    }
+  },
+  "testGroups": [
+    {
+      "type": "SlotParse",
+      "tests": [
+        {
+          "tcId": 1,
+          "comment": "a slot at the floors",
+          "flags": [
+            "SlotParse"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Ok",
+          "mCost": 262144,
+          "tCost": 3,
+          "parallelism": 1,
+          "slotId": "ee0e8fdd613f9afdd8db58f63d7cf20d"
+        },
+        {
+          "tcId": 2,
+          "comment": "m at the ceiling, t = 4, p = 1 (m × t at its cap)",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00400000230424012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Ok",
+          "mCost": 4194304,
+          "tCost": 4,
+          "parallelism": 1,
+          "slotId": "ee0e8fdd613f9afdd8db58f63d7cf20d"
+        },
+        {
+          "tcId": 3,
+          "comment": "t at its ceiling of 32 with m = 524,288 (m × t at its cap)",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cea82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a0008000023182024012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Ok",
+          "mCost": 524288,
+          "tCost": 32,
+          "parallelism": 1,
+          "slotId": "ee0e8fdd613f9afdd8db58f63d7cf20d"
+        },
+        {
+          "tcId": 4,
+          "comment": "p at its ceiling of 4",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324042558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Ok",
+          "mCost": 262144,
+          "tCost": 3,
+          "parallelism": 4,
+          "slotId": "ee0e8fdd613f9afdd8db58f63d7cf20d"
+        },
+        {
+          "tcId": 5,
+          "comment": "m one KiB below the floor",
+          "flags": [
+            "Floor"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a0003ffff230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfBelowFloor"
+        },
+        {
+          "tcId": 6,
+          "comment": "t = 2",
+          "flags": [
+            "Floor"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230224012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfBelowFloor"
+        },
+        {
+          "tcId": 7,
+          "comment": "p = 0",
+          "flags": [
+            "Floor"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324002558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfBelowFloor"
+        },
+        {
+          "tcId": 8,
+          "comment": "m of 8 KiB, the cheap parameters of a tampered file",
+          "flags": [
+            "Floor"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000c9a82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a6200121132208230124012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfBelowFloor"
+        },
+        {
+          "tcId": 9,
+          "comment": "m one KiB above the ceiling",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00400001230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfAboveCeiling"
+        },
+        {
+          "tcId": 10,
+          "comment": "t = 33",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cea82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a0004000023182124012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfAboveCeiling"
+        },
+        {
+          "tcId": 11,
+          "comment": "p = 5",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324052558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfAboveCeiling"
+        },
+        {
+          "tcId": 12,
+          "comment": "m × t over its cap: m at the ceiling, t = 5",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00400000230524012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfAboveCeiling"
+        },
+        {
+          "tcId": 13,
+          "comment": "m of 2^32 - 1 and t of 2^32 - 1",
+          "flags": [
+            "Ceiling"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000d1a82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221affffffff231affffffff24012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfAboveCeiling"
+        },
+        {
+          "tcId": 14,
+          "comment": "below a floor and above a ceiling: the floor decides",
+          "flags": [
+            "Floor"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000caa82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113220123182124012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "KdfBelowFloor"
+        },
+        {
+          "tcId": 15,
+          "comment": "kdf_id 2",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620022113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 16,
+          "comment": "Argon2 version 16",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012110221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 17,
+          "comment": "a passphrase slot with no kdf block",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a00000001020100000000009aa72050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250227586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 18,
+          "comment": "a TPM slot kind (reserved P3)",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210322502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 19,
+          "comment": "a slot kind of 6",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210622502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 20,
+          "comment": "a threshold above 1, not yet supported",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012402250326a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Feature"
+        },
+        {
+          "tcId": 21,
+          "comment": "a threshold above the share count",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012403250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 22,
+          "comment": "a share count of 17",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401251126a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 23,
+          "comment": "a salt of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a0004000023032401255820000000000000000000000000000000000000000000000000000000000000000027586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 24,
+          "comment": "a slot ID of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda8205000000000000000000000000000000000210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 25,
+          "comment": "a share set version of 0",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cda82050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923002401250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 26,
+          "comment": "an unknown critical key",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000cfa92050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a2900"
+          },
+          "expect": "UnknownCritical"
+        },
+        {
+          "tcId": 27,
+          "comment": "an unknown non-critical key",
+          "flags": [
+            "SlotFields"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a0000000102010000000000d1a91903e8002050ee0e8fdd613f9afdd8db58f63d7cf20d210122502b8cac85ec24cc0cc59891f90c5e69e923012401250226a620012113221a00040000230324012558206906829a516432084a10b080da331e2d50392c90787b1411c2d0f2635a13c6d527586a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+          },
+          "expect": "Ok",
+          "mCost": 262144,
+          "tCost": 3,
+          "parallelism": 1,
+          "slotId": "ee0e8fdd613f9afdd8db58f63d7cf20d"
+        }
+      ]
+    },
+    {
+      "type": "SlotOpen",
+      "tests": [
+        {
+          "tcId": 28,
+          "comment": "a passphrase slot",
+          "flags": [
+            "SlotOpen"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Ok",
+          "x": 1,
+          "y": "5b1b6fed590b04bd0247f533171a49b1263081f11777f39a038e0020b73ceb01"
+        },
+        {
+          "tcId": 29,
+          "comment": "the passphrase in decomposed form opens it too (NFKC)",
+          "flags": [
+            "Normalization"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Ok",
+          "x": 1,
+          "y": "5b1b6fed590b04bd0247f533171a49b1263081f11777f39a038e0020b73ceb01"
+        },
+        {
+          "tcId": 30,
+          "comment": "a wrong passphrase",
+          "flags": [
+            "SlotOpen"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 124",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 31,
+          "comment": "the slot opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "vaultId": "afb43afeca94dfe1545edd2bf0add2d3",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 32,
+          "comment": "the salt changed by one bit",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820798469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 33,
+          "comment": "m raised by one KiB",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000123032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 34,
+          "comment": "t raised by one",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023042401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 35,
+          "comment": "p raised by one",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032402255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 36,
+          "comment": "an unknown key added to the slot",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000d1a91903e80020508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 37,
+          "comment": "the share set ID changed",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508281089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 38,
+          "comment": "the share set version changed",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23022401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 39,
+          "comment": "the slot ID changed",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508237917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250226a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 40,
+          "comment": "the share count changed",
+          "flags": [
+            "KdfBound"
+          ],
+          "inputs": {
+            "vaultId": "d5f6cefe74a2571e7a8b5aa5dcc04019",
+            "passphrase": "café au lait 123",
+            "file": "894348580d0a1a0a0000000102010000000000cda820508337917f0f8b78cdc3e260cc62c79100210122508381089c6dee9a64c525a8ec2826e44f23012401250326a620012113221a0004000023032401255820788469db9b4b0752b308c5cf39ed6681c34cfbffedce12cfbb87a644fa9126ce27586ad31a16478e8a6cf690728d79e3e9fd09d5e40a5e4a6bcf697b22740112af0f0bbc9afa502aa381cabf400fd906891d39534c63fb553a8bcc4b9ea4ec3934d2ab45f08447fb9e09eb9489cb6322e6a22befa0784acadad16d191ac5cf03653e0d9c0d3941ad29b3294257"
+          },
+          "expect": "Decrypt"
+        }
+      ]
+    }
+  ],
+  "numberOfTests": 40
+}
