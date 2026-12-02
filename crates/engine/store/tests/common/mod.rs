@@ -1,6 +1,8 @@
 //! Helpers shared by the store tests.
 #![allow(dead_code, reason = "each test file uses some of the helpers")]
 
+pub(crate) mod sim_fs;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
