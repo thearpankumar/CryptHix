@@ -53,12 +53,17 @@ struct World {
     revoked: bool,
     min_set_seq: u64,
     min_set_hash: [u8; 32],
+    /// The config's `min_format_version` and feature bits, which a root must not go below.
+    config_min_format: u64,
+    config_features: (u64, u64, u64),
 }
 
 const WORLD: World = World {
     revoked: false,
     min_set_seq: 1,
     min_set_hash: [0x31; 32],
+    config_min_format: 0,
+    config_features: (0, 0, 0),
 };
 
 fn root_hash(file: &[u8]) -> [u8; 32] {
@@ -115,6 +120,22 @@ fn root_case(
                 Input::Int(world.min_set_seq.cast_signed()),
             ),
             ("minDeviceSetHash", Input::bytes(&world.min_set_hash)),
+            (
+                "configMinFormat",
+                Input::Int(world.config_min_format.cast_signed()),
+            ),
+            (
+                "configFeaturesCompat",
+                Input::Int(world.config_features.0.cast_signed()),
+            ),
+            (
+                "configFeaturesRoCompat",
+                Input::Int(world.config_features.1.cast_signed()),
+            ),
+            (
+                "configFeaturesIncompat",
+                Input::Int(world.config_features.2.cast_signed()),
+            ),
         ],
     );
     match chain {
@@ -270,6 +291,39 @@ fn root_tests() -> Vec<TestCase> {
                 ..after(1, 0x21)
             },
             WORLD,
+        ),
+        root_case(
+            "the root's minimum format is below the config's",
+            &["Downgrade"],
+            "Downgrade",
+            None,
+            &file_one,
+            NOTHING,
+            World {
+                config_min_format: 1,
+                ..WORLD
+            },
+        ),
+        root_case(
+            "the root's minimum format is above its own format",
+            &["Downgrade"],
+            "Downgrade",
+            None,
+            &body_file(&with(&one, -5, cbor::uint(1))),
+            NOTHING,
+            WORLD,
+        ),
+        root_case(
+            "the root drops a feature bit the config has",
+            &["Downgrade"],
+            "Downgrade",
+            None,
+            &file_one,
+            NOTHING,
+            World {
+                config_features: (1 << 7, 0, 0),
+                ..WORLD
+            },
         ),
         root_case(
             "old state restored: a copy of the state from before roots 3 and 4, root 5 is accepted with a gap (not detected in Phase 1, FS-81)",

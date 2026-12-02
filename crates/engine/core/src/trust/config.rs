@@ -176,6 +176,20 @@ impl ConfigFile {
         &self.root_commit
     }
 
+    /// Checks that the config was read from the name it has: `configs/<n>.chx` holds the config
+    /// of that sequence (FS-92).
+    ///
+    /// # Errors
+    ///
+    /// `NameMismatch` if the config's sequence is not `name`.
+    pub fn check_name(&self, name: ConfigSeq) -> Result<(), FormatError> {
+        if self.config_seq == name {
+            Ok(())
+        } else {
+            Err(FormatError::NameMismatch)
+        }
+    }
+
     /// `config_seq`, for the device state.
     #[must_use]
     pub const fn config_seq(&self) -> ConfigSeq {

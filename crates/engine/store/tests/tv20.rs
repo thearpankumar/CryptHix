@@ -19,8 +19,13 @@ const FILE: &str = "crypthix/v0/tv-20-store-and-collection.json";
 const DAY: u64 = 86_400;
 const NOW: u64 = 100 * DAY;
 
-fn counts() -> [(&'static str, usize); 3] {
-    [("Names", 24), ("Retention", 9), ("Sweep", 10)]
+fn counts() -> [(&'static str, usize); 4] {
+    [
+        ("Names", 24),
+        ("NameValue", 7),
+        ("Retention", 9),
+        ("Sweep", 10),
+    ]
 }
 
 fn kind_of(key: &StoreKey) -> &'static str {
@@ -91,6 +96,56 @@ fn names() {
         };
         assert_eq!((files, odd), expected, "{}: listing", comment(test));
         std::fs::remove_file(&path).expect("removes");
+    }
+}
+
+#[test]
+fn a_name_must_carry_the_value_in_the_file() {
+    // FS-92: `configs/<n>`, `devices/set-<n>` and `devices/<device_id>` must equal the file's
+    // own value, else `NameMismatch`; the file itself opens either way.
+    use crypthix_core::root::VerifiedCertificate;
+    use crypthix_core::root::VerifiedDeviceSet;
+    use crypthix_core::trust::ConfigFile;
+    use crypthix_crypto::sign::VerifyingKey;
+    use crypthix_types::id::VaultId;
+    let set = VectorSet::load_exact(FILE, &counts());
+    for test in set.group("NameValue") {
+        let key = StoreKey::parse(common::input_text(test, "name"))
+            .expect("a canonical name")
+            .expect("of a known pattern");
+        let file = common::input(test, "file");
+        let vault =
+            VaultId::try_from_bytes(common::input(test, "vaultId").try_into().expect("16 bytes"))
+                .expect("non-zero");
+        let master = || {
+            VerifyingKey::from_bytes(&common::input(test, "masterPk").try_into().expect("32"))
+                .expect("a good key")
+        };
+        let checked = match (common::input_text(test, "kind"), &key) {
+            ("config", StoreKey::Config(name)) => ConfigFile::open(&file, &vault, None)
+                .expect("opens")
+                .check_name(*name),
+            ("device-set", StoreKey::DeviceSet(name)) => {
+                VerifiedDeviceSet::open(&file, &master(), &vault)
+                    .expect("opens")
+                    .check_name(*name)
+            }
+            ("certificate", StoreKey::DeviceCertificate(name)) => {
+                VerifiedCertificate::open(&file, &master(), &vault)
+                    .expect("opens")
+                    .check_name(name)
+            }
+            (kind, key) => panic!("{kind} under {key}: not a kind of this group"),
+        };
+        match expect(test) {
+            "Ok" => assert_eq!(checked, Ok(()), "{}", comment(test)),
+            name => assert_eq!(
+                checked.map_err(crypthix_types::format_error::FormatError::name),
+                Err(name),
+                "{}",
+                comment(test)
+            ),
+        }
     }
 }
 

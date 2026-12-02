@@ -1,7 +1,11 @@
 //! TV-20: store names (FS-92), root retention and the sweep of garbage collection (FS-91).
 //!
+//! Also the value in a name against the value in the file (FS-92).
+//!
 //! Not in this set yet: the golden tiny vault (a whole `store/` directory) and the crash
 //! vectors; the crash points are exercised by `crates/engine/store/tests` instead.
+
+use std::fmt::Write;
 
 use crate::test_case::{Input, TestCase};
 use crate::vector_set::VectorSet;
@@ -428,6 +432,120 @@ fn sweep_tests() -> Vec<TestCase> {
     ]
 }
 
+fn name_value_case(
+    comment: &'static str,
+    flags: &[&'static str],
+    expect: &'static str,
+    kind: &'static str,
+    name: &str,
+    args: Vec<(&'static str, Input)>,
+    file: &[u8],
+) -> TestCase {
+    let mut inputs = vec![
+        ("kind", Input::text(kind)),
+        ("name", Input::text(name)),
+        ("file", Input::bytes(file)),
+    ];
+    inputs.extend(args);
+    TestCase::new(comment, flags, expect, inputs)
+}
+
+/// A file that opens, read from a name whose number or ID is not the one inside it (FS-92).
+fn name_value_tests() -> Vec<TestCase> {
+    let files = crate::tv14::named_files();
+    let flags = ["NameValue"];
+    let mismatch = ["NameMismatch"];
+    let (config, vault, seq) = files.config.clone();
+    let config_args = || vec![("vaultId", Input::bytes(&vault))];
+    let (set, master, set_vault, set_seq) = files.set.clone();
+    let set_args = || {
+        vec![
+            ("masterPk", Input::bytes(&master)),
+            ("vaultId", Input::bytes(&set_vault)),
+        ]
+    };
+    let (cert, cert_master, cert_vault, device) = files.certificate.clone();
+    let cert_args = || {
+        vec![
+            ("masterPk", Input::bytes(&cert_master)),
+            ("vaultId", Input::bytes(&cert_vault)),
+        ]
+    };
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    };
+    let mut other_device = device;
+    other_device[0] ^= 1;
+    vec![
+        name_value_case(
+            "a config under the name of its own sequence",
+            &flags,
+            "Ok",
+            "config",
+            &format!("configs/{seq}.chx"),
+            config_args(),
+            &config,
+        ),
+        name_value_case(
+            "a config under the name of the next sequence",
+            &mismatch,
+            "NameMismatch",
+            "config",
+            &format!("configs/{}.chx", seq + 1),
+            config_args(),
+            &config,
+        ),
+        name_value_case(
+            "a config under the name of sequence 1",
+            &mismatch,
+            "NameMismatch",
+            "config",
+            "configs/1.chx",
+            config_args(),
+            &config,
+        ),
+        name_value_case(
+            "a device set under the name of its own sequence",
+            &flags,
+            "Ok",
+            "device-set",
+            &format!("devices/set-{set_seq}.chx"),
+            set_args(),
+            &set,
+        ),
+        name_value_case(
+            "a device set under the name of another sequence",
+            &mismatch,
+            "NameMismatch",
+            "device-set",
+            &format!("devices/set-{}.chx", set_seq + 1),
+            set_args(),
+            &set,
+        ),
+        name_value_case(
+            "a certificate under the name of its own device",
+            &flags,
+            "Ok",
+            "certificate",
+            &format!("devices/{}.chx", hex(&device)),
+            cert_args(),
+            &cert,
+        ),
+        name_value_case(
+            "a certificate under the name of another device",
+            &mismatch,
+            "NameMismatch",
+            "certificate",
+            &format!("devices/{}.chx", hex(&other_device)),
+            cert_args(),
+            &cert,
+        ),
+    ]
+}
+
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-20-store-and-collection.json",
@@ -448,6 +566,11 @@ pub(crate) fn set() -> VectorSet {
                 "NameMismatch",
                 &["FS-92", "FS-06", "T-90"],
                 "A name of a known shape that is not canonical: uppercase hex, a leading zero, a root that is not 20 digits, a zero value or a folder that is not the first two characters.",
+            ),
+            (
+                "NameValue",
+                &["FS-92", "FS-06", "T-90"],
+                "A file that opens, under the name that carries its own number or ID.",
             ),
             (
                 "Retention",
@@ -482,6 +605,7 @@ pub(crate) fn set() -> VectorSet {
         ],
         groups: vec![
             ("Names", name_tests()),
+            ("NameValue", name_value_tests()),
             ("Retention", retention_tests()),
             ("Sweep", sweep_tests()),
         ],

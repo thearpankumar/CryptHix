@@ -161,7 +161,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Start"
@@ -184,7 +188,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Unanchored"
@@ -206,7 +214,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Direct"
@@ -228,7 +240,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Gap"
@@ -250,7 +266,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Same"
@@ -272,7 +292,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Rollback"
         },
@@ -293,7 +317,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Fork"
         },
@@ -314,7 +342,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Fork"
         },
@@ -335,7 +367,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Rollback"
         },
@@ -356,7 +392,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Downgrade"
         },
@@ -377,12 +417,91 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Downgrade"
         },
         {
           "tcId": 12,
+          "comment": "the root's minimum format is below the config's",
+          "flags": [
+            "Downgrade"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a000000010901000000000561835904f9ad205001010101010101010101010101010101210122f623002400250126a320002100220027820258200c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c2858200505050505050505050505050505050505050505050505050505050505050505298206582007070707070707070707070707070707070707070707070707070707070707072a825008080808080808080808080808080808582009090909090909090909090909090909090909090909090909090909090909092b1a6553f1002c590428665483b82fb89337df622a536297b57b5d16a3deedb8f1e8a81d4c146d95b28fdbe3b9fc914b840e2faa126af728760d11ab2988e8c46468bb2cbcd066340ce1d45d471daddaab66d6a7dff8e6998def3cca95e4efe2f648d1c450909b4cc0cb3e4e47f481d77a7ae10735624088dc23f676f0235e7d31c78a797503d20b75b0b227d4cc4dab23b472159bacfbab36d7a100d22bde943e0de7acb3345b37849eb1d8ccccbea59cfe298e2f0786eaecf85cb6af86ac002b3d9d1a090330d26dd42a8621f2a7e1e7442e67f668b116ae14eb3ad96c3111596bc62ae79166e0859bfe86eb13ad00cdd42a7383ffd52215debdfbb1d96b826381f41af34efed7bd634eea292da8368264bcac54e0e836e514740ac48ec12e9a96e85df543bb30ef5aff538099904198eee8b98cdaa43cd7cedf4b6ae201ba9139f1ba6bfed867afc5f3a9312df8c02b8609b2f261219131aeb03b1a349b4f004195aa7a8a711ce93f4f8c1c1df6ee377e290130c4813a5d964baf4228655978d3075533e5fb13d2464e0ac52aafa488f51de551e683460de07d426c603378839d2470b5958cd5da04b439bf34b55758322845f5e07fdae1e8b72c70646894618587dd7e3e269d1e577e7d5d3b5638a2e16b5f207afc219e9fda64d931ed9c95a290288d2c26a6673291343103163e63f8f7a15855b7397f4f269a74c29c708e860ad087ca3ce41f1fe35395b73a2439c1353ef7d864a1ac433d0e7064f01010d26c91a3ec550e906de7ba16ae0568963a7c3f9a8d0cbdaaa20bc67f125f62dd2f1cfd87bd0255542ae1ea2c69b1443a38584276d835a69b97dc4d4558c5618b4f2963ac87a3d32c281f8a4090dd125a1058e14a705bb7a1a9eabbe0cb39936e588d108c91330f41ba2d5039f783f98c0ba29697a2f83dbab3642379d6b0c52d00a6bf8ee84117e0c0f56f8f67575c9f62dbc3fd4de28b8ea078af6de09d0645bf7e83315425d4f92440bc4dd7761e59425e72ddbe8636c96ee8cf32c958239fd80c471bf2cbf03c125fa7f34f55ffd54e4305230298d8732d67d44284833932a26e2c0ea416a5c53cd98a3faa876a5283b57d9d0708ca053403c65c7daf184ae75ce7ddfa7ee9df76bbb91ac70bae297c44bae47bd74a90996dc9472fd0b52520b258a377bfa4bdacb7163dd6c76eedeb3fe3c181c94db99716796192af667c1320bedc613e078e12fa40dc3cf1c4394dcd235c754157a5c12b3fff983350e4af4f45007febf663029d2f9ef7221f75686a41f2adb4f36454d275769af1a303351b4069f54db6704f9addca51abab202b9ff810a4e6ac4aafc64aefc3f69a4156dfef7b7040ae3fc1af9dd4e47905c999ee48ed3dec220094baaae19ca4eb5ed3dd00e5462bde883bcca2fa3ebd27c11ad27e329856daaea3852dc9f02e03100e7c27e846de58ba7a6ab0a1b52bb9d6fb59fabb2a241dfdf0c60ab6e3a6004c34ed9c46d78f3f108397f42aec3a37381558207961e7b42041740d700391cc13f4cfd646aa7a0e4fd3ae2fdeadbd4f237da8305840813bc38ededdc9bee7c1cb4bc839adc224e238fcbe9b29b878eb98e7fb5d0c8acd595010e35dd4ae2543649c939947517bc83aa7d6bc487003738de5d61dc604",
+            "lastSeq": 0,
+            "lastHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "lastMinFormat": 0,
+            "lastDeviceSetSeq": 0,
+            "lastFeaturesCompat": 0,
+            "lastFeaturesRoCompat": 0,
+            "lastFeaturesIncompat": 0,
+            "deviceStatus": "active",
+            "minDeviceSetSeq": 1,
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 1,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
+          },
+          "expect": "Downgrade"
+        },
+        {
+          "tcId": 13,
+          "comment": "the root's minimum format is above its own format",
+          "flags": [
+            "Downgrade"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a000000010901000000000561835904f9ad205001010101010101010101010101010101210122f623002401250126a320002100220027820258200c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c2858200505050505050505050505050505050505050505050505050505050505050505298206582007070707070707070707070707070707070707070707070707070707070707072a825008080808080808080808080808080808582009090909090909090909090909090909090909090909090909090909090909092b1a6553f1002c590428665483b82fb89337df622a536297b57b5d16a3deedb8f1e8a81d4c146d95b28fdbe3b9fc914b840e2faa126af728760d11ab2988e8c46468bb2cbcd066340ce1d45d471daddaab66d6a7dff8e6998def3cca95e4efe2f648d1c450909b4cc0cb3e4e47f481d77a7ae10735624088dc23f676f0235e7d31c78a797503d20b75b0b227d4cc4dab23b472159bacfbab36d7a100d22bde943e0de7acb3345b37849eb1d8ccccbea59cfe298e2f0786eaecf85cb6af86ac002b3d9d1a090330d26dd42a8621f2a7e1e7442e67f668b116ae14eb3ad96c3111596bc62ae79166e0859bfe86eb13ad00cdd42a7383ffd52215debdfbb1d96b826381f41af34efed7bd634eea292da8368264bcac54e0e836e514740ac48ec12e9a96e85df543bb30ef5aff538099904198eee8b98cdaa43cd7cedf4b6ae201ba9139f1ba6bfed867afc5f3a9312df8c02b8609b2f261219131aeb03b1a349b4f004195aa7a8a711ce93f4f8c1c1df6ee377e290130c4813a5d964baf4228655978d3075533e5fb13d2464e0ac52aafa488f51de551e683460de07d426c603378839d2470b5958cd5da04b439bf34b55758322845f5e07fdae1e8b72c70646894618587dd7e3e269d1e577e7d5d3b5638a2e16b5f207afc219e9fda64d931ed9c95a290288d2c26a6673291343103163e63f8f7a15855b7397f4f269a74c29c708e860ad087ca3ce41f1fe35395b73a2439c1353ef7d864a1ac433d0e7064f01010d26c91a3ec550e906de7ba16ae0568963a7c3f9a8d0cbdaaa20bc67f125f62dd2f1cfd87bd0255542ae1ea2c69b1443a38584276d835a69b97dc4d4558c5618b4f2963ac87a3d32c281f8a4090dd125a1058e14a705bb7a1a9eabbe0cb39936e588d108c91330f41ba2d5039f783f98c0ba29697a2f83dbab3642379d6b0c52d00a6bf8ee84117e0c0f56f8f67575c9f62dbc3fd4de28b8ea078af6de09d0645bf7e83315425d4f92440bc4dd7761e59425e72ddbe8636c96ee8cf32c958239fd80c471bf2cbf03c125fa7f34f55ffd54e4305230298d8732d67d44284833932a26e2c0ea416a5c53cd98a3faa876a5283b57d9d0708ca053403c65c7daf184ae75ce7ddfa7ee9df76bbb91ac70bae297c44bae47bd74a90996dc9472fd0b52520b258a377bfa4bdacb7163dd6c76eedeb3fe3c181c94db99716796192af667c1320bedc613e078e12fa40dc3cf1c4394dcd235c754157a5c12b3fff983350e4af4f45007febf663029d2f9ef7221f75686a41f2adb4f36454d275769af1a303351b4069f54db6704f9addca51abab202b9ff810a4e6ac4aafc64aefc3f69a4156dfef7b7040ae3fc1af9dd4e47905c999ee48ed3dec220094baaae19ca4eb5ed3dd00e5462bde883bcca2fa3ebd27c11ad27e329856daaea3852dc9f02e03100e7c27e846de58ba7a6ab0a1b52bb9d6fb59fabb2a241dfdf0c60ab6e3a6004c34ed9c46d78f3f108397f42aec3a37381558207961e7b42041740d700391cc13f4cfd646aa7a0e4fd3ae2fdeadbd4f237da8305840012a2b577526bf6c158b8e32c9e0cff558688dd2487913367da23bee63a3f8a18e3fbbacc9505fedffc24f7c5157bd1bfd241888f8810c31441beaa061cb9e04",
+            "lastSeq": 0,
+            "lastHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "lastMinFormat": 0,
+            "lastDeviceSetSeq": 0,
+            "lastFeaturesCompat": 0,
+            "lastFeaturesRoCompat": 0,
+            "lastFeaturesIncompat": 0,
+            "deviceStatus": "active",
+            "minDeviceSetSeq": 1,
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
+          },
+          "expect": "Downgrade"
+        },
+        {
+          "tcId": 14,
+          "comment": "the root drops a feature bit the config has",
+          "flags": [
+            "Downgrade"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a000000010901000000000561835904f9ad205001010101010101010101010101010101210122f623002400250126a320002100220027820258200c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c2858200505050505050505050505050505050505050505050505050505050505050505298206582007070707070707070707070707070707070707070707070707070707070707072a825008080808080808080808080808080808582009090909090909090909090909090909090909090909090909090909090909092b1a6553f1002c590428665483b82fb89337df622a536297b57b5d16a3deedb8f1e8a81d4c146d95b28fdbe3b9fc914b840e2faa126af728760d11ab2988e8c46468bb2cbcd066340ce1d45d471daddaab66d6a7dff8e6998def3cca95e4efe2f648d1c450909b4cc0cb3e4e47f481d77a7ae10735624088dc23f676f0235e7d31c78a797503d20b75b0b227d4cc4dab23b472159bacfbab36d7a100d22bde943e0de7acb3345b37849eb1d8ccccbea59cfe298e2f0786eaecf85cb6af86ac002b3d9d1a090330d26dd42a8621f2a7e1e7442e67f668b116ae14eb3ad96c3111596bc62ae79166e0859bfe86eb13ad00cdd42a7383ffd52215debdfbb1d96b826381f41af34efed7bd634eea292da8368264bcac54e0e836e514740ac48ec12e9a96e85df543bb30ef5aff538099904198eee8b98cdaa43cd7cedf4b6ae201ba9139f1ba6bfed867afc5f3a9312df8c02b8609b2f261219131aeb03b1a349b4f004195aa7a8a711ce93f4f8c1c1df6ee377e290130c4813a5d964baf4228655978d3075533e5fb13d2464e0ac52aafa488f51de551e683460de07d426c603378839d2470b5958cd5da04b439bf34b55758322845f5e07fdae1e8b72c70646894618587dd7e3e269d1e577e7d5d3b5638a2e16b5f207afc219e9fda64d931ed9c95a290288d2c26a6673291343103163e63f8f7a15855b7397f4f269a74c29c708e860ad087ca3ce41f1fe35395b73a2439c1353ef7d864a1ac433d0e7064f01010d26c91a3ec550e906de7ba16ae0568963a7c3f9a8d0cbdaaa20bc67f125f62dd2f1cfd87bd0255542ae1ea2c69b1443a38584276d835a69b97dc4d4558c5618b4f2963ac87a3d32c281f8a4090dd125a1058e14a705bb7a1a9eabbe0cb39936e588d108c91330f41ba2d5039f783f98c0ba29697a2f83dbab3642379d6b0c52d00a6bf8ee84117e0c0f56f8f67575c9f62dbc3fd4de28b8ea078af6de09d0645bf7e83315425d4f92440bc4dd7761e59425e72ddbe8636c96ee8cf32c958239fd80c471bf2cbf03c125fa7f34f55ffd54e4305230298d8732d67d44284833932a26e2c0ea416a5c53cd98a3faa876a5283b57d9d0708ca053403c65c7daf184ae75ce7ddfa7ee9df76bbb91ac70bae297c44bae47bd74a90996dc9472fd0b52520b258a377bfa4bdacb7163dd6c76eedeb3fe3c181c94db99716796192af667c1320bedc613e078e12fa40dc3cf1c4394dcd235c754157a5c12b3fff983350e4af4f45007febf663029d2f9ef7221f75686a41f2adb4f36454d275769af1a303351b4069f54db6704f9addca51abab202b9ff810a4e6ac4aafc64aefc3f69a4156dfef7b7040ae3fc1af9dd4e47905c999ee48ed3dec220094baaae19ca4eb5ed3dd00e5462bde883bcca2fa3ebd27c11ad27e329856daaea3852dc9f02e03100e7c27e846de58ba7a6ab0a1b52bb9d6fb59fabb2a241dfdf0c60ab6e3a6004c34ed9c46d78f3f108397f42aec3a37381558207961e7b42041740d700391cc13f4cfd646aa7a0e4fd3ae2fdeadbd4f237da8305840813bc38ededdc9bee7c1cb4bc839adc224e238fcbe9b29b878eb98e7fb5d0c8acd595010e35dd4ae2543649c939947517bc83aa7d6bc487003738de5d61dc604",
+            "lastSeq": 0,
+            "lastHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "lastMinFormat": 0,
+            "lastDeviceSetSeq": 0,
+            "lastFeaturesCompat": 0,
+            "lastFeaturesRoCompat": 0,
+            "lastFeaturesIncompat": 0,
+            "deviceStatus": "active",
+            "minDeviceSetSeq": 1,
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 128,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
+          },
+          "expect": "Downgrade"
+        },
+        {
+          "tcId": 15,
           "comment": "old state restored: a copy of the state from before roots 3 and 4, root 5 is accepted with a gap (not detected in Phase 1, FS-81)",
           "flags": [
             "OldState"
@@ -398,13 +517,17 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Gap"
         },
         {
-          "tcId": 13,
+          "tcId": 16,
           "comment": "the config pins a newer device set than the root names",
           "flags": [
             "DeviceSet"
@@ -420,12 +543,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 7,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Rollback"
         },
         {
-          "tcId": 14,
+          "tcId": 17,
           "comment": "the root's device set is the config's minimum, with another hash",
           "flags": [
             "DeviceSet"
@@ -441,12 +568,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 6,
-            "minDeviceSetHash": "3232323232323232323232323232323232323232323232323232323232323232"
+            "minDeviceSetHash": "3232323232323232323232323232323232323232323232323232323232323232",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Binding"
         },
         {
-          "tcId": 15,
+          "tcId": 18,
           "comment": "the signer is revoked in the device set",
           "flags": [
             "Revoked"
@@ -462,12 +593,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "revoked",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Revoked"
         },
         {
-          "tcId": 16,
+          "tcId": 19,
           "comment": "a root that names another config",
           "flags": [
             "Binding"
@@ -483,12 +618,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Binding"
         },
         {
-          "tcId": 17,
+          "tcId": 20,
           "comment": "a root that names another device set",
           "flags": [
             "Binding"
@@ -504,12 +643,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Binding"
         },
         {
-          "tcId": 18,
+          "tcId": 21,
           "comment": "a root that names another active epoch file",
           "flags": [
             "Binding"
@@ -525,12 +668,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Binding"
         },
         {
-          "tcId": 19,
+          "tcId": 22,
           "comment": "signer fields that differ from the envelope's signer",
           "flags": [
             "Binding"
@@ -546,12 +693,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Binding"
         },
         {
-          "tcId": 20,
+          "tcId": 23,
           "comment": "signed, with a sealed part that is not a valid seal",
           "flags": [
             "Sealed"
@@ -567,12 +718,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Decrypt"
         },
         {
-          "tcId": 21,
+          "tcId": 24,
           "comment": "one bit of the signature changed",
           "flags": [
             "Signature"
@@ -588,12 +743,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Signature"
         },
         {
-          "tcId": 22,
+          "tcId": 25,
           "comment": "256 device names",
           "flags": [
             "RootCaps"
@@ -609,13 +768,17 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Start"
         },
         {
-          "tcId": 23,
+          "tcId": 26,
           "comment": "257 device names",
           "flags": [
             "RootCaps"
@@ -631,12 +794,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Limit"
         },
         {
-          "tcId": 24,
+          "tcId": 27,
           "comment": "64 superseded share sets",
           "flags": [
             "RootCaps"
@@ -652,13 +819,17 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Ok",
           "chain": "Start"
         },
         {
-          "tcId": 25,
+          "tcId": 28,
           "comment": "65 superseded share sets",
           "flags": [
             "RootCaps"
@@ -674,12 +845,16 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Limit"
         },
         {
-          "tcId": 26,
+          "tcId": 29,
           "comment": "a sealed part with no device names and no superseded share sets: both are written by every writer, an empty list as an empty array",
           "flags": [
             "Schema"
@@ -695,7 +870,11 @@
             "lastFeaturesIncompat": 0,
             "deviceStatus": "active",
             "minDeviceSetSeq": 1,
-            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131"
+            "minDeviceSetHash": "3131313131313131313131313131313131313131313131313131313131313131",
+            "configMinFormat": 0,
+            "configFeaturesCompat": 0,
+            "configFeaturesRoCompat": 0,
+            "configFeaturesIncompat": 0
           },
           "expect": "Schema"
         }
@@ -705,7 +884,7 @@
       "type": "StateFile",
       "tests": [
         {
-          "tcId": 27,
+          "tcId": 30,
           "comment": "a state with one slot record",
           "flags": [
             "StateFile"
@@ -718,7 +897,7 @@
           "lastRootSeq": 5
         },
         {
-          "tcId": 28,
+          "tcId": 31,
           "comment": "no slot records",
           "flags": [
             "StateFile"
@@ -731,7 +910,7 @@
           "lastRootSeq": 5
         },
         {
-          "tcId": 29,
+          "tcId": 32,
           "comment": "16 slot records",
           "flags": [
             "StateFile"
@@ -744,7 +923,7 @@
           "lastRootSeq": 5
         },
         {
-          "tcId": 30,
+          "tcId": 33,
           "comment": "an unknown non-critical key is ignored",
           "flags": [
             "StateFile"
@@ -757,7 +936,7 @@
           "lastRootSeq": 5
         },
         {
-          "tcId": 31,
+          "tcId": 34,
           "comment": "another device's key does not open the state",
           "flags": [
             "Lost"
@@ -769,7 +948,7 @@
           "expect": "StateLost"
         },
         {
-          "tcId": 32,
+          "tcId": 35,
           "comment": "one bit of the MAC changed",
           "flags": [
             "Lost"
@@ -781,7 +960,7 @@
           "expect": "StateLost"
         },
         {
-          "tcId": 33,
+          "tcId": 36,
           "comment": "one bit of the map changed",
           "flags": [
             "Lost"
@@ -793,7 +972,7 @@
           "expect": "StateLost"
         },
         {
-          "tcId": 34,
+          "tcId": 37,
           "comment": "a MAC of zeros",
           "flags": [
             "Lost"
@@ -805,7 +984,7 @@
           "expect": "StateLost"
         },
         {
-          "tcId": 35,
+          "tcId": 38,
           "comment": "the wrong magic",
           "flags": [
             "Preamble"
@@ -817,7 +996,7 @@
           "expect": "Magic"
         },
         {
-          "tcId": 36,
+          "tcId": 39,
           "comment": "a root file's type",
           "flags": [
             "Preamble"
@@ -829,7 +1008,7 @@
           "expect": "NameMismatch"
         },
         {
-          "tcId": 37,
+          "tcId": 40,
           "comment": "cut short",
           "flags": [
             "Preamble"
@@ -841,7 +1020,7 @@
           "expect": "Truncated"
         },
         {
-          "tcId": 38,
+          "tcId": 41,
           "comment": "a byte more",
           "flags": [
             "Preamble"
@@ -853,7 +1032,7 @@
           "expect": "TrailingBytes"
         },
         {
-          "tcId": 39,
+          "tcId": 42,
           "comment": "a body shorter than the MAC",
           "flags": [
             "Preamble"
@@ -865,7 +1044,7 @@
           "expect": "Truncated"
         },
         {
-          "tcId": 40,
+          "tcId": 43,
           "comment": "17 slot records",
           "flags": [
             "Schema"
@@ -877,7 +1056,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 41,
+          "tcId": 44,
           "comment": "slot records out of order",
           "flags": [
             "Schema"
@@ -889,7 +1068,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 42,
+          "tcId": 45,
           "comment": "the same slot twice",
           "flags": [
             "Schema"
@@ -901,7 +1080,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 43,
+          "tcId": 46,
           "comment": "root sequence 0",
           "flags": [
             "Zero"
@@ -913,7 +1092,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 44,
+          "tcId": 47,
           "comment": "root hash of zeros",
           "flags": [
             "Zero"
@@ -925,7 +1104,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 45,
+          "tcId": 48,
           "comment": "the last root key missing",
           "flags": [
             "Schema"
@@ -937,7 +1116,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 46,
+          "tcId": 49,
           "comment": "the feature set missing",
           "flags": [
             "Schema"
@@ -949,7 +1128,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 47,
+          "tcId": 50,
           "comment": "a minimum format of 65536",
           "flags": [
             "Schema"
@@ -961,7 +1140,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 48,
+          "tcId": 51,
           "comment": "an unknown critical key",
           "flags": [
             "Schema"
@@ -975,5 +1154,5 @@
       ]
     }
   ],
-  "numberOfTests": 48
+  "numberOfTests": 51
 }

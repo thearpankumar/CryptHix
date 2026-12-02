@@ -130,6 +130,21 @@ impl VerifiedDeviceSet {
     pub const fn facts(&self) -> &DeviceSetFacts {
         &self.0
     }
+
+    /// Checks that the set was read from the name it has: `devices/set-<n>.chx` holds the set
+    /// of that sequence (FS-92). A backend that serves set 3 under the name of set 5 would
+    /// otherwise show a device a set it never asked for.
+    ///
+    /// # Errors
+    ///
+    /// `NameMismatch` if the set's sequence is not `name`.
+    pub fn check_name(&self, name: DeviceSetSeq) -> Result<(), FormatError> {
+        if self.0.seq == name {
+            Ok(())
+        } else {
+            Err(FormatError::NameMismatch)
+        }
+    }
 }
 
 /// A device certificate that passed FS-75: both signatures, a `sig_pk` that is not weak.
@@ -181,6 +196,20 @@ impl VerifiedCertificate {
             cert_hash,
             capabilities,
             cert_seq,
+        }
+    }
+
+    /// Checks that the certificate was read from the name it has: `devices/<device_id>.chx`
+    /// holds the certificate of that device (FS-92).
+    ///
+    /// # Errors
+    ///
+    /// `NameMismatch` if the certificate's device is not `name`.
+    pub fn check_name(&self, name: &DeviceId) -> Result<(), FormatError> {
+        if self.device_id == *name {
+            Ok(())
+        } else {
+            Err(FormatError::NameMismatch)
         }
     }
 

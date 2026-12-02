@@ -22,6 +22,14 @@
       ],
       "description": "A name of a known shape that is not canonical: uppercase hex, a leading zero, a root that is not 20 digits, a zero value or a folder that is not the first two characters."
     },
+    "NameValue": {
+      "cites": [
+        "FS-92",
+        "FS-06",
+        "T-90"
+      ],
+      "description": "A file that opens, under the name that carries its own number or ID."
+    },
     "Retention": {
       "cites": [
         "FS-91",
@@ -366,10 +374,117 @@
       ]
     },
     {
-      "type": "Retention",
+      "type": "NameValue",
       "tests": [
         {
           "tcId": 25,
+          "comment": "a config under the name of its own sequence",
+          "flags": [
+            "NameValue"
+          ],
+          "inputs": {
+            "kind": "config",
+            "name": "configs/2.chx",
+            "file": "894348580d0a1a0a0000000101010000000001868359011ead20504e97c3361f0e4db766f3823787cddea7215061e361d7e54b0c5985465e3444ae00552258208ce49ab5d3abb8d1ddd9d5677b151989ae067554a91b8719d72893c02837b4c823002400250126a3200021002200275820ad06488ce033f62554b9a1113856882ab58358e07689774f4df6b668bd8bbbbe280229831214162a1a6553f1002b586e3cadd93d0545e793f114192296ab94e81d908f3b7f4ae65c2a1776f8d65fd0a28a4170da814ed233d8ce1be5f82090dfe0835ef7b023f533342e9051feb03212e9a47e74d35e002e135fecae352e6adf16088f423d656e7619521d43fec0e8170ee852d534132cea03171506d2da2ca220012158206dc06ba30c37c442c668b690f6616fdcfcbaf7cbcd4229ba5910ac2fd4e75d17582087832d72812cb26663e063152ab4f5998a4436f396535eaf11a519616966dec958406fd34838b0e44090124cac54ec1ab98f7efcc43c881a46e66d0523ebb7953ebde45bffc1dd6d15fdc1de7244e53782ca09d2059b1c60292c9edc9acaa0743904",
+            "vaultId": "4e97c3361f0e4db766f3823787cddea7"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 26,
+          "comment": "a config under the name of the next sequence",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "kind": "config",
+            "name": "configs/3.chx",
+            "file": "894348580d0a1a0a0000000101010000000001868359011ead20504e97c3361f0e4db766f3823787cddea7215061e361d7e54b0c5985465e3444ae00552258208ce49ab5d3abb8d1ddd9d5677b151989ae067554a91b8719d72893c02837b4c823002400250126a3200021002200275820ad06488ce033f62554b9a1113856882ab58358e07689774f4df6b668bd8bbbbe280229831214162a1a6553f1002b586e3cadd93d0545e793f114192296ab94e81d908f3b7f4ae65c2a1776f8d65fd0a28a4170da814ed233d8ce1be5f82090dfe0835ef7b023f533342e9051feb03212e9a47e74d35e002e135fecae352e6adf16088f423d656e7619521d43fec0e8170ee852d534132cea03171506d2da2ca220012158206dc06ba30c37c442c668b690f6616fdcfcbaf7cbcd4229ba5910ac2fd4e75d17582087832d72812cb26663e063152ab4f5998a4436f396535eaf11a519616966dec958406fd34838b0e44090124cac54ec1ab98f7efcc43c881a46e66d0523ebb7953ebde45bffc1dd6d15fdc1de7244e53782ca09d2059b1c60292c9edc9acaa0743904",
+            "vaultId": "4e97c3361f0e4db766f3823787cddea7"
+          },
+          "expect": "NameMismatch"
+        },
+        {
+          "tcId": 27,
+          "comment": "a config under the name of sequence 1",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "kind": "config",
+            "name": "configs/1.chx",
+            "file": "894348580d0a1a0a0000000101010000000001868359011ead20504e97c3361f0e4db766f3823787cddea7215061e361d7e54b0c5985465e3444ae00552258208ce49ab5d3abb8d1ddd9d5677b151989ae067554a91b8719d72893c02837b4c823002400250126a3200021002200275820ad06488ce033f62554b9a1113856882ab58358e07689774f4df6b668bd8bbbbe280229831214162a1a6553f1002b586e3cadd93d0545e793f114192296ab94e81d908f3b7f4ae65c2a1776f8d65fd0a28a4170da814ed233d8ce1be5f82090dfe0835ef7b023f533342e9051feb03212e9a47e74d35e002e135fecae352e6adf16088f423d656e7619521d43fec0e8170ee852d534132cea03171506d2da2ca220012158206dc06ba30c37c442c668b690f6616fdcfcbaf7cbcd4229ba5910ac2fd4e75d17582087832d72812cb26663e063152ab4f5998a4436f396535eaf11a519616966dec958406fd34838b0e44090124cac54ec1ab98f7efcc43c881a46e66d0523ebb7953ebde45bffc1dd6d15fdc1de7244e53782ca09d2059b1c60292c9edc9acaa0743904",
+            "vaultId": "4e97c3361f0e4db766f3823787cddea7"
+          },
+          "expect": "NameMismatch"
+        },
+        {
+          "tcId": 28,
+          "comment": "a device set under the name of its own sequence",
+          "flags": [
+            "NameValue"
+          ],
+          "inputs": {
+            "kind": "device-set",
+            "name": "devices/set-4.chx",
+            "file": "894348580d0a1a0a0000000110010000000000b683584fa32050487e43de556b6636a7af25cccd2a294d21042281a3205001010101010101010101010101010101215820070707070707070707070707070707070707070707070707070707070707070722015820d916d50b8b926260ce69491ac46bde636200786df931e2c907bb1ddbfc1d9ce458406bb676497e53ad0c82be7a6d817c2166164da513144f59461621e91f1b719e1a83f7f14253bbbd339d27e3bb95a59acafa27300610fc4609fbd508b20ef79006",
+            "masterPk": "1e1bc248d7c41ae843f3137aa18a3274ab5b3fdae3b407f266751d2c9e92d5b0",
+            "vaultId": "487e43de556b6636a7af25cccd2a294d"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 29,
+          "comment": "a device set under the name of another sequence",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "kind": "device-set",
+            "name": "devices/set-5.chx",
+            "file": "894348580d0a1a0a0000000110010000000000b683584fa32050487e43de556b6636a7af25cccd2a294d21042281a3205001010101010101010101010101010101215820070707070707070707070707070707070707070707070707070707070707070722015820d916d50b8b926260ce69491ac46bde636200786df931e2c907bb1ddbfc1d9ce458406bb676497e53ad0c82be7a6d817c2166164da513144f59461621e91f1b719e1a83f7f14253bbbd339d27e3bb95a59acafa27300610fc4609fbd508b20ef79006",
+            "masterPk": "1e1bc248d7c41ae843f3137aa18a3274ab5b3fdae3b407f266751d2c9e92d5b0",
+            "vaultId": "487e43de556b6636a7af25cccd2a294d"
+          },
+          "expect": "NameMismatch"
+        },
+        {
+          "tcId": 30,
+          "comment": "a certificate under the name of its own device",
+          "flags": [
+            "NameValue"
+          ],
+          "inputs": {
+            "kind": "certificate",
+            "name": "devices/0f5a55cbf80f60b0bae8c5c5b8e54a8c.chx",
+            "file": "894348580d0a1a0a00000001060100000000017883590110a82050487e43de556b6636a7af25cccd2a294d21500f5a55cbf80f60b0bae8c5c5b8e54a8c22582030e94b55141d3967a339c662fc279ec383da0560f7ab9da66f9d847523e98b182303241a6553f1002500260127835854a72050487e43de556b6636a7af25cccd2a294d21500f5a55cbf80f60b0bae8c5c5b8e54a8c22582030e94b55141d3967a339c662fc279ec383da0560f7ab9da66f9d847523e98b182303241a6553f1002500260158206a95cff9588cbfce39b4f27cbe04d45b25bedb6a72af0b63c34ac6bf1806bbc758406476bd30fd9eb07e129c36354050b96a7f261f90baa99af83837102af49fb959955976b38c201d1d6867ba15ab0e8bfe9947ba909a7f7461fb733f0c3413c70f5820d916d50b8b926260ce69491ac46bde636200786df931e2c907bb1ddbfc1d9ce45840aafe6273d3e9fc29d1d1ba0324686b0c4c1fb9c2eca00659a15732832e11feeb8f06ec8ba0d2c6ef86ffe1a7978fc63fdcc99de0910a0f59fef9e38e15aed60c",
+            "masterPk": "1e1bc248d7c41ae843f3137aa18a3274ab5b3fdae3b407f266751d2c9e92d5b0",
+            "vaultId": "487e43de556b6636a7af25cccd2a294d"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 31,
+          "comment": "a certificate under the name of another device",
+          "flags": [
+            "NameMismatch"
+          ],
+          "inputs": {
+            "kind": "certificate",
+            "name": "devices/0e5a55cbf80f60b0bae8c5c5b8e54a8c.chx",
+            "file": "894348580d0a1a0a00000001060100000000017883590110a82050487e43de556b6636a7af25cccd2a294d21500f5a55cbf80f60b0bae8c5c5b8e54a8c22582030e94b55141d3967a339c662fc279ec383da0560f7ab9da66f9d847523e98b182303241a6553f1002500260127835854a72050487e43de556b6636a7af25cccd2a294d21500f5a55cbf80f60b0bae8c5c5b8e54a8c22582030e94b55141d3967a339c662fc279ec383da0560f7ab9da66f9d847523e98b182303241a6553f1002500260158206a95cff9588cbfce39b4f27cbe04d45b25bedb6a72af0b63c34ac6bf1806bbc758406476bd30fd9eb07e129c36354050b96a7f261f90baa99af83837102af49fb959955976b38c201d1d6867ba15ab0e8bfe9947ba909a7f7461fb733f0c3413c70f5820d916d50b8b926260ce69491ac46bde636200786df931e2c907bb1ddbfc1d9ce45840aafe6273d3e9fc29d1d1ba0324686b0c4c1fb9c2eca00659a15732832e11feeb8f06ec8ba0d2c6ef86ffe1a7978fc63fdcc99de0910a0f59fef9e38e15aed60c",
+            "masterPk": "1e1bc248d7c41ae843f3137aa18a3274ab5b3fdae3b407f266751d2c9e92d5b0",
+            "vaultId": "487e43de556b6636a7af25cccd2a294d"
+          },
+          "expect": "NameMismatch"
+        }
+      ]
+    },
+    {
+      "type": "Retention",
+      "tests": [
+        {
+          "tcId": 32,
           "comment": "twenty roots under a week old: all kept",
           "flags": [
             "Retention"
@@ -446,7 +561,7 @@
           ]
         },
         {
-          "tcId": 26,
+          "tcId": 33,
           "comment": "twenty roots of ten days: the last sixteen",
           "flags": [
             "Retention"
@@ -519,7 +634,7 @@
           ]
         },
         {
-          "tcId": 27,
+          "tcId": 34,
           "comment": "older than thirty days: only the newest",
           "flags": [
             "Retention"
@@ -577,7 +692,7 @@
           ]
         },
         {
-          "tcId": 28,
+          "tcId": 35,
           "comment": "exactly a week old: kept",
           "flags": [
             "Retention"
@@ -603,7 +718,7 @@
           ]
         },
         {
-          "tcId": 29,
+          "tcId": 36,
           "comment": "thirty days old is kept, thirty-one is not",
           "flags": [
             "Retention"
@@ -628,7 +743,7 @@
           ]
         },
         {
-          "tcId": 30,
+          "tcId": 37,
           "comment": "one root of any age is kept",
           "flags": [
             "Retention"
@@ -648,7 +763,7 @@
           ]
         },
         {
-          "tcId": 31,
+          "tcId": 38,
           "comment": "one root, brand new",
           "flags": [
             "Retention"
@@ -668,7 +783,7 @@
           ]
         },
         {
-          "tcId": 32,
+          "tcId": 39,
           "comment": "seventeen roots a second past a week: the last sixteen",
           "flags": [
             "Retention"
@@ -735,7 +850,7 @@
           ]
         },
         {
-          "tcId": 33,
+          "tcId": 40,
           "comment": "a fresh root after old ones",
           "flags": [
             "Retention"
@@ -766,7 +881,7 @@
       "type": "Sweep",
       "tests": [
         {
-          "tcId": 34,
+          "tcId": 41,
           "comment": "a due candidate that no root references is deleted",
           "flags": [
             "Sweep"
@@ -783,7 +898,7 @@
           "remaining": ""
         },
         {
-          "tcId": 35,
+          "tcId": 42,
           "comment": "a candidate whose grace has not passed stays, whatever the roots say",
           "flags": [
             "Sweep",
@@ -801,7 +916,7 @@
           "remaining": "5"
         },
         {
-          "tcId": 36,
+          "tcId": 43,
           "comment": "exactly one day after the mark it is due",
           "flags": [
             "Sweep",
@@ -819,7 +934,7 @@
           "remaining": ""
         },
         {
-          "tcId": 37,
+          "tcId": 44,
           "comment": "a due candidate that the newest root references is kept and unmarked",
           "flags": [
             "Sweep",
@@ -837,7 +952,7 @@
           "remaining": ""
         },
         {
-          "tcId": 38,
+          "tcId": 45,
           "comment": "a retained older root that references it keeps it",
           "flags": [
             "Sweep",
@@ -855,7 +970,7 @@
           "remaining": ""
         },
         {
-          "tcId": 39,
+          "tcId": 46,
           "comment": "a root older than the retention is not consulted when it was before the mark",
           "flags": [
             "Sweep"
@@ -872,7 +987,7 @@
           "remaining": ""
         },
         {
-          "tcId": 40,
+          "tcId": 47,
           "comment": "a root committed since the mark is consulted even when it is out of the retention",
           "flags": [
             "Sweep",
@@ -890,7 +1005,7 @@
           "remaining": ""
         },
         {
-          "tcId": 41,
+          "tcId": 48,
           "comment": "a walk that fails stops the sweep with nothing deleted",
           "flags": [
             "Sweep",
@@ -908,7 +1023,7 @@
           "remaining": "5,6"
         },
         {
-          "tcId": 42,
+          "tcId": 49,
           "comment": "a failed walk of a root that is neither retained nor since the mark does not matter",
           "flags": [
             "Sweep"
@@ -925,7 +1040,7 @@
           "remaining": ""
         },
         {
-          "tcId": 43,
+          "tcId": 50,
           "comment": "several candidates: some deleted, some referenced, some waiting",
           "flags": [
             "Sweep",
@@ -946,5 +1061,5 @@
       ]
     }
   ],
-  "numberOfTests": 43
+  "numberOfTests": 50
 }

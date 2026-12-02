@@ -758,6 +758,36 @@ fn selection_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     ]
 }
 
+/// One valid file of each kind that has a number or an ID in its store name (FS-92), with what
+/// a reader opens it with, for the name-against-content vectors of TV-20.
+pub(crate) struct NamedFiles {
+    /// The config file, its vault ID and its `config_seq`.
+    pub(crate) config: (Vec<u8>, [u8; 16], u64),
+    /// The device set file, the master key, the vault ID and its `device_set_seq`.
+    pub(crate) set: (Vec<u8>, [u8; 32], [u8; 16], u64),
+    /// The certificate file, the master key, the vault ID and its `device_id`.
+    pub(crate) certificate: (Vec<u8>, [u8; 32], [u8; 16], [u8; 16]),
+}
+
+pub(crate) fn named_files() -> NamedFiles {
+    let seed = seed();
+    let config = config_fixture(&seed).config;
+    let f = cert_fixture(&seed);
+    let master_pk = public_key(&f.master_seed);
+    let certificate = certificate_file(&f.cert, &plain_build(&f));
+    let (dev_a, hash_a) = ([1u8; 16], [7u8; 32]);
+    let set = set_file(
+        &f.master_seed,
+        "crypthix/v0/sig/device-set",
+        &set_body(&f.vault, 4, &[set_entry(&dev_a, &hash_a, 1, None)]),
+    );
+    NamedFiles {
+        config: (config.file(), config.vault_id, config.seq),
+        set: (set, master_pk, f.vault, 4),
+        certificate: (certificate, master_pk, f.vault, f.cert.device),
+    }
+}
+
 #[allow(clippy::too_many_lines, reason = "the notes of the set")]
 pub(crate) fn set() -> VectorSet {
     let seed = seed();

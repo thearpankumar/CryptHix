@@ -53,6 +53,12 @@ fn run_root(test: &serde_json::Value) -> Result<Chain, ReadError> {
     vault.config.min_device_set_hash =
         Hash32::try_from_bytes(input(test, "minDeviceSetHash").try_into().expect("32"))
             .expect("hash");
+    vault.config.min_format_version = u16::try_from(int(test, "configMinFormat")).expect("fits");
+    vault.config.features = Features::new(
+        int(test, "configFeaturesCompat"),
+        int(test, "configFeaturesRoCompat"),
+        int(test, "configFeaturesIncompat"),
+    );
     if input_text(test, "deviceStatus") == "revoked" {
         vault.set.devices[0].status = DeviceStatus::Revoked;
     }
@@ -74,7 +80,7 @@ fn run_root(test: &serde_json::Value) -> Result<Chain, ReadError> {
 
 #[test]
 fn root_sequences_per_device() {
-    let set = VectorSet::load_exact(FILE, &[("RootSequence", 26), ("StateFile", 22)]);
+    let set = VectorSet::load_exact(FILE, &[("RootSequence", 29), ("StateFile", 22)]);
     for test in set.group("RootSequence") {
         match run_root(test) {
             Ok(chain) => {
@@ -96,7 +102,7 @@ fn root_sequences_per_device() {
 
 #[test]
 fn the_device_state_file() {
-    let set = VectorSet::load_exact(FILE, &[("RootSequence", 26), ("StateFile", 22)]);
+    let set = VectorSet::load_exact(FILE, &[("RootSequence", 29), ("StateFile", 22)]);
     for test in set.group("StateFile") {
         let key = MacKey::from_bytes(input(test, "key").try_into().expect("32")).expect("key");
         match DeviceState::from_file(&input(test, "file"), &key) {
