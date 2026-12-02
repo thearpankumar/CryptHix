@@ -67,6 +67,14 @@ macro_rules! secret_key {
                 })
             }
 
+            /// Whether `other` holds the same bytes, compared in constant time (FS-15). It shows
+            /// no bytes, so a caller can check that two wraps hold one key.
+            #[must_use]
+            pub fn ct_eq(&self, other: &Self) -> bool {
+                use subtle::ConstantTimeEq;
+                bool::from(self.0.bytes().ct_eq(other.0.bytes()))
+            }
+
             /// The protection the key's memory got.
             #[must_use]
             pub fn level(&self) -> crate::secure_mem::Level {

@@ -37,3 +37,16 @@ fn a_miss_is_the_missing_key_format_error() {
         crypthix_crypto::key::KeyError::Format(FormatError::MissingKey)
     );
 }
+
+#[test]
+fn keys_compare_in_constant_time_without_showing_bytes() {
+    let a = KdfKey::from_bytes([9; 32]).expect("key");
+    let same = a.duplicate().expect("slot");
+    let other = KdfKey::from_bytes([8; 32]).expect("key");
+    let mut last_byte = [9; 32];
+    last_byte[31] = 7;
+    let near = KdfKey::from_bytes(last_byte).expect("key");
+    assert!(a.ct_eq(&same));
+    assert!(!a.ct_eq(&other));
+    assert!(!a.ct_eq(&near), "a difference in the last byte counts");
+}
