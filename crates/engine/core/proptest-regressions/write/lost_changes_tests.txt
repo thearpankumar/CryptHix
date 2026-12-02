@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc a7c9a31d3eb50e6c46055eeaf41f6453083e89e671abbe890c95b9ee464cd67d # shrinks to fill = 43, rounds = [[(14, 1677394436, 0)], [(39, 0, 2567996034), (149, 3794727410, 0), (154, 22780160, 0), (41, 517469388, 362490736)]]
+cc 4206af0d4d7578e2a9524e77a690cacd40d7022d23cdb9e2fcf975089b08b7b4 # shrinks to fill = 40, rounds = [[(196, 1286544644, 251174), (14, 949184710, 637643214)]]

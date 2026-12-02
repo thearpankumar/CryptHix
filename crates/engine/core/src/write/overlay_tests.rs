@@ -14,7 +14,7 @@ use crate::root::LastAccepted;
 use crate::test_vault::{TestVault, committed, path};
 use crate::tree::NodeLimits;
 use crate::tree::change_feed::ChangeFeed;
-use crate::write::folder_model_tests::{Model, Node, Op, apply};
+use crate::write::folder_model_tests::{Model, Node, Op, Refusal, apply};
 use crate::write::overlay::{HELD_ENTRIES, Overlay, OverlayFeed};
 use crate::write::{Base, Change};
 
@@ -284,6 +284,12 @@ fn run(rounds: &[Vec<Op>]) {
             for (at, change) in round.iter().enumerate() {
                 let mut next = model.clone();
                 let expected = apply(&mut next, change, &mut token);
+                // The writer refuses a second put of a path the commit made before the overlay
+                // sees it, so the overlay is not driven with one.
+                if expected == Err(Refusal::AlreadyMade) {
+                    continue;
+                }
+                let expected = expected.map_err(|_| ());
                 let got = drive(&mut overlay, Some(&reader), change);
                 assert_eq!(got, expected, "round {n} change {at}: {change:?}");
                 if expected.is_ok() {

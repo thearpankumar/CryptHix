@@ -502,8 +502,11 @@ fn chain(e: &Edited, level: u8, key: u32) -> (BlobRef, Vec<u8>, Vec<BlobId>) {
 fn a_kept_inner_node_whose_last_leaf_reaches_the_new_bound_is_refused_at_every_depth() {
     let e = edited(300, &[]);
     let keys = ring();
-    let mut found = 0;
-    for depth in 1..e.base.level {
+    // The kept node is the first of its level in the base tree (an upper bound the base gives
+    // it) and the last (the base gives none: the new bound is the only one), at two depths each.
+    let mut found = [0, 0];
+    for (variant, depth) in (0..2).flat_map(|v| (1..e.base.level).map(move |d| (v, d))) {
+        let last_child = variant == 1;
         // The children of the base root's level, at `depth` below the root's children.
         let mut r = reader(&e.base, &keys, &e.store);
         let root = r
@@ -513,7 +516,16 @@ fn a_kept_inner_node_whose_last_leaf_reaches_the_new_bound_is_refused_at_every_d
             panic!("inner root")
         };
         // Pick a child at level `depth` (a child of the root has level root - 1; descend).
-        let mut spec = top[0].clone();
+        let pick = |list: &[crate::tree::node::Child<BlobRef>]| {
+            if last_child {
+                list.last()
+            } else {
+                list.first()
+            }
+            .expect("a child")
+            .clone()
+        };
+        let mut spec = pick(&top);
         let mut at = e.base.level - 1;
         while at > depth {
             let node = r
@@ -522,14 +534,14 @@ fn a_kept_inner_node_whose_last_leaf_reaches_the_new_bound_is_refused_at_every_d
             let crate::tree::node::Body::Inner(children) = node.body else {
                 panic!("inner")
             };
-            spec = children[0].clone();
+            spec = pick(&children);
             at -= 1;
         }
         let (last_first, last_last) = right_edge(&e, &spec.reference, depth, spec.count);
         if last_last < last_first + 2 {
             continue;
         }
-        found += 1;
+        found[variant] += 1;
         // The intruder starts between the last leaf's first key and its last key.
         let inside = last_first + 1;
         let (intruder, intruder_key, ids) = chain(&e, depth, inside);
@@ -556,10 +568,13 @@ fn a_kept_inner_node_whose_last_leaf_reaches_the_new_bound_is_refused_at_every_d
         assert_eq!(
             walked,
             Err(ReadError::Format(FormatError::Merkle)),
-            "depth {depth}"
+            "depth {depth}, last of its level in the base: {last_child}"
         );
     }
-    assert!(found >= 2, "two depths were tested, {found}");
+    assert!(
+        found[0] >= 2 && found[1] >= 2,
+        "two depths were tested for each, {found:?}"
+    );
 }
 
 /// A new level-1 node over leaves that hold the given keys, and the IDs of everything it made.

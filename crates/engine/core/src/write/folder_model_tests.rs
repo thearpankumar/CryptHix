@@ -68,6 +68,15 @@ pub(crate) enum Node {
 
 pub(crate) type Model = BTreeMap<String, Node>;
 
+/// Why the model refuses a change: the error the writer must give.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Refusal {
+    /// A rule of FS-96: `Path`.
+    Path,
+    /// A put of a path whose file the commit made (FS-96 rule 7): `AlreadyMade`.
+    AlreadyMade,
+}
+
 fn ancestors(path: &str) -> Vec<String> {
     path.match_indices('/')
         .map(|(at, _)| path[..at].to_string())
@@ -81,27 +90,27 @@ fn has_below(model: &Model, path: &str) -> bool {
 
 /// Makes each missing ancestor a directory, shallowest first; an ancestor that is not one is the
 /// refusal.
-fn ensure_parents(model: &mut Model, path: &str) -> Result<(), ()> {
+fn ensure_parents(model: &mut Model, path: &str) -> Result<(), Refusal> {
     for ancestor in ancestors(path) {
         match model.get(&ancestor) {
             None => {
                 model.insert(ancestor, Node::Dir);
             }
             Some(Node::Dir) => {}
-            Some(_) => return Err(()),
+            Some(_) => return Err(Refusal::Path),
         }
     }
     Ok(())
 }
 
-/// Applies one change to the model: `Err(())` is the refusal (`Path`, FS-96), and the model is
+/// Applies one change to the model: `Err(Refusal::Path)` is the refusal (`Path`, FS-96), and the model is
 /// then thrown away with the whole commit.
-pub(crate) fn apply(model: &mut Model, op: &Op, next_token: &mut u32) -> Result<(), ()> {
+pub(crate) fn apply(model: &mut Model, op: &Op, next_token: &mut u32) -> Result<(), Refusal> {
     match op {
         Op::Put(p, data) => {
             ensure_parents(model, p)?;
             if has_below(model, p) {
-                return Err(());
+                return Err(Refusal::Path);
             }
             let node = match model.get(p) {
                 Some(Node::File {
@@ -110,11 +119,10 @@ pub(crate) fn apply(model: &mut Model, op: &Op, next_token: &mut u32) -> Result<
                     made,
                     ..
                 }) => {
-                    let before = match made {
-                        Made::Before => Some((*token, *version)),
-                        Made::Here(before) => *before,
-                    };
-                    new_version(data, before, next_token)
+                    if matches!(made, Made::Here(_)) {
+                        return Err(Refusal::AlreadyMade);
+                    }
+                    new_version(data, Some((*token, *version)), next_token)
                 }
                 _ => new_version(data, None, next_token),
             };
@@ -127,19 +135,19 @@ pub(crate) fn apply(model: &mut Model, op: &Op, next_token: &mut u32) -> Result<
                     model.insert(p.clone(), Node::Dir);
                 }
                 Some(Node::Dir) => {}
-                Some(_) => return Err(()),
+                Some(_) => return Err(Refusal::Path),
             }
         }
         Op::Link(p, target) => {
             ensure_parents(model, p)?;
             if has_below(model, p) {
-                return Err(());
+                return Err(Refusal::Path);
             }
             model.insert(p.clone(), Node::Link(target.clone()));
         }
         Op::Remove(p) => {
             if has_below(model, p) {
-                return Err(());
+                return Err(Refusal::Path);
             }
             model.remove(p);
         }
@@ -150,7 +158,7 @@ pub(crate) fn apply(model: &mut Model, op: &Op, next_token: &mut u32) -> Result<
         Op::Rename(from, to) => {
             let inside = to.starts_with(&format!("{from}/"));
             if !model.contains_key(from) || inside || from == to || model.contains_key(to) {
-                return Err(());
+                return Err(Refusal::Path);
             }
             ensure_parents(model, to)?;
             let prefix = format!("{from}/");
@@ -240,7 +248,7 @@ impl World {
     pub(crate) fn commit(&mut self, ops: &[Op], what: &str) -> bool {
         let mut next = self.model.clone();
         let mut token = self.next_token;
-        let expected: Result<(), ()> = ops
+        let expected: Result<(), Refusal> = ops
             .iter()
             .try_for_each(|op| apply(&mut next, op, &mut token));
         let before = roots_in(&self.backend);
@@ -264,7 +272,8 @@ impl World {
                 self.check(what);
                 false
             }
-            (Err(()), Err(WriteError::Format(FormatError::Path))) => {
+            (Err(Refusal::Path), Err(WriteError::Format(FormatError::Path)))
+            | (Err(Refusal::AlreadyMade), Err(WriteError::AlreadyMade)) => {
                 assert_eq!(roots_in(&self.backend), before, "{what}: a root was put");
                 true
             }
@@ -509,13 +518,17 @@ mod scripts {
     }
 
     #[test]
-    fn a_path_put_twice_continues_the_committed_version_once() {
+    fn a_put_continues_the_committed_version_and_a_second_put_of_a_path_is_refused() {
         let refused = rounds(&[
-            vec![put("a/f0", 1), put("a/f0", 2), put("new", 3), put("new", 4)],
-            vec![rename("a", "c"), put("c/f0", 5), put("c/f0", 6)],
-            vec![Op::Remove(p("c/f0")), put("c/f0", 7), put("c/f0", 8)],
+            vec![put("a/f0", 1), put("new", 3)],
+            vec![rename("a", "c"), put("c/f0", 5)],
+            vec![Op::Remove(p("c/f0")), put("c/f0", 7)],
+            // A second put of a path the commit made is refused, with no root.
+            vec![put("a/f0", 1), put("a/f0", 2)],
+            vec![put("fresh", 3), put("fresh", 4)],
+            vec![put("fresh", 3), rename("fresh", "moved"), put("moved", 4)],
         ]);
-        assert_eq!(refused, 0);
+        assert_eq!(refused, 3);
     }
 
     #[test]

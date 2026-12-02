@@ -20,7 +20,7 @@ use vault::tampered::{Lie, Tampered};
 use vault::{TestVault, committed, hash, noise, path, put, put_owned, shard_count};
 
 #[test]
-fn a_path_put_twice_in_one_commit_is_one_new_object_with_the_last_content() {
+fn a_path_put_twice_in_one_commit_is_refused_and_one_put_for_each_commits() {
     let vault = TestVault::new();
     let (first, second) = (noise(150_000, 1), noise(90_000, 2));
     for base_empty in [true, false] {
@@ -37,27 +37,51 @@ fn a_path_put_twice_in_one_commit_is_one_new_object_with_the_last_content() {
             );
             vault.open_root(&root, &LastAccepted::Nothing)
         });
-        let base = opened.as_ref().map_or(Base::Empty, Base::After);
+        let base = || opened.as_ref().map_or(Base::Empty, Base::After);
+        let before = backend.files();
+        // The second put of a path, also after a rename of the new file, is refused with
+        // nothing stored (small files: nothing is packed before the refusal).
+        for changes in [
+            vec![
+                put("a", ObjectClass::Ordinary, &first),
+                put("a", ObjectClass::Ordinary, &second),
+            ],
+            vec![
+                put("m", ObjectClass::Ordinary, &first),
+                Change::Rename {
+                    from: path("m"),
+                    to: path("n"),
+                },
+                put("n", ObjectClass::Ordinary, &second),
+            ],
+            vec![
+                put("s", ObjectClass::Ordinary, &first),
+                put("s", ObjectClass::Secret, &second),
+            ],
+        ] {
+            assert_eq!(
+                vault.commit_to(&backend, base(), changes).map(|_| ()),
+                Err(WriteError::AlreadyMade)
+            );
+            assert_eq!(backend.files(), before, "no shard, no root");
+        }
+        // One put for each path: the content of that put, at version 1.
         let root = committed(
             vault
                 .commit_to(
                     &backend,
-                    base,
+                    base(),
                     vec![
-                        put("a", ObjectClass::Ordinary, &first),
                         put("a", ObjectClass::Ordinary, &second),
-                        // A new file moved and put again, and a class change after a put.
-                        put("m", ObjectClass::Ordinary, &first),
+                        put("m", ObjectClass::Ordinary, &second),
                         Change::Rename {
                             from: path("m"),
                             to: path("n"),
                         },
-                        put("n", ObjectClass::Ordinary, &second),
-                        put("s", ObjectClass::Ordinary, &first),
                         put("s", ObjectClass::Secret, &second),
                     ],
                 )
-                .expect("a path put twice commits"),
+                .expect("one put for each path commits"),
         );
         let opened = vault.open_root(&root, &LastAccepted::Nothing);
         for name in ["a", "n", "s"] {
@@ -66,11 +90,7 @@ fn a_path_put_twice_in_one_commit_is_one_new_object_with_the_last_content() {
                 .expect("reads");
             assert_eq!(read, second, "{name}, empty base {base_empty}");
         }
-        assert_eq!(
-            vault.manifest_of(&backend, &opened, "a").object_version,
-            1,
-            "one commit makes one version"
-        );
+        assert_eq!(vault.manifest_of(&backend, &opened, "a").object_version, 1);
     }
 }
 
@@ -611,7 +631,7 @@ fn a_manifest_that_is_damaged_or_gone_gives_its_own_error_and_stores_nothing() {
 }
 
 #[test]
-fn a_path_put_twice_continues_the_committed_version_of_a_file_in_the_base() {
+fn a_put_continues_the_committed_version_of_a_file_in_the_base() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
     let base = committed(
@@ -635,17 +655,13 @@ fn a_path_put_twice_continues_the_committed_version_of_a_file_in_the_base() {
                 &backend,
                 Base::After(&root1),
                 vec![
-                    put("f", ObjectClass::Ordinary, &c1),
                     put("f", ObjectClass::Ordinary, &c2),
                     Change::Rename {
                         from: path("g"),
                         to: path("g2"),
                     },
-                    put("g2", ObjectClass::Ordinary, &c1),
                     put("g2", ObjectClass::Ordinary, &c3),
-                    put("h", ObjectClass::Ordinary, &c1),
                     put("h", ObjectClass::Ordinary, &c2),
-                    put("n", ObjectClass::Ordinary, &c1),
                     put("n", ObjectClass::Ordinary, &c2),
                     put("s", ObjectClass::Ordinary, &c1),
                 ],
@@ -703,22 +719,33 @@ fn a_class_change_needs_a_remove() {
     // commit over a base file, after a rename, and whichever put comes last.
     let before = backend.files();
     let secret_f = || put("f", ObjectClass::Secret, &c3);
-    for changes in [
-        vec![secret_f()],
-        vec![put("f", ObjectClass::Ordinary, &c1), secret_f()],
-        vec![secret_f(), put("f", ObjectClass::Ordinary, &c1)],
-        vec![
-            Change::Rename {
-                from: path("f"),
-                to: path("f9"),
-            },
-            put("f9", ObjectClass::Secret, &c3),
-        ],
+    let path_error = WriteError::Format(FormatError::Path);
+    for (changes, error) in [
+        (vec![secret_f()], path_error),
+        // A second put of the path is refused whatever its class (FS-96 rule 7).
+        (
+            vec![put("f", ObjectClass::Ordinary, &c1), secret_f()],
+            WriteError::AlreadyMade,
+        ),
+        (
+            vec![secret_f(), put("f", ObjectClass::Ordinary, &c1)],
+            path_error,
+        ),
+        (
+            vec![
+                Change::Rename {
+                    from: path("f"),
+                    to: path("f9"),
+                },
+                put("f9", ObjectClass::Secret, &c3),
+            ],
+            path_error,
+        ),
     ] {
         let result = vault.commit_to(&backend, Base::After(&root2), changes);
         assert_eq!(
             result.map(|_| ()),
-            Err(WriteError::Format(FormatError::Path)),
+            Err(error),
             "a class change needs a Remove"
         );
         assert_eq!(backend.files(), before, "nothing is stored");

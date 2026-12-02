@@ -365,8 +365,48 @@ mod history {
             check(&vault, &backend, &root, &model, "first commit");
             for (n, round) in rounds.iter().enumerate() {
                 let mut changes = Vec::new();
+                // The paths whose file this commit made: a second put of one is refused by the
+                // writer (FS-96 rule 7), so a step that would make one is left out whole.
+                let mut made = std::collections::BTreeSet::<Vec<u8>>::new();
                 for (kind, a, b) in round {
-                    changes.extend(step(&mut model, *kind, *a, *b));
+                    let mut next = model.clone();
+                    let produced = step(&mut next, *kind, *a, *b);
+                    let twice = produced.iter().any(|change| {
+                        matches!(change, Change::PutFile { path, .. } if made.contains(path.as_bytes()))
+                    });
+                    if twice {
+                        continue;
+                    }
+                    model = next;
+                    for change in &produced {
+                        match change {
+                            Change::PutFile { path, .. } => {
+                                made.insert(path.as_bytes().to_vec());
+                            }
+                            Change::Remove(path) | Change::PutSymlink { path, .. } => {
+                                made.remove(path.as_bytes());
+                            }
+                            Change::Rename { from, to } => {
+                                let (from, to) = (from.as_bytes(), to.as_bytes());
+                                let moved: Vec<Vec<u8>> = made
+                                    .iter()
+                                    .filter(|k| {
+                                        k.as_slice() == from
+                                            || (k.starts_with(from) && k[from.len()] == b'/')
+                                    })
+                                    .cloned()
+                                    .collect();
+                                for k in moved {
+                                    made.remove(&k);
+                                    let mut renamed = to.to_vec();
+                                    renamed.extend_from_slice(&k[from.len()..]);
+                                    made.insert(renamed);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    changes.extend(produced);
                 }
                 let bytes = committed(
                     vault

@@ -167,3 +167,28 @@ pub(super) fn faulted_records(records: Vec<PackRecord>) -> Vec<PackRecord> {
 pub(super) const fn faulted_records(records: Vec<PackRecord>) -> Vec<PackRecord> {
     records
 }
+
+thread_local! {
+    /// Entries a test puts into the overlay before the commit's own changes: a base that a
+    /// hostile device signed, which the public API cannot make (two paths of one object, say).
+    #[cfg(test)]
+    static PRIMED: std::cell::RefCell<Vec<crate::index::IndexEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Entries to put before the changes of the next commit on this thread (tests only).
+#[cfg(test)]
+pub(super) fn prime_with(entries: Vec<crate::index::IndexEntry>) {
+    PRIMED.with(|primed| *primed.borrow_mut() = entries);
+}
+
+/// Puts what a test primed into `overlay`, once.
+#[cfg(test)]
+pub(super) fn prime(overlay: &mut crate::write::overlay::Overlay) {
+    for entry in PRIMED.with(|primed| std::mem::take(&mut *primed.borrow_mut())) {
+        overlay.put(entry);
+    }
+}
+
+#[cfg(not(test))]
+pub(super) fn prime(_overlay: &mut crate::write::overlay::Overlay) {}

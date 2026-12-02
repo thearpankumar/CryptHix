@@ -94,6 +94,24 @@ fn with_class_changes_made_explicit(ops: &[Op], committed: &BTreeMap<usize, bool
     explicit
 }
 
+/// `ops` without the second put of a path that the commit already made (FS-96 rule 7: refused
+/// with `AlreadyMade`); a `Remove` of the path in between makes a new object, which is allowed.
+fn without_second_puts(ops: &[Op]) -> Vec<Op> {
+    let mut made = std::collections::BTreeSet::new();
+    let mut kept = Vec::new();
+    for op in ops {
+        match *op {
+            Op::Put { name, .. } if !made.insert(name) => continue,
+            Op::Remove { name } => {
+                made.remove(&name);
+            }
+            Op::Put { .. } => {}
+        }
+        kept.push(op.clone());
+    }
+    kept
+}
+
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         3 => (0..NAMES.len(), any::<bool>(), prop::sample::select(EDGES.to_vec()), any::<u8>(), any::<u64>())
@@ -125,10 +143,22 @@ proptest! {
         let mut current = None;
         for ops in commits {
             let base = || current.as_ref().map_or(Base::Empty, Base::After);
-            let explicit = with_class_changes_made_explicit(&ops, &classes);
-            if explicit.len() != ops.len() {
-                // A put that changes the class of a committed file without a `Remove` is refused.
+            let once = without_second_puts(&ops);
+            if once.len() != ops.len() {
+                // A second put of a path the commit made is refused, with nothing stored.
                 let refused = vault.commit_to(&backend, base(), changes_of(&ops));
+                prop_assert!(
+                    matches!(
+                        refused,
+                        Err(WriteError::AlreadyMade | WriteError::Format(FormatError::Path))
+                    ),
+                    "a second put of a path was not refused"
+                );
+            }
+            let explicit = with_class_changes_made_explicit(&once, &classes);
+            if explicit.len() != once.len() {
+                // A put that changes the class of a committed file without a `Remove` is refused.
+                let refused = vault.commit_to(&backend, base(), changes_of(&once));
                 prop_assert!(
                     matches!(refused, Err(WriteError::Format(FormatError::Path))),
                     "a class change without a Remove was not refused with Path"

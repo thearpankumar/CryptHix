@@ -86,6 +86,11 @@ pub enum WriteError {
     /// ([`MAX_PACK_RECORDS`](crate::table::MAX_PACK_RECORDS)): the vault holds as many packs as
     /// one root can name. Splitting the commit does not help; the vault needs compaction.
     PackTableFull,
+    /// A put would make a version this commit already made, or continue one it made: a commit
+    /// makes each `(object_id, object_version)` at most once, whatever paths lead to it, and a
+    /// path whose file this commit made is not put again (FS-96 rule 7, FS-68). Nothing was
+    /// sealed or written. A caller that wants the last content sends one put.
+    AlreadyMade,
 }
 
 impl fmt::Display for WriteError {
@@ -107,6 +112,7 @@ impl fmt::Display for WriteError {
             WriteError::PackTableFull => {
                 "the pack table would hold more packs than a reader accepts"
             }
+            WriteError::AlreadyMade => "the commit already made this version of the object",
         })
     }
 }
@@ -126,7 +132,8 @@ impl Error for WriteError {
             | WriteError::Input(_)
             | WriteError::Candidate
             | WriteError::TooManyChanges
-            | WriteError::PackTableFull => None,
+            | WriteError::PackTableFull
+            | WriteError::AlreadyMade => None,
         }
     }
 }

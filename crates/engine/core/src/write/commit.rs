@@ -324,17 +324,10 @@ impl<'a> Writer<'a> {
         };
         // 1. chunk, compress, pad, seal, pack; data packs written and read back.
         let mut overlay = Overlay::new(self.limits.max_changes, changes.len());
-        let mut written = Vec::new();
-        let mut origins = Vec::new();
+        edit_hooks::prime(&mut overlay);
+        let mut made = Made::default();
         for change in changes {
-            apply(
-                &ctx,
-                &mut state,
-                &mut overlay,
-                &mut written,
-                &mut origins,
-                change,
-            )?;
+            apply(&ctx, &mut state, &mut overlay, &mut made, change)?;
         }
         state.data.flush(&ctx.store, &mut state.out)?;
         // Every data pack is written and read back: manifests and nodes may be stored from here.
@@ -374,7 +367,13 @@ impl<'a> Writer<'a> {
         }
         // The final check reads the medium: nothing kept earlier in this commit answers it.
         let held = start_final_check(base_reader.as_ref(), &overlay, &commit_cache, &commit_nodes);
-        self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &written, &signers)?;
+        self.verify_new_roots(
+            &roots,
+            base_reader.as_ref(),
+            &stored,
+            &made.entries,
+            &signers,
+        )?;
         note_caches(&final_nodes, held, &final_cache);
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params, candidate_root)
@@ -839,12 +838,43 @@ fn hand_over<'w>(
 /// An object ID and a version.
 type Version = (ObjectId, u64);
 
+/// The file entries this commit made, for the whole commit: a version is never dropped from
+/// here, whatever later puts and removals do, so no sequence of changes makes one
+/// `(object_id, object_version)` twice (FS-68).
+#[derive(Default)]
+struct Made {
+    entries: Vec<FileEntry>,
+    versions: BTreeMap<Version, FileEntry>,
+}
+
+impl Made {
+    /// Whether `file`, the whole entry, is one this commit made.
+    fn entry(&self, file: &FileEntry) -> bool {
+        self.versions
+            .get(&(file.object_id, file.object_version))
+            .is_some_and(|made| made == file)
+    }
+
+    /// Whether the version after `predecessor`'s is one this commit already made.
+    fn version(&self, predecessor: &FileEntry) -> bool {
+        predecessor
+            .object_version
+            .checked_add(1)
+            .is_none_or(|next| self.versions.contains_key(&(predecessor.object_id, next)))
+    }
+
+    fn insert(&mut self, file: FileEntry) {
+        self.versions
+            .insert((file.object_id, file.object_version), file);
+        self.entries.push(file);
+    }
+}
+
 fn apply(
     ctx: &Ctx<'_>,
     state: &mut State<'_>,
     overlay: &mut Overlay,
-    written: &mut Vec<FileEntry>,
-    origins: &mut Vec<(Version, Option<FileEntry>)>,
+    made: &mut Made,
     change: Change<'_>,
 ) -> Result<(), WriteError> {
     let base = ctx.base;
@@ -864,33 +894,19 @@ fn apply(
                 Some(EntryKind::File(file)) => Some(*file),
                 _ => None,
             };
-            // A version made in this commit is never continued; the put replaces it. It is
-            // dropped (its key, and its check at the end; the blobs it stored stay in their
-            // packs, unreferenced) and the new version continues what the path held before the
-            // commit, if that is a file (FS-96 rule 7), so no put drops the history of a committed
-            // version; a class change is refused below (FS-96 rule 8).
-            let made_here = current.filter(|file| {
-                written.iter().any(|done| {
-                    (done.object_id, done.object_version) == (file.object_id, file.object_version)
-                })
-            });
-            let predecessor = match made_here {
-                Some(file) => {
-                    state.key_entries.remove(&KeyEntry::key_of(
-                        &file.object_id,
-                        &file.manifest_ref.dek_id,
-                    ));
-                    written.retain(|done| {
-                        (done.object_id, done.object_version)
-                            != (file.object_id, file.object_version)
-                    });
-                    let at = origins
-                        .iter()
-                        .position(|(key, _)| *key == (file.object_id, file.object_version));
-                    at.and_then(|at| origins.remove(at).1)
-                }
-                None => current,
-            };
+            // A path whose file this commit made is not put again, and no version is made twice
+            // (FS-96 rule 7, FS-68): both are told by the whole entry, so a committed entry that
+            // only shares an object and a version with one made here is a committed entry. The
+            // refusal comes before anything is sealed. The new version continues what the path
+            // held before the commit, if that is a file, so no put drops the history of a
+            // committed version; a class change is refused below (FS-96 rule 8).
+            if current.is_some_and(|file| made.entry(&file)) {
+                return Err(WriteError::AlreadyMade);
+            }
+            let predecessor = current;
+            if predecessor.is_some_and(|file| made.version(&file)) {
+                return Err(WriteError::AlreadyMade);
+            }
             // A class change would end the history of a committed object without a check of its
             // manifest, so it is refused: the caller removes the path first (FS-96 rule 8).
             if predecessor.is_some_and(|file| file.class != class) {
@@ -904,8 +920,7 @@ fn apply(
                     Some(entry),
                 );
             }
-            written.push(file);
-            origins.push(((file.object_id, file.object_version), predecessor));
+            made.insert(file);
             overlay.put(IndexEntry::file(path, file));
         }
         Change::MakeDirectory(path) => {

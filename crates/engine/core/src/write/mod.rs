@@ -18,6 +18,8 @@ mod folder_fault_tests;
 pub(crate) mod folder_model_tests;
 #[cfg(all(test, feature = "vectors"))]
 mod gate_tests;
+#[cfg(all(test, feature = "vectors"))]
+mod history_tests;
 mod limits;
 mod located_placer;
 #[cfg(all(test, feature = "vectors"))]
