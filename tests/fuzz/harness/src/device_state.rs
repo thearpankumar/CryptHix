@@ -7,6 +7,8 @@ use crypthix_store::DeviceState;
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::FileType;
 
+use crate::oracle::{OracleLimits, accepts};
+
 /// The key every input is read under (the key of TV-15's state files).
 fn key() -> MacKey {
     MacKey::from_bytes([0x44; 32]).expect("a non-zero key")
@@ -17,7 +19,8 @@ fn key() -> MacKey {
 ///
 /// # Panics
 ///
-/// If a state that opens does not seal again, or what it seals to opens to another state, or a
+/// If a state that opens holds a map the minicbor oracle refuses (the map is read behind the MAC,
+/// so the oracle is compared on what a keyed reader accepts), does not seal again, or what it seals to opens to another state, or a
 /// changed file opens.
 pub fn device_state(data: &[u8]) {
     let Some((mode, rest)) = data.split_first() else {
@@ -40,6 +43,13 @@ pub fn device_state(data: &[u8]) {
     let Ok(state) = DeviceState::from_file(&file, &key) else {
         return;
     };
+    let map = file
+        .get(20..file.len().saturating_sub(32))
+        .unwrap_or_default();
+    assert!(
+        accepts(map, &OracleLimits::FS_11),
+        "a state read from a map the oracle refuses"
+    );
     let sealed = state
         .to_file(&key)
         .expect("a state that opened seals again");
