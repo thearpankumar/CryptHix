@@ -463,3 +463,312 @@ fn a_buffer_the_kernel_refuses_falls_when_readers_hold_every_entry() {
         },
     );
 }
+
+// ---- key arenas and refusals the kernel makes (the pool never holds its lock across a cache) ----
+
+use std::sync::atomic::{AtomicBool, AtomicPtr};
+use std::time::{Duration, Instant};
+
+use crypthix_crypto::key::SealKey;
+use crypthix_crypto::secure_mem::Config;
+
+const PAGE: usize = 4096;
+/// Locked pages that only the kernel counts, which a callback of a test gives back.
+static OUTSIDE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+static OUTSIDE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A deadlock must fail the child, not hang the run.
+fn watchdog() {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::abort();
+    });
+}
+
+/// Locks `bytes` outside the budget and remembers them for [`give_outside_back`].
+fn hold_outside(bytes: usize) {
+    OUTSIDE_LEN.store(bytes, Ordering::SeqCst);
+    OUTSIDE.store(lock_outside_the_budget(bytes), Ordering::SeqCst);
+}
+
+fn give_outside_back() {
+    let base = OUTSIDE.swap(core::ptr::null_mut(), Ordering::SeqCst);
+    if !base.is_null() {
+        // SAFETY: the mapping made by `hold_outside`, never unmapped.
+        #[expect(unsafe_code, reason = "munlock has no safe interface")]
+        unsafe { rustix::mm::munlock(base, OUTSIDE_LEN.load(Ordering::SeqCst)) }.expect("unlock");
+    }
+}
+
+fn pool_child(minimum: Level) -> Vec<SealKey> {
+    set_memlock(8 * MIB, 8 * MIB);
+    let config = Config::default()
+        .with_strongest(Level::Locked)
+        .with_minimum(minimum)
+        .with_pages_per_arena(1)
+        .with_max_pages(64);
+    let status = secure_mem::init(config).expect("one arena");
+    (0..status.key_slots_total)
+        .map(|_| SealKey::random().expect("a slot of the first arena"))
+        .collect()
+}
+
+/// Fills every locked page the kernel allows, outside the budget, so the next lock is refused.
+fn fill_kernel_limit(cached: usize) {
+    hold_outside(8 * 1024 * 1024 - PAGE - cached);
+}
+
+/// A reclaimer that runs `act` on every call and gives memory back by unlocking `OUTSIDE`.
+struct Acting {
+    calls: AtomicUsize,
+    act: fn(usize),
+}
+
+impl Reclaim for Acting {
+    fn reclaim(&self, _bytes: usize) -> usize {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel);
+        (self.act)(call);
+        give_outside_back();
+        PAGE
+    }
+}
+
+fn register(acting: &Arc<Acting>) {
+    let weak: std::sync::Weak<dyn Reclaim> = Arc::downgrade(acting) as _;
+    secure_mem::register_reclaimer(weak);
+}
+
+/// During the growth of a key arena a callback may ask for the status and for a key: it runs
+/// with no lock of the pool held, and the arena keeps its level once the memory came back.
+#[test]
+fn a_callback_that_asks_for_status_and_a_key_runs_while_an_arena_grows() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_callback_that_asks_for_status_and_a_key_runs_while_an_arena_grows",
+        || {
+            watchdog();
+            let _keys = pool_child(Level::Locked);
+            fill_kernel_limit(0);
+            let acting = Arc::new(Acting {
+                calls: AtomicUsize::new(0),
+                act: |_| {
+                    let _ = secure_mem::status();
+                    let _ = SealKey::random();
+                },
+            });
+            register(&acting);
+            let key = SealKey::random().expect("the arena is locked after the memory came back");
+            assert_eq!(key.level(), Level::Locked);
+            assert!(acting.calls.load(Ordering::Acquire) > 0);
+            assert_eq!(secure_mem::status().key_level, Some(Level::Locked));
+        },
+    );
+}
+
+/// A callback that panics leaves the pool usable: no poisoned lock, and the next key maps.
+#[test]
+fn a_callback_that_panics_leaves_the_pool_and_its_counts_working() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_callback_that_panics_leaves_the_pool_and_its_counts_working",
+        || {
+            watchdog();
+            let _keys = pool_child(Level::Locked);
+            fill_kernel_limit(0);
+            let acting = Arc::new(Acting {
+                calls: AtomicUsize::new(0),
+                act: |call| assert!(call != 0, "a callback that fails"),
+            });
+            register(&acting);
+            let panicked = std::panic::catch_unwind(SealKey::random);
+            assert!(panicked.is_err(), "the callback's panic reaches the caller");
+            give_outside_back();
+            let _ = secure_mem::status();
+            let key = SealKey::random().expect("the pool still works");
+            assert_eq!(key.level(), Level::Locked);
+        },
+    );
+}
+
+/// A reclaimer whose first call takes every entry out and unlocks them only when a second
+/// refusal has asked and found nothing left: the state in which one thread has everything that
+/// can be given back and has not yet given it.
+struct Parking {
+    entries: Mutex<Vec<Arc<SecretBuf>>>,
+    calls: AtomicUsize,
+    taken: AtomicBool,
+    go: AtomicBool,
+    done: AtomicBool,
+}
+
+fn wait_for(flag: &AtomicBool) {
+    let start = Instant::now();
+    while !flag.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Reclaim for Parking {
+    fn reclaim(&self, _bytes: usize) -> usize {
+        if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            let taken: Vec<_> = std::mem::take(&mut *self.entries.lock().expect("lock"));
+            self.taken.store(true, Ordering::SeqCst);
+            wait_for(&self.go);
+            let freed = taken.iter().map(|buf| buf.locked_len()).sum();
+            drop(taken);
+            give_outside_back();
+            self.done.store(true, Ordering::SeqCst);
+            freed
+        } else {
+            self.go.store(true, Ordering::SeqCst);
+            wait_for(&self.done);
+            0
+        }
+    }
+}
+
+fn parked_cache() -> (Arc<Parking>, usize) {
+    let parking = Arc::new(Parking {
+        entries: Mutex::new(Vec::new()),
+        calls: AtomicUsize::new(0),
+        taken: AtomicBool::new(false),
+        go: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+    });
+    while let Some(buf) = SecretBuf::try_copy_for_cache(&[7; ENTRY]).expect("size") {
+        parking.entries.lock().expect("lock").push(Arc::new(buf));
+    }
+    let weak: std::sync::Weak<dyn Reclaim> = Arc::downgrade(&parking) as _;
+    secure_mem::register_reclaimer(weak);
+    let cached = parking
+        .entries
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|b| b.locked_len())
+        .sum();
+    (parking, cached)
+}
+
+/// Two refusals at once: the first has taken the entries out and not unlocked them when the
+/// second asks and gets 0. Both must be locked, since there is room for both.
+fn two_refusals(second_is_a_key: bool) {
+    watchdog();
+    let _keys = pool_child(Level::Locked);
+    let (parking, cached) = parked_cache();
+    fill_kernel_limit(cached);
+    let first = std::thread::spawn(|| SecretBuf::try_zeroed(1024 * 1024).expect("buffer"));
+    wait_for(&parking.taken);
+    let second = std::thread::spawn(move || {
+        if second_is_a_key {
+            SealKey::random().map(|key| key.level()).map_err(|_| ())
+        } else {
+            Ok(SecretBuf::try_zeroed(1024 * 1024)
+                .expect("buffer")
+                .level()
+                .expect("a level"))
+        }
+    });
+    let first = first.join().expect("first thread");
+    let second = second.join().expect("second thread");
+    assert_eq!(first.level(), Some(Level::Locked), "the first refusal");
+    assert_eq!(
+        second,
+        Ok(Level::Locked),
+        "the second refusal got 0 and tried again"
+    );
+}
+
+#[test]
+fn two_refusals_at_once_both_lock_a_working_buffer() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child("two_refusals_at_once_both_lock_a_working_buffer", || {
+        two_refusals(false);
+    });
+}
+
+#[test]
+fn two_refusals_at_once_lock_a_working_buffer_and_a_key_arena() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "two_refusals_at_once_lock_a_working_buffer_and_a_key_arena",
+        || two_refusals(true),
+    );
+}
+
+/// A refusal that never clears ends after the bound: the callback is asked a bounded number of
+/// times and the buffer, or the arena, falls a level.
+#[test]
+fn a_refusal_that_never_clears_ends_after_the_bound() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child("a_refusal_that_never_clears_ends_after_the_bound", || {
+        watchdog();
+        let _keys = pool_child(Level::DumpExcluded);
+        fill_kernel_limit(0);
+        let nothing = Arc::new(Cache::empty());
+        let weak: std::sync::Weak<dyn Reclaim> = Arc::downgrade(&nothing) as _;
+        secure_mem::register_reclaimer(weak);
+        let buf = SecretBuf::try_zeroed(1024 * 1024).expect("buffer");
+        assert_eq!(buf.level(), Some(Level::DumpExcluded));
+        let for_buffer = nothing.reclaims.load(Ordering::Acquire);
+        assert!((1..=16).contains(&for_buffer), "{for_buffer} rounds");
+        let key = SealKey::random().expect("a lower level is allowed here");
+        assert_eq!(key.level(), Level::DumpExcluded);
+        let for_both = nothing.reclaims.load(Ordering::Acquire);
+        assert!(
+            (for_buffer + 1..=for_buffer + 16).contains(&for_both),
+            "{for_both}"
+        );
+    });
+}
+
+impl Cache {
+    fn empty() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            reclaims: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// A callback that panics while a working buffer's lock is retried leaves no charge behind: the
+/// same buffer is locked afterwards, which a leaked 6 MiB would make impossible within 6.5 MiB.
+#[test]
+fn a_panic_in_a_callback_leaves_no_charge_for_a_working_buffer() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_panic_in_a_callback_leaves_no_charge_for_a_working_buffer",
+        || {
+            watchdog();
+            let _keys = pool_child(Level::DumpExcluded);
+            fill_kernel_limit(0);
+            let acting = Arc::new(Acting {
+                calls: AtomicUsize::new(0),
+                act: |call| assert!(call != 0, "a callback that fails"),
+            });
+            register(&acting);
+            let panicked = std::panic::catch_unwind(|| SecretBuf::try_zeroed(BIG));
+            assert!(panicked.is_err());
+            give_outside_back();
+            let buf = SecretBuf::try_zeroed(BIG).expect("a working buffer");
+            assert_eq!(
+                buf.level(),
+                Some(Level::Locked),
+                "no charge was left behind"
+            );
+        },
+    );
+}

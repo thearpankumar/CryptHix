@@ -720,15 +720,17 @@ mod leaving {
 /// accounting with a model of the share in place of the allocator: the real allocator and the
 /// share are run by `tests/node_cache_share.rs`, in processes of their own.
 mod share_model {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use crypthix_crypto::secure_mem::SecretBuf;
     use crypthix_types::id::BlobId;
 
     use crate::table::epoch_keys_tests::vault;
     use crate::table::test_support::epoch;
+    use crate::tree::node_cache::Shared;
     use crate::tree::node_cache::{Allocator, NodeCache, NodeKey};
+    use crypthix_crypto::secure_mem::Reclaim;
 
     fn key(n: u8) -> NodeKey {
         NodeKey {
@@ -760,6 +762,45 @@ mod share_model {
             }
             SecretBuf::try_copy_from(plain).map(Some).map_err(|_| ())
         })
+    }
+
+    /// A cache's lock is never held while it asks for a buffer: the allocation can ask the
+    /// caches to give memory back (`Reclaim`), and a cache that holds its lock then would wait
+    /// for itself. The allocator takes the cache's lock itself, at every call: on the first
+    /// try of an insert, on its retry after nodes were let go, and when a reclaim runs.
+    #[test]
+    fn the_cache_lock_is_free_whenever_a_buffer_is_asked_for() {
+        let seen: Arc<Mutex<Option<Arc<Shared>>>> = Arc::new(Mutex::new(None));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let full_once = Arc::new(AtomicBool::new(false));
+        let alloc: Allocator = {
+            let (seen, calls, full_once) = (
+                Arc::clone(&seen),
+                Arc::clone(&calls),
+                Arc::clone(&full_once),
+            );
+            Box::new(move |plain| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let shared = seen.lock().expect("lock").clone().expect("set");
+                assert!(
+                    shared.state.try_lock().is_ok(),
+                    "the cache's lock is held while a buffer is asked for"
+                );
+                if full_once.swap(false, Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                SecretBuf::try_copy_from(plain).map(Some).map_err(|_| ())
+            })
+        };
+        let cache = NodeCache::with_allocator(usize::MAX, alloc);
+        *seen.lock().expect("lock") = Some(Arc::clone(&cache.shared));
+        for n in 1..=3 {
+            put(&cache, n);
+        }
+        full_once.store(true, Ordering::SeqCst);
+        put(&cache, 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 5, "the retry asked again");
+        assert!(cache.shared.reclaim(1) > 0);
     }
 
     #[test]

@@ -136,7 +136,7 @@ struct Slot {
     tick: u64,
 }
 
-struct State {
+pub(super) struct State {
     map: HashMap<NodeKey, Slot>,
     /// Entries from the least recently used (smallest tick) to the most.
     recency: BTreeMap<u64, NodeKey>,
@@ -152,13 +152,13 @@ struct State {
 /// held while a backend is read or a caller's code runs.
 pub struct NodeCache {
     limit: usize,
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     alloc: Allocator,
 }
 
 /// What the process's caches may ask this cache to give back (`secure_mem::Reclaim`): its state.
-struct Shared {
-    state: Mutex<State>,
+pub(super) struct Shared {
+    pub(super) state: Mutex<State>,
 }
 
 /// What gives a node its buffer: a locked one within the caches' share, `Ok(None)` if the share

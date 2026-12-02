@@ -68,9 +68,8 @@ impl KeyPool {
     /// also kept for [`status`](KeyPool::status), and the pool stays usable: a later call tries
     /// again, with the same minimum.
     pub(crate) fn reserve(&self) -> Result<(), MemError> {
-        let mut state = self.state();
-        if state.arenas.is_empty() {
-            self.grow(&mut state)?;
+        if self.state().arenas.is_empty() {
+            self.grow()?;
         }
         Ok(())
     }
@@ -84,12 +83,21 @@ impl KeyPool {
     /// minimum, [`MemError::MapFailed`] if every level was refused, or [`MemError::TooLarge`] if
     /// the configured arena size passes the address space.
     pub(crate) fn slot(&self) -> Result<KeySlot, MemError> {
-        let mut state = self.state();
-        if let Some(slot) = state.arenas.iter().rev().find_map(Arena::take) {
-            return Ok(slot);
+        loop {
+            if let Some(slot) = self.take_free() {
+                return Ok(slot);
+            }
+            // Another thread may have grown the pool, or freed a key, while this one mapped.
+            if let Err(error) = self.grow() {
+                return self.take_free().ok_or(error);
+            }
         }
-        let arena = self.grow(&mut state)?;
-        Arena::take(&arena).ok_or(MemError::PoolExhausted)
+    }
+
+    /// A free slot of an existing arena, taken under the lock so that nobody takes it between a
+    /// growth and the look for it.
+    fn take_free(&self) -> Option<KeySlot> {
+        self.state().arenas.iter().rev().find_map(Arena::take)
     }
 
     /// The report for [`status`](fn@crate::secure_mem::status). `buffer_level` and
@@ -113,23 +121,47 @@ impl KeyPool {
 
     /// Maps one more arena at the strongest level available, never below the minimum, and keeps
     /// the error if it cannot.
-    fn grow(&self, state: &mut PoolState) -> Result<Arc<Arena>, MemError> {
-        self.try_grow(state)
-            .inspect_err(|error| state.last_failure = Some(*error))
-    }
-
-    fn try_grow(&self, state: &mut PoolState) -> Result<Arc<Arena>, MemError> {
+    ///
+    /// The mapping is made with **no lock held**: a refused lock asks the caches to give memory
+    /// back (`lock_budget::retry_after_reclaim`), and a callback may ask for a key or the status
+    /// or panic. The lock is taken only to check the page cap before the mapping and again
+    /// after it, since another thread may have grown the pool meanwhile; an arena that no longer
+    /// fits the cap is unmapped, wiped, again with no lock held.
+    fn grow(&self) -> Result<(), MemError> {
         let pages = self.config.pages_per_arena();
-        let total = state
+        self.check_cap(pages.get())?;
+        let mut reason = None;
+        let mapped = self.map(pages, &mut reason);
+        let mut state = self.state();
+        if reason.is_some() {
+            state.reason = reason;
+        }
+        let region = mapped.inspect_err(|error| state.last_failure = Some(*error))?;
+        let Some(total) = state
             .pages
             .checked_add(pages.get())
             .filter(|total| *total <= self.config.max_pages())
-            .ok_or(MemError::PoolExhausted)?;
-        let region = self.map(pages, &mut state.reason)?;
-        let arena = Arc::new(Arena::new(region));
-        state.arenas.push(Arc::clone(&arena));
+        else {
+            state.last_failure = Some(MemError::PoolExhausted);
+            drop(state);
+            drop(region);
+            return Err(MemError::PoolExhausted);
+        };
+        state.arenas.push(Arc::new(Arena::new(region)));
         state.pages = total;
-        Ok(arena)
+        Ok(())
+    }
+
+    /// Whether `pages` more fit the cap now; keeps the error if not.
+    fn check_cap(&self, pages: usize) -> Result<(), MemError> {
+        let mut state = self.state();
+        state
+            .pages
+            .checked_add(pages)
+            .filter(|total| *total <= self.config.max_pages())
+            .map(|_| ())
+            .ok_or(MemError::PoolExhausted)
+            .inspect_err(|error| state.last_failure = Some(*error))
     }
 
     /// Tries each level from the strongest allowed down. A region below the minimum is unmapped
@@ -190,17 +222,16 @@ impl KeyPool {
     /// The state, locked.
     ///
     /// Poison is treated as a bug, as the style guide says, rather than recovered from, because
-    /// nothing that runs while the lock is held can panic. `slot`, `reserve` and `status` only
-    /// take a free slot from the lock-free bitmap, map and wrap a region (`Region::new` and its
-    /// Linux helpers report every failure as a `Refusal`; `as_ptr`'s fork check cannot fire on a
-    /// region this process has just made), drop a region below the minimum, and push to or sum
-    /// over `arenas`, whose counts are bounded by the address space. Running out of memory in
-    /// `Vec::push`, `Arc::new` or the bitmap's allocation aborts the process instead of
-    /// panicking, and the one assertion reachable here, `munmap` of a whole owned mapping
-    /// failing in a debug build, cannot happen. So a poisoned lock would mean an invariant here
-    /// is already broken, and handing out more keys from that state would be worse than
-    /// stopping. Dropping a key never takes this lock (it frees its slot in the arena bitmap),
-    /// so it neither waits here nor panics on poison.
+    /// nothing that runs while the lock is held can panic or call out. The lock is held only to
+    /// look for a free slot in the lock-free bitmap, to read or write the counts and the kept
+    /// error, to push an arena, and to sum over `arenas`, whose counts are bounded by the address
+    /// space; a mapping, and with it any callback of a cache that a refused lock asks for memory
+    /// (`lock_budget::retry_after_reclaim`), runs with the lock released (`grow`). Running out of
+    /// memory in `Vec::push`, `Arc::new` or the bitmap's allocation aborts the process instead of
+    /// panicking. So a poisoned lock would mean an invariant here is already broken, and handing
+    /// out more keys from that state would be worse than stopping. Dropping a key never takes
+    /// this lock (it frees its slot in the arena bitmap), so it neither waits here nor panics
+    /// on poison.
     fn state(&self) -> MutexGuard<'_, PoolState> {
         self.state
             .lock()
@@ -308,6 +339,46 @@ mod tests {
         assert_eq!(status.key_level, Some(Level::Heap));
         assert_eq!(status.reason, Some(Fallback::LockLimit));
         drop((first, second));
+    }
+
+    /// Threads that grow the pool at once never pass the page cap, lose no slot and see only
+    /// the cap's own error.
+    #[test]
+    fn threads_that_grow_at_once_keep_to_the_cap() {
+        let pool = heap_pool(1, 4);
+        let wanted = 6 * slots_per_page();
+        let (slots, errors) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut got = Vec::new();
+                        let mut errors = Vec::new();
+                        for _ in 0..wanted / 6 + slots_per_page() {
+                            match pool.slot() {
+                                Ok(slot) => got.push(slot),
+                                Err(error) => errors.push(error),
+                            }
+                        }
+                        (got, errors)
+                    })
+                })
+                .collect();
+            let mut slots = Vec::new();
+            let mut errors = Vec::new();
+            for handle in handles {
+                let (got, failed) = handle.join().expect("thread");
+                slots.extend(got);
+                errors.extend(failed);
+            }
+            (slots, errors)
+        });
+        assert_eq!(
+            slots.len(),
+            4 * slots_per_page(),
+            "every slot under the cap is handed out"
+        );
+        assert!(errors.iter().all(|error| *error == MemError::PoolExhausted));
+        assert_eq!(pool.status().key_slots_total, 4 * slots_per_page());
     }
 
     #[test]

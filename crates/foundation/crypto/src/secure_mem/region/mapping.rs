@@ -34,14 +34,16 @@ pub(super) fn secret(
     // The kernel may refuse at the first touch what the count allowed, since it counts memory
     // that this crate does not (see `lock_budget::retry_after_reclaim`): the caches are asked
     // to give back, and the mapping is tried again, never for a cache's own budget. On failure
-    // no region holds the charge yet, so it is returned here.
-    lock_budget::retry_after_reclaim(
+    // no region holds the charge yet, so a guard returns it, also if a callback panics.
+    let charge = lock_budget::Charged::new(budget, total);
+    let region = lock_budget::retry_after_reclaim(
         budget,
         total,
         || map_secret(len, total, budget, generation),
         |refusal| *refusal == Refusal::LockLimit,
-    )
-    .inspect_err(|_| lock_budget::release(budget, total))
+    )?;
+    charge.keep();
+    Ok(region)
 }
 
 fn map_secret(
@@ -297,7 +299,8 @@ fn lock(region: &Region, budget: Budget) -> bool {
     // The kernel counts memory that the crate's own count does not (a library's `mlock`), so a
     // refusal for the limit asks the caches to give back and tries again, with the charge kept
     // (`ENOMEM` is also what a bad range gives, `EAGAIN` what a partial lock gives: both are
-    // tried again, at most twice, and a retry that gives back nothing ends at once).
+    // tried again in bounded rounds, also after a round that gave back nothing).
+    let charge = lock_budget::Charged::new(budget, region.len);
     let locked = lock_budget::retry_after_reclaim(
         budget,
         region.len,
@@ -306,8 +309,8 @@ fn lock(region: &Region, budget: Budget) -> bool {
         |error| matches!(*error, rustix::io::Errno::NOMEM | rustix::io::Errno::AGAIN),
     )
     .is_ok();
-    if !locked {
-        lock_budget::release(budget, region.len);
+    if locked {
+        charge.keep();
     }
     locked
 }

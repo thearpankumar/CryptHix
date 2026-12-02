@@ -304,8 +304,9 @@ fn charge_cache_gated_between(
 
 /// After a refusal by the kernel (`mlock` or a secret mapping at its first touch) that this
 /// crate's count did not predict (something else in the process locks memory too, and the
-/// kernel counts it), asks the caches for `bytes` and runs `attempt` again, at most twice, with
-/// new cache charges refused meanwhile. `is_limit` says which errors may be the lock limit.
+/// kernel counts it), asks the caches for `bytes` and runs `attempt` again, in at most
+/// [`RECLAIM_ROUNDS`] rounds (a round that gave back nothing is followed by another, with a
+/// yield: see the loop), with new cache charges refused meanwhile. `is_limit` says which errors may be the lock limit.
 /// Only for a budget that is not the caches' own: a cache entry that cannot be locked is not
 /// made. The charge stays with the caller throughout.
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -322,13 +323,16 @@ pub(crate) fn retry_after_reclaim<T, E>(
     }
     let _wait = Waiting::begin(&WAITING);
     let mut last = first;
-    for _ in 0..2 {
-        if reclaim::run(bytes) == 0 {
-            break;
-        }
+    for _ in 0..RECLAIM_ROUNDS {
+        // Also after a round that gave back 0: another thread's round may have taken every
+        // entry out of its cache and not yet unlocked them, so the memory comes a moment later.
+        let given = reclaim::run(bytes);
         last = attempt();
         if last.is_ok() {
             break;
+        }
+        if given == 0 {
+            std::thread::yield_now();
         }
     }
     last
@@ -369,6 +373,36 @@ pub(crate) fn cache_report() -> (usize, usize) {
         share(Budget::Cache, limit(), global::key_lock_reserve()),
         CACHE.load(Ordering::Acquire),
     )
+}
+
+/// A charge made by [`try_charge`] that is given back when this is dropped, unless it was
+/// [kept](Charged::keep): a mapping that fails, or a callback of a cache that panics during
+/// its retry, leaves no charge behind.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[must_use = "a charge that is dropped at once is given back at once"]
+pub(crate) struct Charged {
+    budget: Budget,
+    bytes: usize,
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl Charged {
+    /// Takes over a charge of `bytes` already made on `budget`.
+    pub(crate) fn new(budget: Budget, bytes: usize) -> Self {
+        Self { budget, bytes }
+    }
+
+    /// The charge now belongs to a region, which gives it back when it is freed.
+    pub(crate) fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl Drop for Charged {
+    fn drop(&mut self) {
+        release(self.budget, self.bytes);
+    }
 }
 
 /// Returns `bytes` reserved by [`try_charge`] on `budget` when their mapping is freed.
