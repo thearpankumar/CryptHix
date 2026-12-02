@@ -5,10 +5,16 @@
 //! it. This module keeps the commit's own changes as given, in order, and works the final entry
 //! of any key out from them and the verified base with a plain function that shares no code
 //! with the overlay: it walks the steps backwards, rewriting the key through every rename, and
-//! stops at the step that decides. The check applies it to every key it compares (the stream of
-//! changes and each entry of a new leaf, through [`OracleChangeset`]) and, for the places the
-//! folder changes touch, to every key of the base there and the key it ends at (`verify`), so a
-//! lost removal or a lost move is found even when no change and no entry names the key.
+//! stops at the step that decides (an index of the steps by path and the list of those that remove
+//! or move make a key look at the few steps that can decide it, not at every change of the
+//! commit). The check applies it to every key it compares (the stream of changes and each entry
+//! of a new leaf, through [`OracleChangeset`]) and (`verify`) to every path the commit put or
+//! made, the folders above them and above each move's target, and, for each place a removal or
+//! a move starts from, the path, every key of the base below it and the key each ends at, so a
+//! lost removal, a lost move, a lost put or a lost folder is found even when no change and no
+//! entry names the key.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::ReadError;
 use crate::index::{EntryKind, IndexEntry, IndexPath};
@@ -31,17 +37,36 @@ pub(crate) enum Step {
     Rename(Vec<u8>, Vec<u8>),
 }
 
-/// The commit's changes, in order.
+/// The commit's changes, in order, with the indexes that let a key find the few steps that can
+/// decide it (so the cost of a key follows the folder changes and the entries below it, never
+/// every change of the commit).
 #[derive(Default)]
 pub(crate) struct Oracle {
-    steps: Vec<Step>,
-    folder: bool,
+    pub(super) steps: Vec<Step>,
+    /// The steps that remove or move, by position: what a key can be rewritten or dropped by.
+    movers: Vec<usize>,
+    /// The positions of the steps at each path: puts and folders made there, removals of it.
+    at: BTreeMap<Vec<u8>, Vec<usize>>,
 }
 
 /// Whether `key` is `prefix` or lies below it (`prefix/…`).
 fn at_or_below(prefix: &[u8], key: &[u8]) -> bool {
     key == prefix
         || (key.len() > prefix.len() && key.starts_with(prefix) && key[prefix.len()] == b'/')
+}
+
+/// The first key after everything below `prefix` (`prefix/…`): `/` is followed by `0`.
+fn after_below(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    end.push(b'0');
+    end
+}
+
+/// The first key below `prefix`.
+fn below_first(prefix: &[u8]) -> Vec<u8> {
+    let mut start = prefix.to_vec();
+    start.push(b'/');
+    start
 }
 
 /// The same entry at another path.
@@ -60,14 +85,57 @@ fn at_path(entry: &IndexEntry, path: &[u8]) -> Result<IndexEntry, ReadError> {
 impl Oracle {
     /// Records one change, as it was given.
     pub(crate) fn record(&mut self, step: Step) {
-        self.folder |= matches!(step, Step::RemoveTree(_) | Step::Rename(..));
+        let position = self.steps.len();
+        match &step {
+            Step::Put(entry) => self
+                .at
+                .entry(entry.path().as_bytes().to_vec())
+                .or_default()
+                .push(position),
+            Step::Dir(path) => self.at.entry(path.clone()).or_default().push(position),
+            Step::Remove(path) => {
+                self.at.entry(path.clone()).or_default().push(position);
+                self.movers.push(position);
+            }
+            Step::RemoveTree(_) | Step::Rename(..) => self.movers.push(position),
+        }
         self.steps.push(step);
     }
 
-    /// Whether any change moves or removes a folder: the only changes the overlay handles as
-    /// ranges, and so the only ones this evaluation is for.
-    pub(crate) fn is_folder_change(&self) -> bool {
-        self.folder
+    /// The latest put or removal at exactly `at` before step `bound`: what decides the key.
+    fn decider(&self, at: &[u8], bound: usize) -> Option<usize> {
+        let positions = self.at.get(at)?;
+        positions[..positions.partition_point(|&position| position < bound)]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&position| matches!(self.steps[position], Step::Put(_) | Step::Remove(_)))
+    }
+
+    /// Whether a later change makes a folder at `at`: a folder made there, or an entry put
+    /// below it, by a step from position `from` up to `bound`.
+    fn made_between(&self, at: &[u8], from: usize, bound: usize) -> bool {
+        let inside = |positions: &Vec<usize>, below: bool| {
+            positions.iter().any(|&position| {
+                position >= from
+                    && position < bound
+                    && match self.steps[position] {
+                        Step::Put(_) => below,
+                        Step::Dir(_) => true,
+                        _ => false,
+                    }
+            })
+        };
+        if self
+            .at
+            .get(at)
+            .is_some_and(|positions| inside(positions, false))
+        {
+            return true;
+        }
+        self.at
+            .range(below_first(at)..after_below(at))
+            .any(|(_, positions)| inside(positions, true))
     }
 
     /// The entry at `key` after every change, from the verified `base`: the steps walked
@@ -91,37 +159,53 @@ impl Oracle {
                 Ok(None)
             }
         };
-        for step in self.steps.iter().rev() {
-            match step {
-                Step::Put(entry) => {
-                    let path = entry.path().as_bytes();
-                    if path == at.as_slice() {
-                        return at_path(entry, key).map(Some);
-                    }
-                    folder |= at_or_below(&at, path);
+        let mut bound = self.steps.len();
+        // `movers[..pending]` are the removals and moves not looked at yet, latest last.
+        let mut pending = self.movers.len();
+        loop {
+            let decider = self.decider(&at, bound);
+            let floor = decider.map_or(0, |position| position + 1);
+            // The removals and moves after the decider, latest first.
+            let mut moved = false;
+            while pending > 0 {
+                let position = self.movers[pending - 1];
+                if position < floor {
+                    break;
                 }
-                Step::Dir(path) => folder |= at_or_below(&at, path),
-                Step::Remove(path) => {
-                    if *path == at {
+                pending -= 1;
+                match &self.steps[position] {
+                    Step::RemoveTree(path) if at_or_below(path, &at) => {
+                        folder |= self.made_between(&at, position + 1, bound);
                         return made(folder);
                     }
-                }
-                Step::RemoveTree(path) => {
-                    if at_or_below(path, &at) {
-                        return made(folder);
+                    Step::Rename(from, to) => {
+                        // The folders above the new path are made before the move.
+                        folder |= at_or_below(&at, to) && *to != at;
+                        if at_or_below(to, &at) {
+                            folder |= self.made_between(&at, position + 1, bound);
+                            let mut source = from.clone();
+                            source.extend_from_slice(&at[to.len()..]);
+                            at = source;
+                            bound = position;
+                            moved = true;
+                            break;
+                        } else if at_or_below(from, &at) {
+                            folder |= self.made_between(&at, position + 1, bound);
+                            return made(folder);
+                        }
                     }
+                    _ => {}
                 }
-                Step::Rename(from, to) => {
-                    // The folders above the new path are made before the move.
-                    folder |= at_or_below(&at, to) && *to != at;
-                    if at_or_below(to, &at) {
-                        let mut source = from.clone();
-                        source.extend_from_slice(&at[to.len()..]);
-                        at = source;
-                    } else if at_or_below(from, &at) {
-                        return made(folder);
-                    }
-                }
+            }
+            if moved {
+                continue;
+            }
+            // Folders made, and entries put below, between the decider and the later change.
+            folder |= self.made_between(&at, decider.map_or(0, |position| position + 1), bound);
+            match decider.map(|position| &self.steps[position]) {
+                Some(Step::Put(entry)) => return at_path(entry, key).map(Some),
+                Some(_) => return made(folder),
+                None => break,
             }
         }
         let found = match base {
@@ -133,13 +217,12 @@ impl Oracle {
             None => made(folder),
         }
     }
-
     /// Where the base entry at `key` ends up: its key after every rename, or `None` if a
     /// removal takes it. A put over the key replaces the entry, not the key.
     fn forward(&self, key: &[u8]) -> Option<Vec<u8>> {
         let mut at = key.to_vec();
-        for step in &self.steps {
-            match step {
+        for &position in &self.movers {
+            match &self.steps[position] {
                 Step::Remove(path) if *path == at => return None,
                 Step::RemoveTree(path) if at_or_below(path, &at) => return None,
                 Step::Rename(from, to) if at_or_below(from, &at) => {
@@ -156,9 +239,9 @@ impl Oracle {
     /// The paths a removal or move starts from: where entries of the base may be taken away.
     fn regions(&self) -> Vec<&[u8]> {
         let mut regions: Vec<&[u8]> = self
-            .steps
+            .movers
             .iter()
-            .filter_map(|step| match step {
+            .filter_map(|&position| match &self.steps[position] {
                 Step::Remove(path) | Step::RemoveTree(path) | Step::Rename(path, _) => {
                     Some(path.as_slice())
                 }
@@ -170,10 +253,12 @@ impl Oracle {
         regions
     }
 
-    /// Checks the new index against this evaluation for every key of the base in the places the
-    /// folder changes start from, and for the key each ends at: the entry the new tree holds
-    /// there must be the one [`expected`](Self::expected) gives (`Binding` otherwise), so a
-    /// removal or a move that the new tree lost is found with no help from the overlay.
+    /// Checks the new index against this evaluation: every path the commit put or made, every
+    /// folder above it or above a move's target, and, for each place a removal or move starts
+    /// from, the path itself, every key of the base below it and the key each ends at. The
+    /// entry the new tree holds there must be the one [`expected`](Self::expected) gives
+    /// (`Binding` otherwise), so a removal, a move, a put or a folder that the new tree lost is
+    /// found with no help from the overlay.
     ///
     /// # Errors
     ///
@@ -183,37 +268,47 @@ impl Oracle {
         base: Option<&VaultReader<'_>>,
         new: &VaultReader<'_>,
     ) -> Result<(), ReadError> {
-        if !self.folder {
-            return Ok(());
-        }
-        let Some(base) = base else {
-            return Ok(());
-        };
         let compare = |key: &[u8]| -> Result<(), ReadError> {
-            if new.entry(key)? == self.expected(Some(base), key)? {
+            if new.entry(key)? == self.expected(base, key)? {
                 Ok(())
             } else {
                 Err(FormatError::Binding.into())
             }
         };
-        // Every entry the commit put, at the path it put it: the places a removal or move
-        // starts from do not cover them.
+        // Every entry the commit put or made, at the path it put it, and the folders above it
+        // and above each move's target (which have no step of their own).
+        let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
         for step in &self.steps {
-            match step {
-                Step::Put(entry) => compare(entry.path().as_bytes())?,
-                Step::Dir(path) => compare(path)?,
-                _ => {}
+            let path = match step {
+                Step::Put(entry) => entry.path().as_bytes(),
+                Step::Dir(path) | Step::Rename(_, path) => path.as_slice(),
+                Step::Remove(_) | Step::RemoveTree(_) => continue,
+            };
+            if !matches!(step, Step::Rename(..)) && seen.insert(path) {
+                compare(path)?;
+            }
+            for (at, byte) in path.iter().enumerate() {
+                if *byte == b'/' && seen.insert(&path[..at]) {
+                    compare(&path[..at])?;
+                }
             }
         }
-        let mut done: Option<Vec<u8>> = None;
+        let Some(base) = base else {
+            return Ok(());
+        };
+        let mut done: Vec<&[u8]> = Vec::new();
         for region in self.regions() {
             // Regions inside one already walked add nothing.
-            if done.as_deref().is_some_and(|top| at_or_below(top, region)) {
+            if done.iter().any(|top| at_or_below(top, region)) {
                 continue;
             }
-            done = Some(region.to_vec());
-            let mut start = region.to_vec();
-            loop {
+            done.push(region);
+            // The path itself, then everything below it (`region/` up to `region0`): names
+            // that sort between them, such as `region-x`, belong to neither.
+            let mut keys: Vec<Vec<u8>> = vec![region.to_vec()];
+            let end = after_below(region);
+            let mut start = below_first(region);
+            'walk: loop {
                 let batch = base.entries_from(&start, 64)?;
                 let Some(last) = batch.last() else {
                     break;
@@ -224,20 +319,36 @@ impl Oracle {
                     next
                 };
                 for entry in &batch {
-                    let key = entry.path().as_bytes();
-                    if !at_or_below(region, key) {
-                        // Past the region: the keys are in order.
-                        return Ok(());
+                    if entry.path().as_bytes() >= end.as_slice() {
+                        break 'walk;
                     }
-                    compare(key)?;
-                    if let Some(end) = self.forward(key)
-                        && end != key
-                    {
-                        compare(&end)?;
-                    }
+                    keys.push(entry.path().as_bytes().to_vec());
+                }
+                // The keys of this batch are checked before the next is read, so memory is one
+                // batch and not the folder.
+                for key in keys.drain(..) {
+                    self.compare_region_key(&key, &compare)?;
                 }
                 start = next;
             }
+            for key in keys.drain(..) {
+                self.compare_region_key(&key, &compare)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One key of the base in a place a change starts from: it, and where it ends up.
+    fn compare_region_key(
+        &self,
+        key: &[u8],
+        compare: &dyn Fn(&[u8]) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        compare(key)?;
+        if let Some(end) = self.forward(key)
+            && end != key
+        {
+            compare(&end)?;
         }
         Ok(())
     }
@@ -259,9 +370,6 @@ impl IndexChangeset for OracleChangeset<'_> {
         'r: 'x,
     {
         let inner = self.inner.feed(base);
-        if !self.oracle.is_folder_change() {
-            return inner;
-        }
         Box::new(CheckedFeed {
             inner,
             oracle: self.oracle,

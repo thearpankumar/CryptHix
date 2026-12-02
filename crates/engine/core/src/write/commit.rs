@@ -359,9 +359,15 @@ impl<'a> Writer<'a> {
             inner: &overlay,
             oracle: &made.oracle,
         };
+        #[cfg(test)]
+        fault::note_handover([
+            overlay.len(),
+            key_changes.len(),
+            new_locations.len(),
+            new_records.len(),
+        ]);
         let stored = hand_over(
             state.out.nodes.stored(),
-            &overlay,
             &checked,
             &key_changes,
             &new_locations,
@@ -699,6 +705,8 @@ impl<'a> Writer<'a> {
         made: &Made,
         signers: &[ManifestSigner<'_>],
     ) -> Result<(), WriteError> {
+        #[cfg(test)]
+        crate::fault::run_before_final_check();
         // Every pack is fetched from the backend uncached at its first read here; the cache is
         // made for this check alone, so a pack that holds many nodes is fetched once and nothing
         // from an earlier read or another commit can answer it (FS-88).
@@ -822,17 +830,12 @@ fn check_new_records(base: &PackTable, new: &[PackRecord]) -> Result<(), WriteEr
 /// see exactly what the check is given.
 fn hand_over<'w>(
     nodes: &'w std::collections::HashSet<(u8, crypthix_types::id::BlobId)>,
-    index: &'w Overlay,
     checked: &'w dyn IndexChangeset,
     key_table: &'w BTreeMap<Vec<u8>, Option<KeyEntry>>,
     locations: &'w BTreeMap<Vec<u8>, Option<LocationEntry>>,
     records: &'w [PackRecord],
     active: Epoch,
 ) -> Written<'w> {
-    #[cfg(test)]
-    fault::note_handover([index.len(), key_table.len(), locations.len(), records.len()]);
-    #[cfg(not(test))]
-    let _ = index;
     Written {
         nodes,
         index: checked,

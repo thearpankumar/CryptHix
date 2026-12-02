@@ -393,7 +393,10 @@ pub(crate) fn put_object(
     source: &mut dyn Read,
 ) -> Result<(FileEntry, Option<KeyEntry>), WriteError> {
     let id = identity(ctx, existing)?;
-    let written = write_chunks(ctx, state, &id, class, source)?;
+    #[cfg_attr(not(test), expect(unused_mut, reason = "only a test seam changes it"))]
+    let mut written = write_chunks(ctx, state, &id, class, source)?;
+    #[cfg(test)]
+    crate::fault::tamper_manifest(&mut written.chunks, &mut written.plaintext_len);
     let context = BlobContext::new(ctx.vault_id, id.object_id, id.dek_id);
     let manifest_keys = ManifestKeys::derive(&id.dek, &id.salt, context)?;
     // Held wrapped until the manifest's pack is read back (see `ManifestCheck`).

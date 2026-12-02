@@ -136,7 +136,7 @@ struct Slot {
     tick: u64,
 }
 
-pub(super) struct State {
+struct State {
     map: HashMap<NodeKey, Slot>,
     /// Entries from the least recently used (smallest tick) to the most.
     recency: BTreeMap<u64, NodeKey>,
@@ -152,13 +152,37 @@ pub(super) struct State {
 /// held while a backend is read or a caller's code runs.
 pub struct NodeCache {
     limit: usize,
-    pub(super) shared: Arc<Shared>,
+    shared: Arc<Shared>,
     alloc: Allocator,
 }
 
 /// What the process's caches may ask this cache to give back (`secure_mem::Reclaim`): its state.
-pub(super) struct Shared {
-    pub(super) state: Mutex<State>,
+struct Shared {
+    state: Mutex<State>,
+}
+
+/// What a test uses to look at a cache from outside: whether its lock is free, and the reclaim
+/// the process's other caches would ask of it.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct Probe(Arc<Shared>);
+
+#[cfg(test)]
+impl Probe {
+    pub(super) fn lock_is_free(&self) -> bool {
+        self.0.state.try_lock().is_ok()
+    }
+
+    pub(super) fn reclaim(&self, bytes: usize) -> usize {
+        Reclaim::reclaim(&*self.0, bytes)
+    }
+}
+
+#[cfg(test)]
+impl NodeCache {
+    pub(super) fn probe(&self) -> Probe {
+        Probe(Arc::clone(&self.shared))
+    }
 }
 
 /// What gives a node its buffer: a locked one within the caches' share, `Ok(None)` if the share

@@ -23,12 +23,16 @@ mod folder_oracle_tests;
 mod gate_tests;
 #[cfg(all(test, feature = "vectors"))]
 mod history_tests;
+#[cfg(test)]
+mod hostile_manifest_tests;
 mod limits;
 mod located_placer;
 #[cfg(all(test, feature = "vectors"))]
 mod lookup_error_tests;
 #[cfg(test)]
 mod lost_changes_tests;
+#[cfg(test)]
+mod medium_change_tests;
 mod meta_packs;
 mod node_links;
 mod object_writer;

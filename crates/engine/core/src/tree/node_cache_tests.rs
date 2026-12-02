@@ -728,9 +728,7 @@ mod share_model {
 
     use crate::table::epoch_keys_tests::vault;
     use crate::table::test_support::epoch;
-    use crate::tree::node_cache::Shared;
-    use crate::tree::node_cache::{Allocator, NodeCache, NodeKey};
-    use crypthix_crypto::secure_mem::Reclaim;
+    use crate::tree::node_cache::{Allocator, NodeCache, NodeKey, Probe};
 
     fn key(n: u8) -> NodeKey {
         NodeKey {
@@ -770,7 +768,7 @@ mod share_model {
     /// try of an insert, on its retry after nodes were let go, and when a reclaim runs.
     #[test]
     fn the_cache_lock_is_free_whenever_a_buffer_is_asked_for() {
-        let seen: Arc<Mutex<Option<Arc<Shared>>>> = Arc::new(Mutex::new(None));
+        let seen: Arc<Mutex<Option<Probe>>> = Arc::new(Mutex::new(None));
         let calls = Arc::new(AtomicUsize::new(0));
         let full_once = Arc::new(AtomicBool::new(false));
         let alloc: Allocator = {
@@ -781,9 +779,9 @@ mod share_model {
             );
             Box::new(move |plain| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                let shared = seen.lock().expect("lock").clone().expect("set");
+                let probe = seen.lock().expect("lock").clone().expect("set");
                 assert!(
-                    shared.state.try_lock().is_ok(),
+                    probe.lock_is_free(),
                     "the cache's lock is held while a buffer is asked for"
                 );
                 if full_once.swap(false, Ordering::SeqCst) {
@@ -793,14 +791,14 @@ mod share_model {
             })
         };
         let cache = NodeCache::with_allocator(usize::MAX, alloc);
-        *seen.lock().expect("lock") = Some(Arc::clone(&cache.shared));
+        *seen.lock().expect("lock") = Some(cache.probe());
         for n in 1..=3 {
             put(&cache, n);
         }
         full_once.store(true, Ordering::SeqCst);
         put(&cache, 4);
         assert_eq!(calls.load(Ordering::SeqCst), 5, "the retry asked again");
-        assert!(cache.shared.reclaim(1) > 0);
+        assert!(cache.probe().reclaim(1) > 0);
     }
 
     #[test]

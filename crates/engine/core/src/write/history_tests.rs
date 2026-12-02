@@ -253,3 +253,27 @@ fn a_committed_entry_is_told_from_one_made_here_by_the_whole_entry() {
     assert_eq!(p.prev_manifest_hash, Some(e1.manifest_ref.blob_hash));
     assert_eq!(q.prev_manifest_hash, Some(e2.manifest_ref.blob_hash));
 }
+
+/// A put on a file whose object has no key in the key table is the key error, before any shard
+/// is written for it: the version is continued from a manifest opened with the object's DEK, and
+/// a missing DEK is never replaced by a new object (the same path as a damaged manifest).
+#[test]
+fn a_put_on_a_file_whose_object_has_no_key_is_the_key_error_and_stores_nothing() {
+    use crypthix_types::format_error::FormatError;
+    use crypthix_types::id::ObjectId;
+
+    let (vault, backend, root, _) = world(200_000);
+    let mut orphan = file_of(&vault, &backend, &root, "p");
+    orphan.object_id = ObjectId::try_from_bytes([9; 16]).expect("non-zero");
+    prime_with(vec![IndexEntry::file(path("p"), orphan)]);
+    assert_eq!(
+        refused(
+            &vault,
+            &backend,
+            &root,
+            vec![put_owned("p", ObjectClass::Ordinary, noise(200_000, 4))],
+            false
+        ),
+        Err(WriteError::Format(FormatError::MissingKey))
+    );
+}

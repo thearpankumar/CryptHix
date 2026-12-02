@@ -29,6 +29,62 @@ pub(crate) enum Fault {
 
 thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    static MANIFEST_LIE: Cell<Option<ManifestLie>> = const { Cell::new(None) };
+    static BEFORE_FINAL_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` once, when this thread's next commit starts its final check: after every read and
+/// write the commit made itself, before the first read of the check.
+pub(crate) fn before_final_check(hook: impl FnOnce() + 'static) {
+    BEFORE_FINAL_CHECK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Runs the hook of [`before_final_check`], if one is set.
+pub(crate) fn run_before_final_check() {
+    let hook = BEFORE_FINAL_CHECK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Lengths a hostile signer puts in the first chunk entry of every manifest it makes: only a
+/// device holding a signing key can sign such a manifest, so a test cannot ask the writer for one
+/// and a seam makes it (the writer itself never gives a length out of the format's limits).
+#[derive(Clone, Copy)]
+pub(crate) struct ManifestLie {
+    /// The first chunk's `plain_len`, if it is to be changed.
+    pub(crate) plain_len: Option<u64>,
+    /// The first chunk's `ct_len`, if it is to be changed.
+    pub(crate) ct_len: Option<u64>,
+}
+
+/// Makes every manifest this thread seals carry `lie`, until the guard is dropped.
+pub(crate) fn lie_in_manifests(lie: ManifestLie) -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            MANIFEST_LIE.with(|slot| slot.set(None));
+        }
+    }
+    MANIFEST_LIE.with(|slot| slot.set(Some(lie)));
+    Guard
+}
+
+/// Applies the injected [`ManifestLie`] to a manifest's chunk list (and keeps the plaintext
+/// length equal to the sum, so the list is otherwise a valid one).
+pub(crate) fn tamper_manifest(
+    chunks: &mut [crate::manifest::ManifestChunk],
+    plaintext_len: &mut u64,
+) {
+    let Some(lie) = MANIFEST_LIE.with(Cell::get) else {
+        return;
+    };
+    if let Some(first) = chunks.first_mut() {
+        first.plain_len = lie.plain_len.unwrap_or(first.plain_len);
+        first.ct_len = lie.ct_len.unwrap_or(first.ct_len);
+    }
+    *plaintext_len = chunks.iter().map(|chunk| chunk.plain_len).sum();
 }
 
 /// Clears the injected fault when dropped.

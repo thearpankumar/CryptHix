@@ -307,13 +307,62 @@ fn shown(entry: &IndexEntry, path: &[u8]) -> Result<IndexEntry, ReadError> {
     relocated(entry, path).map_err(|_| ReadError::from(FormatError::Path))
 }
 
-// Test seam: an overlay that loses every removal of a folder (`.0`), every move (`.1`) or every
-// entry put (`.2`), so a
-// test can show that the final check does not trust the overlay (FS-88).
+/// Test seam: which kind of change an overlay loses, so a test can show that the final check does
+/// not trust it (FS-88).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Lose {
+    /// Removals of folders.
+    Removals,
+    /// Moves.
+    Moves,
+    /// Entries put.
+    Puts,
+    /// Removals of one path.
+    SingleRemovals,
+    /// The folders made above a path.
+    Parents,
+}
+
+/// What the overlay of this thread loses: nothing, or one kind of change, all of them or only
+/// the one at a given path (the source of a move).
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Broken {
+    pub(crate) lose: Option<Lose>,
+    pub(crate) only: Option<&'static str>,
+}
+
+#[cfg(test)]
+impl Broken {
+    /// Loses every change of `kind`.
+    pub(crate) const fn of(kind: Lose) -> Self {
+        Self {
+            lose: Some(kind),
+            only: None,
+        }
+    }
+
+    /// Loses only the change of `kind` at `path`.
+    pub(crate) const fn at(kind: Lose, path: &'static str) -> Self {
+        Self {
+            lose: Some(kind),
+            only: Some(path),
+        }
+    }
+
+    /// Whether the change of `kind` at `path` is lost.
+    fn loses(kind: Lose, path: &[u8]) -> bool {
+        BREAK.with(|broken| {
+            let broken = broken.get();
+            broken.lose == Some(kind) && broken.only.is_none_or(|only| only.as_bytes() == path)
+        })
+    }
+}
+
 #[cfg(test)]
 thread_local! {
-    pub(crate) static BREAK: std::cell::Cell<(bool, bool, bool)> =
-        const { std::cell::Cell::new((false, false, false)) };
+    pub(crate) static BREAK: std::cell::Cell<Broken> = const { std::cell::Cell::new(Broken { lose: None, only: None }) };
 }
 
 // How many entries of the base the cursors and segment streams of this thread hold, and the most
@@ -902,7 +951,7 @@ impl Overlay {
 
     pub(crate) fn put(&mut self, entry: IndexEntry) {
         #[cfg(test)]
-        if BREAK.with(|broken| broken.get().2) {
+        if Broken::loses(Lose::Puts, entry.path().as_bytes()) {
             return;
         }
         self.explicit
@@ -911,6 +960,10 @@ impl Overlay {
 
     /// Removes the entry at `path` (one path: what lies below it is the caller's).
     pub(crate) fn remove(&mut self, base: Base<'_, '_>, path: &[u8]) -> Result<(), ReadError> {
+        #[cfg(test)]
+        if Broken::loses(Lose::SingleRemovals, path) {
+            return Ok(());
+        }
         self.explicit.remove(path);
         let Some(base) = base else {
             return Ok(());
@@ -935,7 +988,7 @@ impl Overlay {
     /// Removes the entry at `path` and every entry below it.
     pub(crate) fn remove_tree(&mut self, path: &[u8]) {
         #[cfg(test)]
-        if BREAK.with(|broken| broken.get().0) {
+        if Broken::loses(Lose::Removals, path) {
             return;
         }
         self.explicit.remove(path);
@@ -967,7 +1020,7 @@ impl Overlay {
     /// `Path` if a moved explicit entry's new path is not a valid path.
     pub(crate) fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), WriteError> {
         #[cfg(test)]
-        if BREAK.with(|broken| broken.get().1) {
+        if Broken::loses(Lose::Moves, from) {
             return Ok(());
         }
         // The explicit entries at and below `from`.
@@ -1031,6 +1084,10 @@ impl Overlay {
                 None => {
                     self.made = self.made.saturating_add(1);
                     self.check_size()?;
+                    #[cfg(test)]
+                    if Broken::loses(Lose::Parents, ancestor) {
+                        continue;
+                    }
                     self.put(IndexEntry::directory(IndexPath::try_new(ancestor)?));
                 }
                 Some(entry) if matches!(entry.kind(), EntryKind::Directory) => {}

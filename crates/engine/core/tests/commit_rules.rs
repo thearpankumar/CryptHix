@@ -176,6 +176,51 @@ fn the_meta_hold_limit_holds_at_its_value() {
     assert!(high > 100, "a manifest and a node are held: {high}");
 }
 
+/// The smallest `pending_meta_bytes` with which the commit of `files` goes through, found by
+/// halving.
+fn smallest_hold(files: &[(&str, Vec<u8>)]) -> usize {
+    let commit = |hold: usize| {
+        TestVault::new()
+            .with_limits(WriterLimits::DEFAULT.with_pending_meta_bytes(hold))
+            .commit_to(
+                &MemoryBackend::new(),
+                Base::Empty,
+                files
+                    .iter()
+                    .map(|(name, bytes)| put(name, ObjectClass::Ordinary, bytes))
+                    .collect(),
+            )
+            .is_ok()
+    };
+    let (mut low, mut high) = (0usize, 1usize << 22);
+    assert!(commit(high));
+    while high - low > 1 {
+        let middle = usize::midpoint(low, high);
+        if commit(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+/// What the hold counts is exactly the sealed manifests the commit holds, and nothing else (not
+/// the nodes of the trees, which are written as meta packs fill, nor the data): the smallest
+/// hold of two files is the sum of the smallest holds of each (a manifest of 11 chunks and one
+/// of a single chunk differ in size), and one more file never needs less.
+#[test]
+fn the_meta_hold_is_the_sum_of_the_sealed_manifests_it_holds() {
+    let small = ("f", b"small".to_vec());
+    let large = ("g", noise(3 << 20, 5));
+    let (one, other) = (
+        smallest_hold(std::slice::from_ref(&small)),
+        smallest_hold(std::slice::from_ref(&large)),
+    );
+    assert!(other > one, "a longer chunk list is a longer manifest");
+    assert_eq!(smallest_hold(&[small, large]), one + other);
+}
+
 /// The size classes of the data packs of a first commit of `count` files of 60,000 bytes.
 fn data_pack_classes(limits: WriterLimits, count: u64) -> Vec<u8> {
     let vault = TestVault::new().with_limits(limits);
