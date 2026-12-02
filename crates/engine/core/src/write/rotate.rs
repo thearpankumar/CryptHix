@@ -154,7 +154,15 @@ impl Writer<'_> {
         let cache = PackCache::new(self.limits.pack_cache_bytes.min(ROTATE_BASE_CACHE_BYTES));
         let reader =
             VaultReader::open_for_commit(self.backend, self.ring, TreeRoots::from(base), &cache)?;
-        let written = self.write_new_trees(&reader, base, commit, &store)?;
+        #[cfg_attr(not(test), expect(unused_mut, reason = "only a test seam changes it"))]
+        let mut written = self.write_new_trees(&reader, base, commit, &store)?;
+        #[cfg(test)]
+        if crate::write::rotate_faults::active()
+            == Some(crate::write::rotate_faults::Tamper::PhantomNode)
+        {
+            let ghost = crypthix_types::id::BlobId::try_from_bytes([0xdd; 32]).expect("non-zero");
+            written.out.nodes.insert((MetaKind::Index.code(), ghost));
+        }
         // The final check, from the medium, with caches made for it alone.
         let final_cache =
             PackCache::new(self.limits.pack_cache_bytes.min(ROTATE_CHECK_CACHE_BYTES));

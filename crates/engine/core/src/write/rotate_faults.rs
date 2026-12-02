@@ -24,6 +24,8 @@ pub(crate) enum Tamper {
     LoseLocation,
     /// The path index root of the base root is returned as the new one.
     OldIndexRoot,
+    /// A node that no tree names is recorded as stored.
+    PhantomNode,
 }
 
 /// The fault now active.

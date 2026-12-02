@@ -1018,6 +1018,13 @@ pub(crate) mod tests {
             RootContent::from_plaintext(&plain, Features::EMPTY)
         };
         assert!(round_trip(&with_epochs(MAX_EPOCHS)).is_ok());
+        // The writer refuses on its own, before any reader sees the file.
+        assert_eq!(
+            with_epochs(MAX_EPOCHS + 1)
+                .to_plaintext(Features::EMPTY)
+                .map(|_| ()),
+            Err(FormatError::Limit)
+        );
         assert_eq!(
             round_trip(&with_epochs(MAX_EPOCHS + 1)).map(|_| ()),
             Err(FormatError::Limit)

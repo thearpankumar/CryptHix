@@ -114,6 +114,10 @@ fn the_reasons_are_the_right_ones() {
         (Tamper::Lose("CandidateEntry"), read(Binding)),
         (Tamper::LoseLocation, read(MissingKey)),
         (Tamper::LosePackRecord, read(Binding)),
+        (
+            Tamper::PhantomNode,
+            read(crypthix_types::format_error::FormatError::Merkle),
+        ),
     ] {
         assert_eq!(refused(fault), wanted, "{fault:?}");
     }
