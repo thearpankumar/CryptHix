@@ -7,11 +7,11 @@
 mod common;
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use common::{TestClock, open, publish_one, request};
+use common::{Shared, SimFs, TestClock, open, publish_one, request};
 use crypthix_bus::envelope::seal_job;
-use crypthix_bus::{AckToken, Bus, BusError, Delivery, Job, JobId, Publish, RealQueueFs, Received};
+use crypthix_bus::{AckToken, Bus, BusError, Delivery, Job, JobId, Publish, Received};
 use crypthix_types::id::JobSeq;
 
 /// A broker in memory: a publish confirm is the return, a delivery tag is the sequence number,
@@ -105,11 +105,8 @@ fn round_trip(bus: &dyn Bus) {
 
 #[test]
 fn the_embedded_queue_and_a_broker_fit_behind_one_trait_object() {
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("queue-trait");
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir).expect("folder");
     let clock = TestClock::at(1_000);
-    let (queue, _) = open(RealQueueFs::new(&dir).expect("opens"), &clock);
+    let (queue, _) = open(Shared(Arc::new(SimFs::new())), &clock);
     let broker = FakeBroker {
         jobs: Mutex::new((0, VecDeque::new(), Vec::new())),
     };

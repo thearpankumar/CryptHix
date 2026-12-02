@@ -114,11 +114,19 @@ pub fn open_job(file: &[u8], key: &MacKey) -> Result<Job, FormatError> {
     }
     let document = Document::parse(body, &Limits::FORMAT_0)?;
     let mut fields = document.root().map()?;
+    // The MAC is checked over the keys that are there, before any key is required: a file with
+    // a field missing, or no MAC, or one of the wrong size, is `Signature` and not `Schema`
+    // (FS-86, FS-93). A job that lacks a field and has a valid MAC over the rest is `Schema`.
     let mut items = Vec::with_capacity(7);
     for number in (-7..=-1).rev() {
-        items.push((number, fields.required(number)?));
+        if let Some(item) = fields.optional(number)? {
+            items.push((number, item));
+        }
     }
-    let mac = id_of::<32>(fields.required(-8)?)?;
+    let mac = fields
+        .optional(-8)?
+        .and_then(|item| id_of::<32>(item).ok())
+        .and_then(|bytes| Hash32::try_from_bytes(bytes).ok());
     let mut covered = Encoder::new();
     covered.map(|map| {
         for (number, item) in &items {
@@ -128,7 +136,7 @@ pub fn open_job(file: &[u8], key: &MacKey) -> Result<Job, FormatError> {
     })?;
     let covered = covered.finish(&Limits::FORMAT_0)?;
     let expected = job_mac(key, &preamble.context(), &covered);
-    if Hash32::try_from_bytes(mac).ok().as_ref() != Some(&expected) {
+    if mac.as_ref() != Some(&expected) {
         return Err(FormatError::Signature);
     }
     let item = |number: i32| {
@@ -573,5 +581,75 @@ mod tests {
         let mut bad = job(5);
         bad.payload = vec![0x01];
         assert_eq!(seal_job(&bad, &key()), Err(FormatError::Schema));
+    }
+
+    /// The job whose payload is `{1: n zero bytes}`, with `n` of at least 65,536 (a four-byte
+    /// length), made so that its file is `file_len` bytes.
+    fn job_of_file_len(file_len: usize) -> Job {
+        let payload = |n: usize| {
+            [
+                vec![0xa1, 0x01, 0x5a],
+                u32::try_from(n).expect("small").to_be_bytes().to_vec(),
+                vec![0; n],
+            ]
+            .concat()
+        };
+        let mut probe = job(5);
+        probe.payload = payload(100_000);
+        let probe_len = seal_job(&probe, &key()).expect("seals").len();
+        let mut sized = job(5);
+        sized.payload = payload(100_000 + file_len - probe_len);
+        sized
+    }
+
+    #[test]
+    fn a_body_of_exactly_the_cap_opens_and_one_byte_more_does_not() {
+        // FS-07: 1,048,576 bytes after the preamble is the most a job file may have.
+        let at_cap = job_of_file_len(Preamble::LEN + (1 << 20));
+        let sealed = seal_job(&at_cap, &key()).expect("seals");
+        assert_eq!(sealed.len(), Preamble::LEN + (1 << 20));
+        assert_eq!(open_job(&sealed, &key()), Ok(at_cap));
+        let over = job_of_file_len(Preamble::LEN + (1 << 20) + 1);
+        assert_eq!(seal_job(&over, &key()), Err(FormatError::Limit));
+    }
+
+    #[test]
+    fn a_mac_that_is_missing_or_cannot_be_one_is_a_signature_error_not_a_schema_error() {
+        // FS-86, FS-93: the MAC is checked before the fields, so a file without it, or with
+        // one of 31 or 33 bytes or of another type, or with a field missing and no valid MAC
+        // over the rest, is `Signature`; a missing field under a valid MAC is `Schema`.
+        let open = |fields: &[(i64, Vec<u8>)], mac: Option<Vec<u8>>| {
+            let mut all = fields.to_vec();
+            all.extend(mac.map(|mac| (-8, mac)));
+            let body = map(&all);
+            let mut file = Preamble::new(
+                FileType::QueueJob,
+                u32::try_from(body.len()).expect("small"),
+            )
+            .expect("cap")
+            .to_bytes()
+            .to_vec();
+            file.extend_from_slice(&body);
+            open_job(&file, &key())
+        };
+        let mut missing = good_fields();
+        missing.retain(|(k, _)| *k != -5);
+        for mac in [
+            None,
+            Some(bstr(&[7; 31])),
+            Some(bstr(&[7; 33])),
+            Some(bstr(&[7; 32])),
+            Some(uint(7)),
+        ] {
+            assert_eq!(
+                open(&good_fields(), mac.clone()),
+                Err(FormatError::Signature)
+            );
+            assert_eq!(open(&missing, mac), Err(FormatError::Signature));
+        }
+        assert_eq!(
+            open_job(&file_of(&missing, &[], FileType::QueueJob), &key()),
+            Err(FormatError::Schema)
+        );
     }
 }

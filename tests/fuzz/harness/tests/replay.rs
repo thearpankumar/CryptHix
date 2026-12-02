@@ -77,7 +77,7 @@ const MIN_SEEDS: [(&str, usize); 31] = [
     // TV-15: the state files and the maps the target signs itself.
     ("device_state", 28),
     // TV-18: every job file of the set, and seven covered maps the target gives a MAC itself.
-    ("job_open", 84),
+    ("job_open", 89),
 ];
 
 #[test]
@@ -450,13 +450,40 @@ fn job_open_on_inputs_that_open() {
     ] {
         assert!(!accepted(name), "{name} should not open");
     }
-    // One third of the files of the set open (the valid and tolerated ones).
+    // Exactly these files of the set open: the valid ones and the ones with keys a reader ignores.
     let opens = seeds
         .iter()
         .filter(|seed| seed.name.starts_with("tv-18-JobOpen-"))
         .filter(|seed| job_open_accepts(&seed.bytes))
         .count();
-    assert!(opens >= 15, "only {opens} job files open");
+    assert_eq!(opens, 15, "job files that open");
+}
+
+#[test]
+fn id_text_on_queue_file_names_and_job_counters() {
+    use crypthix_fuzz_harness::id_text;
+
+    let sender = "ab".repeat(16);
+    // Canonical names in every stage, and the shapes next to them that are not canonical or
+    // are no queue file at all; none of them may panic or print back another way.
+    for name in [
+        format!("{sender}-1.chx"),
+        format!("{sender}-18446744073709551614.taken"),
+        format!("{sender}-18446744073709551615.done"),
+        format!("{sender}-18446744073709551616.done"),
+        format!("{sender}-0.tmp"),
+        format!("{sender}-01.chx"),
+        format!("{}-1.chx", sender.to_uppercase()),
+        format!("{sender}-1.CHX"),
+        format!("{sender}-1"),
+        format!("{}-1.chx", "00".repeat(16)),
+        "1".to_owned(),
+        "18446744073709551615".to_owned(),
+        "-1".to_owned(),
+        "+1".to_owned(),
+    ] {
+        id_text(name.as_bytes());
+    }
 }
 
 #[test]

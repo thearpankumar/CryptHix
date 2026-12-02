@@ -1,5 +1,5 @@
 //! A crash at every step of enqueue, take and acknowledge, on a disk that loses what was not
-//! synced (M-44, FS-86): each job is afterwards queued or done, never lost and never run again
+//! synced (M-44, FS-86, T-101, M-52): each job is afterwards queued or done, never lost and never run again
 //! once its acknowledgement returned, and no sequence number comes back.
 //!
 //! "Run" means what the queue can tell: a job is delivered, and an acknowledged job is never

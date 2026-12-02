@@ -13,11 +13,13 @@ pub mod job;
 mod queue;
 pub mod queue_fs;
 mod queue_key;
-mod queue_name;
+pub mod queue_name;
 
 pub use bus::{AckToken, Bus, BusError, Delivery, FullKind, JobId, Publish, Received, Refusal};
 pub use clock::{Clock, SystemClock};
 pub use job::{Job, JobKind};
 pub use queue::{EmbeddedQueue, OpenReport, QueueIdentity, QueueLimits};
-pub use queue_fs::{QueueFs, RealQueueFs};
+pub use queue_fs::QueueFs;
+#[cfg(target_os = "linux")]
+pub use queue_fs::RealQueueFs;
 pub use queue_key::queue_key;

@@ -1,4 +1,10 @@
 //! The embedded queue: jobs as files in `device/queue/` (format spec sections 16 and 18).
+//!
+//! It mitigates T-100 (a planted or forged file moves no counter or window: marks and in-flight
+//! files are checked as jobs at open and a name alone moves nothing), T-101 (every stage change
+//! is a rename and a sync of the folder, delivery is at-least-once, a failed sync stops the
+//! queue) and T-102 (jobs, bytes, senders and the names read at open are bounded), which M-52
+//! describes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -7,6 +13,8 @@ use std::sync::{Mutex, MutexGuard};
 use crypthix_crypto::key::MacKey;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{JobSeq, SenderId, VaultId};
+use crypthix_types::preamble::Preamble;
+use crypthix_types::registry::FileType;
 
 use crate::bus::{AckToken, Bus, BusError, Delivery, FullKind, JobId, Publish, Received, Refusal};
 use crate::clock::Clock;
@@ -85,10 +93,13 @@ pub struct OpenReport {
     pub temp_removed: usize,
     /// Names of the right shape that are not canonical, ignored.
     pub non_canonical: usize,
+    /// Replay marks that did not verify and were discarded by [`EmbeddedQueue::open_retrusting`]
+    /// (always 0 after [`EmbeddedQueue::open`], which refuses such a mark).
+    pub marks_reset: usize,
 }
 
-/// The longest job file: the preamble and the cap of the body (FS-07).
-const MAX_FILE: u64 = 20 + 1_048_576;
+/// The longest job file: the preamble and the cap of the body of its type (FS-07).
+const MAX_FILE: u64 = Preamble::LEN as u64 + FileType::QueueJob.max_body_len() as u64;
 
 /// A job handed out and not acknowledged.
 #[derive(Clone, Copy, Debug)]
@@ -167,51 +178,97 @@ enum Examined {
 /// A job to look at: the sender, the sequence number, whether it is handed out again, its size.
 type Candidate = (SenderId, JobSeq, bool, u32);
 
-fn io_error(error: io::Error) -> BusError {
-    BusError::Io(error)
-}
-
 impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
     /// Opens the queue in the folder `fs` is made for.
     ///
-    /// Opening reads no job, only the newest acknowledged job of each sender (its replay mark,
-    /// which must verify: a mark that does not stops the queue, since it may have been
-    /// replaced to reset the window), so its time and memory follow the jobs waiting and not the
-    /// ones done.
+    /// Opening reads the folder's names and then the files that carry a sequence number's
+    /// authority: the newest acknowledged job of each sender (its replay mark, which must
+    /// verify: a mark that does not stops the queue, since it may have been replaced to reset the
+    /// window) and every handed-out job (checked as a job). It never reads a waiting job, so its
+    /// time and memory follow the names and the jobs in flight and not the jobs waiting or done.
+    /// The names are bounded as well (T-102): a folder with more job names than `max_jobs`, plus
+    /// two for each sender in `max_senders`, or with more senders than `max_senders`, is refused
+    /// with [`BusError::Full`] before any file is read, since a queue that this code made never
+    /// holds so many.
     ///
     /// # Errors
     ///
-    /// [`BusError::Locked`] if another process holds the folder, the format error of a replay
-    /// mark that does not verify, or an I/O error.
+    /// [`BusError::Locked`] if another process holds the folder, [`BusError::Full`] for too many
+    /// names, the format error of a replay mark that does not verify, or an I/O error.
     pub fn open(
         fs: F,
         clock: C,
         identity: QueueIdentity,
         limits: QueueLimits,
     ) -> Result<(Self, OpenReport), BusError> {
-        if !fs.lock().map_err(io_error)? {
+        Self::open_as(fs, clock, identity, limits, false)
+    }
+
+    /// [`open`](Self::open) that discards a replay mark that does not verify, with every sender
+    /// whose mark it discards starting its window afresh: a job the sender had acknowledged
+    /// before can be accepted again (a replay), like a device that has lost its state
+    /// (FS-81, W5). It is the one way past a damaged mark, and is for a protected action of the
+    /// daemon that has asked the user (A14) and logged it, never for a normal start. The count
+    /// is in [`OpenReport::marks_reset`]. A mark that is damaged by a read error is not
+    /// discarded: only one that was read and did not verify.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open), except for a mark that does not verify.
+    pub fn open_retrusting(
+        fs: F,
+        clock: C,
+        identity: QueueIdentity,
+        limits: QueueLimits,
+    ) -> Result<(Self, OpenReport), BusError> {
+        Self::open_as(fs, clock, identity, limits, true)
+    }
+
+    fn open_as(
+        fs: F,
+        clock: C,
+        identity: QueueIdentity,
+        limits: QueueLimits,
+        retrust: bool,
+    ) -> Result<(Self, OpenReport), BusError> {
+        if !fs.lock()? {
             return Err(BusError::Locked);
         }
         let mut report = OpenReport::default();
-        let mut state = State::default();
         let mut found: Vec<(SenderId, JobSeq, Stage, u64)> = Vec::new();
         let mut temps = Vec::new();
+        let mut senders: BTreeSet<SenderId> = BTreeSet::new();
+        let mut too_many: Option<FullKind> = None;
+        let name_cap = limits
+            .max_jobs
+            .saturating_add(limits.max_senders.saturating_mul(2));
         fs.list(&mut |name, len| {
             match queue_name::parse(name) {
                 Name::Job(owner, number, Stage::Temp) => {
                     temps.push(queue_name::file_name(&owner, number, Stage::Temp));
                 }
-                Name::Job(owner, number, kind) => found.push((owner, number, kind, len)),
+                Name::Job(owner, number, kind) => {
+                    senders.insert(owner);
+                    found.push((owner, number, kind, len));
+                }
                 Name::NonCanonical => report.non_canonical += 1,
                 Name::Other => {}
             }
-            true
-        })
-        .map_err(io_error)?;
+            if found.len() > name_cap || temps.len() > limits.max_jobs {
+                too_many = Some(FullKind::Jobs);
+            } else if senders.len() > limits.max_senders {
+                too_many = Some(FullKind::Senders);
+            }
+            too_many.is_none()
+        })?;
+        if let Some(kind) = too_many {
+            return Err(BusError::Full(kind));
+        }
         for name in &temps {
-            fs.remove(name).map_err(io_error)?;
+            fs.remove(name)?;
             report.temp_removed += 1;
         }
+        let mut state = State::default();
         let mut queue = Self {
             fs,
             clock,
@@ -219,7 +276,7 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
             limits,
             state: Mutex::new(State::default()),
         };
-        queue.load_marks(&found, &mut state)?;
+        queue.load_marks(&found, &mut state, &mut report, retrust)?;
         queue.load_jobs(&found, &mut state, &mut report)?;
         *queue.state.get_mut().map_err(|_| BusError::Failed)? = state;
         Ok((queue, report))
@@ -228,7 +285,7 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
     /// Opens a job file as a job: the MAC, the audience and the name. Nothing in a file that
     /// fails this moves a sequence number or the replay window.
     fn verify(&self, name: &str, sender: &SenderId, seq: JobSeq) -> Result<(), BusError> {
-        let bytes = self.fs.read(name, MAX_FILE).map_err(io_error)?;
+        let bytes = self.fs.read(name, MAX_FILE)?;
         let job = envelope::open_job(&bytes, &self.identity.key)?;
         if job.vault != self.identity.vault || job.recipient != self.identity.recipient {
             return Err(FormatError::Audience.into());
@@ -238,11 +295,14 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
     }
 
     /// Reads the newest `.done` file of each sender and checks it as a job. Older ones are garbage
-    /// of a crash between an acknowledgement and its clean-up.
+    /// of a crash between an acknowledgement and its clean-up. With `retrust` a mark that was read
+    /// and does not verify is removed instead of stopping the open.
     fn load_marks(
         &self,
         found: &[(SenderId, JobSeq, Stage, u64)],
         state: &mut State,
+        report: &mut OpenReport,
+        retrust: bool,
     ) -> Result<(), BusError> {
         let mut newest: BTreeMap<SenderId, u64> = BTreeMap::new();
         for (sender, seq, stage, _) in found {
@@ -257,11 +317,20 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
             }
             let name = queue_name::file_name(sender, *seq, Stage::Done);
             if newest.get(sender) != Some(&seq.get()) {
-                self.fs.remove(&name).map_err(io_error)?;
+                self.fs.remove(&name)?;
                 continue;
             }
-            self.verify(&name, sender, *seq)?;
-            state.senders.entry(*sender).or_default().done = seq.get();
+            match self.verify(&name, sender, *seq) {
+                Ok(()) => state.senders.entry(*sender).or_default().done = seq.get(),
+                Err(BusError::Format(_)) if retrust => {
+                    self.fs.remove(&name)?;
+                    report.marks_reset += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if report.marks_reset > 0 {
+            self.fs.sync_dir()?;
         }
         Ok(())
     }
@@ -286,7 +355,7 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
                     // and its clean-up leaves, or a copy.
                     let name = queue_name::file_name(sender, *seq, Stage::Taken);
                     if seq.get() <= entry.done || self.verify(&name, sender, *seq).is_err() {
-                        self.fs.remove(&name).map_err(io_error)?;
+                        self.fs.remove(&name)?;
                         report.stale_removed += 1;
                         continue;
                     }
@@ -553,7 +622,12 @@ impl<F: QueueFs, C: Clock> Bus for EmbeddedQueue<F, C> {
         let mut changes = Vec::new();
         let mut folder_changed = false;
         let mut served = state.cursor;
+        // A read that fails ends the batch. It changes nothing on the disk, so the queue is not
+        // stopped: the jobs of the batch so far are delivered, or, if there are none, the
+        // error is returned, and the job is looked at again by the next call.
+        let mut unread: Option<io::Error> = None;
         for (sender, seq, redelivery, len) in Self::plan(&state, max) {
+            let previous = served;
             served = Some(sender);
             let entry = state.senders.get(&sender);
             // A job handed out again is held to the replay mark only; a queued one to every
@@ -601,7 +675,11 @@ impl<F: QueueFs, C: Clock> Bus for EmbeddedQueue<F, C> {
                         error,
                     });
                 }
-                Err(Examined::Io(error)) => return Err(Self::fail(&mut state, error)),
+                Err(Examined::Io(error)) => {
+                    unread = Some(error);
+                    served = previous;
+                    break;
+                }
             }
         }
         let synced = if folder_changed {
@@ -614,7 +692,12 @@ impl<F: QueueFs, C: Clock> Bus for EmbeddedQueue<F, C> {
         }
         Self::apply(&mut state, &changes);
         state.cursor = served;
-        Ok(received)
+        match unread {
+            Some(error) if received.deliveries.is_empty() && received.refused.is_empty() => {
+                Err(error.into())
+            }
+            _ => Ok(received),
+        }
     }
 
     fn acknowledge(&self, tokens: &[AckToken]) -> Result<(), BusError> {
@@ -636,7 +719,9 @@ impl<F: QueueFs, C: Clock> Bus for EmbeddedQueue<F, C> {
         // restart, and lost.
         for (sender, acked) in &by_sender {
             let highest = acked.last().copied().unwrap_or(0);
-            let entry = &state.senders[sender];
+            let Some(entry) = state.senders.get(sender) else {
+                return Err(BusError::UnknownDelivery);
+            };
             if entry
                 .taken
                 .keys()
@@ -662,7 +747,7 @@ impl<F: QueueFs, C: Clock> Bus for EmbeddedQueue<F, C> {
                         self.fs.remove(&from)?;
                     }
                 }
-                let before = state.senders[sender].done;
+                let before = state.senders.get(sender).map_or(0, |entry| entry.done);
                 if let Ok(seq) = JobSeq::try_new(before) {
                     old_marks.push(queue_name::file_name(sender, seq, Stage::Done));
                 }

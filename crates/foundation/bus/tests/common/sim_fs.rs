@@ -36,6 +36,9 @@ struct State {
     ops: u64,
     crash_after: Option<u64>,
     fail_sync_dir: bool,
+    /// Reads after this many more reads fail, until healed.
+    fail_reads_after: Option<u64>,
+    reads: u64,
     dir_syncs: u64,
     file_syncs: u64,
 }
@@ -71,6 +74,17 @@ impl SimFs {
     /// Makes every later `sync_dir` fail, as a disk that reports a failed flush.
     pub(crate) fn fail_sync_dir(&self) {
         self.guard().fail_sync_dir = true;
+    }
+
+    /// Makes every read fail after `n` more reads, as a disk with a bad sector (EIO). Nothing is
+    /// changed on the disk by a read, so [`heal_reads`](Self::heal_reads) undoes it.
+    pub(crate) fn fail_reads_after(&self, n: u64) {
+        let mut state = self.guard();
+        state.fail_reads_after = Some(state.reads + n);
+    }
+
+    pub(crate) fn heal_reads(&self) {
+        self.guard().fail_reads_after = None;
     }
 
     pub(crate) fn syncs(&self) -> (u64, u64) {
@@ -186,6 +200,13 @@ impl QueueFs for SimFs {
     fn read(&self, name: &str, max_len: u64) -> io::Result<Vec<u8>> {
         let mut state = self.guard();
         state.step()?;
+        if state
+            .fail_reads_after
+            .is_some_and(|limit| state.reads >= limit)
+        {
+            return Err(io::Error::other("a bad sector"));
+        }
+        state.reads += 1;
         let inode = *state.files.get(name).ok_or(io::ErrorKind::NotFound)?;
         let data = &state.inodes[inode].data;
         let end = usize::try_from(max_len)

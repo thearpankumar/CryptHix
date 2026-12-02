@@ -28,9 +28,9 @@ mod tests {
     use crypthix_crypto::mac::mac;
 
     #[test]
-    fn k_queue_is_the_hkdf_of_fs_38() {
-        // HKDF-Expand over the label prefix and vault_id ‖ device_id, computed here from the
-        // crate's own pieces, differs from a key of another purpose, vault or device.
+    fn k_queue_depends_on_the_root_key_the_vault_the_device_and_its_label() {
+        // The bytes are pinned against TV-04 by `tests/queue_key.rs`; this shows that nothing
+        // that belongs in the derivation is left out of it.
         let rk = KdfKey::from_bytes([3; 32]).expect("key");
         let vault = VaultId::try_from_bytes([1; 16]).expect("id");
         let device = DeviceId::try_from_bytes([2; 16]).expect("id");
@@ -41,42 +41,24 @@ mod tests {
         );
         let other_vault = VaultId::try_from_bytes([9; 16]).expect("id");
         let other_device = DeviceId::try_from_bytes([9; 16]).expect("id");
-        assert_ne!(
-            base,
-            mac(
-                &queue_key(&rk, &other_vault, &device).expect("derives"),
-                b"x"
-            )
-        );
-        assert_ne!(
-            base,
-            mac(
-                &queue_key(&rk, &vault, &other_device).expect("derives"),
-                b"x"
-            )
-        );
+        let other_root = KdfKey::from_bytes([4; 32]).expect("key");
+        for other in [
+            queue_key(&rk, &other_vault, &device),
+            queue_key(&rk, &vault, &other_device),
+            queue_key(&other_root, &vault, &device),
+        ] {
+            assert_ne!(base, mac(&other.expect("derives"), b"x"));
+        }
         // The key of the device state, from the same root, is another key.
-        let state = crypthix_crypto::kdf::kdf(
+        let state = kdf::kdf(
             &rk,
             None,
-            crypthix_crypto::label::MacKeyLabel::DeviceState,
-            &crypthix_crypto::kdf::KdfContext::new()
+            MacKeyLabel::DeviceState,
+            &KdfContext::new()
                 .field(vault.as_bytes())
                 .field(device.as_bytes()),
         )
         .expect("derives");
         assert_ne!(base, mac(&state, b"x"));
-        // TV-04 pins the derivation byte for byte (K_queue); this is the typed path to it.
-        let context = crypthix_crypto::kdf::KdfContext::new()
-            .field(vault.as_bytes())
-            .field(device.as_bytes());
-        let expected = crypthix_crypto::kdf::kdf(
-            &rk,
-            None,
-            crypthix_crypto::label::MacKeyLabel::QueueMac,
-            &context,
-        )
-        .expect("derives");
-        assert_eq!(base, mac(&expected, b"x"));
     }
 }

@@ -28,7 +28,7 @@
         "M-12",
         "T-24"
       ],
-      "description": "A MAC under another key, a changed MAC byte or a field changed after the MAC is Signature, found before any field is read."
+      "description": "A MAC under another key, a changed MAC byte, a field changed after the MAC, or a MAC that is missing or not 32 bytes is Signature, found before any field is read."
     },
     "MacInput": {
       "cites": [
@@ -47,7 +47,7 @@
         "FS-10",
         "T-24"
       ],
-      "description": "A field that is missing, of the wrong type or size, or zero is Schema or ZeroValue, once the MAC holds."
+      "description": "A field that is missing, of the wrong type or size, or zero is Schema or ZeroValue, once the MAC holds (a MAC over the keys that are there)."
     },
     "Order": {
       "cites": [
@@ -74,6 +74,15 @@
         "M-12"
       ],
       "description": "The reserved signature key 1 (signed events, a later item) is ignored in format 0."
+    },
+    "BodyCap": {
+      "cites": [
+        "FS-07",
+        "FS-11",
+        "T-39",
+        "T-102"
+      ],
+      "description": "A job file whose body is exactly the cap of its type, 2^20 bytes, opens; one byte more is Limit, found from the preamble before the body is read. The file is given as the bytes before an unknown key's zeros, their count and the bytes after them."
     },
     "Nesting": {
       "cites": [
@@ -940,25 +949,25 @@
           "tcId": 62,
           "comment": "no MAC",
           "flags": [
-            "Field"
+            "Mac"
           ],
           "inputs": {
             "key": "1818181818181818181818181818181818181818181818181818181818181818",
             "file": "894348580d0a1a0a000000010d0100000000004ba7205002020202020202020202020202020202210522821903e81907d023a22050010101010101010101010101010101012150030303030303030303030303030303032404250326a10102"
           },
-          "expect": "Schema"
+          "expect": "Signature"
         },
         {
           "tcId": 63,
           "comment": "a MAC of 31 bytes",
           "flags": [
-            "Field"
+            "Mac"
           ],
           "inputs": {
             "key": "1818181818181818181818181818181818181818181818181818181818181818",
             "file": "894348580d0a1a0a000000010d0100000000006da8205002020202020202020202020202020202210522821903e81907d023a22050010101010101010101010101010101012150030303030303030303030303030303032404250326a1010227581f07070707070707070707070707070707070707070707070707070707070707"
           },
-          "expect": "Schema"
+          "expect": "Signature"
         },
         {
           "tcId": 64,
@@ -1127,6 +1136,76 @@
             "file": "894348580d0a1a0a000000010d01000000000000"
           },
           "expect": "Truncated"
+        },
+        {
+          "tcId": 78,
+          "comment": "a MAC of 33 bytes",
+          "flags": [
+            "Mac"
+          ],
+          "inputs": {
+            "key": "1818181818181818181818181818181818181818181818181818181818181818",
+            "file": "894348580d0a1a0a000000010d0100000000006fa8205002020202020202020202020202020202210522821903e81907d023a22050010101010101010101010101010101012150030303030303030303030303030303032404250326a10102275821070707070707070707070707070707070707070707070707070707070707070707"
+          },
+          "expect": "Signature"
+        },
+        {
+          "tcId": 79,
+          "comment": "a field missing and no MAC: the MAC comes first",
+          "flags": [
+            "Order"
+          ],
+          "inputs": {
+            "key": "1818181818181818181818181818181818181818181818181818181818181818",
+            "file": "894348580d0a1a0a000000010d01000000000049a6205002020202020202020202020202020202210522821903e81907d023a2205001010101010101010101010101010101215003030303030303030303030303030303250326a10102"
+          },
+          "expect": "Signature"
+        },
+        {
+          "tcId": 80,
+          "comment": "a field missing and a MAC of 31 bytes: the MAC comes first",
+          "flags": [
+            "Order"
+          ],
+          "inputs": {
+            "key": "1818181818181818181818181818181818181818181818181818181818181818",
+            "file": "894348580d0a1a0a000000010d0100000000006ba7205002020202020202020202020202020202210522821903e81907d023a2205001010101010101010101010101010101215003030303030303030303030303030303250326a1010227581f07070707070707070707070707070707070707070707070707070707070707"
+          },
+          "expect": "Signature"
+        },
+        {
+          "tcId": 81,
+          "comment": "a body of exactly 2^20 bytes, the cap of the type",
+          "flags": [
+            "BodyCap",
+            "UnknownKey"
+          ],
+          "inputs": {
+            "key": "1818181818181818181818181818181818181818181818181818181818181818",
+            "fileHead": "894348580d0a1a0a000000010d01000000100000a9075a000fff8c",
+            "fileZeros": 1048460,
+            "fileTail": "205002020202020202020202020202020202210522821903e81907d023a22050010101010101010101010101010101012150030303030303030303030303030303032404250326a101022758200ef8cc4d01d06638ca320cbd20ed693db2e7f999be114f48b7a59fa3b0211aa6"
+          },
+          "expect": "Ok",
+          "coveredMap": "a7205002020202020202020202020202020202210522821903e81907d023a22050010101010101010101010101010101012150030303030303030303030303030303032404250326a10102",
+          "mac": "0ef8cc4d01d06638ca320cbd20ed693db2e7f999be114f48b7a59fa3b0211aa6",
+          "seq": "5",
+          "payload": "a10102"
+        },
+        {
+          "tcId": 82,
+          "comment": "a body of 2^20 + 1 bytes, one over the cap",
+          "flags": [
+            "BodyCap",
+            "UnknownKey"
+          ],
+          "inputs": {
+            "key": "1818181818181818181818181818181818181818181818181818181818181818",
+            "fileHead": "894348580d0a1a0a000000010d01000000100001a9075a000fff8d",
+            "fileZeros": 1048461,
+            "fileTail": "205002020202020202020202020202020202210522821903e81907d023a22050010101010101010101010101010101012150030303030303030303030303030303032404250326a101022758200ef8cc4d01d06638ca320cbd20ed693db2e7f999be114f48b7a59fa3b0211aa6"
+          },
+          "expect": "Limit"
         }
       ]
     },
@@ -1134,7 +1213,7 @@
       "type": "JobAccept",
       "tests": [
         {
-          "tcId": 78,
+          "tcId": 83,
           "comment": "a job in its window, no sequence number seen",
           "flags": [
             "Accepted"
@@ -1150,7 +1229,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 79,
+          "tcId": 84,
           "comment": "the sender's last is just below",
           "flags": [
             "Replay"
@@ -1166,7 +1245,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 80,
+          "tcId": 85,
           "comment": "the last is the job's own sequence number",
           "flags": [
             "Replay"
@@ -1182,7 +1261,7 @@
           "expect": "Replay"
         },
         {
-          "tcId": 81,
+          "tcId": 86,
           "comment": "the last is above",
           "flags": [
             "Replay"
@@ -1198,7 +1277,7 @@
           "expect": "Replay"
         },
         {
-          "tcId": 82,
+          "tcId": 87,
           "comment": "the last is the largest number",
           "flags": [
             "Replay"
@@ -1214,7 +1293,7 @@
           "expect": "Replay"
         },
         {
-          "tcId": 83,
+          "tcId": 88,
           "comment": "the first second of the window",
           "flags": [
             "Expiry"
@@ -1230,7 +1309,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 84,
+          "tcId": 89,
           "comment": "before the job was issued",
           "flags": [
             "Expiry"
@@ -1246,7 +1325,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 85,
+          "tcId": 90,
           "comment": "the last second before expiry",
           "flags": [
             "Expiry"
@@ -1262,7 +1341,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 86,
+          "tcId": 91,
           "comment": "the second of expiry",
           "flags": [
             "Expiry"
@@ -1278,7 +1357,7 @@
           "expect": "Expired"
         },
         {
-          "tcId": 87,
+          "tcId": 92,
           "comment": "long after expiry",
           "flags": [
             "Expiry"
@@ -1294,7 +1373,7 @@
           "expect": "Expired"
         },
         {
-          "tcId": 88,
+          "tcId": 93,
           "comment": "another vault",
           "flags": [
             "Audience"
@@ -1310,7 +1389,7 @@
           "expect": "Audience"
         },
         {
-          "tcId": 89,
+          "tcId": 94,
           "comment": "another recipient",
           "flags": [
             "Audience"
@@ -1326,7 +1405,7 @@
           "expect": "Audience"
         },
         {
-          "tcId": 90,
+          "tcId": 95,
           "comment": "expired and replayed: expired comes first",
           "flags": [
             "Order"
@@ -1342,7 +1421,7 @@
           "expect": "Expired"
         },
         {
-          "tcId": 91,
+          "tcId": 96,
           "comment": "another vault and expired: the audience comes first",
           "flags": [
             "Order"
@@ -1358,7 +1437,7 @@
           "expect": "Audience"
         },
         {
-          "tcId": 92,
+          "tcId": 97,
           "comment": "another recipient and replayed: the audience comes first",
           "flags": [
             "Order"
@@ -1374,7 +1453,7 @@
           "expect": "Audience"
         },
         {
-          "tcId": 93,
+          "tcId": 98,
           "comment": "a bad MAC, another vault, expired and replayed: the MAC comes first",
           "flags": [
             "Order"
@@ -1390,7 +1469,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 94,
+          "tcId": 99,
           "comment": "a forged job with a huge sequence number and a bad MAC is not a replay of anything",
           "flags": [
             "Order"
@@ -1411,7 +1490,7 @@
       "type": "JobName",
       "tests": [
         {
-          "tcId": 95,
+          "tcId": 100,
           "comment": "the name carries the sender and sequence number",
           "flags": [
             "Name"
@@ -1425,7 +1504,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 96,
+          "tcId": 101,
           "comment": "a valid job under another sequence number",
           "flags": [
             "Name"
@@ -1439,7 +1518,7 @@
           "expect": "NameMismatch"
         },
         {
-          "tcId": 97,
+          "tcId": 102,
           "comment": "a valid job under another sender",
           "flags": [
             "Name"
@@ -1455,5 +1534,5 @@
       ]
     }
   ],
-  "numberOfTests": 97
+  "numberOfTests": 102
 }

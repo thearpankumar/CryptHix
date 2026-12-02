@@ -1,7 +1,7 @@
 //! The file operations the queue is built from.
 
 #[cfg(target_os = "linux")]
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::thread;
 
 #[cfg(target_os = "linux")]
-use rustix::fs::{FlockOperation, OFlags, flock};
+use rustix::fs::OFlags;
 #[cfg(target_os = "linux")]
 use rustix::io::Errno;
 
@@ -23,7 +23,8 @@ use rustix::io::Errno;
 /// put one under the queue that loses unsynced writes, so crashes of the file I/O itself can be
 /// tested (M-44). Names are relative to the folder.
 pub trait QueueFs: Send + Sync {
-    /// Takes the exclusive lock of the folder. `Ok(false)` if another holder has it.
+    /// Takes the exclusive lock of the folder, which no one can free by removing files in it.
+    /// `Ok(false)` if another holder has it.
     ///
     /// # Errors
     ///
@@ -142,20 +143,18 @@ impl QueueFs for RealQueueFs {
         if held.is_some() {
             return Ok(true);
         }
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(READ_FLAGS)
-            .open(self.at("lock"))?;
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        // The lock is on the folder itself, not on a file in it: a name can be unlinked while its
+        // holder runs, which would let a second process lock a fresh file and open the same jobs
+        // and marks (one owner, as FS-89 asks of the store), and a folder that holds files
+        // cannot be removed.
+        let file = File::open(&self.dir)?;
+        match file.try_lock() {
             Ok(()) => {
                 *held = Some(file);
                 Ok(true)
             }
-            Err(Errno::WOULDBLOCK) => Ok(false),
-            Err(error) => Err(error.into()),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(error)) => Err(error),
         }
     }
 

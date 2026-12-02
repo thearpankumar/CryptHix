@@ -163,5 +163,28 @@ fn a_queue_on_the_real_disk_survives_a_reopen_and_a_second_opener_is_locked_out(
         .expect("lists")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(left.len(), 2, "the lock file and one replay mark: {left:?}");
+    assert_eq!(left.len(), 1, "one replay mark and no lock file: {left:?}");
+}
+
+#[test]
+fn the_folder_lock_cannot_be_freed_by_removing_files_in_the_folder() {
+    // A lock on a file would be gone once someone unlinks it, and a second process could lock
+    // a fresh one and open the same jobs and marks. The lock is on the folder.
+    let dir = folder("lock-unlinked");
+    let first = RealQueueFs::new(&dir).expect("opens");
+    assert!(first.lock().expect("locks"));
+    first.create_synced("x.chx", b"x").expect("creates");
+    for entry in fs::read_dir(&dir).expect("lists") {
+        fs::remove_file(entry.expect("entry").path()).expect("removes");
+    }
+    let second = RealQueueFs::new(&dir).expect("opens");
+    assert!(
+        !second.lock().expect("answers"),
+        "still held after every file in the folder was removed"
+    );
+    assert_eq!(
+        fs::read_dir(&dir).expect("lists").count(),
+        0,
+        "the lock puts no file in the folder"
+    );
 }

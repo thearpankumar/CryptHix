@@ -1,6 +1,7 @@
 //! The queue job file on hostile bytes (FS-86): the MAC is checked before any field is read, a
-//! job that opens writes back to a file that opens to the same job, and a job is only ever
-//! accepted by the window, the audience and the expiry it names.
+//! job that opens writes back to a file that opens to the same job, no single changed bit of
+//! that file opens to the same job, and a job is only ever accepted by the window, the audience
+//! and the expiry it names.
 
 use crypthix_bus::Job;
 use crypthix_bus::envelope::{Audience, accept_job, open_job, seal_job};
@@ -23,9 +24,9 @@ fn key() -> MacKey {
 /// # Panics
 ///
 /// If a job that opens comes from a body the minicbor oracle refuses, does not seal again, seals
-/// to a file that opens to another job, is accepted when its own sequence number is at or below
-/// the last, or when it is expired, or opens with a changed bit; or if a failure is not a format
-/// error that FS-86 or FS-93 names for it.
+/// to a file that opens to another job or whose MAC is not the one of FS-86, is accepted when its
+/// own sequence number is at or below the last, or when it is expired, or if any one changed bit
+/// of the sealed file opens to the same job.
 pub fn job_open(data: &[u8]) {
     let key = key();
     let Some((file, job)) = job_of(data, &key) else {
@@ -57,26 +58,39 @@ pub fn job_open(data: &[u8]) {
         at(job.expires_at - 1, None).is_ok(),
         "a live job is refused"
     );
-    // A single changed bit of a file that opens never opens to the same job.
-    let mut flipped = file.clone();
-    let middle = file.len() / 2;
-    if let Some(byte) = flipped.get_mut(middle) {
-        *byte ^= 1;
+    // The MAC is the one of FS-86: over the preamble's first 16 bytes and the canonical map of
+    // keys -1 to -7. The sealed file ends in key -8 (`0x27 0x58 0x20` and the 32 bytes), and
+    // its map head counts eight entries where the covered map has seven.
+    let body = sealed.get(20..).unwrap_or_default();
+    let covered_len = body.len().saturating_sub(35);
+    let mut covered = body.get(..covered_len).unwrap_or_default().to_vec();
+    if let Some(head) = covered.first_mut() {
+        *head -= 1;
+    }
+    let tail = sealed.get(sealed.len() - 32..).unwrap_or_default();
+    assert_eq!(
+        mac(
+            &key,
+            &[sealed.get(..16).unwrap_or_default(), &covered].concat()
+        )
+        .as_bytes()
+        .as_slice(),
+        tail,
+        "the MAC is not the one of FS-86"
+    );
+    // A single changed bit of the sealed file, which has no key that a reader ignores, never
+    // opens to the same job: every byte is the preamble, the covered map or the MAC. (The input
+    // itself may carry ignored keys, so it is not flipped.)
+    let middle = sealed.len() / 2;
+    for at in [0, middle, sealed.len() - 1] {
+        let mut flipped = sealed.clone();
+        flipped[at] ^= 1;
         assert_ne!(
             open_job(&flipped, &key).ok().as_ref(),
             Some(&job),
             "a changed file opened to the same job"
         );
     }
-    // The MAC is the one of FS-86 over the preamble's context and the covered map.
-    let tail = file
-        .get(file.len().saturating_sub(32)..)
-        .unwrap_or_default();
-    assert_ne!(
-        mac(&key, &[]).as_bytes().as_slice(),
-        tail,
-        "the MAC does not depend on its input"
-    );
 }
 
 /// Whether the input opens as a job, for the replay test that checks the accepting path runs.

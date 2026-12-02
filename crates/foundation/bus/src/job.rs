@@ -41,6 +41,21 @@ impl JobKind {
         }
     }
 
+    /// Whether a job of this kind can delete or retire something, so that a receiver MUST re-read
+    /// the current signed root and check the job's precondition before it acts (FS-86, M-12), as
+    /// it must for a job that is delivered again after a crash. A rotation retires epochs, a
+    /// rewrap replaces the wraps of keys, a sweep deletes shards and compaction rewrites packs
+    /// and drops what no root names; marking, scrubbing, repairing and alerts delete nothing.
+    /// The queue cannot make that check, since it never reads a root: this is what it tells the
+    /// job runner.
+    #[must_use]
+    pub const fn is_destructive(self) -> bool {
+        match self {
+            JobKind::Rotate | JobKind::Rewrap | JobKind::GcSweep | JobKind::Compact => true,
+            JobKind::Scrub | JobKind::Repair | JobKind::GcMark | JobKind::Alert => false,
+        }
+    }
+
     /// The kind of a code.
     ///
     /// # Errors
@@ -109,5 +124,25 @@ impl Job {
             kind,
             payload,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_destructive_kinds_are_pinned() {
+        // Every code from 1 to 8, so a kind added later is decided here and not by default.
+        let destructive: Vec<u8> = (1..=8)
+            .map(|code| JobKind::try_from_code(code).expect("a kind"))
+            .filter(|kind| kind.is_destructive())
+            .map(JobKind::code)
+            .collect();
+        assert_eq!(
+            destructive,
+            [1, 2, 6, 7],
+            "rotate, rewrap, gc-sweep, compact"
+        );
     }
 }

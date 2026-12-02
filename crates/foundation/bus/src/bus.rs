@@ -209,6 +209,12 @@ impl Error for BusError {
     }
 }
 
+impl From<io::Error> for BusError {
+    fn from(error: io::Error) -> Self {
+        BusError::Io(error)
+    }
+}
+
 impl From<FormatError> for BusError {
     fn from(error: FormatError) -> Self {
         BusError::Format(error)
@@ -235,7 +241,11 @@ pub trait Bus: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A [`BusError`]; nothing is taken on an error.
+    /// A [`BusError`]. A job that cannot be read ends the batch without stopping the queue: the
+    /// jobs before it are returned, or its error if there are none, and the next call tries it
+    /// again. An error of a rename, a removal or a sync stops the queue ([`BusError::Failed`]
+    /// afterwards, an I/O error being this call's); the jobs it had already taken are handed out
+    /// again, marked `redelivered`, when the queue is opened again.
     fn receive(&self, max: usize) -> Result<Received, BusError>;
 
     /// Acknowledges deliveries: the jobs are done and leave the queue.

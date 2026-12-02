@@ -107,6 +107,11 @@ fn open_ok(
     extra: &Entries,
 ) -> TestCase {
     let bytes = file_with(&KEY, covered, extra, 0x0D);
+    open_ok_case(open_case(comment, flag, "Ok", &bytes), covered)
+}
+
+/// The expected outputs of a file that opens.
+fn open_ok_case(case: TestCase, covered: &Entries) -> TestCase {
     let mac = cx::mac(
         &KEY,
         &[preamble(0x0D, 0)[..16].to_vec(), cbor::map(covered)].concat(),
@@ -120,11 +125,67 @@ fn open_ok(
             .clone()
     };
     let seq = u64::from_be_bytes(be8(&value(-2)));
-    open_case(comment, flag, "Ok", &bytes)
-        .with_extra_output("coveredMap", Input::Bytes(cbor::map(covered)))
+    case.with_extra_output("coveredMap", Input::Bytes(cbor::map(covered)))
         .with_extra_output("mac", Input::Bytes(mac.to_vec()))
         .with_extra_output("seq", Input::Text(seq.to_string()))
         .with_extra_output("payload", Input::Bytes(value(-7)))
+}
+
+/// Where the zeros of a padded file start: after the preamble, the map head of nine entries, the
+/// key 7 and the head of a byte string with a four-byte length.
+const PAD_AT: usize = 20 + 1 + 1 + 5;
+
+/// A job file with `body_len` bytes after its preamble, made by an unknown non-critical key 7
+/// (outside the MAC) holding zeros, written as the bytes before them, their count and the bytes
+/// after them, so the vector file stays small. The preamble says `body_len`.
+fn padded_file(body_len: usize) -> (Vec<u8>, usize, Vec<u8>) {
+    let probe = 200_000;
+    let build = |n: usize| {
+        let extra = vec![(7, cbor::bstr(&vec![0; n]))];
+        file_with(&KEY, &good(), &extra, 0x0D)
+    };
+    let base = build(probe);
+    // The body grows by one byte for each byte of zeros while the length head keeps its size.
+    let zeros = probe + (20 + body_len) - base.len();
+    let file = build(zeros);
+    assert_eq!(file.len(), 20 + body_len);
+    assert!(file[PAD_AT..PAD_AT + zeros].iter().all(|b| *b == 0));
+    assert_eq!(
+        file[PAD_AT - 5],
+        0x5a,
+        "a byte string with a four-byte length"
+    );
+    (
+        file[..PAD_AT].to_vec(),
+        zeros,
+        file[PAD_AT + zeros..].to_vec(),
+    )
+}
+
+fn padded_case(
+    comment: &'static str,
+    expect: &'static str,
+    (head, zeros, tail): (Vec<u8>, usize, Vec<u8>),
+) -> TestCase {
+    let case = TestCase::new(
+        comment,
+        &["BodyCap", "UnknownKey"],
+        expect,
+        vec![
+            ("key", Input::bytes(&KEY)),
+            ("fileHead", Input::Bytes(head)),
+            (
+                "fileZeros",
+                Input::Int(i64::try_from(zeros).expect("small")),
+            ),
+            ("fileTail", Input::Bytes(tail)),
+        ],
+    );
+    if expect == "Ok" {
+        open_ok_case(case, &good())
+    } else {
+        case
+    }
 }
 
 /// The value of an encoded unsigned integer as eight big-endian bytes (for the expected output).
@@ -468,7 +529,7 @@ fn open_tests() -> Vec<TestCase> {
             &file(&without(&g, key)),
         ));
     }
-    tests.push(open_case("no MAC", "Field", "Schema", &{
+    tests.push(open_case("no MAC", "Mac", "Signature", &{
         let body = cbor::map(&g);
         [preamble(0x0D, body.len()), body].concat()
     }));
@@ -480,8 +541,8 @@ fn open_tests() -> Vec<TestCase> {
     };
     tests.push(open_case(
         "a MAC of 31 bytes",
-        "Field",
-        "Schema",
+        "Mac",
+        "Signature",
         &short_mac,
     ));
     // The preamble and the document, in the order of FS-07 and FS-93.
@@ -572,6 +633,45 @@ fn open_tests() -> Vec<TestCase> {
         }),
         open_case("an empty body", "Document", "Truncated", &preamble(0x0D, 0)),
     ]);
+    // The MAC comes before the fields, whatever is missing (FS-86, FS-93).
+    let no_mac_body = |entries: &Entries, mac: Option<Vec<u8>>| {
+        let mut all = entries.clone();
+        all.extend(mac.map(|mac| (-8, cbor::bstr(&mac))));
+        let body = cbor::map(&all);
+        [preamble(0x0D, body.len()), body].concat()
+    };
+    tests.extend([
+        open_case(
+            "a MAC of 33 bytes",
+            "Mac",
+            "Signature",
+            &no_mac_body(&g, Some(vec![7; 33])),
+        ),
+        open_case(
+            "a field missing and no MAC: the MAC comes first",
+            "Order",
+            "Signature",
+            &no_mac_body(&without(&g, -5), None),
+        ),
+        open_case(
+            "a field missing and a MAC of 31 bytes: the MAC comes first",
+            "Order",
+            "Signature",
+            &no_mac_body(&without(&g, -5), Some(vec![7; 31])),
+        ),
+    ]);
+    // The body cap of the type (FS-07), at its value and one above, with the bytes after the
+    // preamble that many.
+    tests.push(padded_case(
+        "a body of exactly 2^20 bytes, the cap of the type",
+        "Ok",
+        padded_file(1 << 20),
+    ));
+    tests.push(padded_case(
+        "a body of 2^20 + 1 bytes, one over the cap",
+        "Limit",
+        padded_file((1 << 20) + 1),
+    ));
     tests
 }
 
@@ -809,6 +909,7 @@ pub(crate) fn covered_maps() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+#[allow(clippy::too_many_lines, reason = "one table of notes")]
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-18-queue-envelope.json",
@@ -833,7 +934,7 @@ pub(crate) fn set() -> VectorSet {
             (
                 "Mac",
                 &["FS-86", "FS-15", "M-12", "T-24"],
-                "A MAC under another key, a changed MAC byte or a field changed after the MAC is Signature, found before any field is read.",
+                "A MAC under another key, a changed MAC byte, a field changed after the MAC, or a MAC that is missing or not 32 bytes is Signature, found before any field is read.",
             ),
             (
                 "MacInput",
@@ -843,7 +944,7 @@ pub(crate) fn set() -> VectorSet {
             (
                 "Field",
                 &["FS-86", "FS-03", "FS-04", "FS-10", "T-24"],
-                "A field that is missing, of the wrong type or size, or zero is Schema or ZeroValue, once the MAC holds.",
+                "A field that is missing, of the wrong type or size, or zero is Schema or ZeroValue, once the MAC holds (a MAC over the keys that are there).",
             ),
             (
                 "Order",
@@ -859,6 +960,11 @@ pub(crate) fn set() -> VectorSet {
                 "ReservedSig",
                 &["FS-86", "FS-20", "M-12"],
                 "The reserved signature key 1 (signed events, a later item) is ignored in format 0.",
+            ),
+            (
+                "BodyCap",
+                &["FS-07", "FS-11", "T-39", "T-102"],
+                "A job file whose body is exactly the cap of its type, 2^20 bytes, opens; one byte more is Limit, found from the preamble before the body is read. The file is given as the bytes before an unknown key's zeros, their count and the bytes after them.",
             ),
             (
                 "Nesting",

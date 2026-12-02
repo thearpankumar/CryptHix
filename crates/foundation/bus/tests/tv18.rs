@@ -35,8 +35,8 @@ fn load() -> Set {
         .iter()
         .map(|g| (g.kind.as_str(), g.tests.len()))
         .collect();
-    assert_eq!(found, [("JobOpen", 77), ("JobAccept", 17), ("JobName", 3)]);
-    assert_eq!(set.number_of_tests, 97);
+    assert_eq!(found, [("JobOpen", 82), ("JobAccept", 17), ("JobName", 3)]);
+    assert_eq!(set.number_of_tests, 102);
     set
 }
 
@@ -45,6 +45,18 @@ fn hex(text: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
         .collect()
+}
+
+/// The job file of a test: its `file`, or, for the files too large for hex, the bytes before a
+/// run of zeros, the count of zeros and the bytes after them.
+fn file_of(test: &Value) -> Vec<u8> {
+    let Some(head) = test["inputs"]["fileHead"].as_str() else {
+        return input(test, "file");
+    };
+    let zeros = usize::try_from(test["inputs"]["fileZeros"].as_u64().expect("fileZeros"))
+        .expect("a length");
+    let tail = input(test, "fileTail");
+    [hex(head), vec![0; zeros], tail].concat()
 }
 
 fn input(test: &Value, name: &str) -> Vec<u8> {
@@ -83,7 +95,7 @@ fn group<'a>(set: &'a Set, kind: &str) -> &'a [Value] {
 fn job_files() {
     let set = load();
     for test in group(&set, "JobOpen") {
-        let file = input(test, "file");
+        let file = file_of(test);
         let key = key_of(test);
         match open_job(&file, &key) {
             Ok(job) => {

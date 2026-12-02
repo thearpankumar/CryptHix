@@ -3,8 +3,9 @@
 use crypthix_types::id::{JobSeq, SenderId};
 
 /// What a queue file is, by its extension.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Stage {
+pub enum Stage {
     /// `.chx`: queued.
     Queued,
     /// `.taken`: handed out, not acknowledged.
@@ -16,8 +17,9 @@ pub(crate) enum Stage {
 }
 
 /// A parsed name.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Name {
+pub enum Name {
     /// A canonical name.
     Job(SenderId, JobSeq, Stage),
     /// A name of the right shape that is not canonical (uppercase hex, a leading zero).
@@ -26,7 +28,9 @@ pub(crate) enum Name {
     Other,
 }
 
-pub(crate) fn file_name(sender: &SenderId, seq: JobSeq, stage: Stage) -> String {
+/// The name of a job's file in a stage: `<sender hex>-<sequence>.<extension>`.
+#[must_use]
+pub fn file_name(sender: &SenderId, seq: JobSeq, stage: Stage) -> String {
     let extension = match stage {
         Stage::Queued => "chx",
         Stage::Taken => "taken",
@@ -39,7 +43,8 @@ pub(crate) fn file_name(sender: &SenderId, seq: JobSeq, stage: Stage) -> String 
 /// Reads a name: a canonical one is `<sender hex, 32 lowercase digits>-<sequence, decimal without
 /// leading zeros>.<extension>`; one with that shape (32 hex digits of either case, then decimal
 /// digits) that is not canonical is told from names that are no queue file (FS-92).
-pub(crate) fn parse(name: &str) -> Name {
+#[must_use]
+pub fn parse(name: &str) -> Name {
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return Name::Other;
     };
