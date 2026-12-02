@@ -64,6 +64,11 @@ jobs:
           - tree_node
           - tree_read
           - table_load
+          - index_entry
+          - index_read
+          - root_open
+          - candidate_read
+          - vault_read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
