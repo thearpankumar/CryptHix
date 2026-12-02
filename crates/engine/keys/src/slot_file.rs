@@ -586,9 +586,9 @@ mod tests {
     fn a_slot_opens_with_its_passphrase_in_any_normalization_and_no_other_way() {
         let vault_id = vault();
         let secret = RootSecret::random().expect("secret");
-        let typed = Passphrase::new_normalized("caf\u{e9} \u{fb01}x".to_owned()).expect("buffer");
+        let typed = Passphrase::new_normalized("x\u{e9}y \u{fb01}x".to_owned()).expect("buffer");
         let (_, file) = seal_slot(&new_slot(&vault_id, &typed, &secret)).expect("seals");
-        let decomposed = Passphrase::new_normalized("cafe\u{301} fix".to_owned()).expect("buffer");
+        let decomposed = Passphrase::new_normalized("xe\u{301}y fix".to_owned()).expect("buffer");
         let (info, opened) = open_slot(&file, &vault_id, &decomposed).expect("opens");
         assert_eq!(
             (info.threshold, opened.x.get(), opened.slot_kind),
@@ -598,7 +598,7 @@ mod tests {
             opened.secret.root_commit(&vault_id).expect("commit"),
             secret.root_commit(&vault_id).expect("commit")
         );
-        let wrong = Passphrase::new_normalized("café fiy".to_owned()).expect("buffer");
+        let wrong = Passphrase::new_normalized("x\u{e9}y fiy".to_owned()).expect("buffer");
         let decrypt = Err(KeysError::Format(FormatError::Decrypt));
         assert_eq!(open_slot(&file, &vault_id, &wrong).map(|_| ()), decrypt);
         let other_vault = VaultId::try_from_bytes([8; 16]).expect("id");
