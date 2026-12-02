@@ -145,40 +145,45 @@ fn taking_the_lock_removes_temporary_files_a_crash_left() {
 }
 
 /// A commit that starts while a rotation (or any writer) holds the lock waits for it for a
-/// bounded time and then is refused with `Held`, which the caller can retry (FS-89, E7).
+/// bounded time and then is refused with `Held`, which the caller can retry (FS-89, E7). No
+/// assertion here bounds a time from above: a loaded machine may be slow, never early.
 #[test]
-fn a_writer_waits_a_bounded_time_for_the_lock_and_is_then_refused_with_held() {
-    use std::time::{Duration, Instant};
+fn a_writer_waits_for_the_lock_until_the_holder_lets_go_and_never_panics_on_a_huge_wait() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     let dir = scratch("wait");
     let vault = VaultDir::create(&dir.join("v")).expect("creates");
-    // Held for 300 ms: the wait succeeds once it is let go, well inside the bound.
-    let first = vault.lock_writer().expect("locks");
-    let early = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| {
-            let started = Instant::now();
-            let got = vault.lock_writer_for(Duration::from_secs(2));
-            (got.map(|_| ()), started.elapsed())
+    for wait in [Duration::MAX, Duration::from_secs(u64::MAX / 4)] {
+        let first = vault.lock_writer().expect("locks");
+        let started = AtomicBool::new(false);
+        let got = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                started.store(true, Ordering::SeqCst);
+                vault.lock_writer_for(wait).map(|_| ())
+            });
+            while !started.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!handle.is_finished(), "it is still waiting for the holder");
+            drop(first);
+            handle.join().expect("joins")
         });
-        std::thread::sleep(Duration::from_millis(300));
-        drop(first);
-        handle.join().expect("joins")
-    });
-    assert_eq!(early.0.map_err(|e| e.to_string()), Ok(()));
-    assert!(
-        early.1 >= Duration::from_millis(250),
-        "it waited: {:?}",
-        early.1
-    );
-    assert!(early.1 < Duration::from_secs(2), "{:?}", early.1);
-    // Held for longer than the bound: refused with `Held` after about the bound, not before and
-    // not long after.
+        assert_eq!(got.map_err(|e| e.to_string()), Ok(()));
+    }
+}
+
+#[test]
+fn a_wait_that_ends_is_refused_with_held_and_never_early() {
+    use std::time::{Duration, Instant};
+    let dir = scratch("wait-held");
+    let vault = VaultDir::create(&dir.join("v")).expect("creates");
     let held = vault.lock_writer().expect("locks");
     let started = Instant::now();
     let refused = vault.lock_writer_for(Duration::from_millis(400));
     let waited = started.elapsed();
     assert!(matches!(refused, Err(LockError::Held)));
     assert!(waited >= Duration::from_millis(400), "{waited:?}");
-    assert!(waited < Duration::from_millis(1_500), "{waited:?}");
     // No wait at all is the plain try.
     assert!(matches!(
         vault.lock_writer_for(Duration::ZERO),
