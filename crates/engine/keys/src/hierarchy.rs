@@ -176,14 +176,18 @@ pub enum Credential<'a> {
     Recovery(&'a str),
 }
 
-fn put_new(backend: &dyn Backend, key: &StoreKey, bytes: &[u8]) -> Result<(), KeysError> {
+pub(crate) fn put_new(
+    backend: &dyn Backend,
+    key: &StoreKey,
+    bytes: &[u8],
+) -> Result<(), KeysError> {
     match backend.put(key, bytes, PutMode::IfAbsent)? {
         PutOutcome::Created => Ok(()),
         _ => Err(KeysError::AlreadyExists),
     }
 }
 
-fn read(backend: &dyn Backend, key: &StoreKey) -> Result<Vec<u8>, KeysError> {
+pub(crate) fn read(backend: &dyn Backend, key: &StoreKey) -> Result<Vec<u8>, KeysError> {
     let range = ByteRange::prefix(key.max_file_len());
     Ok(backend.get(key, range, ReadMode::Uncached)?)
 }

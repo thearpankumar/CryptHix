@@ -118,3 +118,86 @@ fn the_reasons_are_the_right_ones() {
         assert_eq!(refused(fault), wanted, "{fault:?}");
     }
 }
+
+mod size_split {
+    use super::*;
+    use crate::blob::MetaKind;
+    use crate::index::{IndexEntry, SymlinkTarget};
+    use crate::read::{TreeRoots, VaultReader};
+    use crate::table::IndirectSource;
+    use crate::tree::{NodeLimits, TreeReader};
+    use crate::write::Change;
+    use crypthix_types::backend::ReadMode;
+
+    /// A commit and a rotation of 80 links with long targets under nodes of at most 1,500 bytes
+    /// and 6 entries and no natural cuts, so every node boundary is a size or count cut. The
+    /// rotated index is read with a reader that holds those same bounds: a node over them is an
+    /// error.
+    #[test]
+    fn a_rotated_tree_is_cut_by_size_and_no_node_passes_the_bound() {
+        let limits = NodeLimits::sized(6, 1_500);
+        let mut vault = TestVault::new();
+        vault.learn_epoch(3, 6);
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'_>> = (0..80)
+            .map(|n| Change::PutSymlink {
+                path: path(&format!("link{n:03}")),
+                target: SymlinkTarget::try_new(&[b'x'; 420]).expect("target"),
+            })
+            .collect();
+        let (base_level, level, count) = NodeLimits::writing_with(limits, || {
+            let file = committed(
+                vault
+                    .commit_to(&backend, Base::Empty, changes)
+                    .expect("commits"),
+            );
+            let base = vault.open_root(&file, &LastAccepted::Nothing);
+            let rotated = committed(vault.rotate_to(&backend, &base, 3, 6).expect("rotates"));
+            vault.switch_to(3, 6);
+            let root = vault.open_root(&rotated, &LastAccepted::Nothing);
+            (
+                base.index().level,
+                root.index().level,
+                root.index().leaf_count,
+            )
+        });
+        assert_eq!(count, 80);
+        assert!(
+            level >= 2,
+            "80 entries of 3 or 4 per node make three levels: {level}"
+        );
+        assert_eq!(
+            level, base_level,
+            "the same content under no natural cuts has the same depth"
+        );
+        // Read under the very bounds of the writer.
+        let root = vault.current(&backend).expect("current root");
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let mut locations = reader.location_tree().expect("tree");
+        let source = IndirectSource::new(
+            reader.packs(),
+            MetaKind::Index,
+            &mut locations,
+            reader.pack_table(),
+        );
+        let mut tree = TreeReader::<IndexEntry, _, _>::with_limits(
+            (*root.index()).into(),
+            &vault.ring,
+            source,
+            limits,
+        )
+        .expect("reader");
+        let read = tree
+            .iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("every node is within the bound");
+        assert_eq!(read.len(), 80);
+    }
+}
