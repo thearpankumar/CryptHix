@@ -400,6 +400,15 @@ dependencies = [
 [[package]]
 name = "crypthix-cli"
 version = "0.0.0"
+dependencies = [
+ "crypthix-core",
+ "crypthix-crypto",
+ "crypthix-keys",
+ "crypthix-store",
+ "crypthix-testkit",
+ "crypthix-types",
+ "rustix",
+]
 
 [[package]]
 name = "crypthix-core"

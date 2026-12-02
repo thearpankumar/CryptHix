@@ -1,0 +1,76 @@
+//! `init` and the opening of what it made, on the simulated disk of the store tests.
+
+#[path = "../../../crates/engine/store/tests/common/sim_fs.rs"]
+mod sim_fs;
+
+use crypthix_cli::init::{InitParams, init_into};
+use crypthix_cli::session::{Trust, open_vault};
+use crypthix_crypto::argon2id::KdfParams;
+use crypthix_crypto::key::Passphrase;
+use crypthix_keys::Credential;
+use crypthix_store::{LocalBackend, StateRead, read_state};
+use sim_fs::SimFs;
+
+const NOW: u64 = 1_700_000_000;
+
+fn floor() -> KdfParams {
+    KdfParams::new(262_144, 3, 1).expect("floor")
+}
+
+fn pass(text: &str) -> Passphrase {
+    Passphrase::new_normalized(text.to_owned()).expect("passphrase")
+}
+
+#[test]
+fn a_new_vault_opens_with_its_passphrase_and_with_its_recovery_sheet() {
+    let backend = LocalBackend::new(SimFs::with_layout());
+    let secret = pass("correct horse battery staple");
+    let made = init_into(
+        &backend,
+        backend.fs(),
+        &InitParams {
+            passphrase: &secret,
+            kdf: floor(),
+            now: NOW,
+        },
+    )
+    .expect("init");
+    let opened = open_vault(
+        &backend,
+        backend.fs(),
+        &made.vault_id,
+        &Credential::Passphrase(&secret),
+        &Trust::Strict,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(opened.root.root_seq().get(), 1);
+    let text = std::str::from_utf8(made.sheet.as_slice())
+        .expect("words")
+        .to_owned();
+    assert_eq!(text.split(' ').count(), 47);
+    let by_sheet = open_vault(
+        &backend,
+        backend.fs(),
+        &made.vault_id,
+        &Credential::Recovery(&text),
+        &Trust::Strict,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(by_sheet.root.root_seq().get(), 1);
+    let wrong = pass("a different passphrase entirely");
+    let refused = open_vault(
+        &backend,
+        backend.fs(),
+        &made.vault_id,
+        &Credential::Passphrase(&wrong),
+        &Trust::Strict,
+    );
+    assert!(
+        refused.is_err(),
+        "a wrong passphrase must not open the vault"
+    );
+    match read_state(backend.fs(), &opened.ctx.state_key, true).expect("state") {
+        StateRead::Known(state) => assert_eq!(state.last_root_seq.get(), 1),
+        _ => panic!("no state"),
+    }
+}
