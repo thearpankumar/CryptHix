@@ -1754,6 +1754,15 @@ fn a_keyring_generation_never_goes_down_from_one_root_to_the_next() {
         lower_state.check_keyring_gen(newer.keyring_gen().expect("known")),
         Err(FormatError::Rollback)
     );
+    // Reading the root checks it: a reader cannot reach the content of a root whose keyring
+    // generation is below the last accepted root's, with no call of its own (FS-80).
+    assert!(
+        matches!(
+            fx.open(higher.bytes(), &LastAccepted::Root(lower_state)),
+            Err(ReadError::Format(FormatError::Rollback))
+        ),
+        "open refuses a lower generation"
+    );
     // A device state of FS-81 holds no generation, so nothing is compared against it.
     let state = AcceptedRoot::from_state(
         previous.root_seq(),
@@ -1764,4 +1773,5 @@ fn a_keyring_generation_never_goes_down_from_one_root_to_the_next() {
     );
     assert_eq!(state.keyring_gen(), None);
     assert_eq!(next.check_keyring_gen(&state), Ok(()));
+    assert!(fx.open(higher.bytes(), &LastAccepted::Root(state)).is_ok());
 }

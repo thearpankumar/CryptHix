@@ -13,7 +13,7 @@ use crypthix_types::registry::Features;
 
 use crate::error::ReadError;
 use crate::root::fields::RootFields;
-use crate::root::{ActiveEpoch, Chain, EpochState, OpenedRoot, RootContent};
+use crate::root::{ActiveEpoch, Chain, EpochState, LastAccepted, OpenedRoot, RootContent};
 
 /// A root whose signature, binding to the config, device set and certificate, and monotonicity
 /// were checked (FS-79 steps 1 to 5). Its clear fields can be trusted; its sealed part is still
@@ -23,16 +23,21 @@ pub struct VerifiedRoot {
     pub(crate) fields: RootFields,
     pub(crate) root_hash: Hash32,
     pub(crate) chain: Chain,
+    /// The state this root was checked against, which step 6 needs for the keyring generation
+    /// (FS-80): a reader cannot reach the sealed part without it.
+    pub(crate) last: LastAccepted,
 }
 
 impl VerifiedRoot {
-    /// Step 6: opens the sealed part under `K_root_s`.
+    /// Step 6: opens the sealed part under `K_root_s`, then checks its `keyring_gen` against the
+    /// last accepted root's, so no reader reaches the content without it (FS-80).
     ///
     /// # Errors
     ///
     /// `MissingKey` for another epoch than the root's active one, `Binding` for another epoch
     /// file hash; `Truncated`, `Decrypt`, then the checks of the plaintext (`Padding`, `Schema`
-    /// ...) and `Binding` for an epoch set that does not agree with the clear fields.
+    /// ...), `Binding` for an epoch set that does not agree with the clear fields and `Rollback`
+    /// for a keyring generation below the last accepted root's, when that is known.
     pub fn open(self, active_epoch: &ActiveEpoch<'_>) -> Result<OpenedRoot, ReadError> {
         let fields = &self.fields;
         if active_epoch.epoch() != fields.active_epoch {
@@ -46,6 +51,9 @@ impl VerifiedRoot {
         let plain = cx_aead::open(&key, &aad, &fields.sealed)?;
         let content = RootContent::from_plaintext(plain.as_slice(), fields.features)?;
         check_epoch_set(&content, fields)?;
+        if let LastAccepted::Root(last) = self.last {
+            last.check_keyring_gen(content.keyring_gen)?;
+        }
         Ok(OpenedRoot {
             verified: self,
             content,

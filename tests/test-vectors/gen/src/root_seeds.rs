@@ -446,6 +446,30 @@ fn plain_cases_trees() -> Vec<Plain> {
     ]
 }
 
+/// `count` device names with strictly ascending IDs (the first two bytes count up).
+fn names(count: u16) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = (1..=count)
+        .map(|n| {
+            let mut id = [0u8; 16];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            cbor::map(&[(-1, cbor::bstr(&id)), (-2, text(""))])
+        })
+        .collect();
+    cbor::array(&items)
+}
+
+/// `count` superseded share sets with distinct IDs, each superseded at time 5.
+fn superseded(count: u16) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = (1..=count)
+        .map(|n| {
+            let mut id = [0u8; 16];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            cbor::map(&[(-1, cbor::bstr(&id)), (-2, cbor::uint(5))])
+        })
+        .collect();
+    cbor::array(&items)
+}
+
 /// The epoch set, names and superseded share sets.
 fn plain_cases_sets() -> Vec<Plain> {
     let epochs = |items: &[Vec<u8>]| with(&content(), -5, cbor::array(items));
@@ -470,6 +494,12 @@ fn plain_cases_sets() -> Vec<Plain> {
             "plain-share-set-zero",
             with(&content(), 5, cbor::array(&[zero_share])),
         ),
+        // The caps of a root's sealed part (v0.31): 256 device names and 64 superseded share
+        // sets are read, one more of either is `Limit`.
+        plain("plain-names-256", with(&content(), 1, names(256))),
+        plain("plain-names-257", with(&content(), 1, names(257))),
+        plain("plain-superseded-64", with(&content(), 5, superseded(64))),
+        plain("plain-superseded-65", with(&content(), 5, superseded(65))),
     ]
 }
 

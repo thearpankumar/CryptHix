@@ -134,6 +134,7 @@ impl<'file> ParsedRoot<'file> {
             fields,
             root_hash,
             chain,
+            last: *last,
         })
     }
 }
