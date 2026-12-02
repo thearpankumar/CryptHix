@@ -196,6 +196,15 @@ impl Oracle {
                 Err(FormatError::Binding.into())
             }
         };
+        // Every entry the commit put, at the path it put it: the places a removal or move
+        // starts from do not cover them.
+        for step in &self.steps {
+            match step {
+                Step::Put(entry) => compare(entry.path().as_bytes())?,
+                Step::Dir(path) => compare(path)?,
+                _ => {}
+            }
+        }
         let mut done: Option<Vec<u8>> = None;
         for region in self.regions() {
             // Regions inside one already walked add nothing.

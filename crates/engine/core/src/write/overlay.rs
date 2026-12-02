@@ -307,12 +307,13 @@ fn shown(entry: &IndexEntry, path: &[u8]) -> Result<IndexEntry, ReadError> {
     relocated(entry, path).map_err(|_| ReadError::from(FormatError::Path))
 }
 
-// Test seam: an overlay that loses every removal of a folder (`.0`) or every move (`.1`), so a
+// Test seam: an overlay that loses every removal of a folder (`.0`), every move (`.1`) or every
+// entry put (`.2`), so a
 // test can show that the final check does not trust the overlay (FS-88).
 #[cfg(test)]
 thread_local! {
-    pub(crate) static BREAK: std::cell::Cell<(bool, bool)> =
-        const { std::cell::Cell::new((false, false)) };
+    pub(crate) static BREAK: std::cell::Cell<(bool, bool, bool)> =
+        const { std::cell::Cell::new((false, false, false)) };
 }
 
 // How many entries of the base the cursors and segment streams of this thread hold, and the most
@@ -900,6 +901,10 @@ impl Overlay {
     }
 
     pub(crate) fn put(&mut self, entry: IndexEntry) {
+        #[cfg(test)]
+        if BREAK.with(|broken| broken.get().2) {
+            return;
+        }
         self.explicit
             .insert(entry.path().as_bytes().to_vec(), entry);
     }
