@@ -38,10 +38,11 @@ pub fn rotation_due(active_created_at: u64, now: u64, policy: RotationPolicy) ->
         .is_some_and(|due_at| now >= due_at)
 }
 
-/// The epoch set of the root a rotation writes: `new` is the one active epoch and every other
-/// live epoch is `Verified`, since the rotation re-seals everything of the current root under
-/// `new` (FS-90). Retired entries stay so that a retired key file that reappears is refused
-/// (FS-47); the oldest of them are dropped when the set would pass [`MAX_EPOCHS`].
+/// The epoch set of the root a rotation writes: `new` is the one active epoch, the epochs that
+/// were `Active` or `Draining` become `Verified` (the rotation re-seals everything of the current
+/// root under `new`, FS-90), and `Grace`, `Verified` and `Retired` entries are kept as they are.
+/// Retired entries stay so that a reader that has the list skips their key files (FS-47, R-30);
+/// the oldest of them are dropped when the set would pass [`MAX_EPOCHS`].
 ///
 /// # Errors
 ///
@@ -88,6 +89,28 @@ pub fn live_epochs(set: &[EpochEntry]) -> Vec<Epoch> {
         .collect()
 }
 
+/// The epochs of `set` that are retired: what a reader gives `crypthix_keys::unlock` as
+/// `UnlockHints::retired_epochs`, so their key files, which stay until E8 deletes them, are
+/// skipped unread (FS-47).
+#[must_use]
+pub fn retired_epochs(set: &[EpochEntry]) -> Vec<Epoch> {
+    set.iter()
+        .filter(|entry| entry.state == EpochState::Retired)
+        .map(|entry| entry.epoch)
+        .collect()
+}
+
+/// The lowest epoch of `set` that is not retired, for `UnlockHints::oldest_live_epoch`: every
+/// epoch below it is retired or was dropped from the capped list of retired entries (FS-90), so
+/// its key file need not be read.
+#[must_use]
+pub fn oldest_live_epoch(set: &[EpochEntry]) -> Option<Epoch> {
+    set.iter()
+        .filter(|entry| entry.state != EpochState::Retired)
+        .map(|entry| entry.epoch)
+        .min()
+}
+
 /// Moves replaced epochs along: `Verified` becomes `Grace`, and a `Grace` epoch becomes
 /// `Retired` once its grace period has passed and no retained root still lists it live.
 /// `replaced_at` gives, for each epoch, the creation time of the epoch that replaced it (read
@@ -128,19 +151,6 @@ pub fn advance_set(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_root_needs_every_epoch_it_lists_but_the_retired_ones() {
-        let set = [
-            entry(1, EpochState::Retired),
-            entry(2, EpochState::Grace),
-            entry(3, EpochState::Verified),
-            entry(4, EpochState::Draining),
-            entry(5, EpochState::Active),
-        ];
-        let live: Vec<u32> = live_epochs(&set).iter().map(|e| e.get()).collect();
-        assert_eq!(live, [2, 3, 4, 5]);
-    }
-
     use super::*;
     use crypthix_crypto::hash::Hash32;
 
@@ -155,6 +165,23 @@ mod tests {
                 .expect("non-zero"),
             state,
         }
+    }
+
+    #[test]
+    fn a_root_needs_every_epoch_it_lists_but_the_retired_ones() {
+        let set = [
+            entry(1, EpochState::Retired),
+            entry(2, EpochState::Grace),
+            entry(3, EpochState::Verified),
+            entry(4, EpochState::Draining),
+            entry(5, EpochState::Active),
+        ];
+        let live: Vec<u32> = live_epochs(&set).iter().map(|e| e.get()).collect();
+        assert_eq!(live, [2, 3, 4, 5]);
+        let retired: Vec<u32> = retired_epochs(&set).iter().map(|e| e.get()).collect();
+        assert_eq!(retired, [1]);
+        assert_eq!(oldest_live_epoch(&set).map(Epoch::get), Some(2));
+        assert_eq!(oldest_live_epoch(&[entry(1, EpochState::Retired)]), None);
     }
 
     #[test]

@@ -136,16 +136,34 @@ impl TestVault {
         now: u64,
     ) -> Result<(CommitOutcome, RotateStats), WriteError> {
         let kek = KdfKey::from_bytes([byte; 32]).expect("non-zero");
+        self.rotate_keyed(
+            backend,
+            base,
+            &ActiveEpoch::from_verified(Epoch::try_new(epoch).expect("non-zero"), hash(byte), &kek),
+            replaced_at,
+            needed,
+            now,
+        )
+    }
+
+    /// A rotation to the epoch `active` names, with its real KEK and key file hash.
+    pub(crate) fn rotate_keyed(
+        &self,
+        backend: &dyn Backend,
+        base: &OpenedRoot,
+        active: &ActiveEpoch<'_>,
+        replaced_at: &[(Epoch, u64)],
+        needed: &[Epoch],
+        now: u64,
+    ) -> Result<(CommitOutcome, RotateStats), WriteError> {
         let config = VerifiedConfig::from_verified(self.config);
         let set = VerifiedDeviceSet::from_verified(self.set.clone());
-        let active =
-            ActiveEpoch::from_verified(Epoch::try_new(epoch).expect("non-zero"), hash(byte), &kek);
         let commit = CommitParams {
             inputs: RootInputs {
                 config: &config,
                 device_set: &set,
                 certificates: &self.certificates,
-                active_epoch: &active,
+                active_epoch: active,
             },
             signer: &self.signer,
             device_id: self.device_id,
@@ -195,6 +213,24 @@ impl TestVault {
         };
         Writer::new(backend, &self.ring, &self.gear, self.limits)
             .synthetic_first_root(&params, objects, per_pack)
+    }
+
+    /// Opens a root file whose active epoch is `active`, without changing the vault.
+    pub(crate) fn open_root_keyed(&self, file: &[u8], active: &ActiveEpoch<'_>) -> OpenedRoot {
+        let config = VerifiedConfig::from_verified(self.config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let inputs = RootInputs {
+            config: &config,
+            device_set: &set,
+            certificates: &self.certificates,
+            active_epoch: active,
+        };
+        ParsedRoot::parse(file, &config)
+            .expect("parses")
+            .verify(&inputs, &LastAccepted::Nothing)
+            .expect("verifies")
+            .open(active)
+            .expect("opens")
     }
 
     /// Opens a root file written under `epoch` (KEK byte `byte`) without changing the vault.

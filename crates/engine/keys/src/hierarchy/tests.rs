@@ -352,6 +352,7 @@ fn a_slot_that_asks_for_more_than_the_device_saw_is_not_run() {
             &UnlockHints {
                 opened_slots: &[(vault.slot_id, before)],
                 retired_epochs: &[],
+                oldest_live_epoch: None,
             },
             FAST,
         )
@@ -377,6 +378,7 @@ fn a_slot_that_asks_for_more_than_the_device_saw_is_not_run() {
         &UnlockHints {
             opened_slots: &[(other, KdfParams::new_for_tests(8, 1, 1))],
             retired_epochs: &[],
+            oldest_live_epoch: None,
         },
         FAST,
     );
@@ -618,36 +620,139 @@ fn backend_clone(backend: &MemoryBackend) -> MemoryBackend {
     MemoryBackend::from_files(backend.files())
 }
 
+/// Unlocks with hints, returning the epochs whose KEK the result holds.
+fn unlocked_epochs(
+    backend: &dyn Backend,
+    vault: &NewVault,
+    retired: &[Epoch],
+    oldest_live_epoch: Option<Epoch>,
+) -> Result<Vec<u32>, KeysError> {
+    let credential = Credential::Recovery(&sheet(vault));
+    let unlocked = unlock_with(
+        backend,
+        &vault.unlocked.vault_id,
+        &vault.root_commit,
+        &credential,
+        &UnlockHints {
+            opened_slots: &[],
+            retired_epochs: retired,
+            oldest_live_epoch,
+        },
+        FAST,
+    )?;
+    Ok(unlocked.epoch_file_hashes.keys().map(|e| e.get()).collect())
+}
+
+/// E7 marks an epoch retired in the root and leaves its key file for E8, so the file is there
+/// when the vault is opened again: the file is skipped, never opened, and the vault unlocks.
 #[test]
-fn a_key_file_of_a_retired_epoch_is_refused_before_its_wrap_opens() {
+fn a_key_file_of_a_retired_epoch_is_skipped_unread_and_the_vault_unlocks() {
     let backend = MemoryBackend::new();
     let (vault, _) = made(&backend);
-    let epoch = Epoch::try_new(1).expect("epoch");
-    let credential = Credential::Recovery(&sheet(&vault));
-    let hints = |retired: &'static [Epoch]| UnlockHints {
-        opened_slots: &[],
-        retired_epochs: retired,
-    };
-    let unlock_with_retired = |retired| {
-        unlock_with(
-            &backend,
-            &vault.unlocked.vault_id,
-            &vault.root_commit,
-            &credential,
-            &hints(retired),
-            FAST,
-        )
-        .map(|_| ())
-    };
-    assert_eq!(unlock_with_retired(&[]), Ok(()));
-    let other = Epoch::try_new(2).expect("epoch");
+    let one = Epoch::try_new(1).expect("epoch");
+    let two = Epoch::try_new(2).expect("epoch");
+    let three = Epoch::try_new(3).expect("epoch");
+    let second = crate::new_epoch(
+        &backend,
+        &vault.unlocked,
+        one,
+        vault.unlocked.keyring_gen,
+        10,
+    )
+    .expect("epoch 2");
+    assert_eq!(second.epoch, two);
+    crate::new_epoch(
+        &backend,
+        &vault.unlocked,
+        two,
+        vault.unlocked.keyring_gen,
+        20,
+    )
+    .expect("epoch 3");
     assert_eq!(
-        unlock_with_retired(Box::leak(Box::new([other]))),
-        Ok(()),
-        "another epoch's state"
+        unlocked_epochs(&backend, &vault, &[], None),
+        Ok(vec![1, 2, 3])
     );
     assert_eq!(
-        unlock_with_retired(Box::leak(Box::new([epoch]))),
-        format(FormatError::Retired)
+        unlocked_epochs(&backend, &vault, &[one], None),
+        Ok(vec![2, 3]),
+        "a retired epoch's KEK is never recovered"
+    );
+    // Even a damaged file of a retired epoch is not read, so it cannot stop an unlock.
+    let damaged = {
+        let mut file = backend
+            .files()
+            .into_iter()
+            .find(|(key, _)| *key == StoreKey::Epoch(one))
+            .expect("epoch 1 file")
+            .1;
+        file[40] ^= 1;
+        file
+    };
+    let replaced = MemoryBackend::from_files(
+        backend
+            .files()
+            .into_iter()
+            .map(|(key, bytes)| {
+                let bytes = if key == StoreKey::Epoch(one) {
+                    damaged.clone()
+                } else {
+                    bytes
+                };
+                (key, bytes)
+            })
+            .collect(),
+    );
+    assert!(unlocked_epochs(&replaced, &vault, &[], None).is_err());
+    assert_eq!(
+        unlocked_epochs(&replaced, &vault, &[one], None),
+        Ok(vec![2, 3])
+    );
+    // The oldest live epoch of the root does the same for every file below it.
+    assert_eq!(
+        unlocked_epochs(&backend, &vault, &[], Some(three)),
+        Ok(vec![3])
+    );
+    assert_eq!(
+        unlocked_epochs(&backend, &vault, &[], Some(two)),
+        Ok(vec![2, 3])
+    );
+    // Skipping everything leaves no key: nothing to open the root with.
+    assert_eq!(
+        unlocked_epochs(&backend, &vault, &[one, two, three], None),
+        Err(KeysError::Format(FormatError::MissingKey))
+    );
+}
+
+/// A vault that rotates every day adds an epoch key file a day and E7 deletes none (E8 does), so
+/// the count of files must not lock the vault out: files below the oldest live epoch are not
+/// counted (FS-90, security finding on `MAX_EPOCH_FILES`).
+#[test]
+fn retired_epoch_files_do_not_count_against_the_epoch_file_limit() {
+    let backend = MemoryBackend::new();
+    let (vault, _) = made(&backend);
+    let live = Epoch::try_new(2_000).expect("epoch");
+    let below = Epoch::try_new(1_999).expect("epoch");
+    crate::new_epoch(
+        &backend,
+        &vault.unlocked,
+        below,
+        vault.unlocked.keyring_gen,
+        5,
+    )
+    .expect("epoch 2000");
+    let junk = u32::try_from(MAX_EPOCH_FILES).expect("small") + 100;
+    for n in 2..=junk {
+        let key = StoreKey::Epoch(Epoch::try_new(n).expect("epoch"));
+        let _created = backend.put(&key, b"x", PutMode::IfAbsent).expect("put");
+    }
+    assert_eq!(
+        unlocked_epochs(&backend, &vault, &[], None),
+        Err(KeysError::Format(FormatError::Limit)),
+        "without the floor the listing is over the bound"
+    );
+    assert_eq!(
+        unlocked_epochs(&backend, &vault, &[], Some(live)),
+        Ok(vec![2_000])
     );
 }

@@ -162,9 +162,16 @@ pub struct NewVault {
 pub struct UnlockHints<'a> {
     /// The slots this device opened before and the parameters each asked for (FS-41).
     pub opened_slots: &'a [(SlotId, KdfParams)],
-    /// The epochs the verified root's epoch set lists as retired (FS-47): a key file for one is
-    /// `Retired`.
+    /// The epochs the verified root's epoch set lists as retired (FS-47). Their key files stay in
+    /// the store until E8 deletes them (E7 only marks the epoch), so [`unlock`] skips them: it
+    /// does not read one, never opens its wrap and holds no KEK for it (a retired KEK is never
+    /// recovered), and the file does not count against [`MAX_EPOCH_FILES`].
     pub retired_epochs: &'a [Epoch],
+    /// The oldest epoch the last verified root lists as live, if the device knows one. Every
+    /// epoch below it is retired or was dropped from the capped list of retired epochs
+    /// (FS-90), so [`unlock`] skips those files as it skips `retired_epochs`, and a vault that
+    /// rotates daily never reaches [`MAX_EPOCH_FILES`] while the retired files wait for E8.
+    pub oldest_live_epoch: Option<Epoch>,
 }
 
 /// What opens a vault.
@@ -298,7 +305,7 @@ struct KeyFiles {
 
 /// Lists `keys/`, stopping with `Limit` as soon as a kind passes its bound, so a hostile listing
 /// costs no more than the bound.
-fn list_keys(backend: &dyn Backend) -> Result<KeyFiles, KeysError> {
+fn list_keys(backend: &dyn Backend, hints: &UnlockHints<'_>) -> Result<KeyFiles, KeysError> {
     let mut found = KeyFiles::default();
     let mut too_many = false;
     backend.list(StorePrefix::Keys, &mut |entry| {
@@ -313,7 +320,12 @@ fn list_keys(backend: &dyn Backend) -> Result<KeyFiles, KeysError> {
                     found.keyrings.len() > MAX_KEYRING_FILES
                 }
                 StoreKey::Epoch(epoch) => {
-                    found.epochs.push(epoch);
+                    // A retired epoch's file is neither read nor counted (see `UnlockHints`).
+                    let retired = hints.retired_epochs.contains(&epoch)
+                        || hints.oldest_live_epoch.is_some_and(|oldest| epoch < oldest);
+                    if !retired {
+                        found.epochs.push(epoch);
+                    }
                     found.epochs.len() > MAX_EPOCH_FILES
                 }
                 _ => false,
@@ -340,9 +352,11 @@ fn list_keys(backend: &dyn Backend) -> Result<KeyFiles, KeysError> {
 /// missing or damaged slot does not stop a good one. A slot's parameters and name are checked
 /// before its KDF runs, and a slot whose parameters are above those `hints.opened_slots` records for
 /// it is refused (`KdfRaised`) without running it, so a backend cannot make an unlock slower
-/// than the user has seen it (FS-41), and a key file of an epoch in `hints.retired_epochs` is
-/// `Retired` (FS-47); the device state's record of the slots is the local
-/// storage item's, and a slot with no record runs at any parameters within the ceilings.
+/// than the user has seen it (FS-41), and a key file of an epoch in `hints.retired_epochs`, or
+/// below `hints.oldest_live_epoch`, is skipped unread (FS-47, v0.36: E7 marks an epoch retired
+/// and leaves its file for E8, so the file is present and no longer to be opened); the device
+/// state's record of the slots is the local storage item's, and a slot with no record runs at
+/// any parameters within the ceilings.
 ///
 /// The result shows what the store holds, which a hostile store can curb; check it against the
 /// verified root with [`Unlocked::check_root`] before writing.
@@ -378,7 +392,7 @@ pub(crate) fn unlock_with(
     hints: &UnlockHints<'_>,
     check: ParamCheck,
 ) -> Result<Unlocked, KeysError> {
-    let files = list_keys(backend)?;
+    let files = list_keys(backend, hints)?;
     let mut opened_slot = None;
     let root = match credential {
         Credential::Recovery(text) => recovery::decode(text, vault_id)?.1,
