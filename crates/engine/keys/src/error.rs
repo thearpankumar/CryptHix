@@ -118,3 +118,28 @@ impl From<ShareSealError> for KeysError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failing store keeps its own kind through every conversion: it is never `Decrypt`
+    /// (tampering) or `MissingKey` (FS-28, FS-30).
+    #[test]
+    fn a_backend_failure_stays_a_backend_failure() {
+        let failed = BackendError::Unavailable;
+        assert_eq!(
+            KeysError::from(KeyError::Backend(failed)),
+            KeysError::Backend(failed)
+        );
+        assert_eq!(KeysError::from(failed), KeysError::Backend(failed));
+        assert_ne!(
+            KeysError::from(KeyError::Backend(failed)),
+            KeysError::Format(FormatError::Decrypt)
+        );
+        assert_eq!(
+            KeysError::from(KeyError::Format(FormatError::MissingKey)),
+            KeysError::Format(FormatError::MissingKey)
+        );
+    }
+}

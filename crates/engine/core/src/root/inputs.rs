@@ -1,7 +1,7 @@
 //! What a root is checked against: the config, the certificate, the device set and the active
-//! epoch, which the key hierarchy (E6) verifies. This crate cannot check those files, so each
-//! comes in as a type that only its `from_verified` constructor makes, whose documentation says
-//! what the caller owes, as [`ManifestSigner`](crate::manifest::ManifestSigner) does.
+//! epoch. The first three are made by the `open` functions of [`trust`](crate::trust), which
+//! check their files; the active epoch's key file is opened by the key hierarchy, which this
+//! crate cannot call, so [`ActiveEpoch::from_verified`] says what its caller owes.
 
 use std::fmt;
 

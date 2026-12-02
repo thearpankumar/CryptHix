@@ -26,6 +26,9 @@
 //!   [`VerifiedRoot`](root::VerifiedRoot), then an [`OpenedRoot`](root::OpenedRoot), each made only
 //!   from the one before, so nothing sealed is reachable before the checks of FS-79 passed, and
 //!   [`seal_root`](root::seal_root) for the writer;
+//! - [`trust`]: the config, device certificates and device set (format spec 13), each read by one
+//!   function that makes the verified type [`root`] and the manifest reader take, and the writers
+//!   that read their file back; the keys come from `crypthix-keys`;
 //! - [`table`]: the storage tables and references of 10.5 (key table, location tree and pack
 //!   table, the pack record, `ref`, `located-ref` and `manifest-ref`), the keys of an epoch and
 //!   the cross-checks of FS-58 that find a blob through them;
