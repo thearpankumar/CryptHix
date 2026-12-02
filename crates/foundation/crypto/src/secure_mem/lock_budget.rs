@@ -176,20 +176,26 @@ pub(crate) fn try_charge(budget: Budget, bytes: usize) -> bool {
 const RECLAIM_ROUNDS: usize = 16;
 
 /// Ends a wait on drop, also when a callback panics, so no wait is left counted.
-struct Waiting<'count>(&'count AtomicUsize);
+struct Waiting<'count>(
+    &'count AtomicUsize,
+    crate::secure_mem::fork_generation::Generation,
+);
 
 impl<'count> Waiting<'count> {
     fn begin(count: &'count AtomicUsize) -> Self {
         // `SeqCst` with the loads of `charge_cache_gated`: a cache charge that read 0 here came
         // before this wait, so the counts the first round reads include it.
         count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
+        Self(count, crate::secure_mem::fork_generation::current())
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        // A wait begun before a fork is not counted in the child (its count restarted at 0).
+        if crate::secure_mem::fork_generation::current() == self.1 {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1033,6 +1039,39 @@ mod tests {
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "the child still counted its parent's wait: {status}"
+        );
+    }
+
+    /// A wait that was live at a fork and is dropped in the child must not take 1 off the child's
+    /// count, which started at 0: it would wrap to `usize::MAX` and refuse every cache charge.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    #[expect(unsafe_code, reason = "fork and _exit have no safe interface")]
+    fn a_wait_dropped_in_a_forked_child_does_not_wrap_the_count() {
+        let _ = crate::secure_mem::fork_generation::current();
+        let wait = Waiting::begin(&WAITING);
+        // SAFETY: the child reads atomics, drops a guard and calls `_exit` only.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let _ = crate::secure_mem::fork_generation::current();
+            // Its own wait, begun after the fork, must survive the inherited one's drop.
+            let own = Waiting::begin(&WAITING);
+            drop(wait);
+            let kept = WAITING.load(Ordering::SeqCst) == 1;
+            drop(own);
+            let none = WAITING.load(Ordering::SeqCst) == 0;
+            // SAFETY: ends the child at once, without unwinding into the copied harness.
+            unsafe { libc::_exit(i32::from(!(kept && none))) }
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above, writing only `status`.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        drop(wait);
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child's count was changed by its parent's wait: {status}"
         );
     }
 
