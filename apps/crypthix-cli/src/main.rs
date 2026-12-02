@@ -1,3 +1,32 @@
 //! The crypthix command-line interface.
 
-fn main() {}
+use std::io::Write;
+use std::process::ExitCode;
+
+use crypthix_cli::args;
+use crypthix_cli::commands;
+use crypthix_cli::error::CliError;
+use crypthix_cli::hardening;
+use crypthix_crypto::secure_mem;
+
+fn start() -> Result<(), CliError> {
+    // Before any key, passphrase or plaintext exists: no core dump, no ptrace attach, and the
+    // secret-memory pool set up with its default minimum.
+    hardening::harden().map_err(CliError::Failed)?;
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let (global, command) = args::parse(&words)?;
+    secure_mem::init(secure_mem::Config::default())
+        .map_err(|e| CliError::failed("secure memory", &e))?;
+    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+    commands::run(&global, &command, &mut out, &mut err)
+}
+
+fn main() -> ExitCode {
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "crypthix: {error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
+}

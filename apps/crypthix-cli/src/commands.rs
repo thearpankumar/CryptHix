@@ -1,0 +1,717 @@
+//! The commands. Each one opens the vault through [`crate::session`] and writes through
+//! [`crate::flow`]; none prints a key, a passphrase, a share or file content except the one
+//! thing a command exists to print (the recovery share once, a file the user asked for).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::index::{EntryKind, IndexPath};
+use crypthix_core::manifest::ManifestSigner;
+use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
+use crypthix_core::write::Change;
+use crypthix_crypto::key::Passphrase;
+use crypthix_crypto::secure_mem;
+use crypthix_keys::{Credential, TARGET, calibrate, measure_derivation};
+use crypthix_store::{RealFs, VaultDir, WriterLock, write_state};
+use crypthix_types::backend::ReadMode;
+use crypthix_types::id::VaultId;
+
+use crate::args::{Command, Global};
+use crate::crockford;
+use crate::error::CliError;
+use crate::flow;
+use crate::hardening;
+use crate::init::{InitParams, init_into};
+use crate::secret_input::{self, MIN_BITS};
+use crate::session::{Opened, Trust, hex, open_vault, parse_hex16, state_after};
+
+/// How long a writer waits for the vault's lock before it says another writer holds it.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Runs `command`, writing its output to `out` and its notes to `err`.
+///
+/// # Errors
+///
+/// [`CliError`].
+pub fn run(
+    global: &Global,
+    command: &Command,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    match command {
+        Command::Help => write_all(out, crate::args::USAGE.as_bytes()),
+        Command::Init { generate } => init(global, *generate, out, err),
+        Command::Put {
+            source,
+            path,
+            secret,
+        } => put(global, source, path, *secret, out),
+        Command::Get {
+            path,
+            out: target,
+            force,
+        } => get(global, path, target, *force, out),
+        Command::Verify => verify(global, out),
+        Command::Rotate { root } => rotate(global, *root, out),
+        Command::Status => status(global, out),
+    }
+}
+
+fn write_all(out: &mut dyn Write, bytes: &[u8]) -> Result<(), CliError> {
+    out.write_all(bytes)
+        .and_then(|()| out.flush())
+        .map_err(|e| CliError::failed("output", &e.kind()))
+}
+
+fn say(out: &mut dyn Write, text: &str) -> Result<(), CliError> {
+    write_all(out, text.as_bytes())
+}
+
+fn io_failed(context: &str, error: &std::io::Error) -> CliError {
+    CliError::failed(context, &error.kind())
+}
+
+/// Whether standard output is a regular file: the recovery share must never land in one.
+fn stdout_is_file() -> bool {
+    std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .ok()
+        .and_then(|fd| File::from(fd).metadata().ok())
+        .is_some_and(|m| m.is_file())
+}
+
+fn wipe_string(text: String) {
+    let mut bytes = text.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+fn read_secret(text: &str) -> Result<String, CliError> {
+    secret_input::prompt(text).map_err(|e| CliError::Failed(format!("no input: {e:?}")))
+}
+
+/// What opened the vault: a passphrase or the recovery text.
+enum Secret {
+    Passphrase(Passphrase),
+    Recovery(String),
+}
+
+impl Secret {
+    fn credential(&self) -> Credential<'_> {
+        match self {
+            Secret::Passphrase(p) => Credential::Passphrase(p),
+            Secret::Recovery(text) => Credential::Recovery(text),
+        }
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        if let Secret::Recovery(text) = self {
+            let mut bytes = std::mem::take(text).into_bytes();
+            bytes.fill(0);
+            std::hint::black_box(&bytes);
+        }
+    }
+}
+
+fn read_credential(global: &Global) -> Result<Secret, CliError> {
+    if global.recovery {
+        Ok(Secret::Recovery(read_secret("Recovery text: ")?))
+    } else {
+        let text = read_secret("Passphrase: ")?;
+        Ok(Secret::Passphrase(
+            Passphrase::new_normalized(text).map_err(|e| CliError::failed("memory", &e))?,
+        ))
+    }
+}
+
+/// The vault folder and ID the options name.
+///
+/// # Errors
+///
+/// [`CliError::Failed`] if none or several are found and none was named, or the name is wrong.
+pub fn find_vault(global: &Global) -> Result<(VaultId, PathBuf), CliError> {
+    let bytes = if let Some(name) = &global.vault {
+        parse_hex16(&name.to_ascii_lowercase())
+            .or_else(|| crockford::decode(name))
+            .ok_or_else(|| CliError::Usage("--vault is not a vault ID (32 hex digits or Crockford Base32 with its check symbol)".to_owned()))?
+    } else {
+        let mut found = Vec::new();
+        let entries = fs::read_dir(&global.store).map_err(|e| io_failed("the store folder", &e))?;
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_str().and_then(parse_hex16);
+            if let (Some(id), true) = (id, entry.path().join("store").is_dir()) {
+                found.push(id);
+            }
+        }
+        match found.as_slice() {
+            [one] => *one,
+            [] => {
+                return Err(CliError::Failed(
+                    "no vault in the store folder; run init".to_owned(),
+                ));
+            }
+            _ => {
+                return Err(CliError::Usage(
+                    "several vaults here: name one with --vault".to_owned(),
+                ));
+            }
+        }
+    };
+    let id = VaultId::try_from_bytes(bytes).map_err(|e| CliError::failed("vault id", &e))?;
+    Ok((id, global.store.join(hex(&bytes))))
+}
+
+/// An open vault with the lock if the command writes.
+struct Session {
+    dir: VaultDir,
+    lock: Option<WriterLock>,
+    backend: crypthix_store::LocalBackend<RealFs>,
+    fs: RealFs,
+    opened: Opened,
+}
+
+fn open_session(global: &Global, write: bool) -> Result<Session, CliError> {
+    let (vault_id, path) = find_vault(global)?;
+    let dir = VaultDir::open(&path).map_err(|e| io_failed("the vault folder", &e))?;
+    // Lock first: nothing is read as a basis for a write before the single-writer lock is held.
+    let lock = if write || global.retrust {
+        Some(
+            dir.lock_writer_for(LOCK_WAIT)
+                .map_err(|e| CliError::failed("vault lock", &e))?,
+        )
+    } else {
+        None
+    };
+    let secret = read_credential(global)?;
+    let backend = dir.backend();
+    let fs = RealFs::new(path);
+    let trust = match (&lock, global.retrust) {
+        (Some(lock), true) => Trust::Retrust(lock),
+        _ => Trust::Strict,
+    };
+    let opened = open_vault(&backend, &fs, &vault_id, &secret.credential(), &trust)?;
+    let session = Session {
+        dir,
+        lock,
+        backend,
+        fs,
+        opened,
+    };
+    catch_up(&session)?;
+    Ok(session)
+}
+
+/// A reader that accepted a root newer than the stored state brings the state up (FS-81); it
+/// takes the writer lock for that, and says so on failure instead of staying silent.
+fn catch_up(session: &Session) -> Result<(), CliError> {
+    let opened = &session.opened;
+    let behind = opened
+        .state
+        .as_ref()
+        .is_none_or(|s| s.last_root_seq < opened.root.root_seq());
+    if !behind {
+        return Ok(());
+    }
+    let held;
+    let _guard: &WriterLock = if let Some(lock) = &session.lock {
+        lock
+    } else {
+        held = session
+            .dir
+            .lock_writer_for(LOCK_WAIT)
+            .map_err(|e| CliError::failed("device state update (lock)", &e))?;
+        &held
+    };
+    let state = state_after(
+        &opened.root,
+        &opened.ctx.config,
+        opened.state.as_ref(),
+        opened.opened_slot.as_ref(),
+    );
+    write_state(&session.fs, &opened.ctx.state_key, &state)
+        .map_err(|e| CliError::failed("device state update", &e))
+}
+
+fn civil(unix: u64) -> String {
+    let days = i64::try_from(unix / 86_400).unwrap_or(0);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn generated_passphrase() -> Result<String, CliError> {
+    const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz234567896";
+    let bytes =
+        crypthix_crypto::random::bytes::<20>().map_err(|e| CliError::failed("randomness", &e))?;
+    let mut text = String::with_capacity(24);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            text.push('-');
+        }
+        text.push(char::from(ALPHABET[usize::from(*b & 31)]));
+    }
+    Ok(text)
+}
+
+fn init(
+    global: &Global,
+    generate: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    if stdout_is_file() {
+        return Err(CliError::Failed(
+            "standard output is a file: the recovery share is shown once on a terminal or pipe and never written to a file".to_owned(),
+        ));
+    }
+    let (text, shown) = if generate {
+        let text = generated_passphrase()?;
+        (text.clone(), Some(text))
+    } else {
+        let first = read_secret("New passphrase: ")?;
+        let second = read_secret("Repeat passphrase: ")?;
+        if first != second {
+            wipe_string(first);
+            wipe_string(second);
+            return Err(CliError::Failed("the two passphrases differ".to_owned()));
+        }
+        wipe_string(second);
+        if secret_input::estimate_bits(&first) < MIN_BITS {
+            wipe_string(first);
+            return Err(CliError::Failed(format!(
+                "that passphrase is too weak (below about {MIN_BITS} bits): use a longer one, or --generate-passphrase"
+            )));
+        }
+        (first, None)
+    };
+    let passphrase =
+        Passphrase::new_normalized(text).map_err(|e| CliError::failed("memory", &e))?;
+    let _ = writeln!(
+        err,
+        "calibrating the key derivation to at least one second on this machine..."
+    );
+    let kdf =
+        calibrate(TARGET, measure_derivation).map_err(|e| CliError::failed("calibration", &e))?;
+    fs::create_dir_all(&global.store).map_err(|e| io_failed("the store folder", &e))?;
+    let staging = global.store.join(format!(
+        ".init-{}",
+        hex(&crypthix_crypto::random::bytes::<8>()
+            .map_err(|e| CliError::failed("randomness", &e))?)
+    ));
+    let result = (|| {
+        let dir =
+            VaultDir::create(&staging).map_err(|e| io_failed("creating the vault folder", &e))?;
+        let backend = dir.backend();
+        let made = init_into(
+            &backend,
+            backend.fs(),
+            &InitParams {
+                passphrase: &passphrase,
+                kdf,
+                now: now(),
+            },
+        )?;
+        show_and_confirm(&made, out, err)?;
+        let final_dir = global.store.join(hex(made.vault_id.as_bytes()));
+        fs::rename(&staging, &final_dir).map_err(|e| io_failed("placing the vault folder", &e))?;
+        File::open(&global.store)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| io_failed("syncing the store folder", &e))?;
+        Ok::<_, CliError>((made.vault_id, final_dir))
+    })();
+    let (vault_id, _final_dir) = match result {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    if let Some(shown) = shown {
+        say(
+            out,
+            &format!("Generated passphrase (shown once): {shown}\n"),
+        )?;
+        wipe_string(shown);
+    }
+    say(
+        out,
+        &format!("vault {}\n", crockford::encode(vault_id.as_bytes())),
+    )?;
+    say(out, &format!("folder {}\n", hex(vault_id.as_bytes())))
+}
+
+fn show_and_confirm(
+    made: &crate::init::Initialised,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    let fingerprint = crypthix_crypto::hash::hash(
+        crypthix_crypto::label::HashLabel::RecoveryCheck,
+        made.share_set_id.as_bytes(),
+    );
+    say(
+        out,
+        "RECOVERY SHARE. It is shown once and stored nowhere. Write it on paper and keep it away from this machine.\n",
+    )?;
+    say(
+        out,
+        &format!(
+            "vault id: {}\n",
+            crockford::encode(made.vault_id.as_bytes())
+        ),
+    )?;
+    say(
+        out,
+        &format!(
+            "created: {}   share set version: 1   share 2 of 2   fingerprint: {}\n",
+            civil(now()),
+            hex(&fingerprint.as_bytes()[..4])
+        ),
+    )?;
+    let words = made.sheet.as_slice();
+    for (i, line) in words
+        .split(|b| *b == b' ')
+        .collect::<Vec<_>>()
+        .chunks(8)
+        .enumerate()
+    {
+        if i > 0 {
+            write_all(out, b"\n")?;
+        }
+        for (j, word) in line.iter().enumerate() {
+            if j > 0 {
+                write_all(out, b" ")?;
+            }
+            write_all(out, word)?;
+        }
+    }
+    say(out, "\n")?;
+    for attempt in 1..=3 {
+        let typed = read_secret("Type the recovery share back to finish: ")?;
+        let ok = crypthix_crypto::recovery::decode(&typed, &made.vault_id)
+            .and_then(|(_, secret)| secret.check_commit(&made.vault_id, &made.root_commit))
+            .is_ok();
+        wipe_string(typed);
+        if ok {
+            return Ok(());
+        }
+        let _ = writeln!(err, "that is not the recovery share (try {attempt} of 3)");
+    }
+    Err(CliError::Failed(
+        "the recovery share was not typed back; the new vault is discarded".to_owned(),
+    ))
+}
+
+fn put(
+    global: &Global,
+    source: &Path,
+    path: &str,
+    secret: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let index_path = IndexPath::try_new(path.as_bytes())
+        .map_err(|e| CliError::Usage(format!("vault path refused: {e:?}")))?;
+    let file = File::open(source).map_err(|e| io_failed("opening the source file", &e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| io_failed("the source file", &e))?;
+    if !meta.is_file() {
+        return Err(CliError::Usage(
+            "the source is not a regular file".to_owned(),
+        ));
+    }
+    let session = open_session(global, true)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let class = if secret {
+        ObjectClass::Secret
+    } else {
+        ObjectClass::Ordinary
+    };
+    let change = Change::PutFile {
+        path: index_path,
+        class,
+        source: Box::new(file),
+    };
+    let landed = flow::commit(
+        &session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        [change],
+        now(),
+    )?;
+    say(
+        out,
+        &format!("committed root {}\n", landed.root.root_seq().get()),
+    )
+}
+
+fn get(
+    global: &Global,
+    path: &str,
+    target: &Path,
+    force: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if target.exists() && !force {
+        return Err(CliError::Failed(
+            "the target exists; use --force to replace it".to_owned(),
+        ));
+    }
+    let session = open_session(global, false)?;
+    let opened = &session.opened;
+    let reader = VaultReader::open(
+        &session.backend,
+        &opened.ctx.ring,
+        TreeRoots::from(&opened.root),
+        ReadMode::Cached,
+        None,
+    )
+    .map_err(|e| CliError::damage("opening the trees", &e))?;
+    let entry = reader
+        .entry(path.as_bytes())
+        .map_err(|e| CliError::damage("index lookup", &e))?
+        .ok_or_else(|| CliError::Failed("NotFound: no such file in the vault".to_owned()))?;
+    let EntryKind::File(file) = entry.kind() else {
+        return Err(CliError::Failed("that path is not a file".to_owned()));
+    };
+    let signers = signers_of(opened)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CliError::Usage("bad target name".to_owned()))?;
+    let tmp = parent.join(format!(
+        ".{name}.crypthix-{}",
+        hex(&crypthix_crypto::random::bytes::<8>()
+            .map_err(|e| CliError::failed("randomness", &e))?)
+    ));
+    let result = write_atomically(&reader, file, &signers, &tmp, target, parent, force);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    let bytes = result?;
+    say(out, &format!("wrote {bytes} bytes\n"))
+}
+
+fn write_atomically(
+    reader: &VaultReader<'_>,
+    file: &crypthix_core::index::FileEntry,
+    signers: &[ManifestSigner<'_>],
+    tmp: &Path,
+    target: &Path,
+    parent: &Path,
+    force: bool,
+) -> Result<u64, CliError> {
+    let mut sink = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+        .map_err(|e| io_failed("creating the temporary file", &e))?;
+    let mut read = reader
+        .open_file(file, signers)
+        .map_err(|e| CliError::damage("opening the file", &e))?;
+    while let Some(chunk) = read
+        .next_chunk()
+        .map_err(|e| CliError::damage("reading a chunk", &e))?
+    {
+        sink.write_all(chunk.as_slice())
+            .map_err(|e| io_failed("writing the file", &e))?;
+    }
+    // Only a finished read, with the plaintext MAC checked, may become the named file (FS-69).
+    let complete = read
+        .finish()
+        .map_err(|e| CliError::damage("completing the read", &e))?;
+    sink.sync_all()
+        .map_err(|e| io_failed("syncing the file", &e))?;
+    drop(sink);
+    if force {
+        fs::rename(tmp, target).map_err(|e| io_failed("placing the file", &e))?;
+    } else {
+        fs::hard_link(tmp, target).map_err(|e| io_failed("placing the file", &e))?;
+        fs::remove_file(tmp).map_err(|e| io_failed("removing the temporary file", &e))?;
+    }
+    File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io_failed("syncing the folder", &e))?;
+    Ok(complete.plaintext_len)
+}
+
+fn signers_of(opened: &Opened) -> Result<Vec<ManifestSigner<'_>>, CliError> {
+    opened
+        .ctx
+        .certificates
+        .iter()
+        .map(|c| {
+            c.manifest_signer(&opened.ctx.vault_id)
+                .map_err(|e| CliError::damage("manifest signer", &e))
+        })
+        .collect()
+}
+
+fn verify(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let session = open_session(global, false)?;
+    let opened = &session.opened;
+    let reader = VaultReader::open(
+        &session.backend,
+        &opened.ctx.ring,
+        TreeRoots::from(&opened.root),
+        ReadMode::Uncached,
+        None,
+    )
+    .map_err(|e| CliError::damage("opening the trees", &e))?;
+    let counts = reader
+        .verify_trees()
+        .map_err(|e| CliError::damage("tree walk", &e))?;
+    let signers = signers_of(opened)?;
+    let shards = referenced_shards(
+        &session.backend,
+        &opened.ctx.ring,
+        &opened.root,
+        &signers,
+        WalkLimits::DEFAULT,
+    )
+    .map_err(|e| CliError::damage("verified walk", &e))?;
+    say(
+        out,
+        &format!(
+            "verified root {}: {} index entries, {} keys, {} locations, {} shards referenced\n",
+            opened.root.root_seq().get(),
+            counts.index,
+            counts.key_table,
+            counts.location,
+            shards.len()
+        ),
+    )
+}
+
+fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    if root {
+        return Err(CliError::Usage(
+            "a root rotation (a copy into a new vault with every blob sealed again) needs E8's re-encryption and is not offered yet; `crypthix rotate` rotates the epoch key (KEK) only".to_owned(),
+        ));
+    }
+    let session = open_session(global, true)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let (landed, stats) =
+        flow::rotate(&session.opened, lock, &session.backend, &session.fs, now())?;
+    say(
+        out,
+        &format!(
+            "rotated to epoch {} (root {}): {} nodes, {} key wraps, {} pack key wraps\n",
+            landed.epoch.epoch().get(),
+            landed.root.root_seq().get(),
+            stats.nodes,
+            stats.dek_wraps,
+            stats.pack_key_wraps
+        ),
+    )?;
+    say(
+        out,
+        "note: this is a KEK rotation (E7); data keys are not renewed until E8, and a root rotation is not offered yet\n",
+    )
+}
+
+fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let session = open_session(global, false)?;
+    let opened = &session.opened;
+    let root = &opened.root;
+    let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+    let mode = hardening::mode_from(&lsm, Path::new("/run/crypthix/helper.sock").exists());
+    let mem = secure_mem::status();
+    let level = |l: Option<secure_mem::Level>| l.map_or("none yet", secure_mem::Level::as_str);
+    let dump = hardening::dump_state().map_err(CliError::Failed)?;
+    let state_seq = opened.state.as_ref().map(|s| s.last_root_seq.get());
+    let lines = [
+        format!(
+            "vault: {}",
+            crockford::encode(opened.ctx.vault_id.as_bytes())
+        ),
+        format!(
+            "root: {} (hash {})",
+            root.root_seq().get(),
+            hex(&root.root_hash().as_bytes()[..8])
+        ),
+        format!("issued: {}", civil(root.verified().issued_at())),
+        format!(
+            "device state: root {}",
+            state_seq.map_or_else(|| "none".to_owned(), |s| s.to_string())
+        ),
+        format!(
+            "active epoch: {} (keyring generation {})",
+            root.verified().active_epoch().get(),
+            root.keyring_gen().get()
+        ),
+        format!("epochs listed: {}", root.epochs().len()),
+        format!("files and folders: {}", root.index().leaf_count),
+        format!(
+            "keys: {}  locations: {}  packs: {}",
+            root.key_table().count,
+            root.location().count,
+            root.pack_table().count
+        ),
+        format!(
+            "hardening mode: {} (BPF-LSM {}, root helper not installed)",
+            match mode {
+                hardening::Mode::Full => "full",
+                hardening::Mode::Degraded => "degraded",
+            },
+            if lsm.split(',').any(|n| n.trim() == "bpf") {
+                "active"
+            } else {
+                "not active"
+            }
+        ),
+        format!(
+            "secure memory: keys {}, buffers {}, minimum {}",
+            level(mem.key_level),
+            level(mem.buffer_level),
+            mem.minimum.as_str()
+        ),
+        format!(
+            "core dumps: {}",
+            if dump.dumpable || dump.core_limit != Some(0) {
+                "possible"
+            } else {
+                "disabled"
+            }
+        ),
+    ];
+    for line in lines {
+        say(out, &format!("{line}\n"))?;
+    }
+    Ok(())
+}

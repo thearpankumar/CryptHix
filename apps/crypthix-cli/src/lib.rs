@@ -2,6 +2,8 @@
 //!
 //! This is an app, so it is where the concrete crates are wired together (backlog rule 6).
 
+pub mod args;
+pub mod commands;
 pub mod crockford;
 pub mod epoch;
 pub mod error;

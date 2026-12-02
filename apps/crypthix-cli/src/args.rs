@@ -1,0 +1,210 @@
+//! The command line.
+
+use std::path::PathBuf;
+
+use crate::error::CliError;
+
+/// The store folder when neither `--store` nor `CRYPTHIX_STORE` says otherwise (FS-92).
+pub const DEFAULT_STORE: &str = "/var/lib/crypthix";
+
+/// Options every command takes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Global {
+    /// The folder that holds the vault folders.
+    pub store: PathBuf,
+    /// Which vault, as 32 hex digits or Crockford Base32; none means the only one there.
+    pub vault: Option<String>,
+    /// Re-trust the newest root after a lost device state (FS-81).
+    pub retrust: bool,
+    /// Unlock with the printed recovery text instead of the passphrase.
+    pub recovery: bool,
+}
+
+/// A command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Make a vault.
+    Init {
+        /// Take a generated passphrase instead of a typed one.
+        generate: bool,
+    },
+    /// Store a file.
+    Put {
+        /// The file to read.
+        source: PathBuf,
+        /// Its path in the vault.
+        path: String,
+        /// Secret class: fixed chunks, never compressed or reused.
+        secret: bool,
+    },
+    /// Write a file out.
+    Get {
+        /// The path in the vault.
+        path: String,
+        /// Where to write.
+        out: PathBuf,
+        /// Replace an existing file.
+        force: bool,
+    },
+    /// The complete verified walk.
+    Verify,
+    /// KEK rotation, or a refusal of the root rotation.
+    Rotate {
+        /// The user asked for a root rotation.
+        root: bool,
+    },
+    /// What the vault and the process look like.
+    Status,
+    /// The usage text.
+    Help,
+}
+
+/// The usage text.
+pub const USAGE: &str = "usage: crypthix [--store DIR] [--vault ID] [--retrust] [--recovery] <command>\n\
+\n\
+commands:\n\
+  init [--generate-passphrase]       make a vault; prints the recovery share once\n\
+  put [--secret] <file> <vault-path> store a file (read as a stream)\n\
+  get [--force] <vault-path> <file>  write a file out, atomically\n\
+  verify                             check every node, manifest and chunk reference\n\
+  rotate                             rotate the epoch key (KEK, E7)\n\
+  status                             vault, device state, hardening and secure memory\n\
+\n\
+A root rotation (a copy into a new vault with every blob sealed again) needs E8 and is not\n\
+offered yet. The passphrase is read without echo from the terminal, or one line from standard\n\
+input when that is not a terminal.\n";
+
+fn usage(text: &str) -> CliError {
+    CliError::Usage(format!("{text}\n{USAGE}"))
+}
+
+/// Reads the arguments after the program name.
+///
+/// # Errors
+///
+/// [`CliError::Usage`] for anything unknown or missing.
+pub fn parse(args: &[String]) -> Result<(Global, Command), CliError> {
+    let mut global = Global {
+        store: std::env::var_os("CRYPTHIX_STORE")
+            .map_or_else(|| PathBuf::from(DEFAULT_STORE), PathBuf::from),
+        vault: None,
+        retrust: false,
+        recovery: false,
+    };
+    let mut iter = args.iter().peekable();
+    let command = loop {
+        let Some(arg) = iter.next() else {
+            return Ok((global, Command::Help));
+        };
+        match arg.as_str() {
+            "--store" => {
+                global.store =
+                    PathBuf::from(iter.next().ok_or_else(|| usage("--store needs a folder"))?);
+            }
+            "--vault" => {
+                global.vault = Some(
+                    iter.next()
+                        .ok_or_else(|| usage("--vault needs an ID"))?
+                        .clone(),
+                );
+            }
+            "--retrust" => global.retrust = true,
+            "--recovery" => global.recovery = true,
+            "-h" | "--help" | "help" => return Ok((global, Command::Help)),
+            other if other.starts_with("--") => {
+                return Err(usage(&format!("unknown option {other}")));
+            }
+            other => break other.to_owned(),
+        }
+    };
+    let rest: Vec<&String> = iter.collect();
+    let (flags, positional): (Vec<&&String>, Vec<&&String>) =
+        rest.iter().partition(|a| a.starts_with("--"));
+    let has = |name: &str| flags.iter().any(|f| f.as_str() == name);
+    for flag in &flags {
+        let known: &[&str] = match command.as_str() {
+            "init" => &["--generate-passphrase"],
+            "put" => &["--secret"],
+            "get" => &["--force"],
+            "rotate" => &["--root"],
+            _ => &[],
+        };
+        if !known.contains(&flag.as_str()) {
+            return Err(usage(&format!("unknown option {flag} for {command}")));
+        }
+    }
+    let command = match (command.as_str(), positional.as_slice()) {
+        ("init", []) => Command::Init {
+            generate: has("--generate-passphrase"),
+        },
+        ("put", [source, path]) => Command::Put {
+            source: PathBuf::from(source.as_str()),
+            path: (**path).clone(),
+            secret: has("--secret"),
+        },
+        ("get", [path, out]) => Command::Get {
+            path: (**path).clone(),
+            out: PathBuf::from(out.as_str()),
+            force: has("--force"),
+        },
+        ("verify", []) => Command::Verify,
+        ("rotate", []) => Command::Rotate {
+            root: has("--root"),
+        },
+        ("status", []) => Command::Status,
+        (name @ ("init" | "put" | "get" | "verify" | "rotate" | "status"), _) => {
+            return Err(usage(&format!("wrong arguments for {name}")));
+        }
+        (other, _) => return Err(usage(&format!("unknown command {other}"))),
+    };
+    Ok((global, command))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn commands_parse_with_their_flags() {
+        let (g, c) =
+            parse(&args(&["--store", "/x", "put", "--secret", "a", "b/c"])).expect("parses");
+        assert_eq!(g.store, PathBuf::from("/x"));
+        assert_eq!(
+            c,
+            Command::Put {
+                source: "a".into(),
+                path: "b/c".into(),
+                secret: true
+            }
+        );
+        assert_eq!(
+            parse(&args(&["rotate", "--root"])).expect("p").1,
+            Command::Rotate { root: true }
+        );
+        assert_eq!(
+            parse(&args(&["init", "--generate-passphrase"]))
+                .expect("p")
+                .1,
+            Command::Init { generate: true }
+        );
+        assert_eq!(parse(&args(&[])).expect("p").1, Command::Help);
+    }
+
+    #[test]
+    fn mistakes_are_usage_errors_with_exit_code_2() {
+        for bad in [
+            &["put", "a"][..],
+            &["nope"],
+            &["status", "--x"],
+            &["--store"],
+            &["get", "--secret", "a", "b"],
+        ] {
+            let error = parse(&args(bad)).expect_err("refused");
+            assert_eq!(error.exit_code(), 2, "{bad:?}");
+        }
+    }
+}

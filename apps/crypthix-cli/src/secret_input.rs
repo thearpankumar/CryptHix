@@ -131,6 +131,40 @@ pub fn estimate_bits(text: &str) -> f64 {
     effective * pool.log2()
 }
 
+/// Prompts on standard error and reads one secret line from standard input without echo.
+///
+/// On a terminal the echo is switched off for the read and restored afterwards, also on an
+/// error. Standard input that is not a terminal (a script, a pipe) is read as it is, one line
+/// for each call. The input is read from a duplicate of the descriptor with no buffer of ours,
+/// so nothing past the line end is taken and no copy stays in a buffer.
+///
+/// # Errors
+///
+/// [`InputError`].
+pub fn prompt(text: &str) -> Result<String, InputError> {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use rustix::termios::{LocalModes, OptionalActions, isatty, tcgetattr, tcsetattr};
+
+    let stdin = rustix::stdio::stdin();
+    let mut file = std::fs::File::from(rustix::io::dup(stdin).map_err(|_| InputError::Io)?);
+    let tty = isatty(file.as_fd());
+    let _ = std::io::stderr().write_all(text.as_bytes());
+    let _ = std::io::stderr().flush();
+    if !tty {
+        return read_line(&mut file);
+    }
+    let saved = tcgetattr(file.as_fd()).map_err(|_| InputError::Io)?;
+    let mut silent = saved.clone();
+    silent.local_modes.remove(LocalModes::ECHO);
+    tcsetattr(file.as_fd(), OptionalActions::Flush, &silent).map_err(|_| InputError::Io)?;
+    let result = read_line(&mut file);
+    let _ = tcsetattr(file.as_fd(), OptionalActions::Flush, &saved);
+    let _ = std::io::stderr().write_all(b"\n");
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
