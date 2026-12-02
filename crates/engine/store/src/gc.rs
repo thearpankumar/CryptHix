@@ -378,8 +378,8 @@ pub struct SweepOutcome {
 ///
 /// A candidate is due once `policy.grace` seconds have passed since it was marked. Before the
 /// first deletion, with the lock held from here to the last one, every root that could need a
-/// due shard is walked in full: the retained roots, every root committed since the earliest
-/// mark of a due candidate, and `current`. If any walk fails, nothing is deleted. A due
+/// due shard is walked in full: every root from the oldest retained root, or the earliest mark
+/// of a due candidate if that is older, to `current`. If any walk fails, nothing is deleted. A due
 /// candidate that a walk finds referenced is not deleted and leaves the list. A refusal because
 /// of a retention lock is not an error (FS-91).
 ///
