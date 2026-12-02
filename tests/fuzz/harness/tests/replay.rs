@@ -61,7 +61,7 @@ const MIN_SEEDS: [(&str, usize); 30] = [
     ("table_load", 18),
     // The signed vault root: whole files, clear bodies with one rule broken each and sealed
     // plaintexts (the seeds of the generator's `root_seeds`).
-    ("root_open", 89),
+    ("root_open", 91),
     // Edit scripts of a stored vault: one edit of each kind, edits of every shard, and the
     // untouched store.
     ("vault_read", 14),
@@ -445,6 +445,7 @@ fn root_open_on_inputs_that_open() {
         "root-plain-counter-anchors",
         "root-plain-names-256",
         "root-plain-superseded-64",
+        "root-plain-epochs-64",
     ] {
         assert!(root_open_accepts(&find(name)), "{name} opens");
     }
@@ -462,6 +463,7 @@ fn root_open_on_inputs_that_open() {
         "root-plain-no-active-epoch",
         "root-plain-names-257",
         "root-plain-superseded-65",
+        "root-plain-epochs-65",
     ] {
         assert!(!root_open_accepts(&find(name)), "{name} is refused");
     }

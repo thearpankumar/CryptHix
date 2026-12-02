@@ -94,8 +94,11 @@
     "RootCaps": {
       "cites": [
         "FS-78",
+        "FS-90",
         "T-98",
-        "M-50"
+        "T-99",
+        "M-50",
+        "M-51"
       ],
       "description": "At most 256 device names, 64 superseded share sets and 64 epochs, a longer list is Limit."
     },

@@ -885,7 +885,7 @@ pub(crate) fn set() -> VectorSet {
             ),
             (
                 "RootCaps",
-                &["FS-78", "T-98", "M-50"],
+                &["FS-78", "FS-90", "T-98", "T-99", "M-50", "M-51"],
                 "At most 256 device names, 64 superseded share sets and 64 epochs, a longer list is Limit.",
             ),
             (

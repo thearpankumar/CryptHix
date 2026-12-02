@@ -72,11 +72,15 @@ fn tree_root(reference: Vec<u8>, level: u64, count: u64) -> Vec<u8> {
     ])
 }
 
-/// An epoch set of `count` entries, all retired but the last, which is active.
+/// An epoch set of `count` entries: epoch 2 is the active one (the world's file hash), the others
+/// are retired, so a set of up to 64 entries is a root that opens.
 fn epochs_n(count: u64) -> Vec<u8> {
     cbor::array(
         &(1..=count)
-            .map(|n| epoch_entry(n, 11, if n == count { 1 } else { 5 }))
+            .map(|n| match n {
+                2 => epoch_entry(2, 12, 1),
+                _ => epoch_entry(n, 11, 5),
+            })
             .collect::<Vec<_>>(),
     )
 }

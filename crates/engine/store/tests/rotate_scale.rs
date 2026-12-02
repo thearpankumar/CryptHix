@@ -8,6 +8,10 @@
 //!   cargo test --release -p crypthix-store --test rotate_scale rotate -- --ignored --nocapture
 //! ```
 //!
+//! `CRYPTHIX_ROTATE_PER_PACK` (default 500) is the number of objects each pack record stands for:
+//! the pack table is held whole, so the memory of a rotation grows with the records, and a vault
+//! of many small packs (1 here) is the one that shows it.
+//!
 //! The vault is the synthetic one of `Writer::synthetic_first_root`: real wraps and nodes, no
 //! files, since a rotation reads neither manifests nor data packs.
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
@@ -38,6 +42,13 @@ fn objects() -> u64 {
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(100_000)
+}
+
+fn per_pack() -> u64 {
+    std::env::var("CRYPTHIX_ROTATE_PER_PACK")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(500)
 }
 
 /// A field of `/proc/self/status` in kB.
@@ -71,7 +82,7 @@ fn folder_bytes(root: &std::path::Path) -> u64 {
 #[ignore = "slow: builds a synthetic vault on a real disk"]
 fn build() {
     let n = objects();
-    let path = dir().join(format!("v{n}"));
+    let path = dir().join(format!("v{n}-{}", per_pack()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("folder");
     let vault_dir = VaultDir::create(&path.join("v")).expect("creates");
@@ -80,7 +91,7 @@ fn build() {
     let mut vault = TestVault::new();
     vault.learn_epoch(3, 6);
     let started = Instant::now();
-    let file = committed(vault.synthetic_to(&backend, n, 500).expect("builds"));
+    let file = committed(vault.synthetic_to(&backend, n, per_pack()).expect("builds"));
     println!(
         "built {n} objects in {:.1} s, root {} bytes, store {} MiB",
         started.elapsed().as_secs_f64(),
@@ -93,7 +104,7 @@ fn build() {
 #[ignore = "slow: rotates a synthetic vault on a real disk"]
 fn rotate() {
     let n = objects();
-    let path = dir().join(format!("v{n}"));
+    let path = dir().join(format!("v{n}-{}", per_pack()));
     let vault_dir = VaultDir::open(&path.join("v")).expect("opens");
     let lock = vault_dir.lock_writer().expect("locks");
     let backend = vault_dir.writer_backend(&lock).expect("backend");
@@ -114,9 +125,10 @@ fn rotate() {
     let written = folder_bytes(vault_dir.path()) - before_store;
     let status = secure_mem::status();
     println!(
-        "ROTATE objects={n} seconds={seconds:.2} peak_above_mib={:.1} nodes={} node_bytes={} \
+        "ROTATE objects={n} per_pack={} seconds={seconds:.2} peak_above_mib={:.1} nodes={} node_bytes={} \
          shard_bytes={} store_growth={} ratio={:.3} dek_wraps={} pack_key_wraps={} \
          key_slots_total={} key_slots_used={} cache_locked={} cache_share={}",
+        per_pack(),
         (peak_kb.saturating_sub(rss_before)) as f64 / 1024.0,
         stats.nodes,
         stats.node_bytes,
