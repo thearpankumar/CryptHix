@@ -49,7 +49,13 @@ pub struct RotateParams<'a> {
     /// For each replaced epoch, when the epoch that replaced it was created (from that key
     /// file), so a grace period can end.
     pub replaced_at: &'a [(Epoch, u64)],
-    /// The epochs a retained root, snapshot or window still lists live: none is retired.
+    /// The epochs a retained root, snapshot or window other than `base` still lists live (the
+    /// union of [`live_epochs`](crate::root::live_epochs) of each): none is retired. The new root
+    /// replaces `base` as the one a reader opens first; `base` and every older root keep their
+    /// own epoch sets, which is where a reader of them gets its list of retired epochs, and the
+    /// key files stay until E8 deletes them, so a retirement mark in the new root removes nothing
+    /// from a retained root. The caller owns the list and the clock (`CommitParams::now`): a
+    /// clock far ahead retires an epoch early in the new root (AS-8).
     pub needed: &'a [Epoch],
     /// The grace period.
     pub policy: RotationPolicy,
