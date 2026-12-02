@@ -59,6 +59,17 @@ impl fmt::Debug for DeviceName {
     }
 }
 
+/// The most device names a root's sealed part holds. Format 0 has one device in Phase 1
+/// (FS-75); a root with more is `Limit`, read or written, so the sealed part cannot grow with
+/// anything a device set could make it list. The multi-device phase picks its own bound.
+pub const MAX_DEVICE_NAMES: usize = 256;
+
+/// The most superseded share sets a root holds (FS-45). A writer drops the oldest beyond it
+/// ([`RootContent::push_superseded`]), so an old sheet beyond the newest 64 fails as one of
+/// no set at all (`ShareMix`) and not with the message that names its date; a reader refuses
+/// more (`Limit`). Each costs 36 bytes of CBOR.
+pub const MAX_SUPERSEDED_SHARE_SETS: usize = 64;
+
 /// `{-1 share_set_id, -2 superseded_at}` (FS-45).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SupersededShareSet {
@@ -93,6 +104,17 @@ pub struct RootContent {
 }
 
 impl RootContent {
+    /// Records a newly superseded share set, dropping the oldest ones past
+    /// [`MAX_SUPERSEDED_SHARE_SETS`].
+    pub fn push_superseded(&mut self, set: SupersededShareSet) {
+        self.superseded_share_sets.push(set);
+        let excess = self
+            .superseded_share_sets
+            .len()
+            .saturating_sub(MAX_SUPERSEDED_SHARE_SETS);
+        self.superseded_share_sets.drain(..excess);
+    }
+
     /// The CBOR of the map, padded with zeros to a Padmé length (FS-78), after checking that a
     /// reader accepts it, so a writer refuses what a reader rejects.
     ///
@@ -100,6 +122,11 @@ impl RootContent {
     ///
     /// The [`FormatError`] a reader would give for the same content.
     pub(crate) fn to_plaintext(&self, features: Features) -> Result<Vec<u8>, FormatError> {
+        if self.device_names.len() > MAX_DEVICE_NAMES
+            || self.superseded_share_sets.len() > MAX_SUPERSEDED_SHARE_SETS
+        {
+            return Err(FormatError::Limit);
+        }
         let mut encoder = Encoder::new();
         encoder.map(|map| {
             map.entry(-1, |e| write_tree_root(e, &TreeRoot::from(self.index)))?;
@@ -336,6 +363,9 @@ fn read_epochs(item: Decoder<'_>) -> Result<Vec<EpochEntry>, FormatError> {
 fn read_device_names(item: Decoder<'_>) -> Result<Vec<DeviceName>, FormatError> {
     let mut names: Vec<DeviceName> = Vec::new();
     for entry in item.array()? {
+        if names.len() == MAX_DEVICE_NAMES {
+            return Err(FormatError::Limit);
+        }
         let mut map = entry?.map()?;
         let device_id = DeviceId::try_from_bytes(map.required(-1)?.bytes_exact()?)?;
         let name = map.required(-2)?.text()?.to_owned();
@@ -354,6 +384,9 @@ fn read_device_names(item: Decoder<'_>) -> Result<Vec<DeviceName>, FormatError> 
 fn read_superseded(item: Decoder<'_>) -> Result<Vec<SupersededShareSet>, FormatError> {
     let mut sets = Vec::new();
     for entry in item.array()? {
+        if sets.len() == MAX_SUPERSEDED_SHARE_SETS {
+            return Err(FormatError::Limit);
+        }
         let mut map = entry?.map()?;
         let share_set_id = ShareSetId::try_from_bytes(map.required(-1)?.bytes_exact()?)?;
         let superseded_at = map.required(-2)?.uint()?;
@@ -837,5 +870,118 @@ pub(crate) mod tests {
     fn debug_leaves_the_device_names_out() {
         let shown = format!("{:?}", content());
         assert!(!shown.contains("laptop"), "{shown}");
+    }
+
+    /// A padded sealed part whose superseded list is `over`'s, written without the cap.
+    fn plain_without_the_cap(over: &RootContent) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        encoder
+            .map(|map| {
+                map.entry(-1, |e| write_tree_root(e, &TreeRoot::from(over.index)))?;
+                map.entry(-2, |e| write_tree_root(e, &over.key_table))?;
+                map.entry(-3, |e| write_tree_root(e, &over.location))?;
+                map.entry(-4, |e| write_tree_root(e, &over.pack_table))?;
+                map.entry(-5, |e| e.array(|_| Ok(())))?;
+                map.entry(-6, |e| {
+                    e.uint(u64::from(over.keyring_gen.get()));
+                    Ok(())
+                })?;
+                map.entry(1, |e| e.array(|_| Ok(())))?;
+                map.entry(5, |e| {
+                    e.array(|e| {
+                        for share in &over.superseded_share_sets {
+                            e.map(|m| {
+                                m.entry(-1, |e| {
+                                    e.bytes(share.share_set_id.as_bytes());
+                                    Ok(())
+                                })?;
+                                m.entry(-2, |e| {
+                                    e.uint(share.superseded_at);
+                                    Ok(())
+                                })
+                            })?;
+                        }
+                        Ok(())
+                    })
+                })
+            })
+            .expect("map");
+        padded(&encoder.finish(&Limits::FORMAT_0).expect("one item"))
+    }
+
+    #[test]
+    fn device_names_and_superseded_share_sets_are_capped_on_write_and_read() {
+        // A count with an exact error (`Limit`) bounds what grows, on both sides.
+        let with_counts = |names: usize, sets: usize| {
+            let mut sample = content();
+            sample.device_names = (1..=names)
+                .map(|n| DeviceName {
+                    device_id: DeviceId::try_from_bytes({
+                        let mut id = [0u8; 16];
+                        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                        id
+                    })
+                    .expect("non-zero"),
+                    name: "d".to_owned(),
+                })
+                .collect();
+            sample.superseded_share_sets = (1..=sets)
+                .map(|n| SupersededShareSet {
+                    share_set_id: ShareSetId::try_from_bytes({
+                        let mut id = [0u8; 16];
+                        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                        id
+                    })
+                    .expect("non-zero"),
+                    superseded_at: n as u64,
+                })
+                .collect();
+            sample
+        };
+        let round_trip = |sample: &RootContent| {
+            let plain = sample.to_plaintext(Features::EMPTY)?;
+            RootContent::from_plaintext(&plain, Features::EMPTY)
+        };
+        for (names, sets, expected) in [
+            (MAX_DEVICE_NAMES, MAX_SUPERSEDED_SHARE_SETS, Ok(())),
+            (MAX_DEVICE_NAMES + 1, 0, Err(FormatError::Limit)),
+            (0, MAX_SUPERSEDED_SHARE_SETS + 1, Err(FormatError::Limit)),
+        ] {
+            assert_eq!(
+                round_trip(&with_counts(names, sets)).map(|_| ()),
+                expected,
+                "{names} {sets}"
+            );
+        }
+        // A file that has one more than the cap is refused by the reader whatever wrote it.
+        let mut over = with_counts(0, MAX_SUPERSEDED_SHARE_SETS);
+        let one_more = SupersededShareSet {
+            share_set_id: ShareSetId::try_from_bytes([0xee; 16]).expect("non-zero"),
+            superseded_at: u64::MAX,
+        };
+        over.superseded_share_sets.push(one_more);
+        over.superseded_share_sets
+            .sort_by_key(|set| set.superseded_at);
+        let plain = plain_without_the_cap(&over);
+        assert_eq!(
+            RootContent::from_plaintext(&plain, Features::EMPTY).map(|_| ()),
+            Err(FormatError::Limit)
+        );
+        // Pruning keeps the newest and drops the oldest, so a long-lived vault can go on.
+        let mut pruned = with_counts(0, MAX_SUPERSEDED_SHARE_SETS);
+        pruned.push_superseded(one_more);
+        assert_eq!(
+            pruned.superseded_share_sets.len(),
+            MAX_SUPERSEDED_SHARE_SETS
+        );
+        assert_eq!(pruned.superseded_share_sets.last(), Some(&one_more));
+        assert_eq!(
+            pruned
+                .superseded_share_sets
+                .first()
+                .map(|s| s.superseded_at),
+            Some(2)
+        );
+        assert!(round_trip(&pruned).is_ok());
     }
 }

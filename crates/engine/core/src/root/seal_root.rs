@@ -110,6 +110,9 @@ pub fn seal_root(
             Some(*previous.root_hash()),
         ),
     };
+    if let Predecessor::After(previous) = previous {
+        previous.check_keyring_gen(draft.content.keyring_gen)?;
+    }
     let epoch = inputs.active_epoch;
     let vault_id = config.vault_id;
     let key = root_seal_key(epoch.kek(), &vault_id, root_seq)?;

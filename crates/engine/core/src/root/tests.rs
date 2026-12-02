@@ -8,7 +8,7 @@ use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::{HashLabel, SigLabel};
 use crypthix_types::cbor::{Document, Limits};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, RootSeq};
+use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, KeyringGen, RootSeq};
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::{Features, FileType};
 
@@ -1705,4 +1705,63 @@ fn a_root_built_by_hand_has_the_bytes_this_code_writes_and_verifies() {
         code(&fx.open(&pinned, &NOTHING)),
         fail(FormatError::Decrypt)
     );
+}
+
+#[test]
+fn a_keyring_generation_never_goes_down_from_one_root_to_the_next() {
+    // content() has keyring_gen 3. A writer refuses a lower one (a rolled-back root's keyring)
+    // and a reader that holds the last accepted root refuses it too; equal and higher are fine.
+    let fx = Fixture::new();
+    let first = fx.seal(None);
+    let opened = fx
+        .open(first.bytes(), &LastAccepted::Nothing)
+        .expect("opens");
+    let previous = opened.accepted();
+    assert_eq!(previous.keyring_gen(), Some(opened.keyring_gen()));
+    let with_gen = |value: u32| {
+        let mut draft = Fixture::draft();
+        draft.content.keyring_gen = KeyringGen::try_new(value).expect("non-zero");
+        draft
+    };
+    for allowed in [3, 4, u32::MAX] {
+        assert!(
+            fx.try_seal(Some(&previous), &with_gen(allowed)).is_ok(),
+            "generation {allowed}"
+        );
+    }
+    for lower in [2, 1] {
+        assert!(
+            matches!(
+                fx.try_seal(Some(&previous), &with_gen(lower)),
+                Err(WriteError::Format(FormatError::Rollback))
+            ),
+            "generation {lower}"
+        );
+    }
+    // A reader that holds the last root checks the opened root against it.
+    let higher = fx.seal(Some(&previous));
+    let next = fx
+        .open(higher.bytes(), &LastAccepted::Root(previous))
+        .expect("opens");
+    assert_eq!(next.check_keyring_gen(&previous), Ok(()));
+    let newer = next.accepted();
+    let lower_state = previous.with_keyring_gen(KeyringGen::try_new(9).expect("non-zero"));
+    assert_eq!(
+        next.check_keyring_gen(&lower_state),
+        Err(FormatError::Rollback)
+    );
+    assert_eq!(
+        lower_state.check_keyring_gen(newer.keyring_gen().expect("known")),
+        Err(FormatError::Rollback)
+    );
+    // A device state of FS-81 holds no generation, so nothing is compared against it.
+    let state = AcceptedRoot::from_state(
+        previous.root_seq(),
+        *previous.root_hash(),
+        0,
+        DeviceSetSeq::try_new(6).expect("non-zero"),
+        Features::EMPTY,
+    );
+    assert_eq!(state.keyring_gen(), None);
+    assert_eq!(next.check_keyring_gen(&state), Ok(()));
 }

@@ -3,7 +3,7 @@
 
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceSetSeq, RootSeq};
+use crypthix_types::id::{DeviceSetSeq, KeyringGen, RootSeq};
 use crypthix_types::registry::Features;
 
 use crate::root::VerifiedRoot;
@@ -17,6 +17,7 @@ pub struct AcceptedRoot {
     min_format_version: u16,
     device_set_seq: DeviceSetSeq,
     features_seen: Features,
+    keyring_gen: Option<KeyringGen>,
 }
 
 impl AcceptedRoot {
@@ -35,6 +36,37 @@ impl AcceptedRoot {
             min_format_version,
             device_set_seq,
             features_seen,
+            keyring_gen: None,
+        }
+    }
+
+    /// The same state with the keyring generation of the accepted root. A device state of
+    /// FS-81 holds none, so [`from_state`](Self::from_state) leaves it unknown and nothing is
+    /// compared against it; a root a caller has opened gives it ([`OpenedRoot::accepted`]).
+    #[must_use]
+    pub const fn with_keyring_gen(mut self, keyring_gen: KeyringGen) -> Self {
+        self.keyring_gen = Some(keyring_gen);
+        self
+    }
+
+    /// The keyring generation of the accepted root, if known.
+    #[must_use]
+    pub const fn keyring_gen(&self) -> Option<KeyringGen> {
+        self.keyring_gen
+    }
+
+    /// A root names a keyring generation that is not below the accepted root's: a lower one is
+    /// the keyring of a rolled-back root and is refused (`Rollback`, format spec FS-80). The
+    /// generation is in the sealed part, so a reader checks it after step 6 and a writer before
+    /// it seals; with no generation known, nothing is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Rollback`] for a lower generation.
+    pub fn check_keyring_gen(&self, next: KeyringGen) -> Result<(), FormatError> {
+        match self.keyring_gen {
+            Some(accepted) if next < accepted => Err(FormatError::Rollback),
+            _ => Ok(()),
         }
     }
 

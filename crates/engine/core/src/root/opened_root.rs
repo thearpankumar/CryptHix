@@ -36,6 +36,17 @@ impl OpenedRoot {
             fields.device_set_seq,
             fields.features,
         )
+        .with_keyring_gen(self.content.keyring_gen)
+    }
+
+    /// The keyring generation of this root is not below the last accepted root's (a reader's
+    /// check of the sealed part, after [`VerifiedRoot::open`]).
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Rollback`] for a lower generation.
+    pub fn check_keyring_gen(&self, last: &AcceptedRoot) -> Result<(), FormatError> {
+        last.check_keyring_gen(self.content.keyring_gen)
     }
 
     /// The sequence number.
