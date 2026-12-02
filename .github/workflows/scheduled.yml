@@ -73,6 +73,7 @@ jobs:
           - recovery_decode
           - trust_open
           - device_state
+          - job_open
           - vault_read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

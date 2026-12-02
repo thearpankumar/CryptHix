@@ -72,6 +72,9 @@ pub enum SeedTarget {
     /// The `device_state` target's input: a mode byte, then a whole state file (mode 0) or the
     /// CBOR map of a state, which the target signs itself (mode 1).
     DeviceState,
+    /// The `job_open` target's input: a mode byte, then a whole job file (mode 0) or the canonical
+    /// map of a job's keys -1 to -7, which the target gives a MAC (mode 1).
+    QueueJob,
     /// The `recovery_decode` target's input: the 16-byte vault ID and the recovery text.
     RecoveryText,
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
@@ -111,6 +114,7 @@ impl SeedTarget {
             SeedTarget::KeyFile => &["key_file_open"],
             SeedTarget::SlotParse => &["slot_parse"],
             SeedTarget::DeviceState => &["device_state"],
+            SeedTarget::QueueJob => &["job_open"],
             SeedTarget::RecoveryText => &["recovery_decode"],
             SeedTarget::TrustFile => &["trust_open"],
         }
@@ -508,7 +512,7 @@ fn key_file_seeds() -> Vec<Seed> {
         Option<u8>,
         &'static [&'static str],
     );
-    const LAYOUTS: [Layout; 9] = [
+    const LAYOUTS: [Layout; 10] = [
         (
             "TV-06",
             "KeyringFile",
@@ -545,6 +549,7 @@ fn key_file_seeds() -> Vec<Seed> {
             Some(0),
             &["file"],
         ),
+        ("TV-18", "JobOpen", SeedTarget::QueueJob, Some(0), &["file"]),
         (
             "TV-14",
             "ConfigOpen",
@@ -603,6 +608,13 @@ fn key_file_seeds() -> Vec<Seed> {
                 }
             }
         }
+    }
+    for (name, map) in crate::tv18::covered_maps() {
+        out.push(Seed {
+            target: SeedTarget::QueueJob,
+            name: format!("tv-18-covered-map-{name}"),
+            bytes: [&[1u8][..], &map].concat(),
+        });
     }
     for (name, map) in crate::tv15::state_maps() {
         out.push(Seed {

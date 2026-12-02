@@ -234,3 +234,10 @@ path = "fuzz_targets/device_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "job_open"
+path = "fuzz_targets/job_open.rs"
+test = false
+doc = false
+bench = false

@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 30] = [
+const MIN_SEEDS: [(&str, usize); 31] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -76,6 +76,8 @@ const MIN_SEEDS: [(&str, usize); 30] = [
     ("trust_open", 60),
     // TV-15: the state files and the maps the target signs itself.
     ("device_state", 28),
+    // TV-18: every job file of the set, and seven covered maps the target gives a MAC itself.
+    ("job_open", 84),
 ];
 
 #[test]
@@ -411,6 +413,50 @@ fn manifest_open_on_inputs_that_open() {
     };
     let body = manifest.encode().expect("encodes");
     base_and_flips("manifest", &body, 0..body.len() * 8, manifest_open_accepts);
+}
+
+#[test]
+fn job_open_on_inputs_that_open() {
+    use crypthix_fuzz_harness::job_open_accepts;
+
+    let seeds = seeds();
+    let accepted = |name: &str| {
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        job_open_accepts(&seed.bytes)
+    };
+    // The jobs that open, as whole files and as covered maps the target gives a MAC.
+    for name in [
+        "tv-18-JobOpen-0001",
+        "tv-18-JobOpen-0002",
+        "tv-18-JobOpen-0009",
+        "tv-18-JobOpen-0012",
+        "tv-18-covered-map-good",
+        "tv-18-covered-map-deep-payload",
+    ] {
+        assert!(accepted(name), "{name} should open");
+    }
+    // And the ones that must not.
+    for name in [
+        "tv-18-JobOpen-0013",
+        "tv-18-JobOpen-0020",
+        "tv-18-covered-map-kind-9",
+        "tv-18-covered-map-payload-array",
+        "tv-18-covered-map-seq-zero",
+        "tv-18-covered-map-window-empty",
+        "tv-18-covered-map-no-audience",
+    ] {
+        assert!(!accepted(name), "{name} should not open");
+    }
+    // One third of the files of the set open (the valid and tolerated ones).
+    let opens = seeds
+        .iter()
+        .filter(|seed| seed.name.starts_with("tv-18-JobOpen-"))
+        .filter(|seed| job_open_accepts(&seed.bytes))
+        .count();
+    assert!(opens >= 15, "only {opens} job files open");
 }
 
 #[test]
