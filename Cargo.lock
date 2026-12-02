@@ -486,6 +486,13 @@ version = "0.0.0"
 [[package]]
 name = "crypthix-store"
 version = "0.0.0"
+dependencies = [
+ "crypthix-core",
+ "crypthix-crypto",
+ "crypthix-testkit",
+ "crypthix-types",
+ "rustix",
+]
 
 [[package]]
 name = "crypthix-sync"

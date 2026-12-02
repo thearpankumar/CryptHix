@@ -1,0 +1,272 @@
+//! The local backend: the `store/` folder of a vault (format spec sections 17 and 18).
+
+use std::io;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crypthix_types::backend::{Backend, BackendError, ByteRange, Capabilities, DeleteOutcome};
+use crypthix_types::backend::{ListEntry, ObjectMeta, PutMode, PutOutcome, ReadMode};
+use crypthix_types::store_key::{StoreKey, StorePrefix};
+
+use crate::fs::{Fs, FsEntry, NotRegular};
+
+/// Where temporary files are written, beside `store/` on the same file system so a link
+/// between them is possible, and out of the way of anything a backend lists.
+pub(crate) const TMP_DIR: &str = "device/tmp";
+
+/// The `store/` folder of one vault behind the [`Backend`] trait.
+///
+/// Every file a root commits to is written under a new name and never replaced (FS-87): a
+/// temporary file is written and fsynced, linked to its name without replacing anything (the
+/// compare-and-swap for roots), and the directory is fsynced. The share slots alone are
+/// replaced, by a rename.
+#[derive(Debug)]
+pub struct LocalBackend<F: Fs> {
+    fs: F,
+}
+
+impl<F: Fs> LocalBackend<F> {
+    /// A backend over `fs`, rooted at the vault folder.
+    pub fn new(fs: F) -> Self {
+        Self { fs }
+    }
+
+    /// The file operations underneath.
+    pub fn fs(&self) -> &F {
+        &self.fs
+    }
+}
+
+fn store_path(key: &StoreKey) -> PathBuf {
+    Path::new("store").join(key.to_string())
+}
+
+fn prefix_dir(prefix: StorePrefix) -> PathBuf {
+    Path::new("store").join(prefix.to_string())
+}
+
+fn temp_path() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // The name only has to be unique; it is not secret and no key or nonce comes from it.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    Path::new(TMP_DIR).join(format!(
+        "{:x}-{nanos:x}-{:x}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn map_error(error: io::Error) -> BackendError {
+    if error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<NotRegular>)
+    {
+        BackendError::NotRegularFile
+    } else {
+        BackendError::from(error)
+    }
+}
+
+/// `EPERM` from a link is what a file system without hard links answers (link(2)).
+fn link_error(error: io::Error) -> BackendError {
+    if error.raw_os_error() == Some(1) {
+        BackendError::Unsupported
+    } else {
+        map_error(error)
+    }
+}
+
+impl<F: Fs> LocalBackend<F> {
+    fn parent(path: &Path) -> &Path {
+        path.parent().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn put_new(&self, key: &StoreKey, bytes: &[u8]) -> Result<PutOutcome, BackendError> {
+        let dest = store_path(key);
+        let tmp = temp_path();
+        self.fs.create_synced(&tmp, bytes).map_err(|error| {
+            let _ = self.fs.remove(&tmp);
+            map_error(error)
+        })?;
+        let linked = self.link_into_place(key, &tmp, &dest);
+        // The temporary name has done its job whatever happened; a crash before this leaves a
+        // stray file that the next writer's cleanup removes.
+        let _ = self.fs.remove(&tmp);
+        linked
+    }
+
+    fn link_into_place(
+        &self,
+        key: &StoreKey,
+        tmp: &Path,
+        dest: &Path,
+    ) -> Result<PutOutcome, BackendError> {
+        let mut result = self.fs.link_new(tmp, dest);
+        if matches!(&result, Err(error) if error.kind() == io::ErrorKind::NotFound)
+            && matches!(key, StoreKey::Shard(_))
+        {
+            // The fan-out folder is new. Creating it is a name in `shards/`, so that folder is
+            // fsynced too (FS-87).
+            let fanout = Self::parent(dest);
+            if self.fs.mkdir(fanout).map_err(map_error)? {
+                self.fs.sync_dir(Self::parent(fanout)).map_err(map_error)?;
+            }
+            result = self.fs.link_new(tmp, dest);
+        }
+        match result {
+            Ok(()) => {
+                self.fs.sync_dir(Self::parent(dest)).map_err(map_error)?;
+                Ok(PutOutcome::Created)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Ok(PutOutcome::AlreadyExists)
+            }
+            Err(error) => Err(link_error(error)),
+        }
+    }
+
+    fn put_replace(&self, key: &StoreKey, bytes: &[u8]) -> Result<PutOutcome, BackendError> {
+        let dest = store_path(key);
+        let tmp = temp_path();
+        let done = self
+            .fs
+            .create_synced(&tmp, bytes)
+            .and_then(|()| self.fs.rename(&tmp, &dest))
+            .map_err(map_error);
+        if done.is_err() {
+            let _ = self.fs.remove(&tmp);
+            return done.map(|()| PutOutcome::Created);
+        }
+        self.fs.sync_dir(Self::parent(&dest)).map_err(map_error)?;
+        Ok(PutOutcome::Created)
+    }
+
+    fn list_files(
+        &self,
+        dir: &Path,
+        name_prefix: &str,
+        visit: &mut dyn FnMut(ListEntry) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, BackendError> {
+        let mut flow = ControlFlow::Continue(());
+        self.fs
+            .list_dir(dir, &mut |entry: FsEntry| {
+                if entry.directory {
+                    return true;
+                }
+                let Some(name) = entry.name.to_str() else {
+                    return true;
+                };
+                let item = match StoreKey::parse(&format!("{name_prefix}{name}")) {
+                    Ok(None) => return true,
+                    Err(_) => ListEntry::NonCanonical,
+                    Ok(Some(key)) => match entry.len {
+                        Some(len) => ListEntry::File {
+                            key,
+                            meta: ObjectMeta::new(len),
+                        },
+                        // A symlink or another odd entry under a real name.
+                        None => ListEntry::NonCanonical,
+                    },
+                };
+                flow = visit(item);
+                flow.is_continue()
+            })
+            .map_err(map_error)?;
+        Ok(flow)
+    }
+}
+
+impl<F: Fs> Backend for LocalBackend<F> {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::ATOMIC_CREATE
+            .union(Capabilities::UNCACHED_READ)
+            .union(Capabilities::RANGED_GET)
+    }
+
+    fn get(
+        &self,
+        key: &StoreKey,
+        range: ByteRange,
+        read: ReadMode,
+    ) -> Result<Vec<u8>, BackendError> {
+        let uncached = read == ReadMode::Uncached;
+        let bytes = self
+            .fs
+            .read_at(&store_path(key), range.start(), range.len(), uncached)
+            .map_err(map_error)?;
+        range.check_response(&bytes)?;
+        Ok(bytes)
+    }
+
+    fn stat(&self, key: &StoreKey) -> Result<Option<ObjectMeta>, BackendError> {
+        match self.fs.stat(&store_path(key)).map_err(map_error)? {
+            None => Ok(None),
+            Some(meta) if meta.regular => Ok(Some(ObjectMeta::new(meta.len))),
+            Some(_) => Err(BackendError::NotRegularFile),
+        }
+    }
+
+    fn put(&self, key: &StoreKey, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, BackendError> {
+        let too_big = u64::try_from(bytes.len()).map_or(true, |len| len > key.max_file_len());
+        if too_big {
+            return Err(BackendError::Io(io::ErrorKind::InvalidInput));
+        }
+        match mode {
+            PutMode::IfAbsent => self.put_new(key, bytes),
+            PutMode::Replace => self.put_replace(key, bytes),
+            _ => Err(BackendError::Unsupported),
+        }
+    }
+
+    fn list(
+        &self,
+        prefix: StorePrefix,
+        visit: &mut dyn FnMut(ListEntry) -> ControlFlow<()>,
+    ) -> Result<(), BackendError> {
+        match prefix {
+            StorePrefix::Shards => {
+                let mut fanouts: Vec<String> = Vec::new();
+                self.fs
+                    .list_dir(&prefix_dir(prefix), &mut |entry| {
+                        match (entry.directory, entry.name.to_str()) {
+                            (true, Some(name)) if is_fanout_name(name) => {
+                                fanouts.push(name.to_owned());
+                            }
+                            _ => {}
+                        }
+                        true
+                    })
+                    .map_err(map_error)?;
+                for fanout in fanouts {
+                    let dir = prefix_dir(prefix).join(&fanout);
+                    let flow = self.list_files(&dir, &format!("shards/{fanout}/"), visit)?;
+                    if flow.is_break() {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            other => self
+                .list_files(&prefix_dir(other), &other.to_string(), visit)
+                .map(|_| ()),
+        }
+    }
+
+    fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
+        let path = store_path(key);
+        if !self.fs.remove(&path).map_err(map_error)? {
+            return Ok(DeleteOutcome::NotFound);
+        }
+        self.fs.sync_dir(Self::parent(&path)).map_err(map_error)?;
+        Ok(DeleteOutcome::Deleted)
+    }
+}
+
+/// A folder name of two hex digits of either case: an uppercase one is listed so its files are
+/// reported as non-canonical.
+fn is_fanout_name(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}

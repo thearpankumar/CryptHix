@@ -1,0 +1,186 @@
+//! The local backend on the real file system: the Backend contract, file modes, names (FS-87,
+//! FS-92).
+
+mod common;
+
+use std::ops::ControlFlow;
+use std::os::unix::fs::PermissionsExt;
+
+use common::{root, scratch, shard};
+use crypthix_store::{LocalBackend, RealFs};
+use crypthix_types::backend::{Backend, BackendError, ByteRange, DeleteOutcome, ListEntry};
+use crypthix_types::backend::{PutMode, PutOutcome, ReadMode};
+use crypthix_types::store_key::StorePrefix;
+
+fn backend(name: &str) -> (LocalBackend<RealFs>, std::path::PathBuf) {
+    let dir = scratch(name);
+    for sub in [
+        "store/configs",
+        "store/roots",
+        "store/keys",
+        "store/devices",
+        "store/shards",
+        "device/tmp",
+    ] {
+        std::fs::create_dir_all(dir.join(sub)).expect("layout");
+    }
+    (LocalBackend::new(RealFs::new(dir.clone())), dir)
+}
+
+fn all() -> ByteRange {
+    ByteRange::prefix(1 << 20)
+}
+
+#[test]
+fn a_put_is_read_back_and_never_replaced() {
+    let (b, _) = backend("put-get");
+    let key = shard(0xab, 7);
+    assert_eq!(
+        b.put(&key, b"hello", PutMode::IfAbsent),
+        Ok(PutOutcome::Created)
+    );
+    assert_eq!(
+        b.get(&key, all(), ReadMode::Cached).as_deref(),
+        Ok(&b"hello"[..])
+    );
+    assert_eq!(
+        b.get(&key, all(), ReadMode::Uncached).as_deref(),
+        Ok(&b"hello"[..])
+    );
+    assert_eq!(
+        b.put(&key, b"other", PutMode::IfAbsent),
+        Ok(PutOutcome::AlreadyExists)
+    );
+    assert_eq!(
+        b.get(&key, all(), ReadMode::Cached).as_deref(),
+        Ok(&b"hello"[..])
+    );
+    assert_eq!(b.stat(&key).map(|m| m.map(|m| m.len())), Ok(Some(5)));
+}
+
+#[test]
+fn ranges_are_bounded_and_missing_is_not_found() {
+    let (b, _) = backend("range");
+    let key = root(3);
+    let _ = b.put(&key, b"0123456789", PutMode::IfAbsent).expect("put");
+    let range = ByteRange::new(2, 4).expect("range");
+    assert_eq!(
+        b.get(&key, range, ReadMode::Cached).as_deref(),
+        Ok(&b"2345"[..])
+    );
+    let past = ByteRange::new(8, 100).expect("range");
+    assert_eq!(
+        b.get(&key, past, ReadMode::Cached).as_deref(),
+        Ok(&b"89"[..])
+    );
+    assert_eq!(
+        b.get(&root(4), all(), ReadMode::Cached),
+        Err(BackendError::NotFound)
+    );
+    assert_eq!(b.stat(&root(4)), Ok(None));
+}
+
+#[test]
+fn replace_swaps_the_whole_file() {
+    let (b, _) = backend("replace");
+    let key = root(9);
+    let _ = b.put(&key, b"one", PutMode::Replace).expect("creates");
+    let _ = b.put(&key, b"two!", PutMode::Replace).expect("replaces");
+    assert_eq!(
+        b.get(&key, all(), ReadMode::Cached).as_deref(),
+        Ok(&b"two!"[..])
+    );
+}
+
+#[test]
+fn files_and_folders_are_private_and_in_the_layout_of_the_spec() {
+    let (b, dir) = backend("modes");
+    let key = shard(0xcd, 1);
+    let _ = b.put(&key, b"x", PutMode::IfAbsent).expect("put");
+    let name = key.to_string();
+    let file = dir.join("store").join(&name);
+    let mode =
+        |p: &std::path::Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600, "files are 0600");
+    assert_eq!(
+        mode(file.parent().expect("parent")),
+        0o700,
+        "fan-out folders are 0700"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.join("device/tmp"))
+            .expect("tmp")
+            .count(),
+        0,
+        "no temporary file is left behind"
+    );
+}
+
+#[test]
+fn a_symlink_in_the_store_is_not_followed() {
+    let (b, dir) = backend("symlink");
+    let target = dir.join("elsewhere");
+    std::fs::write(&target, b"secret").expect("target");
+    let key = root(5);
+    std::os::unix::fs::symlink(&target, dir.join("store").join(key.to_string())).expect("link");
+    assert_eq!(
+        b.get(&key, all(), ReadMode::Cached),
+        Err(BackendError::NotRegularFile)
+    );
+}
+
+#[test]
+fn listing_reports_canonical_names_flags_the_others_and_skips_strangers() {
+    let (b, dir) = backend("list");
+    let _ = b.put(&root(1), b"a", PutMode::IfAbsent).expect("put");
+    let _ = b.put(&root(2), b"bb", PutMode::IfAbsent).expect("put");
+    let _ = b
+        .put(&shard(0x11, 2), b"c", PutMode::IfAbsent)
+        .expect("put");
+    std::fs::write(dir.join("store/roots/notes.txt"), b"x").expect("stranger");
+    std::fs::write(dir.join("store/roots/1.chx"), b"x").expect("short root name");
+    let mut files = 0;
+    let mut odd = 0;
+    b.list(StorePrefix::Roots, &mut |entry| {
+        match entry {
+            ListEntry::File { .. } => files += 1,
+            ListEntry::NonCanonical => odd += 1,
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    })
+    .expect("lists");
+    assert_eq!((files, odd), (2, 1));
+    let mut shards = 0;
+    b.list(StorePrefix::Shards, &mut |entry| {
+        shards += usize::from(matches!(entry, ListEntry::File { .. }));
+        ControlFlow::Continue(())
+    })
+    .expect("lists");
+    assert_eq!(shards, 1);
+    let mut seen = 0;
+    b.list(StorePrefix::Roots, &mut |_| {
+        seen += 1;
+        ControlFlow::Break(())
+    })
+    .expect("lists");
+    assert_eq!(seen, 1, "a break stops the listing");
+}
+
+#[test]
+fn delete_removes_the_name_and_says_when_there_was_none() {
+    let (b, _) = backend("delete");
+    let key = shard(0x22, 3);
+    let _ = b.put(&key, b"x", PutMode::IfAbsent).expect("put");
+    assert_eq!(b.delete(&key), Ok(DeleteOutcome::Deleted));
+    assert_eq!(b.stat(&key), Ok(None));
+    assert_eq!(b.delete(&key), Ok(DeleteOutcome::NotFound));
+}
+
+#[test]
+fn the_backend_declares_what_it_does() {
+    let (b, _) = backend("caps");
+    let caps = b.capabilities();
+    assert!(caps.contains(crypthix_types::backend::Capabilities::ATOMIC_CREATE));
+    assert!(caps.contains(crypthix_types::backend::Capabilities::UNCACHED_READ));
+}
