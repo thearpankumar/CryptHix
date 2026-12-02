@@ -20,8 +20,8 @@ fn seed() -> [u8; 32] {
 }
 
 /// The ASCII-free passphrase in its composed form (NFC) and the same text decomposed (NFD).
-const NFC: &str = "caf\u{e9} au lait 123";
-const NFD: &str = "cafe\u{301} au lait 123";
+const NFC: &str = "r\u{e9}sum\u{e9} phrase 123";
+const NFD: &str = "re\u{301}sume\u{301} phrase 123";
 
 /// A slot's clear fields, each open to a change.
 #[derive(Clone)]
@@ -426,7 +426,7 @@ fn open_tests(seed: &[u8; 32]) -> Vec<TestCase> {
             &["SlotOpen"],
             "Decrypt",
             &vault,
-            "caf\u{e9} au lait 124",
+            "r\u{e9}sum\u{e9} phrase 124",
             &slot,
         ),
         case(
