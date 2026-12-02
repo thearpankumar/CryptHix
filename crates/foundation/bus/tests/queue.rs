@@ -637,3 +637,21 @@ fn forged_files_that_only_look_like_state_move_nothing() {
     assert_eq!(received.refused.len(), 1);
     assert_eq!(received.refused[0].error, FormatError::Signature);
 }
+
+#[test]
+fn a_sequence_number_never_wraps() {
+    let (disk, shared) = fs();
+    let clock = TestClock::at(1_000);
+    let before_last = u64::MAX - 2;
+    disk.plant(
+        &name_of(1, before_last, "done"),
+        &job_file(1, before_last, (900, 5_000), &key()),
+    );
+    let (queue, _) = open(shared, &clock);
+    assert_eq!(publish_one(&queue, 1, 1).seq, seq(u64::MAX - 1));
+    assert!(matches!(
+        queue.publish(&[request(1, 2)]),
+        Err(BusError::Format(FormatError::Limit))
+    ));
+    assert_eq!(publish_one(&queue, 2, 3).seq, seq(1), "other senders go on");
+}
