@@ -336,6 +336,28 @@ fn naive(oracle: &Oracle, key: &[u8]) -> Option<IndexEntry> {
     made(folder)
 }
 
+/// The old `forward`, which looks at every step: where the base entry at `key` ends up.
+fn naive_forward(oracle: &Oracle, key: &[u8]) -> Option<Vec<u8>> {
+    let at_or_below = |prefix: &[u8], key: &[u8]| {
+        key == prefix
+            || (key.len() > prefix.len() && key.starts_with(prefix) && key[prefix.len()] == b'/')
+    };
+    let mut at = key.to_vec();
+    for step in &oracle.steps {
+        match step {
+            Step::Remove(gone) if *gone == at => return None,
+            Step::RemoveTree(gone) if at_or_below(gone, &at) => return None,
+            Step::Rename(from, to) if at_or_below(from, &at) => {
+                let mut moved = to.clone();
+                moved.extend_from_slice(&at[from.len()..]);
+                at = moved;
+            }
+            _ => {}
+        }
+    }
+    Some(at)
+}
+
 fn path_of(bytes: &[u8]) -> crate::index::IndexPath {
     crate::index::IndexPath::try_new(bytes).expect("a path")
 }
@@ -372,6 +394,190 @@ fn the_indexed_evaluation_equals_the_walk_over_every_step() {
         for name in NAMES.iter().chain(&["a/b/c/d", "b/c/d", "a/z", "z"]) {
             let got = oracle.expected(None, name.as_bytes()).expect("evaluates");
             assert_eq!(got, naive(&oracle, name.as_bytes()), "key {name}");
+            assert_eq!(
+                oracle.forward(name.as_bytes()),
+                naive_forward(&oracle, name.as_bytes()),
+                "forward of {name}"
+            );
         }
     }
+}
+
+/// Many removals of single paths beside a few of folders: what a key costs does not follow the
+/// number of removals either (a removed key, and where a base key ends up, each look at the
+/// removals of that path and at the few removals of folders and moves).
+#[test]
+fn the_cost_of_a_key_does_not_follow_the_removals_of_single_paths() {
+    use crate::write::folder_oracle::VISITS;
+
+    for removals in [1_000usize, 4_000] {
+        let mut oracle = Oracle::default();
+        for n in 0..removals {
+            oracle.record(Step::Remove(format!("d/{n:06}").into_bytes()));
+        }
+        oracle.record(Step::RemoveTree(b"x".to_vec()));
+        oracle.record(Step::Rename(b"y".to_vec(), b"z".to_vec()));
+        VISITS.with(|visits| visits.set(0));
+        for n in 0..removals {
+            let key = format!("d/{n:06}");
+            assert!(
+                oracle
+                    .expected(None, key.as_bytes())
+                    .expect("evaluates")
+                    .is_none()
+            );
+            assert_eq!(oracle.forward(key.as_bytes()), None);
+        }
+        let visits = VISITS.with(std::cell::Cell::get);
+        assert!(
+            visits <= removals * 8,
+            "{visits} steps looked at for {removals} removals: the cost follows the removals"
+        );
+    }
+}
+
+/// What a key costs follows the changes that can decide it: with many puts and one removal of a
+/// folder, the evaluation of every put's path looks at a few steps for each, never at every put
+/// (a walk over all steps for each key is the square of the commit's changes).
+#[test]
+fn the_cost_of_a_key_follows_the_folder_changes_and_not_the_puts() {
+    use crate::write::folder_oracle::VISITS;
+
+    for puts in [1_000usize, 4_000] {
+        let mut oracle = Oracle::default();
+        for n in 0..puts {
+            oracle.record(Step::Put(IndexEntry::symlink(
+                path_of(format!("d/{n:06}").as_bytes()),
+                target(),
+            )));
+        }
+        oracle.record(Step::RemoveTree(b"x".to_vec()));
+        oracle.record(Step::Rename(b"y".to_vec(), b"z".to_vec()));
+        VISITS.with(|visits| visits.set(0));
+        for n in 0..puts {
+            let key = format!("d/{n:06}");
+            let entry = oracle.expected(None, key.as_bytes()).expect("evaluates");
+            assert!(entry.is_some());
+        }
+        let visits = VISITS.with(std::cell::Cell::get);
+        assert!(
+            visits <= puts * 8,
+            "{visits} steps looked at for {puts} keys: the cost follows the puts"
+        );
+    }
+}
+
+/// The time of the evaluation at the most changes a commit may be given (131,072 puts and a
+/// removal of a folder): every put's path evaluated once, as the stream check does, and the
+/// memory of the steps. Run with `--ignored --nocapture` in a release build.
+#[test]
+#[ignore = "a measurement: prints the time and the memory of the evaluation at 131,072 changes"]
+#[expect(clippy::print_stdout, reason = "a measurement that prints its figure")]
+fn measure_the_evaluation_at_the_most_changes() {
+    const PUTS: usize = 131_072;
+    let mut oracle = Oracle::default();
+    for n in 0..PUTS {
+        oracle.record(Step::Put(IndexEntry::symlink(
+            path_of(format!("d/{n:06}").as_bytes()),
+            target(),
+        )));
+    }
+    oracle.record(Step::RemoveTree(b"x".to_vec()));
+    oracle.record(Step::Rename(b"d/000001".to_vec(), b"z".to_vec()));
+    let start = std::time::Instant::now();
+    for n in 0..PUTS {
+        let key = format!("d/{n:06}");
+        assert!(
+            oracle
+                .expected(None, key.as_bytes())
+                .expect("evaluates")
+                .is_some()
+        );
+    }
+    println!(
+        "{PUTS} puts and 2 folder changes: {} keys evaluated in {:?}",
+        PUTS,
+        start.elapsed()
+    );
+}
+
+/// The cursor answers exactly what a lookup in the tree answers, for every key present and for
+/// keys between, before, after and far past the entries, in any order, and in key order it reads
+/// the tree once for a batch of keys and not once for each key.
+#[test]
+fn the_cursor_answers_as_the_tree_does_and_reads_once_for_a_batch() {
+    use crypthix_testkit::{Fault, FaultBackend};
+    use crypthix_types::backend::ReadMode;
+
+    use crate::read::{TreeRoots, VaultReader};
+    use crate::write::folder_oracle::Cursor;
+
+    let vault = TestVault::new();
+    let memory = MemoryBackend::new();
+    let names: Vec<String> = (0..300).map(|n| format!("d/s{n:04}")).collect();
+    let changes: Vec<Change<'static>> = names
+        .iter()
+        .map(|name| put_owned(name, ObjectClass::Ordinary, vec![1; 20]))
+        .collect();
+    let root = vault.open_root(
+        &committed(
+            vault
+                .commit_to(&memory, Base::Empty, changes)
+                .expect("commits"),
+        ),
+        &LastAccepted::Nothing,
+    );
+    let backend = FaultBackend::new(memory, Fault::None);
+    let reader = VaultReader::open(
+        &backend,
+        &vault.ring,
+        TreeRoots::from(&root),
+        ReadMode::Uncached,
+        None,
+    )
+    .expect("opens");
+    // Keys that are there, and keys that are not: before everything, between two entries, past
+    // the last, and below an entry.
+    let mut keys: Vec<Vec<u8>> = vec![b"a".to_vec(), b"d".to_vec(), b"zzz".to_vec()];
+    for name in &names {
+        keys.push(name.as_bytes().to_vec());
+        keys.push(format!("{name}0").into_bytes());
+        keys.push(format!("{name}/x").into_bytes());
+    }
+    keys.sort();
+    let cursor = Cursor::default();
+    for key in &keys {
+        assert_eq!(
+            cursor.entry(&reader, key).expect("reads"),
+            reader.entry(key).expect("reads"),
+            "key {}",
+            String::from_utf8_lossy(key)
+        );
+    }
+    // Any order gives the same answers.
+    let cursor = Cursor::default();
+    for key in keys.iter().rev().step_by(7).chain(keys.iter().step_by(11)) {
+        assert_eq!(
+            cursor.entry(&reader, key).expect("reads"),
+            reader.entry(key).expect("reads")
+        );
+    }
+    // In key order, against one lookup for each key.
+    let (sequential, single) = {
+        let start = backend.reads();
+        let cursor = Cursor::default();
+        for name in &names {
+            cursor.entry(&reader, name.as_bytes()).expect("reads");
+        }
+        let sequential = backend.reads() - start;
+        let start = backend.reads();
+        for name in &names {
+            reader.entry(name.as_bytes()).expect("reads");
+        }
+        (sequential, backend.reads() - start)
+    };
+    assert!(
+        sequential * 8 <= single,
+        "{sequential} reads in key order against {single} for single lookups"
+    );
 }

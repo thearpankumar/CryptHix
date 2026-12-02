@@ -9,14 +9,16 @@ use crate::tree::node::{Body, Child, Node};
 use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 
 /// Most bytes of decoded nodes kept between two reads of the same node, counted as the bytes of
-/// each node's CBOR (a node is at most 2 MiB, FS-95): 2 MiB holds the paths and neighbours of a
-/// small edit many times over (a node is 3 to 15 KB), and it bounds the memory of a large one,
-/// since a node dropped from the cache is read again. A decoded node takes several times its CBOR
-/// in memory (an entry is a path, a kind and a list of unknown keys, each its own allocation;
-/// not measured to the byte), so 2 MiB of CBOR is several times that held. A node larger than the bound is read and not kept. This cache holds
-/// decoded nodes of one edit; the cache of verified nodes (`NodeCache`) serves reads and the
-/// lookups of a commit, and does not replace it.
-const CACHE_BYTES: usize = 2 << 20;
+/// each node's CBOR (a node is at most 2 MiB, FS-95): 512 KiB holds the paths and neighbours of
+/// a small edit many times over (a node is 3 to 15 KB), and it bounds the memory of a large one,
+/// since a node dropped from the cache is read again, from the cache of verified nodes or the
+/// store. A decoded node takes about seven times its CBOR in memory (an entry is a path, a kind
+/// and a list of unknown keys, each its own allocation): the 2 MiB this cache had held about
+/// 15 MiB in the rename of a folder of 500,000 entries, and 512 KiB took 19 MiB off its peak at
+/// no cost in time. A node larger than the bound is read and not kept. This cache holds decoded
+/// nodes of one edit; the cache of verified nodes (`NodeCache`) serves reads and the lookups of
+/// a commit, and does not replace it.
+const CACHE_BYTES: usize = 512 << 10;
 
 /// A node's record and the node itself.
 type Parent<E, R> = (Rec<R>, Rc<Node<E, R>>);

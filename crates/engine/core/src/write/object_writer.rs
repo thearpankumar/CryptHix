@@ -147,6 +147,13 @@ fn reusable(
     {
         return HashMap::new();
     }
+    // Every previous manifest of a commit comes from `identity`, which opens it with
+    // `VaultReader::open_file`, and that checks every chunk's lengths before it returns
+    // (`ObjectRead::open`, FS-93): a length out of the format's limits fails the commit there,
+    // with the length's error, so this filter never drops a chunk. It stays as the second line
+    // for a caller of this function that did not come through `identity`; the one test that can
+    // show the first line (`write/hostile_manifest_tests.rs`) is what pins that a manifest like
+    // that stops the commit, and no input reaches the filter with a length to drop.
     previous
         .chunks
         .iter()

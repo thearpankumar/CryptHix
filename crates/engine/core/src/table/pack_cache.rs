@@ -167,12 +167,17 @@ impl PackCache {
     /// Keeps `pack` under `key` if it fits the bound by itself, dropping the least recently used
     /// packs to make room, and says whether it was kept. A pack larger than the bound is never
     /// kept, and nothing is dropped for it.
-    pub fn insert(&self, key: PackCacheKey, pack: CachedPack) -> bool {
+    pub fn insert(&self, key: PackCacheKey, mut pack: CachedPack) -> bool {
         let weight = pack.weight();
         let mut inner = self.inner.borrow_mut();
         if weight > self.limit {
             return false;
         }
+        // The bound counts bytes, so the pack is kept at the size of its bytes: a backend may
+        // hand over a vector with room to spare (one filled by growing holds up to twice its
+        // bytes), and that room would be memory the bound never counts.
+        pack.file.shrink_to_fit();
+        pack.entries.shrink_to_fit();
         if let Some((_, old)) = inner.map.remove(&key) {
             inner.bytes -= old.weight();
         }
@@ -242,6 +247,28 @@ mod tests {
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.bytes(), 3 * weight);
         assert_eq!(cache.stats().evictions, 7);
+    }
+
+    /// A backend may hand over a vector with room to spare (one that grew by doubling holds up to
+    /// twice its bytes), and the bound counts bytes: a pack is kept at the size of its bytes, so
+    /// the memory the cache holds is what it counts, whichever backend filled it.
+    #[test]
+    fn a_pack_is_kept_at_the_size_of_its_bytes() {
+        let cache = PackCache::new(usize::MAX);
+        let mut roomy = pack(1000, 2);
+        roomy.file = {
+            let mut file = Vec::with_capacity(16_000);
+            file.extend_from_slice(&[7; 1000]);
+            file
+        };
+        assert!(cache.insert(key(1), roomy));
+        let capacity = cache
+            .with(&key(1), |kept| kept.file.capacity())
+            .expect("kept");
+        assert!(
+            capacity < 2_000,
+            "the pack holds room for {capacity} bytes of 1000"
+        );
     }
 
     #[test]

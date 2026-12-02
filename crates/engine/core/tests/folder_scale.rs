@@ -249,6 +249,24 @@ fn build(
     root.expect("a root")
 }
 
+/// The vault with the cache sizes of the environment, for finding what the peak is made of:
+/// `FOLDER_PACK_CACHE_MIB` for each of a commit's caches of packs, `FOLDER_NODE_CACHE_MIB` for
+/// each cache of verified nodes (0 turns it off).
+fn tuned(mut vault: TestVault) -> TestVault {
+    let mib = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.parse::<usize>().expect("a number") << 20)
+    };
+    if let Some(bytes) = mib("FOLDER_PACK_CACHE_MIB") {
+        vault.limits.pack_cache_bytes = bytes;
+    }
+    if let Some(bytes) = mib("FOLDER_NODE_CACHE_MIB") {
+        vault.limits.node_cache_bytes = bytes;
+    }
+    vault
+}
+
 fn the_change(mode: &str) -> Change<'static> {
     match mode {
         "remove" => Change::RemoveTree(path("d")),
@@ -267,7 +285,7 @@ fn one_change_of_a_folder() {
     let mode = env("FOLDER_MODE", "remove");
     let large = env("FOLDER_LARGE", "0") == "1";
     let phase = env("FOLDER_PHASE", "both");
-    let vault = TestVault::new();
+    let vault = tuned(TestVault::new());
     if let Ok(dir) = std::env::var("FOLDER_DIR") {
         let backend = DiskBackend {
             dir: PathBuf::from(dir),
