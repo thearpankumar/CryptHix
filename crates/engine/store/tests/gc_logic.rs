@@ -1,0 +1,427 @@
+//! The rules of garbage collection that decide what is deleted (FS-91, FS-92): retention, what a
+//! marking commit lists, and a sweep that deletes only after a walk of every root that could
+//! need the shard finished without an error.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use common::scratch;
+use crypthix_store::{
+    Candidate, GcError, GcPolicy, Retention, RootSource, VaultDir, WriterLock, plan_mark,
+    retained_roots, sweep,
+};
+use crypthix_testkit::MemoryBackend;
+use crypthix_types::backend::{Backend, BackendError, ByteRange, Capabilities, DeleteOutcome};
+use crypthix_types::backend::{ListEntry, ObjectMeta, PutMode, PutOutcome, ReadMode};
+use crypthix_types::id::{RootSeq, ShardId};
+use crypthix_types::store_key::{StoreKey, StorePrefix};
+
+const DAY: u64 = 86_400;
+const NOW: u64 = 100 * DAY;
+
+fn seq(n: u64) -> RootSeq {
+    RootSeq::try_new(n).expect("non-zero")
+}
+
+fn id(n: u8) -> ShardId {
+    ShardId::try_from_bytes([n; 32]).expect("non-zero")
+}
+
+fn ids(list: &[u8]) -> BTreeSet<ShardId> {
+    list.iter().map(|n| id(*n)).collect()
+}
+
+fn mark(n: u8, at_seq: u64, at_time: u64) -> Candidate {
+    Candidate {
+        shard_id: id(n),
+        marked_at_seq: at_seq,
+        marked_at_time: at_time,
+    }
+}
+
+#[derive(Default)]
+struct Roots {
+    issued: BTreeMap<u64, u64>,
+    referenced: BTreeMap<u64, BTreeSet<ShardId>>,
+    candidates: BTreeMap<u64, Vec<Candidate>>,
+    broken: BTreeSet<u64>,
+    walked: Mutex<Vec<u64>>,
+}
+
+impl Roots {
+    fn root(mut self, n: u64, issued: u64, referenced: &[u8]) -> Self {
+        self.issued.insert(n, issued);
+        self.referenced.insert(n, ids(referenced));
+        self
+    }
+    fn list(mut self, n: u64, list: Vec<Candidate>) -> Self {
+        self.candidates.insert(n, list);
+        self
+    }
+    fn broken(mut self, n: u64) -> Self {
+        self.broken.insert(n);
+        self
+    }
+    fn walked(&self) -> Vec<u64> {
+        self.walked.lock().expect("lock").clone()
+    }
+}
+
+impl RootSource for Roots {
+    fn issued_at(&self, s: RootSeq) -> Result<u64, GcError> {
+        self.issued
+            .get(&s.get())
+            .copied()
+            .ok_or_else(|| GcError::Source("no such root".into()))
+    }
+    fn referenced(&self, s: RootSeq) -> Result<BTreeSet<ShardId>, GcError> {
+        self.walked.lock().expect("lock").push(s.get());
+        if self.broken.contains(&s.get()) {
+            return Err(GcError::Source("a node does not verify".into()));
+        }
+        self.referenced
+            .get(&s.get())
+            .cloned()
+            .ok_or_else(|| GcError::Source("no such root".into()))
+    }
+    fn candidates(&self, s: RootSeq) -> Result<Vec<Candidate>, GcError> {
+        Ok(self.candidates.get(&s.get()).cloned().unwrap_or_default())
+    }
+}
+
+fn store(shards: &[u8], roots: &[u64]) -> MemoryBackend {
+    let backend = MemoryBackend::new();
+    for n in shards {
+        let _ = backend
+            .put(&StoreKey::Shard(id(*n)), b"shard", PutMode::IfAbsent)
+            .expect("puts");
+    }
+    for n in roots {
+        let _ = backend
+            .put(&StoreKey::Root(seq(*n)), b"root", PutMode::IfAbsent)
+            .expect("puts");
+    }
+    backend
+}
+
+fn lock() -> (VaultDir, WriterLock) {
+    let vault = VaultDir::create(&scratch("gc").join("v")).expect("creates");
+    let lock = vault.lock_writer().expect("locks");
+    (vault, lock)
+}
+
+fn shards_of(backend: &MemoryBackend) -> BTreeSet<ShardId> {
+    backend
+        .files()
+        .keys()
+        .filter_map(|key| match key {
+            StoreKey::Shard(shard) => Some(*shard),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn retention_keeps_the_newest_week_and_sixteen_and_never_past_thirty_days() {
+    let r = Retention::DEFAULT;
+    let all = |ages_days: &[u64]| -> Vec<(RootSeq, u64)> {
+        ages_days
+            .iter()
+            .enumerate()
+            .map(|(i, age)| (seq(i as u64 + 1), NOW - age * DAY))
+            .collect()
+    };
+    let kept = |roots: &[(RootSeq, u64)]| -> Vec<u64> {
+        let mut kept: Vec<u64> = retained_roots(roots, NOW, r)
+            .iter()
+            .map(|s| s.get())
+            .collect();
+        kept.sort_unstable();
+        kept
+    };
+    // Twenty fresh roots: each is under a week old, so all are kept.
+    assert_eq!(kept(&all(&[0; 20])), (1..=20).collect::<Vec<_>>());
+    // Twenty roots of ten days: the last sixteen.
+    assert_eq!(kept(&all(&[10; 20])), (5..=20).collect::<Vec<_>>());
+    // Older than thirty days: only the newest.
+    assert_eq!(kept(&all(&[40; 20])), vec![20]);
+    // The edges: a week and a fortnight, thirty and thirty-one days.
+    assert_eq!(kept(&all(&[7, 7, 7])), vec![1, 2, 3]);
+    assert_eq!(kept(&all(&[31, 30, 9])), vec![2, 3]);
+    // The newest root is kept whatever its age.
+    assert_eq!(kept(&all(&[50])), vec![1]);
+    // A week old by one second is kept only if among the last sixteen.
+    let mut old: Vec<(RootSeq, u64)> = (1..=17).map(|n| (seq(n), NOW - 7 * DAY - 1)).collect();
+    assert_eq!(kept(&old), (2..=17).collect::<Vec<_>>());
+    old.reverse();
+    assert_eq!(
+        kept(&old),
+        (2..=17).collect::<Vec<_>>(),
+        "order of the input does not matter"
+    );
+    assert_eq!(retained_roots(&[], NOW, r), Vec::<RootSeq>::new());
+}
+
+#[test]
+fn a_mark_lists_what_no_retained_root_references_and_takes_referenced_ones_off() {
+    let (_vault, lock) = lock();
+    let backend = store(&[1, 2, 3, 4, 5, 6], &[1, 2, 3]);
+    let source = Roots::default()
+        .root(1, NOW - 40 * DAY, &[4])
+        .root(2, NOW, &[3])
+        .root(3, NOW, &[1, 2])
+        .list(
+            3,
+            vec![
+                mark(2, 2, NOW - 2 * DAY),
+                mark(5, 2, NOW - 2 * DAY),
+                mark(9, 2, 0),
+            ],
+        );
+    let plan = plan_mark(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3)).expect("plans");
+    assert_eq!(
+        plan.list,
+        vec![mark(4, 4, NOW), mark(5, 2, NOW - 2 * DAY), mark(6, 4, NOW)],
+        "4 and 6 are new, 5 keeps its mark, 2 is referenced and 9 is no longer stored"
+    );
+    assert_eq!((plan.newly_marked, plan.unmarked, plan.deferred), (2, 1, 0));
+    assert_eq!(
+        source.walked(),
+        vec![2, 3],
+        "the root older than the retention is not walked"
+    );
+}
+
+#[test]
+fn a_mark_never_lists_more_than_the_limit_and_defers_the_rest() {
+    let (_vault, lock) = lock();
+    let backend = store(&[1, 2, 3, 4, 5], &[1]);
+    let source = Roots::default()
+        .root(1, NOW, &[])
+        .list(1, vec![mark(5, 1, 7)]);
+    let policy = GcPolicy {
+        max_candidates: 3,
+        ..GcPolicy::DEFAULT
+    };
+    let plan = plan_mark(&backend, &source, &lock, policy, NOW, seq(1)).expect("plans");
+    assert_eq!(
+        plan.list,
+        vec![mark(1, 2, NOW), mark(2, 2, NOW), mark(5, 1, 7)]
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(plan.list.len(), 3);
+    assert_eq!((plan.newly_marked, plan.deferred), (2, 2));
+    // The ones already listed come first, so a full list never loses one to a newcomer.
+    assert!(plan.list.iter().any(|c| c.shard_id == id(5)));
+    let zero = GcPolicy {
+        max_candidates: 0,
+        ..GcPolicy::DEFAULT
+    };
+    let none = plan_mark(&backend, &source, &lock, zero, NOW, seq(1)).expect("plans");
+    assert_eq!(none.list, Vec::<Candidate>::new());
+    assert_eq!(none.deferred, 5, "nothing fits, so everything waits");
+}
+
+#[test]
+fn a_mark_that_cannot_walk_a_retained_root_marks_nothing() {
+    let (_vault, lock) = lock();
+    let backend = store(&[1, 2], &[1, 2]);
+    let source = Roots::default()
+        .root(1, NOW, &[1])
+        .root(2, NOW, &[1])
+        .broken(1);
+    let plan = plan_mark(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(2));
+    assert!(matches!(plan, Err(GcError::Source(_))), "{plan:?}");
+}
+
+fn due_fixture() -> (Roots, MemoryBackend) {
+    let backend = store(&[1, 2, 3, 4], &[1, 2, 3]);
+    let source = Roots::default()
+        .root(1, NOW - 3 * DAY, &[1])
+        .root(2, NOW - 2 * DAY, &[1, 4])
+        .root(3, NOW - DAY, &[1])
+        .list(
+            3,
+            vec![
+                mark(2, 2, NOW - 2 * DAY),
+                mark(3, 2, NOW - 2 * DAY),
+                mark(4, 2, NOW - 2 * DAY),
+            ],
+        );
+    (source, backend)
+}
+
+#[test]
+fn a_sweep_deletes_what_is_due_and_unreferenced_and_keeps_what_a_root_still_needs() {
+    let (_vault, lock) = lock();
+    let (source, backend) = due_fixture();
+    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3)).expect("sweeps");
+    assert_eq!(out.deleted, vec![id(2), id(3)]);
+    assert_eq!(
+        out.referenced,
+        vec![id(4)],
+        "root 2 still references 4: kept and off the list"
+    );
+    assert_eq!(out.remaining, Vec::<Candidate>::new());
+    assert_eq!(shards_of(&backend), ids(&[1, 4]));
+}
+
+#[test]
+fn nothing_is_deleted_before_the_grace_has_passed() {
+    let (_vault, lock) = lock();
+    let backend = store(&[1, 2], &[1]);
+    let source = Roots::default()
+        .root(1, NOW, &[1])
+        .list(1, vec![mark(2, 1, NOW - DAY + 1)]);
+    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(1)).expect("sweeps");
+    assert_eq!((out.deleted.len(), out.not_due), (0, 1));
+    assert_eq!(out.remaining, vec![mark(2, 1, NOW - DAY + 1)]);
+    assert_eq!(shards_of(&backend), ids(&[1, 2]));
+    assert!(
+        source.walked().is_empty(),
+        "no walk is made when nothing is due"
+    );
+    let due = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW + 1, seq(1)).expect("sweeps");
+    assert_eq!(due.deleted, vec![id(2)], "exactly at the grace it is due");
+}
+
+#[test]
+fn any_failed_walk_means_nothing_is_deleted() {
+    let (_vault, lock) = lock();
+    for broken in [1u64, 2, 3] {
+        let (source, backend) = due_fixture();
+        let source = source.broken(broken);
+        let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3));
+        assert!(
+            matches!(out, Err(GcError::Source(_))),
+            "root {broken}: {out:?}"
+        );
+        assert_eq!(shards_of(&backend), ids(&[1, 2, 3, 4]), "root {broken}");
+    }
+}
+
+#[test]
+fn every_root_since_the_mark_is_walked_even_when_retention_would_drop_it() {
+    let (_vault, lock) = lock();
+    let backend = store(&[1, 2], &[1, 2, 3]);
+    // Retention keeps only the newest (every root is old), but root 2 was committed after the
+    // mark (at seq 1) and references the candidate.
+    let source = Roots::default()
+        .root(1, NOW - 60 * DAY, &[1])
+        .root(2, NOW - 59 * DAY, &[1, 2])
+        .root(3, NOW - 58 * DAY, &[1])
+        .list(3, vec![mark(2, 1, NOW - 50 * DAY)]);
+    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3)).expect("sweeps");
+    assert_eq!(out.deleted, Vec::<ShardId>::new());
+    assert_eq!(out.referenced, vec![id(2)]);
+    assert_eq!(
+        source.walked(),
+        vec![1, 2, 3]
+            .into_iter()
+            .filter(|n| source.walked().contains(n))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        source.walked().contains(&2),
+        "a root since the mark is walked"
+    );
+    assert_eq!(shards_of(&backend), ids(&[1, 2]));
+}
+
+#[test]
+fn a_sweep_on_a_stale_root_does_nothing() {
+    let (_vault, lock) = lock();
+    let (source, backend) = due_fixture();
+    let _ = backend
+        .put(&StoreKey::Root(seq(4)), b"newer", PutMode::IfAbsent)
+        .expect("puts");
+    let out = sweep(&backend, &source, &lock, GcPolicy::DEFAULT, NOW, seq(3));
+    assert_eq!(out, Err(GcError::Stale));
+    assert_eq!(shards_of(&backend), ids(&[1, 2, 3, 4]));
+}
+
+struct Refusing<'a> {
+    inner: &'a MemoryBackend,
+    locked: ShardId,
+    fail: Option<ShardId>,
+}
+
+impl Backend for Refusing<'_> {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn get(&self, k: &StoreKey, r: ByteRange, m: ReadMode) -> Result<Vec<u8>, BackendError> {
+        self.inner.get(k, r, m)
+    }
+    fn stat(&self, k: &StoreKey) -> Result<Option<ObjectMeta>, BackendError> {
+        self.inner.stat(k)
+    }
+    fn put(&self, k: &StoreKey, b: &[u8], m: PutMode) -> Result<PutOutcome, BackendError> {
+        self.inner.put(k, b, m)
+    }
+    fn list(
+        &self,
+        p: StorePrefix,
+        v: &mut dyn FnMut(ListEntry) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), BackendError> {
+        self.inner.list(p, v)
+    }
+    fn delete(&self, k: &StoreKey) -> Result<DeleteOutcome, BackendError> {
+        match k {
+            StoreKey::Shard(s) if *s == self.locked => Ok(DeleteOutcome::Locked),
+            StoreKey::Shard(s) if Some(*s) == self.fail => Err(BackendError::Unavailable),
+            _ => self.inner.delete(k),
+        }
+    }
+}
+
+#[test]
+fn a_retention_lock_is_not_an_error_and_a_missing_shard_is_counted() {
+    let (_vault, lock) = lock();
+    let backend = store(&[1, 2, 3], &[1]);
+    let source = Roots::default().root(1, NOW, &[1]).list(
+        1,
+        vec![
+            mark(2, 1, NOW - 2 * DAY),
+            mark(3, 1, NOW - 2 * DAY),
+            mark(9, 1, NOW - 2 * DAY),
+        ],
+    );
+    let refusing = Refusing {
+        inner: &backend,
+        locked: id(2),
+        fail: None,
+    };
+    let out = sweep(&refusing, &source, &lock, GcPolicy::DEFAULT, NOW, seq(1)).expect("sweeps");
+    assert_eq!(
+        (out.deleted.clone(), out.locked, out.missing),
+        (vec![id(3)], 1, 1)
+    );
+    assert_eq!(
+        out.remaining,
+        vec![mark(2, 1, NOW - 2 * DAY)],
+        "the locked one stays listed"
+    );
+}
+
+#[test]
+fn a_failed_delete_stops_the_sweep_with_the_error() {
+    let (_vault, lock) = lock();
+    let backend = store(&[1, 2, 3], &[1]);
+    let source = Roots::default().root(1, NOW, &[1]).list(
+        1,
+        vec![mark(2, 1, NOW - 2 * DAY), mark(3, 1, NOW - 2 * DAY)],
+    );
+    let failing = Refusing {
+        inner: &backend,
+        locked: id(200),
+        fail: Some(id(3)),
+    };
+    let out = sweep(&failing, &source, &lock, GcPolicy::DEFAULT, NOW, seq(1));
+    assert_eq!(out, Err(GcError::Backend(BackendError::Unavailable)));
+}

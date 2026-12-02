@@ -6,6 +6,8 @@
 
 mod device_state;
 mod fs;
+#[cfg(target_os = "linux")]
+mod gc;
 mod local;
 #[cfg(target_os = "linux")]
 mod vault_dir;
@@ -17,6 +19,11 @@ pub use device_state::{
 #[cfg(target_os = "linux")]
 pub use fs::RealFs;
 pub use fs::{Fs, FsEntry, FsMeta, NotRegular};
+#[cfg(target_os = "linux")]
+pub use gc::{
+    Candidate, GcError, GcPolicy, MarkPlan, Retention, RootSource, SweepOutcome, plan_mark,
+    retained_roots, sweep,
+};
 pub use local::LocalBackend;
 #[cfg(target_os = "linux")]
 pub use vault_dir::{LockError, VaultDir, WriterLock};
