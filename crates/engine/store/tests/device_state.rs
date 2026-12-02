@@ -1,0 +1,224 @@
+//! The device state file: bytes, MAC, limits, atomic update and the loss rule (FS-81, FS-82).
+
+mod common;
+
+use common::sim_fs::{IMAGES, SimFs};
+use crypthix_crypto::hash::Hash32;
+use crypthix_crypto::key::{KdfKey, MacKey};
+use crypthix_store::{
+    DeviceState, MAX_SLOT_PARAMS, SlotParams, StateError, StateRead, read_state, retrust_state,
+    state_key, write_state,
+};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, RootSeq, SlotId, VaultId};
+use crypthix_types::registry::Features;
+
+fn key(n: u8) -> MacKey {
+    let root = KdfKey::from_bytes([n; 32]).expect("non-zero");
+    let vault = VaultId::try_from_bytes([1; 16]).expect("non-zero");
+    let device = DeviceId::try_from_bytes([2; 16]).expect("non-zero");
+    state_key(&root, &vault, &device).expect("derives")
+}
+
+fn state(seq: u64, hash: u8) -> DeviceState {
+    DeviceState {
+        last_root_seq: RootSeq::try_new(seq).expect("non-zero"),
+        last_root_hash: Hash32::try_from_bytes([hash; 32]).expect("non-zero"),
+        max_min_format_version: 0,
+        last_config_seq: ConfigSeq::try_new(1).expect("non-zero"),
+        last_device_set_seq: DeviceSetSeq::try_new(3).expect("non-zero"),
+        features_seen: Features::EMPTY,
+        slot_params: vec![SlotParams {
+            slot_id: SlotId::try_from_bytes([7; 16]).expect("non-zero"),
+            m_cost: 262_144,
+            t_cost: 3,
+            p: 4,
+        }],
+    }
+}
+
+#[test]
+fn a_state_round_trips_and_its_bytes_are_fixed() {
+    let one = state(5, 9);
+    let file = one.to_file(&key(1)).expect("seals");
+    assert_eq!(&file[..8], b"\x89CHX\r\n\x1a\n");
+    assert_eq!(file[12], 0x0A, "file type");
+    assert_eq!(DeviceState::from_file(&file, &key(1)), Ok(one.clone()));
+    assert_eq!(one.to_file(&key(1)).expect("again"), file, "deterministic");
+}
+
+#[test]
+fn another_key_or_any_changed_byte_is_refused() {
+    let file = state(5, 9).to_file(&key(1)).expect("seals");
+    assert_eq!(
+        DeviceState::from_file(&file, &key(2)),
+        Err(FormatError::StateLost)
+    );
+    for at in 20..file.len() {
+        let mut bad = file.clone();
+        bad[at] ^= 1;
+        assert!(DeviceState::from_file(&bad, &key(1)).is_err(), "byte {at}");
+    }
+}
+
+#[test]
+fn the_preamble_is_checked_in_the_order_of_fs_07() {
+    let file = state(5, 9).to_file(&key(1)).expect("seals");
+    assert_eq!(
+        DeviceState::from_file(&file[..10], &key(1)),
+        Err(FormatError::Truncated)
+    );
+    assert_eq!(
+        DeviceState::from_file(&file[..file.len() - 1], &key(1)),
+        Err(FormatError::Truncated)
+    );
+    let mut extra = file.clone();
+    extra.push(0);
+    assert_eq!(
+        DeviceState::from_file(&extra, &key(1)),
+        Err(FormatError::TrailingBytes)
+    );
+    let mut magic = file.clone();
+    magic[0] ^= 1;
+    assert_eq!(
+        DeviceState::from_file(&magic, &key(1)),
+        Err(FormatError::Magic)
+    );
+    let mut kind = file.clone();
+    kind[12] = 0x09;
+    assert_eq!(
+        DeviceState::from_file(&kind, &key(1)),
+        Err(FormatError::NameMismatch)
+    );
+}
+
+#[test]
+fn slot_records_are_capped_and_sorted() {
+    let mut many = state(5, 9);
+    many.slot_params = (1..=u8::try_from(MAX_SLOT_PARAMS).expect("fits"))
+        .map(|n| SlotParams {
+            slot_id: SlotId::try_from_bytes([n; 16]).expect("non-zero"),
+            m_cost: 1,
+            t_cost: 1,
+            p: 1,
+        })
+        .collect();
+    let file = many.to_file(&key(1)).expect("the cap itself seals");
+    assert_eq!(DeviceState::from_file(&file, &key(1)), Ok(many.clone()));
+    let extra = SlotParams {
+        slot_id: SlotId::try_from_bytes([0xff; 16]).expect("non-zero"),
+        m_cost: 1,
+        t_cost: 1,
+        p: 1,
+    };
+    many.slot_params.push(extra);
+    assert_eq!(many.to_file(&key(1)), Err(FormatError::Limit));
+    let mut unsorted = state(5, 9);
+    unsorted.slot_params.push(SlotParams {
+        slot_id: SlotId::try_from_bytes([1; 16]).expect("non-zero"),
+        m_cost: 1,
+        t_cost: 1,
+        p: 1,
+    });
+    assert_eq!(unsorted.to_file(&key(1)), Err(FormatError::Schema));
+}
+
+fn fs_with_enrolment() -> SimFs {
+    let fs = SimFs::with_layout();
+    fs.plant("device/device-key.chx", b"the device key file");
+    fs
+}
+
+#[test]
+fn a_missing_state_is_fresh_only_on_a_device_that_was_never_enrolled() {
+    let fresh = SimFs::with_layout();
+    assert!(matches!(
+        read_state(&fresh, &key(1), false),
+        Ok(StateRead::Fresh)
+    ));
+    let lost = fs_with_enrolment();
+    assert!(matches!(
+        read_state(&lost, &key(1), true),
+        Err(StateError::Format(FormatError::StateLost))
+    ));
+}
+
+#[test]
+fn a_state_is_written_and_read_back_and_never_moved_back() {
+    let fs = fs_with_enrolment();
+    write_state(&fs, &key(1), &state(5, 9)).expect("writes");
+    assert!(matches!(read_state(&fs, &key(1), true), Ok(StateRead::Known(s)) if s == state(5, 9)));
+    write_state(&fs, &key(1), &state(6, 10)).expect("moves forward");
+    let back = write_state(&fs, &key(1), &state(5, 9));
+    assert!(matches!(
+        back,
+        Err(StateError::Format(FormatError::Rollback))
+    ));
+    let fork = write_state(&fs, &key(1), &state(6, 11));
+    assert!(matches!(fork, Err(StateError::Format(FormatError::Fork))));
+    let mut older_format = state(7, 12);
+    let mut newer = state(7, 12);
+    newer.max_min_format_version = 1;
+    write_state(&fs, &key(1), &newer).expect("a higher minimum is a step forward");
+    older_format.max_min_format_version = 0;
+    let lowered = write_state(&fs, &key(1), &older_format);
+    assert!(matches!(
+        lowered,
+        Err(StateError::Format(FormatError::Downgrade))
+    ));
+    let mut fewer = state(8, 13);
+    fewer.max_min_format_version = 1;
+    let mut seen = fewer.clone();
+    seen.features_seen = Features::new(1, 0, 0);
+    write_state(&fs, &key(1), &seen).expect("more features");
+    let dropped = write_state(&fs, &key(1), &fewer);
+    assert!(matches!(
+        dropped,
+        Err(StateError::Format(FormatError::Downgrade))
+    ));
+}
+
+#[test]
+fn an_update_crashed_at_every_step_leaves_the_old_state_or_the_new_one() {
+    let setup = || {
+        let fs = fs_with_enrolment();
+        write_state(&fs, &key(1), &state(5, 9)).expect("first state");
+        fs.image(common::sim_fs::Image::Lost)
+    };
+    let dry = setup();
+    write_state(&dry, &key(1), &state(6, 10)).expect("update");
+    let steps = dry.ops();
+    for crash in 0..=steps {
+        for image in IMAGES {
+            let fs = setup();
+            fs.crash_after(crash);
+            let _ = write_state(&fs, &key(1), &state(6, 10));
+            let after = fs.image(image);
+            match read_state(&after, &key(1), true) {
+                Ok(StateRead::Known(found)) => assert!(
+                    found == state(5, 9) || found == state(6, 10),
+                    "crash {crash}, {image:?}: {found:?}"
+                ),
+                other => panic!("crash {crash}, {image:?}: the state is lost: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_state_that_cannot_be_read_is_lost_and_only_a_retrust_replaces_it() {
+    let fs = fs_with_enrolment();
+    write_state(&fs, &key(1), &state(5, 9)).expect("writes");
+    // The same file under another device key: its MAC fails.
+    let other = write_state(&fs, &key(2), &state(6, 10));
+    assert!(matches!(
+        other,
+        Err(StateError::Format(FormatError::StateLost))
+    ));
+    assert!(matches!(
+        read_state(&fs, &key(2), true),
+        Err(StateError::Format(FormatError::StateLost))
+    ));
+    retrust_state(&fs, &key(2), &state(6, 10)).expect("the explicit step");
+    assert!(matches!(read_state(&fs, &key(2), true), Ok(StateRead::Known(s)) if s == state(6, 10)));
+}

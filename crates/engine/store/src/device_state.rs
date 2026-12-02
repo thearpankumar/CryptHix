@@ -1,0 +1,377 @@
+//! The device state: what one device remembers of the newest root it accepted (FS-81, FS-82).
+
+use std::io;
+use std::path::Path;
+
+use crypthix_crypto::hash::Hash32;
+use crypthix_crypto::kdf::{self, KdfContext};
+use crypthix_crypto::key::{KdfKey, MacKey};
+use crypthix_crypto::label::MacKeyLabel;
+use crypthix_crypto::mac::Mac;
+use crypthix_crypto::secure_mem::MemError;
+use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, RootSeq, SlotId, VaultId};
+use crypthix_types::preamble::Preamble;
+use crypthix_types::registry::{Features, FileType};
+
+use crate::fs::Fs;
+
+/// The most slot parameter records a state holds (as many as an unlock reads, FS-41).
+pub const MAX_SLOT_PARAMS: usize = 16;
+
+/// The Argon2id parameters a device recorded for a slot (FS-41).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotParams {
+    /// The slot.
+    pub slot_id: SlotId,
+    /// Memory cost in KiB.
+    pub m_cost: u32,
+    /// Passes.
+    pub t_cost: u32,
+    /// Lanes.
+    pub p: u32,
+}
+
+/// The content of `device/state.chx`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceState {
+    /// `root_seq` of the newest root this device accepted.
+    pub last_root_seq: RootSeq,
+    /// The hash of that root file (`H(hash/root-chain, file)`).
+    pub last_root_hash: Hash32,
+    /// The highest `min_format_version` of any accepted root.
+    pub max_min_format_version: u16,
+    /// The newest config this device saw.
+    pub last_config_seq: ConfigSeq,
+    /// The newest device set this device saw.
+    pub last_device_set_seq: DeviceSetSeq,
+    /// The union of the feature bits of every accepted root.
+    pub features_seen: Features,
+    /// Argon2id parameters of the slots, sorted by `slot_id`.
+    pub slot_params: Vec<SlotParams>,
+}
+
+/// What reading the state found.
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum StateRead {
+    /// No state and no enrolment: a fresh install or a recovery, which accepts any validly
+    /// signed root (format spec 2.2).
+    Fresh,
+    /// The state.
+    Known(DeviceState),
+}
+
+/// Why the state was not read or written.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum StateError {
+    /// A format error: `StateLost` for a missing state of an enrolled device or a failed MAC,
+    /// or a refusal to move the state back (`Rollback`, `Fork`, `Downgrade`).
+    Format(FormatError),
+    /// An I/O error.
+    Io(io::Error),
+}
+
+/// `K_state = KDF(RK, -, kdf/device-state, vault_id ‖ device_id)` (FS-38).
+///
+/// # Errors
+///
+/// [`MemError`] if no protected memory is free for the key.
+pub fn state_key(
+    root_key: &KdfKey,
+    vault_id: &VaultId,
+    device_id: &DeviceId,
+) -> Result<MacKey, MemError> {
+    let context = KdfContext::new()
+        .field(vault_id.as_bytes())
+        .field(device_id.as_bytes());
+    kdf::kdf(root_key, None, MacKeyLabel::DeviceState, &context)
+}
+
+const MAC_LEN: usize = 32;
+
+fn state_mac(key: &MacKey, preamble: &[u8], map: &[u8]) -> Hash32 {
+    Mac::new(key).update(preamble).update(map).finalize()
+}
+
+fn u32_of(item: Decoder<'_>) -> Result<u32, FormatError> {
+    u32::try_from(item.uint()?).map_err(|_| FormatError::Schema)
+}
+
+fn pair(item: Decoder<'_>) -> Result<(Decoder<'_>, Decoder<'_>), FormatError> {
+    let mut items = item.array()?;
+    match (items.next(), items.next(), items.next()) {
+        (Some(first), Some(second), None) => Ok((first?, second?)),
+        _ => Err(FormatError::Schema),
+    }
+}
+
+impl DeviceState {
+    fn map_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        if self.slot_params.len() > MAX_SLOT_PARAMS {
+            return Err(FormatError::Limit);
+        }
+        if !self
+            .slot_params
+            .windows(2)
+            .all(|w| w[0].slot_id.as_bytes() < w[1].slot_id.as_bytes())
+        {
+            return Err(FormatError::Schema);
+        }
+        let mut encoder = Encoder::new();
+        encoder.map(|map| {
+            map.entry(-1, |e| {
+                e.array(|a| {
+                    a.uint(self.last_root_seq.get());
+                    a.bytes(self.last_root_hash.as_bytes());
+                    Ok(())
+                })
+            })?;
+            map.entry(-2, |e| {
+                e.uint(u64::from(self.max_min_format_version));
+                Ok(())
+            })?;
+            map.entry(-3, |e| {
+                e.array(|a| {
+                    a.uint(self.last_config_seq.get());
+                    a.uint(self.last_device_set_seq.get());
+                    Ok(())
+                })
+            })?;
+            map.entry(-5, |e| {
+                e.map(|m| {
+                    for (key, bits) in [
+                        (-1, self.features_seen.compat()),
+                        (-2, self.features_seen.ro_compat()),
+                        (-3, self.features_seen.incompat()),
+                    ] {
+                        m.entry(key, |e| {
+                            e.uint(bits);
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })
+            })?;
+            map.entry(-6, |e| {
+                e.array(|a| {
+                    for slot in &self.slot_params {
+                        a.map(|m| {
+                            m.entry(-1, |e| {
+                                e.bytes(slot.slot_id.as_bytes());
+                                Ok(())
+                            })?;
+                            for (key, value) in [(-2, slot.m_cost), (-3, slot.t_cost), (-4, slot.p)]
+                            {
+                                m.entry(key, |e| {
+                                    e.uint(u64::from(value));
+                                    Ok(())
+                                })?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+        })?;
+        encoder.finish(&Limits::FORMAT_0)
+    }
+
+    /// The file: preamble, the CBOR map and `MAC(K_state, preamble ‖ map)`.
+    ///
+    /// # Errors
+    ///
+    /// `Limit` for more than [`MAX_SLOT_PARAMS`] records, `Schema` for slot records out of order.
+    pub fn to_file(&self, key: &MacKey) -> Result<Vec<u8>, FormatError> {
+        let map = self.map_bytes()?;
+        let body_len = u32::try_from(map.len() + MAC_LEN).map_err(|_| FormatError::Limit)?;
+        let preamble = Preamble::new(FileType::DeviceState, body_len)?.to_bytes();
+        let mac = state_mac(key, &preamble, &map);
+        let mut file = preamble.to_vec();
+        file.extend_from_slice(&map);
+        file.extend_from_slice(mac.as_bytes());
+        Ok(file)
+    }
+
+    /// Opens a state file.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the preamble in the order of FS-07, `StateLost` for a MAC that does not
+    /// match (checked before the map is read), then the errors of the map.
+    pub fn from_file(file: &[u8], key: &MacKey) -> Result<Self, FormatError> {
+        let (preamble, body) = Preamble::parse(file)?;
+        if preamble.file_type() != FileType::DeviceState {
+            return Err(FormatError::NameMismatch);
+        }
+        let split = body
+            .len()
+            .checked_sub(MAC_LEN)
+            .ok_or(FormatError::Truncated)?;
+        let (map, mac) = body.split_at(split);
+        let expected = state_mac(key, &file[..Preamble::LEN], map);
+        let found = <[u8; MAC_LEN]>::try_from(mac)
+            .ok()
+            .and_then(|bytes| Hash32::try_from_bytes(bytes).ok());
+        if found != Some(expected) {
+            return Err(FormatError::StateLost);
+        }
+        Self::decode(map)
+    }
+
+    fn decode(map: &[u8]) -> Result<Self, FormatError> {
+        let document = Document::parse(map, &Limits::FORMAT_0)?;
+        let mut fields = document.root().map()?;
+        let (seq, hash) = pair(fields.required(-1)?)?;
+        let last_root_seq = RootSeq::try_new(seq.uint()?)?;
+        let last_root_hash = Hash32::try_from_bytes(hash.bytes_exact()?)?;
+        let max_min_format_version =
+            u16::try_from(fields.required(-2)?.uint()?).map_err(|_| FormatError::Schema)?;
+        let (config, set) = pair(fields.required(-3)?)?;
+        let last_config_seq = ConfigSeq::try_new(config.uint()?)?;
+        let last_device_set_seq = DeviceSetSeq::try_new(set.uint()?)?;
+        let mut seen = fields.required(-5)?.map()?;
+        let compat = seen.required(-1)?.uint()?;
+        let ro_compat = seen.required(-2)?.uint()?;
+        let incompat = seen.required(-3)?.uint()?;
+        seen.finish()?;
+        let mut slot_params = Vec::new();
+        for item in fields.required(-6)?.array()? {
+            if slot_params.len() == MAX_SLOT_PARAMS {
+                return Err(FormatError::Limit);
+            }
+            let mut slot = item?.map()?;
+            let slot_id = SlotId::try_from_bytes(slot.required(-1)?.bytes_exact()?)?;
+            let m_cost = u32_of(slot.required(-2)?)?;
+            let t_cost = u32_of(slot.required(-3)?)?;
+            let p = u32_of(slot.required(-4)?)?;
+            slot.finish()?;
+            slot_params.push(SlotParams {
+                slot_id,
+                m_cost,
+                t_cost,
+                p,
+            });
+        }
+        if !slot_params
+            .windows(2)
+            .all(|w| w[0].slot_id.as_bytes() < w[1].slot_id.as_bytes())
+        {
+            return Err(FormatError::Schema);
+        }
+        // Unknown non-critical keys are ignored, and the MAC has already covered them.
+        fields.finish()?;
+        Ok(Self {
+            last_root_seq,
+            last_root_hash,
+            max_min_format_version,
+            last_config_seq,
+            last_device_set_seq,
+            features_seen: Features::new(compat, ro_compat, incompat),
+            slot_params,
+        })
+    }
+
+    /// Why `next` may not replace this state, if it may not: a lower sequence, a device set or
+    /// config is `Rollback`, another root at this sequence is `Fork`, a lower minimum format or
+    /// fewer feature bits is `Downgrade` (FS-80, FS-81, FS-18).
+    fn check_successor(&self, next: &Self) -> Result<(), FormatError> {
+        if next.last_root_seq < self.last_root_seq
+            || next.last_config_seq < self.last_config_seq
+            || next.last_device_set_seq < self.last_device_set_seq
+        {
+            return Err(FormatError::Rollback);
+        }
+        if next.last_root_seq == self.last_root_seq && next.last_root_hash != self.last_root_hash {
+            return Err(FormatError::Fork);
+        }
+        if next.max_min_format_version < self.max_min_format_version
+            || !next.features_seen.contains(self.features_seen)
+        {
+            return Err(FormatError::Downgrade);
+        }
+        Ok(())
+    }
+}
+
+const STATE_PATH: &str = "device/state.chx";
+const DEVICE_KEY_PATH: &str = "device/device-key.chx";
+
+/// Reads `device/state.chx`. A missing state of an enrolled device (`enrolled`) is `StateLost`,
+/// never zeros (go-tuf CVE-2022-29173), and so is one whose MAC does not match.
+///
+/// # Errors
+///
+/// [`StateError`].
+pub fn read_state(fs: &dyn Fs, key: &MacKey, enrolled: bool) -> Result<StateRead, StateError> {
+    let bytes = match fs.read_at(Path::new(STATE_PATH), 0, 1 << 17, true) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return if enrolled {
+                Err(StateError::Format(FormatError::StateLost))
+            } else {
+                Ok(StateRead::Fresh)
+            };
+        }
+        Err(error) => return Err(StateError::Io(error)),
+    };
+    DeviceState::from_file(&bytes, key)
+        .map(StateRead::Known)
+        .map_err(StateError::Format)
+}
+
+/// Whether the device holds its device key file, which is what enrolment leaves.
+///
+/// # Errors
+///
+/// An I/O error.
+pub fn is_enrolled(fs: &dyn Fs) -> io::Result<bool> {
+    Ok(fs.stat(Path::new(DEVICE_KEY_PATH))?.is_some())
+}
+
+/// Replaces `device/state.chx` by a temporary file, fsync, rename and fsync of the folder
+/// (FS-81), and refuses a state older than the one there. A state that is there and cannot be
+/// read is `StateLost`: moving it forward is [`retrust_state`]'s explicit step, never a side
+/// effect of a write.
+///
+/// # Errors
+///
+/// [`StateError`].
+pub fn write_state(fs: &dyn Fs, key: &MacKey, state: &DeviceState) -> Result<(), StateError> {
+    let present = fs
+        .stat(Path::new(STATE_PATH))
+        .map_err(StateError::Io)?
+        .is_some();
+    if present {
+        match read_state(fs, key, true)? {
+            StateRead::Known(old) => old.check_successor(state).map_err(StateError::Format)?,
+            StateRead::Fresh => {}
+        }
+    }
+    replace_state(fs, key, state)
+}
+
+/// Writes `state` over whatever is there, after the user re-trusted the newest root through a
+/// protected action (FS-81: in Phase 1 a CLI flag that asks for the passphrase; the caller
+/// owes that step and the log entry). The only way past a lost state.
+///
+/// # Errors
+///
+/// [`StateError`].
+pub fn retrust_state(fs: &dyn Fs, key: &MacKey, state: &DeviceState) -> Result<(), StateError> {
+    replace_state(fs, key, state)
+}
+
+fn replace_state(fs: &dyn Fs, key: &MacKey, state: &DeviceState) -> Result<(), StateError> {
+    let file = state.to_file(key).map_err(StateError::Format)?;
+    let tmp = Path::new("device/tmp/state.new");
+    // A temporary file left by a crash of an earlier update is replaced.
+    fs.remove(tmp).map_err(StateError::Io)?;
+    fs.create_synced(tmp, &file).map_err(StateError::Io)?;
+    fs.rename(tmp, Path::new(STATE_PATH))
+        .map_err(StateError::Io)?;
+    fs.sync_dir(Path::new("device")).map_err(StateError::Io)
+}

@@ -4,11 +4,16 @@
 //! folder of one vault behind the [`Backend`](crypthix_types::backend::Backend) trait, the
 //! single-writer lock, the device state and the sweep of garbage collection.
 
+mod device_state;
 mod fs;
 mod local;
 #[cfg(target_os = "linux")]
 mod vault_dir;
 
+pub use device_state::{
+    DeviceState, MAX_SLOT_PARAMS, SlotParams, StateError, StateRead, is_enrolled, read_state,
+    retrust_state, state_key, write_state,
+};
 #[cfg(target_os = "linux")]
 pub use fs::RealFs;
 pub use fs::{Fs, FsEntry, FsMeta, NotRegular};
