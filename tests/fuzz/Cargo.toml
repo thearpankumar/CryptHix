@@ -199,3 +199,31 @@ path = "fuzz_targets/candidate_read.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "key_file_open"
+path = "fuzz_targets/key_file_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slot_parse"
+path = "fuzz_targets/slot_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recovery_decode"
+path = "fuzz_targets/recovery_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trust_open"
+path = "fuzz_targets/trust_open.rs"
+test = false
+doc = false
+bench = false

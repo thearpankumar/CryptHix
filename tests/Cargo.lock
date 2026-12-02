@@ -280,6 +280,7 @@ dependencies = [
  "arbitrary",
  "crypthix-core",
  "crypthix-crypto",
+ "crypthix-keys",
  "crypthix-types",
  "crypthix-vector-gen",
  "curve25519-dalek",
@@ -287,6 +288,14 @@ dependencies = [
  "fastcdc",
  "minicbor",
  "zstd-safe",
+]
+
+[[package]]
+name = "crypthix-keys"
+version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+ "crypthix-types",
 ]
 
 [[package]]

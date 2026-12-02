@@ -64,6 +64,16 @@ pub enum SeedTarget {
     /// The `candidate_read` target's input: the edits of `vault_read`, of a vault whose root
     /// names a candidate tree.
     CandidateRead,
+    /// The `key_file_open` target's input: a mode byte, a 32-byte key, the 16-byte vault ID and
+    /// a key file.
+    KeyFile,
+    /// The `slot_parse` target's input: a share slot file.
+    SlotParse,
+    /// The `recovery_decode` target's input: the 16-byte vault ID and the recovery text.
+    RecoveryText,
+    /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
+    /// key, a vault ID and a certificate or a device set.
+    TrustFile,
 }
 
 impl SeedTarget {
@@ -95,6 +105,10 @@ impl SeedTarget {
             SeedTarget::RootOpen => &["root_open"],
             SeedTarget::VaultRead => &["vault_read"],
             SeedTarget::CandidateRead => &["candidate_read"],
+            SeedTarget::KeyFile => &["key_file_open"],
+            SeedTarget::SlotParse => &["slot_parse"],
+            SeedTarget::RecoveryText => &["recovery_decode"],
+            SeedTarget::TrustFile => &["trust_open"],
         }
     }
 }
@@ -470,9 +484,114 @@ pub fn seeds() -> Vec<Seed> {
             }
         }
     }
+    out.extend(key_file_seeds());
     out.extend(fixed_seeds());
     out.extend(crate::root_seeds::seeds());
     out.extend(vault_read_seeds());
+    out
+}
+
+/// The seeds of the key-file targets from TV-06, TV-08, TV-14 and TV-16: each test's own inputs
+/// laid out as the target reads them, so the fuzzer starts from files that open and from each
+/// rule broken once.
+fn key_file_seeds() -> Vec<Seed> {
+    // (set, group, target, mode byte, the inputs that come before the file, in order).
+    type Layout = (
+        &'static str,
+        &'static str,
+        SeedTarget,
+        Option<u8>,
+        &'static [&'static str],
+    );
+    const LAYOUTS: [Layout; 8] = [
+        (
+            "TV-06",
+            "KeyringFile",
+            SeedTarget::KeyFile,
+            Some(0),
+            &["rootKey", "vaultId", "file"],
+        ),
+        (
+            "TV-06",
+            "EpochFile",
+            SeedTarget::KeyFile,
+            Some(1),
+            &["keyringKey", "vaultId", "file"],
+        ),
+        (
+            "TV-06",
+            "VaultSignFile",
+            SeedTarget::KeyFile,
+            Some(2),
+            &["rootKey", "vaultId", "file"],
+        ),
+        (
+            "TV-06",
+            "DeviceKeyFile",
+            SeedTarget::KeyFile,
+            Some(3),
+            &["rootKey", "vaultId", "file"],
+        ),
+        ("TV-08", "SlotParse", SeedTarget::SlotParse, None, &["file"]),
+        (
+            "TV-14",
+            "ConfigOpen",
+            SeedTarget::TrustFile,
+            Some(0),
+            &["vaultId", "file"],
+        ),
+        (
+            "TV-14",
+            "CertificateOpen",
+            SeedTarget::TrustFile,
+            Some(1),
+            &["masterPk", "vaultId", "file"],
+        ),
+        (
+            "TV-14",
+            "DeviceSetOpen",
+            SeedTarget::TrustFile,
+            Some(2),
+            &["masterPk", "vaultId", "file"],
+        ),
+    ];
+    let mut out = Vec::new();
+    for set in sets() {
+        for (group, tests) in &set.groups {
+            for (index, test) in tests.iter().enumerate() {
+                let name = format!("{}-{group}-{:04}", set.set.to_ascii_lowercase(), index + 1);
+                if let Some((_, _, target, mode, keys)) =
+                    LAYOUTS.iter().find(|(layout_set, layout_group, ..)| {
+                        *layout_set == set.set && layout_group == group
+                    })
+                {
+                    let mut bytes: Vec<u8> = mode.iter().copied().collect();
+                    for key in *keys {
+                        bytes.extend_from_slice(bytes_input(test, key).unwrap_or_default());
+                    }
+                    out.push(Seed {
+                        target: *target,
+                        name,
+                        bytes,
+                    });
+                } else if set.set == "TV-16" && *group == "RecoveryText" {
+                    let mut bytes = bytes_input(test, "vaultId").unwrap_or_default().to_vec();
+                    if let Some(Input::Text(text)) = test
+                        .inputs
+                        .iter()
+                        .find_map(|(key, input)| (*key == "text").then_some(input))
+                    {
+                        bytes.extend_from_slice(text.as_bytes());
+                    }
+                    out.push(Seed {
+                        target: SeedTarget::RecoveryText,
+                        name,
+                        bytes,
+                    });
+                }
+            }
+        }
+    }
     out
 }
 

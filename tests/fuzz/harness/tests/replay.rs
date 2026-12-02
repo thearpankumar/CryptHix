@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 25] = [
+const MIN_SEEDS: [(&str, usize); 29] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -67,6 +67,13 @@ const MIN_SEEDS: [(&str, usize); 25] = [
     ("vault_read", 14),
     // The same edit scripts on a vault whose root names a candidate tree.
     ("candidate_read", 14),
+    // TV-06: the keyring, epoch, vault signing key and device key files with their keys and
+    // vault IDs, each rule broken once; TV-08: the slot files; TV-16: the recovery texts with
+    // their vault IDs; TV-14: the configs, certificates and device sets with their pins.
+    ("key_file_open", 31),
+    ("slot_parse", 27),
+    ("recovery_decode", 22),
+    ("trust_open", 60),
 ];
 
 #[test]
