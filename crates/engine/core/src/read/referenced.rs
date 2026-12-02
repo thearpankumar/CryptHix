@@ -20,7 +20,9 @@ use crate::manifest::ManifestSigner;
 use crate::pack::LocKey;
 use crate::read::{TreeRoots, VaultReader};
 use crate::root::OpenedRoot;
-use crate::table::{BlobRef, CandidateEntry, EpochKeyring, IndirectSource, KeyEntry, PackCache};
+use crate::table::{
+    BlobRef, CandidateEntry, EpochKeyring, IndirectSource, KeyEntry, PackCache, PackRecord,
+};
 use crate::tree::{TreeReader, TreeRoot};
 
 /// Bounds of a walk.
@@ -107,7 +109,7 @@ pub fn referenced_shards(
     signers: &[ManifestSigner<'_>],
     limits: WalkLimits,
 ) -> Result<BTreeSet<ShardId>, ReadError> {
-    root.verified().features().check_write(Features::EMPTY)?;
+    check_features(root.verified().features())?;
     let log = ShardLog {
         inner: backend,
         read: Mutex::new(BTreeSet::new()),
@@ -120,13 +122,7 @@ pub fn referenced_shards(
         ReadMode::Cached,
         Some(&cache),
     )?;
-    if reader
-        .table
-        .iter()
-        .any(|record| record.k != 1 || record.m != 0)
-    {
-        return Err(FormatError::Feature.into());
-    }
+    check_layouts(reader.table.iter())?;
     count_locations(&reader)?;
     count_keys(&reader)?;
     walk_candidates(&reader, root.gc_candidates(), limits.candidate_entries)?;
@@ -136,6 +132,23 @@ pub fn referenced_shards(
         .lock()
         .map_err(|_| ReadError::Backend(BackendError::Unavailable))?;
     Ok(read.clone())
+}
+
+/// A root with a snapshot, erasure-coding or another feature bit this walk does not know
+/// references packs it cannot find, so the walk fails closed (FS-91, FS-21).
+fn check_features(features: Features) -> Result<(), FormatError> {
+    features.check_write(Features::EMPTY)
+}
+
+/// A pack with k above 1 or any parity is not walked: which of its shards a blob needs is the
+/// erasure coding item's to say, so the walk fails closed (FS-91).
+fn check_layouts<'a>(records: impl Iterator<Item = &'a PackRecord>) -> Result<(), FormatError> {
+    for record in records {
+        if record.k != 1 || record.m != 0 {
+            return Err(FormatError::Feature);
+        }
+    }
+    Ok(())
 }
 
 fn count_locations(reader: &VaultReader<'_>) -> Result<(), ReadError> {
@@ -212,20 +225,18 @@ fn walk_files(reader: &VaultReader<'_>, signers: &[ManifestSigner<'_>]) -> Resul
     );
     let mut index =
         TreeReader::<IndexEntry, _, _>::new(reader.roots.index.into(), reader.ring, source)?;
-    let mut files = Vec::new();
+    // Each file is walked as the iterator yields it, with its own location reader, so memory
+    // is one entry and the path of nodes to it and never a list of every file of the vault.
     let mut count = 0u64;
     for entry in index.iter() {
         let entry = entry?;
         count += 1;
         if let EntryKind::File(file) = entry.kind() {
-            files.push(*file);
+            walk_file(reader, file, signers)?;
         }
     }
     if count != reader.roots.index.leaf_count {
         return Err(FormatError::Merkle.into());
-    }
-    for file in &files {
-        walk_file(reader, file, signers)?;
     }
     Ok(())
 }
@@ -254,4 +265,55 @@ fn walk_file(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crypthix_crypto::hash::Hash32;
+    use crypthix_types::id::{Epoch, PackId};
+
+    use super::*;
+    use crate::pack::PackKind;
+
+    fn record(k: u8, m: u8) -> PackRecord {
+        PackRecord {
+            pack_id: PackId::try_from_bytes([1; 16]).expect("non-zero"),
+            pack_seq: 1,
+            size_class: 18,
+            k,
+            m,
+            shard_ids: (0..k + m)
+                .map(|n| ShardId::try_from_bytes([n + 1; 32]).expect("non-zero"))
+                .collect(),
+            pack_hash: Hash32::try_from_bytes([2; 32]).expect("non-zero"),
+            wrap_epoch: Epoch::try_new(1).expect("non-zero"),
+            wrap: [3; 104],
+            pack_kind: PackKind::Data,
+        }
+    }
+
+    #[test]
+    fn the_walk_refuses_a_pack_with_more_than_one_data_shard_or_any_parity() {
+        assert_eq!(check_layouts([record(1, 0), record(1, 0)].iter()), Ok(()));
+        for (k, m) in [(2, 0), (1, 1), (2, 1), (255, 0)] {
+            assert_eq!(
+                check_layouts([record(1, 0), record(k, m)].iter()),
+                Err(FormatError::Feature),
+                "k {k}, m {m}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_walk_refuses_a_root_with_the_snapshot_bit_or_an_unknown_incompatible_bit() {
+        // A snapshot root references packs this walk does not know how to find: refusing is the
+        // only safe answer, since the sweep would otherwise delete what a snapshot needs.
+        let snapshots = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
+        assert_eq!(check_features(snapshots), Err(FormatError::Feature));
+        let erasure = Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0);
+        assert_eq!(check_features(erasure), Err(FormatError::Feature));
+        let multi = Features::new(0, 0, 1 << Features::INCOMPAT_MULTI_WRITER);
+        assert_eq!(check_features(multi), Err(FormatError::Feature));
+        assert_eq!(check_features(Features::EMPTY), Ok(()));
+    }
 }

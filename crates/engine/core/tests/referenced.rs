@@ -6,13 +6,18 @@ use std::collections::BTreeSet;
 
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::manifest::ManifestSigner;
-use crypthix_core::read::{WalkLimits, referenced_shards};
+use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
 use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::write::{Base, Change};
 use crypthix_testkit::MemoryBackend;
-use crypthix_types::backend::Backend;
+use std::ops::ControlFlow;
+use std::sync::Mutex;
+
+use crypthix_types::backend::{Backend, BackendError, ByteRange, Capabilities, DeleteOutcome};
+use crypthix_types::backend::{ListEntry, ObjectMeta, PutMode, PutOutcome, ReadMode};
 use crypthix_types::id::ShardId;
 use crypthix_types::store_key::StoreKey;
+use crypthix_types::store_key::StorePrefix;
 use vault::{TestVault, committed, noise, path, put_owned};
 
 fn all_shards(backend: &MemoryBackend) -> BTreeSet<ShardId> {
@@ -405,4 +410,101 @@ fn a_candidate_list_over_the_walks_limit_stops_the_walk() {
         )
         .is_ok()
     );
+}
+
+/// A backend that notes every shard read through it, which the test uses as an oracle that
+/// shares no code with the walk under test.
+struct Log<'a> {
+    inner: &'a MemoryBackend,
+    read: Mutex<BTreeSet<ShardId>>,
+}
+
+impl Backend for Log<'_> {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn get(
+        &self,
+        key: &StoreKey,
+        range: ByteRange,
+        read: ReadMode,
+    ) -> Result<Vec<u8>, BackendError> {
+        if let StoreKey::Shard(id) = key {
+            let _ = self.read.lock().expect("lock").insert(*id);
+        }
+        self.inner.get(key, range, read)
+    }
+    fn stat(&self, key: &StoreKey) -> Result<Option<ObjectMeta>, BackendError> {
+        self.inner.stat(key)
+    }
+    fn put(&self, key: &StoreKey, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, BackendError> {
+        self.inner.put(key, bytes, mode)
+    }
+    fn list(
+        &self,
+        prefix: StorePrefix,
+        visit: &mut dyn FnMut(ListEntry) -> ControlFlow<()>,
+    ) -> Result<(), BackendError> {
+        self.inner.list(prefix, visit)
+    }
+    fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
+        self.inner.delete(key)
+    }
+}
+
+#[test]
+fn the_walk_names_the_packs_of_key_table_and_location_nodes_that_no_file_lookup_reads() {
+    // Most files are removed in the second commit. The oracle is `verify_trees`, a full read of
+    // every node of every tree, through a backend that logs shard reads: the walk must name at
+    // least those packs. Recorded: with the full reads of the walk (`count_keys`,
+    // `count_locations`) removed this test still passes, because the packs of every tree here
+    // are also read by the lookups of the one file left, so it guards the property and not
+    // those two calls (their removal survives).
+    use crypthix_core::write::WriterLimits;
+    let vault = TestVault::new().with_limits(
+        WriterLimits::DEFAULT
+            .with_meta_pack_class(18)
+            .with_data_pack_class(18),
+    );
+    let backend = MemoryBackend::new();
+    let changes = (0..400u64)
+        .map(|n| put_owned(&format!("f{n:04}"), ObjectClass::Ordinary, noise(200, n)))
+        .collect();
+    let first = commit(&vault, &backend, None, changes);
+    let removals = (1..400u64)
+        .map(|n| Change::Remove(path(&format!("f{n:04}"))))
+        .collect();
+    let second = commit(&vault, &backend, Some(&first), removals);
+    let log = Log {
+        inner: &backend,
+        read: Mutex::new(BTreeSet::new()),
+    };
+    let reader = VaultReader::open(
+        &log,
+        &vault.ring,
+        TreeRoots::from(&second),
+        ReadMode::Uncached,
+        None,
+    )
+    .expect("opens");
+    reader.verify_trees().expect("every node reads");
+    let trees = log.read.lock().expect("lock").clone();
+    let verifying = vault.signer.verifying_key();
+    let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
+    // The walk must name every pack that a node of any tree lies in, and the one file's chunks.
+    let walked = referenced_shards(
+        &backend,
+        &vault.ring,
+        &second,
+        &signers,
+        WalkLimits::DEFAULT,
+    )
+    .expect("walks");
+    assert!(
+        trees.is_subset(&walked),
+        "the walk missed {} shards that a node of a tree lies in",
+        trees.difference(&walked).count()
+    );
+    // And the removed files' data is not named: the walk is not simply everything.
+    assert!(walked.len() < all_shards(&backend).len());
 }
