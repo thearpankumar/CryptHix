@@ -1,0 +1,106 @@
+//! The error of a key-file operation.
+
+use std::error::Error;
+use std::fmt;
+
+use crypthix_crypto::cx_aead::SealError;
+use crypthix_crypto::key::KeyError;
+use crypthix_crypto::random::RandomError;
+use crypthix_crypto::root_secret::ShareSealError;
+use crypthix_crypto::secure_mem::MemError;
+use crypthix_types::backend::BackendError;
+use crypthix_types::format_error::FormatError;
+
+/// Why a key file or key could not be made or read. A format error says which check a file
+/// failed; a lack of protected memory, of randomness or a failing backend are reported apart,
+/// so none of them looks like tampering (FS-28).
+#[non_exhaustive]
+#[must_use]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum KeysError {
+    /// A file or wrap failed a check (FS-93).
+    Format(FormatError),
+    /// No protected memory (O1).
+    Memory(MemError),
+    /// The kernel gave no randomness (FS-01).
+    Random(RandomError),
+    /// The backend failed.
+    Backend(BackendError),
+}
+
+impl fmt::Display for KeysError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            KeysError::Format(_) => "a key file failed a check",
+            KeysError::Memory(_) => "no protected memory for a key",
+            KeysError::Random(_) => "no randomness for a key",
+            KeysError::Backend(_) => "the backend failed",
+        })
+    }
+}
+
+impl Error for KeysError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            KeysError::Format(error) => Some(error),
+            KeysError::Memory(error) => Some(error),
+            KeysError::Random(error) => Some(error),
+            KeysError::Backend(error) => Some(error),
+        }
+    }
+}
+
+impl From<FormatError> for KeysError {
+    fn from(error: FormatError) -> Self {
+        KeysError::Format(error)
+    }
+}
+
+impl From<MemError> for KeysError {
+    fn from(error: MemError) -> Self {
+        KeysError::Memory(error)
+    }
+}
+
+impl From<RandomError> for KeysError {
+    fn from(error: RandomError) -> Self {
+        KeysError::Random(error)
+    }
+}
+
+impl From<BackendError> for KeysError {
+    fn from(error: BackendError) -> Self {
+        KeysError::Backend(error)
+    }
+}
+
+impl From<KeyError> for KeysError {
+    fn from(error: KeyError) -> Self {
+        match error {
+            KeyError::Random(random) => KeysError::Random(random),
+            KeyError::Memory(memory) => KeysError::Memory(memory),
+            KeyError::Format(format) => KeysError::Format(format),
+            _ => KeysError::Format(FormatError::Schema),
+        }
+    }
+}
+
+impl From<SealError> for KeysError {
+    fn from(error: SealError) -> Self {
+        match error {
+            SealError::Random => KeysError::Random(RandomError),
+            // A writer's own label or length is wrong: a bug, never input.
+            _ => KeysError::Format(FormatError::Schema),
+        }
+    }
+}
+
+impl From<ShareSealError> for KeysError {
+    fn from(error: ShareSealError) -> Self {
+        match error {
+            ShareSealError::Memory(memory) => KeysError::Memory(memory),
+            ShareSealError::Seal(seal) => seal.into(),
+            _ => KeysError::Format(FormatError::Schema),
+        }
+    }
+}

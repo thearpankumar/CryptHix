@@ -1,1 +1,16 @@
-//! Key hierarchy, rotation, retirement, Shamir sharing, TPM and KMS.
+//! The key hierarchy (format spec sections 8, 9 and 13): root secret, keyring, epoch KEKs,
+//! the vault signing key, share slots and the printed recovery share.
+//!
+//! Every key file is made and read here and nowhere else; the wraps and the secrets they hold
+//! never leave [`crypthix_crypto`]'s key types (backlog rule 9).
+
+mod epoch_file;
+mod error;
+mod frame;
+mod keyring_file;
+mod vault_sign_file;
+
+pub use epoch_file::{EpochFile, open_epoch_file, seal_epoch_file};
+pub use error::KeysError;
+pub use keyring_file::{open_keyring_file, seal_keyring_file};
+pub use vault_sign_file::{open_vault_sign_file, seal_vault_sign_file};
