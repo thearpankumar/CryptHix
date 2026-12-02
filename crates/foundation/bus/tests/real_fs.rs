@@ -37,8 +37,8 @@ fn create_read_rename_remove_list() {
     );
     assert_eq!(real.read("a.tmp", 100).expect("reads"), b"hello");
     assert_eq!(
-        real.read("a.tmp", 3).expect("reads"),
-        b"hel",
+        real.read("a.tmp", 2).expect("reads"),
+        b"he",
         "at most max_len bytes"
     );
     real.rename("a.tmp", "a.chx").expect("renames");
