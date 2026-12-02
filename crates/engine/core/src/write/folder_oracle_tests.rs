@@ -581,3 +581,69 @@ fn the_cursor_answers_as_the_tree_does_and_reads_once_for_a_batch() {
         "{sequential} reads in key order against {single} for single lookups"
     );
 }
+
+/// A reader of the tree a commit of `names` (files of a few bytes) made.
+fn tree_of<'v>(
+    vault: &'v TestVault,
+    backend: &'v MemoryBackend,
+    names: &[&str],
+) -> crate::read::VaultReader<'v> {
+    use crate::read::{TreeRoots, VaultReader};
+    use crypthix_types::backend::ReadMode;
+
+    let changes: Vec<Change<'static>> = names
+        .iter()
+        .map(|name| put_owned(name, ObjectClass::Ordinary, vec![1; 20]))
+        .collect();
+    let root = vault.open_root(
+        &committed(
+            vault
+                .commit_to(backend, Base::Empty, changes)
+                .expect("commits"),
+        ),
+        &LastAccepted::Nothing,
+    );
+    VaultReader::open(
+        backend,
+        &vault.ring,
+        TreeRoots::from(&root),
+        ReadMode::Cached,
+        None,
+    )
+    .expect("opens")
+}
+
+/// The folders above the target of a move are compared with what the commit made: a new tree
+/// without them is `Binding`, with no base to walk (so nothing else of the check can find it).
+#[test]
+fn the_folders_above_the_target_of_a_move_are_compared() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let new = tree_of(&vault, &backend, &["m"]);
+    let mut oracle = Oracle::default();
+    oracle.record(Step::Rename(b"a".to_vec(), b"q/r".to_vec()));
+    assert_eq!(
+        oracle.verify(None, &new),
+        Err(crate::error::ReadError::Format(FormatError::Binding))
+    );
+    // With the folder there the same move passes.
+    let backend = MemoryBackend::new();
+    let new = tree_of(&vault, &backend, &["q/r/x"]);
+    assert_eq!(oracle.verify(None, &new), Ok(()));
+}
+
+/// Where a base key ends up is compared too: a tree that dropped the folder and never made it at
+/// its new path passes the comparisons of the old path and fails this one alone.
+#[test]
+fn where_a_moved_key_ends_up_is_compared() {
+    let vault = TestVault::new();
+    let (base_backend, new_backend) = (MemoryBackend::new(), MemoryBackend::new());
+    let base = tree_of(&vault, &base_backend, &["a/f"]);
+    let new = tree_of(&vault, &new_backend, &["m"]);
+    let mut oracle = Oracle::default();
+    oracle.record(Step::Rename(b"a".to_vec(), b"c".to_vec()));
+    assert_eq!(
+        oracle.verify(Some(&base), &new),
+        Err(crate::error::ReadError::Format(FormatError::Binding))
+    );
+}
