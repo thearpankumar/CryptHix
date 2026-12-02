@@ -1004,6 +1004,47 @@ fn opening_refuses_a_folder_with_more_names_than_a_queue_can_hold() {
     ));
 }
 
+/// T-100, M-52: an older mark is removed only after the newest verifies, so a damaged newest
+/// mark loses nothing on a plain open, and a retrusting open falls back to the newest older mark
+/// that verifies instead of starting the sender's window from nothing.
+#[test]
+fn a_damaged_newest_mark_keeps_the_older_ones_and_a_retrust_falls_back_to_them() {
+    let wrong_key = MacKey::from_bytes([0x62; 32]).expect("key");
+    let (disk, shared) = fs();
+    let clock = TestClock::at(1_000);
+    disk.plant(
+        &name_of(1, 3, "done"),
+        &job_file(1, 3, (900, 5_000), &key()),
+    );
+    disk.plant(
+        &name_of(1, 5, "done"),
+        &job_file(1, 5, (900, 5_000), &wrong_key),
+    );
+    assert!(matches!(
+        open_with(shared.clone(), &clock, QueueLimits::default()),
+        Err(BusError::Format(FormatError::Signature))
+    ));
+    assert!(
+        disk.content(&name_of(1, 3, "done")).is_some(),
+        "the older mark is not removed before the newest verifies"
+    );
+    let (queue, report) = crypthix_bus::EmbeddedQueue::open_retrusting(
+        shared.clone(),
+        clock.clone(),
+        common::identity(),
+        QueueLimits::default(),
+    )
+    .expect("a retrusting open goes past the mark");
+    assert_eq!(report.marks_reset, 1);
+    assert!(disk.content(&name_of(1, 5, "done")).is_none(), "removed");
+    assert!(
+        disk.content(&name_of(1, 3, "done")).is_some(),
+        "the newest mark that verifies is kept"
+    );
+    // The window continues after the older mark, not from 1.
+    assert_eq!(publish_one(&queue, 1, 1).seq, seq(4));
+}
+
 /// T-100, M-52: the one way past a damaged mark is explicit.
 #[test]
 fn a_mark_that_does_not_verify_is_discarded_only_by_an_explicit_retrust() {

@@ -205,8 +205,9 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
     }
 
     /// [`open`](Self::open) that discards a replay mark that does not verify, with every sender
-    /// whose mark it discards starting its window afresh: a job the sender had acknowledged
-    /// before can be accepted again (a replay), like a device that has lost its state
+    /// whose mark it discards falling back to its newest older mark that verifies, or starting
+    /// its window afresh if none does: a job the sender had acknowledged after that mark can be
+    /// accepted again (a replay), like a device that has lost its state
     /// (FS-81, W5). It is the one way past a damaged mark, and is for a protected action of the
     /// daemon that has asked the user (A14) and logged it, never for a normal start. The count
     /// is in [`OpenReport::marks_reset`]. A mark that is damaged by a read error is not
@@ -294,9 +295,12 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
         Ok(())
     }
 
-    /// Reads the newest `.done` file of each sender and checks it as a job. Older ones are garbage
-    /// of a crash between an acknowledgement and its clean-up. With `retrust` a mark that was read
-    /// and does not verify is removed instead of stopping the open.
+    /// Takes, for each sender, the newest `.done` file that checks as a job as its replay mark.
+    /// Older ones are garbage of a crash between an acknowledgement and its clean-up. Nothing is
+    /// removed until every sender's mark is settled, so a plain open that stops at a mark that
+    /// does not verify leaves every file as it was. With `retrust` a mark that was read and does
+    /// not verify is removed, and the sender falls back to its newest older mark that verifies
+    /// (a smaller window than the lost one, never none while one verifies).
     fn load_marks(
         &self,
         found: &[(SenderId, JobSeq, Stage, u64)],
@@ -304,32 +308,42 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
         report: &mut OpenReport,
         retrust: bool,
     ) -> Result<(), BusError> {
-        let mut newest: BTreeMap<SenderId, u64> = BTreeMap::new();
+        let mut marks: BTreeMap<SenderId, Vec<JobSeq>> = BTreeMap::new();
         for (sender, seq, stage, _) in found {
             if *stage == Stage::Done {
-                let entry = newest.entry(*sender).or_default();
-                *entry = (*entry).max(seq.get());
+                marks.entry(*sender).or_default().push(*seq);
             }
         }
-        for (sender, seq, stage, _) in found {
-            if *stage != Stage::Done {
-                continue;
-            }
-            let name = queue_name::file_name(sender, *seq, Stage::Done);
-            if newest.get(sender) != Some(&seq.get()) {
-                self.fs.remove(&name)?;
-                continue;
-            }
-            match self.verify(&name, sender, *seq) {
-                Ok(()) => state.senders.entry(*sender).or_default().done = seq.get(),
-                Err(BusError::Format(_)) if retrust => {
-                    self.fs.remove(&name)?;
-                    report.marks_reset += 1;
+        let mut discard: Vec<String> = Vec::new();
+        let mut garbage: Vec<String> = Vec::new();
+        let mut kept: Vec<(SenderId, u64)> = Vec::new();
+        for (sender, mut seqs) in marks {
+            seqs.sort_unstable_by_key(|seq| std::cmp::Reverse(seq.get()));
+            let mut chosen = None;
+            for seq in seqs {
+                let name = queue_name::file_name(&sender, seq, Stage::Done);
+                if chosen.is_some() {
+                    garbage.push(name);
+                    continue;
                 }
-                Err(error) => return Err(error),
+                match self.verify(&name, &sender, seq) {
+                    Ok(()) => chosen = Some(seq.get()),
+                    Err(BusError::Format(_)) if retrust => discard.push(name),
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(done) = chosen {
+                kept.push((sender, done));
             }
         }
-        if report.marks_reset > 0 {
+        for (sender, done) in kept {
+            state.senders.entry(sender).or_default().done = done;
+        }
+        report.marks_reset += discard.len();
+        for name in discard.iter().chain(&garbage) {
+            self.fs.remove(name)?;
+        }
+        if !discard.is_empty() {
             self.fs.sync_dir()?;
         }
         Ok(())
