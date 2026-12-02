@@ -4,6 +4,7 @@ mod candidates;
 mod chunk_limits;
 mod object_read;
 mod referenced;
+mod reseal;
 mod tree_roots;
 mod vault_reader;
 mod verify_changes;

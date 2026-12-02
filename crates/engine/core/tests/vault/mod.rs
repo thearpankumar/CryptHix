@@ -18,7 +18,7 @@ use crypthix_core::root::{
 };
 use crypthix_core::table::{EpochKeyring, EpochKeys, PackCache};
 use crypthix_core::write::{
-    Base, Change, CommitOutcome, CommitParams, RootExtras, Writer, WriterLimits,
+    Base, Change, CommitOutcome, CommitParams, RootExtras, RotateParams, Writer, WriterLimits,
 };
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
@@ -71,6 +71,8 @@ pub(crate) struct TestVault {
     pub(crate) signer: SigningKey,
     pub(crate) kek: KdfKey,
     pub(crate) epoch: Epoch,
+    /// The hash of the active epoch's key file that the root names.
+    pub(crate) epoch_hash: Hash32,
     pub(crate) config: ConfigFacts,
     pub(crate) set: DeviceSetFacts,
     pub(crate) certificates: Vec<VerifiedCertificate>,
@@ -80,6 +82,99 @@ pub(crate) struct TestVault {
 }
 
 impl TestVault {
+    /// Makes `epoch` known to the ring with a KEK of `byte`s (the old epochs stay), without
+    /// making it active.
+    pub(crate) fn learn_epoch(&mut self, epoch: u32, byte: u8) -> KdfKey {
+        let epoch = Epoch::try_new(epoch).expect("non-zero");
+        let kek = KdfKey::from_bytes([byte; 32]).expect("non-zero");
+        self.ring
+            .insert(EpochKeys::derive(&kek, self.vault_id, epoch).expect("derives"))
+            .expect("inserts");
+        kek
+    }
+
+    /// Rotates `base` to `epoch` (learned with [`learn_epoch`](Self::learn_epoch), KEK byte
+    /// `byte`, key file hash `hash(byte)`). The vault itself stays on its epoch until
+    /// [`switch_to`](Self::switch_to).
+    pub(crate) fn rotate_to(
+        &self,
+        backend: &dyn Backend,
+        base: &OpenedRoot,
+        epoch: u32,
+        byte: u8,
+    ) -> Result<CommitOutcome, WriteError> {
+        self.rotate_with(backend, base, epoch, byte, &[], &[], 1_700_000_100)
+    }
+
+    /// [`rotate_to`](Self::rotate_to) with the retirement inputs and the clock.
+    #[expect(clippy::too_many_arguments, reason = "a test helper")]
+    pub(crate) fn rotate_with(
+        &self,
+        backend: &dyn Backend,
+        base: &OpenedRoot,
+        epoch: u32,
+        byte: u8,
+        replaced_at: &[(Epoch, u64)],
+        needed: &[Epoch],
+        now: u64,
+    ) -> Result<CommitOutcome, WriteError> {
+        let kek = KdfKey::from_bytes([byte; 32]).expect("non-zero");
+        let config = VerifiedConfig::from_verified(self.config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let active =
+            ActiveEpoch::from_verified(Epoch::try_new(epoch).expect("non-zero"), hash(byte), &kek);
+        let commit = CommitParams {
+            inputs: RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &self.certificates,
+                active_epoch: &active,
+            },
+            signer: &self.signer,
+            device_id: self.device_id,
+            other_signers: &[],
+            extras: RootExtras::of(base),
+            min_format_version: 0,
+            features: Features::EMPTY,
+            now,
+        };
+        let params = RotateParams {
+            commit: &commit,
+            replaced_at,
+            needed,
+            policy: crypthix_core::root::RotationPolicy::default(),
+        };
+        Writer::new(backend, &self.ring, &self.gear, self.limits).rotate(base, &params)
+    }
+
+    /// Opens a root file written under `epoch` (KEK byte `byte`) without changing the vault.
+    pub(crate) fn open_root_as(&self, file: &[u8], epoch: u32, byte: u8) -> OpenedRoot {
+        let kek = KdfKey::from_bytes([byte; 32]).expect("non-zero");
+        let config = VerifiedConfig::from_verified(self.config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let active =
+            ActiveEpoch::from_verified(Epoch::try_new(epoch).expect("non-zero"), hash(byte), &kek);
+        let inputs = RootInputs {
+            config: &config,
+            device_set: &set,
+            certificates: &self.certificates,
+            active_epoch: &active,
+        };
+        ParsedRoot::parse(file, &config)
+            .expect("parses")
+            .verify(&inputs, &LastAccepted::Nothing)
+            .expect("verifies")
+            .open(&active)
+            .expect("opens")
+    }
+
+    /// Makes `epoch` (learned, KEK byte `byte`, file hash `hash(byte)`) the vault's active one.
+    pub(crate) fn switch_to(&mut self, epoch: u32, byte: u8) {
+        self.epoch = Epoch::try_new(epoch).expect("non-zero");
+        self.kek = KdfKey::from_bytes([byte; 32]).expect("non-zero");
+        self.epoch_hash = hash(byte);
+    }
+
     pub(crate) fn new() -> Self {
         let vault_id = VaultId::try_from_bytes([1; 16]).expect("non-zero");
         let device_id = DeviceId::try_from_bytes([8; 16]).expect("non-zero");
@@ -124,6 +219,7 @@ impl TestVault {
             signer,
             kek: kek(),
             epoch,
+            epoch_hash: hash(12),
             ring,
             limits: WriterLimits::DEFAULT,
         }
@@ -183,7 +279,7 @@ impl TestVault {
         let (config, set, active) = (
             VerifiedConfig::from_verified(self.config),
             VerifiedDeviceSet::from_verified(self.set.clone()),
-            ActiveEpoch::from_verified(self.epoch, hash(12), &self.kek),
+            ActiveEpoch::from_verified(self.epoch, self.epoch_hash, &self.kek),
         );
         let mut extras = match base {
             Base::After(root) => RootExtras::of(root),
@@ -219,7 +315,7 @@ impl TestVault {
     ) -> Result<CommitOutcome, WriteError> {
         let config = VerifiedConfig::from_verified(self.config);
         let set = VerifiedDeviceSet::from_verified(self.set.clone());
-        let active = ActiveEpoch::from_verified(self.epoch, hash(12), &self.kek);
+        let active = ActiveEpoch::from_verified(self.epoch, self.epoch_hash, &self.kek);
         let mut extras = match base {
             Base::After(root) => RootExtras::of(root),
             Base::Empty => Self::extras(),
@@ -246,7 +342,7 @@ impl TestVault {
     pub(crate) fn open_root(&self, file: &[u8], last: &LastAccepted) -> OpenedRoot {
         let config = VerifiedConfig::from_verified(self.config);
         let set = VerifiedDeviceSet::from_verified(self.set.clone());
-        let active = ActiveEpoch::from_verified(self.epoch, hash(12), &self.kek);
+        let active = ActiveEpoch::from_verified(self.epoch, self.epoch_hash, &self.kek);
         let inputs = RootInputs {
             config: &config,
             device_set: &set,

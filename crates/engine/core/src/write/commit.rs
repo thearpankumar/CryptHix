@@ -182,10 +182,10 @@ const ROOT_FILE_LIMIT: u64 = (1 << 20) + 1;
 
 /// Writes commits to a backend.
 pub struct Writer<'a> {
-    backend: &'a dyn Backend,
-    ring: &'a EpochKeyring,
+    pub(crate) backend: &'a dyn Backend,
+    pub(crate) ring: &'a EpochKeyring,
     gear: &'a GearTable,
-    limits: WriterLimits,
+    pub(crate) limits: WriterLimits,
 }
 
 impl<'a> Writer<'a> {
@@ -285,9 +285,9 @@ impl<'a> Writer<'a> {
         }
         let changes = self.bounded(changes)?;
         let epoch = params.inputs.active_epoch.epoch();
+        Self::check_epoch(base, epoch)?;
         let verifying = params.signer.verifying_key();
-        let own = ManifestSigner::new(&verifying, params.device_id);
-        let mut signers = vec![own];
+        let mut signers = vec![ManifestSigner::new(&verifying, params.device_id)];
         signers.extend_from_slice(params.other_signers);
         let vault_id = *self.ring.vault_id();
         let store = PackStore {
@@ -395,6 +395,22 @@ impl<'a> Writer<'a> {
         self.seal_and_put(base, roots, params, candidate_root)
     }
 
+    /// A commit never mixes epochs in one root: only a rotation changes the active epoch.
+    fn check_epoch(base: Base<'_>, epoch: Epoch) -> Result<(), WriteError> {
+        let Base::After(root) = base else {
+            return Ok(());
+        };
+        let active = root
+            .epochs()
+            .iter()
+            .find(|entry| entry.state == crate::root::EpochState::Active);
+        if active.map(|entry| entry.epoch) == Some(epoch) {
+            Ok(())
+        } else {
+            Err(WriteError::EpochMismatch)
+        }
+    }
+
     /// The commit's changes, at most `max_changes`: what a commit holds grows with them, so the
     /// number is bounded before anything is stored (one more than the limit is enough to know,
     /// however long the iterator is).
@@ -453,7 +469,7 @@ impl<'a> Writer<'a> {
         })
     }
 
-    fn seal_and_put(
+    pub(crate) fn seal_and_put(
         &self,
         base: Base<'_>,
         roots: TreeRoots,
@@ -804,7 +820,7 @@ fn note_caches(
 }
 
 /// The sequence number of the first pack a commit adds: one past the highest of the base table.
-fn next_pack_seq(base: Option<&VaultReader<'_>>) -> u64 {
+pub(crate) fn next_pack_seq(base: Option<&VaultReader<'_>>) -> u64 {
     base.map_or(1, |reader| {
         reader
             .pack_table()

@@ -41,9 +41,16 @@ mod overlay;
 mod overlay_tests;
 mod pack_store;
 mod reuse;
+mod rotate;
+mod rotate_check;
+#[cfg(test)]
+pub(crate) mod rotate_faults;
+#[cfg(all(test, feature = "vectors"))]
+mod rotate_tests;
 
 pub(crate) use reuse::{Absent, Reuse, record_has_candidate};
 
 pub use limits::WriterLimits;
 
 pub use commit::{Base, Change, CommitOutcome, CommitParams, RootExtras, Writer};
+pub use rotate::RotateParams;

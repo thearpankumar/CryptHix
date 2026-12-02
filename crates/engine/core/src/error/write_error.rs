@@ -91,6 +91,11 @@ pub enum WriteError {
     /// path whose file this commit made is not put again (FS-96 rule 7, FS-68). Nothing was
     /// sealed or written. A caller that wants the last content sends one put.
     AlreadyMade,
+    /// The commit's active epoch is not the active epoch of the root it builds on, or a rotation
+    /// was asked for an epoch that does not follow the root's: a commit never mixes epochs in
+    /// one root. After a rotation landed, a writer that still holds the old epoch gets this and
+    /// retries with the new root and the new epoch; nothing was written (FS-90).
+    EpochMismatch,
 }
 
 impl fmt::Display for WriteError {
@@ -113,6 +118,9 @@ impl fmt::Display for WriteError {
                 "the pack table would hold more packs than a reader accepts"
             }
             WriteError::AlreadyMade => "the commit already made this version of the object",
+            WriteError::EpochMismatch => {
+                "the active epoch is not the one of the root the commit builds on"
+            }
         })
     }
 }
@@ -133,7 +141,8 @@ impl Error for WriteError {
             | WriteError::Candidate
             | WriteError::TooManyChanges
             | WriteError::PackTableFull
-            | WriteError::AlreadyMade => None,
+            | WriteError::AlreadyMade
+            | WriteError::EpochMismatch => None,
         }
     }
 }

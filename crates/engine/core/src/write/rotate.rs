@@ -1,0 +1,305 @@
+//! KEK rotation: one commit that re-seals everything of the root under a new epoch (FS-90).
+//!
+//! The rotation reads the five trees of the base root in order and writes each again through
+//! the tree writer under the new epoch's keys (so every node is cut by the new `K_split`, FS-95
+//! item 6), opens every DEK wrap and pack-key wrap and wraps the same key under the new epoch,
+//! and puts one root that names the new epoch as the only active one. It is one commit: until
+//! the root is linked the base root is current and complete, and a crash leaves only
+//! unreferenced shards. Data packs and manifests are never read or written (W4).
+
+use std::collections::BTreeMap;
+
+use crypthix_types::id::Epoch;
+
+use crate::blob::MetaKind;
+use crate::error::WriteError;
+use crate::read::{TreeRoots, VaultReader};
+use crate::root::{EpochEntry, EpochState, OpenedRoot, RotationPolicy, advance_set, rotated_set};
+use crate::table::{BlobRef, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable};
+use crate::tree::TreeRoot;
+use crate::write::blob_placer::BlobPlacer;
+use crate::write::commit::next_pack_seq;
+use crate::write::located_placer::LocatedPlacer;
+use crate::write::meta_packs::MetaPacks;
+use crate::write::pack_store::{Outputs, PackStore, StoredNodes};
+use crate::write::rotate_check::Resealed;
+use crate::write::{CommitOutcome, CommitParams, RootExtras, Writer};
+
+/// What a rotation takes besides the base root.
+pub struct RotateParams<'a> {
+    /// The verified inputs, signer and clock of the new root. `inputs.active_epoch` is the new
+    /// epoch: the one after the base root's active epoch, with its KEK and key file hash. The
+    /// `extras` of the commit are ignored: the new root carries the base root's own.
+    pub commit: &'a CommitParams<'a>,
+    /// For each replaced epoch, when the epoch that replaced it was created (from that key
+    /// file), so a grace period can end.
+    pub replaced_at: &'a [(Epoch, u64)],
+    /// The epochs a retained root, snapshot or window still lists live: none is retired.
+    pub needed: &'a [Epoch],
+    /// The grace period.
+    pub policy: RotationPolicy,
+}
+
+impl Writer<'_> {
+    /// Rotates the epoch KEK of the vault: one commit on top of `base` in which every index,
+    /// key-table, location, pack-table and candidate node, every DEK wrap and every pack-key
+    /// wrap is sealed under the new epoch, and the new epoch is the only active one.
+    ///
+    /// The epoch set of the new root is computed first (so a refusal stores nothing): epochs
+    /// older than the base's advance by [`advance_set`], the base's active epoch becomes
+    /// `Verified` (nothing of the new root uses it, which the final check proves) and the new
+    /// one is `Active`. The final check then reads every node of the new trees from the store
+    /// and compares each entry with the base tree's: an entry lost, changed, added or left under
+    /// another epoch, a wrap that holds another key, or a node that is not new, stops the
+    /// rotation before the root is put.
+    ///
+    /// A rotation that loses the compare-and-swap is [`CommitOutcome::LostRace`]; a commit on
+    /// top of the new root with the old epoch is `EpochMismatch`.
+    ///
+    /// # Errors
+    ///
+    /// `Format(Binding)` if the new epoch is not the base's next, `Format(Limit)` if the live
+    /// epochs alone would pass the cap, `Format(MissingKey)` for an epoch the keyring lacks,
+    /// `EpochMismatch` if the base's active epoch is not the one before the new epoch's, and the
+    /// errors of any step of a commit.
+    pub fn rotate(
+        &self,
+        base: &OpenedRoot,
+        params: &RotateParams<'_>,
+    ) -> Result<CommitOutcome, WriteError> {
+        if !self.limits.is_valid() {
+            return Err(crypthix_types::format_error::FormatError::Limit.into());
+        }
+        let commit = params.commit;
+        let active = &commit.inputs.active_epoch;
+        let epoch = active.epoch();
+        // Epoch set first, so a refused rotation stores nothing.
+        let advanced = advance_set(
+            base.epochs(),
+            params.replaced_at,
+            params.needed,
+            commit.now,
+            params.policy,
+        );
+        let set = rotated_set(
+            &advanced,
+            EpochEntry {
+                epoch,
+                file_hash: *active.file_hash(),
+                state: EpochState::Active,
+            },
+        )?;
+        // Both epochs' keys must be held before anything is read or written.
+        self.ring.get(epoch)?;
+        let store = PackStore {
+            backend: self.backend,
+            ring: self.ring,
+            epoch,
+        };
+        let cache = PackCache::new(self.limits.pack_cache_bytes);
+        let reader =
+            VaultReader::open_for_commit(self.backend, self.ring, TreeRoots::from(base), &cache)?;
+        let written = self.write_new_trees(&reader, base, commit, &store)?;
+        // The final check, from the medium, with caches made for it alone.
+        let final_cache = PackCache::new(self.limits.pack_cache_bytes);
+        let fresh = VaultReader::open_for_commit(
+            self.backend,
+            self.ring,
+            written.roots.clone(),
+            &final_cache,
+        )?;
+        let old_cache = PackCache::new(self.limits.pack_cache_bytes);
+        let old = VaultReader::open_for_commit(
+            self.backend,
+            self.ring,
+            TreeRoots::from(base),
+            &old_cache,
+        )?;
+        fresh.verify_rotation(
+            &old,
+            &Resealed {
+                nodes: written.out.nodes.stored(),
+                locations: &written.new_locations,
+                records: &written.new_records,
+                active: epoch,
+                candidates: match (
+                    base.gc_candidates().filter(|r| r.count > 0),
+                    &written.candidates,
+                ) {
+                    (Some(before), Some(after)) => Some((before, after)),
+                    _ => None,
+                },
+            },
+        )?;
+        let mut extras = RootExtras::of(base);
+        extras.epochs = set;
+        let sealed = CommitParams {
+            inputs: commit.inputs,
+            signer: commit.signer,
+            device_id: commit.device_id,
+            other_signers: &[],
+            extras,
+            min_format_version: commit.min_format_version,
+            features: commit.features,
+            now: commit.now,
+        };
+        self.seal_and_put(
+            crate::write::Base::After(base),
+            written.roots,
+            &sealed,
+            written.candidates,
+        )
+    }
+}
+
+/// What a rotation stored.
+struct NewTrees {
+    roots: TreeRoots,
+    candidates: Option<TreeRoot<BlobRef>>,
+    new_locations: BTreeMap<Vec<u8>, Option<LocationEntry>>,
+    new_records: Vec<PackRecord>,
+    out: Outputs,
+}
+
+impl Writer<'_> {
+    /// Writes the five trees again under the new epoch, and the packs their nodes lie in.
+    fn write_new_trees(
+        &self,
+        reader: &VaultReader<'_>,
+        base: &OpenedRoot,
+        commit: &CommitParams<'_>,
+        store: &PackStore<'_>,
+    ) -> Result<NewTrees, WriteError> {
+        let epoch = store.epoch;
+        let verifying = commit.signer.verifying_key();
+        let mut out = Outputs {
+            records: Vec::new(),
+            locations: BTreeMap::new(),
+            nodes: StoredNodes::default(),
+            next_seq: next_pack_seq(Some(reader)),
+            room: self
+                .limits
+                .pack_records
+                .saturating_sub(reader.roots.pack_table.count),
+            byte_room: self
+                .limits
+                .pack_table_bytes
+                .saturating_sub(reader.table.weight()),
+        };
+        if reader.roots.pack_table.count >= self.limits.pack_records
+            || reader.table.weight() >= self.limits.pack_table_bytes
+        {
+            return Err(WriteError::PackTableFull);
+        }
+        let mut meta = MetaPacks::new(self.limits, self.ring, epoch, verifying, commit.device_id);
+        meta.release();
+        let keys = self.ring.get(epoch)?;
+        // The pack keys are wrapped first, under the new epoch, from the old table.
+        let rewrapped = reader.rewrapped_records(epoch)?;
+        // The trees whose nodes are found by blob ID.
+        let index_key = keys.meta_key(MetaKind::Index)?;
+        let place = BlobPlacer::new(
+            store,
+            &mut out,
+            &mut meta,
+            MetaKind::Index,
+            index_key,
+            epoch,
+        );
+        let index = reader.reseal_index(place, index_key.split_key())?;
+        let key_key = keys.meta_key(MetaKind::KeyTable)?;
+        let place = BlobPlacer::new(
+            store,
+            &mut out,
+            &mut meta,
+            MetaKind::KeyTable,
+            key_key,
+            epoch,
+        );
+        let key_table = reader.reseal_key_table(place, key_key.split_key(), epoch)?;
+        let candidates: Option<TreeRoot<crate::table::BlobRef>> =
+            match base.gc_candidates().filter(|root| root.count > 0) {
+                Some(root) => {
+                    let key = keys.meta_key(MetaKind::GcCandidate)?;
+                    let place = BlobPlacer::new(
+                        store,
+                        &mut out,
+                        &mut meta,
+                        MetaKind::GcCandidate,
+                        key,
+                        epoch,
+                    );
+                    Some(reader.reseal_candidates(root.clone(), place, key.split_key())?)
+                }
+                None => None,
+            };
+        // The location tree: its own entries and one for each node written above.
+        let added = std::mem::take(&mut out.locations);
+        let new_locations = added.clone();
+        let location_key = keys.meta_key(MetaKind::Location)?;
+        let place = LocatedPlacer::new(
+            store,
+            &mut out,
+            &mut meta,
+            MetaKind::Location,
+            location_key,
+            epoch,
+        );
+        let location = reader.reseal_locations(added, place, location_key.split_key())?;
+        meta.flush(store, &mut out)?;
+        let new_records: Vec<PackRecord> = std::mem::take(&mut out.records);
+        let pack_table =
+            self.write_resealed_table(reader, rewrapped, &new_records, &mut out, commit, store)?;
+        Ok(NewTrees {
+            roots: TreeRoots {
+                index,
+                key_table,
+                location,
+                pack_table,
+            },
+            candidates,
+            new_locations,
+            new_records,
+            out,
+        })
+    }
+}
+
+impl Writer<'_> {
+    /// The pack table: every old record rewrapped, then the packs written here, its nodes in
+    /// packs of their own (the table lists every pack but its own, FS-58).
+    fn write_resealed_table(
+        &self,
+        reader: &VaultReader<'_>,
+        rewrapped: Vec<PackRecord>,
+        new_records: &[PackRecord],
+        out: &mut Outputs,
+        commit: &CommitParams<'_>,
+        store: &PackStore<'_>,
+    ) -> Result<TreeRoot<LocatedRef>, WriteError> {
+        let epoch = store.epoch;
+        let mut all = rewrapped;
+        all.extend(new_records.iter().cloned());
+        let table = PackTable::from_records(all).map_err(WriteError::PackTable)?;
+        out.room = u64::MAX;
+        out.byte_room = self
+            .limits
+            .pack_inline_bytes
+            .saturating_sub(reader.table.inline_weight());
+        let mut own = MetaPacks::new(
+            self.limits,
+            self.ring,
+            epoch,
+            commit.signer.verifying_key(),
+            commit.device_id,
+        );
+        own.release();
+        let key = self.ring.get(epoch)?.meta_key(MetaKind::PackTable)?;
+        let place = LocatedPlacer::new(store, out, &mut own, MetaKind::PackTable, key, epoch);
+        let root = table.write(place, key.split_key())?;
+        if root.count > self.limits.pack_records {
+            return Err(WriteError::PackTableFull);
+        }
+        Ok(root)
+    }
+}
