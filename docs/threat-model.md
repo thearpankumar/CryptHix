@@ -510,6 +510,7 @@ Named in the terms used by TUF and SUNDR.
 | T-55 | **Old key leak.** A KEK or DEK found in an old backup decrypts data of its epoch | I | F8 | 12 | — |
 | T-56 | **Removed member keeps copies.** Old shards plus old wrapped keys | I | F8 | 11 | — |
 | T-95 | **Token theft and stale revocation.** Biscuit tokens stored in `.git-credentials` or similar are stolen; holders attenuate tokens offline; revocation lists reach verifiers late | S, E | F8, F9 | 6, 11 | — |
+| T-99 | **A KEK rotation that loses or mixes keys.** A rotation that re-wraps DEKs and pack keys and re-seals the trees in steps can leave a DEK wrap, pack-key wrap or tree node openable only under a retired KEK (data lost once the epoch is retired), lose the vault if a crash comes between steps, let a retired KEK go on opening new data, push a re-sealed node over the size bound (FS-95), put a root with two active epochs, or retire an epoch a retained root still needs; a commit that runs during a rotation can mix epochs in one root | T, D | F8 | 2, 12 | Kopia's maintenance lessons (a deletion decided without seeing every recent write loses data) |
 
 ### 7.9 Releases, post-quantum and metadata
 
@@ -691,6 +692,7 @@ These have no feature ID. They attach to existing backlog items and are checked 
 | M-48 | **Release hygiene.** `cargo-vet`, Actions pinned by commit SHA, crates.io trusted publishing, builds without secrets, reserved package and extension names, signed extensions and installers, a `SECURITY.md` with a disclosure process and a plan for a stolen signing key | T-57, T-96 | P0 onwards, 1.0 |
 | M-49 | **Privacy limits.** Retention limits on the deny log, baselines and incident data; region constraints in shard placement; DPIA guidance before team folders | T-97 | E9 (P4), U6 (P5) |
 | M-50 | **Bounded tree nodes.** One fixed size for every node of all five trees (2 MiB of CBOR) beside the 4,096 entries, a deterministic split rule that counts the exact encoded size and cuts at keyed boundaries (a keyed hash `K_split_e` of the names, a minimum of 16 items between natural cuts, forced cuts at the bounds whatever the keys are, so the depth and the shrinking of every level hold with no assumption about the key and only the length of a stretch of nodes rests on it, FS-95), a cap of 1,024 bytes on the unknown keys an entry keeps, the size checked from the length before a node is decrypted or decoded, and writers that refuse what readers reject, so no sequence of valid entries can stop a build and no hostile node costs more than 2 MiB of plaintext | T-98, T-39 | Format spec v0 (P1), encrypt pipeline part 5b and part 7c; [spec FS-95](format-spec.md#21-traceability) |
+| M-51 | **Atomic, checked KEK rotation.** A rotation is one commit: the five trees are written again through the tree writer under the new epoch, every DEK wrap and pack-key wrap is opened and wrapped again, and one root names the new epoch as the only active one, put with the no-replace link after a final check that reads every new node from the store and compares every entry with the base trees (a wrap must hold the very key the old one held); the old root stays current until then, so a crash leaves the old root or the new and nothing to resume, and the key file of a crashed rotation is used again by the restart; a commit whose active epoch is not the root's is refused; an epoch is retired only after a grace period and when no retained root lists it, and the epoch set is capped at 64 | T-99, T-54, T-55, T-79 | E7 (P1); [spec FS-90](format-spec.md#21-traceability) |
 
 ### 11.2 Traceability matrix
 
@@ -796,6 +798,7 @@ These have no feature ID. They attach to existing backlog items and are checked 
 | T-96 | M | — | Mitigate | M-48 | Release | P0, 1.0 |
 | T-97 | M | — | Mitigate, accept rest (R-25) | M-49 | Guard | P4, P5 |
 | T-98 | H | SP-C2 | Mitigate | M-50 | Crypto and formats | P1 |
+| T-99 | M | SP-C6 | Mitigate (W4) | M-51 | Rotation safety | P1 |
 
 ### 11.3 Mapping from vision section 8
 

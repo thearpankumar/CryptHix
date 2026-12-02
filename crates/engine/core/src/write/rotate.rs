@@ -15,7 +15,7 @@ use crate::blob::MetaKind;
 use crate::error::WriteError;
 use crate::read::{TreeRoots, VaultReader};
 use crate::root::{EpochEntry, EpochState, OpenedRoot, RotationPolicy, advance_set, rotated_set};
-use crate::table::{BlobRef, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable};
+use crate::table::{BlobRef, LocatedRef, PackCache, PackRecord, PackTable};
 use crate::tree::TreeRoot;
 use crate::write::blob_placer::BlobPlacer;
 use crate::write::commit::next_pack_seq;
@@ -24,6 +24,20 @@ use crate::write::meta_packs::MetaPacks;
 use crate::write::pack_store::{Outputs, PackStore, StoredNodes};
 use crate::write::rotate_check::Resealed;
 use crate::write::{CommitOutcome, CommitParams, RootExtras, Writer};
+
+/// The meta pack class a rotation writes: 2 MiB. The memory of a rotation must not grow with the
+/// vault and a pack in flight is built, hashed and read back whole, so smaller packs take less,
+/// and the check's cache then holds more of them.
+const ROTATE_META_PACK_CLASS: u8 = 21;
+
+/// The bytes of verified packs the base reader's cache keeps: three packs of the largest meta
+/// class (4 MiB, which the base's own packs may be). With less, the lookups of the location tree
+/// (a leaf for each node, at random) read a pack each: measured, a vault of 1,000,000 objects took
+/// 29 times as long as one of 100,000 with 12 MiB.
+const ROTATE_BASE_CACHE_BYTES: usize = 13 << 20;
+
+/// The bytes the final check's cache keeps: the packs it reads are the rotation's own, 2 MiB.
+const ROTATE_CHECK_CACHE_BYTES: usize = 8 << 20;
 
 /// What a rotation takes besides the base root.
 pub struct RotateParams<'a> {
@@ -74,10 +88,9 @@ impl Writer<'_> {
     ///
     /// # Errors
     ///
-    /// `Format(Binding)` if the new epoch is not the base's next, `Format(Limit)` if the live
+    /// `Format(Binding)` if the new epoch is not the one after the base's highest (so not the one after its active epoch), `Format(Limit)` if the live
     /// epochs alone would pass the cap, `Format(MissingKey)` for an epoch the keyring lacks,
-    /// `EpochMismatch` if the base's active epoch is not the one before the new epoch's, and the
-    /// errors of any step of a commit.
+    /// and the errors of any step of a commit.
     pub fn rotate(
         &self,
         base: &OpenedRoot,
@@ -93,6 +106,18 @@ impl Writer<'_> {
     ///
     /// As [`rotate`](Self::rotate).
     pub fn rotate_with_stats(
+        &self,
+        base: &OpenedRoot,
+        params: &RotateParams<'_>,
+    ) -> Result<(CommitOutcome, RotateStats), WriteError> {
+        let limits = crate::write::WriterLimits {
+            meta_pack_class: self.limits.meta_pack_class.min(ROTATE_META_PACK_CLASS),
+            ..self.limits
+        };
+        Writer::new(self.backend, self.ring, self.gear, limits).rotate_checked(base, params)
+    }
+
+    fn rotate_checked(
         &self,
         base: &OpenedRoot,
         params: &RotateParams<'_>,
@@ -126,30 +151,24 @@ impl Writer<'_> {
             ring: self.ring,
             epoch,
         };
-        let cache = PackCache::new(self.limits.pack_cache_bytes);
+        let cache = PackCache::new(self.limits.pack_cache_bytes.min(ROTATE_BASE_CACHE_BYTES));
         let reader =
             VaultReader::open_for_commit(self.backend, self.ring, TreeRoots::from(base), &cache)?;
         let written = self.write_new_trees(&reader, base, commit, &store)?;
         // The final check, from the medium, with caches made for it alone.
-        let final_cache = PackCache::new(self.limits.pack_cache_bytes);
+        let final_cache =
+            PackCache::new(self.limits.pack_cache_bytes.min(ROTATE_CHECK_CACHE_BYTES));
         let fresh = VaultReader::open_for_commit(
             self.backend,
             self.ring,
             written.roots.clone(),
             &final_cache,
         )?;
-        let old_cache = PackCache::new(self.limits.pack_cache_bytes);
-        let old = VaultReader::open_for_commit(
-            self.backend,
-            self.ring,
-            TreeRoots::from(base),
-            &old_cache,
-        )?;
+        // The verified reader of the base root answers for the old trees, through its own cache.
         fresh.verify_rotation(
-            &old,
+            &reader,
             &Resealed {
                 nodes: written.out.nodes.stored(),
-                locations: &written.new_locations,
                 records: &written.new_records,
                 active: epoch,
                 candidates: match (
@@ -194,7 +213,6 @@ impl Writer<'_> {
 struct NewTrees {
     roots: TreeRoots,
     candidates: Option<TreeRoot<BlobRef>>,
-    new_locations: BTreeMap<Vec<u8>, Option<LocationEntry>>,
     new_records: Vec<PackRecord>,
     out: Outputs,
 }
@@ -272,8 +290,7 @@ impl Writer<'_> {
                 None => None,
             };
         // The location tree: its own entries and one for each node written above.
-        let added = std::mem::take(&mut out.locations);
-        let new_locations = added.clone();
+        let new_locations = std::mem::take(&mut out.locations);
         let location_key = keys.meta_key(MetaKind::Location)?;
         let place = LocatedPlacer::new(
             store,
@@ -283,7 +300,9 @@ impl Writer<'_> {
             location_key,
             epoch,
         );
-        let location = reader.reseal_locations(added, place, location_key.split_key())?;
+        let location = reader.reseal_locations(&new_locations, place, location_key.split_key())?;
+        // The map has done its work; the final check finds the entries by the stored nodes.
+        drop(new_locations);
         meta.flush(store, &mut out)?;
         let new_records: Vec<PackRecord> = std::mem::take(&mut out.records);
         let pack_table = self.write_resealed_table(
@@ -302,7 +321,6 @@ impl Writer<'_> {
                 pack_table,
             },
             candidates,
-            new_locations,
             new_records,
             out,
         })

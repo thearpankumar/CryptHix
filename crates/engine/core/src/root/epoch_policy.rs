@@ -77,6 +77,17 @@ pub fn rotated_set(old: &[EpochEntry], new: EpochEntry) -> Result<Vec<EpochEntry
     Ok(set)
 }
 
+/// The epochs of `set` that are not retired: the ones a root still needs a key file for. A caller
+/// that decides which epochs may be retired takes the union of this over every retained root,
+/// snapshot and window and gives it to [`advance_set`] as `needed` (FS-47, FS-91).
+#[must_use]
+pub fn live_epochs(set: &[EpochEntry]) -> Vec<Epoch> {
+    set.iter()
+        .filter(|entry| entry.state != EpochState::Retired)
+        .map(|entry| entry.epoch)
+        .collect()
+}
+
 /// Moves replaced epochs along: `Verified` becomes `Grace`, and a `Grace` epoch becomes
 /// `Retired` once its grace period has passed and no retained root still lists it live.
 /// `replaced_at` gives, for each epoch, the creation time of the epoch that replaced it (read
@@ -117,6 +128,19 @@ pub fn advance_set(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_root_needs_every_epoch_it_lists_but_the_retired_ones() {
+        let set = [
+            entry(1, EpochState::Retired),
+            entry(2, EpochState::Grace),
+            entry(3, EpochState::Verified),
+            entry(4, EpochState::Draining),
+            entry(5, EpochState::Active),
+        ];
+        let live: Vec<u32> = live_epochs(&set).iter().map(|e| e.get()).collect();
+        assert_eq!(live, [2, 3, 4, 5]);
+    }
+
     use super::*;
     use crypthix_crypto::hash::Hash32;
 

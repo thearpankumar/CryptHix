@@ -9,10 +9,11 @@ use crate::read::VaultReader;
 use crate::table::{
     BlobRef, CandidateEntry, IndirectSource, KeyEntry, LocatedRef, LocationEntry, PackRecord,
 };
+use crate::tree::change_feed::MapFeed;
 use crate::tree::{
-    NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot, TreeWriter,
+    NodeLimits, NodePlacer, NodeSource, RebuildError, TreeEntry, TreeReader, TreeRef, TreeRoot,
+    TreeWriter,
 };
-use crate::write::Reuse;
 
 /// Writes the entries of `old`, each mapped by `map`, through a [`TreeWriter`] under `split`.
 /// The result is the tree of that content cut under the new key, never the old nodes with their
@@ -127,10 +128,11 @@ impl VaultReader<'_> {
     }
 
     /// The location tree again: its entries and `added`, the entries of the nodes the rotation
-    /// wrote, cut under the new key (every node is new, `Reuse::Nothing`).
+    /// wrote, cut under the new key (every node is new). `added` is borrowed, so the caller
+    /// keeps the one copy for the final check.
     pub(crate) fn reseal_locations<P>(
         &self,
-        added: std::collections::BTreeMap<Vec<u8>, Option<LocationEntry>>,
+        added: &std::collections::BTreeMap<Vec<u8>, Option<LocationEntry>>,
         place: P,
         split: &SplitKey,
     ) -> Result<TreeRoot<LocatedRef>, RebuildError>
@@ -138,19 +140,28 @@ impl VaultReader<'_> {
         P: NodePlacer<Ref = LocatedRef>,
     {
         #[cfg(test)]
-        let added = {
-            let mut added = added;
-            if crate::write::rotate_faults::active()
-                == Some(crate::write::rotate_faults::Tamper::LoseLocation)
-            {
-                let first = added.keys().next().cloned();
-                if let Some(first) = first {
-                    added.remove(&first);
-                }
+        let lost;
+        #[cfg(test)]
+        let added = if crate::write::rotate_faults::active()
+            == Some(crate::write::rotate_faults::Tamper::LoseLocation)
+        {
+            let mut copy = added.clone();
+            if let Some(first) = copy.keys().next().cloned() {
+                copy.remove(&first);
             }
+            lost = copy;
+            &lost
+        } else {
             added
         };
-        self.edit_locations(added, place, split, Reuse::Nothing)
+        let mut locations = self.location_tree()?;
+        crate::tree::rebuild_feed(
+            &mut locations,
+            &MapFeed(added),
+            place,
+            split,
+            NodeLimits::for_writing(),
+        )
     }
 
     /// Every record of the pack table with its pack key wrapped under `active`.

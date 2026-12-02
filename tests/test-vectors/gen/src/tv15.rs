@@ -156,6 +156,27 @@ fn superseded_n(index: u16) -> Vec<u8> {
     cbor::map(&[(-1, cbor::bstr(&id)), (-2, cbor::uint(5))])
 }
 
+fn epoch_entry(epoch: u64, hash: u8, state: u64) -> Vec<u8> {
+    cbor::map(&[
+        (-1, cbor::uint(epoch)),
+        (-2, cbor::bstr(&[hash; 32])),
+        (-3, cbor::uint(state)),
+    ])
+}
+
+/// A root 1 whose epoch set lists `count` epochs: epoch 2 is the active one (the world's file
+/// hash), epoch 1 and the ones after 2 are retired (state 5).
+fn with_epochs(count: u64) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = (1..=count)
+        .map(|n| match n {
+            2 => epoch_entry(2, 12, 1),
+            _ => epoch_entry(n, 11, 5),
+        })
+        .collect();
+    let padded = padded(&cbor::map(&with(&content(), -5, cbor::array(&items))));
+    body_file(&clear(1, None, &seal(1, &padded)))
+}
+
 /// A root 1 whose sealed part lists `names` device names and `superseded` share sets.
 fn capped(names: u16, superseded: u16) -> Vec<u8> {
     let mut sealed = with(
@@ -458,6 +479,24 @@ fn root_tests() -> Vec<TestCase> {
             "Limit",
             None,
             &capped(0, 65),
+            NOTHING,
+            WORLD,
+        ),
+        root_case(
+            "64 epochs in the epoch set, one of them active",
+            &["RootCaps"],
+            "Ok",
+            Some("Start"),
+            &with_epochs(64),
+            NOTHING,
+            WORLD,
+        ),
+        root_case(
+            "65 epochs in the epoch set",
+            &["RootCaps"],
+            "Limit",
+            None,
+            &with_epochs(65),
             NOTHING,
             WORLD,
         ),
@@ -847,7 +886,7 @@ pub(crate) fn set() -> VectorSet {
             (
                 "RootCaps",
                 &["FS-78", "T-98", "M-50"],
-                "At most 256 device names and 64 superseded share sets, a longer list is Limit.",
+                "At most 256 device names, 64 superseded share sets and 64 epochs, a longer list is Limit.",
             ),
             (
                 "StateFile",

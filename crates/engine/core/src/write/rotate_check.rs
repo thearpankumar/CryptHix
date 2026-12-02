@@ -4,7 +4,7 @@
 //! root is put (FS-88 applied to FS-90). It trusts neither what the rotation returned nor the
 //! seams it wrote through: it reads the base trees again and the new trees from the store.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, Epoch};
@@ -22,8 +22,6 @@ use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 pub(crate) struct Resealed<'w> {
     /// The tree nodes it stored: kind code and blob ID.
     pub(crate) nodes: &'w HashSet<(u8, BlobId)>,
-    /// The location entries of those nodes, which the new location tree adds to the old ones.
-    pub(crate) locations: &'w BTreeMap<Vec<u8>, Option<LocationEntry>>,
     /// The records of the packs it wrote, which the new pack table adds to the old ones.
     pub(crate) records: &'w [PackRecord],
     /// The new epoch.
@@ -230,6 +228,12 @@ impl VaultReader<'_> {
         )
     }
 
+    /// The new location tree is the old one's entries and one entry for each stored node of the
+    /// path index, key table and candidate tree (the nodes that are found by blob ID); the
+    /// entries of the other nodes (location, pack table) are not in it. An entry is the rotation's
+    /// own if its key is a stored node of one of those kinds, else it is the next old entry. Its
+    /// pack is not compared here: the node it names is read through it by the walks above, and a
+    /// pack that does not list the blob fails that read (FS-58).
     fn verify_resealed_locations(
         &self,
         old: &VaultReader<'_>,
@@ -238,6 +242,13 @@ impl VaultReader<'_> {
         let mut tree = self.location_tree()?;
         let mut old_tree = old.location_tree()?;
         let mut entries = old_tree.iter();
+        let found_by_id =
+            [MetaKind::Index, MetaKind::KeyTable, MetaKind::GcCandidate].map(MetaKind::code);
+        let expected = written
+            .nodes
+            .iter()
+            .filter(|(code, _)| found_by_id.contains(code))
+            .count();
         let mut added = 0_usize;
         walk(
             &mut tree,
@@ -245,18 +256,21 @@ impl VaultReader<'_> {
             written.active,
             &mut entries,
             &mut |entry: &LocationEntry, old| {
-                if let Some(Some(meant)) = written.locations.get(entry.key().as_ref()) {
+                let key = entry.loc_key.as_bytes();
+                let own = match <[u8; 32]>::try_from(key.get(1..).unwrap_or_default()) {
+                    Ok(id) if key.len() == 33 => BlobId::try_from_bytes(id).is_ok_and(|id| {
+                        found_by_id.contains(&key[0]) && written.nodes.contains(&(key[0], id))
+                    }),
+                    _ => false,
+                };
+                if own {
                     added += 1;
-                    return if meant == entry { Ok(()) } else { binding() };
+                    return Ok(());
                 }
                 same(entry, old)
             },
         )?;
-        if added == written.locations.len() {
-            Ok(())
-        } else {
-            binding()
-        }
+        if added == expected { Ok(()) } else { binding() }
     }
 
     fn verify_resealed_pack_table(

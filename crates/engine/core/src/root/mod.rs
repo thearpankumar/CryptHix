@@ -26,7 +26,7 @@ pub(crate) mod test_support;
 mod tests;
 mod verified_root;
 
-pub use epoch_policy::{RotationPolicy, advance_set, rotated_set, rotation_due};
+pub use epoch_policy::{RotationPolicy, advance_set, live_epochs, rotated_set, rotation_due};
 pub use inputs::{
     ActiveEpoch, CAPABILITY_ADMIN, CAPABILITY_SIGN_MANIFEST, CAPABILITY_SIGN_ROOT, ConfigFacts,
     DeviceSetEntry, DeviceSetFacts, DeviceStatus, RootInputs, VerifiedCertificate, VerifiedConfig,

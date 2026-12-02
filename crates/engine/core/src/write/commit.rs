@@ -184,7 +184,7 @@ const ROOT_FILE_LIMIT: u64 = (1 << 20) + 1;
 pub struct Writer<'a> {
     pub(crate) backend: &'a dyn Backend,
     pub(crate) ring: &'a EpochKeyring,
-    gear: &'a GearTable,
+    pub(crate) gear: &'a GearTable,
     pub(crate) limits: WriterLimits,
 }
 

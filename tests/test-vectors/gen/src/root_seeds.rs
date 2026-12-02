@@ -72,6 +72,15 @@ fn tree_root(reference: Vec<u8>, level: u64, count: u64) -> Vec<u8> {
     ])
 }
 
+/// An epoch set of `count` entries, all retired but the last, which is active.
+fn epochs_n(count: u64) -> Vec<u8> {
+    cbor::array(
+        &(1..=count)
+            .map(|n| epoch_entry(n, 11, if n == count { 1 } else { 5 }))
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn epoch_entry(epoch: u64, hash: u8, state: u64) -> Vec<u8> {
     cbor::map(&[
         (-1, cbor::uint(epoch)),
@@ -500,6 +509,9 @@ fn plain_cases_sets() -> Vec<Plain> {
         plain("plain-names-257", with(&content(), 1, names(257))),
         plain("plain-superseded-64", with(&content(), 5, superseded(64))),
         plain("plain-superseded-65", with(&content(), 5, superseded(65))),
+        // The cap of the epoch set (v0.36): 64 entries are read, one more is `Limit`.
+        plain("plain-epochs-64", with(&content(), -5, epochs_n(64))),
+        plain("plain-epochs-65", with(&content(), -5, epochs_n(65))),
     ]
 }
 

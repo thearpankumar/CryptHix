@@ -80,7 +80,7 @@ fn run_root(test: &serde_json::Value) -> Result<Chain, ReadError> {
 
 #[test]
 fn root_sequences_per_device() {
-    let set = VectorSet::load_exact(FILE, &[("RootSequence", 29), ("StateFile", 22)]);
+    let set = VectorSet::load_exact(FILE, &[("RootSequence", 31), ("StateFile", 22)]);
     for test in set.group("RootSequence") {
         match run_root(test) {
             Ok(chain) => {
@@ -102,7 +102,7 @@ fn root_sequences_per_device() {
 
 #[test]
 fn the_device_state_file() {
-    let set = VectorSet::load_exact(FILE, &[("RootSequence", 29), ("StateFile", 22)]);
+    let set = VectorSet::load_exact(FILE, &[("RootSequence", 31), ("StateFile", 22)]);
     for test in set.group("StateFile") {
         let key = MacKey::from_bytes(input(test, "key").try_into().expect("32")).expect("key");
         match DeviceState::from_file(&input(test, "file"), &key) {
