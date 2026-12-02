@@ -388,6 +388,14 @@ version = "0.0.0"
 [[package]]
 name = "crypthix-bus"
 version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+ "crypthix-testkit",
+ "crypthix-types",
+ "rustix",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "crypthix-cli"
