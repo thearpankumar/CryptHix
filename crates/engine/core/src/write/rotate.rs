@@ -40,6 +40,22 @@ pub struct RotateParams<'a> {
     pub policy: RotationPolicy,
 }
 
+/// What a rotation wrote, for a caller that logs or measures it.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct RotateStats {
+    /// Tree nodes written (all five trees).
+    pub nodes: u64,
+    /// Bytes of those sealed nodes: the key wraps and tree nodes the rotation re-sealed.
+    pub node_bytes: u64,
+    /// Bytes of the shard files written for them (packs are a size class, with a header).
+    pub shard_bytes: u64,
+    /// DEK wraps written again (the key table's count).
+    pub dek_wraps: u64,
+    /// Pack-key wraps written again (the pack table's count).
+    pub pack_key_wraps: u64,
+}
+
 impl Writer<'_> {
     /// Rotates the epoch KEK of the vault: one commit on top of `base` in which every index,
     /// key-table, location, pack-table and candidate node, every DEK wrap and every pack-key
@@ -67,6 +83,20 @@ impl Writer<'_> {
         base: &OpenedRoot,
         params: &RotateParams<'_>,
     ) -> Result<CommitOutcome, WriteError> {
+        self.rotate_with_stats(base, params)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`rotate`](Self::rotate), and what it wrote.
+    ///
+    /// # Errors
+    ///
+    /// As [`rotate`](Self::rotate).
+    pub fn rotate_with_stats(
+        &self,
+        base: &OpenedRoot,
+        params: &RotateParams<'_>,
+    ) -> Result<(CommitOutcome, RotateStats), WriteError> {
         if !self.limits.is_valid() {
             return Err(crypthix_types::format_error::FormatError::Limit.into());
         }
@@ -143,12 +173,20 @@ impl Writer<'_> {
             features: commit.features,
             now: commit.now,
         };
-        self.seal_and_put(
+        let stats = RotateStats {
+            nodes: written.out.nodes.stored().len() as u64,
+            node_bytes: written.out.nodes.node_bytes,
+            shard_bytes: written.out.nodes.shard_bytes,
+            dek_wraps: written.roots.key_table.count,
+            pack_key_wraps: base.pack_table().count,
+        };
+        let outcome = self.seal_and_put(
             crate::write::Base::After(base),
             written.roots,
             &sealed,
             written.candidates,
-        )
+        )?;
+        Ok((outcome, stats))
     }
 }
 
@@ -248,8 +286,14 @@ impl Writer<'_> {
         let location = reader.reseal_locations(added, place, location_key.split_key())?;
         meta.flush(store, &mut out)?;
         let new_records: Vec<PackRecord> = std::mem::take(&mut out.records);
-        let pack_table =
-            self.write_resealed_table(reader, rewrapped, &new_records, &mut out, commit, store)?;
+        let pack_table = self.write_resealed_table(
+            reader.table.inline_weight(),
+            rewrapped,
+            &new_records,
+            &mut out,
+            commit,
+            store,
+        )?;
         Ok(NewTrees {
             roots: TreeRoots {
                 index,
@@ -268,9 +312,9 @@ impl Writer<'_> {
 impl Writer<'_> {
     /// The pack table: every old record rewrapped, then the packs written here, its nodes in
     /// packs of their own (the table lists every pack but its own, FS-58).
-    fn write_resealed_table(
+    pub(crate) fn write_resealed_table(
         &self,
-        reader: &VaultReader<'_>,
+        inline_weight: u64,
         rewrapped: Vec<PackRecord>,
         new_records: &[PackRecord],
         out: &mut Outputs,
@@ -282,10 +326,7 @@ impl Writer<'_> {
         all.extend(new_records.iter().cloned());
         let table = PackTable::from_records(all).map_err(WriteError::PackTable)?;
         out.room = u64::MAX;
-        out.byte_room = self
-            .limits
-            .pack_inline_bytes
-            .saturating_sub(reader.table.inline_weight());
+        out.byte_room = self.limits.pack_inline_bytes.saturating_sub(inline_weight);
         let mut own = MetaPacks::new(
             self.limits,
             self.ring,

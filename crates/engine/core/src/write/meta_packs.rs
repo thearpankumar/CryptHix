@@ -168,6 +168,7 @@ impl<'w> MetaPacks<'w> {
         }
         if let Expect::Node { kind, .. } | Expect::Located { kind, .. } = &blob.expect {
             out.nodes.insert((kind.code(), blob.blob_id));
+            out.nodes.node_bytes += len as u64;
         }
         let group = self.groups.back_mut().ok_or(WriteError::Sequence)?;
         let slot = Slot {

@@ -18,7 +18,8 @@ use crypthix_core::root::{
 };
 use crypthix_core::table::{EpochKeyring, EpochKeys, PackCache};
 use crypthix_core::write::{
-    Base, Change, CommitOutcome, CommitParams, RootExtras, RotateParams, Writer, WriterLimits,
+    Base, Change, CommitOutcome, CommitParams, RootExtras, RotateParams, RotateStats, Writer,
+    WriterLimits,
 };
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
@@ -118,6 +119,22 @@ impl TestVault {
         needed: &[Epoch],
         now: u64,
     ) -> Result<CommitOutcome, WriteError> {
+        self.rotate_stats(backend, base, epoch, byte, replaced_at, needed, now)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`rotate_with`](Self::rotate_with) and what the rotation wrote.
+    #[expect(clippy::too_many_arguments, reason = "a test helper")]
+    pub(crate) fn rotate_stats(
+        &self,
+        backend: &dyn Backend,
+        base: &OpenedRoot,
+        epoch: u32,
+        byte: u8,
+        replaced_at: &[(Epoch, u64)],
+        needed: &[Epoch],
+        now: u64,
+    ) -> Result<(CommitOutcome, RotateStats), WriteError> {
         let kek = KdfKey::from_bytes([byte; 32]).expect("non-zero");
         let config = VerifiedConfig::from_verified(self.config);
         let set = VerifiedDeviceSet::from_verified(self.set.clone());
@@ -144,7 +161,40 @@ impl TestVault {
             needed,
             policy: crypthix_core::root::RotationPolicy::default(),
         };
-        Writer::new(backend, &self.ring, &self.gear, self.limits).rotate(base, &params)
+        Writer::new(backend, &self.ring, &self.gear, self.limits).rotate_with_stats(base, &params)
+    }
+
+    /// A first root over a synthetic vault of `objects` objects (see
+    /// `Writer::synthetic_first_root`).
+    #[cfg(feature = "vectors")]
+    pub(crate) fn synthetic_to(
+        &self,
+        backend: &dyn Backend,
+        objects: u64,
+        per_pack: u64,
+    ) -> Result<CommitOutcome, WriteError> {
+        let config = VerifiedConfig::from_verified(self.config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let active = ActiveEpoch::from_verified(self.epoch, self.epoch_hash, &self.kek);
+        let mut extras = Self::extras();
+        extras.epochs[0].file_hash = self.epoch_hash;
+        let params = CommitParams {
+            inputs: RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &self.certificates,
+                active_epoch: &active,
+            },
+            signer: &self.signer,
+            device_id: self.device_id,
+            other_signers: &[],
+            extras,
+            min_format_version: 0,
+            features: Features::EMPTY,
+            now: 1_700_000_000,
+        };
+        Writer::new(backend, &self.ring, &self.gear, self.limits)
+            .synthetic_first_root(&params, objects, per_pack)
     }
 
     /// Opens a root file written under `epoch` (KEK byte `byte`) without changing the vault.

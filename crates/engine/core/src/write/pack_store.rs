@@ -43,6 +43,10 @@ pub(crate) struct Outputs {
 /// still stored, not abandoned, and is found.
 #[derive(Default)]
 pub(crate) struct StoredNodes {
+    /// Bytes of the sealed nodes stored, and of the shard files written for them (for the
+    /// statistics of a rotation).
+    pub(crate) node_bytes: u64,
+    pub(crate) shard_bytes: u64,
     set: std::collections::HashSet<(u8, BlobId)>,
     log: Vec<(u8, BlobId)>,
     abandoned: std::collections::HashSet<(u8, BlobId)>,
@@ -159,6 +163,7 @@ impl PackStore<'_> {
         }
         // Created or AlreadyExists: either way the file is read back below, which is what the
         // contract of `put` asks of a caller that gets AlreadyExists.
+        out.nodes.shard_bytes += shard.bytes().len() as u64;
         let _outcome = self.backend.put(
             &StoreKey::Shard(*shard.shard_id()),
             shard.bytes(),

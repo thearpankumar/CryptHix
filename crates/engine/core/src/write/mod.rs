@@ -47,10 +47,12 @@ mod rotate_check;
 pub(crate) mod rotate_faults;
 #[cfg(all(test, feature = "vectors"))]
 mod rotate_tests;
+#[cfg(feature = "vectors")]
+mod synthetic;
 
 pub(crate) use reuse::{Absent, Reuse, record_has_candidate};
 
 pub use limits::WriterLimits;
 
 pub use commit::{Base, Change, CommitOutcome, CommitParams, RootExtras, Writer};
-pub use rotate::RotateParams;
+pub use rotate::{RotateParams, RotateStats};

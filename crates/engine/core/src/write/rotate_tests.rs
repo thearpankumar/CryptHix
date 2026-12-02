@@ -201,3 +201,39 @@ mod size_split {
         assert_eq!(read.len(), 80);
     }
 }
+
+#[test]
+fn a_synthetic_vault_rotates_and_its_trees_read_under_the_new_epoch_alone() {
+    let mut vault = TestVault::new();
+    vault.learn_epoch(3, 6);
+    let backend = MemoryBackend::new();
+    let file = committed(vault.synthetic_to(&backend, 3_000, 100).expect("builds"));
+    let base = vault.open_root(&file, &LastAccepted::Nothing);
+    assert_eq!(base.key_table().count, 3_000);
+    assert_eq!(base.index().leaf_count, 3_000);
+    let rotated = committed(vault.rotate_to(&backend, &base, 3, 6).expect("rotates"));
+    let root = vault.open_root_as(&rotated, 3, 6);
+    assert_eq!(root.key_table().count, 3_000);
+    assert_eq!(root.index().leaf_count, 3_000);
+    assert!(
+        root.pack_table().count > base.pack_table().count,
+        "every old pack is listed again, and the packs of the new nodes"
+    );
+}
+
+#[test]
+fn a_rotation_reports_what_it_wrote() {
+    let mut vault = TestVault::new();
+    vault.learn_epoch(3, 6);
+    let backend = MemoryBackend::new();
+    let file = committed(vault.synthetic_to(&backend, 3_000, 100).expect("builds"));
+    let base = vault.open_root(&file, &LastAccepted::Nothing);
+    let (_, stats) = vault
+        .rotate_stats(&backend, &base, 3, 6, &[], &[], 1_700_000_100)
+        .expect("rotates");
+    assert_eq!(stats.dek_wraps, 3_000);
+    assert_eq!(stats.pack_key_wraps, base.pack_table().count);
+    assert!(stats.nodes > 40, "{stats:?}");
+    assert!(stats.node_bytes > 3_000 * 100, "{stats:?}");
+    assert!(stats.shard_bytes >= stats.node_bytes, "{stats:?}");
+}
