@@ -10,7 +10,7 @@ use crypthix_types::id::{Epoch, KeyringGen, VaultId};
 use crypthix_types::registry::FileType;
 
 use crate::KeysError;
-use crate::frame::{document, frame, unframe};
+use crate::frame::{document, frame, only_known, unframe};
 
 /// An epoch key file, opened: the clear fields and the KEK.
 #[derive(Debug)]
@@ -101,7 +101,7 @@ where
     let keyring_gen = KeyringGen::try_new(small(map.required(-2)?.uint()?)?)?;
     let created_at = map.required(-3)?.uint()?;
     let wrap: [u8; 104] = map.required(-4)?.bytes_exact()?;
-    map.finish()?;
+    only_known(&map.finish()?, &[1])?;
     let keyring_key = keyring_key_for(keyring_gen)?;
     let kek = cx_aead::open_key::<KdfKey>(
         &keyring_key,
@@ -242,5 +242,30 @@ mod tests {
             open(&file[..file.len() - 1]),
             Err(KeysError::Format(FormatError::Truncated))
         );
+    }
+
+    #[test]
+    fn only_the_reserved_device_wraps_key_may_ride_along() {
+        let keyring = SealKey::random().expect("key");
+        let kek = KdfKey::random().expect("key");
+        let file =
+            seal_epoch_file(&keyring, &vault(), epoch(1), generation(1), 5, &kek).expect("seals");
+        let open = |bytes: &[u8]| {
+            open_epoch_file(bytes, &vault(), |_| {
+                keyring.duplicate().map_err(KeysError::from)
+            })
+            .map(|_| ())
+        };
+        // Key 1, `device_wraps` (Reserved P4), is signed envelopes of its own and is ignored.
+        let wraps = crate::frame::with_extra_entry(&file, FileType::EpochKey, 1);
+        assert_eq!(open(&wraps), Ok(()));
+        for key in [2, 1000, 0x0a0a, -0x0a0a] {
+            let extra = crate::frame::with_extra_entry(&file, FileType::EpochKey, key);
+            assert_eq!(
+                open(&extra),
+                Err(KeysError::Format(FormatError::Schema)),
+                "key {key}"
+            );
+        }
     }
 }

@@ -2,11 +2,8 @@
 
 use std::fmt;
 
-use crypthix_crypto::aad::Aad;
-use crypthix_crypto::cx_aead;
-use crypthix_crypto::kdf::{self, KdfContext};
-use crypthix_crypto::key::{KdfKey, SealKey};
-use crypthix_crypto::label::{AadLabel, SealKeyLabel};
+use crypthix_crypto::key::KdfKey;
+use crypthix_crypto::key_wrap::WrapKeys;
 use crypthix_crypto::secure_mem::MemError;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DekId, Epoch, ObjectId, PackId, VaultId};
@@ -26,8 +23,7 @@ pub struct EpochKeys {
     location: MetaKey,
     pack_table: MetaKey,
     gc_candidate: MetaKey,
-    dek_wrap: SealKey,
-    pack_key_wrap: SealKey,
+    wraps: WrapKeys,
 }
 
 impl EpochKeys {
@@ -42,9 +38,6 @@ impl EpochKeys {
     /// On Linux, in a child forked without `exec` after `kek` was made.
     pub fn derive(kek: &KdfKey, vault_id: VaultId, epoch: Epoch) -> Result<Self, MemError> {
         let meta = |kind| MetaKey::derive(kek, MetaContext::new(vault_id, kind, epoch));
-        let context = KdfContext::new()
-            .field(vault_id.as_bytes())
-            .u32be(epoch.get());
         Ok(Self {
             vault_id,
             epoch,
@@ -53,8 +46,7 @@ impl EpochKeys {
             location: meta(MetaKind::Location)?,
             pack_table: meta(MetaKind::PackTable)?,
             gc_candidate: meta(MetaKind::GcCandidate)?,
-            dek_wrap: kdf::kdf(kek, None, SealKeyLabel::DekWrap, &context)?,
-            pack_key_wrap: kdf::kdf(kek, None, SealKeyLabel::PackKeyWrap, &context)?,
+            wraps: WrapKeys::derive(kek, vault_id, epoch)?,
         })
     }
 
@@ -108,17 +100,13 @@ impl EpochKeys {
         if dek_salt == [0; 32] {
             return Err(FormatError::ZeroValue.into());
         }
-        let wrap = cx_aead::seal_key(
-            &self.dek_wrap,
-            &self.dek_aad(&object_id, &dek_id, &dek_salt, self.epoch),
-            dek,
-        )?;
+        let wrap = self.wraps.wrap_dek(&object_id, &dek_id, &dek_salt, dek)?;
         Ok(KeyEntry {
             object_id,
             dek_id,
             dek_salt,
             wrap_epoch: self.epoch,
-            wrap: wrap.try_into().map_err(|_| FormatError::Layout)?,
+            wrap,
         })
     }
 
@@ -137,13 +125,12 @@ impl EpochKeys {
         if entry.wrap_epoch != self.epoch {
             return Err(FormatError::MissingKey.into());
         }
-        let aad = self.dek_aad(
+        Ok(self.wraps.unwrap_dek(
             &entry.object_id,
             &entry.dek_id,
             &entry.dek_salt,
-            entry.wrap_epoch,
-        );
-        Ok(cx_aead::open_key(&self.dek_wrap, &aad, &entry.wrap)?)
+            &entry.wrap,
+        )?)
     }
 
     /// Wraps a pack key for the pack table, with the AAD of section 9.7: vault, pack and this
@@ -161,8 +148,7 @@ impl EpochKeys {
         pack_id: &PackId,
         pack_key: &KdfKey,
     ) -> Result<[u8; 104], WriteError> {
-        let wrap = cx_aead::seal_key(&self.pack_key_wrap, &self.pack_aad(pack_id), pack_key)?;
-        Ok(wrap.try_into().map_err(|_| FormatError::Layout)?)
+        Ok(self.wraps.wrap_pack_key(pack_id, pack_key)?)
     }
 
     /// Opens a pack key from a pack record's wrap.
@@ -176,35 +162,7 @@ impl EpochKeys {
     ///
     /// On Linux, in a child forked without `exec` after a key was made.
     pub fn unwrap_pack_key(&self, pack_id: &PackId, wrap: &[u8; 104]) -> Result<KdfKey, ReadError> {
-        Ok(cx_aead::open_key(
-            &self.pack_key_wrap,
-            &self.pack_aad(pack_id),
-            wrap,
-        )?)
-    }
-
-    /// `aad/dek-wrap ‖ fmt ‖ suite ‖ vault_id ‖ object_id ‖ dek_id ‖ dek_salt ‖ u32be(epoch)`.
-    fn dek_aad(
-        &self,
-        object_id: &ObjectId,
-        dek_id: &DekId,
-        dek_salt: &[u8; 32],
-        epoch: Epoch,
-    ) -> Aad {
-        Aad::new(AadLabel::DekWrap)
-            .field(self.vault_id.as_bytes())
-            .field(object_id.as_bytes())
-            .field(dek_id.as_bytes())
-            .field(dek_salt)
-            .u32be(epoch.get())
-    }
-
-    /// `aad/pack-key-wrap ‖ fmt ‖ suite ‖ vault_id ‖ pack_id ‖ u32be(epoch)`.
-    fn pack_aad(&self, pack_id: &PackId) -> Aad {
-        Aad::new(AadLabel::PackKeyWrap)
-            .field(self.vault_id.as_bytes())
-            .field(pack_id.as_bytes())
-            .u32be(self.epoch.get())
+        Ok(self.wraps.unwrap_pack_key(pack_id, wrap)?)
     }
 }
 

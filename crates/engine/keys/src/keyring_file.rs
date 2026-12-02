@@ -12,7 +12,7 @@ use crypthix_types::id::{KeyringGen, VaultId};
 use crypthix_types::registry::FileType;
 
 use crate::KeysError;
-use crate::frame::{document, frame, unframe};
+use crate::frame::{document, frame, only_known, unframe};
 
 /// `K_keyring_g = KDF(RK, -, kdf/keyring-wrap, vault_id ‖ u32be(g))` (FS-38).
 fn wrapping_key(
@@ -85,7 +85,7 @@ pub fn open_keyring_file(
         u32::try_from(map.required(-1)?.uint()?).map_err(|_| FormatError::Schema)?,
     )?;
     let wrap: [u8; 104] = map.required(-2)?.bytes_exact()?;
-    map.finish()?;
+    only_known(&map.finish()?, &[])?;
     let key = wrapping_key(root_key, vault_id, generation)?;
     let keyring_key = cx_aead::open_key::<SealKey>(&key, &aad(vault_id, generation), &wrap)?;
     Ok((generation, keyring_key))
@@ -182,6 +182,26 @@ mod tests {
         assert_eq!(
             error(&trailing),
             KeysError::Format(FormatError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn a_key_the_aad_does_not_cover_is_refused() {
+        let root = KdfKey::random().expect("key");
+        let keyring = SealKey::random().expect("key");
+        let file = seal_keyring_file(&root, &vault(), generation(1), &keyring).expect("seals");
+        for key in [1000, 0x0a0a, -0x0a0a] {
+            let extra = crate::frame::with_extra_entry(&file, FileType::Keyring, key);
+            assert_eq!(
+                open_keyring_file(&extra, &root, &vault()).map(|_| ()),
+                Err(KeysError::Format(FormatError::Schema)),
+                "key {key}"
+            );
+        }
+        let critical = crate::frame::with_extra_entry(&file, FileType::Keyring, -3);
+        assert_eq!(
+            open_keyring_file(&critical, &root, &vault()).map(|_| ()),
+            Err(KeysError::Format(FormatError::UnknownCritical))
         );
     }
 }

@@ -59,6 +59,7 @@ pub mod hash;
 pub mod kdf;
 pub mod key;
 pub mod key_provider;
+pub mod key_wrap;
 pub mod label;
 pub mod mac;
 pub mod random;

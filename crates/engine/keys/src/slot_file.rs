@@ -102,6 +102,17 @@ fn aad(vault_id: &VaultId, info: &SlotInfo, clear: &[u8]) -> Aad {
 /// 19 or a threshold above the count, `ZeroValue` for a zero ID, version or salt,
 /// `Feature` for a threshold above 1, then `KdfBelowFloor` or `KdfAboveCeiling` (FS-41).
 pub fn parse_slot(file: &[u8]) -> Result<(SlotInfo, [u8; 106]), FormatError> {
+    parse_slot_with(file, KdfParams::new)
+}
+
+/// How the Argon2id parameters of a file are turned into [`KdfParams`]: [`KdfParams::new`] always
+/// outside the tests of this crate, which may use parameters below the floor to run fast.
+pub(crate) type ParamCheck = fn(u32, u32, u8) -> Result<KdfParams, FormatError>;
+
+pub(crate) fn parse_slot_with(
+    file: &[u8],
+    check: ParamCheck,
+) -> Result<(SlotInfo, [u8; 106]), FormatError> {
     let body = unframe(file, FileType::ShareSlot)?;
     let document = document(body)?;
     let mut map = document.root().map()?;
@@ -140,7 +151,7 @@ pub fn parse_slot(file: &[u8]) -> Result<(SlotInfo, [u8; 106]), FormatError> {
         return Err(FormatError::ZeroValue);
     }
     // A value too large for its field is above every ceiling.
-    let params = KdfParams::new(
+    let params = check(
         u32::try_from(m_cost).unwrap_or(u32::MAX),
         u32::try_from(t_cost).unwrap_or(u32::MAX),
         u8::try_from(parallelism).unwrap_or(u8::MAX),
@@ -260,7 +271,9 @@ fn derive_error(error: argon2id::DeriveError) -> KeysError {
     match error {
         argon2id::DeriveError::KeyMemory(memory) => KeysError::Memory(memory),
         argon2id::DeriveError::ArgonMemory => KeysError::ArgonMemory,
-        _ => KeysError::Format(FormatError::ZeroValue),
+        argon2id::DeriveError::ZeroSalt => KeysError::Format(FormatError::ZeroValue),
+        // A cause added later is not the file's zero salt; `Schema` names no wrong thing.
+        _ => KeysError::Format(FormatError::Schema),
     }
 }
 
@@ -277,7 +290,16 @@ pub fn open_slot(
     vault_id: &VaultId,
     passphrase: &Passphrase,
 ) -> Result<(SlotInfo, OpenedShare), KeysError> {
-    let (info, wrap) = parse_slot(file)?;
+    open_slot_with(file, vault_id, passphrase, KdfParams::new)
+}
+
+pub(crate) fn open_slot_with(
+    file: &[u8],
+    vault_id: &VaultId,
+    passphrase: &Passphrase,
+    check: ParamCheck,
+) -> Result<(SlotInfo, OpenedShare), KeysError> {
+    let (info, wrap) = parse_slot_with(file, check)?;
     let clear = clear_map(unframe(file, FileType::ShareSlot)?, true)?;
     let key = argon2id::derive(passphrase, &info.salt, &info.params).map_err(derive_error)?;
     let opened = RootSecret::open_share(&key, &aad(vault_id, &info, &clear), &wrap)?;

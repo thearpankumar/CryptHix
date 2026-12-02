@@ -205,6 +205,7 @@ impl From<KeyError> for WriteError {
             KeyError::Random(error) => WriteError::Random(error),
             KeyError::Memory(error) => WriteError::Memory(error),
             KeyError::Format(error) => WriteError::Format(error),
+            KeyError::Backend(error) => WriteError::Backend(error),
             other => WriteError::Key(other),
         }
     }

@@ -12,7 +12,7 @@ use crypthix_types::id::VaultId;
 use crypthix_types::registry::FileType;
 
 use crate::KeysError;
-use crate::frame::{document, frame, unframe};
+use crate::frame::{document, frame, only_known, unframe};
 
 /// `K_vsign = KDF(RK, -, kdf/vault-sign-wrap, vault_id)` (FS-38).
 fn wrapping_key(root_key: &KdfKey, vault_id: &VaultId) -> Result<SealKey, KeysError> {
@@ -76,7 +76,7 @@ pub fn open_vault_sign_file(
     let mut map = document.root().map()?;
     let master_pk = VerifyingKey::from_bytes(&map.required(-1)?.bytes_exact()?)?;
     let wrap: [u8; 104] = map.required(-2)?.bytes_exact()?;
-    map.finish()?;
+    only_known(&map.finish()?, &[])?;
     let key = wrapping_key(root_key, vault_id)?;
     let master = cx_aead::open_key::<SigningKey>(&key, &aad(vault_id, &master_pk), &wrap)?;
     if master.verifying_key() != master_pk {
@@ -128,6 +128,18 @@ mod tests {
         assert_eq!(
             open_vault_sign_file(&swapped, &root, &vault()).map(|_| ()),
             Err(KeysError::Format(FormatError::Decrypt))
+        );
+    }
+
+    #[test]
+    fn a_key_the_aad_does_not_cover_is_refused() {
+        let root = KdfKey::random().expect("key");
+        let master = SigningKey::random().expect("key");
+        let file = seal_vault_sign_file(&root, &vault(), &master).expect("seals");
+        let extra = crate::frame::with_extra_entry(&file, FileType::VaultSigningKey, 7);
+        assert_eq!(
+            open_vault_sign_file(&extra, &root, &vault()).map(|_| ()),
+            Err(KeysError::Format(FormatError::Schema))
         );
     }
 }

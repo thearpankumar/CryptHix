@@ -8,7 +8,7 @@ use crypthix_crypto::argon2id::KdfParams;
 use crypthix_crypto::key::Passphrase;
 use crypthix_crypto::key_provider::MISSING_KEY;
 use crypthix_keys::{
-    CreateParams, Credential, KeysError, NewVault, create_vault, rotate_root, unlock,
+    CreateParams, Credential, KeysError, NewVault, Unlocked, create_vault, rotate_root,
 };
 use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::{
@@ -18,6 +18,16 @@ use crypthix_types::backend::{
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{Epoch, KeyringGen, ShareSetVersion};
 use crypthix_types::store_key::{StoreKey, StorePrefix};
+
+/// `unlock` with no record of earlier slots.
+fn unlock(
+    backend: &dyn Backend,
+    vault_id: &crypthix_types::id::VaultId,
+    root_commit: &crypthix_crypto::hash::Hash32,
+    credential: &Credential<'_>,
+) -> Result<Unlocked, KeysError> {
+    crypthix_keys::unlock(backend, vault_id, root_commit, credential, &[])
+}
 
 fn passphrase(text: &str) -> Passphrase {
     Passphrase::new_normalized(text.to_owned()).expect("buffer")

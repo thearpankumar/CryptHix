@@ -5,11 +5,20 @@
 //! first epoch KEK, all at random (FS-31, FS-32, FS-33, FS-36), writes the key files through
 //! the [`Backend`] and returns the recovery sheet. [`unlock`] recombines the root from the
 //! passphrase slot or the recovery text and opens everything under it. [`rotate_root`] is
-//! FS-39 steps 1 and 3's new keys: a new root secret, slots and sheet, a new master key and so
-//! a new `vault_id`, a new keyring generation and epoch, written to the new vault's store;
-//! steps 3 (re-sealing what the old keys sealed) and 4 (config, device set and certificates)
-//! belong to the items that own those files.
+//! FS-39 step 1's new root secret, slots and sheet, step 2's new master key and so a new
+//! `vault_id`, and step 3's new keyring generation and epoch, written to the new vault's store;
+//! re-sealing what the old keys sealed (step 3's trees and wraps) is E7's, and the new config,
+//! device set and certificates (step 4) are made with `crypthix-core`'s `trust` module.
+//!
+//! **Crash order.** A vault exists when a signed root names it, which a later step puts, so
+//! the key files of a store whose creation was cut short belong to no vault: [`unlock`] fails
+//! on it with `MissingKey` (or a backend error) and never returns a wrong key, and the caller
+//! removes the fresh store and starts again. The files are written so that the one a user
+//! unlocks with lands last: the signing key, the keyring, the epoch, then the passphrase slot.
+//! A store with a slot therefore has every key file.
 
+use std::collections::BTreeMap;
+use std::num::NonZeroU8;
 use std::ops::ControlFlow;
 
 use crypthix_crypto::argon2id::KdfParams;
@@ -18,18 +27,41 @@ use crypthix_crypto::key::{KdfKey, Passphrase, SealKey};
 use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::random;
 use crypthix_crypto::recovery::{self, RecoveryMeta};
-use crypthix_crypto::root_secret::RootSecret;
+use crypthix_crypto::root_secret::{OpenedShare, RootSecret};
 use crypthix_crypto::secure_mem::SecretBuf;
-use crypthix_crypto::sign::SigningKey;
+use crypthix_crypto::sign::{SigningKey, VerifyingKey};
 use crypthix_types::backend::{Backend, ByteRange, ListEntry, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{Epoch, KeyringGen, ShareSetId, ShareSetVersion, SlotId, VaultId};
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 
-use crate::slot_file::{NewSlot, open_slot, seal_slot};
+use crate::slot_file::{
+    NewSlot, ParamCheck, SHARE_COUNT, SlotInfo, open_slot_with, parse_slot_with, seal_slot,
+};
 use crate::{
     KeysError, VaultKeys, open_epoch_file, open_keyring_file, open_vault_sign_file,
     seal_epoch_file, seal_keyring_file, seal_vault_sign_file,
+};
+
+/// The most share slot files [`unlock`] tries: the format's most shares of a set (section 9.1).
+/// More listed is `Limit`, before any Argon2id runs, so a store that lists many slots cannot make
+/// an unlock run the KDF once for each.
+pub const MAX_SLOT_FILES: usize = 16;
+/// The most keyring files [`unlock`] opens (one per root generation and retirement, FS-48).
+pub const MAX_KEYRING_FILES: usize = 256;
+/// The most epoch key files [`unlock`] opens: a year of daily rotations and some left over. Each
+/// held KEK takes a slot of the key pool, so a store cannot exhaust it by listing more.
+pub const MAX_EPOCH_FILES: usize = 1024;
+
+const ONE: NonZeroU8 = NonZeroU8::MIN;
+/// `x` of the recovery share: the passphrase slot holds share 1, the sheet share 2 (FS-44).
+const RECOVERY_X: NonZeroU8 = match NonZeroU8::new(2) {
+    Some(x) => x,
+    None => panic!("2 is not zero"),
+};
+const SHARE_COUNT_NZ: NonZeroU8 = match NonZeroU8::new(SHARE_COUNT) {
+    Some(n) => n,
+    None => panic!("the share count is not zero"),
 };
 
 /// What a new vault's keys are made with.
@@ -60,10 +92,52 @@ pub struct Unlocked {
     pub master: SigningKey,
     /// Every epoch KEK the store holds.
     pub keys: VaultKeys,
-    /// The highest epoch.
+    /// The highest epoch file the store showed. **Not authoritative**: a backend can hide the
+    /// newest file, so a caller checks the epoch and file hash against its verified root with
+    /// [`Unlocked::check_root`] and takes the active epoch from the root (FS-90, M-34).
     pub active_epoch: Epoch,
-    /// The highest keyring generation.
+    /// The highest keyring generation the store showed; not authoritative either.
     pub keyring_gen: KeyringGen,
+    /// `H(hash/file, file)` of each epoch file, for the root's `epoch_set` and its active epoch
+    /// hash (FS-78).
+    pub epoch_file_hashes: BTreeMap<Epoch, Hash32>,
+    /// The slot a passphrase opened and the parameters it asked for, for the device state to
+    /// record (FS-41); `None` for the recovery sheet.
+    pub opened_slot: Option<(SlotId, KdfParams)>,
+}
+
+impl Unlocked {
+    /// Checks what the store showed against what the verified root says.
+    ///
+    /// The root's active epoch must be one the store holds, with the file hash the root names
+    /// (`Binding`), and the store must not show an older epoch or keyring generation than the
+    /// root records (`Rollback`): a hostile backend that hides the newest epoch file or keyring
+    /// would otherwise make a writer wrap new keys under a KEK the vault moved off. A newer one
+    /// is allowed: a rotation that wrote its files and not yet its root. A writer uses the
+    /// root's active epoch, never [`Unlocked::active_epoch`].
+    ///
+    /// # Errors
+    ///
+    /// `MissingKey` for an epoch the store does not hold, `Binding` for a different file hash,
+    /// `Rollback` for an older newest epoch or keyring generation.
+    pub fn check_root(
+        &self,
+        active_epoch: Epoch,
+        active_epoch_file_hash: &Hash32,
+        keyring_gen: KeyringGen,
+    ) -> Result<(), FormatError> {
+        let hash = self
+            .epoch_file_hashes
+            .get(&active_epoch)
+            .ok_or(FormatError::MissingKey)?;
+        if hash != active_epoch_file_hash {
+            return Err(FormatError::Binding);
+        }
+        if self.active_epoch < active_epoch || self.keyring_gen < keyring_gen {
+            return Err(FormatError::Rollback);
+        }
+        Ok(())
+    }
 }
 
 /// A vault just made.
@@ -110,7 +184,7 @@ fn read(backend: &dyn Backend, key: &StoreKey) -> Result<Vec<u8>, KeysError> {
 ///
 /// `ZeroValue` for a zero result (never, in practice).
 pub fn vault_id_of(
-    master_pk: &crypthix_crypto::sign::VerifyingKey,
+    master_pk: &VerifyingKey,
     vault_nonce: &[u8; 16],
 ) -> Result<VaultId, FormatError> {
     let mut input = master_pk.as_bytes().to_vec();
@@ -139,13 +213,20 @@ pub fn create_vault(
     let keyring_key = SealKey::random()?;
     let kek = KdfKey::random()?;
     let share_set_id = ShareSetId::try_from_bytes(random::bytes::<16>()?)?;
-    let one = std::num::NonZeroU8::MIN;
 
+    let epoch_file = seal_epoch_file(
+        &keyring_key,
+        &vault_id,
+        params.epoch,
+        params.keyring_gen,
+        params.created_at,
+        &kek,
+    )?;
     let (slot_id, slot) = seal_slot(&NewSlot {
         vault_id: &vault_id,
         share_set_id,
         share_set_version: params.share_set_version,
-        x: one,
+        x: ONE,
         params: params.kdf,
         passphrase: params.passphrase,
         secret: &root,
@@ -155,30 +236,20 @@ pub fn create_vault(
         &StoreKey::VaultSigningKey,
         &seal_vault_sign_file(&root_key, &vault_id, &master)?,
     )?;
-    put_new(backend, &StoreKey::Slot(slot_id), &slot)?;
     put_new(
         backend,
         &StoreKey::Keyring(params.keyring_gen),
         &seal_keyring_file(&root_key, &vault_id, params.keyring_gen, &keyring_key)?,
     )?;
-    put_new(
-        backend,
-        &StoreKey::Epoch(params.epoch),
-        &seal_epoch_file(
-            &keyring_key,
-            &vault_id,
-            params.epoch,
-            params.keyring_gen,
-            params.created_at,
-            &kek,
-        )?,
-    )?;
+    put_new(backend, &StoreKey::Epoch(params.epoch), &epoch_file)?;
+    // The slot is the file a user unlocks with, so it lands last (see the module docs).
+    put_new(backend, &StoreKey::Slot(slot_id), &slot)?;
     let meta = RecoveryMeta {
         share_set_id,
         version: params.share_set_version,
-        x: std::num::NonZeroU8::new(2).unwrap_or(one),
-        t: one,
-        n: std::num::NonZeroU8::new(crate::SHARE_COUNT).unwrap_or(one),
+        x: RECOVERY_X,
+        t: ONE,
+        n: SHARE_COUNT_NZ,
     };
     let recovery_sheet = recovery::encode(&root, &meta, &vault_id)?;
     let mut keys = VaultKeys::new(vault_id);
@@ -191,6 +262,11 @@ pub fn create_vault(
             keys,
             active_epoch: params.epoch,
             keyring_gen: params.keyring_gen,
+            epoch_file_hashes: BTreeMap::from([(
+                params.epoch,
+                hash::hash(HashLabel::File, &epoch_file),
+            )]),
+            opened_slot: None,
         },
         vault_nonce,
         root_commit,
@@ -200,50 +276,109 @@ pub fn create_vault(
     })
 }
 
-fn list_keys(backend: &dyn Backend) -> Result<Vec<StoreKey>, KeysError> {
-    let mut found = Vec::new();
+/// The key files of a store, by kind.
+#[derive(Default)]
+struct KeyFiles {
+    slots: Vec<SlotId>,
+    keyrings: Vec<KeyringGen>,
+    epochs: Vec<Epoch>,
+}
+
+/// Lists `keys/`, stopping with `Limit` as soon as a kind passes its bound, so a hostile listing
+/// costs no more than the bound.
+fn list_keys(backend: &dyn Backend) -> Result<KeyFiles, KeysError> {
+    let mut found = KeyFiles::default();
+    let mut too_many = false;
     backend.list(StorePrefix::Keys, &mut |entry| {
         if let ListEntry::File { key, .. } = entry {
-            found.push(key);
+            too_many = match key {
+                StoreKey::Slot(id) => {
+                    found.slots.push(id);
+                    found.slots.len() > MAX_SLOT_FILES
+                }
+                StoreKey::Keyring(generation) => {
+                    found.keyrings.push(generation);
+                    found.keyrings.len() > MAX_KEYRING_FILES
+                }
+                StoreKey::Epoch(epoch) => {
+                    found.epochs.push(epoch);
+                    found.epochs.len() > MAX_EPOCH_FILES
+                }
+                _ => false,
+            };
         }
-        ControlFlow::Continue(())
+        if too_many {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     })?;
+    if too_many {
+        return Err(FormatError::Limit.into());
+    }
+    found.slots.sort_unstable_by_key(|id| *id.as_bytes());
     Ok(found)
 }
 
 /// Opens a vault's keys with a passphrase or the recovery text.
 ///
 /// The root secret is checked against `root_commit` of the signed config (`RootCommit`,
-/// FS-43) before anything is opened under it. Every slot is tried for a passphrase, and the
-/// error of the last one is returned if none opens, so a missing or damaged slot does not stop
-/// a good one.
+/// FS-43) before anything is opened under it. Every slot is tried for a passphrase, at most
+/// [`MAX_SLOT_FILES`] of them, and the error of the last one is returned if none opens, so a
+/// missing or damaged slot does not stop a good one. A slot's parameters and name are checked
+/// before its KDF runs, and a slot whose parameters are above those `opened_before` records for
+/// it is refused (`KdfRaised`) without running it, so a backend cannot make an unlock slower
+/// than the user has seen it (FS-41); the device state's record of the slots is the local
+/// storage item's, and a slot with no record runs at any parameters within the ceilings.
+///
+/// The result shows what the store holds, which a hostile store can curb; check it against the
+/// verified root with [`Unlocked::check_root`] before writing.
 ///
 /// # Errors
 ///
 /// `Checksum`, `ShareInvalid` or `Decrypt` for a bad credential, `RootCommit` for a secret of
 /// another vault or share set, `MissingKey` if the store has no signing key, no keyring for an
-/// epoch's generation or no slot, the other errors of the key files, and [`KeysError`] for the
-/// backend and memory.
+/// epoch's generation or no slot, `Limit` for more key files than the bounds above, the other
+/// errors of the key files, and [`KeysError`] for the backend and memory.
 pub fn unlock(
     backend: &dyn Backend,
     vault_id: &VaultId,
     root_commit: &Hash32,
     credential: &Credential<'_>,
+    opened_before: &[(SlotId, KdfParams)],
+) -> Result<Unlocked, KeysError> {
+    unlock_with(
+        backend,
+        vault_id,
+        root_commit,
+        credential,
+        opened_before,
+        KdfParams::new,
+    )
+}
+
+pub(crate) fn unlock_with(
+    backend: &dyn Backend,
+    vault_id: &VaultId,
+    root_commit: &Hash32,
+    credential: &Credential<'_>,
+    opened_before: &[(SlotId, KdfParams)],
+    check: ParamCheck,
 ) -> Result<Unlocked, KeysError> {
     let files = list_keys(backend)?;
+    let mut opened_slot = None;
     let root = match credential {
         Credential::Recovery(text) => recovery::decode(text, vault_id)?.1,
         Credential::Passphrase(passphrase) => {
             let mut last = KeysError::Format(FormatError::MissingKey);
             let mut opened = None;
-            for key in files.iter().filter(|key| matches!(key, StoreKey::Slot(_))) {
-                let file = read(backend, key)?;
-                match open_slot(&file, vault_id, passphrase) {
+            for slot_id in &files.slots {
+                let key = StoreKey::Slot(*slot_id);
+                let file = read(backend, &key)?;
+                let attempt = slot_attempt(&file, &key, vault_id, passphrase, opened_before, check);
+                match attempt {
                     Ok((info, share)) => {
-                        if StoreKey::Slot(info.slot_id) != *key {
-                            last = KeysError::Format(FormatError::NameMismatch);
-                            continue;
-                        }
+                        opened_slot = Some((info.slot_id, info.params));
                         opened = Some(share.secret);
                         break;
                     }
@@ -262,39 +397,43 @@ pub fn unlock(
         &root_key,
         vault_id,
     )?;
-    let mut keyrings = std::collections::BTreeMap::new();
-    for key in &files {
-        if let StoreKey::Keyring(generation) = key {
-            let (found, keyring_key) =
-                open_keyring_file(&read(backend, key)?, &root_key, vault_id)?;
-            if found != *generation {
-                return Err(FormatError::NameMismatch.into());
-            }
-            keyrings.insert(found, keyring_key);
+    let mut keyrings = BTreeMap::new();
+    for generation in &files.keyrings {
+        let (found, keyring_key) = open_keyring_file(
+            &read(backend, &StoreKey::Keyring(*generation))?,
+            &root_key,
+            vault_id,
+        )?;
+        if found != *generation {
+            return Err(FormatError::NameMismatch.into());
         }
+        keyrings.insert(found, keyring_key);
     }
     let mut keys = VaultKeys::new(*vault_id);
-    let mut newest: Option<Epoch> = None;
-    for key in &files {
-        if let StoreKey::Epoch(epoch) = key {
-            let file = open_epoch_file(&read(backend, key)?, vault_id, |generation| {
-                keyrings
-                    .get(&generation)
-                    .ok_or(KeysError::Format(FormatError::MissingKey))?
-                    .duplicate()
-                    .map_err(KeysError::from)
-            })?;
-            if file.epoch != *epoch {
-                return Err(FormatError::NameMismatch.into());
-            }
-            newest = newest.max(Some(file.epoch));
-            keys.insert(file.epoch, file.kek);
+    let mut epoch_file_hashes = BTreeMap::new();
+    for epoch in &files.epochs {
+        let file = read(backend, &StoreKey::Epoch(*epoch))?;
+        let opened = open_epoch_file(&file, vault_id, |generation| {
+            keyrings
+                .get(&generation)
+                .ok_or(KeysError::Format(FormatError::MissingKey))?
+                .duplicate()
+                .map_err(KeysError::from)
+        })?;
+        if opened.epoch != *epoch {
+            return Err(FormatError::NameMismatch.into());
         }
+        epoch_file_hashes.insert(opened.epoch, hash::hash(HashLabel::File, &file));
+        keys.insert(opened.epoch, opened.kek);
     }
-    let active_epoch = newest.ok_or(FormatError::MissingKey)?;
+    let active_epoch = epoch_file_hashes
+        .keys()
+        .next_back()
+        .copied()
+        .ok_or(FormatError::MissingKey)?;
     let keyring_gen = keyrings
         .keys()
-        .max()
+        .next_back()
         .copied()
         .ok_or(FormatError::MissingKey)?;
     Ok(Unlocked {
@@ -304,7 +443,34 @@ pub fn unlock(
         keys,
         active_epoch,
         keyring_gen,
+        epoch_file_hashes,
+        opened_slot,
     })
+}
+
+/// One slot: its name and parameters are checked before the KDF runs.
+fn slot_attempt(
+    file: &[u8],
+    key: &StoreKey,
+    vault_id: &VaultId,
+    passphrase: &Passphrase,
+    opened_before: &[(SlotId, KdfParams)],
+    check: ParamCheck,
+) -> Result<(SlotInfo, OpenedShare), KeysError> {
+    let (info, _) = parse_slot_with(file, check)?;
+    if StoreKey::Slot(info.slot_id) != *key {
+        return Err(FormatError::NameMismatch.into());
+    }
+    let raised = opened_before.iter().any(|(id, before)| {
+        *id == info.slot_id
+            && (info.params.m_cost() > before.m_cost()
+                || info.params.t_cost() > before.t_cost()
+                || info.params.parallelism() > before.parallelism())
+    });
+    if raised {
+        return Err(KeysError::KdfRaised(info.slot_id));
+    }
+    open_slot_with(file, vault_id, passphrase, check)
 }
 
 /// Root rotation, the keys of FS-39: a new root secret, passphrase slot and recovery sheet, a
@@ -327,7 +493,6 @@ pub fn rotate_root(
 ) -> Result<NewVault, KeysError> {
     let epoch = old.active_epoch.checked_next().ok_or(FormatError::Limit)?;
     let keyring_gen = old.keyring_gen.checked_next().ok_or(FormatError::Limit)?;
-    let share_set_version = ShareSetVersion::try_new(params.share_set_version.get())?;
     create_vault(
         new_backend,
         &CreateParams {
@@ -336,7 +501,10 @@ pub fn rotate_root(
             created_at: params.created_at,
             epoch,
             keyring_gen,
-            share_set_version,
+            share_set_version: params.share_set_version,
         },
     )
 }
+
+#[cfg(test)]
+mod tests;

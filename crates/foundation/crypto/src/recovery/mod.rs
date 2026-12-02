@@ -27,10 +27,30 @@ use crate::root_secret::RootSecret;
 use crate::secure_mem::{MemError, SecretBuf};
 
 const WORDLIST: &str = include_str!("slip39-wordlist.txt");
+/// Words in the SLIP-39 list: 10 bits each. `words()[index]` below relies on there being exactly
+/// this many, so the build fails if the vendored file changes its line count.
+const WORDLIST_LEN: usize = 1024;
+const _: () = {
+    let bytes = WORDLIST.as_bytes();
+    let mut lines = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'\n' {
+            lines += 1;
+        }
+        at += 1;
+    }
+    assert!(
+        lines == WORDLIST_LEN,
+        "the SLIP-39 wordlist has 1,024 lines"
+    );
+};
 const PAYLOAD_LEN: usize = 55;
 const DATA_WORDS: usize = 44;
 /// Words on a sheet: 44 of data and 3 of checksum.
 pub const WORDS: usize = 47;
+/// The most shares a set has (FS-45, section 9.1).
+const MAX_SHARES: u8 = 16;
 const CUSTOMISATION: &[u8] = b"crypthix-v0";
 const GENERATORS: [u32; 10] = [
     0x00e0_e040,
@@ -87,15 +107,22 @@ fn words() -> Vec<&'static str> {
 
 /// Writes the sheet of `secret`: 47 words separated by single spaces, in protected memory.
 ///
+/// A writer refuses what [`decode`] rejects: `meta` with more than 16 shares, an `x` above `n`
+/// or a `t` above `n` is `ShareInvalid` and writes no sheet.
+///
 /// # Errors
 ///
-/// [`MemError`] if no protected memory is free for the text.
+/// [`KeyError::Format`] with `ShareInvalid` for such a `meta`; [`KeyError::Memory`] if no
+/// protected memory is free for the text.
 pub fn encode(
     secret: &RootSecret,
     meta: &RecoveryMeta,
     vault_id: &VaultId,
-) -> Result<SecretBuf, MemError> {
-    encode_bytes(secret.y(), meta, vault_id)
+) -> Result<SecretBuf, KeyError> {
+    if meta.n.get() > MAX_SHARES || meta.x > meta.n || meta.t > meta.n {
+        return Err(FormatError::ShareInvalid.into());
+    }
+    Ok(encode_bytes(secret.y(), meta, vault_id)?)
 }
 
 /// A sheet for an arbitrary `y`, canonical or not, for the test-vector runners only.
@@ -219,7 +246,7 @@ pub fn decode(text: &str, vault_id: &VaultId) -> Result<(RecoveryMeta, RootSecre
         field(payload[21])?,
         field(payload[22])?,
     );
-    if n.get() > 16 || x > n || t > n {
+    if n.get() > MAX_SHARES || x > n || t > n {
         return Err(FormatError::ShareInvalid.into());
     }
     let mut y = Zeroizing::new([0u8; 32]);
@@ -233,4 +260,37 @@ pub fn decode(text: &str, vault_id: &VaultId) -> Result<(RecoveryMeta, RootSecre
         n,
     };
     Ok((meta, secret))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    /// The vendored list is the SLIP-39 one, byte for byte (its `SOURCE` file names the hash), and
+    /// `encode` and `decode` rely on 1,024 words in strict byte order.
+    #[test]
+    fn the_wordlist_is_the_pinned_one_in_strict_order() {
+        let list = words();
+        assert_eq!(list.len(), WORDLIST_LEN);
+        assert!(
+            list.windows(2).all(|pair| pair[0] < pair[1]),
+            "sorted, no repeats"
+        );
+        assert!(list.iter().all(|word| {
+            (4..=8).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
+        }));
+        let digest = Sha256::digest(WORDLIST.as_bytes());
+        let mut hex = String::new();
+        for byte in digest {
+            write!(hex, "{byte:02x}").expect("a string takes text");
+        }
+        assert_eq!(
+            hex,
+            "bcc4555340332d169718aed8bf31dd9d5248cb7da6e5d355140ef4f1e601eec3"
+        );
+    }
 }

@@ -4,7 +4,7 @@
 //! rule 5). The DEK and pack-key wraps themselves live in the key table and the pack table,
 //! which only the engine can read; they come in through a [`WrapSource`]. What an open vault
 //! holds in locked memory does not grow with the number of objects: the epoch KEKs in use, and
-//! caches of unwrapped keys bounded by [`DEK_CACHE_ENTRIES`] and [`PACK_KEY_CACHE_ENTRIES`] (32
+//! caches of unwrapped keys for one root, bounded by [`DEK_CACHE_ENTRIES`] and [`PACK_KEY_CACHE_ENTRIES`] (32
 //! bytes of protected memory each).
 
 use std::cell::RefCell;
@@ -12,10 +12,8 @@ use std::collections::BTreeMap;
 
 use crypthix_crypto::key::{KdfKey, KeyError};
 use crypthix_crypto::key_provider::{KeyProvider, MISSING_KEY, ProvidedDek};
-use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DekId, Epoch, ObjectId, PackId, VaultId};
 
-use crate::KeysError;
 use crate::wraps::{unwrap_dek, unwrap_pack_key};
 
 /// At most this many unwrapped DEKs are cached (32 KiB of protected memory).
@@ -40,16 +38,17 @@ pub trait WrapSource {
     ///
     /// # Errors
     ///
-    /// Any error of reading and verifying the key table; it is passed on as it is and is never
-    /// taken for a missing key.
-    fn dek_wrap(&self, object_id: &ObjectId, dek_id: &DekId) -> Result<Option<DekWrap>, KeysError>;
+    /// Any error of reading and verifying the key table, as a [`KeyError`]: a failing store is
+    /// [`KeyError::Backend`], a failed check its format error, memory its own error. It is
+    /// passed on as it is and is never taken for a missing key or for tampering.
+    fn dek_wrap(&self, object_id: &ObjectId, dek_id: &DekId) -> Result<Option<DekWrap>, KeyError>;
 
     /// The epoch and wrap of a pack key, or `None` if the pack table lists no such pack.
     ///
     /// # Errors
     ///
     /// As for [`dek_wrap`](Self::dek_wrap).
-    fn pack_key_wrap(&self, pack_id: &PackId) -> Result<Option<(Epoch, [u8; 104])>, KeysError>;
+    fn pack_key_wrap(&self, pack_id: &PackId) -> Result<Option<(Epoch, [u8; 104])>, KeyError>;
 }
 
 /// The epoch KEKs of an open vault.
@@ -183,6 +182,19 @@ impl<S: WrapSource> VaultKeyProvider<S> {
         &self.source
     }
 
+    /// The same keys over the wraps of another root, with the caches emptied.
+    ///
+    /// A cached key answers for its `(object, DEK)` or pack without asking the source again,
+    /// so a provider belongs to one root: once a root's key table stops listing an entry, or
+    /// lists another wrap or epoch for it, only a provider made for that root may answer
+    /// (FS-30, FS-50). Moving to a new root consumes the old provider, so no cache outlives
+    /// its root.
+    #[must_use]
+    pub fn with_source<T: WrapSource>(self, source: T) -> VaultKeyProvider<T> {
+        let (deks, packs) = (self.deks.borrow().capacity, self.packs.borrow().capacity);
+        VaultKeyProvider::with_cache_limits(self.keys, source, deks, packs)
+    }
+
     /// How many unwrapped keys the caches hold: DEKs, then pack keys.
     #[must_use]
     pub fn cached(&self) -> (usize, usize) {
@@ -190,18 +202,6 @@ impl<S: WrapSource> VaultKeyProvider<S> {
             self.deks.borrow().entries.len(),
             self.packs.borrow().entries.len(),
         )
-    }
-}
-
-fn to_key_error(error: &KeysError) -> KeyError {
-    match error {
-        KeysError::Memory(memory) => KeyError::Memory(*memory),
-        KeysError::Random(random) => KeyError::Random(*random),
-        KeysError::Format(format) => KeyError::Format(*format),
-        // The source failed (a backend, the device's memory): not a missing key and not
-        // tampering. The trait has no variant for it, so it is reported as the one error that
-        // makes the caller stop and never as a key.
-        _ => KeyError::Format(FormatError::Decrypt),
     }
 }
 
@@ -220,8 +220,7 @@ impl<S: WrapSource> KeyProvider for VaultKeyProvider<S> {
         }
         let wrap = self
             .source
-            .dek_wrap(object_id, dek_id)
-            .map_err(|error| to_key_error(&error))?
+            .dek_wrap(object_id, dek_id)?
             .ok_or(MISSING_KEY)?;
         let kek = self.keys.kek(wrap.wrap_epoch)?;
         let dek = unwrap_dek(
@@ -247,11 +246,7 @@ impl<S: WrapSource> KeyProvider for VaultKeyProvider<S> {
         if let Some(hit) = hit {
             return hit;
         }
-        let (epoch, wrap) = self
-            .source
-            .pack_key_wrap(pack_id)
-            .map_err(|error| to_key_error(&error))?
-            .ok_or(MISSING_KEY)?;
+        let (epoch, wrap) = self.source.pack_key_wrap(pack_id)?.ok_or(MISSING_KEY)?;
         let kek = self.keys.kek(epoch)?;
         let pack_key = unwrap_pack_key(kek, self.keys.vault_id(), epoch, pack_id, &wrap)?;
         let provided = pack_key.duplicate()?;

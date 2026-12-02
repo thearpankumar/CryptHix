@@ -10,6 +10,7 @@ use crypthix_crypto::root_secret::ShareSealError;
 use crypthix_crypto::secure_mem::MemError;
 use crypthix_types::backend::BackendError;
 use crypthix_types::format_error::FormatError;
+use crypthix_types::id::SlotId;
 
 /// Why a key file or key could not be made or read. A format error says which check a file
 /// failed; a lack of protected memory, of randomness or a failing backend are reported apart,
@@ -28,6 +29,9 @@ pub enum KeysError {
     Backend(BackendError),
     /// A file that is written once already exists under its name (FS-87).
     AlreadyExists,
+    /// A passphrase slot asks for more Argon2id work than the device saw when it last opened it
+    /// (FS-41); it is not run until the user confirms.
+    KdfRaised(SlotId),
     /// The device has too little memory for the Argon2id working memory the parameters ask for
     /// (they are within the ceilings, so this is not the file's fault).
     ArgonMemory,
@@ -41,6 +45,7 @@ impl fmt::Display for KeysError {
             KeysError::Random(_) => "no randomness for a key",
             KeysError::Backend(_) => "the backend failed",
             KeysError::ArgonMemory => "not enough memory for Argon2id",
+            KeysError::KdfRaised(_) => "a slot asks for more Argon2id work than before",
             KeysError::AlreadyExists => "a key file already exists",
         })
     }
@@ -53,7 +58,7 @@ impl Error for KeysError {
             KeysError::Memory(error) => Some(error),
             KeysError::Random(error) => Some(error),
             KeysError::Backend(error) => Some(error),
-            KeysError::ArgonMemory | KeysError::AlreadyExists => None,
+            KeysError::ArgonMemory | KeysError::AlreadyExists | KeysError::KdfRaised(_) => None,
         }
     }
 }
@@ -88,6 +93,7 @@ impl From<KeyError> for KeysError {
             KeyError::Random(random) => KeysError::Random(random),
             KeyError::Memory(memory) => KeysError::Memory(memory),
             KeyError::Format(format) => KeysError::Format(format),
+            KeyError::Backend(backend) => KeysError::Backend(backend),
             _ => KeysError::Format(FormatError::Schema),
         }
     }

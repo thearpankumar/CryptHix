@@ -5,9 +5,7 @@ use std::cell::Cell;
 use crypthix_core::table::EpochKeys;
 use crypthix_crypto::key::{KdfKey, KeyError};
 use crypthix_crypto::key_provider::{KeyProvider, MISSING_KEY};
-use crypthix_keys::{
-    DekWrap, KeysError, VaultKeyProvider, VaultKeys, WrapSource, wrap_dek, wrap_pack_key,
-};
+use crypthix_keys::{DekWrap, VaultKeyProvider, VaultKeys, WrapSource, wrap_dek, wrap_pack_key};
 use crypthix_types::backend::BackendError;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DekId, Epoch, ObjectId, PackId, VaultId};
@@ -56,10 +54,10 @@ impl Source {
 }
 
 impl WrapSource for Source {
-    fn dek_wrap(&self, object_id: &ObjectId, dek_id: &DekId) -> Result<Option<DekWrap>, KeysError> {
+    fn dek_wrap(&self, object_id: &ObjectId, dek_id: &DekId) -> Result<Option<DekWrap>, KeyError> {
         self.reads.set(self.reads.get() + 1);
         if self.fail {
-            return Err(KeysError::Backend(BackendError::Unavailable));
+            return Err(KeyError::Backend(BackendError::Unavailable));
         }
         Ok(self
             .deks
@@ -68,10 +66,10 @@ impl WrapSource for Source {
             .map(|(_, _, wrap)| *wrap))
     }
 
-    fn pack_key_wrap(&self, pack_id: &PackId) -> Result<Option<(Epoch, [u8; 104])>, KeysError> {
+    fn pack_key_wrap(&self, pack_id: &PackId) -> Result<Option<(Epoch, [u8; 104])>, KeyError> {
         self.reads.set(self.reads.get() + 1);
         if self.fail {
-            return Err(KeysError::Backend(BackendError::Unavailable));
+            return Err(KeyError::Backend(BackendError::Unavailable));
         }
         Ok(self
             .packs
@@ -222,15 +220,53 @@ fn a_wrap_that_does_not_open_is_decrypt_and_never_missing() {
 }
 
 #[test]
-fn a_failing_source_is_never_reported_as_a_missing_key() {
+fn a_failing_source_is_its_own_error_neither_missing_nor_tampering() {
     let mut source = Source::new(vec![], vec![]);
     source.fail = true;
     let provider = VaultKeyProvider::new(keys_with(2, 5), source);
-    assert_ne!(
+    let backend = KeyError::Backend(BackendError::Unavailable);
+    assert_eq!(
         provider.dek(&object(1), &dek_id(1)).expect_err("fails"),
-        MISSING_KEY
+        backend
     );
-    assert_ne!(provider.pack_key(&pack(1)).expect_err("fails"), MISSING_KEY);
+    assert_eq!(provider.pack_key(&pack(1)).expect_err("fails"), backend);
+    for error in [backend, MISSING_KEY] {
+        assert_ne!(error, KeyError::Format(FormatError::Decrypt));
+    }
+    assert_ne!(backend, MISSING_KEY);
+    assert_eq!(provider.cached(), (0, 0));
+}
+
+#[test]
+fn a_cached_key_answers_only_for_its_own_root() {
+    let provider = fixture(2);
+    let read = |provider: &VaultKeyProvider<Source>, n: u8| {
+        provider
+            .dek(&object(n), &dek_id(n))
+            .map(|dek| dek.key.to_bytes())
+    };
+    assert_eq!(read(&provider, 1), Ok([101; 32]));
+    assert_eq!(
+        provider.pack_key(&pack(1)).expect("found").to_bytes(),
+        [77; 32]
+    );
+    assert_eq!(provider.cached(), (1, 1));
+    // The next root's key table lists no object 1 and no pack 1, lists object 2 under another
+    // wrap, and the pack under another epoch: the old answers must not survive the move.
+    let moved = Source::new(vec![dek_wrap_of(2, [9; 32])], vec![]);
+    let provider = provider.with_source(moved);
+    assert_eq!(provider.cached(), (0, 0), "the caches start empty");
+    assert_eq!(read(&provider, 1), Err(MISSING_KEY), "the entry is gone");
+    assert_eq!(provider.pack_key(&pack(1)).expect_err("gone"), MISSING_KEY);
+    assert_eq!(
+        read(&provider, 2),
+        Ok([102; 32]),
+        "an entry the new root lists opens from the new wrap"
+    );
+    assert!(
+        provider.source().reads.get() >= 3,
+        "every answer came from the new source"
+    );
 }
 
 #[test]

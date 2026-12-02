@@ -66,8 +66,9 @@ impl KdfParams {
     }
 
     /// Parameters below the floors, for fast unit tests of the derivation only.
-    #[cfg(test)]
-    pub(crate) const fn new_for_tests(m_cost: u32, t_cost: u32, parallelism: u8) -> Self {
+    #[cfg(any(test, feature = "vectors"))]
+    #[must_use]
+    pub const fn new_for_tests(m_cost: u32, t_cost: u32, parallelism: u8) -> Self {
         Self {
             m_cost,
             t_cost,

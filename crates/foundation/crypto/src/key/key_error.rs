@@ -3,14 +3,16 @@
 use std::error::Error;
 use std::fmt;
 
+use crypthix_types::backend::BackendError;
 use crypthix_types::format_error::FormatError;
 
 use crate::random::RandomError;
 use crate::secure_mem::MemError;
 
-/// No key was made: no randomness, no protected memory, or bytes that are not a key.
+/// No key was made: no randomness, no protected memory, bytes that are not a key, or a store
+/// that failed.
 ///
-/// [`Display`](fmt::Display) says which of the three it was, and [`source`](Error::source)
+/// [`Display`](fmt::Display) says which it was, and [`source`](Error::source)
 /// returns the underlying error, so a report that walks the chain prints each message once
 /// (the convention of [`std::error::Error`]).
 #[non_exhaustive]
@@ -25,6 +27,10 @@ pub enum KeyError {
     Memory(MemError),
     /// The bytes are not a valid key, or a wrap did not open.
     Format(FormatError),
+    /// The store that holds the wraps failed, so no key could be looked up. Reported apart from
+    /// [`FormatError::MissingKey`] and [`FormatError::Decrypt`]: a failing backend is neither a
+    /// missing key nor tampering (FS-28, FS-30).
+    Backend(BackendError),
 }
 
 impl fmt::Display for KeyError {
@@ -33,6 +39,7 @@ impl fmt::Display for KeyError {
             KeyError::Random(_) => "no randomness for the key",
             KeyError::Memory(_) => "no protected memory for the key",
             KeyError::Format(_) => "the bytes are not a valid key",
+            KeyError::Backend(_) => "the store of the wraps failed",
         })
     }
 }
@@ -43,6 +50,7 @@ impl Error for KeyError {
             KeyError::Random(error) => Some(error),
             KeyError::Memory(error) => Some(error),
             KeyError::Format(error) => Some(error),
+            KeyError::Backend(error) => Some(error),
         }
     }
 }
@@ -59,6 +67,12 @@ impl From<MemError> for KeyError {
     }
 }
 
+impl From<BackendError> for KeyError {
+    fn from(error: BackendError) -> Self {
+        KeyError::Backend(error)
+    }
+}
+
 impl From<FormatError> for KeyError {
     fn from(error: FormatError) -> Self {
         KeyError::Format(error)
@@ -72,7 +86,7 @@ mod tests {
     /// Each message appears once in the chain: the variant's own, then the source's.
     #[test]
     fn display_names_the_kind_and_source_is_the_cause() {
-        let cases: [(KeyError, &str, &dyn Error); 3] = [
+        let cases: [(KeyError, &str, &dyn Error); 4] = [
             (
                 KeyError::from(RandomError),
                 "no randomness for the key",
@@ -87,6 +101,11 @@ mod tests {
                 KeyError::from(FormatError::Decrypt),
                 "the bytes are not a valid key",
                 &FormatError::Decrypt,
+            ),
+            (
+                KeyError::from(BackendError::Unavailable),
+                "the store of the wraps failed",
+                &BackendError::Unavailable,
             ),
         ];
         for (error, message, cause) in cases {

@@ -17,7 +17,8 @@ mod wraps;
 pub use epoch_file::{EpochFile, open_epoch_file, seal_epoch_file};
 pub use error::KeysError;
 pub use hierarchy::{
-    CreateParams, Credential, NewVault, Unlocked, create_vault, rotate_root, unlock, vault_id_of,
+    CreateParams, Credential, MAX_EPOCH_FILES, MAX_KEYRING_FILES, MAX_SLOT_FILES, NewVault,
+    Unlocked, create_vault, rotate_root, unlock, vault_id_of,
 };
 pub use keyring_file::{open_keyring_file, seal_keyring_file};
 pub use provider::{

@@ -113,6 +113,7 @@ impl From<KeyError> for ReadError {
         match error {
             KeyError::Format(error) => ReadError::Format(error),
             KeyError::Memory(error) => ReadError::Memory(error),
+            KeyError::Backend(error) => ReadError::Backend(error),
             other => ReadError::Key(other),
         }
     }

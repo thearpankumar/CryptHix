@@ -1,0 +1,7 @@
+slip39-wordlist.txt
+Repository: https://github.com/satoshilabs/slips
+File: slip-0039/wordlist.txt (SLIP-0039, "Shamir's Secret-Sharing for Mnemonic Codes")
+Licence: the repository's LICENSE (Creative Commons Attribution-ShareAlike 4.0), copied beside this file.
+Content: 1,024 words, one per line, in byte order, copied unchanged (SHA-256 bcc4555340332d169718aed8bf31dd9d5248cb7da6e5d355140ef4f1e601eec3).
+Use: the words of the recovery text (format spec FS-45). The recovery text is not a SLIP-39 share; only the list and the checksum construction are borrowed.
+The licence text has its trailing whitespace removed (hygiene check); no word changed.

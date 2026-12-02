@@ -162,3 +162,40 @@ fn a_sheet_with_a_good_checksum_but_bad_fields_or_scalar_is_refused_after_it() {
         "n > 16"
     );
 }
+
+#[test]
+fn a_writer_refuses_the_fields_a_reader_rejects_at_their_edge() {
+    let secret = RootSecret::from_y(&y_one()).expect("secret");
+    let with = |x: u8, t: u8, n: u8| RecoveryMeta {
+        x: nz(x),
+        t: nz(t),
+        n: nz(n),
+        ..meta()
+    };
+    let write = |meta: &RecoveryMeta| recovery::encode(&secret, meta, &vault_id()).map(|_| ());
+    // The widest sheets that read back are written.
+    for ok in [with(16, 16, 16), with(1, 1, 1), with(2, 2, 2)] {
+        write(&ok).expect("a sheet the reader accepts");
+        let sheet = String::from_utf8(
+            recovery::encode(&secret, &ok, &vault_id())
+                .expect("writes")
+                .as_slice()
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert_eq!(recovery::decode(&sheet, &vault_id()).expect("reads").0, ok);
+    }
+    // One past each bound is refused, as the reader does.
+    for bad in [
+        with(1, 1, 17),
+        with(3, 1, 2),
+        with(1, 3, 2),
+        with(17, 1, 16),
+    ] {
+        assert_eq!(
+            write(&bad),
+            Err(KeyError::Format(FormatError::ShareInvalid)),
+            "{bad:?}"
+        );
+    }
+}

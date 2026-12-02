@@ -1,6 +1,6 @@
 //! The 20-byte preamble around a key file's CBOR body (FS-06, FS-07).
 
-use crypthix_types::cbor::{Document, Limits};
+use crypthix_types::cbor::{Document, Limits, UnknownEntries};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::FileType;
@@ -38,4 +38,44 @@ pub(crate) fn unframe(file: &[u8], file_type: FileType) -> Result<&[u8], FormatE
 /// The errors of [`Document::parse`] under the limits of format 0.
 pub(crate) fn document(body: &[u8]) -> Result<Document<'_>, FormatError> {
     Document::parse(body, &Limits::FORMAT_0)
+}
+
+/// Refuses any unknown key of a key file but those in `allowed`.
+///
+/// The AAD of a keyring, epoch or vault signing key file covers none of its clear map, so an
+/// extra non-critical entry would be neither authenticated nor ever written by a writer here
+/// (FS-20 says unknown non-critical keys stay authenticated, which these three AADs cannot
+/// give): it is `Schema`. The slot's AAD hashes its whole map, so the slot keeps FS-20's rule.
+///
+/// # Errors
+///
+/// `Schema` if `unknown` holds a key not in `allowed`.
+pub(crate) fn only_known(unknown: &UnknownEntries<'_>, allowed: &[i32]) -> Result<(), FormatError> {
+    if unknown.iter().all(|(key, _)| allowed.contains(&key)) {
+        Ok(())
+    } else {
+        Err(FormatError::Schema)
+    }
+}
+
+/// `file` with one more entry `key: h'aa'` in its map, for the tests of the refusal of unknown
+/// keys.
+#[cfg(test)]
+pub(crate) fn with_extra_entry(file: &[u8], file_type: FileType, key: i32) -> Vec<u8> {
+    let body = unframe(file, file_type).expect("a key file");
+    let document = document(body).expect("a document");
+    let map = document.root().map().expect("a map");
+    let mut encoder = crypthix_types::cbor::Encoder::new();
+    encoder
+        .map(|out| {
+            for (existing, value) in map.iter() {
+                out.raw_entry(existing, value.raw());
+            }
+            out.entry(key, |value| {
+                value.bytes(&[0xaa]);
+                Ok(())
+            })
+        })
+        .expect("encodes");
+    frame(file_type, &encoder.finish(&Limits::FORMAT_0).expect("body")).expect("frames")
 }
