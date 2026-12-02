@@ -69,7 +69,7 @@ impl KeyPool {
     /// again, with the same minimum.
     pub(crate) fn reserve(&self) -> Result<(), MemError> {
         if self.state().arenas.is_empty() {
-            self.grow()?;
+            self.grow(true)?;
         }
         Ok(())
     }
@@ -88,7 +88,7 @@ impl KeyPool {
                 return Ok(slot);
             }
             // Another thread may have grown the pool, or freed a key, while this one mapped.
-            if let Err(error) = self.grow() {
+            if let Err(error) = self.grow(false) {
                 return self.take_free().ok_or(error);
             }
         }
@@ -124,10 +124,11 @@ impl KeyPool {
     ///
     /// The mapping is made with **no lock held**: a refused lock asks the caches to give memory
     /// back (`lock_budget::retry_after_reclaim`), and a callback may ask for a key or the status
-    /// or panic. The lock is taken only to check the page cap before the mapping and again
+    /// or panic. `only_if_empty` (for `reserve`) keeps the pool at the arena another thread made
+    /// first. The lock is taken only to check the page cap before the mapping and again
     /// after it, since another thread may have grown the pool meanwhile; an arena that no longer
     /// fits the cap is unmapped, wiped, again with no lock held.
-    fn grow(&self) -> Result<(), MemError> {
+    fn grow(&self, only_if_empty: bool) -> Result<(), MemError> {
         let pages = self.config.pages_per_arena();
         self.check_cap(pages.get())?;
         let mut reason = None;
@@ -137,6 +138,13 @@ impl KeyPool {
             state.reason = reason;
         }
         let region = mapped.inspect_err(|error| state.last_failure = Some(*error))?;
+        if only_if_empty && !state.arenas.is_empty() {
+            // Another thread mapped the first arena while this one did: one is all `reserve`
+            // makes, and this one is unmapped and wiped with no lock held.
+            drop(state);
+            drop(region);
+            return Ok(());
+        }
         let Some(total) = state
             .pages
             .checked_add(pages.get())
@@ -256,6 +264,25 @@ mod tests {
 
     fn slots_per_page() -> usize {
         Region::page_size() / SLOT_LEN
+    }
+
+    /// Threads that all find the pool empty map an arena each while the lock is free; `reserve`
+    /// keeps the first and unmaps the rest, so it makes one arena however many ask at once.
+    #[test]
+    fn threads_that_reserve_at_once_make_one_arena() {
+        for _ in 0..50 {
+            let pool = heap_pool(1, 64);
+            let gate = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        gate.wait();
+                        pool.reserve().expect("reserves");
+                    });
+                }
+            });
+            assert_eq!(pool.status().key_slots_total, slots_per_page());
+        }
     }
 
     #[test]

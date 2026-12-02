@@ -184,7 +184,12 @@ struct Waiting<'count>(
 impl<'count> Waiting<'count> {
     fn begin(count: &'count AtomicUsize) -> Self {
         // `SeqCst` with the loads of `charge_cache_gated`: a cache charge that read 0 here came
-        // before this wait, so the counts the first round reads include it.
+        // before this wait, so the counts the first round reads include it. The generation is
+        // read after the count: a fork between the two leaves a wait of the child's generation
+        // whose count the child's reset to 0 may have wiped, which `drop` takes off with a floor
+        // of 0 (a fork before the count leaves the wait counted in the child, and it is dropped
+        // there as usual). A child has one thread, the one that forked, so no other wait
+        // shares its count.
         count.fetch_add(1, Ordering::SeqCst);
         Self(count, crate::secure_mem::fork_generation::current())
     }
@@ -194,7 +199,12 @@ impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         // A wait begun before a fork is not counted in the child (its count restarted at 0).
         if crate::secure_mem::fork_generation::current() == self.1 {
-            self.0.fetch_sub(1, Ordering::SeqCst);
+            // A floor of 0, never a wrap (see `begin`).
+            let _ = self
+                .0
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                    Some(count.saturating_sub(1))
+                });
         }
     }
 }
@@ -328,8 +338,11 @@ pub(crate) fn retry_after_reclaim<T, E>(
         // entry out of its cache and not yet unlocked them, so the memory comes a moment later.
         let given = reclaim::run(bytes);
         last = attempt();
-        if last.is_ok() {
-            break;
+        // Done on success, and on an error that memory handed back would not cure.
+        match &last {
+            Ok(_) => break,
+            Err(error) if !is_limit(error) => break,
+            Err(_) => {}
         }
         if given == 0 {
             std::thread::yield_now();
@@ -1107,6 +1120,35 @@ mod tests {
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "the child's count was changed by its parent's wait: {status}"
         );
+    }
+
+    /// A retry stops at the first error that cannot be the lock limit: another round would only
+    /// evict caches and yield for a refusal that memory does not cure.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_retry_stops_at_an_error_that_is_not_the_lock_limit() {
+        let mut calls = 0;
+        let result: Result<(), &str> = retry_after_reclaim(
+            Budget::Buffers,
+            1,
+            || {
+                calls += 1;
+                Err(if calls == 1 { "limit" } else { "other" })
+            },
+            |error| *error == "limit",
+        );
+        assert_eq!(result, Err("other"));
+        assert_eq!(calls, 2, "no round after an error that is not the limit");
+    }
+
+    /// A fork between a wait's count and its read of the generation leaves a wait of the child's
+    /// generation whose count was never added in the child: its drop must not wrap the count.
+    #[test]
+    fn a_wait_whose_count_a_fork_reset_leaves_the_count_at_zero() {
+        let count = AtomicUsize::new(0);
+        let lost = Waiting(&count, crate::secure_mem::fork_generation::current());
+        drop(lost);
+        assert_eq!(count.load(Ordering::SeqCst), 0, "the count wrapped");
     }
 
     /// A cache charge that finds a working charge waiting is refused before it charges anything,

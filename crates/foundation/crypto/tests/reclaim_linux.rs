@@ -584,8 +584,12 @@ fn a_callback_that_panics_leaves_the_pool_and_its_counts_working() {
                 act: |call| assert!(call != 0, "a callback that fails"),
             });
             register(&acting);
-            let panicked = std::panic::catch_unwind(SealKey::random);
-            assert!(panicked.is_err(), "the callback's panic reaches the caller");
+            // The panic ends the thread that asked; the pool and the counts must outlive it.
+            let asked = std::thread::spawn(SealKey::random);
+            assert!(
+                asked.join().is_err(),
+                "the callback's panic reaches the caller"
+            );
             give_outside_back();
             let _ = secure_mem::status();
             let key = SealKey::random().expect("the pool still works");
@@ -760,8 +764,11 @@ fn a_panic_in_a_callback_leaves_no_charge_for_a_working_buffer() {
                 act: |call| assert!(call != 0, "a callback that fails"),
             });
             register(&acting);
-            let panicked = std::panic::catch_unwind(|| SecretBuf::try_zeroed(BIG));
-            assert!(panicked.is_err());
+            let asked = std::thread::spawn(|| SecretBuf::try_zeroed(BIG).map(|_| ()));
+            assert!(
+                asked.join().is_err(),
+                "the callback's panic ends the thread"
+            );
             give_outside_back();
             let buf = SecretBuf::try_zeroed(BIG).expect("a working buffer");
             assert_eq!(
