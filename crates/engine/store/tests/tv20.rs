@@ -19,10 +19,12 @@ const FILE: &str = "crypthix/v0/tv-20-store-and-collection.json";
 const DAY: u64 = 86_400;
 const NOW: u64 = 100 * DAY;
 
-fn counts() -> [(&'static str, usize); 4] {
+fn counts() -> [(&'static str, usize); 6] {
     [
         ("Names", 24),
         ("NameValue", 7),
+        ("Vault", 1),
+        ("Crash", 1),
         ("Retention", 9),
         ("Sweep", 10),
     ]
@@ -343,6 +345,302 @@ fn the_sweep() {
                 assert_eq!(before, after, "{}: nothing is deleted", comment(test));
             }
             (result, other) => panic!("{}: expected {result}, got {other:?}", comment(test)),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// The golden tiny vault and the crash of the commit on top of it
+
+/// The files of the golden vault as `(store-relative path, bytes)`: the small files, then each
+/// shard from its prefix, a run of zero fill and its suffix.
+fn golden_files(test: &serde_json::Value) -> Vec<(String, Vec<u8>)> {
+    let paths = common::input_text(test, "paths");
+    let split = |joined: Vec<u8>, lens: Vec<u64>| -> Vec<Vec<u8>> {
+        let mut rest = &joined[..];
+        lens.iter()
+            .map(|len| {
+                let (head, tail) = rest.split_at(usize::try_from(*len).expect("small"));
+                rest = tail;
+                head.to_vec()
+            })
+            .collect()
+    };
+    let small = split(common::input(test, "files"), ints(test, "fileLens"));
+    let prefixes = split(
+        common::input(test, "shardPrefixes"),
+        ints(test, "shardPrefixLens"),
+    );
+    let suffixes = split(
+        common::input(test, "shardSuffixes"),
+        ints(test, "shardSuffixLens"),
+    );
+    let zeros = ints(test, "shardFills");
+    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
+    for (index, path) in paths.split('\n').enumerate() {
+        let bytes = if index < small.len() {
+            small[index].clone()
+        } else {
+            let shard = index - small.len();
+            [
+                prefixes[shard].clone(),
+                vec![0u8; usize::try_from(zeros[shard]).expect("small")],
+                suffixes[shard].clone(),
+            ]
+            .concat()
+        };
+        found.push((path.to_owned(), bytes));
+    }
+    found
+}
+
+/// Everything a reader does with the golden vault, through `backend`: the files open, each is
+/// at the name that carries its own value, root `seq` verifies against them and its four trees
+/// and every pack it names read whole. Returns the shards the walk names.
+fn open_golden(
+    backend: &dyn Backend,
+    test: &serde_json::Value,
+    seq: u64,
+) -> Result<BTreeSet<ShardId>, String> {
+    use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
+    use crypthix_core::root::{
+        ActiveEpoch, LastAccepted, ParsedRoot, RootInputs, VerifiedCertificate, VerifiedDeviceSet,
+    };
+    use crypthix_core::table::{EpochKeyring, EpochKeys};
+    use crypthix_core::trust::ConfigFile;
+    use crypthix_crypto::hash::{self, Hash32};
+    use crypthix_crypto::key::KdfKey;
+    use crypthix_crypto::label::HashLabel;
+    use crypthix_types::backend::{ByteRange, ReadMode};
+    use crypthix_types::id::{Epoch, VaultId};
+
+    let fail = |what: &str, error: &dyn std::fmt::Debug| format!("{what}: {error:?}");
+    let read = |key: &StoreKey| {
+        backend
+            .get(key, ByteRange::prefix(1 << 20), ReadMode::Uncached)
+            .map_err(|error| fail("read", &error))
+    };
+    let vault = VaultId::try_from_bytes(common::input(test, "vaultId").try_into().expect("16"))
+        .expect("non-zero");
+    let epoch = Epoch::try_new(u32::try_from(common::int(test, "epoch")).expect("small"))
+        .expect("non-zero");
+    let kek = KdfKey::from_bytes(common::input(test, "kek").try_into().expect("32")).expect("kek");
+    let config_file = read(
+        &StoreKey::parse("configs/1.chx")
+            .expect("name")
+            .expect("known"),
+    )?;
+    let config = ConfigFile::open(&config_file, &vault, None).map_err(|e| fail("config", &e))?;
+    config
+        .check_name(crypthix_types::id::ConfigSeq::try_new(1).expect("non-zero"))
+        .map_err(|e| fail("config name", &e))?;
+    let set_file = read(
+        &StoreKey::parse("devices/set-1.chx")
+            .expect("name")
+            .expect("known"),
+    )?;
+    let set = VerifiedDeviceSet::open(&set_file, config.master_pk(), &vault)
+        .map_err(|e| fail("device set", &e))?;
+    set.check_name(crypthix_types::id::DeviceSetSeq::try_new(1).expect("non-zero"))
+        .map_err(|e| fail("device set name", &e))?;
+    let device = set.facts().devices[0].device_id;
+    let certificate_name = StoreKey::DeviceCertificate(device);
+    let certificate_file = read(&certificate_name)?;
+    let certificate = VerifiedCertificate::open(&certificate_file, config.master_pk(), &vault)
+        .map_err(|e| fail("certificate", &e))?;
+    certificate
+        .check_name(&device)
+        .map_err(|e| fail("certificate name", &e))?;
+    assert_eq!(
+        certificate_name.to_string(),
+        format!("devices/{}.chx", hex_of(device.as_bytes()))
+    );
+    let epoch_file = read(&StoreKey::Epoch(epoch))?;
+    let epoch_hash = hash::hash(HashLabel::File, &epoch_file);
+    if epoch_hash.as_bytes() != &common::input(test, "epochFileHash")[..] {
+        return Err("the epoch file is not the one the root names".to_owned());
+    }
+    let active = ActiveEpoch::from_verified(
+        epoch,
+        Hash32::try_from_bytes(*epoch_hash.as_bytes()).expect("non-zero"),
+        &kek,
+    );
+    let root_name = StoreKey::Root(RootSeq::try_new(seq).expect("non-zero"));
+    let root_file = read(&root_name)?;
+    let inputs = RootInputs {
+        config: config.verified(),
+        device_set: &set,
+        certificates: &[certificate],
+        active_epoch: &active,
+    };
+    let root = ParsedRoot::parse(&root_file, config.verified())
+        .map_err(|e| fail("parse", &e))?
+        .verify(&inputs, &LastAccepted::Nothing)
+        .map_err(|e| fail("verify", &e))?;
+    root.check_name(RootSeq::try_new(seq).expect("non-zero"))
+        .map_err(|e| fail("root name", &e))?;
+    let opened = root.open(&active).map_err(|e| fail("open", &e))?;
+    opened
+        .check_epoch_file(epoch, &epoch_hash)
+        .map_err(|e| fail("epoch file", &e))?;
+    let mut ring = EpochKeyring::new(vault);
+    ring.insert(EpochKeys::derive(&kek, vault, epoch).expect("derives"))
+        .map_err(|e| fail("ring", &e))?;
+    let reader = VaultReader::open(
+        backend,
+        &ring,
+        TreeRoots::from(&opened),
+        ReadMode::Uncached,
+        None,
+    )
+    .map_err(|e| fail("reader", &e))?;
+    let counts = reader.verify_trees().map_err(|e| fail("trees", &e))?;
+    assert_eq!((counts.index, counts.key_table, counts.location), (0, 0, 2));
+    referenced_shards(backend, &ring, &opened, &[], WalkLimits::DEFAULT)
+        .map_err(|e| fail("walk", &e))
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+fn shard_set(test: &serde_json::Value) -> BTreeSet<ShardId> {
+    common::output(test, "shardIds")
+        .chunks(32)
+        .map(|id| ShardId::try_from_bytes(id.try_into().expect("32")).expect("non-zero"))
+        .collect()
+}
+
+#[test]
+fn the_golden_tiny_vault_opens_end_to_end_through_the_local_backend() {
+    let set = VectorSet::load_exact(FILE, &counts());
+    let test = &set.group("Vault")[0];
+    let dir = VaultDir::create(&scratch("tv20-golden").join("v")).expect("creates");
+    for (path, bytes) in golden_files(test) {
+        let full = dir.path().join("store").join(&path);
+        std::fs::create_dir_all(full.parent().expect("a folder")).expect("folder");
+        std::fs::write(&full, bytes).expect("writes");
+    }
+    let backend = dir.backend();
+    // Every name of the store is canonical and in its place (FS-92): listing finds no odd name.
+    let mut names = BTreeSet::new();
+    for prefix in [
+        StorePrefix::Configs,
+        StorePrefix::Roots,
+        StorePrefix::Keys,
+        StorePrefix::Devices,
+        StorePrefix::Shards,
+    ] {
+        backend
+            .list(prefix, &mut |entry| {
+                match entry {
+                    ListEntry::File { key, .. } => {
+                        names.insert(key.to_string());
+                    }
+                    other => panic!("a name that is not canonical: {other:?}"),
+                }
+                ControlFlow::Continue(())
+            })
+            .expect("lists");
+    }
+    let planted: BTreeSet<String> = golden_files(test)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(names, planted);
+    let walked = open_golden(&backend, test, 1).expect("the golden vault opens");
+    assert_eq!(walked, shard_set(test), "the walk names both packs");
+    assert_eq!(test["rootSeq"].as_u64(), Some(1));
+}
+
+#[test]
+fn a_crash_at_every_step_of_the_next_root_leaves_the_previous_root_valid() {
+    use common::sim_fs::{IMAGES, SimFs};
+    use crypthix_store::LocalBackend;
+    use crypthix_types::backend::{ByteRange, ReadMode};
+    let set = VectorSet::load_exact(FILE, &counts());
+    let test = &set.group("Crash")[0];
+    let files = golden_files(test);
+    let root_two_key = StoreKey::parse(common::input_text(test, "rootTwoPath"))
+        .expect("name")
+        .expect("known");
+    let root_two = common::input(test, "rootTwo");
+    let planted = || {
+        let fs = SimFs::with_layout();
+        for (path, bytes) in &files {
+            fs.plant(&format!("store/{path}"), bytes);
+        }
+        fs
+    };
+    let dry = LocalBackend::new(planted());
+    let start = dry.fs().ops();
+    assert_eq!(
+        dry.put(&root_two_key, &root_two, PutMode::IfAbsent),
+        Ok(crypthix_types::backend::PutOutcome::Created)
+    );
+    let steps = dry.fs().ops() - start;
+    assert!(
+        steps >= 4,
+        "a temporary file, its fsync, a link and a folder fsync"
+    );
+    for crash in 0..=steps {
+        let fs = planted();
+        fs.crash_after(crash);
+        let backend = LocalBackend::new(fs);
+        let _ = backend.put(&root_two_key, &root_two, PutMode::IfAbsent);
+        for image in IMAGES {
+            let restarted = LocalBackend::new(backend.fs().image(image));
+            open_golden(&restarted, test, 1)
+                .unwrap_or_else(|error| panic!("crash {crash}, {image:?}: root 1: {error}"));
+            match restarted.get(
+                &root_two_key,
+                ByteRange::prefix(1 << 20),
+                ReadMode::Uncached,
+            ) {
+                Err(crypthix_types::backend::BackendError::NotFound) => {}
+                Ok(bytes) => {
+                    assert_eq!(bytes, root_two, "crash {crash}, {image:?}: a torn root");
+                    open_golden(&restarted, test, 2).unwrap_or_else(|error| {
+                        panic!(
+                            "crash {crash}, {image:?}: root 2 is there but does not open: {error}"
+                        )
+                    });
+                }
+                Err(error) => panic!("crash {crash}, {image:?}: {error:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_byte_in_any_file_of_the_golden_vault_stops_the_reader() {
+    // Every file of the vault is checked by something: the config and certificate by their
+    // signatures, the device set by the master key's, the root by the device's and its hash
+    // chain, the epoch file by the hash the root names, a shard by its name (FS-63).
+    use common::sim_fs::SimFs;
+    use crypthix_store::LocalBackend;
+    let set = VectorSet::load_exact(FILE, &counts());
+    let test = &set.group("Vault")[0];
+    let files = golden_files(test);
+    for (target, (path, bytes)) in files.iter().enumerate() {
+        for at in [20, bytes.len() / 2, bytes.len() - 1] {
+            let fs = SimFs::with_layout();
+            for (index, (name, original)) in files.iter().enumerate() {
+                let mut copy = original.clone();
+                if index == target {
+                    copy[at] ^= 1;
+                }
+                fs.plant(&format!("store/{name}"), &copy);
+            }
+            let backend = LocalBackend::new(fs);
+            assert!(
+                open_golden(&backend, test, 1).is_err(),
+                "{path}: byte {at} changed and the vault still opens"
+            );
         }
     }
 }

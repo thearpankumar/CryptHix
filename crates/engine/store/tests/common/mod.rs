@@ -113,6 +113,10 @@ pub(crate) fn int(test: &serde_json::Value, key: &str) -> u64 {
         .unwrap_or_else(|| panic!("integer input {key}"))
 }
 
+pub(crate) fn output(test: &serde_json::Value, key: &str) -> Vec<u8> {
+    hex(test[key].as_str().unwrap_or_else(|| panic!("output {key}")))
+}
+
 pub(crate) fn expect(test: &serde_json::Value) -> &str {
     test["expect"].as_str().expect("expect")
 }

@@ -769,6 +769,87 @@ pub(crate) struct NamedFiles {
     pub(crate) certificate: (Vec<u8>, [u8; 32], [u8; 16], [u8; 16]),
 }
 
+/// The three trust files of one tiny vault, made from the keys given (TV-20's golden vault).
+pub(crate) struct GoldenTrust {
+    pub(crate) vault_id: [u8; 16],
+    pub(crate) config: Vec<u8>,
+    pub(crate) certificate: Vec<u8>,
+    pub(crate) device_set: Vec<u8>,
+    pub(crate) config_hash: [u8; 32],
+    pub(crate) certificate_hash: [u8; 32],
+    pub(crate) device_set_hash: [u8; 32],
+}
+
+/// A config (sequence 1, pinning device set 1), the certificate of `device` (capabilities
+/// `0b11`) and device set 1 that names it as active, all of one vault.
+pub(crate) fn golden_trust(
+    master_seed: &[u8; 32],
+    nonce: &[u8; 16],
+    (device_seed, device): (&[u8; 32], [u8; 16]),
+    (k_cfg, chunker_seed): (&[u8; 32], &[u8; 32]),
+    stream: &mut Stream,
+) -> GoldenTrust {
+    let master_pk = public_key(master_seed);
+    let vault = vault_id_of(&master_pk, nonce);
+    let cert = Cert {
+        vault,
+        device,
+        sig_pk: public_key(device_seed),
+        caps: 0b11,
+        valid_from: 1_700_000_000,
+        valid_until: 0,
+        seq: 1,
+    };
+    let build = CertBuild {
+        master_seed: *master_seed,
+        outer_label: SIG_CERT,
+        pop_seed: *device_seed,
+        pop_over: cert.clone(),
+        pop_label: SIG_POP,
+        drop_pop: false,
+        extra: vec![],
+        mutate_outer_signature: None,
+    };
+    let certificate = certificate_file(&cert, &build);
+    let certificate_hash = file_hash(&certificate);
+    let device_set = set_file(
+        master_seed,
+        "crypthix/v0/sig/device-set",
+        &set_body(&vault, 1, &[set_entry(&device, &certificate_hash, 1, None)]),
+    );
+    let device_set_hash = file_hash(&device_set);
+    let root_commit: [u8; 32] = stream.bytes();
+    let sealed = sealed_secrets(k_cfg, &vault, 1, chunker_seed, 1, stream);
+    let config = Config {
+        sign_seed: *master_seed,
+        master_pk,
+        vault_id: vault,
+        nonce: *nonce,
+        format: 0,
+        min_format: 0,
+        suite: 1,
+        features: features(0, 0, 0),
+        root_commit,
+        seq: 1,
+        classes: vec![18, 20, 22],
+        created: 1_700_000_000,
+        sealed,
+        min_set: (1, device_set_hash),
+        extra: vec![],
+        label: "crypthix/v0/sig/config",
+    }
+    .file();
+    GoldenTrust {
+        vault_id: vault,
+        config_hash: file_hash(&config),
+        config,
+        certificate,
+        device_set,
+        certificate_hash,
+        device_set_hash,
+    }
+}
+
 pub(crate) fn named_files() -> NamedFiles {
     let seed = seed();
     let config = config_fixture(&seed).config;

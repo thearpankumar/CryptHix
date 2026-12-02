@@ -568,6 +568,26 @@ pub(crate) fn set() -> VectorSet {
                 "A name of a known shape that is not canonical: uppercase hex, a leading zero, a root that is not 20 digits, a zero value or a folder that is not the first two characters.",
             ),
             (
+                "Golden",
+                &["FS-92", "FS-87", "FS-79", "M-44"],
+                "A whole store directory that a reader opens end to end: every name canonical and every file the one its name says.",
+            ),
+            (
+                "Layout",
+                &["FS-92", "M-44", "T-90"],
+                "The names and folders of a vault's store, as the spec's tree shows them.",
+            ),
+            (
+                "Crash",
+                &["FS-87", "M-44", "T-90"],
+                "A crash between any two steps of a commit leaves the previous root valid, and the new root absent or whole.",
+            ),
+            (
+                "Commit",
+                &["FS-87", "FS-88", "M-44", "M-45"],
+                "A root put on top of a store, with its shards and key files already there.",
+            ),
+            (
                 "NameValue",
                 &["FS-92", "FS-06", "T-90"],
                 "A file that opens, under the name that carries its own number or ID.",
@@ -606,6 +626,8 @@ pub(crate) fn set() -> VectorSet {
         groups: vec![
             ("Names", name_tests()),
             ("NameValue", name_value_tests()),
+            ("Vault", crate::tv20_vault::vault_tests()),
+            ("Crash", crate::tv20_vault::crash_tests()),
             ("Retention", retention_tests()),
             ("Sweep", sweep_tests()),
         ],

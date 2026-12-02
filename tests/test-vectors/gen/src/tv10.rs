@@ -26,7 +26,7 @@ fn seed() -> [u8; 32] {
     *blake3::hash(b"crypthix-vector-gen TV-10").as_bytes()
 }
 
-type Fields = Vec<(i64, Vec<u8>)>;
+pub(crate) type Fields = Vec<(i64, Vec<u8>)>;
 
 fn int(value: usize) -> i64 {
     i64::try_from(value).expect("small")
@@ -2309,20 +2309,43 @@ fn table_tests() -> Vec<TestCase> {
 // Trees reached through located refs
 
 /// A meta pack of class 18, its shard in parts, its record, and where each blob lies.
-struct Packed {
-    ctx: PackCtx,
+pub(crate) struct Packed {
+    pub(crate) ctx: PackCtx,
     pack: Pack,
     header: Vec<u8>,
     preamble: Vec<u8>,
     sealed_header: Vec<u8>,
-    shard_id: [u8; 32],
-    record: Fields,
-    at: Vec<(u64, u64)>,
+    pub(crate) shard_id: [u8; 32],
+    pub(crate) record: Fields,
+    pub(crate) at: Vec<(u64, u64)>,
+}
+
+impl Packed {
+    /// The shard file as `(prefix, zeros, suffix)`: the preamble, sealed shard header and blobs,
+    /// then `zeros` zero bytes of fill, then the sealed pack header and its length.
+    pub(crate) fn shard_pieces(&self) -> (Vec<u8>, usize, Vec<u8>) {
+        let prefix = [
+            self.preamble.clone(),
+            self.sealed_header.clone(),
+            self.pack.body.clone(),
+        ]
+        .concat();
+        let suffix = [
+            self.header.clone(),
+            u32::try_from(self.header.len())
+                .expect("small")
+                .to_be_bytes()
+                .to_vec(),
+        ]
+        .concat();
+        let fill = (1usize << 18) - 4 - self.header.len() - self.pack.body.len();
+        (prefix, fill, suffix)
+    }
 }
 
 /// Packs `blobs` (location key and sealed bytes) into one meta pack of class 18 with the pack
 /// key wrapped under `kek` at epoch 2, and the one shard that holds it.
-fn packed(
+pub(crate) fn packed(
     stream: &mut Stream,
     kek: &[u8; 32],
     ctx: &PackCtx,
@@ -2391,7 +2414,12 @@ fn packed(
 }
 
 /// A located ref: the reference to `node`, the pack record it names and where the blob lies.
-fn located_ref(node: &Sealed, epoch: Option<u64>, record: &Fields, at: (u64, u64)) -> Vec<u8> {
+pub(crate) fn located_ref(
+    node: &Sealed,
+    epoch: Option<u64>,
+    record: &Fields,
+    at: (u64, u64),
+) -> Vec<u8> {
     map(&[
         (-1, node.reference(epoch)),
         (-2, map(record)),

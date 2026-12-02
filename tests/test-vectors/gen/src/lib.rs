@@ -40,6 +40,7 @@ mod tv15;
 mod tv16;
 mod tv17;
 mod tv20;
+mod tv20_vault;
 mod tv21;
 mod tv21_index;
 mod tv21_split;
