@@ -567,6 +567,93 @@ fn a_callback_that_asks_for_status_and_a_key_runs_while_an_arena_grows() {
     );
 }
 
+/// A callback that waits for another thread that is asking for a key: the pool's lock is free
+/// while the callback runs, so the other thread's request completes and the callback returns.
+/// Were the lock held across the callback, this would deadlock (the watchdog aborts the child).
+#[test]
+fn a_callback_that_waits_for_a_thread_asking_for_a_key_does_not_deadlock() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_callback_that_waits_for_a_thread_asking_for_a_key_does_not_deadlock",
+        || {
+            watchdog();
+            let _keys = pool_child(Level::Locked);
+            fill_kernel_limit(0);
+            let acting = Arc::new(Acting {
+                calls: AtomicUsize::new(0),
+                act: |call| {
+                    if call == 0 {
+                        // The pool is full, so the other thread grows it too: its request needs
+                        // the pool's lock, which this callback's thread must not hold.
+                        let other = std::thread::spawn(SealKey::random);
+                        let _ = other.join().expect("the other thread finished");
+                    }
+                },
+            });
+            register(&acting);
+            let key = SealKey::random().expect("the arena is locked after the memory came back");
+            assert_eq!(key.level(), Level::Locked);
+        },
+    );
+}
+
+/// Threads that find the pool full and grow it at once, each mapping a real arena (locked, with
+/// no lock of the pool held while it maps): every one gets a locked key, the arenas added keep to
+/// the page cap and the pool holds nothing it was not asked for.
+#[test]
+fn threads_that_grow_the_pool_at_once_with_real_mappings_all_get_locked_keys() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "threads_that_grow_the_pool_at_once_with_real_mappings_all_get_locked_keys",
+        || {
+            watchdog();
+            set_memlock(8 * MIB, 8 * MIB);
+            let config = Config::default()
+                .with_strongest(Level::Locked)
+                .with_minimum(Level::Locked)
+                .with_pages_per_arena(1)
+                .with_max_pages(6);
+            let status = secure_mem::init(config).expect("one arena");
+            let held: Vec<SealKey> = (0..status.key_slots_total)
+                .map(|_| SealKey::random().expect("a slot of the first arena"))
+                .collect();
+            let gate = std::sync::Barrier::new(8);
+            let keys: Vec<SealKey> = std::thread::scope(|scope| {
+                let asking: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            SealKey::random().expect("a locked key")
+                        })
+                    })
+                    .collect();
+                asking
+                    .into_iter()
+                    .map(|thread| thread.join().expect("no panic"))
+                    .collect()
+            });
+            assert!(keys.iter().all(|key| key.level() == Level::Locked));
+            let after = secure_mem::status();
+            assert!(
+                after.key_slots_total > status.key_slots_total,
+                "the pool grew"
+            );
+            assert!(
+                after.key_slots_total <= 6 * status.key_slots_total,
+                "the pool kept to its page cap: {} slots of {} per page",
+                after.key_slots_total,
+                status.key_slots_total
+            );
+            assert_eq!(after.key_level, Some(Level::Locked));
+            drop((held, keys));
+        },
+    );
+}
+
 /// A callback that panics leaves the pool usable: no poisoned lock, and the next key maps.
 #[test]
 fn a_callback_that_panics_leaves_the_pool_and_its_counts_working() {

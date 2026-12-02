@@ -5,15 +5,17 @@
 mod vault;
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::error::WriteError;
 use crypthix_core::read::{TreeRoots, VaultReader};
 use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::write::{Base, Change, CommitOutcome};
-use crypthix_testkit::{MemoryBackend, for_each_crash_point_reads_vary};
+use crypthix_testkit::{MemoryBackend, Op, OpKind, for_each_crash_point_reads_vary};
 use crypthix_types::backend::{Backend, BackendError, ReadMode};
 use crypthix_types::format_error::FormatError;
+use crypthix_types::store_key::StoreKey;
 use vault::{TestVault, committed, noise, put_owned};
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -224,6 +226,62 @@ fn a_commit_that_changes_a_vault_crashed_at_every_step() {
         repeatable: true,
     };
     crash_every_step(&scenario);
+}
+
+/// A crash right after each put of a pack (a data pack, the shared meta pack of manifests and
+/// nodes, the pack table's own) leaves the old root current and the vault readable: the root
+/// is put after every pack, so no pack that is stored is named before the last one is. The
+/// commit makes at least three pack puts (one of data and two of meta), and each is a crash
+/// point that this test checks by name.
+#[test]
+fn a_crash_after_each_pack_put_of_a_commit_leaves_the_old_root_whole() {
+    let vault = TestVault::new();
+    let base_backend = MemoryBackend::new();
+    let file = committed(
+        vault
+            .commit_to(&base_backend, Base::Empty, first_files())
+            .expect("the first commit"),
+    );
+    let base = vault.open_root(&file, &LastAccepted::Nothing);
+    let changes = || {
+        changes_of(&[
+            ("new/file.txt", ObjectClass::Ordinary, content(12, 70_000)),
+            ("keep.txt", ObjectClass::Ordinary, content(13, 20_000)),
+        ])
+    };
+    let after_a_pack = Mutex::new(0usize);
+    let total = for_each_crash_point_reads_vary(
+        || MemoryBackend::from_files(base_backend.files()),
+        |backend: &dyn Backend| {
+            run(
+                &|b| vault.commit_to(b, Base::After(&base), changes()),
+                backend,
+            )
+        },
+        |point, survivor| {
+            if let Some(Op {
+                kind: OpKind::Put,
+                key: Some(StoreKey::Shard(_)),
+                ..
+            }) = point.last
+            {
+                *after_a_pack.lock().expect("lock") += 1;
+                let current = vault.current(survivor).expect("a root");
+                if current.accepted().root_seq() != base.accepted().root_seq() {
+                    return Err(format!("a root before the last pack at {point:?}"));
+                }
+                check_state(&vault, survivor, &before_files())
+                    .map_err(|m| format!("{point:?}: {m}"))?;
+            }
+            Ok(())
+        },
+    )
+    .expect("every crash point is safe");
+    assert!(total > 5);
+    assert!(
+        *after_a_pack.lock().expect("lock") >= 3,
+        "a data pack and two meta packs"
+    );
 }
 
 #[test]

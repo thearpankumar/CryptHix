@@ -1,7 +1,8 @@
 //! The cache of verified nodes over a real pack-backed store, against a model: reads of a vault
 //! through one cache that lives across commits, on stores that lie and fail, in both orders of
 //! a cached and an uncached reader, never give a wrong answer, and a keyring that lacks the
-//! epoch is refused with the same error whether the node is cached or not.
+//! epoch, or holds only another epoch, is refused with the same error whether the node is cached
+//! or not.
 
 mod vault;
 
@@ -10,11 +11,13 @@ use std::collections::BTreeSet;
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::read::{TreeRoots, VaultReader};
 use crypthix_core::root::{LastAccepted, OpenedRoot};
-use crypthix_core::table::EpochKeyring;
+use crypthix_core::table::{EpochKeyring, EpochKeys};
 use crypthix_core::tree::NodeCache;
 use crypthix_core::write::{Base, Change};
+use crypthix_crypto::key::KdfKey;
 use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::ReadMode;
+use crypthix_types::id::Epoch;
 use proptest::prelude::*;
 use vault::tampered::{ALL_LIES, Tampered};
 use vault::{TestVault, committed, path, put_owned};
@@ -36,6 +39,8 @@ enum Op {
     },
     /// The same with a keyring that holds no epoch.
     ReadWithoutKeys(usize),
+    /// The same with a keyring that holds another epoch than the one the nodes are sealed under.
+    ReadWithAnotherEpoch(usize),
     /// A commit that puts or removes a file.
     Put(usize),
     Remove(usize),
@@ -45,6 +50,7 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => (0..FILES, 0..80u64, 0..ALL_LIES.len()).prop_map(|(i, at, lie)| Op::Read { i, at, lie }),
         1 => (0..FILES).prop_map(Op::ReadWithoutKeys),
+        1 => (0..FILES).prop_map(Op::ReadWithAnotherEpoch),
         2 => (0..FILES).prop_map(Op::Put),
         1 => (0..FILES).prop_map(Op::Remove),
     ]
@@ -177,6 +183,22 @@ proptest! {
                     let cached = world.look(&empty, i, None, true);
                     let uncached = world.look(&empty, i, None, false);
                     prop_assert!(cached.is_err(), "answered without the epoch's key: {:?}", cached);
+                    prop_assert_eq!(cached, uncached);
+                }
+                Op::ReadWithAnotherEpoch(i) => {
+                    // The keys of epoch 3 only, from the same KEK: the nodes are sealed under
+                    // epoch 2, and a hit in a warm cache must not be answered without it.
+                    let ring = &world.vault.ring;
+                    prop_assert_eq!(world.look(ring, i, None, true), Ok(world.model.contains(&i)));
+                    let other_epoch = Epoch::try_new(3).expect("non-zero");
+                    let kek = KdfKey::from_bytes([5; 32]).expect("non-zero");
+                    let mut other = EpochKeyring::new(*ring.vault_id());
+                    other
+                        .insert(EpochKeys::derive(&kek, *ring.vault_id(), other_epoch).expect("derives"))
+                        .expect("inserts");
+                    let cached = world.look(&other, i, None, true);
+                    let uncached = world.look(&other, i, None, false);
+                    prop_assert!(cached.is_err(), "answered with the wrong epoch's keys: {:?}", cached);
                     prop_assert_eq!(cached, uncached);
                 }
             }
