@@ -772,3 +772,48 @@ fn a_panic_in_a_callback_leaves_no_charge_for_a_working_buffer() {
         },
     );
 }
+
+/// A reclaimer that gives nothing back on its first calls and the memory on the third.
+struct Late {
+    calls: AtomicUsize,
+}
+
+impl Reclaim for Late {
+    fn reclaim(&self, _bytes: usize) -> usize {
+        if self.calls.fetch_add(1, Ordering::AcqRel) >= 2 {
+            give_outside_back();
+            return PAGE;
+        }
+        0
+    }
+}
+
+/// A refusal that clears only on a later round is tried again after the rounds that gave back
+/// nothing: a working buffer and a key arena are both locked.
+#[test]
+fn a_refusal_that_clears_on_a_later_round_is_still_tried_again() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_refusal_that_clears_on_a_later_round_is_still_tried_again",
+        || {
+            watchdog();
+            let _keys = pool_child(Level::Locked);
+            fill_kernel_limit(0);
+            let late = Arc::new(Late {
+                calls: AtomicUsize::new(0),
+            });
+            let weak: std::sync::Weak<dyn Reclaim> = Arc::downgrade(&late) as _;
+            secure_mem::register_reclaimer(weak);
+            let key = SealKey::random().expect("an arena");
+            assert_eq!(key.level(), Level::Locked);
+            assert!(late.calls.load(Ordering::Acquire) >= 3);
+            // And again for a working buffer, with the memory taken once more.
+            fill_kernel_limit(PAGE);
+            late.calls.store(0, Ordering::Release);
+            let buf = SecretBuf::try_zeroed(PAGE).expect("a buffer");
+            assert_eq!(buf.level(), Some(Level::Locked));
+        },
+    );
+}
