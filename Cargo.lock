@@ -493,6 +493,8 @@ dependencies = [
  "crypthix-testkit",
  "crypthix-types",
  "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

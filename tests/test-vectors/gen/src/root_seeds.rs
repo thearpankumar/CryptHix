@@ -16,19 +16,19 @@ use crate::pre::{Pre, pre};
 use crate::seed::{Seed, SeedTarget};
 use crate::{cbor, cx, labels, padme};
 
-type Entries = Vec<(i64, Vec<u8>)>;
+pub(crate) type Entries = Vec<(i64, Vec<u8>)>;
 
 const VAULT: [u8; 16] = [1; 16];
 const KEK: [u8; 32] = [5; 32];
 const SEED: [u8; 32] = [8; 32];
 
-fn with(entries: &Entries, key: i64, value: Vec<u8>) -> Entries {
+pub(crate) fn with(entries: &Entries, key: i64, value: Vec<u8>) -> Entries {
     let mut out: Entries = entries.iter().filter(|e| e.0 != key).cloned().collect();
     out.push((key, value));
     out
 }
 
-fn without(entries: &Entries, key: i64) -> Entries {
+pub(crate) fn without(entries: &Entries, key: i64) -> Entries {
     entries.iter().filter(|e| e.0 != key).cloned().collect()
 }
 
@@ -86,12 +86,12 @@ fn text(s: &str) -> Vec<u8> {
     out
 }
 
-fn name(id: u8, s: &str) -> Vec<u8> {
+pub(crate) fn name(id: u8, s: &str) -> Vec<u8> {
     cbor::map(&[(-1, cbor::bstr(&[id; 16])), (-2, text(s))])
 }
 
 /// The sealed map of a root whose epoch 2 is active.
-fn content() -> Entries {
+pub(crate) fn content() -> Entries {
     vec![
         (-1, tree_root(blob_ref(1), 2, 10)),
         (-2, tree_root(blob_ref(2), 1, 5)),
@@ -114,7 +114,7 @@ fn content() -> Entries {
     ]
 }
 
-fn padded(map: &[u8]) -> Vec<u8> {
+pub(crate) fn padded(map: &[u8]) -> Vec<u8> {
     let mut out = map.to_vec();
     out.resize(
         usize::try_from(padme::padme(map.len() as u64)).expect("small"),
@@ -124,7 +124,7 @@ fn padded(map: &[u8]) -> Vec<u8> {
 }
 
 /// `plaintext` sealed as the sealed part of root `seq`: `K_root_s` and the AAD of 14.1.
-fn seal(seq: u64, plaintext: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(seq: u64, plaintext: &[u8]) -> Vec<u8> {
     let key = cx::kdf(
         &KEK,
         None,
@@ -139,7 +139,7 @@ fn seal(seq: u64, plaintext: &[u8]) -> Vec<u8> {
     cx::seal(&key, &aad, plaintext, &nonce)
 }
 
-fn features(compat: u64, ro_compat: u64, incompat: u64) -> Vec<u8> {
+pub(crate) fn features(compat: u64, ro_compat: u64, incompat: u64) -> Vec<u8> {
     cbor::map(&[
         (-1, cbor::uint(compat)),
         (-2, cbor::uint(ro_compat)),
@@ -148,7 +148,7 @@ fn features(compat: u64, ro_compat: u64, incompat: u64) -> Vec<u8> {
 }
 
 /// The clear fields of root `seq`, with its sealed part under `K_root_s` of `seq`.
-fn clear(seq: u64, prev: Option<u8>, sealed: &[u8]) -> Entries {
+pub(crate) fn clear(seq: u64, prev: Option<u8>, sealed: &[u8]) -> Entries {
     vec![
         (-1, cbor::bstr(&VAULT)),
         (-2, cbor::uint(seq)),
@@ -169,7 +169,7 @@ fn clear(seq: u64, prev: Option<u8>, sealed: &[u8]) -> Entries {
     ]
 }
 
-fn genuine(seq: u64, prev: Option<u8>) -> Entries {
+pub(crate) fn genuine(seq: u64, prev: Option<u8>) -> Entries {
     clear(seq, prev, &seal(seq, &padded(&cbor::map(&content()))))
 }
 
@@ -192,7 +192,7 @@ fn signature(body: &[u8]) -> [u8; 64] {
     SigningKey::from_bytes(&SEED).sign(&input).to_bytes()
 }
 
-fn file_of(body: &[u8]) -> Vec<u8> {
+pub(crate) fn file_of(body: &[u8]) -> Vec<u8> {
     let envelope = cbor::array(&[
         cbor::bstr(body),
         cbor::bstr(&key_id()),

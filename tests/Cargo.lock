@@ -281,6 +281,7 @@ dependencies = [
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-keys",
+ "crypthix-store",
  "crypthix-types",
  "crypthix-vector-gen",
  "curve25519-dalek",
@@ -296,6 +297,15 @@ version = "0.0.0"
 dependencies = [
  "crypthix-crypto",
  "crypthix-types",
+]
+
+[[package]]
+name = "crypthix-store"
+version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+ "crypthix-types",
+ "rustix",
 ]
 
 [[package]]

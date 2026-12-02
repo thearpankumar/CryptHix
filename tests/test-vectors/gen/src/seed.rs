@@ -69,6 +69,9 @@ pub enum SeedTarget {
     KeyFile,
     /// The `slot_parse` target's input: a share slot file.
     SlotParse,
+    /// The `device_state` target's input: a mode byte, then a whole state file (mode 0) or the
+    /// CBOR map of a state, which the target signs itself (mode 1).
+    DeviceState,
     /// The `recovery_decode` target's input: the 16-byte vault ID and the recovery text.
     RecoveryText,
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
@@ -107,6 +110,7 @@ impl SeedTarget {
             SeedTarget::CandidateRead => &["candidate_read"],
             SeedTarget::KeyFile => &["key_file_open"],
             SeedTarget::SlotParse => &["slot_parse"],
+            SeedTarget::DeviceState => &["device_state"],
             SeedTarget::RecoveryText => &["recovery_decode"],
             SeedTarget::TrustFile => &["trust_open"],
         }
@@ -494,6 +498,7 @@ pub fn seeds() -> Vec<Seed> {
 /// The seeds of the key-file targets from TV-06, TV-08, TV-14 and TV-16: each test's own inputs
 /// laid out as the target reads them, so the fuzzer starts from files that open and from each
 /// rule broken once.
+#[allow(clippy::too_many_lines, reason = "one table of layouts")]
 fn key_file_seeds() -> Vec<Seed> {
     // (set, group, target, mode byte, the inputs that come before the file, in order).
     type Layout = (
@@ -503,7 +508,7 @@ fn key_file_seeds() -> Vec<Seed> {
         Option<u8>,
         &'static [&'static str],
     );
-    const LAYOUTS: [Layout; 8] = [
+    const LAYOUTS: [Layout; 9] = [
         (
             "TV-06",
             "KeyringFile",
@@ -533,6 +538,13 @@ fn key_file_seeds() -> Vec<Seed> {
             &["rootKey", "vaultId", "file"],
         ),
         ("TV-08", "SlotParse", SeedTarget::SlotParse, None, &["file"]),
+        (
+            "TV-15",
+            "StateFile",
+            SeedTarget::DeviceState,
+            Some(0),
+            &["file"],
+        ),
         (
             "TV-14",
             "ConfigOpen",
@@ -591,6 +603,13 @@ fn key_file_seeds() -> Vec<Seed> {
                 }
             }
         }
+    }
+    for (name, map) in crate::tv15::state_maps() {
+        out.push(Seed {
+            target: SeedTarget::DeviceState,
+            name: format!("tv-15-state-map-{name}"),
+            bytes: [&[1u8][..], &map].concat(),
+        });
     }
     out
 }
