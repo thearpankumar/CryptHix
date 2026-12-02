@@ -425,3 +425,38 @@ fn a_failed_delete_stops_the_sweep_with_the_error() {
     let out = sweep(&failing, &source, &lock, GcPolicy::DEFAULT, NOW, seq(1));
     assert_eq!(out, Err(GcError::Backend(BackendError::Unavailable)));
 }
+
+/// A source that commits a root while the sweep walks: another writer got in.
+struct Racing<'a> {
+    inner: Roots,
+    backend: &'a MemoryBackend,
+}
+
+impl RootSource for Racing<'_> {
+    fn issued_at(&self, s: RootSeq) -> Result<u64, GcError> {
+        self.inner.issued_at(s)
+    }
+    fn referenced(&self, s: RootSeq) -> Result<BTreeSet<ShardId>, GcError> {
+        let _ = self
+            .backend
+            .put(&StoreKey::Root(seq(9)), b"newer", PutMode::IfAbsent)
+            .expect("puts");
+        self.inner.referenced(s)
+    }
+    fn candidates(&self, s: RootSeq) -> Result<Vec<Candidate>, GcError> {
+        self.inner.candidates(s)
+    }
+}
+
+#[test]
+fn a_root_that_appears_while_the_walks_run_stops_the_sweep_before_a_delete() {
+    let (_vault, lock) = lock();
+    let (inner, backend) = due_fixture();
+    let racing = Racing {
+        inner,
+        backend: &backend,
+    };
+    let out = sweep(&backend, &racing, &lock, GcPolicy::DEFAULT, NOW, seq(3));
+    assert_eq!(out, Err(GcError::Stale));
+    assert_eq!(shards_of(&backend), ids(&[1, 2, 3, 4]));
+}

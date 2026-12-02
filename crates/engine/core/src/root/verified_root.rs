@@ -60,6 +60,21 @@ impl VerifiedRoot {
         })
     }
 
+    /// Checks that the root was read from the name it has: `roots/<seq>` holds the root of that
+    /// sequence (FS-92). A backend that serves an older root under a newer name would otherwise
+    /// show a device its newest root.
+    ///
+    /// # Errors
+    ///
+    /// `NameMismatch` if the root's sequence is not `name`.
+    pub fn check_name(&self, name: RootSeq) -> Result<(), FormatError> {
+        if self.fields.root_seq == name {
+            Ok(())
+        } else {
+            Err(FormatError::NameMismatch)
+        }
+    }
+
     /// The root's sequence number.
     #[must_use]
     pub const fn root_seq(&self) -> RootSeq {

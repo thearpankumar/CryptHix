@@ -222,3 +222,16 @@ fn a_state_that_cannot_be_read_is_lost_and_only_a_retrust_replaces_it() {
     retrust_state(&fs, &key(2), &state(6, 10)).expect("the explicit step");
     assert!(matches!(read_state(&fs, &key(2), true), Ok(StateRead::Known(s)) if s == state(6, 10)));
 }
+
+#[test]
+fn a_completed_update_is_durable() {
+    // The new state is on the disk when `write_state` returns, whatever is lost afterwards.
+    let fs = fs_with_enrolment();
+    write_state(&fs, &key(1), &state(5, 9)).expect("first state");
+    write_state(&fs, &key(1), &state(6, 10)).expect("update");
+    let after = fs.image(common::sim_fs::Image::Lost);
+    assert!(matches!(
+        read_state(&after, &key(1), true),
+        Ok(StateRead::Known(s)) if s == state(6, 10)
+    ));
+}

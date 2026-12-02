@@ -256,12 +256,14 @@ impl<F: Fs> Backend for LocalBackend<F> {
     }
 
     fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
-        let path = store_path(key);
-        if !self.fs.remove(&path).map_err(map_error)? {
-            return Ok(DeleteOutcome::NotFound);
+        // No folder fsync: only garbage is ever deleted (the sweep proved nothing references the
+        // shard), so a delete a crash loses leaves the shard stored and unreferenced, which the
+        // next mark lists again. A sweep of 100,000 shards makes no fsync (FS-91).
+        if self.fs.remove(&store_path(key)).map_err(map_error)? {
+            Ok(DeleteOutcome::Deleted)
+        } else {
+            Ok(DeleteOutcome::NotFound)
         }
-        self.fs.sync_dir(Self::parent(&path)).map_err(map_error)?;
-        Ok(DeleteOutcome::Deleted)
     }
 }
 

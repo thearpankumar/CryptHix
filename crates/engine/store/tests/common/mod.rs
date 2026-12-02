@@ -116,3 +116,98 @@ pub(crate) fn expect(test: &serde_json::Value) -> &str {
 pub(crate) fn comment(test: &serde_json::Value) -> &str {
     test["comment"].as_str().expect("comment")
 }
+
+/// A file system that counts the calls that matter and passes them on.
+pub(crate) mod counting_fs {
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crypthix_store::{Fs, FsEntry, FsMeta};
+
+    #[derive(Debug)]
+    pub(crate) struct CountingFs<F: Fs> {
+        pub(crate) inner: F,
+        pub(crate) file_syncs: AtomicU64,
+        pub(crate) dir_syncs: AtomicU64,
+        pub(crate) lists: AtomicU64,
+        pub(crate) opens: AtomicU64,
+        /// Nanoseconds spent in each kind of call: create, `sync_dir`, link, read, remove.
+        pub(crate) nanos: [AtomicU64; 5],
+    }
+
+    impl<F: Fs> CountingFs<F> {
+        pub(crate) fn new(inner: F) -> Self {
+            Self {
+                inner,
+                file_syncs: AtomicU64::new(0),
+                dir_syncs: AtomicU64::new(0),
+                lists: AtomicU64::new(0),
+                opens: AtomicU64::new(0),
+                nanos: [const { AtomicU64::new(0) }; 5],
+            }
+        }
+
+        fn timed<T>(&self, slot: usize, call: impl FnOnce() -> T) -> T {
+            let started = std::time::Instant::now();
+            let out = call();
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.nanos[slot].fetch_add(nanos, Ordering::Relaxed);
+            out
+        }
+
+        pub(crate) fn syncs(&self) -> u64 {
+            self.file_syncs.load(Ordering::Relaxed) + self.dir_syncs.load(Ordering::Relaxed)
+        }
+    }
+
+    impl<F: Fs> Fs for CountingFs<F> {
+        fn mkdir(&self, dir: &Path) -> io::Result<bool> {
+            self.inner.mkdir(dir)
+        }
+        fn create_synced(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            self.file_syncs.fetch_add(1, Ordering::Relaxed);
+            self.timed(0, || self.inner.create_synced(path, bytes))
+        }
+        fn link_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.timed(2, || self.inner.link_new(from, to))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.dir_syncs.fetch_add(1, Ordering::Relaxed);
+            self.timed(1, || self.inner.sync_dir(dir))
+        }
+        fn remove(&self, path: &Path) -> io::Result<bool> {
+            self.timed(4, || self.inner.remove(path))
+        }
+        fn read_at(
+            &self,
+            path: &Path,
+            start: u64,
+            len: u64,
+            uncached: bool,
+        ) -> io::Result<Vec<u8>> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            self.timed(3, || self.inner.read_at(path, start, len, uncached))
+        }
+        fn stat(&self, path: &Path) -> io::Result<Option<FsMeta>> {
+            self.inner.stat(path)
+        }
+        fn list_dir(&self, dir: &Path, visit: &mut dyn FnMut(FsEntry) -> bool) -> io::Result<()> {
+            self.lists.fetch_add(1, Ordering::Relaxed);
+            self.inner.list_dir(dir, visit)
+        }
+    }
+}
+
+/// Where the measurements run: `CRYPTHIX_PERF_DIR`, else the cargo target folder.
+pub(crate) fn perf_dir(name: &str) -> PathBuf {
+    let base = std::env::var_os("CRYPTHIX_PERF_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
+    let dir = base.join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("makes the measurement folder");
+    dir
+}

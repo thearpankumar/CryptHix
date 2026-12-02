@@ -281,3 +281,24 @@ fn the_marked_entries_of_a_root_are_read_back_whole() {
         Err(crypthix_types::format_error::FormatError::Limit.into())
     );
 }
+
+#[test]
+fn the_name_a_root_was_stored_under_must_be_its_sequence() {
+    // FS-92: the value in a name equals the value in the file. A backend that serves the file of
+    // root 1 under the name of root 2 would otherwise show a device its newest root.
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let root = commit(
+        &vault,
+        &backend,
+        None,
+        vec![put_owned("f", ObjectClass::Ordinary, noise(2_000, 5))],
+    );
+    let verified = root.verified();
+    assert_eq!(verified.check_name(root.root_seq()), Ok(()));
+    let other = crypthix_types::id::RootSeq::try_new(2).expect("non-zero");
+    assert_eq!(
+        verified.check_name(other),
+        Err(crypthix_types::format_error::FormatError::NameMismatch)
+    );
+}

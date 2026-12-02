@@ -187,3 +187,34 @@ fn a_failed_put_never_replaces_a_complete_file() {
     let after = backend(b.fs().image(Image::Lost));
     assert_eq!(read(&after, &shard(0x10, 1)).as_deref(), Some(SHARD_BYTES));
 }
+
+#[test]
+fn a_delete_costs_no_fsync_and_a_lost_one_only_leaves_garbage() {
+    // A deleted shard that reappears after a crash is garbage again: the next mark lists it
+    // (it is stored and no root references it). Nothing a root needs is ever deleted here, so
+    // a delete needs no folder fsync, and a sweep of 100,000 shards makes none.
+    let b = backend(SimFs::with_layout());
+    let key = shard(0x10, 1);
+    let _ = b.put(&key, SHARD_BYTES, PutMode::IfAbsent);
+    let before = b.fs().counts();
+    assert_eq!(
+        b.delete(&key),
+        Ok(crypthix_types::backend::DeleteOutcome::Deleted)
+    );
+    let after = b.fs().counts();
+    assert_eq!(
+        (
+            after.file_syncs - before.file_syncs,
+            after.dir_syncs - before.dir_syncs
+        ),
+        (0, 0)
+    );
+    for image in IMAGES {
+        let restarted = backend(b.fs().image(image));
+        let found = read(&restarted, &key);
+        assert!(
+            found.is_none() || found.as_deref() == Some(SHARD_BYTES),
+            "{image:?}"
+        );
+    }
+}

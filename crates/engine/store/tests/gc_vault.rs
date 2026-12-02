@@ -60,12 +60,12 @@ impl Source<'_> {
             certificates: &vault.certificates,
             active_epoch: &active,
         };
-        ParsedRoot::parse(&file, &config)
+        let verified = ParsedRoot::parse(&file, &config)
             .map_err(|e| fail("parse", &e))?
             .verify(&inputs, &LastAccepted::Nothing)
-            .map_err(|e| fail("verify", &e))?
-            .open(&active)
-            .map_err(|e| fail("open", &e))
+            .map_err(|e| fail("verify", &e))?;
+        verified.check_name(seq).map_err(|e| fail("name", &e))?;
+        verified.open(&active).map_err(|e| fail("open", &e))
     }
 }
 
@@ -454,4 +454,159 @@ fn marks(n: u8) -> Vec<CandidateEntry> {
             marked_at_time: c.marked_at_time,
         })
         .collect()
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one scenario, set up and crashed")]
+fn a_sweep_crashed_at_every_step_leaves_the_vault_whole() {
+    use common::sim_fs::{IMAGES, Image, SimFs};
+    use crypthix_store::LocalBackend;
+    use crypthix_testkit::for_each_case;
+    let fx = Fixture::new();
+    let (a, b) = (noise(500_000, 11), noise(40_000, 12));
+    let backend = LocalBackend::new(SimFs::with_layout());
+    let commit = |base: Option<&OpenedRoot>, changes: Vec<Change<'static>>| {
+        let file = vault::committed(
+            fx.vault
+                .commit_to(&backend, base.map_or(Base::Empty, Base::After), changes)
+                .expect("commits"),
+        );
+        fx.vault.open_root(&file, &LastAccepted::Nothing)
+    };
+    let r1 = commit(None, vec![put_owned("a", ObjectClass::Ordinary, a)]);
+    let r2 = commit(
+        Some(&r1),
+        vec![
+            Change::Remove(path("a")),
+            put_owned("b", ObjectClass::Ordinary, b.clone()),
+        ],
+    );
+    let plan = plan_mark(
+        &backend,
+        &source_of(&fx.vault, &backend),
+        &fx.lock,
+        GcPolicy::DEFAULT,
+        LATER,
+        r2.root_seq(),
+    )
+    .expect("plans");
+    assert!(plan.newly_marked > 0);
+    let entries: Vec<CandidateEntry> = plan
+        .list
+        .iter()
+        .map(|c| CandidateEntry {
+            shard_id: c.shard_id,
+            marked_at_seq: c.marked_at_seq,
+            marked_at_time: c.marked_at_time,
+        })
+        .collect();
+    let file = vault::committed(
+        fx.vault
+            .commit_marked(&backend, Base::After(&r2), Vec::new(), &entries)
+            .expect("marks"),
+    );
+    let r3 = fx.vault.open_root(&file, &LastAccepted::Nothing);
+    let due = LATER + DAY;
+    let disk = |crash: Option<u64>| {
+        let b = LocalBackend::new(backend.fs().image(Image::Lost));
+        if let Some(n) = crash {
+            b.fs().crash_after(n);
+        }
+        b
+    };
+    let dry = disk(None);
+    let out = sweep(
+        &dry,
+        &source_of(&fx.vault, &dry),
+        &fx.lock,
+        GcPolicy::DEFAULT,
+        due,
+        r3.root_seq(),
+    )
+    .expect("the dry run");
+    assert_eq!(out.deleted.len(), plan.list.len());
+    let steps = dry.fs().ops();
+    for_each_case(steps + 1, |crash| {
+        let crashed = disk(Some(crash));
+        let _ = sweep(
+            &crashed,
+            &source_of(&fx.vault, &crashed),
+            &fx.lock,
+            GcPolicy::DEFAULT,
+            due,
+            r3.root_seq(),
+        );
+        for image in IMAGES {
+            let restarted = LocalBackend::new(crashed.fs().image(image));
+            let root = fx
+                .vault
+                .current(&restarted)
+                .ok_or_else(|| format!("crash {crash}, {image:?}: no root"))?;
+            let reader = VaultReader::open(
+                &restarted,
+                &fx.vault.ring,
+                TreeRoots::from(&root),
+                ReadMode::Uncached,
+                None,
+            )
+            .map_err(|e| format!("crash {crash}, {image:?}: {e:?}"))?;
+            reader
+                .verify_trees()
+                .map_err(|e| format!("crash {crash}, {image:?}: {e:?}"))?;
+            let read = fx
+                .vault
+                .read_file(&restarted, &root, "b", ReadMode::Uncached, None)
+                .map_err(|e| format!("crash {crash}, {image:?}: b: {e:?}"))?;
+            if read != b {
+                return Err(format!("crash {crash}, {image:?}: b differs"));
+            }
+            source_of(&fx.vault, &restarted)
+                .referenced(root.root_seq())
+                .map_err(|e| format!("crash {crash}, {image:?}: the walk: {e}"))?;
+        }
+        Ok::<(), String>(())
+    })
+    .unwrap_or_else(|message| panic!("{message}"));
+}
+
+fn source_of<'a>(
+    vault: &'a TestVault,
+    backend: &'a crypthix_store::LocalBackend<common::sim_fs::SimFs>,
+) -> Source<'a> {
+    Source {
+        vault,
+        backend,
+        limits: WalkLimits::DEFAULT,
+    }
+}
+
+#[test]
+fn a_root_stored_under_another_name_is_not_walked() {
+    let fx = Fixture::new();
+    let r1 = fx.commit(
+        None,
+        vec![put_owned("a", ObjectClass::Ordinary, noise(2_000, 3))],
+    );
+    let backend = fx.backend();
+    let file = backend
+        .get(
+            &StoreKey::Root(r1.root_seq()),
+            ByteRange::prefix(2 << 20),
+            ReadMode::Uncached,
+        )
+        .expect("reads");
+    let renamed = RootSeq::try_new(5).expect("non-zero");
+    let _ = backend
+        .put(
+            &StoreKey::Root(renamed),
+            &file,
+            crypthix_types::backend::PutMode::IfAbsent,
+        )
+        .expect("puts");
+    let source = fx.source(&backend);
+    assert!(
+        matches!(source.referenced(renamed), Err(GcError::Source(text)) if text.contains("NameMismatch")),
+        "the file of root 1 under the name of root 5"
+    );
+    assert!(source.referenced(r1.root_seq()).is_ok());
 }
