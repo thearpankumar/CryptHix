@@ -307,6 +307,14 @@ fn shown(entry: &IndexEntry, path: &[u8]) -> Result<IndexEntry, ReadError> {
     relocated(entry, path).map_err(|_| ReadError::from(FormatError::Path))
 }
 
+// Test seam: an overlay that loses every removal of a folder (`.0`) or every move (`.1`), so a
+// test can show that the final check does not trust the overlay (FS-88).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BREAK: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
+}
+
 // How many entries of the base the cursors and segment streams of this thread hold, and the most
 // they held together: what the memory of a merge follows (counted by tests).
 #[cfg(test)]
@@ -921,6 +929,10 @@ impl Overlay {
 
     /// Removes the entry at `path` and every entry below it.
     pub(crate) fn remove_tree(&mut self, path: &[u8]) {
+        #[cfg(test)]
+        if BREAK.with(|broken| broken.get().0) {
+            return;
+        }
         self.explicit.remove(path);
         let doomed: Vec<Vec<u8>> = self
             .explicit
@@ -949,6 +961,10 @@ impl Overlay {
     ///
     /// `Path` if a moved explicit entry's new path is not a valid path.
     pub(crate) fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), WriteError> {
+        #[cfg(test)]
+        if BREAK.with(|broken| broken.get().1) {
+            return Ok(());
+        }
         // The explicit entries at and below `from`.
         let mut keys: Vec<Vec<u8>> = Vec::new();
         if self.explicit.contains_key(from) {

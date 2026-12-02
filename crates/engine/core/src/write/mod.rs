@@ -16,6 +16,9 @@ mod edit_hooks;
 mod folder_fault_tests;
 #[cfg(test)]
 pub(crate) mod folder_model_tests;
+mod folder_oracle;
+#[cfg(test)]
+mod folder_oracle_tests;
 #[cfg(all(test, feature = "vectors"))]
 mod gate_tests;
 #[cfg(all(test, feature = "vectors"))]

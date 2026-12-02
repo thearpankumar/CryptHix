@@ -34,6 +34,7 @@ use crate::tree::{RebuildError, TreeRoot, TreeWriter};
 use crate::write::blob_placer::BlobPlacer;
 use crate::write::data_packs::DataPacks;
 use crate::write::edit_hooks;
+use crate::write::folder_oracle::{Oracle, OracleChangeset, Step};
 use crate::write::limits::WriterLimits;
 use crate::write::located_placer::LocatedPlacer;
 use crate::write::meta_packs::MetaPacks;
@@ -352,9 +353,16 @@ impl<'a> Writer<'a> {
             pack_table,
         };
         // 4. read everything new back through the real read code, uncached.
+        // The index changes are handed to the check through the commit's own record of the
+        // changes of folders, which shares no code with the overlay (FS-88).
+        let checked = OracleChangeset {
+            inner: &overlay,
+            oracle: &made.oracle,
+        };
         let stored = hand_over(
             state.out.nodes.stored(),
             &overlay,
+            &checked,
             &key_changes,
             &new_locations,
             &new_records,
@@ -367,13 +375,7 @@ impl<'a> Writer<'a> {
         }
         // The final check reads the medium: nothing kept earlier in this commit answers it.
         let held = start_final_check(base_reader.as_ref(), &overlay, &commit_cache, &commit_nodes);
-        self.verify_new_roots(
-            &roots,
-            base_reader.as_ref(),
-            &stored,
-            &made.entries,
-            &signers,
-        )?;
+        self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &made, &signers)?;
         note_caches(&final_nodes, held, &final_cache);
         // 5. seal and sign the root, and only then put it.
         self.seal_and_put(base, roots, params, candidate_root)
@@ -694,7 +696,7 @@ impl<'a> Writer<'a> {
         roots: &TreeRoots,
         base: Option<&VaultReader<'_>>,
         stored: &Written<'_>,
-        written: &[FileEntry],
+        made: &Made,
         signers: &[ManifestSigner<'_>],
     ) -> Result<(), WriteError> {
         // Every pack is fetched from the backend uncached at its first read here; the cache is
@@ -706,7 +708,10 @@ impl<'a> Writer<'a> {
         let reader = VaultReader::open_for_commit(self.backend, self.ring, roots.clone(), &cache)?
             .with_commit_nodes(&nodes);
         reader.verify_new(base, stored)?;
-        for file in written {
+        // Every key of the base that a removal or move of a folder starts from, and where it
+        // ends, against the plain evaluation of the commit's own changes.
+        made.oracle.verify(base, &reader)?;
+        for file in &made.entries {
             let mut read = reader.open_file(file, signers)?;
             while read.next_chunk()?.is_some() {}
             let _complete = read.finish()?;
@@ -818,6 +823,7 @@ fn check_new_records(base: &PackTable, new: &[PackRecord]) -> Result<(), WriteEr
 fn hand_over<'w>(
     nodes: &'w std::collections::HashSet<(u8, crypthix_types::id::BlobId)>,
     index: &'w Overlay,
+    checked: &'w dyn IndexChangeset,
     key_table: &'w BTreeMap<Vec<u8>, Option<KeyEntry>>,
     locations: &'w BTreeMap<Vec<u8>, Option<LocationEntry>>,
     records: &'w [PackRecord],
@@ -825,9 +831,11 @@ fn hand_over<'w>(
 ) -> Written<'w> {
     #[cfg(test)]
     fault::note_handover([index.len(), key_table.len(), locations.len(), records.len()]);
+    #[cfg(not(test))]
+    let _ = index;
     Written {
         nodes,
-        index,
+        index: checked,
         key_table,
         locations,
         records,
@@ -845,6 +853,8 @@ type Version = (ObjectId, u64);
 struct Made {
     entries: Vec<FileEntry>,
     versions: BTreeMap<Version, FileEntry>,
+    /// Every change as given, for the evaluation the final check makes of changes of folders.
+    oracle: Oracle,
 }
 
 impl Made {
@@ -921,19 +931,24 @@ fn apply(
                 );
             }
             made.insert(file);
+            made.oracle
+                .record(Step::Put(IndexEntry::file(path.clone(), file)));
             overlay.put(IndexEntry::file(path, file));
         }
         Change::MakeDirectory(path) => {
             overlay.ensure_parents(base, path.as_bytes())?;
             match overlay.get(base, path.as_bytes())? {
-                None => overlay.put(IndexEntry::directory(path)),
+                None => overlay.put(IndexEntry::directory(path.clone())),
                 Some(entry) if matches!(entry.kind(), EntryKind::Directory) => {}
                 Some(_) => return Err(FormatError::Path.into()),
             }
+            made.oracle.record(Step::Dir(path.as_bytes().to_vec()));
         }
         Change::PutSymlink { path, target } => {
             overlay.ensure_parents(base, path.as_bytes())?;
             check_nothing_below(overlay, base, path.as_bytes())?;
+            made.oracle
+                .record(Step::Put(IndexEntry::symlink(path.clone(), target.clone())));
             overlay.put(IndexEntry::symlink(path, target));
         }
         Change::Remove(path) => {
@@ -941,10 +956,21 @@ fn apply(
             // then finds what it needs in the batch just read. A refusal drops the overlay.
             overlay.remove(base, path.as_bytes())?;
             check_nothing_below(overlay, base, path.as_bytes())?;
+            made.oracle.record(Step::Remove(path.as_bytes().to_vec()));
         }
         // One hole in what the base shows, whatever the folder holds.
-        Change::RemoveTree(path) => overlay.remove_tree(path.as_bytes()),
-        Change::Rename { from, to } => rename(ctx, &state.out.locations, overlay, &from, &to)?,
+        Change::RemoveTree(path) => {
+            overlay.remove_tree(path.as_bytes());
+            made.oracle
+                .record(Step::RemoveTree(path.as_bytes().to_vec()));
+        }
+        Change::Rename { from, to } => {
+            rename(ctx, &state.out.locations, overlay, &from, &to)?;
+            made.oracle.record(Step::Rename(
+                from.as_bytes().to_vec(),
+                to.as_bytes().to_vec(),
+            ));
+        }
     }
     Ok(())
 }
