@@ -43,7 +43,7 @@ fn store_path(key: &StoreKey) -> PathBuf {
 }
 
 fn prefix_dir(prefix: StorePrefix) -> PathBuf {
-    Path::new("store").join(prefix.to_string())
+    Path::new("store").join(prefix.to_string().trim_end_matches('/'))
 }
 
 fn temp_path() -> PathBuf {

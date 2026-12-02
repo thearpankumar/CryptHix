@@ -124,7 +124,18 @@ impl SimFs {
             Image::Lost => (&state.durable_files, &state.durable_dirs),
             Image::KeptEmpty | Image::KeptTorn => (&state.files, &state.dirs),
         };
-        for (name, inode) in files {
+        // A folder whose name never reached the disk takes its files with it.
+        let reachable = |name: &str| {
+            let mut dir = parent(name);
+            while !dir.is_empty() {
+                if !dirs.contains(dir) {
+                    return false;
+                }
+                dir = parent(dir);
+            }
+            true
+        };
+        for (name, inode) in files.iter().filter(|(name, _)| reachable(name)) {
             let old = &state.inodes[*inode];
             let data = match image {
                 Image::Lost | Image::KeptEmpty => old.synced.clone(),
