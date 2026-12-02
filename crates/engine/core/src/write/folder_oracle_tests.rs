@@ -483,7 +483,7 @@ fn measure_the_evaluation_at_the_most_changes() {
         )));
     }
     oracle.record(Step::RemoveTree(b"x".to_vec()));
-    oracle.record(Step::Rename(b"d/000001".to_vec(), b"z".to_vec()));
+    oracle.record(Step::Rename(b"y".to_vec(), b"z".to_vec()));
     let start = std::time::Instant::now();
     for n in 0..PUTS {
         let key = format!("d/{n:06}");

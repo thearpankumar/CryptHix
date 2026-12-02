@@ -424,22 +424,27 @@ impl Oracle {
             }
         };
         // Every entry the commit put or made, at the path it put it, and the folders above it
-        // and above each move's target (which have no step of their own).
-        let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
+        // and above each move's target (which have no step of their own), in key order: the
+        // commit's puts come in any order, and a lookup out of order is a read for each key.
+        let mut keys: BTreeSet<&[u8]> = BTreeSet::new();
         for step in &self.steps {
-            let path = match step {
-                Step::Put(entry) => entry.path().as_bytes(),
-                Step::Dir(path) | Step::Rename(_, path) => path.as_slice(),
+            let (path, itself) = match step {
+                Step::Put(entry) => (entry.path().as_bytes(), true),
+                Step::Dir(path) => (path.as_slice(), true),
+                Step::Rename(_, to) => (to.as_slice(), false),
                 Step::Remove(_) | Step::RemoveTree(_) => continue,
             };
-            if !matches!(step, Step::Rename(..)) && seen.insert(path) {
-                compare(here, path)?;
+            if itself {
+                keys.insert(path);
             }
             for (at, byte) in path.iter().enumerate() {
-                if *byte == b'/' && seen.insert(&path[..at]) {
-                    compare(here, &path[..at])?;
+                if *byte == b'/' {
+                    keys.insert(&path[..at]);
                 }
             }
+        }
+        for key in keys {
+            compare(here, key)?;
         }
         let Some(base) = base else {
             return Ok(());
