@@ -9,8 +9,9 @@ mod fixed_id;
 pub(crate) mod hex;
 mod parse_id_error;
 
+pub use counter::ObjectVersion;
 pub(crate) use counter::parse_decimal;
-pub use counter::{CertSeq, ConfigSeq, DeviceSetSeq, Epoch, KeyringGen, LogSeq, ObjectVersion};
+pub use counter::{CertSeq, ConfigSeq, DeviceSetSeq, Epoch, JobSeq, KeyringGen, LogSeq};
 pub use counter::{RootSeq, ShareSetVersion};
 pub use fixed_id::{BlobId, DekId, DeviceId, KeyId, ObjectId, PackId, ShardId, ShareSetId};
 pub use fixed_id::{SenderId, SlotId, VaultId, VaultNonce};

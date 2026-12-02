@@ -153,6 +153,12 @@ counter!(
     u64,
     NonZeroU64
 );
+counter!(
+    /// The sequence number of a queue job, per sender (format spec section 16).
+    JobSeq,
+    u64,
+    NonZeroU64
+);
 
 #[cfg(test)]
 mod tests {
@@ -162,6 +168,7 @@ mod tests {
     fn zero_is_rejected() {
         assert_eq!(RootSeq::try_new(0), Err(FormatError::ZeroValue));
         assert_eq!(Epoch::try_from(0), Err(FormatError::ZeroValue));
+        assert_eq!(JobSeq::try_new(0), Err(FormatError::ZeroValue));
     }
 
     #[test]
@@ -172,6 +179,12 @@ mod tests {
         assert_eq!(last.checked_next(), None);
         let last = RootSeq::try_new(u64::MAX).expect("non-zero");
         assert_eq!(last.checked_next(), None);
+        let last = JobSeq::try_new(u64::MAX).expect("non-zero");
+        assert_eq!(
+            last.checked_next(),
+            None,
+            "a job sequence never wraps (FS-04)"
+        );
     }
 
     #[test]
