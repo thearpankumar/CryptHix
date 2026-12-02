@@ -551,19 +551,18 @@ impl<F: QueueFs, C: Clock> Bus for EmbeddedQueue<F, C> {
         let now = self.clock.now();
         let mut received = Received::default();
         let mut changes = Vec::new();
-        let mut accepted: BTreeMap<SenderId, u64> = BTreeMap::new();
         let mut folder_changed = false;
         let mut served = state.cursor;
         for (sender, seq, redelivery, len) in Self::plan(&state, max) {
             served = Some(sender);
             let entry = state.senders.get(&sender);
             // A job handed out again is held to the replay mark only; a queued one to every
-            // sequence number the sender had accepted, in this batch too.
+            // sequence number the sender had accepted. The plan lists a sender's jobs in
+            // ascending order, so the ones of this batch are below it and need no memory.
             let last = if redelivery {
                 entry.map_or(0, |e| e.done)
             } else {
-                let before = entry.map_or(0, Sender::last);
-                before.max(accepted.get(&sender).copied().unwrap_or(0))
+                entry.map_or(0, Sender::last)
             };
             let from_stage = if redelivery {
                 Stage::Taken
@@ -581,7 +580,6 @@ impl<F: QueueFs, C: Clock> Bus for EmbeddedQueue<F, C> {
                             return Err(Self::fail(&mut state, error));
                         }
                         folder_changed = true;
-                        accepted.insert(sender, seq.get());
                         changes.push(Change::Take(sender, seq.get()));
                     }
                     received.deliveries.push(Delivery {

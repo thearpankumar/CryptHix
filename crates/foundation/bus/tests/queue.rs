@@ -702,3 +702,84 @@ fn senders_take_turns_from_one_call_to_the_next() {
         "one call after another serves the senders in turn: {order:?}"
     );
 }
+
+#[test]
+fn a_mark_or_in_flight_file_for_another_audience_is_not_a_mark() {
+    let other = Job::new(
+        (id(1), seq(4)),
+        (900, 5_000),
+        (
+            crypthix_types::id::VaultId::try_from_bytes([8; 16]).expect("id"),
+            recipient(),
+        ),
+        (Epoch::try_new(2).expect("epoch"), JobKind::Scrub),
+        payload(1),
+    );
+    let bytes = seal_job(&other, &key()).expect("seals");
+    let (disk, shared) = fs();
+    disk.plant(&name_of(1, 4, "done"), &bytes);
+    assert!(matches!(
+        open_with(shared, &TestClock::at(1_000), QueueLimits::default()),
+        Err(BusError::Format(FormatError::Audience))
+    ));
+    let (disk, shared) = fs();
+    disk.plant(&name_of(1, 4, "taken"), &bytes);
+    let (_, report) = open(shared, &TestClock::at(1_000));
+    assert_eq!((report.stale_removed, report.in_flight), (1, 0));
+    assert_eq!(names(&disk).len(), 0);
+}
+
+#[test]
+fn a_planted_name_is_skipped_by_the_counter() {
+    let (disk, shared) = fs();
+    disk.plant(&name_of(1, 1, "chx"), &[1, 2, 3]);
+    disk.plant(&name_of(1, 2, "taken"), &[1, 2, 3]);
+    let (queue, _) = open(shared, &TestClock::at(1_000));
+    // The taken file is not a job and is removed; the planted queued name is skipped.
+    let first = publish_one(&queue, 1, 1);
+    assert_eq!(first.seq, seq(2), "the name 1 is taken by the planted file");
+    let received = queue.receive(10).expect("receives");
+    assert_eq!(received.deliveries.len(), 1);
+    assert_eq!(received.deliveries[0].job.seq, seq(2));
+    assert_eq!(received.refused.len(), 1);
+    assert_eq!(received.refused[0].id.seq, seq(1));
+}
+
+#[test]
+fn a_copy_of_a_job_that_is_out_for_delivery_is_a_replay() {
+    let (disk, shared) = fs();
+    let clock = TestClock::at(1_000);
+    let copy = {
+        let (queue, _) = open(shared.clone(), &clock);
+        queue
+            .publish(&[request(1, 1), request(1, 2)])
+            .expect("publishes");
+        let received = queue.receive(2).expect("receives");
+        assert_eq!(received.deliveries.len(), 2);
+        disk.content(&name_of(1, 1, "taken")).expect("the file")
+    };
+    // While the queue is down someone copies the first job back under its queued name.
+    disk.plant(&name_of(1, 1, "chx"), &copy);
+    let (queue, report) = open(shared, &clock);
+    assert_eq!((report.queued, report.in_flight), (1, 2));
+    let received = queue.receive(10).expect("receives");
+    let delivered: Vec<u64> = received
+        .deliveries
+        .iter()
+        .map(|d| d.job.seq.get())
+        .collect();
+    assert_eq!(delivered, [1, 2], "each job once, both redelivered");
+    assert_eq!(received.refused.len(), 1);
+    assert_eq!(received.refused[0].error, FormatError::Replay);
+}
+
+#[test]
+fn a_file_over_the_cap_is_refused_unread() {
+    let (disk, shared) = fs();
+    disk.plant(&name_of(1, 1, "chx"), &vec![0x89; (20 + (1 << 20)) + 1]);
+    let (queue, _) = open(shared, &TestClock::at(1_000));
+    let received = queue.receive(1).expect("receives");
+    assert_eq!(received.refused.len(), 1);
+    assert_eq!(received.refused[0].error, FormatError::Limit);
+    assert_eq!(names(&disk).len(), 0);
+}
