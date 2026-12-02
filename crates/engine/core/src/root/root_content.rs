@@ -64,6 +64,14 @@ impl fmt::Debug for DeviceName {
 /// anything a device set could make it list. The multi-device phase picks its own bound.
 pub const MAX_DEVICE_NAMES: usize = 256;
 
+/// The most epochs a root's epoch set lists, live and retired together; more is `Limit`, read or
+/// written (FS-90). A daily rotation with a grace period of 7 days keeps about 8 live epochs, so
+/// the rest of the 64 are retired ones, which stay listed so that a retired key file that
+/// reappears is refused (FS-47) and are dropped oldest first by
+/// [`rotated_set`](crate::root::rotated_set) when the set would pass the cap. Each costs about
+/// 50 bytes of CBOR.
+pub const MAX_EPOCHS: usize = 64;
+
 /// The most superseded share sets a root holds (FS-45). A writer drops the oldest beyond it
 /// ([`RootContent::push_superseded`]), so an old sheet beyond the newest 64 fails as one of
 /// no set at all (`ShareMix`) and not with the message that names its date; a reader refuses
@@ -123,6 +131,7 @@ impl RootContent {
     /// The [`FormatError`] a reader would give for the same content.
     pub(crate) fn to_plaintext(&self, features: Features) -> Result<Vec<u8>, FormatError> {
         if self.device_names.len() > MAX_DEVICE_NAMES
+            || self.epochs.len() > MAX_EPOCHS
             || self.superseded_share_sets.len() > MAX_SUPERSEDED_SHARE_SETS
         {
             return Err(FormatError::Limit);
@@ -341,6 +350,9 @@ fn read_tree_root<R: TreeRef>(item: Decoder<'_>) -> Result<TreeRoot<R>, FormatEr
 fn read_epochs(item: Decoder<'_>) -> Result<Vec<EpochEntry>, FormatError> {
     let mut epochs: Vec<EpochEntry> = Vec::new();
     for entry in item.array()? {
+        if epochs.len() == MAX_EPOCHS {
+            return Err(FormatError::Limit);
+        }
         let mut map = entry?.map()?;
         let epoch = Epoch::try_new(
             u32::try_from(map.required(-1)?.uint()?).map_err(|_| FormatError::Schema)?,
@@ -983,5 +995,62 @@ pub(crate) mod tests {
             Some(2)
         );
         assert!(round_trip(&pruned).is_ok());
+    }
+    #[test]
+    fn the_epoch_set_is_capped_on_write_and_read() {
+        let with_epochs = |n: usize| {
+            let mut sample = content();
+            sample.epochs = (1..=u8::try_from(n).expect("small"))
+                .map(|e| EpochEntry {
+                    epoch: epoch(u32::from(e)),
+                    file_hash: hash(e),
+                    state: if usize::from(e) == n {
+                        EpochState::Active
+                    } else {
+                        EpochState::Retired
+                    },
+                })
+                .collect();
+            sample
+        };
+        let round_trip = |sample: &RootContent| {
+            let plain = sample.to_plaintext(Features::EMPTY)?;
+            RootContent::from_plaintext(&plain, Features::EMPTY)
+        };
+        assert!(round_trip(&with_epochs(MAX_EPOCHS)).is_ok());
+        assert_eq!(
+            round_trip(&with_epochs(MAX_EPOCHS + 1)).map(|_| ()),
+            Err(FormatError::Limit)
+        );
+        // A reader refuses the 65th entry of a file whatever wrote it, before it reads that entry.
+        let over = with_epochs(MAX_EPOCHS + 1);
+        let mut encoder = Encoder::new();
+        encoder
+            .array(|e| {
+                for entry in &over.epochs {
+                    e.map(|m| {
+                        m.entry(-1, |e| {
+                            e.uint(u64::from(entry.epoch.get()));
+                            Ok(())
+                        })?;
+                        m.entry(-2, |e| {
+                            e.bytes(entry.file_hash.as_bytes());
+                            Ok(())
+                        })?;
+                        m.entry(-3, |e| {
+                            e.uint(entry.state.code());
+                            Ok(())
+                        })
+                    })?;
+                }
+                Ok(())
+            })
+            .expect("array");
+        let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
+        let document = Document::parse(&bytes, &Limits::FORMAT_0).expect("decodes");
+        assert_eq!(
+            read_epochs(document.root()).map(|_| ()),
+            Err(FormatError::Limit)
+        );
     }
 }

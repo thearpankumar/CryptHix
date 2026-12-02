@@ -12,6 +12,7 @@
 //! hierarchy (E6); see [`VerifiedConfig`], [`VerifiedCertificate`], [`VerifiedDeviceSet`] and
 //! [`ActiveEpoch`].
 
+mod epoch_policy;
 pub(crate) mod fields;
 mod inputs;
 mod last_accepted;
@@ -25,6 +26,7 @@ pub(crate) mod test_support;
 mod tests;
 mod verified_root;
 
+pub use epoch_policy::{RotationPolicy, advance_set, rotated_set, rotation_due};
 pub use inputs::{
     ActiveEpoch, CAPABILITY_ADMIN, CAPABILITY_SIGN_MANIFEST, CAPABILITY_SIGN_ROOT, ConfigFacts,
     DeviceSetEntry, DeviceSetFacts, DeviceStatus, RootInputs, VerifiedCertificate, VerifiedConfig,
@@ -34,8 +36,8 @@ pub use last_accepted::{AcceptedRoot, Chain, LastAccepted};
 pub use opened_root::OpenedRoot;
 pub use parsed_root::ParsedRoot;
 pub use root_content::{
-    DeviceName, EpochEntry, EpochState, MAX_DEVICE_NAMES, MAX_SUPERSEDED_SHARE_SETS, RootContent,
-    SupersededShareSet,
+    DeviceName, EpochEntry, EpochState, MAX_DEVICE_NAMES, MAX_EPOCHS, MAX_SUPERSEDED_SHARE_SETS,
+    RootContent, SupersededShareSet,
 };
 pub use seal_root::{Predecessor, RootDraft, SealedRoot, seal_root};
 pub use verified_root::VerifiedRoot;
