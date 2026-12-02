@@ -655,3 +655,50 @@ fn a_sequence_number_never_wraps() {
     ));
     assert_eq!(publish_one(&queue, 2, 3).seq, seq(1), "other senders go on");
 }
+
+#[test]
+fn a_released_delivery_cannot_be_acknowledged_until_it_is_taken_again() {
+    let (_, shared) = fs();
+    let clock = TestClock::at(1_000);
+    let (queue, _) = open(shared, &clock);
+    publish_one(&queue, 1, 1);
+    let first = queue.receive(1).expect("receives").deliveries.remove(0);
+    queue.release(&[first.token]).expect("releases");
+    assert!(matches!(
+        queue.acknowledge(&[first.token]),
+        Err(BusError::UnknownDelivery)
+    ));
+    assert!(matches!(
+        queue.release(&[first.token]),
+        Err(BusError::UnknownDelivery)
+    ));
+    let again = queue.receive(1).expect("receives").deliveries.remove(0);
+    queue.acknowledge(&[again.token]).expect("acknowledges");
+}
+
+#[test]
+fn senders_take_turns_from_one_call_to_the_next() {
+    let (_, shared) = fs();
+    let clock = TestClock::at(1_000);
+    let (queue, _) = open(shared, &clock);
+    queue
+        .publish(&[
+            request(1, 1),
+            request(1, 2),
+            request(1, 3),
+            request(2, 4),
+            request(2, 5),
+            request(2, 6),
+        ])
+        .expect("publishes");
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        let received = queue.receive(1).expect("receives");
+        order.push(received.deliveries[0].job.sender);
+    }
+    let alternates = order.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(
+        alternates,
+        "one call after another serves the senders in turn: {order:?}"
+    );
+}

@@ -99,6 +99,18 @@ pub struct Delivery {
     pub redelivered: bool,
 }
 
+impl Delivery {
+    /// A delivery, for an implementation of [`Bus`].
+    #[must_use]
+    pub const fn new(job: Job, token: AckToken, redelivered: bool) -> Self {
+        Self {
+            job,
+            token,
+            redelivered,
+        }
+    }
+}
+
 /// A job that failed a check and was removed from the queue.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +130,25 @@ pub struct Received {
     pub deliveries: Vec<Delivery>,
     /// Jobs refused and removed, so one cannot block the queue.
     pub refused: Vec<Refusal>,
+}
+
+impl Refusal {
+    /// A refusal, for an implementation of [`Bus`].
+    #[must_use]
+    pub const fn new(id: JobId, error: FormatError) -> Self {
+        Self { id, error }
+    }
+}
+
+impl Received {
+    /// A result, for an implementation of [`Bus`].
+    #[must_use]
+    pub const fn new(deliveries: Vec<Delivery>, refused: Vec<Refusal>) -> Self {
+        Self {
+            deliveries,
+            refused,
+        }
+    }
 }
 
 /// What a full queue ran out of.
