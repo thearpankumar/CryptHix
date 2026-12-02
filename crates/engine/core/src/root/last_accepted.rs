@@ -42,7 +42,7 @@ impl AcceptedRoot {
 
     /// The same state with the keyring generation of the accepted root. A device state of
     /// FS-81 holds none, so [`from_state`](Self::from_state) leaves it unknown and nothing is
-    /// compared against it; a root a caller has opened gives it ([`OpenedRoot::accepted`]).
+    /// compared against it; a root a caller has opened gives it ([`OpenedRoot::accepted`](crate::root::OpenedRoot::accepted)).
     #[must_use]
     pub const fn with_keyring_gen(mut self, keyring_gen: KeyringGen) -> Self {
         self.keyring_gen = Some(keyring_gen);
