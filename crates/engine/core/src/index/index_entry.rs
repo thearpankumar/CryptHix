@@ -100,6 +100,15 @@ impl IndexEntry {
         &self.kind
     }
 
+    /// The entry without the unknown keys it kept: what a writer that re-seals tree nodes for a
+    /// rotation or a compaction writes (FS-90: the safe-to-copy rule of FS-20 applies to signed
+    /// structures only, and a re-seal drops unknown keys from the nodes it moves).
+    #[must_use]
+    pub fn without_unknown(mut self) -> Self {
+        self.unknown.clear();
+        self
+    }
+
     /// Writes the map.
     ///
     /// # Errors
@@ -264,6 +273,17 @@ fn field<'a, T>(
 
 #[cfg(test)]
 impl IndexEntry {
+    /// Test seam (`write::rotate_faults`): this entry with an unknown key `key` (0 to 4,095)
+    /// holding the byte string of `len` bytes `0xAB`, as a reader keeps one it does not know.
+    pub(crate) fn with_unknown_key(mut self, key: i32, len: usize) -> Self {
+        let mut bytes = vec![0x58, u8::try_from(len).expect("under 256")];
+        bytes.extend(std::iter::repeat_n(0xAB, len));
+        let document = Document::parse(&bytes, &Limits::FORMAT_0).expect("a byte string");
+        let item = document.root().raw().to_owned_item();
+        self.unknown.push((key, item));
+        self
+    }
+
     /// Test seam (`tree::fault`): this entry under another path.
     pub(crate) fn at_path(&self, path: IndexPath) -> Self {
         Self {

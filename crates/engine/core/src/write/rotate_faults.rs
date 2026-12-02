@@ -3,6 +3,8 @@
 
 use std::cell::Cell;
 
+use crypthix_types::id::Epoch;
+
 use crate::table::{KeyEntry, PackRecord};
 
 /// One fault, applied to every entry (or the first) the rotation writes.
@@ -26,6 +28,13 @@ pub(crate) enum Tamper {
     OldIndexRoot,
     /// A node that no tree names is recorded as stored.
     PhantomNode,
+    /// A synthetic vault whose index entries carry an unknown key (a reader keeps one it does
+    /// not know, FS-20), so a rotation has some to drop.
+    UnknownKeys,
+    /// The path index is re-sealed with the unknown keys of its entries kept.
+    KeepUnknownKeys,
+    /// The packs the rotation writes get their pack keys wrapped under the old epoch.
+    NewRecordOldEpoch,
 }
 
 /// The fault now active.
@@ -54,6 +63,16 @@ pub(crate) fn with<T>(fault: Tamper, body: impl FnOnce() -> T) -> T {
     let out = body();
     TAMPER.with(|cell| cell.set(None));
     out
+}
+
+/// The epoch whose KEK wraps the keys of the packs the rotation writes: the base's, under the
+/// fault `NewRecordOldEpoch` (the wraps are real and open, and so is every other check).
+pub(crate) fn pack_wrap_epoch(new: Epoch, old: Epoch) -> Epoch {
+    if active() == Some(Tamper::NewRecordOldEpoch) {
+        old
+    } else {
+        new
+    }
 }
 
 pub(crate) fn key_entry(new: KeyEntry, old: KeyEntry) -> KeyEntry {

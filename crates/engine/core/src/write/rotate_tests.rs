@@ -114,6 +114,7 @@ fn the_reasons_are_the_right_ones() {
         (Tamper::Lose("CandidateEntry"), read(Binding)),
         (Tamper::LoseLocation, read(MissingKey)),
         (Tamper::LosePackRecord, read(Binding)),
+        (Tamper::NewRecordOldEpoch, read(Binding)),
         (
             Tamper::PhantomNode,
             read(crypthix_types::format_error::FormatError::Merkle),
@@ -240,4 +241,101 @@ fn a_rotation_reports_what_it_wrote() {
     assert!(stats.nodes > 40, "{stats:?}");
     assert!(stats.node_bytes > 3_000 * 100, "{stats:?}");
     assert!(stats.shard_bytes >= stats.node_bytes, "{stats:?}");
+}
+
+/// FS-90: a writer that re-seals tree nodes for a rotation drops the unknown keys of the entries
+/// it moves (the safe-to-copy rule of FS-20 is for signed structures only). The base index holds
+/// entries with an unknown key 7 (as a reader keeps one it does not know); after the rotation no
+/// entry has one, the entries are otherwise the same, and a rotation that kept them is stopped by
+/// the final check.
+mod unknown_keys {
+    use super::*;
+    use crate::blob::MetaKind;
+    use crate::index::IndexEntry;
+    use crate::read::{TreeRoots, VaultReader};
+    use crate::table::IndirectSource;
+    use crate::tree::TreeReader;
+    use crypthix_types::backend::ReadMode;
+
+    fn index_entries(
+        vault: &TestVault,
+        backend: &MemoryBackend,
+        root: &OpenedRoot,
+    ) -> Vec<IndexEntry> {
+        let reader = VaultReader::open(
+            backend,
+            &vault.ring,
+            TreeRoots::from(root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let mut locations = reader.location_tree().expect("tree");
+        let source = IndirectSource::new(
+            reader.packs(),
+            MetaKind::Index,
+            &mut locations,
+            reader.pack_table(),
+        );
+        let mut tree =
+            TreeReader::<IndexEntry, _, _>::new((*root.index()).into(), &vault.ring, source)
+                .expect("reader");
+        tree.iter().collect::<Result<Vec<_>, _>>().expect("reads")
+    }
+
+    fn base() -> (TestVault, MemoryBackend, OpenedRoot) {
+        let mut vault = TestVault::new();
+        vault.learn_epoch(3, 6);
+        let backend = MemoryBackend::new();
+        let file = with(Tamper::UnknownKeys, || {
+            committed(vault.synthetic_to(&backend, 50, 10).expect("builds"))
+        });
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        (vault, backend, root)
+    }
+
+    fn has_unknown(entry: &IndexEntry) -> bool {
+        *entry != entry.clone().without_unknown()
+    }
+
+    #[test]
+    fn a_rotation_drops_the_unknown_keys_of_the_entries_it_moves() {
+        let (mut vault, backend, base) = base();
+        let before = index_entries(&vault, &backend, &base);
+        assert_eq!(before.len(), 50);
+        assert_eq!(
+            before.iter().filter(|e| has_unknown(e)).count(),
+            8,
+            "every seventh entry holds an unknown key"
+        );
+        let file = committed(vault.rotate_to(&backend, &base, 3, 6).expect("rotates"));
+        vault.switch_to(3, 6);
+        let root = vault.open_root(&file, &LastAccepted::Nothing);
+        let after = index_entries(&vault, &backend, &root);
+        assert!(
+            after.iter().all(|e| !has_unknown(e)),
+            "no unknown key is kept"
+        );
+        let stripped: Vec<IndexEntry> = before
+            .into_iter()
+            .map(IndexEntry::without_unknown)
+            .collect();
+        assert_eq!(after, stripped, "nothing else changed");
+    }
+
+    #[test]
+    fn a_rotation_that_keeps_them_is_stopped_by_the_final_check() {
+        let (vault, backend, base) = base();
+        let before = roots(&backend);
+        let outcome = with(Tamper::KeepUnknownKeys, || {
+            vault.rotate_to(&backend, &base, 3, 6)
+        });
+        assert_eq!(
+            outcome.map(|_| ()),
+            Err(WriteError::from(crate::error::ReadError::Format(
+                crypthix_types::format_error::FormatError::Binding
+            )))
+        );
+        assert_eq!(roots(&backend), before, "no root was put");
+    }
 }

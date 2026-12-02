@@ -5,6 +5,10 @@
 //! commit uses, without sealing, chunking or reading any file, so a vault of a million objects
 //! takes seconds and not hours. A rotation never reads a manifest or a data pack, so the vault
 //! is as good as a real one for what it measures; it is not a vault anyone can read a file from.
+//!
+//! **Test and benchmark support only.** Nothing outside tests, benches and the `tests/` tools calls
+//! it, no release build enables `vectors`, and it stands in for no production path: a root made
+//! by it names objects and packs that exist nowhere, so it must never be given a real store.
 
 use std::collections::BTreeMap;
 
@@ -115,7 +119,17 @@ impl Writer<'_> {
                 dek(n)?,
             );
             let file = FileEntry::new(object(n)?, 1, manifest, ObjectClass::Ordinary)?;
-            writer.push(IndexEntry::file(path, file))?;
+            let entry = IndexEntry::file(path, file);
+            #[cfg(test)]
+            let entry = if n % 7 == 0
+                && crate::write::rotate_faults::active()
+                    == Some(crate::write::rotate_faults::Tamper::UnknownKeys)
+            {
+                entry.with_unknown_key(7, 40)
+            } else {
+                entry
+            };
+            writer.push(entry)?;
         }
         let index = writer.finish()?.into();
         // The key table.

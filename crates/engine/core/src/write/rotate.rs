@@ -25,8 +25,9 @@ use crate::write::pack_store::{Outputs, PackStore, StoredNodes};
 use crate::write::rotate_check::Resealed;
 use crate::write::{CommitOutcome, CommitParams, RootExtras, Writer};
 
-/// The meta pack class a rotation writes: 2 MiB. The memory of a rotation must not grow with the
-/// vault and a pack in flight is built, hashed and read back whole, so smaller packs take less,
+/// The meta pack class a rotation writes: 2 MiB. The memory of a rotation grows with the pack
+/// table, which is held whole (R-27: about 0.68 KB for each pack record, at most 2^20 records),
+/// and with the bookkeeping of the nodes it writes, and with nothing else of the vault; a pack in flight is built, hashed and read back whole, so smaller packs take less,
 /// and the check's cache then holds more of them.
 const ROTATE_META_PACK_CLASS: u8 = 21;
 
@@ -60,7 +61,7 @@ pub struct RotateParams<'a> {
 pub struct RotateStats {
     /// Tree nodes written (all five trees).
     pub nodes: u64,
-    /// Bytes of those sealed nodes: the key wraps and tree nodes the rotation re-sealed.
+    /// Bytes of those sealed node blobs (the key wraps are inside the key table's nodes).
     pub node_bytes: u64,
     /// Bytes of the shard files written for them (packs are a size class, with a header).
     pub shard_bytes: u64,
@@ -88,9 +89,9 @@ impl Writer<'_> {
     ///
     /// # Errors
     ///
-    /// `Format(Binding)` if the new epoch is not the one after the base's highest (so not the one after its active epoch), `Format(Limit)` if the live
-    /// epochs alone would pass the cap, `Format(MissingKey)` for an epoch the keyring lacks,
-    /// and the errors of any step of a commit.
+    /// `Format(Binding)` if the new epoch is not the one after the base's highest epoch,
+    /// `Format(Limit)` if the live epochs alone would pass the cap, `Format(MissingKey)` for an
+    /// epoch the keyring lacks, and the errors of any step of a commit.
     pub fn rotate(
         &self,
         base: &OpenedRoot,
@@ -144,12 +145,20 @@ impl Writer<'_> {
                 state: EpochState::Active,
             },
         )?;
-        // Both epochs' keys must be held before anything is read or written.
+        // The new epoch's keys must be held before anything is read or written; the old ones
+        // are first used by `rewrapped_records`, which fails with `MissingKey` before a store.
         self.ring.get(epoch)?;
+        #[cfg(test)]
+        let wrap_epoch = crate::write::rotate_faults::pack_wrap_epoch(
+            epoch,
+            base.epochs().last().map_or(epoch, |last| last.epoch),
+        );
+        #[cfg(not(test))]
+        let wrap_epoch = epoch;
         let store = PackStore {
             backend: self.backend,
             ring: self.ring,
-            epoch,
+            epoch: wrap_epoch,
         };
         let cache = PackCache::new(self.limits.pack_cache_bytes.min(ROTATE_BASE_CACHE_BYTES));
         let reader =
@@ -234,7 +243,7 @@ impl Writer<'_> {
         commit: &CommitParams<'_>,
         store: &PackStore<'_>,
     ) -> Result<NewTrees, WriteError> {
-        let epoch = store.epoch;
+        let epoch = commit.inputs.active_epoch.epoch();
         let verifying = commit.signer.verifying_key();
         let mut out = Outputs {
             records: Vec::new(),
@@ -347,7 +356,7 @@ impl Writer<'_> {
         commit: &CommitParams<'_>,
         store: &PackStore<'_>,
     ) -> Result<TreeRoot<LocatedRef>, WriteError> {
-        let epoch = store.epoch;
+        let epoch = commit.inputs.active_epoch.epoch();
         let mut all = rewrapped;
         all.extend(new_records.iter().cloned());
         let table = PackTable::from_records(all).map_err(WriteError::PackTable)?;

@@ -63,7 +63,16 @@ impl VaultReader<'_> {
         {
             return Ok(self.roots.index);
         }
-        Ok(reseal(&mut tree, place, split, Ok)?.into())
+        // FS-90: a re-seal drops the unknown keys of the entries it moves.
+        #[cfg(test)]
+        let keep = crate::write::rotate_faults::active()
+            == Some(crate::write::rotate_faults::Tamper::KeepUnknownKeys);
+        #[cfg(not(test))]
+        let keep = false;
+        Ok(reseal(&mut tree, place, split, |entry| {
+            Ok(if keep { entry } else { entry.without_unknown() })
+        })?
+        .into())
     }
 
     /// The key table again with every DEK wrapped under `active`: each wrap is opened under the

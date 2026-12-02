@@ -66,7 +66,7 @@ where
     let reached = tree.walk_new(
         stored,
         active,
-        false,
+        false, // unchanged: no tree of a rotation is the base's
         &mut |_, _| Ok(None),
         &mut |entries| {
             for entry in entries {
@@ -142,7 +142,18 @@ impl VaultReader<'_> {
             &written.of(MetaKind::Index),
             written.active,
             &mut entries,
-            &mut |entry, old| same(entry, old),
+            // The old entry without its unknown keys, which a re-seal drops (FS-90).
+            &mut |entry, old| match old.next() {
+                Some(Ok(before)) => {
+                    if before.without_unknown() == *entry {
+                        Ok(())
+                    } else {
+                        binding()
+                    }
+                }
+                Some(Err(error)) => Err(error),
+                None => binding(),
+            },
         )
     }
 
@@ -298,7 +309,18 @@ impl VaultReader<'_> {
             &mut |record: &PackRecord, old| {
                 if let Some(wanted) = meant.get(&record.pack_seq) {
                     added += 1;
-                    return if *wanted == record { Ok(()) } else { binding() };
+                    // A pack the rotation wrote is wrapped under the new epoch too: after the
+                    // old one is retired a pack key under it could not be opened (FS-90). The
+                    // record read back is checked, and that it opens is checked with the old
+                    // records' wraps.
+                    let under_active = record.wrap_epoch == active && wanted.wrap_epoch == active;
+                    return if *wanted == record && under_active {
+                        ring.get(active)?
+                            .unwrap_pack_key(&record.pack_id, &record.wrap)
+                            .map(drop)
+                    } else {
+                        binding()
+                    };
                 }
                 let Some(Ok(before)) = old.next() else {
                     return binding();
