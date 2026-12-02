@@ -9,11 +9,17 @@ use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::sign::VerifyingKey;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, VaultId};
+use crypthix_types::id::{CertSeq, DeviceId, DeviceSetSeq, Epoch, VaultId};
+
+use crate::manifest::ManifestSigner;
 use crypthix_types::registry::{Features, FormatVersion, SuiteId};
 
 /// Bit 0 of a certificate's `capabilities`: the device may sign roots (13.2).
 pub const CAPABILITY_SIGN_ROOT: u64 = 1 << 0;
+/// Bit 1 of a certificate's `capabilities`: the device may sign manifests (13.2).
+pub const CAPABILITY_SIGN_MANIFEST: u64 = 1 << 1;
+/// Bit 3 of a certificate's `capabilities`: the device may enrol and revoke devices (13.2).
+pub const CAPABILITY_ADMIN: u64 = 1 << 3;
 
 /// The facts of a vault config that a root is checked against (13.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,13 +50,18 @@ pub struct VerifiedConfig(ConfigFacts);
 impl VerifiedConfig {
     /// The config that `facts` describe.
     ///
-    /// The caller MUST have verified the config file: its envelope signature against the
-    /// master key, `vault_id` against `master_pk` and `vault_nonce` (FS-02), and its sequence
-    /// against the device state (FS-74), and `facts` must be what that file says, with
-    /// `config_hash` the hash of the file's bytes. Nothing in the type system shows that this
-    /// happened.
+    /// For the tests of this crate and the test-vector runners and fuzz targets (the `vectors`
+    /// feature), which build inputs without files. Outside them the one way to a
+    /// `VerifiedConfig` is [`ConfigFile::open`](crate::trust::ConfigFile::open), which checks
+    /// the file.
+    #[cfg(any(test, feature = "vectors"))]
     #[must_use]
     pub const fn from_verified(facts: ConfigFacts) -> Self {
+        Self(facts)
+    }
+
+    /// The config of a file [`ConfigFile::open`](crate::trust::ConfigFile::open) checked.
+    pub(crate) const fn new(facts: ConfigFacts) -> Self {
         Self(facts)
     }
 
@@ -100,11 +111,15 @@ pub struct VerifiedDeviceSet(DeviceSetFacts);
 impl VerifiedDeviceSet {
     /// The device set that `facts` describe.
     ///
-    /// The caller MUST have verified the device set file's envelope signature against the master
-    /// key (FS-13, FS-77), and `facts` must be what that file says, with `hash` the hash of the
-    /// file's bytes.
+    /// For tests, vector runners and fuzz targets, as [`VerifiedConfig::from_verified`]; the
+    /// checked way is [`VerifiedDeviceSet::open`].
+    #[cfg(any(test, feature = "vectors"))]
     #[must_use]
     pub const fn from_verified(facts: DeviceSetFacts) -> Self {
+        Self(facts)
+    }
+
+    pub(crate) const fn new(facts: DeviceSetFacts) -> Self {
         Self(facts)
     }
 
@@ -121,17 +136,14 @@ pub struct VerifiedCertificate {
     device_id: DeviceId,
     cert_hash: Hash32,
     capabilities: u64,
+    cert_seq: CertSeq,
 }
 
 impl VerifiedCertificate {
-    /// The certificate with these contents. `key` is its `sig_pk`, so it is not weak by its
-    /// type.
-    ///
-    /// The caller MUST have verified the certificate file (FS-75: the master key's signature
-    /// and the device's proof of possession over fields -1 to -7) and be giving the newest
-    /// `cert_seq` of the device (FS-76); `cert_hash` is the hash of the file's bytes. Whether the
-    /// certificate is of this vault, holds `sign-root` and is the one the device set names is
-    /// checked here, against each root.
+    /// The certificate with these contents, for tests, vector runners and fuzz targets: its
+    /// `cert_seq` is 1. `key` is its `sig_pk`, so it is not weak by its type. The checked way is
+    /// [`VerifiedCertificate::open`].
+    #[cfg(any(test, feature = "vectors"))]
     #[must_use]
     pub const fn from_verified(
         key: VerifyingKey,
@@ -140,13 +152,52 @@ impl VerifiedCertificate {
         cert_hash: Hash32,
         capabilities: u64,
     ) -> Self {
+        Self::new(
+            key,
+            vault_id,
+            device_id,
+            cert_hash,
+            capabilities,
+            CertSeq::FIRST,
+        )
+    }
+
+    pub(crate) const fn new(
+        key: VerifyingKey,
+        vault_id: VaultId,
+        device_id: DeviceId,
+        cert_hash: Hash32,
+        capabilities: u64,
+        cert_seq: CertSeq,
+    ) -> Self {
         Self {
             key,
             vault_id,
             device_id,
             cert_hash,
             capabilities,
+            cert_seq,
         }
+    }
+
+    /// The certificate's `cert_seq`: of two certificates for one device the higher is the
+    /// current one (FS-76), which the caller picks before building the inputs of a root check.
+    #[must_use]
+    pub const fn cert_seq(&self) -> CertSeq {
+        self.cert_seq
+    }
+
+    /// The signer of manifests that this certificate stands for: its `sig_pk` and `device_id`,
+    /// if it is of `vault_id` and holds `sign-manifest` (FS-76).
+    ///
+    /// # Errors
+    ///
+    /// `CertChain` for another vault's certificate or one without the capability.
+    pub fn manifest_signer(&self, vault_id: &VaultId) -> Result<ManifestSigner<'_>, FormatError> {
+        if self.vault_id != *vault_id || self.capabilities & CAPABILITY_SIGN_MANIFEST == 0 {
+            return Err(FormatError::CertChain);
+        }
+        Ok(ManifestSigner::new(&self.key, self.device_id))
     }
 
     pub(crate) const fn key(&self) -> &VerifyingKey {

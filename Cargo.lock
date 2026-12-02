@@ -398,6 +398,7 @@ name = "crypthix-core"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "crypthix-core",
  "crypthix-crypto",
  "crypthix-testkit",
  "crypthix-types",

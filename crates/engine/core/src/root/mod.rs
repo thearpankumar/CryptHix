@@ -12,7 +12,7 @@
 //! hierarchy (E6); see [`VerifiedConfig`], [`VerifiedCertificate`], [`VerifiedDeviceSet`] and
 //! [`ActiveEpoch`].
 
-mod fields;
+pub(crate) mod fields;
 mod inputs;
 mod last_accepted;
 mod opened_root;
@@ -20,14 +20,15 @@ mod parsed_root;
 mod root_content;
 mod seal_root;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod verified_root;
 
 pub use inputs::{
-    ActiveEpoch, CAPABILITY_SIGN_ROOT, ConfigFacts, DeviceSetEntry, DeviceSetFacts, DeviceStatus,
-    RootInputs, VerifiedCertificate, VerifiedConfig, VerifiedDeviceSet,
+    ActiveEpoch, CAPABILITY_ADMIN, CAPABILITY_SIGN_MANIFEST, CAPABILITY_SIGN_ROOT, ConfigFacts,
+    DeviceSetEntry, DeviceSetFacts, DeviceStatus, RootInputs, VerifiedCertificate, VerifiedConfig,
+    VerifiedDeviceSet,
 };
 pub use last_accepted::{AcceptedRoot, Chain, LastAccepted};
 pub use opened_root::OpenedRoot;

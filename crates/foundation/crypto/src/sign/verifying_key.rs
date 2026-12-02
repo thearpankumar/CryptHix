@@ -1,7 +1,7 @@
 //! An Ed25519 public key with strict, canonical verification (FS-14).
 
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::KeyId;
+use crypthix_types::id::{KeyId, VaultId};
 
 use crate::hash;
 use crate::label::{HashLabel, SigLabel};
@@ -37,6 +37,19 @@ impl VerifyingKey {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         self.0.as_bytes()
+    }
+
+    /// `vault_id = H(hash/vault-id, master_pk ‖ vault_nonce)[..16]` for this key as the vault's
+    /// master key (section 4.1, FS-02).
+    ///
+    /// # Errors
+    ///
+    /// `ZeroValue` for a zero result (never, in practice).
+    pub fn vault_id(&self, vault_nonce: &[u8; 16]) -> Result<VaultId, FormatError> {
+        let mut input = [0u8; 48];
+        input[..32].copy_from_slice(self.as_bytes());
+        input[32..].copy_from_slice(vault_nonce);
+        VaultId::try_from_bytes(hash::hash(HashLabel::VaultId, &input).prefix::<16>())
     }
 
     /// `key_id = H(hash/key-id, public key)` (section 4.1).

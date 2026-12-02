@@ -29,6 +29,10 @@ zstd-safe = { version = "8.2.0", default-features = false }
 vectors = []
 
 [dev-dependencies]
+# Turns on `vectors` for this crate's own tests, benches and doctests, which build the verified
+# inputs of a root without files (`VerifiedConfig::from_verified` and its kin); a release build
+# never sees a dev-dependency.
+crypthix-core = { path = ".", features = ["vectors"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 crypthix-crypto = { workspace = true, features = ["vectors"] }
 crypthix-testkit.workspace = true

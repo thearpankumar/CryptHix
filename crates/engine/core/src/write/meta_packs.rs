@@ -289,7 +289,7 @@ impl<'w> MetaPacks<'w> {
             group.blobs.iter().map(|p| (p.blob_id, p.sealed.as_slice())),
         );
         let (ring, epoch) = (self.ring, self.epoch);
-        let signer = ManifestSigner::from_verified(&self.author, self.device_id);
+        let signer = ManifestSigner::new(&self.author, self.device_id);
         store.write_pack(
             PackKind::Meta,
             &blobs,

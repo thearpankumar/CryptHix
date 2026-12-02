@@ -51,13 +51,12 @@ impl SealedManifest {
 }
 
 /// The verified signer of a manifest: the device key and ID of a certificate that passed
-/// FS-75 and FS-76 for `sign-manifest`. The certificate itself is checked by the key
-/// hierarchy (E6), which will make a signer from the device it verified; this crate takes the
-/// result as an input and cannot check it.
+/// FS-75 and FS-76 for `sign-manifest`.
 ///
-/// The fields are private, so a signer is made in one place, [`ManifestSigner::from_verified`],
-/// whose name and documentation say what the caller owes. Nothing else in this crate builds one
-/// outside its tests, and the fuzz targets reach it only through the same constructor.
+/// Outside the tests of this crate and the `vectors` feature a signer is made only by
+/// [`VerifiedCertificate::manifest_signer`](crate::root::VerifiedCertificate::manifest_signer),
+/// from a certificate that [`VerifiedCertificate::open`](crate::root::VerifiedCertificate::open)
+/// checked, and by the writer for its own device key.
 #[derive(Clone, Copy, Debug)]
 pub struct ManifestSigner<'key> {
     key: &'key VerifyingKey,
@@ -65,15 +64,17 @@ pub struct ManifestSigner<'key> {
 }
 
 impl<'key> ManifestSigner<'key> {
-    /// The signer that a device certificate stands for.
-    ///
-    /// The caller MUST have checked the certificate: `key` is its `sig_pk`, it names `device_id`,
-    /// it is certified for `sign-manifest`, it is of this vault, inside its validity window and
-    /// in the device set, and `key` is not weak (FS-14, FS-75 to FS-77). Until the key hierarchy
-    /// (E6) offers a type that only a checked certificate can make, nothing in the type system
-    /// shows that this happened.
+    /// The signer that a device certificate stands for, for tests, vector runners and fuzz
+    /// targets, which have no certificate file.
+    #[cfg(any(test, feature = "vectors"))]
     #[must_use]
     pub const fn from_verified(key: &'key VerifyingKey, device_id: DeviceId) -> Self {
+        Self::new(key, device_id)
+    }
+
+    /// The signer of a certificate that [`VerifiedCertificate::open`] checked
+    /// (through [`VerifiedCertificate::manifest_signer`]), or of the writer's own device key.
+    pub(crate) const fn new(key: &'key VerifyingKey, device_id: DeviceId) -> Self {
         Self { key, device_id }
     }
 

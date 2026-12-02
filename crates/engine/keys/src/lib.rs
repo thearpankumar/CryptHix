@@ -4,6 +4,7 @@
 //! Every key file is made and read here and nowhere else; the wraps and the secrets they hold
 //! never leave [`crypthix_crypto`]'s key types (backlog rule 9).
 
+mod device_key_file;
 mod epoch_file;
 mod error;
 mod frame;
@@ -14,6 +15,9 @@ mod slot_file;
 mod vault_sign_file;
 mod wraps;
 
+pub use device_key_file::{
+    PROTECTOR_ROOT, config_seal_key, open_device_key_file, seal_device_key_file,
+};
 pub use epoch_file::{EpochFile, open_epoch_file, seal_epoch_file};
 pub use error::KeysError;
 pub use hierarchy::{

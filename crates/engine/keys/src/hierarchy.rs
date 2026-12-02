@@ -187,9 +187,7 @@ pub fn vault_id_of(
     master_pk: &VerifyingKey,
     vault_nonce: &[u8; 16],
 ) -> Result<VaultId, FormatError> {
-    let mut input = master_pk.as_bytes().to_vec();
-    input.extend_from_slice(vault_nonce);
-    VaultId::try_from_bytes(hash::hash(HashLabel::VaultId, &input).prefix::<16>())
+    master_pk.vault_id(vault_nonce)
 }
 
 /// Makes the keys of a new vault and writes their files to `backend` (the new vault's own

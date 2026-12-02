@@ -278,7 +278,7 @@ impl<'a> Writer<'a> {
         let changes = self.bounded(changes)?;
         let epoch = params.inputs.active_epoch.epoch();
         let verifying = params.signer.verifying_key();
-        let own = ManifestSigner::from_verified(&verifying, params.device_id);
+        let own = ManifestSigner::new(&verifying, params.device_id);
         let mut signers = vec![own];
         signers.extend_from_slice(params.other_signers);
         let vault_id = *self.ring.vault_id();

@@ -246,4 +246,5 @@ extern crate self as crypthix_core;
 #[path = "../tests/vault/mod.rs"]
 mod test_vault;
 pub mod tree;
+pub mod trust;
 pub mod write;
