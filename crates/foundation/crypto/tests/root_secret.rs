@@ -163,3 +163,120 @@ fn a_share_plaintext_with_a_bad_index_scalar_or_length_is_refused() {
     long.push(0);
     assert_eq!(open(&seal(&long)), FormatError::TrailingBytes);
 }
+
+mod combine {
+    use std::num::NonZeroU8;
+
+    use crypthix_crypto::key::KeyError;
+    use crypthix_crypto::root_secret::{RootSecret, ShareToCombine, combine};
+    use crypthix_types::format_error::FormatError;
+    use crypthix_types::id::{ShareSetId, ShareSetVersion, VaultId};
+
+    fn nz(value: u8) -> NonZeroU8 {
+        NonZeroU8::new(value).expect("non-zero")
+    }
+
+    fn secret(byte: u8) -> RootSecret {
+        let mut y = [0u8; 32];
+        y[0] = byte;
+        RootSecret::from_y(&y).expect("secret")
+    }
+
+    fn share(
+        set: u8,
+        version: u32,
+        x: u8,
+        t: u8,
+        n: u8,
+        secret: &RootSecret,
+    ) -> ShareToCombine<'_> {
+        ShareToCombine {
+            share_set_id: ShareSetId::try_from_bytes([set; 16]).expect("id"),
+            version: ShareSetVersion::try_new(version).expect("version"),
+            x: nz(x),
+            t: nz(t),
+            n: nz(n),
+            secret,
+        }
+    }
+
+    fn error(shares: &[ShareToCombine<'_>]) -> FormatError {
+        match combine(shares) {
+            Err(KeyError::Format(format)) => format,
+            other => panic!("expected a format error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_share_or_two_of_one_set_give_the_secret() {
+        let s = secret(1);
+        let vault = VaultId::try_from_bytes([3; 16]).expect("id");
+        let one = combine(&[share(1, 1, 1, 1, 2, &s)]).expect("one");
+        assert_eq!(
+            one.root_commit(&vault).expect("c"),
+            s.root_commit(&vault).expect("c")
+        );
+        assert!(combine(&[share(1, 1, 1, 1, 2, &s), share(1, 1, 2, 1, 2, &s)]).is_ok());
+        assert!(
+            one.check_commit(&vault, &s.root_commit(&vault).expect("c"))
+                .is_ok()
+        );
+        let other = secret(2);
+        assert_eq!(
+            one.check_commit(&vault, &other.root_commit(&vault).expect("c")),
+            Err(KeyError::Format(FormatError::RootCommit))
+        );
+    }
+
+    #[test]
+    fn the_rules_of_fs_43_each_have_their_error() {
+        let (s, other) = (secret(1), secret(2));
+        assert_eq!(error(&[]), FormatError::ShareInvalid, "no shares");
+        assert_eq!(
+            error(&[share(1, 1, 3, 1, 2, &s)]),
+            FormatError::ShareInvalid,
+            "x above n"
+        );
+        assert_eq!(
+            error(&[share(1, 1, 1, 1, 2, &s), share(1, 1, 1, 1, 2, &s)]),
+            FormatError::ShareInvalid,
+            "a repeated x"
+        );
+        assert_eq!(
+            error(&[share(1, 1, 1, 1, 17, &s)]),
+            FormatError::ShareInvalid,
+            "n above 16"
+        );
+        assert_eq!(
+            error(&[share(1, 1, 1, 3, 2, &s)]),
+            FormatError::ShareInvalid,
+            "t above n"
+        );
+        assert!(combine(&[share(1, 1, 16, 1, 16, &s)]).is_ok(), "n at 16");
+        assert_eq!(
+            error(&[share(1, 1, 1, 1, 2, &s), share(2, 1, 2, 1, 2, &s)]),
+            FormatError::ShareMix,
+            "another set"
+        );
+        assert_eq!(
+            error(&[share(1, 1, 1, 1, 2, &s), share(1, 2, 2, 1, 2, &s)]),
+            FormatError::ShareMix,
+            "another version"
+        );
+        assert_eq!(
+            error(&[share(1, 1, 1, 1, 2, &s), share(1, 1, 2, 1, 3, &s)]),
+            FormatError::ShareMix,
+            "another n"
+        );
+        assert_eq!(
+            error(&[share(1, 1, 1, 2, 3, &s)]),
+            FormatError::Feature,
+            "t above 1"
+        );
+        assert_eq!(
+            error(&[share(1, 1, 1, 1, 2, &s), share(1, 1, 2, 1, 2, &other)]),
+            FormatError::ShareInvalid,
+            "t = 1 shares are all the secret"
+        );
+    }
+}

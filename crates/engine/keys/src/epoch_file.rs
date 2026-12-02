@@ -116,6 +116,40 @@ where
     })
 }
 
+/// Reads the file stored as `epoch-<name>.chx`, for a reader whose verified root lists the
+/// epochs in `retired` as state 5 (FS-47, FS-92).
+///
+/// In order: a file whose epoch is not `name` is `NameMismatch`; one of a retired epoch is
+/// `Retired` (it reappeared after its deletion, M-34, which raises guard signal S8 from P4);
+/// then the errors of [`open_epoch_file`]. The retired check comes before the wrap is opened, so
+/// a retired KEK is never recovered.
+///
+/// # Errors
+///
+/// As above.
+pub fn read_epoch_file<F>(
+    file: &[u8],
+    name: Epoch,
+    vault_id: &VaultId,
+    retired: &[Epoch],
+    keyring_key_for: F,
+) -> Result<EpochFile, KeysError>
+where
+    F: FnOnce(KeyringGen) -> Result<SealKey, KeysError>,
+{
+    let document = document(unframe(file, FileType::EpochKey)?)?;
+    let mut map = document.root().map()?;
+    let in_file =
+        Epoch::try_new(u32::try_from(map.required(-1)?.uint()?).map_err(|_| FormatError::Schema)?)?;
+    if in_file != name {
+        return Err(FormatError::NameMismatch.into());
+    }
+    if retired.contains(&in_file) {
+        return Err(FormatError::Retired.into());
+    }
+    open_epoch_file(file, vault_id, keyring_key_for)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

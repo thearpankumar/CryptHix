@@ -7,10 +7,11 @@
 use std::num::NonZeroU8;
 
 use curve25519_dalek::scalar::Scalar;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::VaultId;
+use crypthix_types::id::{ShareSetId, ShareSetVersion, VaultId};
 
 use crate::aad::Aad;
 use crate::cx_aead::{self, NonceKind, OpenError, SealError};
@@ -142,6 +143,20 @@ impl RootSecret {
         )
     }
 
+    /// Checks that this secret gives the `root_commit` of the signed config (FS-43).
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::Format`] with `RootCommit` for a secret of another vault or share set,
+    /// [`KeyError::Memory`] if no protected memory is free.
+    pub fn check_commit(&self, vault_id: &VaultId, root_commit: &Hash32) -> Result<(), KeyError> {
+        if self.root_commit(vault_id)? == *root_commit {
+            Ok(())
+        } else {
+            Err(FormatError::RootCommit.into())
+        }
+    }
+
     /// Seals the share `u8 x ‖ u8 slot_kind ‖ y` under `wrapping` and `aad` (section 9.1, a
     /// 106-byte wrap), with a hedged nonce. The plaintext is built in protected memory.
     ///
@@ -209,6 +224,70 @@ impl RootSecret {
     pub(crate) fn from_y_bytes(y: &[u8; 32]) -> Result<Self, KeyError> {
         Self::from_canonical(y)
     }
+}
+
+/// One share offered to [`combine`]: the clear fields of its slot or sheet and its secret.
+#[derive(Debug)]
+pub struct ShareToCombine<'a> {
+    /// `share_set_id`.
+    pub share_set_id: ShareSetId,
+    /// `share_set_version`.
+    pub version: ShareSetVersion,
+    /// The share's index `x`.
+    pub x: NonZeroU8,
+    /// The threshold `t` of the set.
+    pub t: NonZeroU8,
+    /// The number of shares `n` of the set.
+    pub n: NonZeroU8,
+    /// The share's `y` as a secret.
+    pub secret: &'a RootSecret,
+}
+
+/// The most shares a set has (FS-45).
+const MAX_SHARES: u8 = 16;
+
+/// Combines shares into the root secret (FS-43), which Phase 1 can do only for t = 1.
+///
+/// The checks run in the order of FS-43: every `x` is in `1..=n` and no two are equal
+/// (`ShareInvalid`; also `n` above 16, `t` above `n`, no shares), then all shares carry the same
+/// set, version, `t` and `n` (`ShareMix`), then the threshold: above 1 is `Feature` (a later
+/// item), and with t = 1 every share's `y` is the secret, so shares that differ are
+/// `ShareInvalid`. The caller checks the result against `root_commit` with
+/// [`RootSecret::check_commit`].
+///
+/// # Errors
+///
+/// As above, and [`KeyError::Memory`] if no protected memory is free for the result.
+pub fn combine(shares: &[ShareToCombine<'_>]) -> Result<RootSecret, KeyError> {
+    let Some(first) = shares.first() else {
+        return Err(FormatError::ShareInvalid.into());
+    };
+    for (position, share) in shares.iter().enumerate() {
+        if share.n.get() > MAX_SHARES
+            || share.x > share.n
+            || share.t > share.n
+            || shares[..position].iter().any(|other| other.x == share.x)
+        {
+            return Err(FormatError::ShareInvalid.into());
+        }
+    }
+    if shares.iter().any(|share| {
+        share.share_set_id != first.share_set_id
+            || share.version != first.version
+            || share.t != first.t
+            || share.n != first.n
+    }) {
+        return Err(FormatError::ShareMix.into());
+    }
+    if first.t.get() > 1 {
+        return Err(FormatError::Feature.into());
+    }
+    if shares.iter().any(|share| {
+        !bool::from(sealed::material(&share.secret.0).ct_eq(sealed::material(&first.secret.0)))
+    }) {
+        return Err(FormatError::ShareInvalid.into());
+    }
+    first.secret.duplicate()
 }
 
 /// Why a share could not be sealed.

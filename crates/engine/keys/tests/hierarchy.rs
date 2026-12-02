@@ -26,7 +26,13 @@ fn unlock(
     root_commit: &crypthix_crypto::hash::Hash32,
     credential: &Credential<'_>,
 ) -> Result<Unlocked, KeysError> {
-    crypthix_keys::unlock(backend, vault_id, root_commit, credential, &[])
+    crypthix_keys::unlock(
+        backend,
+        vault_id,
+        root_commit,
+        credential,
+        &crypthix_keys::UnlockHints::default(),
+    )
 }
 
 fn passphrase(text: &str) -> Passphrase {

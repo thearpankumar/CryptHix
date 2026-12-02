@@ -39,7 +39,7 @@ use crate::slot_file::{
     NewSlot, ParamCheck, SHARE_COUNT, SlotInfo, open_slot_with, parse_slot_with, seal_slot,
 };
 use crate::{
-    KeysError, VaultKeys, open_epoch_file, open_keyring_file, open_vault_sign_file,
+    KeysError, VaultKeys, open_keyring_file, open_vault_sign_file, read_epoch_file,
     seal_epoch_file, seal_keyring_file, seal_vault_sign_file,
 };
 
@@ -155,6 +155,16 @@ pub struct NewVault {
     pub slot_id: SlotId,
     /// The printed recovery text (FS-45), in protected memory.
     pub recovery_sheet: SecretBuf,
+}
+
+/// What the device and the verified root already know, which [`unlock`] checks the store against.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct UnlockHints<'a> {
+    /// The slots this device opened before and the parameters each asked for (FS-41).
+    pub opened_slots: &'a [(SlotId, KdfParams)],
+    /// The epochs the verified root's epoch set lists as retired (FS-47): a key file for one is
+    /// `Retired`.
+    pub retired_epochs: &'a [Epoch],
 }
 
 /// What opens a vault.
@@ -324,9 +334,10 @@ fn list_keys(backend: &dyn Backend) -> Result<KeyFiles, KeysError> {
 /// FS-43) before anything is opened under it. Every slot is tried for a passphrase, at most
 /// [`MAX_SLOT_FILES`] of them, and the error of the last one is returned if none opens, so a
 /// missing or damaged slot does not stop a good one. A slot's parameters and name are checked
-/// before its KDF runs, and a slot whose parameters are above those `opened_before` records for
+/// before its KDF runs, and a slot whose parameters are above those `hints.opened_slots` records for
 /// it is refused (`KdfRaised`) without running it, so a backend cannot make an unlock slower
-/// than the user has seen it (FS-41); the device state's record of the slots is the local
+/// than the user has seen it (FS-41), and a key file of an epoch in `hints.retired_epochs` is
+/// `Retired` (FS-47); the device state's record of the slots is the local
 /// storage item's, and a slot with no record runs at any parameters within the ceilings.
 ///
 /// The result shows what the store holds, which a hostile store can curb; check it against the
@@ -343,14 +354,14 @@ pub fn unlock(
     vault_id: &VaultId,
     root_commit: &Hash32,
     credential: &Credential<'_>,
-    opened_before: &[(SlotId, KdfParams)],
+    hints: &UnlockHints<'_>,
 ) -> Result<Unlocked, KeysError> {
     unlock_with(
         backend,
         vault_id,
         root_commit,
         credential,
-        opened_before,
+        hints,
         KdfParams::new,
     )
 }
@@ -360,7 +371,7 @@ pub(crate) fn unlock_with(
     vault_id: &VaultId,
     root_commit: &Hash32,
     credential: &Credential<'_>,
-    opened_before: &[(SlotId, KdfParams)],
+    hints: &UnlockHints<'_>,
     check: ParamCheck,
 ) -> Result<Unlocked, KeysError> {
     let files = list_keys(backend)?;
@@ -373,7 +384,8 @@ pub(crate) fn unlock_with(
             for slot_id in &files.slots {
                 let key = StoreKey::Slot(*slot_id);
                 let file = read(backend, &key)?;
-                let attempt = slot_attempt(&file, &key, vault_id, passphrase, opened_before, check);
+                let attempt =
+                    slot_attempt(&file, &key, vault_id, passphrase, hints.opened_slots, check);
                 match attempt {
                     Ok((info, share)) => {
                         opened_slot = Some((info.slot_id, info.params));
@@ -386,9 +398,7 @@ pub(crate) fn unlock_with(
             opened.ok_or(last)?
         }
     };
-    if root.root_commit(vault_id)? != *root_commit {
-        return Err(FormatError::RootCommit.into());
-    }
+    root.check_commit(vault_id, root_commit)?;
     let root_key = root.root_key(vault_id)?;
     let master = open_vault_sign_file(
         &read(backend, &StoreKey::VaultSigningKey)?,
@@ -411,16 +421,19 @@ pub(crate) fn unlock_with(
     let mut epoch_file_hashes = BTreeMap::new();
     for epoch in &files.epochs {
         let file = read(backend, &StoreKey::Epoch(*epoch))?;
-        let opened = open_epoch_file(&file, vault_id, |generation| {
-            keyrings
-                .get(&generation)
-                .ok_or(KeysError::Format(FormatError::MissingKey))?
-                .duplicate()
-                .map_err(KeysError::from)
-        })?;
-        if opened.epoch != *epoch {
-            return Err(FormatError::NameMismatch.into());
-        }
+        let opened = read_epoch_file(
+            &file,
+            *epoch,
+            vault_id,
+            hints.retired_epochs,
+            |generation| {
+                keyrings
+                    .get(&generation)
+                    .ok_or(KeysError::Format(FormatError::MissingKey))?
+                    .duplicate()
+                    .map_err(KeysError::from)
+            },
+        )?;
         epoch_file_hashes.insert(opened.epoch, hash::hash(HashLabel::File, &file));
         keys.insert(opened.epoch, opened.kek);
     }

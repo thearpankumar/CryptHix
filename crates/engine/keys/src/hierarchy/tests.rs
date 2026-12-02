@@ -42,7 +42,7 @@ fn open(
         &vault.unlocked.vault_id,
         &vault.root_commit,
         credential,
-        &[],
+        &UnlockHints::default(),
         FAST,
     )
 }
@@ -109,7 +109,7 @@ fn a_vault_opens_with_its_passphrase_and_its_sheet_and_not_otherwise() {
             &id,
             &other.root_commit,
             &Credential::Passphrase(&pass),
-            &[],
+            &UnlockHints::default(),
             FAST
         )
         .map(|_| ()),
@@ -349,7 +349,10 @@ fn a_slot_that_asks_for_more_than_the_device_saw_is_not_run() {
             &vault.unlocked.vault_id,
             &vault.root_commit,
             &credential,
-            &[(vault.slot_id, before)],
+            &UnlockHints {
+                opened_slots: &[(vault.slot_id, before)],
+                retired_epochs: &[],
+            },
             FAST,
         )
         .map(|_| ())
@@ -371,7 +374,10 @@ fn a_slot_that_asks_for_more_than_the_device_saw_is_not_run() {
         &vault.unlocked.vault_id,
         &vault.root_commit,
         &credential,
-        &[(other, KdfParams::new_for_tests(8, 1, 1))],
+        &UnlockHints {
+            opened_slots: &[(other, KdfParams::new_for_tests(8, 1, 1))],
+            retired_epochs: &[],
+        },
         FAST,
     );
     assert!(unrelated.is_ok(), "a record of another slot says nothing");
@@ -466,7 +472,7 @@ fn rotation_gives_a_vault_that_opens_with_the_new_root_and_not_the_old() {
             &old.unlocked.vault_id,
             &old.root_commit,
             &Credential::Passphrase(&new_pass),
-            &[],
+            &UnlockHints::default(),
             FAST
         )
         .map(|_| ()),
@@ -549,7 +555,7 @@ fn a_create_cut_short_at_any_step_leaves_no_vault_and_never_a_wrong_key() {
                 &any_id,
                 &none,
                 &Credential::Passphrase(&pass),
-                &[],
+                &UnlockHints::default(),
                 FAST,
             ) {
                 Ok(_) => Err("a partial store unlocked".to_owned()),
@@ -610,4 +616,38 @@ fn a_failing_store_is_the_backends_error_when_unlocking() {
 
 fn backend_clone(backend: &MemoryBackend) -> MemoryBackend {
     MemoryBackend::from_files(backend.files())
+}
+
+#[test]
+fn a_key_file_of_a_retired_epoch_is_refused_before_its_wrap_opens() {
+    let backend = MemoryBackend::new();
+    let (vault, _) = made(&backend);
+    let epoch = Epoch::try_new(1).expect("epoch");
+    let credential = Credential::Recovery(&sheet(&vault));
+    let hints = |retired: &'static [Epoch]| UnlockHints {
+        opened_slots: &[],
+        retired_epochs: retired,
+    };
+    let unlock_with_retired = |retired| {
+        unlock_with(
+            &backend,
+            &vault.unlocked.vault_id,
+            &vault.root_commit,
+            &credential,
+            &hints(retired),
+            FAST,
+        )
+        .map(|_| ())
+    };
+    assert_eq!(unlock_with_retired(&[]), Ok(()));
+    let other = Epoch::try_new(2).expect("epoch");
+    assert_eq!(
+        unlock_with_retired(Box::leak(Box::new([other]))),
+        Ok(()),
+        "another epoch's state"
+    );
+    assert_eq!(
+        unlock_with_retired(Box::leak(Box::new([epoch]))),
+        format(FormatError::Retired)
+    );
 }
