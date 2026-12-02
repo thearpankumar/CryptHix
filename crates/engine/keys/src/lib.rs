@@ -8,13 +8,19 @@ mod epoch_file;
 mod error;
 mod frame;
 mod keyring_file;
+mod provider;
 mod slot_file;
 mod vault_sign_file;
+mod wraps;
 
 pub use epoch_file::{EpochFile, open_epoch_file, seal_epoch_file};
 pub use error::KeysError;
 pub use keyring_file::{open_keyring_file, seal_keyring_file};
+pub use provider::{
+    DEK_CACHE_ENTRIES, DekWrap, PACK_KEY_CACHE_ENTRIES, VaultKeyProvider, VaultKeys, WrapSource,
+};
 pub use slot_file::{
     NewSlot, SHARE_COUNT, SLOT_KIND_PASSPHRASE, SlotInfo, open_slot, parse_slot, seal_slot,
 };
 pub use vault_sign_file::{open_vault_sign_file, seal_vault_sign_file};
+pub use wraps::{unwrap_dek, unwrap_pack_key, wrap_dek, wrap_pack_key};

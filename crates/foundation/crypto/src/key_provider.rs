@@ -1,12 +1,21 @@
 //! [`KeyProvider`]: how engine crates reach epoch KEKs, DEKs and pack keys (backlog rule 5).
 
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DekId, Epoch, PackId};
+use crypthix_types::id::{DekId, Epoch, ObjectId, PackId};
 
 use crate::key::{KdfKey, KeyError};
 
 /// The error of a lookup that missed: [`FormatError::MissingKey`] (FS-30).
 pub const MISSING_KEY: KeyError = KeyError::Format(FormatError::MissingKey);
+
+/// An object's DEK with the salt of the keys derived from it (FS-38).
+#[derive(Debug)]
+pub struct ProvidedDek {
+    /// The DEK, in protected memory.
+    pub key: KdfKey,
+    /// `dek_salt`.
+    pub salt: [u8; 32],
+}
 
 /// The keys the engine crates use, found by ID.
 ///
@@ -25,13 +34,14 @@ pub trait KeyProvider {
     /// copy cannot be made.
     fn epoch_kek(&self, epoch: Epoch) -> Result<KdfKey, KeyError>;
 
-    /// The DEK `dek_id`.
+    /// The DEK `dek_id` of object `object_id`, with its salt.
     ///
     /// # Errors
     ///
-    /// [`MISSING_KEY`] if no DEK has that ID; `Decrypt` if its wrap does not open; or another
+    /// [`MISSING_KEY`] if no DEK is listed for that object and ID, or it is wrapped under an
+    /// epoch the provider holds no KEK of; `Decrypt` if its wrap does not open; or another
     /// [`KeyError`].
-    fn dek(&self, dek_id: &DekId) -> Result<KdfKey, KeyError>;
+    fn dek(&self, object_id: &ObjectId, dek_id: &DekId) -> Result<ProvidedDek, KeyError>;
 
     /// The key of pack `pack_id`.
     ///
