@@ -279,6 +279,15 @@ fn every_kind_of_change_reads_and_writes_what_it_covers_and_the_depth() {
     }
 }
 
+/// The default bound of the cache is what the memory of a folder change was measured with: a
+/// decoded node takes about seven times its CBOR, so 2 MiB of CBOR held about 15 MiB in the
+/// rename of 500,000 entries and 512 KiB took 19 MiB off its peak with no cost in time (R-27,
+/// FS-87). A larger bound is a change of those figures.
+#[test]
+fn the_default_bound_of_the_cache_of_old_nodes_is_the_one_the_memory_was_measured_with() {
+    assert_eq!(super::old_levels::CACHE_BYTES, 512 << 10);
+}
+
 /// The cache of old nodes is bounded in bytes of node CBOR, not in nodes: a bound of two nodes'
 /// bytes holds no more, a node over the bound is read and not kept, and what fits is not read
 /// again.

@@ -18,7 +18,7 @@ use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 /// no cost in time. A node larger than the bound is read and not kept. This cache holds decoded
 /// nodes of one edit; the cache of verified nodes (`NodeCache`) serves reads and the lookups of
 /// a commit, and does not replace it.
-const CACHE_BYTES: usize = 512 << 10;
+pub(super) const CACHE_BYTES: usize = 512 << 10;
 
 /// A node's record and the node itself.
 type Parent<E, R> = (Rec<R>, Rc<Node<E, R>>);
