@@ -210,13 +210,8 @@ mod tests {
         assert!(opened.kek.ct_eq(&made.kek));
         // Random: it is not a copy of an earlier epoch's KEK (FS-33).
         for old in [1, 2] {
-            let held = f
-                .unlocked
-                .keys
-                .epochs()
-                .find(|e| *e == epoch(old))
-                .is_some();
-            assert!(held);
+            let earlier = f.unlocked.keys.epoch_kek(epoch(old)).expect("held");
+            assert!(!earlier.ct_eq(&made.kek), "epoch {old}");
         }
     }
 
