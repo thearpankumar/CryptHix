@@ -359,6 +359,12 @@ impl TestVault {
 
     /// The current root of a backend: the newest root file, verified and opened.
     pub(crate) fn current(&self, backend: &dyn Backend) -> Option<OpenedRoot> {
+        let file = Self::current_file(backend)?;
+        Some(self.open_root(&file, &LastAccepted::Nothing))
+    }
+
+    /// The bytes of the newest root file of a backend.
+    pub(crate) fn current_file(backend: &dyn Backend) -> Option<Vec<u8>> {
         let mut newest = None;
         backend
             .list(
@@ -379,7 +385,7 @@ impl TestVault {
                 ReadMode::Uncached,
             )
             .expect("reads");
-        Some(self.open_root(&file, &LastAccepted::Nothing))
+        Some(file)
     }
 
     /// The whole content of a file, read through the public API and checked at the end.

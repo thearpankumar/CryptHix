@@ -143,3 +143,47 @@ fn taking_the_lock_removes_temporary_files_a_crash_left() {
             .is_none()
     );
 }
+
+/// A commit that starts while a rotation (or any writer) holds the lock waits for it for a
+/// bounded time and then is refused with `Held`, which the caller can retry (FS-89, E7).
+#[test]
+fn a_writer_waits_a_bounded_time_for_the_lock_and_is_then_refused_with_held() {
+    use std::time::{Duration, Instant};
+    let dir = scratch("wait");
+    let vault = VaultDir::create(&dir.join("v")).expect("creates");
+    // Held for 300 ms: the wait succeeds once it is let go, well inside the bound.
+    let first = vault.lock_writer().expect("locks");
+    let early = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let started = Instant::now();
+            let got = vault.lock_writer_for(Duration::from_secs(2));
+            (got.map(|_| ()), started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        drop(first);
+        handle.join().expect("joins")
+    });
+    assert_eq!(early.0.map_err(|e| e.to_string()), Ok(()));
+    assert!(
+        early.1 >= Duration::from_millis(250),
+        "it waited: {:?}",
+        early.1
+    );
+    assert!(early.1 < Duration::from_secs(2), "{:?}", early.1);
+    // Held for longer than the bound: refused with `Held` after about the bound, not before and
+    // not long after.
+    let held = vault.lock_writer().expect("locks");
+    let started = Instant::now();
+    let refused = vault.lock_writer_for(Duration::from_millis(400));
+    let waited = started.elapsed();
+    assert!(matches!(refused, Err(LockError::Held)));
+    assert!(waited >= Duration::from_millis(400), "{waited:?}");
+    assert!(waited < Duration::from_millis(1_500), "{waited:?}");
+    // No wait at all is the plain try.
+    assert!(matches!(
+        vault.lock_writer_for(Duration::ZERO),
+        Err(LockError::Held)
+    ));
+    drop(held);
+    assert!(vault.lock_writer_for(Duration::ZERO).is_ok());
+}

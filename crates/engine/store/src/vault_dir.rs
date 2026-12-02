@@ -232,6 +232,31 @@ impl VaultDir {
         })
     }
 
+    /// [`lock_writer`](Self::lock_writer) that waits for a holder, at most `wait`: a commit that
+    /// starts while a rotation runs (one writer per vault, FS-89) waits for the lock for a bounded
+    /// time and is then refused with [`LockError::Held`], which the caller can retry. It polls
+    /// every 20 ms, so it never waits much longer than `wait`; a zero `wait` is one try.
+    ///
+    /// # Errors
+    ///
+    /// [`LockError::Held`] if another writer still has it after `wait`, [`LockError::Io`] for
+    /// any other failure, at once.
+    pub fn lock_writer_for(&self, wait: std::time::Duration) -> Result<WriterLock, LockError> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.lock_writer() {
+                Err(LockError::Held) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(LockError::Held);
+                    }
+                    std::thread::sleep(left.min(std::time::Duration::from_millis(20)));
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Removes what a writer that died left in `device/tmp`. Only the lock holder calls it.
     fn clean_temp_files(&self) -> io::Result<()> {
         for entry in fs::read_dir(self.root.join("device/tmp"))? {
