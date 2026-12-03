@@ -44,13 +44,49 @@ pub struct PackRecord {
 
 impl PackRecord {
     /// The bytes of the record as a writer writes it (deterministic CBOR, FS-08, without unknown
-    /// keys): what the limit on a pack table's size counts (FS-87).
+    /// keys): what the limit on a pack table's size counts (FS-87). Worked out from the widths
+    /// ([`computed_len`](Self::computed_len)), not by writing the record, which took a microsecond
+    /// for each record of a table that a reader scans; a test checks it against the bytes written.
     ///
     /// # Errors
     ///
-    /// As [`write`](Self::write).
+    /// None today; the signature is that of the length of a written item.
     pub fn encoded_len(&self) -> Result<usize, FormatError> {
-        self.encoded().map(|bytes| bytes.len())
+        Ok(self.computed_len())
+    }
+
+    /// The bytes of [`encoded`](Self::encoded), worked out from the widths of the numbers and the
+    /// counts alone: the map head, the ten keys (one byte each) and the ten values.
+    #[must_use]
+    pub fn computed_len(&self) -> usize {
+        // The bytes of a head and its argument: one byte up to 23, then one more for each width.
+        const fn head(argument: u64) -> usize {
+            match argument {
+                0..=23 => 1,
+                24..=255 => 2,
+                256..=65_535 => 3,
+                65_536..=4_294_967_295 => 5,
+                _ => 9,
+            }
+        }
+        // A byte string: its head and its bytes.
+        const fn bytes(len: usize) -> usize {
+            head(len as u64) + len
+        }
+        let ids = head(self.shard_ids.len() as u64) + self.shard_ids.len() * bytes(32);
+        // The map head (ten entries), the ten keys of one byte each, and the values in key order.
+        head(10)
+            + 10
+            + bytes(16)
+            + head(self.pack_seq)
+            + head(u64::from(self.size_class))
+            + head(u64::from(self.k))
+            + head(u64::from(self.m))
+            + ids
+            + bytes(32)
+            + head(u64::from(self.wrap_epoch.get()))
+            + bytes(self.wrap.len())
+            + head(u64::from(self.pack_kind.code()))
     }
 
     /// The bytes of the record as a writer writes it, which equal for two records exactly when
@@ -412,5 +448,58 @@ mod tests {
             encoder.finish(&Limits::FORMAT_0),
             Ok(map(&record_entries()))
         );
+    }
+
+    /// The length that is worked out from the widths equals the length of the bytes written, for
+    /// every width of every number the record holds and for the counts of shard IDs at the edges
+    /// of the array head.
+    #[test]
+    fn the_computed_length_is_the_length_of_the_bytes_written_at_every_width() {
+        let numbers: [u64; 11] = [
+            0,
+            1,
+            23,
+            24,
+            255,
+            256,
+            65_535,
+            65_536,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            u64::MAX,
+        ];
+        let ids = |count: usize| -> Vec<crypthix_types::id::ShardId> {
+            (0..count)
+                .map(|i| {
+                    crypthix_types::id::ShardId::try_from_bytes(
+                        [u8::try_from(i % 250).expect("small") + 1; 32],
+                    )
+                    .expect("non-zero")
+                })
+                .collect()
+        };
+        for seq in numbers {
+            for count in [0, 1, 23, 24, 255, 256] {
+                for small in [0_u8, 1, 23, 24, 255] {
+                    let epoch = u32::try_from(seq.min(u64::from(u32::MAX)))
+                        .expect("fits")
+                        .max(1);
+                    let record = PackRecord {
+                        pack_seq: seq,
+                        k: small,
+                        m: small,
+                        size_class: small,
+                        shard_ids: ids(count),
+                        wrap_epoch: crypthix_types::id::Epoch::try_new(epoch).expect("non-zero"),
+                        ..record(3, 1)
+                    };
+                    assert_eq!(
+                        record.computed_len(),
+                        record.encoded().expect("encodes").len(),
+                        "seq {seq}, {count} IDs, small {small}"
+                    );
+                }
+            }
+        }
     }
 }
