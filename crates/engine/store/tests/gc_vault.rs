@@ -19,7 +19,7 @@ use crypthix_core::root::{
 use crypthix_core::table::CandidateEntry;
 use crypthix_core::write::{Base, Change, CommitOutcome, WriterLimits};
 use crypthix_store::{
-    Candidate, GcError, GcPolicy, RootSource, VaultDir, WriterLock, plan_mark, sweep,
+    Candidate, GcError, GcPolicy, Retention, RootSource, VaultDir, WriterLock, plan_mark, sweep,
 };
 use crypthix_types::backend::{Backend, ByteRange, ReadMode};
 use crypthix_types::format_error::FormatError;
@@ -117,13 +117,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_vault(TestVault::new())
+    }
+
+    fn with_vault(vault: TestVault) -> Self {
         let dir = VaultDir::create(&scratch("gc-vault").join("v")).expect("creates");
         let lock = dir.lock_writer().expect("locks");
-        Self {
-            vault: TestVault::new(),
-            dir,
-            lock,
-        }
+        Self { vault, dir, lock }
     }
 
     fn backend(&self) -> impl Backend {
@@ -337,6 +337,79 @@ fn a_marker_that_lists_live_shards_deletes_none_of_them() {
     assert!(!out.deleted.is_empty(), "superseded shards still go");
     reads_whole(&fx, &r3, "a", &a);
     reads_whole(&fx, &r3, "d/b", &b);
+}
+
+#[test]
+fn a_marker_that_lists_every_pack_deletes_no_pack_of_a_retained_roots_stale_leaves() {
+    // Root 1 holds many files and root 2 removes all but one, so the location entries and key
+    // entries of the removed files stay in leaves that no lookup of the one file reaches (only
+    // a full read of the location tree and the key table does). A marker lists every shard;
+    // roots 2 and 3 are retained and root 1 is not. Whatever root 2 reads, through any leaf,
+    // must survive the sweep.
+    let fx = Fixture::with_vault(
+        TestVault::new().with_limits(
+            WriterLimits::DEFAULT
+                .with_meta_pack_class(18)
+                .with_data_pack_class(18),
+        ),
+    );
+    let files = 24_000u64;
+    let r1 = fx.commit(
+        None,
+        (0..files)
+            .map(|n| put_owned(&format!("f{n:05}"), ObjectClass::Ordinary, noise(200, n)))
+            .collect(),
+    );
+    let kept = noise(200, 0);
+    let r2 = fx.commit(
+        Some(&r1),
+        (1..files)
+            .map(|n| Change::Remove(path(&format!("f{n:05}"))))
+            .collect(),
+    );
+    let backend = fx.backend();
+    let every: Vec<Candidate> = stored(&backend)
+        .into_iter()
+        .map(|shard_id| Candidate {
+            shard_id,
+            marked_at_seq: 3,
+            marked_at_time: ISSUED,
+        })
+        .collect();
+    let r3 = fx.mark(&r2, &every);
+    let source = fx.source(&backend);
+    // Ten days on, the two newest roots are retained and root 1 is not.
+    let policy = GcPolicy {
+        retention: Retention {
+            min_count: 2,
+            ..Retention::DEFAULT
+        },
+        ..GcPolicy::DEFAULT
+    };
+    let out = sweep(
+        &backend,
+        &source,
+        &fx.dir,
+        &fx.lock,
+        policy,
+        ISSUED + 10 * DAY,
+        r3.root_seq(),
+    )
+    .expect("sweeps");
+    assert!(
+        !out.deleted.is_empty(),
+        "what only root 1 needed is garbage and goes"
+    );
+    let after = stored(&backend);
+    let walked = source.referenced(r2.root_seq()).expect("walks root 2");
+    for shard in &walked {
+        assert!(
+            after.contains(shard),
+            "a pack that root 2 references was deleted"
+        );
+    }
+    reads_whole(&fx, &r2, "f00000", &kept);
+    reads_whole(&fx, &r3, "f00000", &kept);
 }
 
 #[test]
