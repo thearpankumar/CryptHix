@@ -16,6 +16,8 @@ pub enum SeedTarget {
     Config,
     /// The text form of an ID or counter.
     IdText,
+    /// The arguments of the `crypthix` program, split at NUL bytes.
+    CliArgs,
     /// A CX-AEAD sealed field.
     Sealed,
     /// An Ed25519 public key, signature and message.
@@ -91,6 +93,7 @@ impl SeedTarget {
             SeedTarget::Cbor => &["cbor_document", "cbor_differential"],
             SeedTarget::StoreKey => &["store_key"],
             SeedTarget::IdText => &["id_text"],
+            SeedTarget::CliArgs => &["cli_args"],
             SeedTarget::Config => &["config_toml"],
             SeedTarget::Sealed => &["cx_open", "data_blob_open"],
             SeedTarget::Signed => &["verifying_key"],
@@ -146,6 +149,26 @@ const CONFIGS: [(&str, &str); 5] = [
 
 /// ID and counter texts at the edges of FS-92: zero, leading zeros, the largest counters,
 /// full-length hex, wrong case and wrong length.
+/// Command lines, written with a NUL between the arguments: every command, each flag, the end of
+/// the options, and the mistakes the parser must refuse.
+const CLI_ARGS: [(&str, &str); 12] = [
+    ("init", "init\x00--generate-passphrase"),
+    ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
+    ("put-dashes", "put\x00--\x00src\x00--odd"),
+    ("get", "get\x00--force\x00p\x00out"),
+    (
+        "verify",
+        "--vault\x00000102030405060708090a0b0c0d0e0f\x00verify",
+    ),
+    ("rotate", "--retrust\x00--recovery\x00rotate\x00--root"),
+    ("status", "status"),
+    ("help", "--help"),
+    ("empty", ""),
+    ("unknown-option", "status\x00--x"),
+    ("missing-value", "--store"),
+    ("wrong-count", "put\x00a"),
+];
+
 const ID_TEXTS: [(&str, &str); 9] = [
     ("zero", "0"),
     ("one", "1"),
@@ -415,6 +438,13 @@ fn fixed_seeds() -> Vec<Seed> {
             bytes: text.as_bytes().to_vec(),
         });
     }
+    for (name, text) in CLI_ARGS {
+        out.push(Seed {
+            target: SeedTarget::CliArgs,
+            name: format!("cli-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
     out
 }
 
@@ -591,6 +621,18 @@ fn key_file_seeds() -> Vec<Seed> {
                         name,
                         bytes,
                     });
+                } else if set.set == "TV-16" && *group == "VaultIdText" {
+                    if let Some(Input::Text(text)) = test
+                        .inputs
+                        .iter()
+                        .find_map(|(key, input)| (*key == "text").then_some(input))
+                    {
+                        out.push(Seed {
+                            target: SeedTarget::IdText,
+                            name,
+                            bytes: text.as_bytes().to_vec(),
+                        });
+                    }
                 } else if set.set == "TV-16" && *group == "RecoveryText" {
                     let mut bytes = bytes_input(test, "vaultId").unwrap_or_default().to_vec();
                     if let Some(Input::Text(text)) = test

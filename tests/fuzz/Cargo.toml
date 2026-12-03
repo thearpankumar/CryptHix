@@ -68,6 +68,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cli_args"
+path = "fuzz_targets/cli_args.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "cx_open"
 path = "fuzz_targets/cx_open.rs"
 test = false

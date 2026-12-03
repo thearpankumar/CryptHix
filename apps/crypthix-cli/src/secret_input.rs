@@ -2,6 +2,8 @@
 
 use std::io::Read;
 
+use crypthix_crypto::wipe::wipe;
+
 /// The longest passphrase read: a line is read into a buffer of this capacity that never grows.
 pub const MAX_BYTES: usize = 1024;
 
@@ -17,6 +19,8 @@ pub enum InputError {
     TooLong,
     /// Not UTF-8.
     NotText,
+    /// The user typed Ctrl-C at the prompt.
+    Interrupted,
     /// The read failed.
     Io,
 }
@@ -31,6 +35,21 @@ pub enum InputError {
 ///
 /// [`InputError`].
 pub fn read_line(input: &mut dyn Read) -> Result<String, InputError> {
+    read_line_with(input, false)
+}
+
+/// As [`read_line`], for a terminal in raw mode, where the program does the line editing: Enter
+/// ends the line, Backspace and Ctrl-U edit it, Ctrl-D on an empty line is the end of input and
+/// Ctrl-C is [`InputError::Interrupted`], so the caller can put the terminal back.
+///
+/// # Errors
+///
+/// [`InputError`].
+pub fn read_line_editing(input: &mut dyn Read) -> Result<String, InputError> {
+    read_line_with(input, true)
+}
+
+fn read_line_with(input: &mut dyn Read, editing: bool) -> Result<String, InputError> {
     let mut bytes: Vec<u8> = Vec::with_capacity(MAX_BYTES + 1);
     let mut one = [0_u8; 1];
     let result = loop {
@@ -42,7 +61,14 @@ pub fn read_line(input: &mut dyn Read) -> Result<String, InputError> {
                     Ok(())
                 };
             }
-            Ok(_) if one[0] == b'\n' => break Ok(()),
+            Ok(_) if one[0] == b'\n' || (editing && one[0] == b'\r') => break Ok(()),
+            Ok(_) if editing && one[0] == 0x03 => break Err(InputError::Interrupted),
+            Ok(_) if editing && one[0] == 0x04 && bytes.is_empty() => break Err(InputError::Eof),
+            Ok(_) if editing && (one[0] == 0x7f || one[0] == 0x08) => {
+                // One character back: drop continuation bytes, then the lead byte.
+                while bytes.pop().is_some_and(|b| b & 0xC0 == 0x80) {}
+            }
+            Ok(_) if editing && one[0] == 0x15 => wipe_and_clear(&mut bytes),
             Ok(_) => {
                 if bytes.len() == MAX_BYTES + 1 {
                     break Err(InputError::TooLong);
@@ -53,8 +79,7 @@ pub fn read_line(input: &mut dyn Read) -> Result<String, InputError> {
             Err(_) => break Err(InputError::Io),
         }
     };
-    one[0] = 0;
-    std::hint::black_box(&one);
+    wipe(&mut one);
     let finished = result.and_then(|()| {
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
@@ -78,24 +103,82 @@ pub fn read_line(input: &mut dyn Read) -> Result<String, InputError> {
     }
 }
 
-fn wipe(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        // SAFETY-free wipe: a volatile-style barrier is `black_box`, enough for a best effort here.
-        *byte = 0;
-    }
-    std::hint::black_box(&bytes);
+fn wipe_and_clear(bytes: &mut Vec<u8>) {
+    wipe(bytes);
+    bytes.clear();
+}
+
+/// Passphrases and phrases that every guessing list starts with. Each one found in a passphrase
+/// is worth [`COMMON_BITS`] and its letters count for nothing more.
+const COMMON: &[&str] = &[
+    "correct horse battery staple",
+    "password",
+    "passw0rd",
+    "letmein",
+    "welcome",
+    "iloveyou",
+    "trustno1",
+    "changeme",
+    "sunshine",
+    "princess",
+    "football",
+    "baseball",
+    "superman",
+    "hunter2",
+    "dragon",
+    "monkey",
+    "master",
+    "shadow",
+    "secret",
+    "admin",
+    "login",
+    "crypthix",
+];
+
+/// What a word of [`COMMON`] adds to the guess: about the rank of a short list.
+const COMMON_BITS: f64 = 10.0;
+
+/// Keyboard rows: a run along one is as easy to guess as the alphabet.
+const ROWS: &[&str] = &["qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890"];
+
+/// Whether the characters `a` then `b` continue a run: the next or the previous code point, or
+/// the next or previous key of a keyboard row.
+fn continues(a: char, b: char) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    let step = u32::from(b).abs_diff(u32::from(a)) == 1;
+    let row = ROWS.iter().any(|row| {
+        row.find(a)
+            .zip(row.find(b))
+            .is_some_and(|(x, y)| x.abs_diff(y) == 1)
+    });
+    step || row
 }
 
 /// A rough guess of the bits of guessing work a typed passphrase takes.
+///
+/// The estimate is the number of characters that are not repeats, runs or known words, times
+/// the log of the size of the character classes used (lower, upper, digit, other, wide). A
+/// run of three or more characters that each continue the last (`abcd`, `4321`, `asdf`) counts
+/// as two characters, a character seen before counts as a quarter, and each word of a short
+/// list of famous passphrases counts as [`COMMON_BITS`]. It is a floor against the careless,
+/// not a measure of strength: a phrase that is famous and not in the list passes. The generated
+/// passphrase of `init` is the one that is strong by construction.
 #[must_use]
 pub fn estimate_bits(text: &str) -> f64 {
-    let mut pool = 0.0_f64;
-    let (mut lower, mut upper, mut digit, mut other, mut wide) =
+    let lower = text.to_lowercase();
+    let mut rest = lower.clone();
+    let mut known = 0.0_f64;
+    for word in COMMON {
+        while let Some(at) = rest.find(word) {
+            rest.replace_range(at..at + word.len(), "\u{0}");
+            known += COMMON_BITS;
+        }
+    }
+    let (mut lower_c, mut upper, mut digit, mut other, mut wide) =
         (false, false, false, false, false);
-    let mut seen: Vec<char> = Vec::new();
     for c in text.chars() {
         if c.is_ascii_lowercase() {
-            lower = true;
+            lower_c = true;
         } else if c.is_ascii_uppercase() {
             upper = true;
         } else if c.is_ascii_digit() {
@@ -105,12 +188,10 @@ pub fn estimate_bits(text: &str) -> f64 {
         } else {
             wide = true;
         }
-        if !seen.contains(&c) {
-            seen.push(c);
-        }
     }
+    let mut pool = 0.0_f64;
     for (present, size) in [
-        (lower, 26.0),
+        (lower_c, 26.0),
         (upper, 26.0),
         (digit, 10.0),
         (other, 33.0),
@@ -123,29 +204,63 @@ pub fn estimate_bits(text: &str) -> f64 {
     if pool == 0.0 {
         return 0.0;
     }
-    let length = text.chars().count();
-    // Repeated characters add a quarter of their length: "aaaa..." is not strong.
-    let distinct = f64::from(u32::try_from(seen.len()).unwrap_or(u32::MAX));
-    let repeated = f64::from(u32::try_from(length - seen.len()).unwrap_or(u32::MAX));
-    let effective = distinct + repeated / 4.0;
-    effective * pool.log2()
+    let chars: Vec<char> = rest.chars().filter(|c| *c != '\u{0}').collect();
+    let (mut effective, mut seen, mut at) = (0.0_f64, Vec::<char>::new(), 0_usize);
+    while at < chars.len() {
+        let mut end = at + 1;
+        while end < chars.len() && continues(chars[end - 1], chars[end]) {
+            end += 1;
+        }
+        if end - at >= 3 {
+            // A run is a start and a step.
+            effective += 2.0;
+            seen.extend(&chars[at..end]);
+            at = end;
+            continue;
+        }
+        let c = chars[at];
+        effective += if seen.contains(&c) { 0.25 } else { 1.0 };
+        seen.push(c);
+        at += 1;
+    }
+    known + effective * pool.log2()
 }
 
 /// Prompts on standard error and reads one secret line from standard input without echo.
 ///
-/// On a terminal the echo is switched off for the read and restored afterwards, also on an
-/// error. Standard input that is not a terminal (a script, a pipe) is read as it is, one line
-/// for each call. The input is read from a duplicate of the descriptor with no buffer of ours,
-/// so nothing past the line end is taken and no copy stays in a buffer.
+/// On a terminal the echo and the terminal's own line editing and signals are switched off for
+/// the read and put back by a guard, so they come back on every way out of this function,
+/// including an error and an unwind; Ctrl-C arrives as a character and is
+/// [`InputError::Interrupted`] instead of killing the process with the echo off. A signal that
+/// cannot be caught (`SIGKILL`, and `SIGTERM` or `SIGHUP`, which this program does not handle)
+/// still leaves the echo off, and `stty sane` puts it back. Standard input that is not a
+/// terminal (a script, a pipe) is read as it is, one line for each call. The input is read from
+/// a duplicate of the descriptor with no buffer of ours, so nothing past the line end is taken
+/// and no copy stays in a buffer.
 ///
 /// # Errors
 ///
 /// [`InputError`].
 pub fn prompt(text: &str) -> Result<String, InputError> {
     use std::io::Write;
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, BorrowedFd};
 
-    use rustix::termios::{LocalModes, OptionalActions, isatty, tcgetattr, tcsetattr};
+    use rustix::termios::{
+        LocalModes, OptionalActions, SpecialCodeIndex, Termios, isatty, tcgetattr, tcsetattr,
+    };
+
+    /// Puts the terminal's settings back when it is dropped.
+    struct Restore<'fd> {
+        fd: BorrowedFd<'fd>,
+        saved: Termios,
+    }
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = tcsetattr(self.fd, OptionalActions::Flush, &self.saved);
+            let _ = std::io::stderr().write_all(b"\n");
+        }
+    }
 
     let stdin = rustix::stdio::stdin();
     let mut file = std::fs::File::from(rustix::io::dup(stdin).map_err(|_| InputError::Io)?);
@@ -157,12 +272,15 @@ pub fn prompt(text: &str) -> Result<String, InputError> {
     }
     let saved = tcgetattr(file.as_fd()).map_err(|_| InputError::Io)?;
     let mut silent = saved.clone();
-    silent.local_modes.remove(LocalModes::ECHO);
-    tcsetattr(file.as_fd(), OptionalActions::Flush, &silent).map_err(|_| InputError::Io)?;
-    let result = read_line(&mut file);
-    let _ = tcsetattr(file.as_fd(), OptionalActions::Flush, &saved);
-    let _ = std::io::stderr().write_all(b"\n");
-    result
+    silent
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG);
+    silent.special_codes[SpecialCodeIndex::VMIN] = 1;
+    silent.special_codes[SpecialCodeIndex::VTIME] = 0;
+    let fd = file.as_fd();
+    let _restore = Restore { fd, saved };
+    tcsetattr(fd, OptionalActions::Flush, &silent).map_err(|_| InputError::Io)?;
+    read_line_editing(&mut &file)
 }
 
 #[cfg(test)]
@@ -207,19 +325,66 @@ mod tests {
             "password1234",
             "aaaaaaaaaaaaaaaaaaaa",
             "12345678901234",
+            // Famous, sequential and keyboard-run passphrases that a plain count of characters
+            // and classes would rate at 60 to 120 bits.
+            "correct horse battery staple",
+            "Password1234567890",
+            "abcdefghijklm",
+            "abcdefghijklmnopqrstuvwxyz",
+            "qwertyuiopasdf",
+            "qwertyuiopasdfghjkl",
+            "zyxwvutsrqponmlkji",
+            "1qaz2wsx3edc",
         ] {
-            assert!(estimate_bits(weak) < MIN_BITS, "{weak}");
+            assert!(
+                estimate_bits(weak) < MIN_BITS,
+                "{weak}: {}",
+                estimate_bits(weak)
+            );
         }
     }
 
     #[test]
     fn long_passphrases_pass() {
         for strong in [
-            "correct horse battery staple",
-            "Tr0ub4dor&3-xylophone-quartz",
+            "violet kettle sparrow mosaic lantern",
+            "plum-vacuum-orbit-tangle-92",
             "kq7Vn2xLp9Zs4Wd8Bm",
+            "tdq4-mrn7-xk2j-p9wc-h3vs",
         ] {
-            assert!(estimate_bits(strong) >= MIN_BITS, "{strong}");
+            assert!(
+                estimate_bits(strong) >= MIN_BITS,
+                "{strong}: {}",
+                estimate_bits(strong)
+            );
         }
+    }
+
+    #[test]
+    fn a_run_adds_a_start_and_a_step_and_a_known_word_adds_a_fixed_amount() {
+        let pool = 26.0_f64.log2();
+        assert!((estimate_bits("abcdefgh") - 2.0 * pool).abs() < 1e-9);
+        assert!((estimate_bits("hgfedcba") - 2.0 * pool).abs() < 1e-9);
+        assert!((estimate_bits("password") - COMMON_BITS).abs() < 1e-9);
+        // Two characters are not a run.
+        assert!((estimate_bits("ab") - 2.0 * pool).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_terminal_reader_edits_the_line_and_stops_on_ctrl_c() {
+        let mut input: &[u8] = b"abc\x7fd\x08\x08xy\r";
+        assert_eq!(read_line_editing(&mut input).as_deref(), Ok("axy"));
+        let mut input: &[u8] = b"wrong\x15right\n";
+        assert_eq!(read_line_editing(&mut input).as_deref(), Ok("right"));
+        let mut input: &[u8] = b"abc\x03def\n";
+        assert_eq!(read_line_editing(&mut input), Err(InputError::Interrupted));
+        let mut input: &[u8] = b"\x04";
+        assert_eq!(read_line_editing(&mut input), Err(InputError::Eof));
+        // Backspace removes a whole character, not one byte of it.
+        let mut input: &[u8] = "caf\u{e9}\x7f\n".as_bytes();
+        assert_eq!(read_line_editing(&mut input).as_deref(), Ok("caf"));
+        // A cooked read keeps these bytes as they are.
+        let mut input: &[u8] = b"a\x03b\n";
+        assert_eq!(read_line(&mut input).map(|s| s.len()), Ok(3));
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! `ActiveEpoch::from_verified` of `crypthix-core` trusts its caller. This is the one place in
 //! the CLI that calls it, and only with an epoch number, key file hash and KEK that
-//! `crypthix_keys::unlock` produced by opening that very file (F-072).
+//! `crypthix_keys::unlock` produced by opening that very file.
 
 use crypthix_core::root::ActiveEpoch;
 use crypthix_crypto::hash::Hash32;

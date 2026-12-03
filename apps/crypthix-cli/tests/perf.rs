@@ -131,6 +131,20 @@ fn put_and_get_of_large_files() {
         mib(put4) - mib(base),
         put4_time
     );
+    // Target 2: a put of 1 GiB stays within 64 MiB above the process: met, and kept so.
+    assert!(
+        mib(put1) - mib(base) <= 64.0,
+        "a 1 GiB put holds {:.1} MiB above the process",
+        mib(put1) - mib(base)
+    );
+    // Target 2, "no growth from 1 to 4 GiB": NOT MET and cannot be in format 0. The signed
+    // manifest holds the whole chunk list in one blob (FS-67), at least 79 bytes a chunk, so what
+    // a put holds grows with the file (the caps of format spec 2.2); about 2.6 MiB a GiB is
+    // measured, from the copies of that list in the chunk entries, the Merkle leaves, the
+    // encoding and the sealed read-back. The bound below only stops it from growing further.
+    let growth = mib(put4) - mib(put1);
+    eprintln!("target 2: growth from 1 to 4 GiB {growth:.1} MiB (target 0: NOT MET, known)");
+    assert!(growth <= 12.0, "growth from 1 to 4 GiB is {growth:.1} MiB");
     let out = dir.join("one.out");
     let (code, get_time, _, err) = sampled(
         &store,
@@ -156,11 +170,58 @@ fn put_and_get_of_large_files() {
     to.sync_all().expect("syncs");
     let copy_time = started.elapsed();
     let get_net = get_time.saturating_sub(unlock_time);
+    let ratio = copy_time.as_secs_f64() / get_net.as_secs_f64();
     eprintln!(
-        "target 3: get of 1 GiB {get_time:?} ({get_net:?} without a status-sized unlock), plain copy with fsync {copy_time:?}, speed ratio {:.2}",
-        copy_time.as_secs_f64() / get_net.as_secs_f64()
+        "target 3: get of 1 GiB {get_time:?} ({get_net:?} without a status-sized unlock), plain copy with fsync {copy_time:?}, speed ratio {ratio:.2} (target 0.5: NOT MET, known)"
     );
+    // The profile of this read is in the backlog text: a serial read of about 1.1 to 1.7 s for
+    // the pack and its hash, 1.6 s of AEAD, 0.4 s of hashes and a write of about 1 s. The bound
+    // only stops it from getting slower.
+    assert!(ratio >= 0.2, "get is at {ratio:.2} of a plain copy");
     assert_eq!(std::fs::metadata(&out).expect("stats").len(), 1 << 30);
+}
+
+/// Builds the vault of 100,000 files: 25 commits of 4,000 files, each through the real flow.
+fn fill(
+    backend: &crypthix_store::LocalBackend<crypthix_store::RealFs>,
+    fs: &crypthix_store::RealFs,
+    vault_id: &crypthix_types::id::VaultId,
+    sheet: &str,
+    lock: &crypthix_store::WriterLock,
+) {
+    let batch = 4000_u32;
+    let built = Instant::now();
+    for round in 0..25_u32 {
+        let opened = open_vault(
+            backend,
+            fs,
+            vault_id,
+            &Credential::Recovery(sheet),
+            &Trust::Strict,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let changes: Vec<Change<'static>> = (0..batch)
+            .map(|i| {
+                let n = round * batch + i;
+                Change::PutFile {
+                    path: IndexPath::try_new(format!("d{:03}/f{n:06}", n % 500).as_bytes())
+                        .expect("path"),
+                    class: ObjectClass::Ordinary,
+                    source: Box::new(std::io::Cursor::new(format!("file {n}").into_bytes())),
+                }
+            })
+            .collect();
+        flow::commit(
+            &opened,
+            lock,
+            backend,
+            fs,
+            changes,
+            1_700_000_000 + u64::from(round),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("round {round}: {:?}", built.elapsed());
+    }
 }
 
 #[test]
@@ -170,7 +231,8 @@ fn status_and_verify_in_a_vault_of_100000_files() {
     let folder = store.join("v");
     let dir = VaultDir::create(&folder).expect("creates");
     let backend = dir.backend();
-    let secret = Passphrase::new_normalized("correct horse battery staple".to_owned()).expect("p");
+    let secret =
+        Passphrase::new_normalized("violet kettle sparrow mosaic lantern".to_owned()).expect("p");
     let started = Instant::now();
     let kdf = KdfParams::new(262_144, 3, 1).expect("floor");
     let made = init_into(
@@ -189,6 +251,11 @@ fn status_and_verify_in_a_vault_of_100000_files() {
         "target 1: init_into with floor parameters {init_time:?}, one derivation {derive:?}, so without Argon2id about {:?}",
         init_time.saturating_sub(derive)
     );
+    assert!(
+        init_time.saturating_sub(derive) <= Duration::from_secs(1),
+        "target 1: init without Argon2id takes {:?}",
+        init_time.saturating_sub(derive)
+    );
     let sheet = String::from_utf8(made.sheet.as_slice().to_vec()).expect("words");
     let lock = dir.lock_writer().expect("locks");
     let vault_name = common::hex16(made.vault_id.as_bytes());
@@ -198,39 +265,7 @@ fn status_and_verify_in_a_vault_of_100000_files() {
     let lock = real.lock_writer().expect("locks");
     let backend = real.backend();
     let fs = crypthix_store::RealFs::new(store.join(&vault_name));
-    let batch = 4000_u32;
-    let built = Instant::now();
-    for round in 0..25_u32 {
-        let opened = open_vault(
-            &backend,
-            &fs,
-            &made.vault_id,
-            &Credential::Recovery(&sheet),
-            &Trust::Strict,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        let changes: Vec<Change<'static>> = (0..batch)
-            .map(|i| {
-                let n = round * batch + i;
-                Change::PutFile {
-                    path: IndexPath::try_new(format!("d{:03}/f{n:06}", n % 500).as_bytes())
-                        .expect("path"),
-                    class: ObjectClass::Ordinary,
-                    source: Box::new(std::io::Cursor::new(format!("file {n}").into_bytes())),
-                }
-            })
-            .collect();
-        flow::commit(
-            &opened,
-            &lock,
-            &backend,
-            &fs,
-            changes,
-            1_700_000_000 + u64::from(round),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        eprintln!("round {round}: {:?}", built.elapsed());
-    }
+    fill(&backend, &fs, &made.vault_id, &sheet, &lock);
     drop(lock);
     let recovery = format!("{sheet}\n");
     let (code, _, base, err) = sampled(
@@ -254,6 +289,11 @@ fn status_and_verify_in_a_vault_of_100000_files() {
         "target 4: status on 100,000 files {times:?} (median {:?})",
         times[2]
     );
+    assert!(
+        times[2] <= Duration::from_millis(200),
+        "target 4: status {:?}",
+        times[2]
+    );
     let (code, vtime, vpeak, err) = sampled(
         &store,
         &["--recovery", "--vault", &vault_name, "verify"],
@@ -265,5 +305,10 @@ fn status_and_verify_in_a_vault_of_100000_files() {
         mib(vpeak),
         mib(base),
         mib(vpeak) - mib(base)
+    );
+    assert!(
+        mib(vpeak) <= 128.0,
+        "target 4: verify peaks at {:.1} MiB",
+        mib(vpeak)
     );
 }

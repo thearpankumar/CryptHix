@@ -4,11 +4,11 @@
 
 pub mod args;
 pub mod commands;
-pub mod crockford;
 pub mod epoch;
 pub mod error;
 pub mod flow;
 pub mod hardening;
 pub mod init;
+pub mod raw_out;
 pub mod secret_input;
 pub mod session;

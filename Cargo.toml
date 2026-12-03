@@ -19,6 +19,8 @@ crypthix-types = { path = "crates/foundation/types" }
 crypthix-crypto = { path = "crates/foundation/crypto" }
 crypthix-testkit = { path = "crates/foundation/testkit" }
 crypthix-core = { path = "crates/engine/core" }
+crypthix-keys = { path = "crates/engine/keys" }
+crypthix-store = { path = "crates/engine/store" }
 
 # External crates.
 cargo_metadata = "0.23"

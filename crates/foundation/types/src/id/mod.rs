@@ -5,6 +5,7 @@
 //! time inside `crypthix-crypto` (FS-15).
 
 mod counter;
+pub mod crockford;
 mod fixed_id;
 pub(crate) mod hex;
 mod parse_id_error;

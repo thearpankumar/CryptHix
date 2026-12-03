@@ -15,11 +15,13 @@ use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_core::write::Change;
 use crypthix_crypto::argon2id::KdfParams;
-use crypthix_crypto::key::Passphrase;
-use crypthix_keys::Credential;
-use crypthix_store::{LocalBackend, StateRead, VaultDir, WriterLock, read_state};
-use crypthix_testkit::for_each_case;
-use crypthix_types::id::VaultId;
+use crypthix_crypto::key::{KdfKey, Passphrase};
+use crypthix_keys::{Credential, open_keyring_file, seal_epoch_file};
+use crypthix_store::{Fs, LocalBackend, StateRead, VaultDir, WriterLock, read_state};
+use crypthix_testkit::{Fault, FaultBackend, MemoryBackend, OpKind, for_each_case};
+use crypthix_types::backend::{Backend, ByteRange, PutMode, PutOutcome, ReadMode};
+use crypthix_types::id::{Epoch, KeyringGen, RootSeq, VaultId};
+use crypthix_types::store_key::{StoreKey, StorePrefix};
 use sim_fs::{IMAGES, Image, SimFs};
 
 const NOW: u64 = 1_700_000_000;
@@ -44,7 +46,8 @@ fn scratch(name: &str) -> PathBuf {
 
 fn made() -> Made {
     let backend = LocalBackend::new(SimFs::with_layout());
-    let secret = Passphrase::new_normalized("correct horse battery staple".to_owned()).expect("p");
+    let secret =
+        Passphrase::new_normalized("violet kettle sparrow mosaic lantern".to_owned()).expect("p");
     let init = init_into(
         &backend,
         backend.fs(),
@@ -258,4 +261,247 @@ fn a_lost_or_damaged_state_is_state_lost_until_the_user_retrusts() {
     assert_eq!(stored_state_seq(&back, &m.backend), 1);
     open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
     drop(o);
+}
+
+#[test]
+fn a_crash_at_every_step_of_a_rotation_leaves_a_root_the_state_is_never_ahead_of() {
+    let m = made();
+    let base = m.backend.fs().image(Image::Lost);
+    let run = |fs: SimFs, crash: Option<u64>| {
+        let backend = LocalBackend::new(fs);
+        let o =
+            open(&backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
+        let before = backend.fs().ops();
+        if let Some(c) = crash {
+            backend.fs().crash_after(c);
+        }
+        let result = flow::rotate(&o, &m.lock, &backend, backend.fs(), NOW + 1);
+        (backend, result.is_ok(), before)
+    };
+    let (dry, ok, before) = run(base.image(Image::Lost), None);
+    assert!(ok);
+    let total = dry.fs().ops() - before;
+    assert!(total > 10, "{total} steps");
+    for_each_case(total + 3, |crash| {
+        let (backend, done, _) = run(base.image(Image::Lost), Some(crash));
+        for image in IMAGES {
+            let restarted = LocalBackend::new(backend.fs().image(image));
+            let o = open(&restarted, &m.vault_id, &m.sheet, &Trust::Strict)
+                .map_err(|e| format!("crash {crash}/{total} {image:?}: does not open: {e}"))?;
+            let (root, state) = (o.root.root_seq().get(), stored_state_seq(&o, &restarted));
+            let epoch = o.ctx.epoch.epoch().get();
+            if state > root
+                || root > state + 1
+                || !(1..=2).contains(&root)
+                || (done && root != 2)
+                || u64::from(epoch) != root
+            {
+                return Err(format!(
+                    "crash {crash}/{total} {image:?}: root {root}, state {state}, epoch \
+                     {epoch}, done {done}"
+                ));
+            }
+            // The next rotation works on what is left (a stray epoch file is used again, not
+            // a second candidate) and moves the state to its own root.
+            let (next, _) = flow::rotate(&o, &m.lock, &restarted, restarted.fs(), NOW + 2)
+                .map_err(|e| format!("crash {crash}/{total} {image:?}: next rotation: {e}"))?;
+            if next.state.last_root_seq != next.root.root_seq()
+                || next.epoch.epoch().get() != epoch + 1
+            {
+                return Err("state or epoch does not follow the root".to_owned());
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .unwrap_or_else(|message| panic!("{message}"));
+}
+
+#[test]
+fn the_sixty_fourth_epoch_is_the_last_and_the_next_rotation_says_why() {
+    let m = made();
+    let mut last = None;
+    // A vault starts with one epoch; the CLI retires none, so a list of 64 is the end.
+    for round in 1_u64..=63 {
+        let o = open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict)
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        let (landed, _) = flow::rotate(&o, &m.lock, &m.backend, m.backend.fs(), NOW + round)
+            .unwrap_or_else(|e| panic!("rotation {round}: {e}"));
+        last = Some(landed.root.epochs().len());
+    }
+    assert_eq!(last, Some(64));
+    let o =
+        open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
+    let before = m.backend.fs().names();
+    let error = flow::rotate(&o, &m.lock, &m.backend, m.backend.fs(), NOW + 100)
+        .err()
+        .expect("refused");
+    assert!(error.to_string().contains("cannot rotate again"), "{error}");
+    assert!(error.to_string().contains("daemon"), "{error}");
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(
+        m.backend.fs().names(),
+        before,
+        "a refused rotation makes no key file and stores nothing"
+    );
+}
+
+#[test]
+fn a_healthy_state_is_never_reset_by_retrust() {
+    let m = made();
+    // The state init wrote holds the slot parameters; `--retrust` on a readable state changes
+    // nothing and says so, where a rewrite from the root would drop them (M-10, FS-81).
+    let before =
+        open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
+    let StateRead::Known(old) =
+        read_state(m.backend.fs(), &before.ctx.state_key, true).expect("state")
+    else {
+        panic!("no state")
+    };
+    assert_eq!(old.slot_params.len(), 1, "init records the slot");
+    let again = open(&m.backend, &m.vault_id, &m.sheet, &Trust::Retrust(&m.lock))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!again.retrusted, "nothing was lost, nothing is re-trusted");
+    let StateRead::Known(new) =
+        read_state(m.backend.fs(), &again.ctx.state_key, true).expect("state")
+    else {
+        panic!("no state")
+    };
+    assert_eq!(new, old);
+    // A lost state is re-trusted and says so.
+    Fs::remove(m.backend.fs(), std::path::Path::new("device/state.chx")).expect("removes");
+    let back = open(&m.backend, &m.vault_id, &m.sheet, &Trust::Retrust(&m.lock))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(back.retrusted);
+}
+
+fn crafted_epoch_file(o: &Opened, backend: &LocalBackend<SimFs>, epoch: u32) -> Vec<u8> {
+    let vault_id = o.ctx.vault_id;
+    let root_key = o.ctx.unlocked.root.root_key(&vault_id).expect("root key");
+    let generation = KeyringGen::try_new(1).expect("gen");
+    let keyring = backend
+        .get(
+            &StoreKey::Keyring(generation),
+            ByteRange::prefix(1 << 16),
+            ReadMode::Uncached,
+        )
+        .expect("keyring file");
+    let (_, keyring_key) = open_keyring_file(&keyring, &root_key, &vault_id).expect("opens");
+    seal_epoch_file(
+        &keyring_key,
+        &vault_id,
+        Epoch::try_new(epoch).expect("epoch"),
+        generation,
+        NOW + 77,
+        &KdfKey::random().expect("kek"),
+    )
+    .expect("seals")
+}
+
+#[test]
+fn an_epoch_key_file_that_is_not_the_one_the_root_names_is_refused() {
+    let m = made();
+    let o =
+        open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
+    flow::rotate(&o, &m.lock, &m.backend, m.backend.fs(), NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let two =
+        open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(two.root.epochs().len(), 2);
+    // The older live epoch's file is replaced by another valid file for the same epoch, with
+    // another KEK: it opens, and only the root's own list of file hashes shows it is not the
+    // file the root commits to (FS-78).
+    let other = crafted_epoch_file(&two, &m.backend, 1);
+    let name = "store/keys/epoch-1.chx";
+    let original = m.backend.fs().content(name).expect("the file");
+    Fs::remove(m.backend.fs(), std::path::Path::new(name)).expect("removes");
+    m.backend.fs().plant(name, &other);
+    let error = open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict)
+        .err()
+        .expect("refused");
+    assert!(error.to_string().contains("epoch file"), "{error}");
+    assert!(error.to_string().contains("Binding"), "{error}");
+    assert_eq!(error.exit_code(), 3);
+    // Put back, it opens again; hiding the newest epoch's file is refused too.
+    Fs::remove(m.backend.fs(), std::path::Path::new(name)).expect("removes");
+    m.backend.fs().plant(name, &original);
+    open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
+    let newest = "store/keys/epoch-2.chx";
+    let kept = m.backend.fs().content(newest).expect("the file");
+    Fs::remove(m.backend.fs(), std::path::Path::new(newest)).expect("removes");
+    assert!(open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).is_err());
+    m.backend.fs().plant(newest, &kept);
+    open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn opening_a_vault_lists_no_roots_however_many_there_are() {
+    let m = made();
+    for round in 0..5_u64 {
+        let o = open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict)
+            .unwrap_or_else(|e| panic!("{e}"));
+        flow::commit(
+            &o,
+            &m.lock,
+            &m.backend,
+            m.backend.fs(),
+            [put(&format!("f{round}"), vec![1; 100])],
+            NOW + round,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let counted = FaultBackend::new(
+        LocalBackend::new(m.backend.fs().image(Image::Lost)),
+        Fault::None,
+    );
+    let o = open_vault_counted(&counted, &m);
+    assert_eq!(o.root.root_seq().get(), 6);
+    let listed_roots = counted
+        .log()
+        .iter()
+        .filter(|op| op.kind == OpKind::List(StorePrefix::Roots))
+        .count();
+    assert_eq!(listed_roots, 0, "the newest root is found by probing");
+    let probes = counted
+        .log()
+        .iter()
+        .filter(|op| matches!(op.key, Some(StoreKey::Root(_))) && op.kind == OpKind::Get)
+        .count();
+    assert_eq!(
+        probes, 3,
+        "root 6 is read to find it, root 7 is absent, root 6 again to open"
+    );
+}
+
+fn open_vault_counted(backend: &dyn Backend, m: &Made) -> Opened {
+    crypthix_cli::session::open_vault(
+        backend,
+        m.backend.fs(),
+        &m.vault_id,
+        &Credential::Recovery(&m.sheet),
+        &Trust::Strict,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn a_flood_of_names_in_one_folder_is_refused_before_anything_is_read() {
+    use crypthix_cli::session::for_each_key;
+
+    let backend = MemoryBackend::new();
+    for n in 1..=5_u64 {
+        let stored = backend
+            .put(
+                &StoreKey::Root(RootSeq::try_new(n).expect("seq")),
+                b"x",
+                PutMode::IfAbsent,
+            )
+            .expect("puts");
+        assert_eq!(stored, PutOutcome::Created);
+    }
+    let mut seen = 0;
+    for_each_key(&backend, StorePrefix::Roots, 5, &mut |_| seen += 1).expect("at the limit");
+    assert_eq!(seen, 5);
+    let error = for_each_key(&backend, StorePrefix::Roots, 4, &mut |_| {})
+        .expect_err("one above the limit");
+    assert!(error.to_string().contains("Limit"), "{error}");
 }

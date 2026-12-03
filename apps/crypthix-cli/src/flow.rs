@@ -7,9 +7,11 @@
 //! and folder fsync. A crash between the root and the state leaves the state one root behind,
 //! which the next open accepts as the direct successor.
 
-use crypthix_core::root::{LastAccepted, OpenedRoot, RootInputs};
+use crypthix_core::root::{LastAccepted, MAX_EPOCHS, OpenedRoot, RootInputs, RotationPolicy};
+use crypthix_core::table::EpochKeys;
 use crypthix_core::write::{
-    Base, Change, CommitOutcome, CommitParams, RootExtras, RotateParams, Writer, WriterLimits,
+    Base, Change, CommitOutcome, CommitParams, RootExtras, RotateParams, RotateStats, Writer,
+    WriterLimits,
 };
 use crypthix_keys::new_epoch;
 use crypthix_store::{DeviceState, Fs, WriterLock, write_state};
@@ -18,7 +20,7 @@ use crypthix_types::registry::Features;
 
 use crate::epoch::CheckedEpoch;
 use crate::error::CliError;
-use crate::session::{Opened, state_after, verify_with};
+use crate::session::{Opened, epoch_keyring, state_after, verify_with};
 
 /// What a landed commit left.
 pub struct Landed {
@@ -130,8 +132,17 @@ pub fn rotate(
     backend: &dyn Backend,
     fs: &dyn Fs,
     now: u64,
-) -> Result<(Landed, crypthix_core::write::RotateStats), CliError> {
+) -> Result<(Landed, RotateStats), CliError> {
     let ctx = &opened.ctx;
+    // The CLI retires no epoch (it cannot walk the retained roots, which only the daemon does),
+    // so every epoch of the list stays live and a list of MAX_EPOCHS refuses one more. Say so
+    // before a key file is made for nothing.
+    if opened.root.epochs().len() >= MAX_EPOCHS {
+        return Err(CliError::Failed(format!(
+            "the vault lists {MAX_EPOCHS} epochs and the command line retires none, so it cannot \
+             rotate again; retiring an epoch needs the daemon's walk of the retained roots"
+        )));
+    }
     let made = new_epoch(
         backend,
         &ctx.unlocked,
@@ -141,17 +152,9 @@ pub fn rotate(
     )
     .map_err(|error| CliError::failed("new epoch", &error))?;
     let next = CheckedEpoch::from_new(made.epoch, made.file_hash, made.kek);
-    let mut ring = crypthix_core::table::EpochKeyring::new(ctx.vault_id);
-    for entry in opened.root.epochs() {
-        if let Ok(kek) = ctx.unlocked.keys.epoch_kek(entry.epoch) {
-            let keys = crypthix_core::table::EpochKeys::derive(&kek, ctx.vault_id, entry.epoch)
-                .map_err(|error| CliError::failed("epoch keys", &error))?;
-            ring.insert(keys)
-                .map_err(|error| CliError::failed("epoch keyring", &error))?;
-        }
-    }
+    let mut ring = epoch_keyring(&ctx.unlocked, &opened.root)?;
     ring.insert(
-        crypthix_core::table::EpochKeys::derive(next.kek(), ctx.vault_id, next.epoch())
+        EpochKeys::derive(next.kek(), ctx.vault_id, next.epoch())
             .map_err(|error| CliError::failed("epoch keys", &error))?,
     )
     .map_err(|error| CliError::failed("epoch keyring", &error))?;
@@ -183,7 +186,7 @@ pub fn rotate(
         commit: &commit,
         replaced_at: &[(ctx.epoch.epoch(), made.created_at)],
         needed: &needed,
-        policy: crypthix_core::root::RotationPolicy::default(),
+        policy: RotationPolicy::default(),
     };
     let (outcome, stats) = Writer::new(backend, &ring, &ctx.gear, WriterLimits::DEFAULT)
         .rotate_with_stats(&opened.root, &params)

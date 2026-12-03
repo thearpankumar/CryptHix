@@ -78,15 +78,22 @@ fn usage(text: &str) -> CliError {
     CliError::Usage(format!("{text}\n{USAGE}"))
 }
 
-/// Reads the arguments after the program name.
+/// The store folder from the environment variable `CRYPTHIX_STORE`, else [`DEFAULT_STORE`].
+#[must_use]
+pub fn store_from_environment() -> PathBuf {
+    std::env::var_os("CRYPTHIX_STORE").map_or_else(|| PathBuf::from(DEFAULT_STORE), PathBuf::from)
+}
+
+/// Reads the arguments after the program name. `default_store` is the folder used when no
+/// `--store` is given. Options of the program come before the command; after the command, a
+/// lone `--` ends the options, so an operand may begin with `--`.
 ///
 /// # Errors
 ///
 /// [`CliError::Usage`] for anything unknown or missing.
-pub fn parse(args: &[String]) -> Result<(Global, Command), CliError> {
+pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command), CliError> {
     let mut global = Global {
-        store: std::env::var_os("CRYPTHIX_STORE")
-            .map_or_else(|| PathBuf::from(DEFAULT_STORE), PathBuf::from),
+        store: default_store,
         vault: None,
         retrust: false,
         recovery: false,
@@ -117,9 +124,17 @@ pub fn parse(args: &[String]) -> Result<(Global, Command), CliError> {
             other => break other.to_owned(),
         }
     };
-    let rest: Vec<&String> = iter.collect();
-    let (flags, positional): (Vec<&&String>, Vec<&&String>) =
-        rest.iter().partition(|a| a.starts_with("--"));
+    let (mut flags, mut positional): (Vec<&String>, Vec<&String>) = (Vec::new(), Vec::new());
+    let mut options_ended = false;
+    for arg in iter {
+        if !options_ended && arg == "--" {
+            options_ended = true;
+        } else if !options_ended && arg.starts_with("--") {
+            flags.push(arg);
+        } else {
+            positional.push(arg);
+        }
+    }
     let has = |name: &str| flags.iter().any(|f| f.as_str() == name);
     for flag in &flags {
         let known: &[&str] = match command.as_str() {
@@ -139,11 +154,11 @@ pub fn parse(args: &[String]) -> Result<(Global, Command), CliError> {
         },
         ("put", [source, path]) => Command::Put {
             source: PathBuf::from(source.as_str()),
-            path: (**path).clone(),
+            path: (*path).clone(),
             secret: has("--secret"),
         },
         ("get", [path, out]) => Command::Get {
-            path: (**path).clone(),
+            path: (*path).clone(),
             out: PathBuf::from(out.as_str()),
             force: has("--force"),
         },
@@ -168,10 +183,13 @@ mod tests {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn parsed(list: &[&str]) -> Result<(Global, Command), CliError> {
+        parse(&args(list), PathBuf::from("/default"))
+    }
+
     #[test]
     fn commands_parse_with_their_flags() {
-        let (g, c) =
-            parse(&args(&["--store", "/x", "put", "--secret", "a", "b/c"])).expect("parses");
+        let (g, c) = parsed(&["--store", "/x", "put", "--secret", "a", "b/c"]).expect("parses");
         assert_eq!(g.store, PathBuf::from("/x"));
         assert_eq!(
             c,
@@ -182,16 +200,75 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(&args(&["rotate", "--root"])).expect("p").1,
+            parsed(&["rotate", "--root"]).expect("p").1,
             Command::Rotate { root: true }
         );
         assert_eq!(
-            parse(&args(&["init", "--generate-passphrase"]))
-                .expect("p")
-                .1,
+            parsed(&["init", "--generate-passphrase"]).expect("p").1,
             Command::Init { generate: true }
         );
-        assert_eq!(parse(&args(&[])).expect("p").1, Command::Help);
+        assert_eq!(parsed(&[]).expect("p").1, Command::Help);
+    }
+
+    #[test]
+    fn the_global_options_are_read_before_the_command() {
+        let (g, c) = parsed(&[
+            "--vault",
+            "0123456789abcdef0123456789abcdef",
+            "--retrust",
+            "--recovery",
+            "status",
+        ])
+        .expect("parses");
+        assert_eq!(g.store, PathBuf::from("/default"), "the default store");
+        assert_eq!(g.vault.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        assert!(g.retrust && g.recovery);
+        assert_eq!(c, Command::Status);
+        let (g, _) = parsed(&["status"]).expect("parses");
+        assert!(g.vault.is_none() && !g.retrust && !g.recovery);
+        assert_eq!(
+            parsed(&["--vault"]).expect_err("needs an ID").exit_code(),
+            2
+        );
+        // After the command, a global option is an unknown option of that command.
+        assert_eq!(
+            parsed(&["status", "--retrust"])
+                .expect_err("refused")
+                .exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_double_dash_ends_the_options_so_an_operand_may_begin_with_two_dashes() {
+        assert_eq!(
+            parsed(&["put", "--", "src", "--odd"]).expect("parses").1,
+            Command::Put {
+                source: "src".into(),
+                path: "--odd".into(),
+                secret: false
+            }
+        );
+        assert_eq!(
+            parsed(&["get", "--force", "--", "--x", "--y"])
+                .expect("parses")
+                .1,
+            Command::Get {
+                path: "--x".into(),
+                out: "--y".into(),
+                force: true
+            }
+        );
+        // Without it the operand is an unknown option; a second `--` is an operand.
+        assert!(parsed(&["put", "src", "--odd"]).is_err());
+        assert_eq!(
+            parsed(&["put", "--", "--", "b"]).expect("parses").1,
+            Command::Put {
+                source: "--".into(),
+                path: "b".into(),
+                secret: false
+            }
+        );
     }
 
     #[test]
@@ -203,7 +280,7 @@ mod tests {
             &["--store"],
             &["get", "--secret", "a", "b"],
         ] {
-            let error = parse(&args(bad)).expect_err("refused");
+            let error = parsed(bad).expect_err("refused");
             assert_eq!(error.exit_code(), 2, "{bad:?}");
         }
     }

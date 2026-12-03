@@ -15,15 +15,18 @@ use crypthix_core::root::{
 };
 use crypthix_core::table::{EpochKeyring, EpochKeys};
 use crypthix_core::trust::{ConfigFile, select_certificates};
+use crypthix_crypto::argon2id::KdfParams;
 use crypthix_crypto::key::MacKey;
 use crypthix_crypto::sign::SigningKey;
-use crypthix_keys::{Credential, Unlocked, config_seal_key, open_device_key_file, unlock};
+use crypthix_keys::{
+    Credential, KeysError, UnlockHints, Unlocked, config_seal_key, open_device_key_file, unlock,
+};
 use crypthix_store::{
     DeviceState, Fs, SlotParams, StateError, StateRead, WriterLock, is_enrolled, read_state,
-    retrust_state, state_key,
+    retrust_state, state_key, unauthenticated_slot_params,
 };
-use crypthix_types::backend::{Backend, ByteRange, ListEntry, ReadMode};
-use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, Epoch, RootSeq, VaultId};
+use crypthix_types::backend::{Backend, BackendError, ByteRange, ListEntry, ReadMode};
+use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, Epoch, RootSeq, SlotId, VaultId};
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 
 use crate::epoch::CheckedEpoch;
@@ -58,30 +61,17 @@ pub struct Ctx {
     pub state_key: MacKey,
 }
 
-impl Ctx {
-    /// The inputs a root is verified and sealed with, for the epoch `active`.
-    #[must_use]
-    pub fn inputs<'a>(
-        &'a self,
-        active: &'a crypthix_core::root::ActiveEpoch<'a>,
-    ) -> RootInputs<'a> {
-        RootInputs {
-            config: self.config.verified(),
-            device_set: &self.set,
-            certificates: &self.certificates,
-            active_epoch: active,
-        }
-    }
-}
-
 /// A vault opened to a verified root.
 pub struct Opened {
     /// The context.
     pub ctx: Ctx,
     /// The root, opened.
     pub root: OpenedRoot,
-    /// What the device had stored before this open (`None` after a re-trust).
+    /// What the device has stored: as read, or, after a re-trust of a lost state, the state
+    /// written from the root.
     pub state: Option<DeviceState>,
+    /// Whether this open re-trusted the newest root because the stored state was lost (FS-81).
+    pub retrusted: bool,
     /// The Argon2id parameters the passphrase slot asked for, if a passphrase opened it.
     pub opened_slot: Option<SlotParams>,
 }
@@ -133,44 +123,92 @@ fn read_file(backend: &dyn Backend, key: &StoreKey) -> Result<Vec<u8>, CliError>
         .map_err(|error| CliError::failed("store read", &error))
 }
 
-/// The canonical keys under `prefix`.
+/// The most names the CLI takes from one listing: a store that shows more is refused (`Limit`)
+/// before anything is read for them, so a planted flood costs a count and nothing else.
+pub const MAX_LISTED: usize = 1 << 20;
+
+/// Calls `visit` with each canonical key under `prefix` and holds none of them.
 ///
 /// # Errors
 ///
-/// A failed listing, or a name that looks like ours but is not canonical (`NameMismatch`).
-pub fn list_keys(backend: &dyn Backend, prefix: StorePrefix) -> Result<Vec<StoreKey>, CliError> {
-    let mut keys = Vec::new();
-    let mut odd = 0_usize;
+/// A failed listing, more than `limit` names (`Limit`), or a name that looks like ours but is not
+/// canonical (`NameMismatch`).
+pub fn for_each_key(
+    backend: &dyn Backend,
+    prefix: StorePrefix,
+    limit: usize,
+    visit: &mut dyn FnMut(StoreKey),
+) -> Result<(), CliError> {
+    let (mut seen, mut odd) = (0_usize, 0_usize);
     backend
         .list(prefix, &mut |entry| {
+            seen += 1;
+            if seen > limit {
+                return ControlFlow::Break(());
+            }
             match entry {
-                ListEntry::File { key, .. } => keys.push(key),
+                ListEntry::File { key, .. } => visit(key),
                 _ => odd += 1,
             }
             ControlFlow::Continue(())
         })
         .map_err(|error| CliError::failed("store listing", &error))?;
+    if seen > limit {
+        return Err(CliError::Failed(format!(
+            "Limit: the store lists more than {limit} names in one folder"
+        )));
+    }
     if odd > 0 {
         return Err(CliError::Damage(format!(
             "NameMismatch: {odd} non-canonical names in the store"
         )));
     }
-    Ok(keys)
+    Ok(())
 }
 
 /// The sequence number of the newest root file the store shows, if any.
 ///
+/// With the sequence `last` of the root this device accepted last, nothing is listed: the next
+/// names are tried one after the other, which is one read in a vault that no other device wrote
+/// to, however many roots it holds. A store that no longer has root `last` is a rolled-back one
+/// (`Rollback`). With no `last` (a re-trust or a new device) the names are listed and only the
+/// largest is held.
+///
 /// # Errors
 ///
-/// The listing failed.
-pub fn newest_root_seq(backend: &dyn Backend) -> Result<Option<RootSeq>, CliError> {
-    Ok(list_keys(backend, StorePrefix::Roots)?
-        .into_iter()
-        .filter_map(|key| match key {
-            StoreKey::Root(seq) => Some(seq),
-            _ => None,
-        })
-        .max())
+/// The listing or a read failed, or the store has lost the root `last`.
+pub fn newest_root_seq(
+    backend: &dyn Backend,
+    last: Option<RootSeq>,
+) -> Result<Option<RootSeq>, CliError> {
+    let Some(last) = last else {
+        let mut newest: Option<RootSeq> = None;
+        for_each_key(backend, StorePrefix::Roots, usize::MAX, &mut |key| {
+            if let StoreKey::Root(seq) = key {
+                newest = newest.max(Some(seq));
+            }
+        })?;
+        return Ok(newest);
+    };
+    let mut newest: Option<RootSeq> = None;
+    let mut at = Some(last);
+    while let Some(seq) = at {
+        match backend.get(
+            &StoreKey::Root(seq),
+            ByteRange::prefix(1),
+            ReadMode::Uncached,
+        ) {
+            Ok(_) => newest = Some(seq),
+            Err(BackendError::NotFound) => break,
+            Err(error) => return Err(CliError::failed("store read", &error)),
+        }
+        at = seq.checked_next();
+    }
+    newest.map(Some).ok_or_else(|| {
+        CliError::Damage(
+            "Rollback: the root this device accepted last is not in the store".to_owned(),
+        )
+    })
 }
 
 fn newest_config(
@@ -178,13 +216,13 @@ fn newest_config(
     vault_id: &VaultId,
     last: Option<ConfigSeq>,
 ) -> Result<ConfigFile, CliError> {
-    let seq = list_keys(backend, StorePrefix::Configs)?
-        .into_iter()
-        .filter_map(|key| match key {
-            StoreKey::Config(seq) => Some(seq),
-            _ => None,
-        })
-        .max()
+    let mut newest: Option<ConfigSeq> = None;
+    for_each_key(backend, StorePrefix::Configs, MAX_LISTED, &mut |key| {
+        if let StoreKey::Config(seq) = key {
+            newest = newest.max(Some(seq));
+        }
+    })?;
+    let seq = newest
         .ok_or_else(|| CliError::Failed("MissingKey: the store holds no config".to_owned()))?;
     let file = read_file(backend, &StoreKey::Config(seq))?;
     let config = ConfigFile::open(&file, vault_id, last)
@@ -195,39 +233,51 @@ fn newest_config(
     Ok(config)
 }
 
+/// The newest device set and the certificates of the devices it names. Only those certificate
+/// files are read: a file of another device in the folder is never opened, so a planted flood of
+/// certificate-shaped files costs a listing and no reads (the folder is counted against
+/// [`MAX_LISTED`]).
 fn trust_files(
     backend: &dyn Backend,
     config: &ConfigFile,
     vault_id: &VaultId,
 ) -> Result<(VerifiedDeviceSet, Vec<VerifiedCertificate>), CliError> {
-    let keys = list_keys(backend, StorePrefix::Devices)?;
-    let seq = keys
-        .iter()
-        .filter_map(|key| match key {
-            StoreKey::DeviceSet(seq) => Some(*seq),
-            _ => None,
-        })
-        .max()
+    let mut newest: Option<DeviceSetSeq> = None;
+    for_each_key(backend, StorePrefix::Devices, MAX_LISTED, &mut |key| {
+        if let StoreKey::DeviceSet(seq) = key {
+            newest = newest.max(Some(seq));
+        }
+    })?;
+    let seq = newest
         .ok_or_else(|| CliError::Failed("MissingKey: the store holds no device set".to_owned()))?;
     let set_file = read_file(backend, &StoreKey::DeviceSet(seq))?;
     let set = VerifiedDeviceSet::open(&set_file, config.master_pk(), vault_id)
         .map_err(|error| CliError::damage("device set", &error))?;
-    check_set_name(&set, seq)?;
+    set.check_name(seq)
+        .map_err(|error| CliError::damage("device set name", &error))?;
     let mut files: Vec<Vec<u8>> = Vec::new();
-    for key in &keys {
-        if matches!(key, StoreKey::DeviceCertificate(_)) {
-            files.push(read_file(backend, key)?);
-        }
+    for entry in &set.facts().devices {
+        let key = StoreKey::DeviceCertificate(entry.device_id);
+        let file = backend
+            .get(
+                &key,
+                ByteRange::prefix(key.max_file_len()),
+                ReadMode::Uncached,
+            )
+            .map_err(|error| match error {
+                BackendError::NotFound => CliError::Damage(
+                    "CertChain: the device set names a device whose certificate is not in the \
+                     store"
+                        .to_owned(),
+                ),
+                other => CliError::failed("store read", &other),
+            })?;
+        files.push(file);
     }
     let slices: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
     let certificates = select_certificates(&slices, config.master_pk(), vault_id, &set)
         .map_err(|error| CliError::damage("device certificates", &error))?;
     Ok((set, certificates))
-}
-
-fn check_set_name(set: &VerifiedDeviceSet, seq: DeviceSetSeq) -> Result<(), CliError> {
-    set.check_name(seq)
-        .map_err(|error| CliError::damage("device set name", &error))
 }
 
 fn accepted_of(state: &DeviceState) -> AcceptedRoot {
@@ -301,14 +351,35 @@ pub fn open_vault(
     trust: &Trust<'_>,
 ) -> Result<Opened, CliError> {
     let config = newest_config(backend, vault_id, None)?;
-    let unlocked = unlock(
-        backend,
-        vault_id,
-        config.root_commit(),
-        credential,
-        &crypthix_keys::UnlockHints::default(),
-    )
-    .map_err(|error| CliError::failed("unlock", &error))?;
+    // M-10, FS-41: a slot that asks for more work than this device recorded is refused before its
+    // KDF runs. The record is under the state's MAC, which needs the root key, so the numbers are
+    // read here without the MAC and used only to refuse; the opened slot is compared with the
+    // verified record again below.
+    let recorded: Vec<(SlotId, KdfParams)> = unauthenticated_slot_params(fs)
+        .into_iter()
+        .filter_map(|known| {
+            let p = u8::try_from(known.p).ok()?;
+            Some((
+                known.slot_id,
+                KdfParams::new(known.m_cost, known.t_cost, p).ok()?,
+            ))
+        })
+        .collect();
+    let hints = UnlockHints {
+        opened_slots: &recorded,
+        ..UnlockHints::default()
+    };
+    let unlocked =
+        unlock(backend, vault_id, config.root_commit(), credential, &hints).map_err(|error| {
+            match error {
+                KeysError::KdfRaised(_) => CliError::Damage(
+                    "KdfRaised: the passphrase slot asks for more Argon2id work than this device \
+                 recorded; it was not run"
+                        .to_owned(),
+                ),
+                other => CliError::failed("unlock", &other),
+            }
+        })?;
     let root_key = unlocked
         .root
         .root_key(vault_id)
@@ -326,19 +397,17 @@ pub fn open_vault(
         .map_err(|error| CliError::damage("device key file", &error))?;
     let state_key = state_key(&root_key, vault_id, &device_id)
         .map_err(|error| CliError::failed("state key", &error))?;
+    let retrusting = matches!(trust, Trust::Retrust(_));
     let state = match read_state(fs, &state_key, true) {
         Ok(StateRead::Known(state)) => Some(state),
-        Ok(_) => None,
-        Err(StateError::Format(error)) if matches!(trust, Trust::Retrust(_)) => {
-            let _ = error;
-            None
-        }
-        Err(StateError::Format(error)) => {
-            return Err(CliError::Damage(format!(
-                "{error:?}: the device state is missing or unusable; the newest root cannot be \
+        Ok(_) | Err(StateError::Format(_)) if retrusting => None,
+        Ok(_) | Err(StateError::Format(_)) => {
+            return Err(CliError::Damage(
+                "StateLost: the device state is missing or unusable; the newest root cannot be \
                  compared with the last one this device accepted. Re-trust it on purpose with \
                  --retrust (asks for the passphrase)"
-            )));
+                    .to_owned(),
+            ));
         }
         Err(error) => return Err(CliError::failed("device state", &error)),
     };
@@ -374,7 +443,7 @@ pub fn open_vault(
     let last = state.as_ref().map_or(LastAccepted::Nothing, |s| {
         LastAccepted::Root(accepted_of(s))
     });
-    let seq = newest_root_seq(backend)?
+    let seq = newest_root_seq(backend, state.as_ref().map(|s| s.last_root_seq))?
         .ok_or_else(|| CliError::Failed("MissingKey: the store holds no root".to_owned()))?;
     let file = read_file(backend, &StoreKey::Root(seq))?;
     let (root, epoch) = verify_root(&file, seq, &unlocked, &config, &set, &certificates, &last)?;
@@ -391,19 +460,7 @@ pub fn open_vault(
                 .map_err(|error| CliError::damage("epoch file", &error))?;
         }
     }
-    let mut ring = EpochKeyring::new(*vault_id);
-    for entry in root.epochs() {
-        if entry.state == EpochState::Retired {
-            continue;
-        }
-        if let Ok(kek) = unlocked.keys.epoch_kek(entry.epoch) {
-            ring.insert(
-                EpochKeys::derive(&kek, *vault_id, entry.epoch)
-                    .map_err(|error| CliError::failed("epoch keys", &error))?,
-            )
-            .map_err(|error| CliError::failed("epoch keyring", &error))?;
-        }
-    }
+    let ring = epoch_keyring(&unlocked, &root)?;
     let k_cfg = config_seal_key(&root_key, vault_id)
         .map_err(|error| CliError::failed("config key", &error))?;
     let seed = config
@@ -427,9 +484,12 @@ pub fn open_vault(
         },
         root,
         state,
+        retrusted: false,
         opened_slot,
     };
-    if let Trust::Retrust(_) = trust {
+    // Only a state that was lost is replaced (FS-81). A readable state keeps everything it
+    // records (the slot parameters, the highest minimum format and the feature bits seen).
+    if retrusting && opened.state.is_none() {
         let fresh = state_after(
             &opened.root,
             &opened.ctx.config,
@@ -439,8 +499,31 @@ pub fn open_vault(
         retrust_state(fs, &opened.ctx.state_key, &fresh)
             .map_err(|error| CliError::failed("re-trust", &error))?;
         opened.state = Some(fresh);
+        opened.retrusted = true;
     }
     Ok(opened)
+}
+
+/// The keys of every epoch of `root` that is not retired and whose KEK `unlocked` holds.
+///
+/// # Errors
+///
+/// A key slot or the keyring could not be made.
+pub fn epoch_keyring(unlocked: &Unlocked, root: &OpenedRoot) -> Result<EpochKeyring, CliError> {
+    let mut ring = EpochKeyring::new(unlocked.vault_id);
+    for entry in root.epochs() {
+        if entry.state == EpochState::Retired {
+            continue;
+        }
+        if let Ok(kek) = unlocked.keys.epoch_kek(entry.epoch) {
+            ring.insert(
+                EpochKeys::derive(&kek, unlocked.vault_id, entry.epoch)
+                    .map_err(|error| CliError::failed("epoch keys", &error))?,
+            )
+            .map_err(|error| CliError::failed("epoch keyring", &error))?;
+        }
+    }
+    Ok(ring)
 }
 
 /// Verifies and opens root file `file` (sequence `seq`) against `last`, trying the epochs the

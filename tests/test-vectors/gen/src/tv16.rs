@@ -553,6 +553,144 @@ fn plaintext_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     ]
 }
 
+/// Crockford's alphabet and the 37 symbols of his check character (the last five are only ever
+/// check symbols).
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CROCKFORD_CHECK: &[u8; 37] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ*~$=U";
+
+/// The text of a `vault_id` (FS-45): the 128 bits behind two zero bits, cut into 26 groups of
+/// five bits and written with Crockford's alphabet, then the check symbol of the number modulo
+/// 37. Written from bits, and the modulus from the bytes by Horner's rule, so that it shares
+/// nothing with a decoder that works on one 128-bit number.
+fn vault_text(id: &[u8; 16]) -> String {
+    let mut bits = vec![0u8, 0u8];
+    for byte in id {
+        for shift in (0..8).rev() {
+            bits.push((byte >> shift) & 1);
+        }
+    }
+    assert_eq!(bits.len(), 130);
+    let mut text: String = bits
+        .chunks(5)
+        .map(|group| {
+            let value = group.iter().fold(0usize, |v, b| v * 2 + usize::from(*b));
+            char::from(CROCKFORD[value])
+        })
+        .collect();
+    let check = id
+        .iter()
+        .fold(0usize, |acc, b| (acc * 256 + usize::from(*b)) % 37);
+    text.push(char::from(CROCKFORD_CHECK[check]));
+    text
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn vault_text_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut stream = Stream::new(seed, "vault id text");
+    let mut one = [0u8; 16];
+    one[15] = 1;
+    let mut thirty_six = [0u8; 16];
+    thirty_six[15] = 36;
+    let random_a: [u8; 16] = stream.bytes();
+    let random_b: [u8; 16] = stream.bytes();
+    let ok = |comment, text: &str, id: &[u8; 16]| {
+        TestCase::new(
+            comment,
+            &["VaultIdText"],
+            "Ok",
+            vec![("text", Input::text(text))],
+        )
+        .with_outputs(vec![
+            ("vaultId", Input::bytes(id)),
+            ("canonical", Input::text(&vault_text(id))),
+        ])
+    };
+    let refused = |comment, text: &str| {
+        TestCase::new(
+            comment,
+            &["Checksum"],
+            "Checksum",
+            vec![("text", Input::text(text))],
+        )
+    };
+    let text_a = vault_text(&random_a);
+    let text_b = vault_text(&random_b);
+    let zero_text = vault_text(&[0u8; 16]);
+    let one_text = vault_text(&one);
+    assert_eq!(one_text, "000000000000000000000000011");
+    assert!(vault_text(&thirty_six).ends_with('U'), "the check symbol U");
+    // One symbol changed, the check symbol changed, and two different neighbours swapped.
+    let mut changed = text_a.clone().into_bytes();
+    changed[7] = if changed[7] == b'7' { b'8' } else { b'7' };
+    let mut wrong_check = text_b.clone().into_bytes();
+    wrong_check[26] = if wrong_check[26] == b'0' { b'1' } else { b'0' };
+    let mut swapped = text_a.clone().into_bytes();
+    let at = (3..20)
+        .find(|i| swapped[*i] != swapped[*i + 1])
+        .expect("two neighbours that differ");
+    swapped.swap(at, at + 1);
+    let dashed: String = text_a
+        .as_bytes()
+        .chunks(5)
+        .map(|c| std::str::from_utf8(c).expect("ascii"))
+        .collect::<Vec<_>>()
+        .join("-");
+    vec![
+        ok("the zero ID", &zero_text, &[0u8; 16]),
+        ok("the number 1", &one_text, &one),
+        ok(
+            "the number 36: the check symbol is U",
+            &vault_text(&thirty_six),
+            &thirty_six,
+        ),
+        ok(
+            "all bits set: the first symbol is 7",
+            &vault_text(&[0xff; 16]),
+            &[0xff; 16],
+        ),
+        ok("a random ID", &text_a, &random_a),
+        ok("another random ID", &text_b, &random_b),
+        ok("lower case", &text_a.to_lowercase(), &random_a),
+        ok("dashes are ignored", &dashed, &random_a),
+        ok(
+            "I and L read as 1, O as 0",
+            "OOOOOOOOOOOOOOOOOOOOOOOOOIl",
+            &one,
+        ),
+        ok(
+            "a lower case check symbol",
+            &vault_text(&thirty_six).to_lowercase(),
+            &thirty_six,
+        ),
+        refused(
+            "one symbol changed",
+            std::str::from_utf8(&changed).expect("ascii"),
+        ),
+        refused(
+            "the check symbol changed",
+            std::str::from_utf8(&wrong_check).expect("ascii"),
+        ),
+        refused(
+            "two different neighbours swapped",
+            std::str::from_utf8(&swapped).expect("ascii"),
+        ),
+        refused("26 symbols, no check symbol", &text_a[..26]),
+        refused("28 symbols", &format!("{text_a}0")),
+        refused("no text", ""),
+        refused(
+            "a first symbol of 8: the number does not fit 128 bits",
+            "800000000000000000000000000",
+        ),
+        refused("U as a data symbol", "U00000000000000000000000000"),
+        refused("an unknown symbol", "0000000000000000000000000!0"),
+        refused(
+            "a letter that is not ASCII",
+            "00000000000000000000000000\u{e9}",
+        ),
+        refused("1,000 symbols", &"0".repeat(1000)),
+    ]
+}
+
 pub(crate) fn set() -> VectorSet {
     let seed = seed();
     VectorSet {
@@ -607,12 +745,18 @@ pub(crate) fn set() -> VectorSet {
                 &["FS-42", "M-18"],
                 "A share plaintext is exactly `x ‖ slot_kind ‖ y` in 34 bytes.",
             ),
+            (
+                "VaultIdText",
+                &["FS-45", "FS-02", "M-35"],
+                "The `vault_id` on the recovery sheet is 26 Crockford Base32 symbols of its 128 bits behind two zero bits and a check symbol, the number modulo 37 (`0-9A-Z*~$=U`); case, dashes and the readings of I and L as 1 and O as 0 are ignored, and any other text is refused, so one wrong symbol is caught.",
+            ),
         ],
         groups: vec![
             ("RecoveryText", text_tests(&seed)),
             ("Combine", combine_tests(&seed)),
             ("RootCommit", commit_tests(&seed)),
             ("SharePlaintext", plaintext_tests(&seed)),
+            ("VaultIdText", vault_text_tests(&seed)),
         ],
     }
 }

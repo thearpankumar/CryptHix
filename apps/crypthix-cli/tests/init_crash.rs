@@ -16,7 +16,8 @@ use crypthix_types::id::VaultId;
 use sim_fs::{IMAGES, Image, SimFs};
 
 fn pass() -> Passphrase {
-    Passphrase::new_normalized("correct horse battery staple".to_owned()).expect("passphrase")
+    Passphrase::new_normalized("violet kettle sparrow mosaic lantern".to_owned())
+        .expect("passphrase")
 }
 
 fn params(secret: &Passphrase) -> InitParams<'_> {

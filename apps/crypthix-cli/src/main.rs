@@ -7,6 +7,7 @@ use crypthix_cli::args;
 use crypthix_cli::commands;
 use crypthix_cli::error::CliError;
 use crypthix_cli::hardening;
+use crypthix_cli::raw_out::RawStdout;
 use crypthix_crypto::secure_mem;
 
 fn start() -> Result<(), CliError> {
@@ -14,10 +15,11 @@ fn start() -> Result<(), CliError> {
     // secret-memory pool set up with its default minimum.
     hardening::harden().map_err(CliError::Failed)?;
     let words: Vec<String> = std::env::args().skip(1).collect();
-    let (global, command) = args::parse(&words)?;
+    let (global, command) = args::parse(&words, args::store_from_environment())?;
     secure_mem::init(secure_mem::Config::default())
         .map_err(|e| CliError::failed("secure memory", &e))?;
-    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+    let mut out = RawStdout::new().map_err(|e| CliError::failed("standard output", &e.kind()))?;
+    let mut err = std::io::stderr().lock();
     commands::run(&global, &command, &mut out, &mut err)
 }
 

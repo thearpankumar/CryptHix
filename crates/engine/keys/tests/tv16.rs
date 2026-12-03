@@ -10,6 +10,7 @@ use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::SealKey;
 use crypthix_crypto::recovery;
 use crypthix_crypto::root_secret::{RootSecret, ShareToCombine, combine};
+use crypthix_types::id::crockford;
 use crypthix_types::id::{ShareSetId, ShareSetVersion, VaultId};
 use serde_json::Value;
 
@@ -18,11 +19,12 @@ use common::{VectorSet, comment, expect, input, input_array, input_text, key_nam
 const FILE: &str = "crypthix/v0/tv-16-shares.json";
 
 /// The groups of TV-16 and their sizes.
-const GROUPS: [(&str, usize); 4] = [
+const GROUPS: [(&str, usize); 5] = [
     ("RecoveryText", 22),
     ("Combine", 10),
     ("RootCommit", 4),
     ("SharePlaintext", 7),
+    ("VaultIdText", 21),
 ];
 
 fn vault(test: &Value) -> VaultId {
@@ -156,4 +158,25 @@ fn share_plaintexts() {
 
 fn int_out(test: &Value, key: &str) -> u64 {
     test[key].as_u64().unwrap_or_else(|| panic!("output {key}"))
+}
+
+/// The text of a vault ID on the recovery sheet (FS-45), written by the generator from bits.
+#[test]
+fn vault_id_text() {
+    let set = VectorSet::load_exact(FILE, &GROUPS);
+    for test in set.group("VaultIdText") {
+        match crockford::decode(input_text(test, "text")) {
+            Some(id) => {
+                assert_eq!(expect(test), "Ok", "{}", comment(test));
+                assert_eq!(id.to_vec(), output(test, "vaultId"), "{}", comment(test));
+                assert_eq!(
+                    crockford::encode(&id),
+                    test["canonical"].as_str().expect("canonical text"),
+                    "{}",
+                    comment(test)
+                );
+            }
+            None => assert_eq!(expect(test), "Checksum", "{}", comment(test)),
+        }
+    }
 }

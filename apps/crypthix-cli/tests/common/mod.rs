@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-pub(crate) const PASSPHRASE: &str = "correct horse battery staple";
+pub(crate) const PASSPHRASE: &str = "violet kettle sparrow mosaic lantern";
 pub(crate) const BIN: &str = env!("CARGO_BIN_EXE_crypthix");
 
 pub(crate) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());

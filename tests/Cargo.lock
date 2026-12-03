@@ -244,6 +244,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypthix-cli"
+version = "0.0.0"
+dependencies = [
+ "crypthix-core",
+ "crypthix-crypto",
+ "crypthix-keys",
+ "crypthix-store",
+ "crypthix-types",
+ "rustix",
+]
+
+[[package]]
 name = "crypthix-core"
 version = "0.0.0"
 dependencies = [
@@ -288,6 +300,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "crypthix-bus",
+ "crypthix-cli",
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-keys",

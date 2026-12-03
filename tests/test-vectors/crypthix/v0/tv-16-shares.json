@@ -76,6 +76,14 @@
         "M-18"
       ],
       "description": "A share plaintext is exactly `x ‖ slot_kind ‖ y` in 34 bytes."
+    },
+    "VaultIdText": {
+      "cites": [
+        "FS-45",
+        "FS-02",
+        "M-35"
+      ],
+      "description": "The `vault_id` on the recovery sheet is 26 Crockford Base32 symbols of its 128 bits behind two zero bits and a check symbol, the number modulo 37 (`0-9A-Z*~$=U`); case, dashes and the readings of I and L as 1 and O as 0 are ignored, and any other text is refused, so one wrong symbol is caught."
     }
   },
   "testGroups": [
@@ -644,7 +652,263 @@
           "expect": "ZeroValue"
         }
       ]
+    },
+    {
+      "type": "VaultIdText",
+      "tests": [
+        {
+          "tcId": 44,
+          "comment": "the zero ID",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "000000000000000000000000000"
+          },
+          "expect": "Ok",
+          "vaultId": "00000000000000000000000000000000",
+          "canonical": "000000000000000000000000000"
+        },
+        {
+          "tcId": 45,
+          "comment": "the number 1",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "000000000000000000000000011"
+          },
+          "expect": "Ok",
+          "vaultId": "00000000000000000000000000000001",
+          "canonical": "000000000000000000000000011"
+        },
+        {
+          "tcId": 46,
+          "comment": "the number 36: the check symbol is U",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "00000000000000000000000014U"
+          },
+          "expect": "Ok",
+          "vaultId": "00000000000000000000000000000024",
+          "canonical": "00000000000000000000000014U"
+        },
+        {
+          "tcId": 47,
+          "comment": "all bits set: the first symbol is 7",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ*"
+          },
+          "expect": "Ok",
+          "vaultId": "ffffffffffffffffffffffffffffffff",
+          "canonical": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ*"
+        },
+        {
+          "tcId": 48,
+          "comment": "a random ID",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "1W1C7VWS7KKNKZDYCC5FQEZ704D"
+          },
+          "expect": "Ok",
+          "vaultId": "3c0b0fbe64f39d67f6f98c2beeef9c04",
+          "canonical": "1W1C7VWS7KKNKZDYCC5FQEZ704D"
+        },
+        {
+          "tcId": 49,
+          "comment": "another random ID",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "0KXWWPW8YWZTS9PJD665Z56YH5G"
+          },
+          "expect": "Ok",
+          "vaultId": "13ef396e23dcfeb29b49a6317e537a25",
+          "canonical": "0KXWWPW8YWZTS9PJD665Z56YH5G"
+        },
+        {
+          "tcId": 50,
+          "comment": "lower case",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "1w1c7vws7kknkzdycc5fqez704d"
+          },
+          "expect": "Ok",
+          "vaultId": "3c0b0fbe64f39d67f6f98c2beeef9c04",
+          "canonical": "1W1C7VWS7KKNKZDYCC5FQEZ704D"
+        },
+        {
+          "tcId": 51,
+          "comment": "dashes are ignored",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "1W1C7-VWS7K-KNKZD-YCC5F-QEZ70-4D"
+          },
+          "expect": "Ok",
+          "vaultId": "3c0b0fbe64f39d67f6f98c2beeef9c04",
+          "canonical": "1W1C7VWS7KKNKZDYCC5FQEZ704D"
+        },
+        {
+          "tcId": 52,
+          "comment": "I and L read as 1, O as 0",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "OOOOOOOOOOOOOOOOOOOOOOOOOIl"
+          },
+          "expect": "Ok",
+          "vaultId": "00000000000000000000000000000001",
+          "canonical": "000000000000000000000000011"
+        },
+        {
+          "tcId": 53,
+          "comment": "a lower case check symbol",
+          "flags": [
+            "VaultIdText"
+          ],
+          "inputs": {
+            "text": "00000000000000000000000014u"
+          },
+          "expect": "Ok",
+          "vaultId": "00000000000000000000000000000024",
+          "canonical": "00000000000000000000000014U"
+        },
+        {
+          "tcId": 54,
+          "comment": "one symbol changed",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "1W1C7VW77KKNKZDYCC5FQEZ704D"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 55,
+          "comment": "the check symbol changed",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "0KXWWPW8YWZTS9PJD665Z56YH50"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 56,
+          "comment": "two different neighbours swapped",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "1W17CVWS7KKNKZDYCC5FQEZ704D"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 57,
+          "comment": "26 symbols, no check symbol",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "1W1C7VWS7KKNKZDYCC5FQEZ704"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 58,
+          "comment": "28 symbols",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "1W1C7VWS7KKNKZDYCC5FQEZ704D0"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 59,
+          "comment": "no text",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": ""
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 60,
+          "comment": "a first symbol of 8: the number does not fit 128 bits",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "800000000000000000000000000"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 61,
+          "comment": "U as a data symbol",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "U00000000000000000000000000"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 62,
+          "comment": "an unknown symbol",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "0000000000000000000000000!0"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 63,
+          "comment": "a letter that is not ASCII",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "00000000000000000000000000é"
+          },
+          "expect": "Checksum"
+        },
+        {
+          "tcId": 64,
+          "comment": "1,000 symbols",
+          "flags": [
+            "Checksum"
+          ],
+          "inputs": {
+            "text": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Checksum"
+        }
+      ]
     }
   ],
-  "numberOfTests": 43
+  "numberOfTests": 64
 }

@@ -2,28 +2,26 @@
 //! [`crate::flow`]; none prints a key, a passphrase, a share or file content except the one
 //! thing a command exists to print (the recovery share once, a file the user asked for).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
-use std::os::fd::AsFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crypthix_core::blob::ObjectClass;
-use crypthix_core::index::{EntryKind, IndexPath};
+use crypthix_core::index::{EntryKind, FileEntry, IndexPath};
 use crypthix_core::manifest::ManifestSigner;
 use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
 use crypthix_core::table::PackCache;
 use crypthix_core::write::Change;
 use crypthix_crypto::key::Passphrase;
 use crypthix_crypto::secure_mem;
+use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::{Credential, TARGET, calibrate, measure_derivation};
-use crypthix_store::{RealFs, VaultDir, WriterLock, write_state};
+use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock, write_state};
 use crypthix_types::backend::ReadMode;
-use crypthix_types::id::VaultId;
+use crypthix_types::id::{VaultId, crockford};
 
 use crate::args::{Command, Global};
-use crate::crockford;
 use crate::error::CliError;
 use crate::flow;
 use crate::hardening;
@@ -56,19 +54,19 @@ pub fn run(
 ) -> Result<(), CliError> {
     match command {
         Command::Help => write_all(out, crate::args::USAGE.as_bytes()),
-        Command::Init { generate } => init(global, *generate, out, err),
+        Command::Init { generate } => init(global, /* generated */ *generate, out, err),
         Command::Put {
             source,
             path,
             secret,
-        } => put(global, source, path, *secret, out),
+        } => put(global, source, path, /* secret class */ *secret, out),
         Command::Get {
             path,
             out: target,
             force,
-        } => get(global, path, target, *force, out),
+        } => get(global, path, target, /* replace */ *force, out),
         Command::Verify => verify(global, out),
-        Command::Rotate { root } => rotate(global, *root, out),
+        Command::Rotate { root } => rotate(global, /* root rotation */ *root, out),
         Command::Status => status(global, out),
     }
 }
@@ -89,18 +87,14 @@ fn io_failed(context: &str, error: &std::io::Error) -> CliError {
 
 /// Whether standard output is a regular file: the recovery share must never land in one.
 fn stdout_is_file() -> bool {
+    use std::os::fd::AsFd;
+
     std::io::stdout()
         .as_fd()
         .try_clone_to_owned()
         .ok()
         .and_then(|fd| File::from(fd).metadata().ok())
         .is_some_and(|m| m.is_file())
-}
-
-fn wipe_string(text: String) {
-    let mut bytes = text.into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
 }
 
 fn read_secret(text: &str) -> Result<String, CliError> {
@@ -125,9 +119,7 @@ impl Secret {
 impl Drop for Secret {
     fn drop(&mut self) {
         if let Secret::Recovery(text) = self {
-            let mut bytes = std::mem::take(text).into_bytes();
-            bytes.fill(0);
-            std::hint::black_box(&bytes);
+            wipe_string(std::mem::take(text));
         }
     }
 }
@@ -184,16 +176,25 @@ pub fn find_vault(global: &Global) -> Result<(VaultId, PathBuf), CliError> {
 struct Session {
     dir: VaultDir,
     lock: Option<WriterLock>,
-    backend: crypthix_store::LocalBackend<RealFs>,
+    backend: LocalBackend<RealFs>,
     fs: RealFs,
     opened: Opened,
 }
 
-fn open_session(global: &Global, write: bool) -> Result<Session, CliError> {
+/// Whether a command writes to the vault.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
+fn open_session(global: &Global, access: Access) -> Result<Session, CliError> {
     let (vault_id, path) = find_vault(global)?;
     let dir = VaultDir::open(&path).map_err(|e| io_failed("the vault folder", &e))?;
     // Lock first: nothing is read as a basis for a write before the single-writer lock is held.
-    let lock = if write || global.retrust {
+    // The lock is therefore held while the passphrase is typed, and another writer waits for it
+    // for at most `LOCK_WAIT` (R-32).
+    let lock = if access == Access::Write || global.retrust {
         Some(
             dir.lock_writer_for(LOCK_WAIT)
                 .map_err(|e| CliError::failed("vault lock", &e))?,
@@ -209,6 +210,25 @@ fn open_session(global: &Global, write: bool) -> Result<Session, CliError> {
         _ => Trust::Strict,
     };
     let opened = open_vault(&backend, &fs, &vault_id, &secret.credential(), &trust)?;
+    if global.retrust {
+        // FS-81 asks for the re-trust to be logged; the genome log is P3, so the one record is
+        // this notice, and the user sees which root they trusted.
+        let root = &opened.root;
+        let _ = if opened.retrusted {
+            writeln!(
+                std::io::stderr(),
+                "re-trusted root {} (hash {}): the device state was lost and is written again \
+                 from this root; nothing records this event until the genome log",
+                root.root_seq().get(),
+                hex(&root.root_hash().as_bytes()[..8])
+            )
+        } else {
+            writeln!(
+                std::io::stderr(),
+                "the device state was readable: nothing was re-trusted and nothing was reset"
+            )
+        };
+    }
     let session = Session {
         dir,
         lock,
@@ -266,9 +286,12 @@ fn civil(unix: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// The symbols of a generated passphrase: 32 distinct ones, so each of the 20 takes 5 bits
+/// exactly (100 bits), with none that looks like another (no `0`, `1`, `l`, `o`).
+const ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+
 fn generated_passphrase() -> Result<String, CliError> {
-    const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz234567896";
-    let bytes =
+    let mut bytes =
         crypthix_crypto::random::bytes::<20>().map_err(|e| CliError::failed("randomness", &e))?;
     let mut text = String::with_capacity(24);
     for (i, b) in bytes.iter().enumerate() {
@@ -277,7 +300,20 @@ fn generated_passphrase() -> Result<String, CliError> {
         }
         text.push(char::from(ALPHABET[usize::from(*b & 31)]));
     }
+    wipe(&mut bytes);
     Ok(text)
+}
+
+/// Makes the folder above the vault folders with mode 0700 where it is new (FS-92), so the
+/// vault IDs in it cannot be listed by another user. A folder that exists is left as it is.
+fn make_store_folder(path: &Path) -> Result<(), CliError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| io_failed("the store folder", &e))
 }
 
 fn init(
@@ -319,7 +355,7 @@ fn init(
     );
     let kdf =
         calibrate(TARGET, measure_derivation).map_err(|e| CliError::failed("calibration", &e))?;
-    fs::create_dir_all(&global.store).map_err(|e| io_failed("the store folder", &e))?;
+    make_store_folder(&global.store)?;
     let staging = global.store.join(format!(
         ".init-{}",
         hex(&crypthix_crypto::random::bytes::<8>()
@@ -354,11 +390,12 @@ fn init(
         }
     };
     if let Some(shown) = shown {
-        say(
-            out,
-            &format!("Generated passphrase (shown once): {shown}\n"),
-        )?;
+        // Written in pieces: a `format!` would leave one more unwiped copy of it.
+        let written = write_all(out, b"Generated passphrase (shown once): ")
+            .and_then(|()| write_all(out, shown.as_bytes()))
+            .and_then(|()| write_all(out, b"\n"));
         wipe_string(shown);
+        written?;
     }
     say(
         out,
@@ -436,9 +473,17 @@ fn put(
     secret: bool,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let index_path = IndexPath::try_new(path.as_bytes())
         .map_err(|e| CliError::Usage(format!("vault path refused: {e:?}")))?;
-    let file = File::open(source).map_err(|e| io_failed("opening the source file", &e))?;
+    // `O_NONBLOCK` so that a FIFO or a device named as the source is looked at and refused rather
+    // than waited for; it changes nothing for a regular file.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0))
+        .open(source)
+        .map_err(|e| io_failed("opening the source file", &e))?;
     let meta = file
         .metadata()
         .map_err(|e| io_failed("the source file", &e))?;
@@ -447,7 +492,7 @@ fn put(
             "the source is not a regular file".to_owned(),
         ));
     }
-    let session = open_session(global, true)?;
+    let session = open_session(global, Access::Write)?;
     let lock = session
         .lock
         .as_ref()
@@ -488,7 +533,7 @@ fn get(
             "the target exists; use --force to replace it".to_owned(),
         ));
     }
-    let session = open_session(global, false)?;
+    let session = open_session(global, Access::Read)?;
     let opened = &session.opened;
     // Verified packs are kept (ciphertext only, bounded) so a pack is fetched once for all the
     // chunks it holds, not once for each chunk.
@@ -522,7 +567,9 @@ fn get(
         hex(&crypthix_crypto::random::bytes::<8>()
             .map_err(|e| CliError::failed("randomness", &e))?)
     ));
-    let result = write_atomically(&reader, file, &signers, &tmp, target, parent, force);
+    let result = write_atomically(
+        &reader, file, &signers, &tmp, target, parent, /* replace */ force,
+    );
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -532,13 +579,15 @@ fn get(
 
 fn write_atomically(
     reader: &VaultReader<'_>,
-    file: &crypthix_core::index::FileEntry,
+    file: &FileEntry,
     signers: &[ManifestSigner<'_>],
     tmp: &Path,
     target: &Path,
     parent: &Path,
     force: bool,
 ) -> Result<u64, CliError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let mut sink = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -587,7 +636,7 @@ fn signers_of(opened: &Opened) -> Result<Vec<ManifestSigner<'_>>, CliError> {
 }
 
 fn verify(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
-    let session = open_session(global, false)?;
+    let session = open_session(global, Access::Read)?;
     let opened = &session.opened;
     let reader = VaultReader::open(
         &session.backend,
@@ -628,7 +677,7 @@ fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliErr
             "a root rotation (a copy into a new vault with every blob sealed again) needs E8's re-encryption and is not offered yet; `crypthix rotate` rotates the epoch key (KEK) only".to_owned(),
         ));
     }
-    let session = open_session(global, true)?;
+    let session = open_session(global, Access::Write)?;
     let lock = session
         .lock
         .as_ref()
@@ -653,11 +702,10 @@ fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliErr
 }
 
 fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
-    let session = open_session(global, false)?;
+    let session = open_session(global, Access::Read)?;
     let opened = &session.opened;
     let root = &opened.root;
     let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
-    let mode = hardening::mode_from(&lsm, Path::new("/run/crypthix/helper.sock").exists());
     let mem = secure_mem::status();
     let level = |l: Option<secure_mem::Level>| l.map_or("none yet", secure_mem::Level::as_str);
     let dump = hardening::dump_state().map_err(CliError::Failed)?;
@@ -690,13 +738,11 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
             root.location().count,
             root.pack_table().count
         ),
+        // Full mode needs the root helper too (M-13), which does not exist yet.
         format!(
-            "hardening mode: {} (BPF-LSM {}, root helper not installed)",
-            match mode {
-                hardening::Mode::Full => "full",
-                hardening::Mode::Degraded => "degraded",
-            },
-            if lsm.split(',').any(|n| n.trim() == "bpf") {
+            "hardening mode: degraded (BPF-LSM {}; full mode needs the root helper, which is a \
+             later item)",
+            if hardening::bpf_lsm_active(&lsm) {
                 "active"
             } else {
                 "not active"
@@ -721,4 +767,54 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
         say(out, &format!("{line}\n"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn the_passphrase_alphabet_has_32_distinct_symbols_and_none_that_look_alike() {
+        let distinct: BTreeSet<u8> = ALPHABET.iter().copied().collect();
+        assert_eq!(distinct.len(), 32, "five bits a symbol only if all differ");
+        for lookalike in b"01lo" {
+            assert!(!ALPHABET.contains(lookalike), "{}", char::from(*lookalike));
+        }
+    }
+
+    #[test]
+    fn a_generated_passphrase_is_twenty_symbols_in_five_groups_of_four() {
+        for _ in 0..50 {
+            let text = generated_passphrase().expect("random");
+            let groups: Vec<&str> = text.split('-').collect();
+            assert_eq!(groups.len(), 5, "{text}");
+            assert!(groups.iter().all(|g| g.len() == 4), "{text}");
+            assert!(
+                text.bytes().all(|b| b == b'-' || ALPHABET.contains(&b)),
+                "{text}"
+            );
+        }
+        assert_ne!(
+            generated_passphrase().expect("a"),
+            generated_passphrase().expect("b")
+        );
+    }
+
+    #[test]
+    fn the_sheet_date_is_the_civil_date_of_the_unix_time() {
+        for (unix, date) in [
+            (0, "1970-01-01"),
+            (86_399, "1970-01-01"),
+            (86_400, "1970-01-02"),
+            (951_782_400, "2000-02-29"),
+            (951_868_800, "2000-03-01"),
+            (1_700_000_000, "2023-11-14"),
+            (4_102_444_800, "2100-01-01"),
+            (4_107_542_400, "2100-03-01"),
+        ] {
+            assert_eq!(civil(unix), date, "{unix}");
+        }
+    }
 }

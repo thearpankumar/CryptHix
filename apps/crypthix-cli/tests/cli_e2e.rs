@@ -55,7 +55,7 @@ fn init_put_get_verify_status_round_trip() {
     }
     // Nothing secret is in anything the program printed.
     for run in [&put, &get, &verify, &status] {
-        assert!(!text(run).contains("horse") && !run.err.contains("horse"));
+        assert!(!text(run).contains("sparrow") && !run.err.contains("sparrow"));
     }
 }
 
@@ -97,7 +97,8 @@ fn a_failed_get_leaves_no_file_and_no_temporary_file() {
     let out_dir = target_dir("failedget-out");
     let out = out_dir.join("f.out");
     let r = run(&store, &["get", "f", out.to_str().expect("utf8")], &pass());
-    assert_ne!(r.code, 0);
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert!(r.err.contains("ShardHash"), "{}", r.err);
     assert!(!out.exists(), "a partial file was left under the name");
     assert_eq!(
         std::fs::read_dir(&out_dir).expect("reads").count(),
@@ -119,28 +120,45 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn verify_reports_damage_with_the_exact_error_and_exit_code_3() {
-    let store = vault("damage");
-    let src = store.join("in.bin");
-    std::fs::write(&src, vec![1_u8; 100_000]).expect("writes");
-    assert_eq!(
-        run(&store, &["put", src.to_str().expect("utf8"), "f"], &pass()).code,
-        0
-    );
-    // The shards of the first root are garbage now, so damage one byte of every shard: the walk
-    // reads the ones the newest root references.
-    for shard in walk(&vault_folder(&store).join("store/shards")) {
-        let mut bytes = std::fs::read(&shard).expect("reads");
-        bytes[10] ^= 1;
-        std::fs::write(&shard, bytes).expect("damages");
+fn verify_reports_damage_in_every_part_of_a_shard_as_shard_hash_with_exit_code_3() {
+    // A shard is named by its own hash (T-47), so a changed byte anywhere in it, in its header,
+    // its body or its trailer, is `ShardHash` and never another error, before anything is
+    // decoded.
+    for (name, place) in [
+        ("header", Place::First),
+        ("body", Place::Middle),
+        ("trailer", Place::Last),
+    ] {
+        let store = vault(&format!("damage-{name}"));
+        let src = store.join("in.bin");
+        std::fs::write(&src, vec![1_u8; 100_000]).expect("writes");
+        assert_eq!(
+            run(&store, &["put", src.to_str().expect("utf8"), "f"], &pass()).code,
+            0
+        );
+        assert_eq!(run(&store, &["verify"], &pass()).code, 0, "{name}: before");
+        for shard in walk(&vault_folder(&store).join("store/shards")) {
+            let mut bytes = std::fs::read(&shard).expect("reads");
+            let at = match place {
+                Place::First => 10,
+                Place::Middle => bytes.len() / 2,
+                Place::Last => bytes.len() - 1,
+            };
+            bytes[at] ^= 1;
+            std::fs::write(&shard, bytes).expect("damages");
+        }
+        let r = run(&store, &["verify"], &pass());
+        assert_eq!(r.code, 3, "{name}: {}", r.err);
+        assert!(r.err.contains("ShardHash"), "{name}: {}", r.err);
+        assert!(!r.err.contains("Backend"), "{name}: {}", r.err);
     }
-    let r = run(&store, &["verify"], &pass());
-    assert_eq!(r.code, 3, "{}", r.err);
-    assert!(
-        r.err.contains("ShardHash") || r.err.contains("Backend") || r.err.contains("Decrypt"),
-        "{}",
-        r.err
-    );
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    First,
+    Middle,
+    Last,
 }
 
 #[test]
@@ -240,6 +258,15 @@ fn a_rolled_back_store_and_a_lost_state_are_refused_with_exit_code_3() {
     assert!(r.err.contains("StateLost"), "{}", r.err);
     let ok = run(&store2, &["--retrust", "status"], &pass());
     assert_eq!(ok.code, 0, "{}", ok.err);
+    // The re-trust is logged where it can be: on standard error, with the root it trusted.
+    assert!(ok.err.contains("re-trusted root 1 (hash "), "{}", ok.err);
+    let healthy = run(&store2, &["--retrust", "status"], &pass());
+    assert_eq!(healthy.code, 0, "{}", healthy.err);
+    assert!(
+        healthy.err.contains("nothing was re-trusted"),
+        "{}",
+        healthy.err
+    );
     assert_eq!(run(&store2, &["status"], &pass()).code, 0);
 }
 
@@ -280,4 +307,157 @@ fn a_second_writer_is_refused_while_the_lock_is_held() {
     assert_eq!(r.code, 1);
     assert!(r.err.contains("Held"), "{}", r.err);
     drop(held);
+}
+
+#[test]
+fn a_state_one_root_behind_is_caught_up_by_the_next_reader() {
+    let store = vault("catchup");
+    let state = vault_folder(&store).join("device/state.chx");
+    let old = std::fs::read(&state).expect("the state of root 1");
+    let src = store.join("in.bin");
+    std::fs::write(&src, b"x").expect("writes");
+    assert_eq!(
+        run(&store, &["put", src.to_str().expect("utf8"), "f"], &pass()).code,
+        0
+    );
+    let newer = std::fs::read(&state).expect("the state of root 2");
+    assert_ne!(old, newer);
+    // A crash between the root and the state leaves exactly this: the stored state is one root
+    // behind (a valid older copy of the file stands for it).
+    std::fs::write(&state, &old).expect("puts the old state back");
+    let first = run(&store, &["status"], &pass());
+    assert_eq!(first.code, 0, "{}", first.err);
+    assert!(
+        text(&first).contains("device state: root 1"),
+        "{}",
+        text(&first)
+    );
+    assert_eq!(
+        std::fs::read(&state).expect("reads"),
+        newer,
+        "the reader moved the state to the root it accepted"
+    );
+    assert!(text(&run(&store, &["status"], &pass())).contains("device state: root 2"));
+}
+
+#[test]
+fn the_vault_can_be_named_in_crockford_base32_with_its_check_symbol() {
+    use crypthix_types::id::crockford;
+
+    let store = vault("crockford");
+    let folder = vault_folder(&store);
+    let hex = folder.file_name().and_then(|n| n.to_str()).expect("name");
+    let bytes: [u8; 16] = (0..16)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect::<Vec<u8>>()
+        .try_into()
+        .expect("16 bytes");
+    let text = crockford::encode(&bytes);
+    // Nothing else is in the store folder, so the name must be what selects it: a second vault
+    // that the name does not pick would make "the only one" ambiguous.
+    for name in [text.clone(), text.to_lowercase(), hex.to_owned()] {
+        let r = run(&store, &["--vault", &name, "status"], &pass());
+        assert_eq!(r.code, 0, "{name}: {}", r.err);
+        assert!(text_of(&r).contains(&format!("vault: {text}")), "{name}");
+    }
+    // One symbol wrong: the check symbol refuses it as a usage error, before any passphrase.
+    let mut wrong = text.clone().into_bytes();
+    wrong[5] = if wrong[5] == b'7' { b'8' } else { b'7' };
+    let wrong = String::from_utf8(wrong).expect("ascii");
+    let r = run(&store, &["--vault", &wrong, "status"], "");
+    assert_eq!(r.code, 2, "{}", r.err);
+}
+
+fn text_of(run: &common::Run) -> String {
+    text(run)
+}
+
+#[test]
+fn a_fifo_as_the_source_is_refused_and_does_not_hang() {
+    let store = vault("fifo");
+    let fifo = store.join("pipe");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("makes a FIFO");
+    let mut child = Command::new(BIN)
+        .arg("--store")
+        .arg(&store)
+        .args(["put", fifo.to_str().expect("utf8"), "f"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starts");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("polls") {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            child.kill().expect("kills");
+            child.wait().expect("waits");
+            panic!("put hangs on a FIFO");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(2), "a usage error: not a regular file");
+}
+
+#[test]
+fn init_makes_the_store_folder_private_and_a_passphrase_is_one_whatever_its_form() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = target_dir("private");
+    let store = base.join("outer/inner");
+    // The composed and the decomposed accent, and a full-width letter, are one passphrase
+    // (FS-41: NFKC by the writer and by the reader).
+    let nfc = "caf\u{e9} violet kettle sparrow mosaic";
+    let (made, _) = init(&store, nfc, nfc, &[]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    for folder in [base.join("outer"), store.clone()] {
+        let bits = std::fs::metadata(&folder)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(bits & 0o777, 0o700, "{folder:?}");
+    }
+    for typed in [
+        "cafe\u{301} violet kettle sparrow mosaic",
+        "caf\u{e9} \u{ff56}iolet kettle sparrow mosaic",
+    ] {
+        let r = run(&store, &["status"], &format!("{typed}\n"));
+        assert_eq!(r.code, 0, "{typed:?}: {}", r.err);
+    }
+    let r = run(&store, &["status"], "cafe violet kettle sparrow mosaic\n");
+    assert_eq!(r.code, 1, "an unaccented e is another passphrase");
+    // The writer normalizes as well: made from the decomposed form, opened with the composed.
+    let other = base.join("second");
+    let nfd = "cafe\u{301} violet kettle sparrow mosaic";
+    let (made, _) = init(&other, nfd, nfd, &[]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    let r = run(&other, &["status"], &format!("{nfc}\n"));
+    assert_eq!(r.code, 0, "{}", r.err);
+}
+
+#[test]
+fn a_generated_passphrase_opens_the_vault_it_was_made_for() {
+    let store = target_dir("generated");
+    let (made, _) = init(&store, "", "", &["--generate-passphrase"]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    let shown = text(&made);
+    let line = shown
+        .lines()
+        .find(|l| l.starts_with("Generated passphrase (shown once): "))
+        .expect("the passphrase is shown once");
+    let phrase = line.trim_start_matches("Generated passphrase (shown once): ");
+    let groups: Vec<&str> = phrase.split('-').collect();
+    assert_eq!(groups.len(), 5, "{phrase}");
+    assert!(groups.iter().all(|g| g.len() == 4), "{phrase}");
+    let r = run(&store, &["status"], &format!("{phrase}\n"));
+    assert_eq!(r.code, 0, "{}", r.err);
 }

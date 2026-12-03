@@ -40,23 +40,15 @@ pub fn dump_state() -> Result<DumpState, String> {
     })
 }
 
-/// The hardening mode (M-13).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    /// BPF-LSM active and the root helper installed.
-    Full,
-    /// Anything else.
-    Degraded,
-}
-
-/// The mode from the contents of `/sys/kernel/security/lsm` and whether a root helper exists.
+/// Whether `bpf` is in the active LSM list (the contents of `/sys/kernel/security/lsm`).
+///
+/// This is half of what Full mode needs (M-13, threat model 3.2): the other half is the root
+/// helper, which does not exist yet, so the CLI reports Degraded whatever this says and shows
+/// this as a fact beside it. Nothing is probed for a helper: a stand-in would let a file at some
+/// path switch the claim to Full.
 #[must_use]
-pub fn mode_from(lsm_list: &str, root_helper: bool) -> Mode {
-    if root_helper && lsm_list.trim().split(',').any(|name| name == "bpf") {
-        Mode::Full
-    } else {
-        Mode::Degraded
-    }
+pub fn bpf_lsm_active(lsm_list: &str) -> bool {
+    lsm_list.trim().split(',').any(|name| name == "bpf")
 }
 
 #[cfg(test)]
@@ -72,11 +64,11 @@ mod tests {
     }
 
     #[test]
-    fn full_mode_needs_bpf_lsm_and_the_root_helper() {
-        assert_eq!(mode_from("lockdown,yama,bpf", true), Mode::Full);
-        assert_eq!(mode_from("lockdown,yama,bpf", false), Mode::Degraded);
-        assert_eq!(mode_from("lockdown,yama", true), Mode::Degraded);
-        assert_eq!(mode_from("", true), Mode::Degraded);
-        assert_eq!(mode_from("lockdown,xbpf,bpfx", true), Mode::Degraded);
+    fn bpf_lsm_is_found_by_whole_name_only() {
+        assert!(bpf_lsm_active("lockdown,yama,bpf"));
+        assert!(bpf_lsm_active("bpf\n"));
+        assert!(!bpf_lsm_active("lockdown,yama"));
+        assert!(!bpf_lsm_active(""));
+        assert!(!bpf_lsm_active("lockdown,xbpf,bpfx"));
     }
 }
