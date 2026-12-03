@@ -102,7 +102,7 @@ impl VaultDir {
         let vault = Self {
             root: root.to_owned(),
         };
-        vault.probe_links()?;
+        vault.probe_links(&|from, to| fs::hard_link(from, to))?;
         vault.sync_layout()?;
         Ok(vault)
     }
@@ -125,14 +125,14 @@ impl VaultDir {
 
     /// Checks that the store supports links that fail when the name exists: the
     /// compare-and-swap of a root. A store that does not is refused (FS-87).
-    fn probe_links(&self) -> io::Result<()> {
+    fn probe_links(&self, link_with: &dyn Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
         let tmp = self.root.join("device/tmp");
         let (one, two) = (tmp.join("probe-a"), tmp.join("probe-b"));
         let result = (|| {
             fs::write(&one, b"probe")?;
             fs::write(&two, b"probe")?;
             let link = tmp.join("probe-link");
-            match fs::hard_link(&one, &link) {
+            match link_with(&one, &link) {
                 Ok(()) => {}
                 Err(error) if crate::local::is_no_links(&error) => {
                     return Err(io::ErrorKind::Unsupported.into());
@@ -140,7 +140,7 @@ impl VaultDir {
                 Err(error) => return Err(error),
             }
             // The second link to the same name must fail, and leave the first untouched.
-            let refused = fs::hard_link(&two, &link);
+            let refused = link_with(&two, &link);
             let kept = fs::read(&link)?;
             let _ = fs::remove_file(&link);
             match refused {
@@ -275,5 +275,80 @@ impl VaultDir {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> VaultDir {
+        // Beside the test binary, in the build folder, and not in /tmp (which is memory).
+        let exe = std::env::current_exe().expect("the test binary");
+        let root = exe
+            .parent()
+            .expect("its folder")
+            .join(format!("probe-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("device/tmp")).expect("makes the folder");
+        VaultDir { root }
+    }
+
+    /// A link that behaves as a store without no-replace links: a second link to a name that
+    /// exists replaces it and succeeds.
+    #[test]
+    fn a_store_whose_second_link_replaces_the_name_is_refused() {
+        let dir = folder("replaces");
+        let result = dir.probe_links(&|from, to| {
+            let _ = fs::remove_file(to);
+            fs::hard_link(from, to)
+        });
+        assert_eq!(
+            result.expect_err("refused").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(
+            fs::read_dir(dir.root.join("device/tmp"))
+                .expect("lists")
+                .next()
+                .is_none(),
+            "the probe leaves nothing"
+        );
+        let _ = fs::remove_dir_all(&dir.root);
+    }
+
+    /// A refusal of links with `EPERM` (a file system that has none) is `Unsupported`; any
+    /// other failure of the first link is passed on as it is, and a second link that fails for
+    /// another reason than the name existing is `Unsupported` too.
+    #[test]
+    fn a_store_that_has_no_links_or_fails_them_is_refused_and_says_why() {
+        let dir = folder("no-links");
+        let perm = || io::Error::from_raw_os_error(rustix::io::Errno::PERM.raw_os_error());
+        let result = dir.probe_links(&|_, _| Err(perm()));
+        assert_eq!(
+            result.expect_err("refused").kind(),
+            io::ErrorKind::Unsupported
+        );
+        let result = dir.probe_links(&|_, _| Err(io::Error::from(io::ErrorKind::OutOfMemory)));
+        assert_eq!(
+            result.expect_err("passed on").kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        let first = std::cell::Cell::new(true);
+        let result = dir.probe_links(&|from, to| {
+            if first.replace(false) {
+                fs::hard_link(from, to)
+            } else {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        });
+        assert_eq!(
+            result.expect_err("refused").kind(),
+            io::ErrorKind::Unsupported,
+            "a second link that fails for another reason does not prove the compare-and-swap"
+        );
+        // And a file system that does it right passes.
+        assert!(dir.probe_links(&|from, to| fs::hard_link(from, to)).is_ok());
+        let _ = fs::remove_dir_all(&dir.root);
     }
 }
