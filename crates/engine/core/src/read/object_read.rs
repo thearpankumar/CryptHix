@@ -800,6 +800,34 @@ mod tests {
         });
     }
 
+    /// The checks of `next_chunk` hold for a read ahead too: a hash or a length that is not the
+    /// manifest's is `Binding`, whichever worker meets it, and no byte of that chunk is handed on.
+    #[test]
+    fn a_read_ahead_refuses_a_chunk_whose_hash_or_length_is_not_the_manifests() {
+        for change in 0..2 {
+            with_file(|mut read, _, _| {
+                if change == 0 {
+                    read.manifest.chunks[2].ct_hash = hash::hash(HashLabel::Blob, b"not the blob");
+                } else {
+                    read.manifest.chunks[2].ct_len += 1;
+                }
+                let mut handed = 0usize;
+                let result = read.read_ahead(4, 8, |_| {
+                    handed += 1;
+                    Ok::<(), ()>(())
+                });
+                assert!(
+                    matches!(
+                        result,
+                        Err(ParallelStop::Read(ReadError::Format(FormatError::Binding)))
+                    ),
+                    "{result:?}"
+                );
+                assert!(handed <= 2, "{handed} chunks handed on before chunk 2");
+            });
+        }
+    }
+
     #[test]
     fn a_signed_length_that_is_not_the_blobs_is_binding() {
         with_file(|mut read, _, _| {
