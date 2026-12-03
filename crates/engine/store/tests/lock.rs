@@ -7,6 +7,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 use common::scratch;
+
+/// A test that spawns a process while another holds a writer lock in this process can hand the
+/// child a copy of the lock's descriptor until its `exec`, which keeps the lock held for a moment
+/// after the holder dropped it. Tests that hold a lock or spawn take this, so none overlaps.
+static LOCKS_AND_CHILDREN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    LOCKS_AND_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 use crypthix_store::{LockError, VaultDir};
 
 #[test]
@@ -52,6 +63,7 @@ fn the_layout_is_the_one_of_the_spec_and_private() {
 
 #[test]
 fn two_holders_never_exist_at_once() {
+    let _serial = serial();
     let dir = scratch("lock");
     let vault = VaultDir::create(&dir.join("v")).expect("creates");
     let first = vault.lock_writer().expect("takes it");
@@ -67,6 +79,7 @@ fn two_holders_never_exist_at_once() {
 
 #[test]
 fn a_lock_file_left_behind_does_not_block_and_another_process_is_kept_out() {
+    let _serial = serial();
     let dir = scratch("lock-process");
     let vault = VaultDir::create(&dir.join("v")).expect("creates");
     let mut child = Command::new(std::env::current_exe().expect("exe"))
@@ -132,6 +145,7 @@ fn a_lock_file_that_is_a_symlink_is_refused() {
 
 #[test]
 fn taking_the_lock_removes_temporary_files_a_crash_left() {
+    let _serial = serial();
     let dir = scratch("lock-tmp");
     let vault = VaultDir::create(&dir.join("v")).expect("creates");
     std::fs::write(vault.path().join("device/tmp/stray.tmp"), b"half a shard").expect("stray");
@@ -151,6 +165,7 @@ fn taking_the_lock_removes_temporary_files_a_crash_left() {
 fn a_writer_waits_for_the_lock_until_the_holder_lets_go_and_never_panics_on_a_huge_wait() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    let _serial = serial();
     let dir = scratch("wait");
     let vault = VaultDir::create(&dir.join("v")).expect("creates");
     for wait in [Duration::MAX, Duration::from_secs(u64::MAX / 4)] {
@@ -176,6 +191,7 @@ fn a_writer_waits_for_the_lock_until_the_holder_lets_go_and_never_panics_on_a_hu
 #[test]
 fn a_wait_that_ends_is_refused_with_held_and_never_early() {
     use std::time::{Duration, Instant};
+    let _serial = serial();
     let dir = scratch("wait-held");
     let vault = VaultDir::create(&dir.join("v")).expect("creates");
     let held = vault.lock_writer().expect("locks");
