@@ -584,14 +584,33 @@ fn get(
         hex(&crypthix_crypto::random::bytes::<8>()
             .map_err(|e| CliError::failed("randomness", &e))?)
     ));
+    // The temporary file holds plaintext that no check has passed yet: whatever ends the
+    // command before the file is placed (an error, or a panic that unwinds) removes it.
+    let mut temporary = TemporaryFile {
+        path: &tmp,
+        placed: false,
+    };
     let result = write_atomically(
         &reader, file, &signers, &tmp, target, parent, /* replace */ force,
     );
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    temporary.placed = result.is_ok();
+    drop(temporary);
     let bytes = result?;
     say(out, &format!("wrote {bytes} bytes\n"))
+}
+
+/// The temporary file of a `get`, removed when this is dropped unless it was placed.
+struct TemporaryFile<'a> {
+    path: &'a Path,
+    placed: bool,
+}
+
+impl Drop for TemporaryFile<'_> {
+    fn drop(&mut self) {
+        if !self.placed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
 }
 
 fn write_atomically(
@@ -789,6 +808,37 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A panic between the temporary file and its placing leaves no file: the guard removes it as
+    /// the stack unwinds, as it does on an error.
+    #[test]
+    fn a_panic_before_the_file_is_placed_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("crypthix-guard-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("makes a folder");
+        let path = dir.join(".tmp-guard");
+        let placed = dir.join(".tmp-placed");
+        fs::write(&path, b"plaintext").expect("writes");
+        fs::write(&placed, b"plaintext").expect("writes");
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = TemporaryFile {
+                        path: &path,
+                        placed: false,
+                    };
+                    let _kept = TemporaryFile {
+                        path: &placed,
+                        placed: true,
+                    };
+                    panic!("a failure on the way");
+                })
+                .join()
+        });
+        assert!(joined.is_err(), "the thread panicked");
+        assert!(!path.exists(), "the temporary file of a failed get is gone");
+        assert!(placed.exists(), "a placed file is left alone");
+        fs::remove_dir_all(&dir).expect("cleans up");
+    }
     use std::collections::BTreeSet;
 
     use super::*;

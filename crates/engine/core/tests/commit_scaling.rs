@@ -119,8 +119,11 @@ fn the_read_back_of_a_commit_fetches_each_pack_about_once_whatever_the_number_of
     );
 }
 
-/// The time of one commit of 50,000 objects against one of 20,000: at most 2.5 times (it was
-/// about 30 times: 400 s against 13 s in the debug test profile). Three pairs, one after the
+/// The time of one commit of 50,000 objects against one of 20,000: at most 2.5 times, which is
+/// linear for 2.5 times the objects (it was about 30 times: 400 s against 13 s in the debug test
+/// profile). **Not met today**: on a quiet machine three pairs gave 2.63, 2.65 and 2.66 (9.9 s and
+/// 26.1 s), and every phase of the commit grows 2.5 to 2.9 times, so this test fails (the target
+/// is kept as it was given; the backlog has the figures by phase). Three pairs, one after the
 /// other, and the median ratio decides; the pairs are printed, so the spread is recorded. The
 /// counter test above is the gate of every run; this one is the scheduled deep-test job's
 /// (`cargo test -- --ignored`), since a time moves with the machine.
