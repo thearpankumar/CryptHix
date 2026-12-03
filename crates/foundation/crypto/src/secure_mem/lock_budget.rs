@@ -99,6 +99,12 @@ static BUFFERS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(target_os = "linux", not(miri)))]
 static CACHE: AtomicUsize = AtomicUsize::new(0);
 
+/// Locked bytes of the idle buffers of the pool of node-sized buffers (`buffer_pool`), which are
+/// in [`CACHE`] and [`BUFFERS`] too, since they are charged as cache entries are. They are
+/// reported apart: `status` shows what the caches hold, and an idle buffer is held by none.
+#[cfg(all(target_os = "linux", not(miri)))]
+static POOL_IDLE: AtomicUsize = AtomicUsize::new(0);
+
 /// Working charges (and retried `mlock`s) of this process that wait for caches to give memory
 /// back. While it is above 0 no cache charge succeeds (`charge_cache_gated`), so the memory a
 /// round of reclaiming frees goes to the working buffer and not to the next cache insert.
@@ -116,6 +122,7 @@ pub(crate) fn forget_inherited() {
     // The same order as a release: the caches' part of `BUFFERS` never passes `CACHE`.
     BUFFERS.store(0, Ordering::Release);
     CACHE.store(0, Ordering::Release);
+    POOL_IDLE.store(0, Ordering::Release);
     // A waiter of the parent is not a thread of the child.
     WAITING.store(0, Ordering::Release);
 }
@@ -379,14 +386,40 @@ pub(crate) fn cache_has_room(bytes: usize) -> bool {
         .is_some_and(|room| room >= bytes)
 }
 
-/// The caches' share under the current limit and the bytes they hold locked, for `status`.
+/// The caches' share under the current limit and the bytes they hold locked, for `status`: the
+/// idle buffers of the pool are charged to the share but are not held by any cache, so they are
+/// left out of the second number and reported as the third.
 #[cfg(all(target_os = "linux", not(miri)))]
-pub(crate) fn cache_report() -> (usize, usize) {
+pub(crate) fn cache_report() -> (usize, usize, usize) {
+    let idle = POOL_IDLE.load(Ordering::Acquire);
     (
         share(Budget::Cache, limit(), global::key_lock_reserve()),
-        CACHE.load(Ordering::Acquire),
+        CACHE.load(Ordering::Acquire).saturating_sub(idle),
+        idle,
     )
 }
+
+/// The pool of node-sized buffers keeps `bytes` of locked memory idle.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn pool_idle_added(bytes: usize) {
+    POOL_IDLE.fetch_add(bytes, Ordering::AcqRel);
+}
+
+/// The pool of node-sized buffers no longer keeps `bytes` idle: a buffer taken or unmapped.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn pool_idle_removed(bytes: usize) {
+    let _ = POOL_IDLE.try_update(Ordering::AcqRel, Ordering::Acquire, |idle| {
+        Some(idle.saturating_sub(bytes))
+    });
+}
+
+/// Elsewhere nothing is locked, so there is nothing to report.
+#[cfg(not(all(target_os = "linux", not(miri))))]
+pub(crate) fn pool_idle_added(_bytes: usize) {}
+
+/// Elsewhere nothing is locked, so there is nothing to report.
+#[cfg(not(all(target_os = "linux", not(miri))))]
+pub(crate) fn pool_idle_removed(_bytes: usize) {}
 
 /// A charge made by [`try_charge`] that is given back when this is dropped, unless it was
 /// [kept](Charged::keep): a mapping that fails, or a callback of a cache that panics during

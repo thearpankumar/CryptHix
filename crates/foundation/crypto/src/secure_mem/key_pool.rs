@@ -1,13 +1,16 @@
 //! The arenas of key slots and the fallback from one level to the next.
 
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::secure_mem::arena::Arena;
+use crate::secure_mem::buffer_pool::BufferPool;
 use crate::secure_mem::fork_generation::{self, Generation};
 use crate::secure_mem::lock_budget::Budget;
 use crate::secure_mem::region::{Refusal, Region};
-use crate::secure_mem::{Config, Fallback, KeySlot, Level, MemError, Status};
+use crate::secure_mem::{
+    Config, Fallback, KeySlot, Level, MemError, Reclaim, Status, register_reclaimer,
+};
 
 /// Levels a key arena is tried at, strongest first.
 const TIERS: [Level; 4] = [
@@ -27,6 +30,9 @@ pub(crate) struct KeyPool {
     config: Config,
     generation: Generation,
     state: Mutex<PoolState>,
+    /// Idle node-sized buffers of this fork generation, registered to give their memory back
+    /// when a working buffer is refused.
+    buffers: Arc<BufferPool>,
 }
 
 #[derive(Default)]
@@ -40,11 +46,20 @@ struct PoolState {
 impl KeyPool {
     /// An empty pool; nothing is mapped until the first key or [`reserve`](KeyPool::reserve).
     pub(crate) fn new(config: Config) -> Self {
+        let buffers = Arc::new(BufferPool::new());
+        let weak: Weak<dyn Reclaim> = Arc::downgrade(&buffers) as _;
+        register_reclaimer(weak);
         Self {
             config,
             generation: fork_generation::current(),
             state: Mutex::new(PoolState::default()),
+            buffers,
         }
+    }
+
+    /// The pool of idle node-sized buffers.
+    pub(crate) fn buffers(&self) -> Arc<BufferPool> {
+        Arc::clone(&self.buffers)
     }
 
     /// Whether this process made the pool, in its fork generation. A child forked from it
@@ -111,6 +126,7 @@ impl KeyPool {
             buffer_reason: None,
             cache_share: 0,
             cache_locked: 0,
+            pool_idle: 0,
             minimum: self.config.minimum(),
             key_slots_used: state.arenas.iter().map(|arena| arena.used()).sum(),
             key_slots_total: state.arenas.iter().map(|arena| arena.slots()).sum(),

@@ -166,6 +166,20 @@ impl<T: Copy + Default> SecretVec<T> {
         }
     }
 
+    /// Whether this process made the vector's memory, rather than inheriting it across `fork`
+    /// (an empty vector has none and is always this process's).
+    pub(crate) fn in_this_process(&self) -> bool {
+        self.region.as_ref().is_none_or(Region::in_this_process)
+    }
+
+    /// Makes the vector look inherited across `fork`, for tests.
+    #[cfg(test)]
+    pub(crate) fn pretend_inherited(&mut self) {
+        if let Some(region) = &mut self.region {
+            region.pretend_inherited();
+        }
+    }
+
     /// The protection the values got; `None` for an empty vector, which maps nothing.
     pub(crate) fn level(&self) -> Option<Level> {
         self.region.as_ref().map(Region::level)

@@ -117,10 +117,6 @@ fn register_in(registry: &Registry, cache: Weak<dyn Reclaim>) {
 }
 
 /// Whether this thread is inside a cache's `reclaim`, where no second round is made.
-#[cfg_attr(
-    not(all(target_os = "linux", not(miri))),
-    expect(dead_code, reason = "only Linux locks memory")
-)]
 pub(crate) fn reclaiming_here() -> bool {
     RECLAIMING.with(Cell::get)
 }

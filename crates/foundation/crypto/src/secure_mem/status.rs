@@ -36,6 +36,10 @@ pub struct Status {
     pub cache_share: usize,
     /// The bytes cache buffers hold locked now.
     pub cache_locked: usize,
+    /// The bytes the pool of node-sized buffers keeps locked and idle now: charged to the caches'
+    /// share like a cache entry, held by no cache, and given back to a working buffer that needs
+    /// the room (`SecretBuf::try_zeroed_pooled`).
+    pub pool_idle: usize,
     /// The minimum the pool enforces for keys; before it is set up (`initialised` is `false`),
     /// that of [`Config::default`](crate::secure_mem::Config::default).
     pub minimum: Level,

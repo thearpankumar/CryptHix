@@ -32,7 +32,18 @@
 //! call rather than raise `SIGBUS` at a later write (the fault handler, `secretmem_fault` in
 //! `mm/secretmem.c`, returns `VM_FAULT_SIGBUS` past the limit).
 //!
-//! The key pool is process-wide, and so is the state that goes with it: on Linux the lock budget's
+//! Opening a small blob (a tree node, 3 to 15 KB) maps, guards, locks, wipes and unmaps a block
+//! of its own, 16 microseconds at 9 KB, which was a third of the time of a node read. So
+//! [`SecretBuf::try_zeroed_pooled`], which the AEAD `open` and the node caches use for buffers
+//! of up to 16 KiB, keeps the mappings of buffers that were dropped, wiped whole, up to 8 of
+//! each size in pages, and hands one out again: nothing weaker than a buffer of its own (its own
+//! mapping between two guard pages, locked, out of dumps and forked children), charged to the
+//! caches' share of the lock limit like a cache entry, given back to a working buffer that
+//! needs the room, and reported apart in [`Status::pool_idle`]. A forked child starts with a
+//! pool of its own.
+//!
+//! The key pool is process-wide, and so is the state that goes with it: the pool of idle
+//! node-sized buffers (inside the key pool, so one for each fork generation), on Linux the lock budget's
 //! counts of locked bytes (the share kept for keys is read from the pool), the weakest level a buffer got and why the
 //! latest fell below locked, for [`status`](fn@status), and the fork generation with its marker
 //! page, and the list of caches that [`register_reclaimer`] keeps (weak references, so a dropped cache is forgotten; one list for each fork generation behind an atomic pointer, so a forked child never waits on its parent's lock), which a refused working charge asks for locked memory before a buffer falls a level, and the count of working charges that wait for it. These are the crate's only global state (backlog rule 6).
@@ -140,6 +151,7 @@
 
 mod arena;
 mod buffer_level;
+mod buffer_pool;
 mod config;
 mod fallback;
 mod fork_generation;

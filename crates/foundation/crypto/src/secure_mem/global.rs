@@ -112,7 +112,7 @@ pub fn status() -> Status {
     // the pool up); off Linux and under Miri nothing is ever locked.
     #[cfg(all(target_os = "linux", not(miri)))]
     if status.initialised {
-        (status.cache_share, status.cache_locked) = lock_budget::cache_report();
+        (status.cache_share, status.cache_locked, status.pool_idle) = lock_budget::cache_report();
     }
     status
 }
@@ -127,6 +127,7 @@ fn no_pool() -> Status {
         buffer_reason: None,
         cache_share: 0,
         cache_locked: 0,
+        pool_idle: 0,
         minimum: Config::default().minimum(),
         key_slots_used: 0,
         key_slots_total: 0,
@@ -138,6 +139,11 @@ fn no_pool() -> Status {
 /// A free key slot from the process-wide pool.
 pub(crate) fn take_key_slot() -> Result<KeySlot, MemError> {
     pool().slot()
+}
+
+/// The pool of idle node-sized buffers of this process's key pool (its fork generation's).
+pub(crate) fn buffer_pool() -> std::sync::Arc<crate::secure_mem::buffer_pool::BufferPool> {
+    pool().buffers()
 }
 
 /// Sets up this process's pool with [`Config::default`] if there is none yet, as the first

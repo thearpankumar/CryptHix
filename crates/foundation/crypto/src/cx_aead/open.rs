@@ -106,7 +106,8 @@ pub fn open_key<K: KeyMaterial>(key: &SealKey, aad: &Aad, sealed: &[u8]) -> Resu
 pub fn open_detailed(key: &SealKey, aad: &Aad, sealed: &[u8]) -> Result<SecretBuf, OpenCause> {
     let parts = Parts::split(sealed)?;
     let a = parts.check_commitment(key, aad)?;
-    let mut plaintext = SecretBuf::try_zeroed(parts.ciphertext.len()).map_err(OpenCause::Memory)?;
+    let mut plaintext =
+        SecretBuf::try_zeroed_pooled(parts.ciphertext.len()).map_err(OpenCause::Memory)?;
     parts.decrypt_into(key, aad, &a, plaintext.as_mut_slice())?;
     Ok(plaintext)
 }
