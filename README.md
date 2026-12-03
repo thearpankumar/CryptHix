@@ -7,7 +7,7 @@ Your editors, compilers and AI tools work on it unchanged. Thieves, malware and 
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Commercial license available](https://img.shields.io/badge/commercial%20license-available-purple.svg)](docs/COMMERCIAL.md)
-[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha%20%2F%20design-orange.svg)](docs/project-vision.md#14-roadmap)
+[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha%20%2F%20unaudited-orange.svg)](docs/project-vision.md#14-roadmap)
 [![Rust: stable](https://img.shields.io/badge/rust-stable-b7410e.svg?logo=rust)](https://www.rust-lang.org)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational.svg?logo=linux&logoColor=white)](#roadmap)
 [![Dev Container](https://img.shields.io/badge/dev%20container-ready-2496ed.svg?logo=docker&logoColor=white)](.devcontainer/devcontainer.json)
@@ -19,7 +19,7 @@ Your editors, compilers and AI tools work on it unchanged. Thieves, malware and 
 
 ---
 
-> **Project status:** CryptHix is in the design phase. No code has been written yet, and nothing in this repository should be used to protect real data. Everything below describes the planned product. Unaudited cryptography is experimental until the external audit that gates 1.0.
+> **Project status:** CryptHix is pre-alpha. The Phase 1 engine (encryption pipeline, key hierarchy, KEK rotation, local store) and the `crypthix` command line (`init`, `put`, `get`, `verify`, `rotate`, `status`) exist and are tested, but nothing has been audited, and nothing in this repository should be used to protect real data. The daemon, the filesystem mount, per-program policy, the guard, snapshots and remote backends are not built yet: the sections below that describe them describe the planned product. Unaudited cryptography is experimental until the external audit that gates 1.0.
 
 ## What it is
 

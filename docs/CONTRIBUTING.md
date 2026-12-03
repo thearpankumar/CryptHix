@@ -1,6 +1,6 @@
 # Contributing to CryptHix
 
-Thank you for your interest in CryptHix. The project is in its design phase, so please open an issue to discuss a change before sending a pull request.
+Thank you for your interest in CryptHix. The project is pre-alpha: the Phase 1 engine and command line exist and are unaudited, and the daemon, filesystem and later phases are still design. Please open an issue to discuss a change before sending a pull request.
 
 ## Contributor License Agreement
 

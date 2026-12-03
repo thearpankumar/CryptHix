@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| Status | Vision draft v2, pre-code |
+| Status | Vision draft v2; Phase 1 (engine and CLI) is built and unaudited, the rest is planned |
 | Owner | Arpan ([@thearpankumar](https://github.com/thearpankumar)) |
 | Date | 2026-10-27 |
 | Formats | [On-disk format spec](format-spec.md) (format 0, draft) |
