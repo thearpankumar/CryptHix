@@ -13,6 +13,9 @@ use crate::shard::build_shard::shard_header_aad;
 use crate::shard::shard_header::ShardHeader;
 use crate::shard::{SEALED_HEADER_LEN, ShardExpect};
 
+/// The size of a stripe from which the shard hash and the pack hash are worked out on two threads.
+const CONCURRENT_HASH_FROM: usize = 1 << 20;
+
 /// Checks `file` against `expect` and returns the pack it holds, as a [`VerifiedPack`]: the only
 /// way to open a pack header or read a blob (FS-64, T-47).
 ///
@@ -36,8 +39,23 @@ pub fn open_shard<'file>(
     file: &'file [u8],
 ) -> Result<VerifiedPack<'file>, ReadError> {
     let layout = FormatError::Layout;
+    // The two hashes of a large shard run on two threads (a pack of 4 MiB takes about 3 ms to
+    // hash twice): the pack's hash is worked out ahead from where the stripe lies in a file that
+    // has the shape of a shard, and used below only for exactly that stripe. No check is
+    // reordered: the shard ID is still compared first, the header and the layout next.
+    let ahead = Preamble::parse(file)
+        .ok()
+        .and_then(|(_, body)| body.get(SEALED_HEADER_LEN..))
+        .filter(|stripe| stripe.len() >= CONCURRENT_HASH_FROM);
     // Hash32 compares in constant time (FS-15); a shard ID is never all zero.
-    let id = hash::hash(HashLabel::ShardId, file);
+    let (id, ahead) = match ahead {
+        Some(stripe) => std::thread::scope(|scope| {
+            let pack = scope.spawn(|| hash::hash(HashLabel::Pack, stripe));
+            let id = hash::hash(HashLabel::ShardId, file);
+            (id, pack.join().ok().map(|hashed| (stripe, hashed)))
+        }),
+        None => (hash::hash(HashLabel::ShardId, file), None),
+    };
     let expected =
         Hash32::try_from_bytes(*expect.shard_id.as_bytes()).map_err(|_| FormatError::ShardHash)?;
     if id != expected {
@@ -75,7 +93,10 @@ pub fn open_shard<'file>(
         return Err(layout.into());
     }
     let pack = &stripe[..usize::try_from(pack_len).map_err(|_| layout)?];
-    let pack_hash = hash::hash(HashLabel::Pack, pack);
+    let pack_hash = match ahead {
+        Some((stripe, hashed)) if stripe.len() == pack.len() => hashed,
+        _ => hash::hash(HashLabel::Pack, pack),
+    };
     if pack_hash != header.pack_hash || pack_hash != expect.pack_hash {
         return Err(FormatError::ShardHash.into());
     }
@@ -102,6 +123,41 @@ mod tests {
     /// What `open_shard` says, without the pack.
     fn run(keys: &PackKeys, expect: &ShardExpect, file: &[u8]) -> Result<(), ReadError> {
         open_shard(keys, expect, file).map(|_| ())
+    }
+
+    /// A pack from 1 MiB up is hashed on two threads; it opens, and every damage and every
+    /// wrong expectation is the error it is for a small one.
+    #[test]
+    fn a_large_shard_opens_and_is_refused_as_a_small_one_is() {
+        let blob = vec![5u8; 700_000];
+        let pack = crate::pack::build_pack(
+            &keys(),
+            crate::pack::PackKind::Data,
+            &[(crate::pack::test_support::data_key(1), &blob)],
+        )
+        .expect("builds");
+        assert!(pack.bytes().len() >= CONCURRENT_HASH_FROM);
+        let shard = build_shard(&keys(), &pack).expect("builds");
+        let expect = expect_for(shard.bytes(), &pack);
+        let opened = open_shard(&keys(), &expect, shard.bytes()).expect("opens");
+        assert_eq!(opened.as_bytes(), pack.bytes());
+        let mut wrong = expect;
+        wrong.pack_hash = hash::hash(HashLabel::Pack, b"another pack");
+        assert_eq!(
+            run(&keys(), &wrong, shard.bytes()),
+            err(FormatError::ShardHash)
+        );
+        let mut bytes = shard.bytes().to_vec();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        assert_eq!(run(&keys(), &expect, &bytes), err(FormatError::ShardHash));
+        // A file that is a shard in shape but not in name: the shard ID decides first.
+        let mut other = expect;
+        other.shard_id = ShardId::try_from_bytes([9; 32]).expect("non-zero");
+        assert_eq!(
+            run(&keys(), &other, shard.bytes()),
+            err(FormatError::ShardHash)
+        );
     }
 
     #[test]

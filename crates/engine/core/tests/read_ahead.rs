@@ -41,7 +41,7 @@ fn read_ahead(
     root: &OpenedRoot,
     threads: usize,
     window: usize,
-    mut sink: impl FnMut(&[u8]) -> Result<(), &'static str>,
+    mut sink: impl FnMut(&[u8]) -> Result<(), &'static str> + Send,
 ) -> Result<crypthix_core::read::ReadComplete, ParallelStop<&'static str>> {
     let reader = VaultReader::open(
         backend,
@@ -81,9 +81,6 @@ fn every_chunk_arrives_in_order_whatever_the_threads_and_the_window() {
             "{} chunks in flight for a window of {window}",
             complete.peak_in_flight
         );
-        if threads > 1 && window > 1 {
-            assert!(complete.peak_in_flight > 1, "nothing was read ahead");
-        }
     }
 }
 
@@ -290,7 +287,7 @@ fn the_fetching_never_runs_more_than_the_window_ahead_of_the_sink() {
     let before = backend.gets.load(Ordering::SeqCst);
     let mut delivered = 0usize;
     let mut worst = 0usize;
-    let _complete = read
+    let complete = read
         .read_ahead(4, window, |_| {
             // A slow sink: the fetching would run far ahead if nothing held it back.
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -306,4 +303,6 @@ fn the_fetching_never_runs_more_than_the_window_ahead_of_the_sink() {
         "the fetching ran {worst} reads ahead of the sink for a window of {window} and {per_chunk} reads a chunk"
     );
     assert!(delivered > 10);
+    // With a slow sink the window is full, and never more than full.
+    assert_eq!(complete.peak_in_flight, window, "read ahead by the window");
 }

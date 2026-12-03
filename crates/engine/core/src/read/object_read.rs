@@ -272,8 +272,11 @@ impl<'a> ObjectRead<'a> {
         mut self,
         threads: usize,
         window: usize,
-        mut sink: impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<ReadComplete, ParallelStop<E>> {
+        mut sink: impl FnMut(&[u8]) -> Result<(), E> + Send,
+    ) -> Result<ReadComplete, ParallelStop<E>>
+    where
+        E: Send,
+    {
         let total = self.manifest.chunks.len();
         let (threads, window) = (threads.max(1), window.max(1));
         if self.failed || self.next != 0 {
@@ -304,23 +307,30 @@ impl<'a> ObjectRead<'a> {
         }
     }
 
-    fn run_ahead<E>(
+    /// The pipeline of [`read_ahead`](Self::read_ahead): this thread fetches the packs and finds
+    /// each chunk's sealed bytes (the pack cache and the location tree are not shared),
+    /// `threads` workers check each blob's length and hash and open it, and one more thread puts
+    /// the opened chunks in order, feeds the plaintext MAC and hands them to the sink. The
+    /// fetching waits for a credit that the last thread gives back for each chunk it has handed
+    /// over, so at most `window` chunks are in flight.
+    fn run_ahead<E: Send>(
         &mut self,
         threads: usize,
         window: usize,
         total: usize,
         peak: &mut usize,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+        sink: &mut (dyn FnMut(&[u8]) -> Result<(), E> + Send),
     ) -> Result<(), ParallelStop<E>> {
-        use std::collections::BTreeMap;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::mpsc;
         use std::sync::{Arc, Mutex};
 
         let stop = AtomicBool::new(false);
+        let handed = AtomicUsize::new(0);
         let (jobs, job_queue) = mpsc::sync_channel::<Job>(window);
         let job_queue = Arc::new(Mutex::new(job_queue));
         let (done_tx, done_rx) = mpsc::channel::<Done>();
+        let (credit_tx, credit_rx) = mpsc::channel::<()>();
         let (reader, locations, packs) = (
             self.reader,
             &mut self.locations,
@@ -329,8 +339,8 @@ impl<'a> ObjectRead<'a> {
         let (keys, class, mac) = (&self.keys, self.manifest.class, &mut self.mac);
         let (object_id, chunks) = (&self.manifest.object_id, &self.manifest.chunks);
         let count = total as u64;
-        let mut result = Ok(());
-        std::thread::scope(|scope| {
+        let mut fetch_error = None;
+        let handing = std::thread::scope(|scope| {
             for _ in 0..threads {
                 let (queue, done, stop) = (Arc::clone(&job_queue), done_tx.clone(), &stop);
                 scope.spawn(move || {
@@ -338,77 +348,57 @@ impl<'a> ObjectRead<'a> {
                 });
             }
             drop(done_tx);
-            let mut pending: BTreeMap<usize, Result<OpenedChunk, ReadError>> = BTreeMap::new();
-            let (mut sent, mut delivered) = (0usize, 0usize);
-            let mut jobs = Some(jobs);
-            'read: while delivered < total {
-                // Hand over every chunk that is next in order and already opened.
-                while let Some(opened) = pending.remove(&delivered) {
-                    match opened {
-                        Ok(chunk) => {
-                            mac.update(chunk.as_slice());
-                            if let Err(error) = sink(chunk.as_slice()) {
-                                result = Err(ParallelStop::Sink(error));
-                                break 'read;
-                            }
-                            delivered += 1;
-                        }
-                        Err(error) => {
-                            result = Err(ParallelStop::Read(error));
-                            break 'read;
-                        }
+            let (handed, stop_flag) = (&handed, &stop);
+            let deliverer = scope.spawn(move || {
+                let outcome = hand_over_in_order(&done_rx, total, mac, sink, &credit_tx, handed);
+                // However it ended, the fetching and the workers are told to stop.
+                stop_flag.store(true, Ordering::Relaxed);
+                outcome
+            });
+            let (mut sent, mut credits) = (0usize, window);
+            while sent < total {
+                if credits == 0 {
+                    // The credit of a chunk handed over; none comes if the hand-over ended.
+                    if credit_rx.recv().is_err() {
+                        break;
                     }
+                    credits += 1;
                 }
-                if delivered == total {
+                while credit_rx.try_recv().is_ok() {
+                    credits += 1;
+                }
+                if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if sent < total && sent - delivered < window {
-                    match fetch_sealed_from(
-                        reader,
-                        locations,
-                        packs,
-                        object_id,
-                        sent,
-                        &chunks[sent],
-                    ) {
-                        Ok(sealed) => {
-                            let Some(queue) = &jobs else { break };
-                            if queue.send((sent, sealed)).is_err() {
-                                result = Err(ParallelStop::Read(FormatError::ChunkList.into()));
-                                break;
-                            }
-                            sent += 1;
-                            *peak = (*peak).max(sent - delivered);
-                        }
-                        Err(error) => {
-                            // Chunks before this one that are already opened are not handed
-                            // over: the read has failed and the caller discards what it has.
-                            result = Err(ParallelStop::Read(error));
+                match fetch_blob_from(reader, locations, packs, object_id, sent, &chunks[sent]) {
+                    Ok(sealed) => {
+                        if jobs.send((sent, sealed)).is_err() {
                             break;
                         }
+                        sent += 1;
+                        credits -= 1;
+                        *peak = (*peak).max(sent - handed.load(Ordering::Relaxed));
                     }
-                    // Take what is ready without waiting.
-                    while let Ok((index, opened)) = done_rx.try_recv() {
-                        pending.insert(index, opened);
-                    }
-                } else {
-                    // The window is full or everything is sent: wait for the next result.
-                    if let Ok((index, opened)) = done_rx.recv() {
-                        pending.insert(index, opened);
-                    } else {
-                        result = Err(ParallelStop::Read(FormatError::ChunkList.into()));
+                    Err(error) => {
+                        fetch_error = Some(error);
+                        stop.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
             }
-            // End the workers: no more jobs, queued ones are dropped unopened.
-            stop.store(true, Ordering::Relaxed);
-            jobs = None;
+            // No more jobs: the workers end, then the hand-over sees the results end.
             drop(jobs);
-            drop(pending);
-            while done_rx.recv().is_ok() {}
+            deliverer.join()
         });
-        result
+        match handing {
+            Ok(Ok(())) => Ok(()),
+            // A failure the hand-over met (a chunk that failed a check, a sink that failed) comes
+            // before any failure of the fetching, which is for a later chunk.
+            Ok(Err(Some(stop))) => Err(stop),
+            Ok(Err(None)) | Err(_) => Err(ParallelStop::Read(
+                fetch_error.unwrap_or_else(|| FormatError::ChunkList.into()),
+            )),
+        }
     }
 
     /// Ends the read: every chunk must have been read and the MAC of their plaintext must be the
@@ -470,11 +460,13 @@ fn open_worker(
             continue;
         }
         let chunk = &chunks[index];
-        let result = ObjectOpener::new(keys, class, count).open(
-            &mut decompressor,
-            &ChunkEntry::new(chunk.blob_id, chunk.plain_len),
-            &sealed,
-        );
+        let result = check_sealed(chunk, &sealed).and_then(|()| {
+            ObjectOpener::new(keys, class, count).open(
+                &mut decompressor,
+                &ChunkEntry::new(chunk.blob_id, chunk.plain_len),
+                &sealed,
+            )
+        });
         if done.send((index, result)).is_err() {
             break;
         }
@@ -486,6 +478,21 @@ fn open_worker(
 /// the pack a batch found) and the pack reader, every check of the pack and of its header entry,
 /// then the blob's length and hash against the signed list. Nothing is decrypted.
 fn fetch_sealed_from<'a>(
+    reader: &VaultReader<'a>,
+    locations: &mut Locations<'a>,
+    chunk_packs: Option<&[PackId]>,
+    object_id: &crypthix_types::id::ObjectId,
+    index: usize,
+    chunk: &ManifestChunk,
+) -> Result<Vec<u8>, ReadError> {
+    let sealed = fetch_blob_from(reader, locations, chunk_packs, object_id, index, chunk)?;
+    check_sealed(chunk, &sealed)?;
+    Ok(sealed)
+}
+
+/// The blob of chunk number `index` as its pack gives it, with the pack's own checks and the
+/// length against the signed list, and no more: [`check_sealed`] is the hash.
+fn fetch_blob_from<'a>(
     reader: &VaultReader<'a>,
     locations: &mut Locations<'a>,
     chunk_packs: Option<&[PackId]>,
@@ -506,13 +513,48 @@ fn fetch_sealed_from<'a>(
         IndirectSource::new(reader.packs(), MetaKind::Index, locations, &reader.table)
             .read_of_len(&loc_key, chunk.ct_len)?
     };
-    // The blob the pack gave must be the one the signed list names, by length and hash.
+    Ok(sealed)
+}
+
+/// The blob the pack gave must be the one the signed list names, by length and hash.
+fn check_sealed(chunk: &ManifestChunk, sealed: &[u8]) -> Result<(), ReadError> {
     if u64::try_from(sealed.len()) != Ok(chunk.ct_len)
-        || hash::hash(HashLabel::Blob, &sealed) != chunk.ct_hash
+        || hash::hash(HashLabel::Blob, sealed) != chunk.ct_hash
     {
         return Err(FormatError::Binding.into());
     }
-    Ok(sealed)
+    Ok(())
+}
+
+/// The last thread of [`ObjectRead::read_ahead`]: takes the opened chunks as they come, puts them
+/// in order, feeds the plaintext MAC and hands each to the sink, then gives its credit back.
+/// `Err(None)` means the results ended before the last chunk (the fetching failed or stopped).
+fn hand_over_in_order<E>(
+    done: &std::sync::mpsc::Receiver<Done>,
+    total: usize,
+    mac: &mut Mac,
+    sink: &mut (dyn FnMut(&[u8]) -> Result<(), E> + Send),
+    credits: &std::sync::mpsc::Sender<()>,
+    handed: &std::sync::atomic::AtomicUsize,
+) -> Result<(), Option<ParallelStop<E>>> {
+    let mut pending = std::collections::BTreeMap::new();
+    let mut next = 0usize;
+    while next < total {
+        let Ok((index, opened)) = done.recv() else {
+            return Err(None);
+        };
+        pending.insert(index, opened);
+        while let Some(opened) = pending.remove(&next) {
+            let chunk = opened.map_err(|error| Some(ParallelStop::Read(error)))?;
+            mac.update(chunk.as_slice());
+            sink(chunk.as_slice()).map_err(|error| Some(ParallelStop::Sink(error)))?;
+            next += 1;
+            handed.store(next, std::sync::atomic::Ordering::Relaxed);
+            // The fetching may already have ended; nothing is lost then.
+            let _ = credits.send(());
+        }
+    }
+    Ok(())
 }
 
 /// The DEK a key-table entry wraps, opened under the epoch the entry names.
