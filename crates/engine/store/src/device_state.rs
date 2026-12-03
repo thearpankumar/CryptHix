@@ -369,6 +369,33 @@ pub fn read_state(fs: &dyn Fs, key: &MacKey, enrolled: bool) -> Result<StateRead
         .map_err(|_| StateError::Format(FormatError::StateLost))
 }
 
+/// The Argon2id parameters recorded in `device/state.chx`, read **without checking its MAC**.
+///
+/// The record is under `MAC(K_state, ..)`, whose key comes from the root key, which only an
+/// unlock gives. A caller that wants to refuse a slot that asks for more work than the device
+/// recorded *before* it runs the slot's KDF (FS-41, M-10) can only use these numbers as a hint:
+/// they are used to refuse and never to allow. A forged record that is lower makes an unlock
+/// refuse, which is no worse than deleting the state (`StateLost`); a forged record that is
+/// higher allows nothing the ceilings of FS-41 do not, and the caller still compares the
+/// opened slot with the record of the verified state afterwards. A file that is missing or does
+/// not parse gives no hint.
+#[must_use]
+pub fn unauthenticated_slot_params(fs: &dyn Fs) -> Vec<SlotParams> {
+    let Ok(bytes) = fs.read_at(Path::new(STATE_PATH), 0, 1 << 17, true) else {
+        return Vec::new();
+    };
+    let Ok((preamble, body)) = Preamble::parse(&bytes) else {
+        return Vec::new();
+    };
+    if preamble.file_type() != FileType::DeviceState {
+        return Vec::new();
+    }
+    let Some(split) = body.len().checked_sub(MAC_LEN) else {
+        return Vec::new();
+    };
+    DeviceState::decode(&body[..split]).map_or_default(|state| state.slot_params)
+}
+
 /// Whether the device holds its device key file, which is what enrolment leaves.
 ///
 /// # Errors

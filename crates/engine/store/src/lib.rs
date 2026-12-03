@@ -14,7 +14,7 @@ mod vault_dir;
 
 pub use device_state::{
     DeviceState, MAX_SLOT_PARAMS, SlotParams, StateError, StateRead, is_enrolled, read_state,
-    retrust_state, state_key, write_state,
+    retrust_state, state_key, unauthenticated_slot_params, write_state,
 };
 #[cfg(target_os = "linux")]
 pub use fs::RealFs;

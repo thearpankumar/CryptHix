@@ -2,12 +2,15 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::sim_fs::{IMAGES, SimFs};
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::{KdfKey, MacKey};
+use crypthix_store::Fs;
 use crypthix_store::{
     DeviceState, MAX_SLOT_PARAMS, SlotParams, StateError, StateRead, read_state, retrust_state,
-    state_key, write_state,
+    state_key, unauthenticated_slot_params, write_state,
 };
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, RootSeq, SlotId, VaultId};
@@ -283,4 +286,42 @@ fn the_errors_of_the_state_say_what_failed_and_chain_their_cause() {
     let io = crypthix_store::LockError::Io(std::io::Error::other("secret/path"));
     assert!(io.source().is_some());
     assert!(!io.to_string().contains("secret"));
+}
+
+#[test]
+fn the_unauthenticated_slot_record_is_a_hint_that_needs_no_key() {
+    let fs = SimFs::with_layout();
+    assert_eq!(
+        unauthenticated_slot_params(&fs),
+        Vec::<SlotParams>::new(),
+        "no file"
+    );
+    let one = state(5, 9);
+    write_state(&fs, &key(1), &one).expect("writes");
+    assert_eq!(unauthenticated_slot_params(&fs), one.slot_params);
+    // A wrong MAC key is not asked for: the record is the same hint, which is why it may only
+    // be used to refuse.
+    assert!(matches!(
+        read_state(&fs, &key(2), true),
+        Err(StateError::Format(FormatError::StateLost))
+    ));
+    assert_eq!(unauthenticated_slot_params(&fs), one.slot_params);
+}
+
+#[test]
+fn a_damaged_state_file_gives_no_hint_and_no_panic() {
+    let fs = SimFs::with_layout();
+    let file = state(5, 9).to_file(&key(1)).expect("seals");
+    for cut in [0, 1, 15, 16, file.len() - 33, file.len() - 1] {
+        fs.remove(Path::new("device/state.chx")).expect("removes");
+        fs.create_synced(Path::new("device/state.chx"), &file[..cut])
+            .expect("writes");
+        let _ = unauthenticated_slot_params(&fs);
+    }
+    let mut junk = file.clone();
+    junk[0] ^= 1;
+    fs.remove(Path::new("device/state.chx")).expect("removes");
+    fs.create_synced(Path::new("device/state.chx"), &junk)
+        .expect("writes");
+    assert_eq!(unauthenticated_slot_params(&fs), Vec::<SlotParams>::new());
 }
