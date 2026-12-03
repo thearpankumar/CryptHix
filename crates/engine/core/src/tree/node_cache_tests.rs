@@ -795,9 +795,14 @@ mod share_model {
         for n in 1..=3 {
             put(&cache, n);
         }
+        // A node that finds the share full is kept at its second miss: the first asks once.
         full_once.store(true, Ordering::SeqCst);
         put(&cache, 4);
-        assert_eq!(calls.load(Ordering::SeqCst), 5, "the retry asked again");
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "the first miss asked once");
+        assert_eq!(cache.len(), 3, "and kept nothing");
+        full_once.store(true, Ordering::SeqCst);
+        put(&cache, 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 6, "the retry asked again");
         assert!(cache.probe().reclaim(1) > 0);
     }
 
@@ -815,13 +820,16 @@ mod share_model {
             .map(|n| cache.lookup(&key(n)).expect("kept"))
             .collect();
         full.store(true, Ordering::SeqCst);
-        // The share is full and every node is held: letting one go would free nothing.
+        // The share is full and every node is held: letting one go would free nothing. (A node
+        // that finds the share full is looked at at its second miss, so each is put twice.)
+        put(&cache, 4);
         put(&cache, 4);
         assert_eq!((cache.len(), cache.stats().evictions), (3, 0));
         assert_eq!(cache.recount_locked(), cache.locked_bytes());
         // One reader lets go: only that node is let go, and the retry still finds no room.
         let mut held = held;
         drop(held.remove(0));
+        put(&cache, 5);
         put(&cache, 5);
         assert_eq!((cache.len(), cache.stats().evictions), (2, 1));
         assert_eq!(cache.recount_locked(), cache.locked_bytes());
@@ -849,6 +857,15 @@ mod share_model {
         for n in 1..=3 {
             put(&cache, n);
         }
+        // The first miss of a node that finds the share full keeps nothing and lets nothing go;
+        // the second does.
+        armed.store(true, Ordering::SeqCst);
+        put(&cache, 4);
+        assert_eq!(
+            (cache.len(), cache.stats().evictions),
+            (3, 0),
+            "a first miss"
+        );
         armed.store(true, Ordering::SeqCst);
         put(&cache, 4);
         assert_eq!(
@@ -858,6 +875,53 @@ mod share_model {
         );
         assert!(cache.lookup(&key(1)).is_none() && cache.lookup(&key(4)).is_some());
         assert_eq!(cache.recount_locked(), cache.locked_bytes());
+    }
+
+    /// Under a full share a node is kept at its second miss and not at its first (a lookup of a
+    /// random object reads a leaf it will not read again: keeping it costs a mapped buffer and
+    /// the eviction of another, which was 40 of 130 microseconds of a cold lookup), and the cache
+    /// remembers only the last 4,096 first misses.
+    #[test]
+    fn under_a_full_share_a_node_is_kept_at_its_second_miss_and_first_misses_are_bounded() {
+        let (full, calls) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let cache = NodeCache::with_allocator(usize::MAX, allocator(&full, &calls));
+        for n in 1..=3 {
+            put(&cache, n);
+        }
+        full.store(true, Ordering::SeqCst);
+        put(&cache, 4);
+        assert_eq!((cache.len(), cache.stats().evictions), (3, 0), "first miss");
+        assert!(cache.lookup(&key(4)).is_none());
+        // The share has room again: a node is kept at once, as ever, whatever it missed before.
+        full.store(false, Ordering::SeqCst);
+        put(&cache, 5);
+        assert!(
+            cache.lookup(&key(5)).is_some(),
+            "no admission rule without pressure"
+        );
+        // Full again: 4 was seen once, so its next miss is its second.
+        full.store(true, Ordering::SeqCst);
+        put(&cache, 4);
+        assert_eq!(cache.stats().evictions, 1, "second miss: kept, one let go");
+        // 4,096 other first misses push a remembered one out: node 6 needs two misses again.
+        put(&cache, 6);
+        for n in 0..4096_u32 {
+            let mut other = key(7);
+            other.blob_hash[..4].copy_from_slice(&n.to_be_bytes());
+            cache.insert(other, &node(7), 0, 1, None);
+        }
+        let before = cache.stats().evictions;
+        put(&cache, 6);
+        assert_eq!(
+            cache.stats().evictions,
+            before,
+            "forgotten: a first miss again"
+        );
+        put(&cache, 6);
+        assert!(cache.stats().evictions > before, "and then its second");
     }
 
     /// Nodes that no reader holds but that would not free enough for the new one are not let go:

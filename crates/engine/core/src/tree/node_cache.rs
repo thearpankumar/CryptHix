@@ -131,6 +131,36 @@ pub(crate) struct CachedNode {
     locked: usize,
 }
 
+/// How many first misses a cache remembers.
+const GHOSTS: usize = 4096;
+
+/// The nodes that missed once while the share was full, by a hash of their keys.
+#[derive(Default)]
+struct Ghosts {
+    hasher: std::hash::RandomState,
+    seen: std::collections::HashSet<u64>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl Ghosts {
+    /// Whether `key` missed before (and forgets it), else remembers it.
+    fn seen_before(&mut self, key: &NodeKey) -> bool {
+        use std::hash::BuildHasher;
+        let hash = self.hasher.hash_one(key);
+        if self.seen.remove(&hash) {
+            return true;
+        }
+        if self.order.len() >= GHOSTS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(hash);
+        self.order.push_back(hash);
+        false
+    }
+}
+
 struct Slot {
     node: Arc<CachedNode>,
     tick: u64,
@@ -145,11 +175,18 @@ struct State {
     /// The bytes of the lock limit the held nodes take from the caches' share.
     locked: usize,
     stats: NodeCacheStats,
+    /// Hashes of the nodes that missed when the share was full and were not kept.
+    ghosts: Ghosts,
 }
 
 /// A cache of verified tree nodes, bounded in bytes: see the module documentation for what it holds,
 /// what it never answers and what it counts. It is shared by threads (`&NodeCache`); no lock is
 /// held while a backend is read or a caller's code runs.
+///
+/// While the caches' share of locked memory has room a node is kept at its first read. When the
+/// share is full a node is kept at its second miss only (the first is remembered by a hash of
+/// its key, up to 4,096 of them): a read of a node that is not asked for again would otherwise
+/// map a buffer and let another node go for nothing.
 pub struct NodeCache {
     limit: usize,
     shared: Arc<Shared>,
@@ -229,6 +266,7 @@ impl NodeCache {
                     bytes: 0,
                     locked: 0,
                     stats: NodeCacheStats::default(),
+                    ghosts: Ghosts::default(),
                 }),
             }),
         }
@@ -360,14 +398,6 @@ impl NodeCache {
             refuse(self);
             return;
         }
-        let Ok(items) = item_ranges(plain) else {
-            return;
-        };
-        let weight = Self::weight(plain.len(), items.len(), locator.as_ref());
-        if weight > self.limit {
-            refuse(self);
-            return;
-        }
         // A node already kept costs nothing: no buffer is made, and nothing is let go for it.
         if self
             .shared
@@ -377,10 +407,19 @@ impl NodeCache {
         {
             return;
         }
-        let Some(secret) = self.allocate(plain) else {
+        // The buffer first, so that a node that is not admitted (below) costs no parsing.
+        let Some(secret) = self.allocate(&key, plain) else {
             refuse(self);
             return;
         };
+        let Ok(items) = item_ranges(plain) else {
+            return;
+        };
+        let weight = Self::weight(plain.len(), items.len(), locator.as_ref());
+        if weight > self.limit {
+            refuse(self);
+            return;
+        }
         let locked = Self::locked_of(&secret);
         let Ok(mut state) = self.shared.state.lock() else {
             return;
@@ -435,12 +474,20 @@ impl NodeCache {
     /// free enough, and tries once more; a node a reader still holds frees nothing when it
     /// leaves the map, so none is let go for nothing, and nothing is evicted at all when the
     /// unheld nodes would not cover the need. Nothing is ever kept below `Locked`.
-    fn allocate(&self, plain: &[u8]) -> Option<SecretBuf> {
+    fn allocate(&self, key: &NodeKey, plain: &[u8]) -> Option<SecretBuf> {
         // `Err` is memory failing, which letting go of nodes does not cure; `Ok(None)` is a
         // share with no room.
         match (self.alloc)(plain) {
             Ok(Some(secret)) => return Some(secret),
-            Ok(None) => {}
+            Ok(None) => {
+                // The share is full: a node that nobody has asked for twice is not worth the
+                // nodes it would push out (a lookup of a random object reads a leaf it will not
+                // read again, and keeping it costs the buffers of two nodes, one mapped and one
+                // let go, for nothing). It is kept at its second miss.
+                if !self.admit(key) {
+                    return None;
+                }
+            }
             Err(()) => return None,
         }
         let need = SecretBuf::locked_len_for(plain.len());
@@ -477,6 +524,16 @@ impl NodeCache {
         // Wiped and unlocked here, outside the lock.
         drop(freed);
         (self.alloc)(plain).ok().flatten()
+    }
+
+    /// Whether a node that found the share full is kept: not at its first miss, which is
+    /// remembered (by a hash of its key, at most [`GHOSTS`] of them, the oldest forgotten first),
+    /// but at the next.
+    fn admit(&self, key: &NodeKey) -> bool {
+        let Ok(mut state) = self.shared.state.lock() else {
+            return false;
+        };
+        state.ghosts.seen_before(key)
     }
 
     /// The bytes of the lock limit `secret` holds: every buffer the allocator gives is locked,
