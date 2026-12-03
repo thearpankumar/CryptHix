@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crypthix_crypto::hash;
 use crypthix_crypto::key::KdfKey;
-use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::random;
 use crypthix_types::backend::{Backend, PutMode, ReadMode};
 use crypthix_types::id::{BlobId, Epoch, PackId};
@@ -151,7 +149,7 @@ impl PackStore<'_> {
             k: 1,
             m: 0,
             shard_ids: vec![*shard.shard_id()],
-            pack_hash: hash::hash(HashLabel::Pack, pack.bytes()),
+            pack_hash: *shard.pack_hash(),
             wrap_epoch: self.epoch,
             wrap: epoch_keys.wrap_pack_key(&pack_id, &pack_key)?,
             pack_kind: kind,
@@ -219,6 +217,9 @@ impl PackStore<'_> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use crypthix_testkit::MemoryBackend;
+    use crypthix_types::backend::Backend;
+
     use crypthix_types::id::{BlobId, PackId};
 
     use super::{Outputs, StoredNodes};
@@ -276,5 +277,51 @@ mod tests {
             kept,
             vec![LocKey::meta(3, &id(1)).expect("key").as_bytes().to_vec()]
         );
+    }
+
+    /// A pack is hashed as often as the checks need and no more: its pack hash once, when the
+    /// shard is built (the header names it and the record holds it, FS-62), the shard ID once,
+    /// and then the read-back, which is a read like any other and hashes the file and the pack
+    /// again from what the medium gave (FS-88, FS-63, FS-64): four passes over the bytes of a
+    /// pack, where a record that hashed the pack again was a fifth.
+    #[test]
+    fn writing_a_pack_hashes_its_bytes_four_times() {
+        use crate::table::test_support::pack_id;
+        use crate::tree::test_support::ring;
+
+        let ring = ring();
+        let backend = MemoryBackend::new();
+        let store = super::PackStore {
+            backend: &backend as &dyn Backend,
+            ring: &ring,
+            epoch: crate::table::test_support::epoch(2),
+        };
+        let mut out = Outputs {
+            records: Vec::new(),
+            locations: BTreeMap::new(),
+            nodes: StoredNodes::default(),
+            next_seq: 1,
+            room: u64::MAX,
+            byte_room: u64::MAX,
+        };
+        let blob = vec![9_u8; 300];
+        let loc_key = LocKey::meta(3, &id(1)).expect("key");
+        let before = crypthix_crypto::hash::hashed_bytes();
+        store
+            .write_pack(
+                crate::pack::PackKind::Meta,
+                &[(loc_key, &blob)],
+                &mut out,
+                Some(pack_id(7)),
+                |_, _, _| Ok(()),
+            )
+            .expect("writes and reads back");
+        let hashed = crypthix_crypto::hash::hashed_bytes() - before;
+        let pack_len = 1_u64 << out.records[0].size_class;
+        assert!(
+            hashed <= 4 * pack_len + 16 * 1024,
+            "{hashed} bytes hashed for a pack of {pack_len}: more than four passes"
+        );
+        assert!(hashed >= 4 * pack_len, "{hashed}: the read-back hashes too");
     }
 }

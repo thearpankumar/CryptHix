@@ -4,4 +4,6 @@ mod hash32;
 mod hasher;
 
 pub use hash32::Hash32;
+#[cfg(feature = "vectors")]
+pub use hasher::hashed_bytes;
 pub use hasher::{Hasher, hash};

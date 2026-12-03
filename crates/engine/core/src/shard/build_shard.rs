@@ -4,7 +4,7 @@ use std::fmt;
 
 use crypthix_crypto::aad::Aad;
 use crypthix_crypto::cx_aead::{self, NonceKind};
-use crypthix_crypto::hash;
+use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::label::{AadLabel, HashLabel};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::ShardId;
@@ -20,6 +20,7 @@ use crate::shard::shard_header::ShardHeader;
 pub struct BuiltShard {
     bytes: Vec<u8>,
     shard_id: ShardId,
+    pack_hash: Hash32,
 }
 
 /// Prints the ID and the length, not the up to 16 MiB of bytes.
@@ -37,6 +38,13 @@ impl BuiltShard {
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// `H(hash/pack, pack)`, the hash the shard's sealed header names (FS-62) and the pack
+    /// record holds: worked out once, when the shard is built.
+    #[must_use]
+    pub const fn pack_hash(&self) -> &Hash32 {
+        &self.pack_hash
     }
 
     /// `H(hash/shard-id, file)`; its lowercase hex is the file name (FS-63).
@@ -59,6 +67,7 @@ impl BuiltShard {
 /// On Linux, in a child forked without `exec` after `keys` was made.
 pub fn build_shard(keys: &PackKeys, pack: &BuiltPack) -> Result<BuiltShard, WriteError> {
     let pack_len = u32::try_from(pack.bytes().len()).map_err(|_| FormatError::Limit)?;
+    let pack_hash = hash::hash(HashLabel::Pack, pack.bytes());
     let header = ShardHeader {
         pack_id: *keys.pack_id(),
         shard_index: 0,
@@ -67,13 +76,17 @@ pub fn build_shard(keys: &PackKeys, pack: &BuiltPack) -> Result<BuiltShard, Writ
         size_class: pack.size_class(),
         pack_len,
         stripe_len: pack_len,
-        pack_hash: hash::hash(HashLabel::Pack, pack.bytes()),
+        pack_hash,
     };
     let body_len =
         u32::try_from(SEALED_HEADER_LEN + pack.bytes().len()).map_err(|_| FormatError::Limit)?;
     let bytes = assemble_shard(keys, 0, &header.to_bytes(), body_len, pack.bytes())?;
     let shard_id = ShardId::try_from_bytes(*hash::hash(HashLabel::ShardId, &bytes).as_bytes())?;
-    Ok(BuiltShard { bytes, shard_id })
+    Ok(BuiltShard {
+        bytes,
+        shard_id,
+        pack_hash,
+    })
 }
 
 /// The AAD of the shard header (FS-62): the label, `preamble[0..16]`, the vault, the pack and
@@ -112,7 +125,6 @@ pub(crate) fn assemble_shard(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crypthix_crypto::hash::{self, Hash32};
     use crypthix_crypto::label::HashLabel;
     use crypthix_types::registry::FileType;
 

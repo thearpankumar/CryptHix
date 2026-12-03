@@ -35,6 +35,8 @@ impl Hasher {
     /// Appends input.
     pub fn update(&mut self, data: &[u8]) -> &mut Self {
         self.0.update(data);
+        #[cfg(feature = "vectors")]
+        HASHED.with(|hashed| hashed.set(hashed.get().saturating_add(data.len() as u64)));
         self
     }
 
@@ -59,6 +61,19 @@ impl fmt::Debug for Hasher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Hasher(..)")
     }
+}
+
+#[cfg(feature = "vectors")]
+std::thread_local! {
+    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes this thread has hashed so far, for tests that pin how many times a code path reads
+/// a pack through a hash. Only with `vectors`, never in a release build.
+#[cfg(feature = "vectors")]
+#[must_use]
+pub fn hashed_bytes() -> u64 {
+    HASHED.with(std::cell::Cell::get)
 }
 
 /// `H(label, data)`.
