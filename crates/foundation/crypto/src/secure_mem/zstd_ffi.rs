@@ -291,6 +291,35 @@ mod tests {
         assert!(made.is_ok(), "the real linked version is accepted");
     }
 
+    /// With no seam the number is the linked library's own answer, read two ways that share no
+    /// code with `linked_version`: `ZSTD_versionNumber` and the text of `ZSTD_versionString`.
+    /// A process whose library is the pinned one cannot tell that answer from the build's
+    /// constant, so a `linked_version` that returned the constant is caught by
+    /// `cargo xtask check-zstd-link` (the library linked is the one `zstd-sys` built), and by
+    /// `new_asks_the_linked_library_for_its_version` for everything else.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn the_linked_version_is_what_the_library_says_at_run_time() {
+        // SAFETY: a pure function with no arguments, as is `ZSTD_versionString`, whose result is
+        // a static NUL-terminated string.
+        let (number, text) = unsafe {
+            (
+                zstd_sys::ZSTD_versionNumber(),
+                std::ffi::CStr::from_ptr(zstd_sys::ZSTD_versionString()),
+            )
+        };
+        let parts: Vec<u32> = text
+            .to_str()
+            .expect("ascii")
+            .split('.')
+            .map(|part| part.parse().expect("a number"))
+            .collect();
+        let from_text = parts[0] * 10_000 + parts[1] * 100 + parts[2];
+        assert_eq!(linked_version(), number);
+        assert_eq!(linked_version(), from_text);
+        assert_eq!(linked_version(), zstd_sys::ZSTD_VERSION_NUMBER);
+    }
+
     /// The declarations above are what the vendored header of libzstd 1.5.7 says, line for line.
     #[test]
     fn the_declarations_are_the_ones_of_the_vendored_header() {
