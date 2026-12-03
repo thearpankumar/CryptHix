@@ -160,7 +160,7 @@ fn continues(a: char, b: char) -> bool {
 /// the log of the size of the character classes used (lower, upper, digit, other, wide). A
 /// run of three or more characters that each continue the last (`abcd`, `4321`, `asdf`) counts
 /// as two characters, a character seen before counts as a quarter, and each word of a short
-/// list of famous passphrases counts as [`COMMON_BITS`]. It is a floor against the careless,
+/// list of famous passphrases counts as 10 bits. It is a floor against the careless,
 /// not a measure of strength: a phrase that is famous and not in the list passes. The generated
 /// passphrase of `init` is the one that is strong by construction.
 #[must_use]
