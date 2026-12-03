@@ -172,12 +172,11 @@ fn put_and_get_of_large_files() {
     let get_net = get_time.saturating_sub(unlock_time);
     let ratio = copy_time.as_secs_f64() / get_net.as_secs_f64();
     eprintln!(
-        "target 3: get of 1 GiB {get_time:?} ({get_net:?} without a status-sized unlock), plain copy with fsync {copy_time:?}, speed ratio {ratio:.2} (target 0.5: NOT MET, known)"
+        "target 3: get of 1 GiB {get_time:?} ({get_net:?} without a status-sized unlock), plain copy with fsync {copy_time:?}, speed ratio {ratio:.2} (target 0.5)"
     );
-    // The profile of this read is in the backlog text: a serial read of about 1.1 to 1.7 s for
-    // the pack and its hash, 1.6 s of AEAD, 0.4 s of hashes and a write of about 1 s. The bound
-    // only stops it from getting slower.
-    assert!(ratio >= 0.2, "get is at {ratio:.2} of a plain copy");
+    // Chunks are opened and written on other threads than the one that fetches the packs, and a
+    // pack is fetched and hashed once by the worker that owns it (`ObjectRead::read_ahead`).
+    assert!(ratio >= 0.5, "get is at {ratio:.2} of a plain copy");
     assert_eq!(std::fs::metadata(&out).expect("stats").len(), 1 << 30);
 }
 

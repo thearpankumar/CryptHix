@@ -14,7 +14,8 @@ use crate::manifest::{Manifest, ManifestChunk, ManifestKeys, ManifestSigner, ope
 use crate::pack::LocKey;
 use crate::read::{MANIFEST_LOC_KIND, VaultReader, check_chunk_lengths};
 use crate::table::{
-    BackendShards, BlobRef, Dek, IndirectSource, KeyEntry, LocatedRef, LocatedSource, LocationEntry,
+    BackendShards, BlobRef, Dek, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
+    LocationEntry, PackCache,
 };
 use crate::tree::TreeReader;
 use crypthix_crypto::label::HashLabel;
@@ -323,12 +324,9 @@ impl<'a> ObjectRead<'a> {
     ) -> Result<(), ParallelStop<E>> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::mpsc;
-        use std::sync::{Arc, Mutex};
 
         let stop = AtomicBool::new(false);
         let handed = AtomicUsize::new(0);
-        let (jobs, job_queue) = mpsc::sync_channel::<Job>(window);
-        let job_queue = Arc::new(Mutex::new(job_queue));
         let (done_tx, done_rx) = mpsc::channel::<Done>();
         let (credit_tx, credit_rx) = mpsc::channel::<()>();
         let (reader, locations, packs) = (
@@ -336,16 +334,28 @@ impl<'a> ObjectRead<'a> {
             &mut self.locations,
             self.chunk_packs.as_deref(),
         );
-        let (keys, class, mac) = (&self.keys, self.manifest.class, &mut self.mac);
-        let (object_id, chunks) = (&self.manifest.object_id, &self.manifest.chunks);
-        let count = total as u64;
+        let mac = &mut self.mac;
+        let shared = Shared {
+            backend: reader.backend,
+            mode: reader.mode,
+            ring: reader.ring,
+            table: &reader.table,
+            keys: &self.keys,
+            class: self.manifest.class,
+            object_id: &self.manifest.object_id,
+            chunks: &self.manifest.chunks,
+            // A pack over its share is read and not kept: slower, never more memory.
+            cache_bytes: PACK_AHEAD_BYTES / threads,
+        };
+        let (object_id, chunks) = (shared.object_id, shared.chunks);
         let mut fetch_error = None;
         let handing = std::thread::scope(|scope| {
+            let mut queues = Vec::with_capacity(threads);
             for _ in 0..threads {
-                let (queue, done, stop) = (Arc::clone(&job_queue), done_tx.clone(), &stop);
-                scope.spawn(move || {
-                    open_worker(&queue, &done, stop, (keys, class, count), chunks);
-                });
+                let (queue_tx, queue) = mpsc::sync_channel::<Job>(window);
+                queues.push(queue_tx);
+                let (done, stop, shared) = (done_tx.clone(), &stop, &shared);
+                scope.spawn(move || open_worker(&queue, &done, stop, shared));
             }
             drop(done_tx);
             let (handed, stop_flag) = (&handed, &stop);
@@ -370,9 +380,11 @@ impl<'a> ObjectRead<'a> {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                match fetch_blob_from(reader, locations, packs, object_id, sent, &chunks[sent]) {
-                    Ok(sealed) => {
-                        if jobs.send((sent, sealed)).is_err() {
+                match locate_chunk(reader, locations, packs, object_id, sent, &chunks[sent]) {
+                    Ok((pack_id, pack_seq)) => {
+                        // The chunks of one pack go to one worker, which keeps the pack.
+                        let worker = usize::try_from(pack_seq % threads as u64).unwrap_or(0);
+                        if queues[worker].send((sent, pack_id)).is_err() {
                             break;
                         }
                         sent += 1;
@@ -387,7 +399,7 @@ impl<'a> ObjectRead<'a> {
                 }
             }
             // No more jobs: the workers end, then the hand-over sees the results end.
-            drop(jobs);
+            drop(queues);
             deliverer.join()
         });
         match handing {
@@ -436,37 +448,87 @@ impl Drop for ObjectRead<'_> {
     }
 }
 
-type Job = (usize, Vec<u8>);
+/// How many bytes of verified packs the workers of a read ahead keep in all, shared equally
+/// (two packs of 4 MiB each at 8 threads).
+const PACK_AHEAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// The pack that holds chunk number `index` (from the batch or the location tree) and its
+/// sequence number in the pack table; nothing is read from the pack.
+fn locate_chunk<'a>(
+    reader: &VaultReader<'a>,
+    locations: &mut Locations<'a>,
+    chunk_packs: Option<&[PackId]>,
+    object_id: &crypthix_types::id::ObjectId,
+    index: usize,
+    chunk: &ManifestChunk,
+) -> Result<(PackId, u64), ReadError> {
+    let pack_id = if let Some(packs) = chunk_packs {
+        *packs.get(index).ok_or(FormatError::ChunkList)?
+    } else {
+        locations.pack_of(&LocKey::data(object_id, &chunk.blob_id))?
+    };
+    let record = reader
+        .table
+        .record(&pack_id)
+        .ok_or(FormatError::MissingKey)?;
+    Ok((pack_id, record.pack_seq))
+}
+
+/// A chunk to open: its number and the pack that holds it.
+type Job = (usize, PackId);
 type Done = (usize, Result<OpenedChunk, ReadError>);
 
-/// One thread of [`ObjectRead::read_ahead`]: opens the chunks it is given until the queue ends.
+/// What every worker of a read ahead shares: the trees' readers and the keys, all read only.
+struct Shared<'s> {
+    backend: &'s dyn crypthix_types::backend::Backend,
+    mode: crypthix_types::backend::ReadMode,
+    ring: &'s crate::table::EpochKeyring,
+    table: &'s crate::table::PackTable,
+    keys: &'s ChunkKeys,
+    class: ObjectClass,
+    object_id: &'s crypthix_types::id::ObjectId,
+    chunks: &'s [ManifestChunk],
+    /// The bytes of verified packs each worker keeps.
+    cache_bytes: usize,
+}
+
+/// One thread of [`ObjectRead::read_ahead`]: fetches the packs of the chunks it is given (every
+/// check of the pack reader, on a cache of its own, so a pack is fetched and hashed once by the
+/// worker that owns it), checks each blob's length and hash and opens it, until its queue ends.
+/// The chunks of one pack all go to one worker.
 fn open_worker(
-    queue: &std::sync::Mutex<std::sync::mpsc::Receiver<Job>>,
+    queue: &std::sync::mpsc::Receiver<Job>,
     done: &std::sync::mpsc::Sender<Done>,
     stop: &std::sync::atomic::AtomicBool,
-    (keys, class, count): (&ChunkKeys, ObjectClass, u64),
-    chunks: &[ManifestChunk],
+    shared: &Shared<'_>,
 ) {
     let mut decompressor = Decompressor::new();
-    loop {
-        // A poisoned queue ends the worker: the main thread sees the missing results as a
-        // failure and never as a chunk.
-        let job = match queue.lock() {
-            Ok(queue) => queue.recv(),
-            Err(_) => break,
-        };
-        let Ok((index, sealed)) = job else { break };
+    let cache = PackCache::new(shared.cache_bytes);
+    let packs = crate::table::PackReader::with_cache(
+        shared.ring,
+        BackendShards::new(shared.backend, shared.mode),
+        &cache,
+    );
+    let count = shared.chunks.len() as u64;
+    while let Ok((index, pack_id)) = queue.recv() {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
-        let chunk = &chunks[index];
-        let result = check_sealed(chunk, &sealed).and_then(|()| {
-            ObjectOpener::new(keys, class, count).open(
-                &mut decompressor,
-                &ChunkEntry::new(chunk.blob_id, chunk.plain_len),
-                &sealed,
-            )
-        });
+        let chunk = &shared.chunks[index];
+        let result = shared
+            .table
+            .record(&pack_id)
+            .ok_or_else(|| ReadError::from(FormatError::MissingKey))
+            .and_then(|record| {
+                let loc_key = LocKey::data(shared.object_id, &chunk.blob_id);
+                let sealed = packs.blob_of_len(record, &loc_key, chunk.ct_len)?;
+                check_sealed(chunk, &sealed)?;
+                ObjectOpener::new(shared.keys, shared.class, count).open(
+                    &mut decompressor,
+                    &ChunkEntry::new(chunk.blob_id, chunk.plain_len),
+                    &sealed,
+                )
+            });
         if done.send((index, result)).is_err() {
             break;
         }
