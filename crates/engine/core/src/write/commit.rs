@@ -743,11 +743,7 @@ impl<'a> Writer<'a> {
         // Every key of the base that a removal or move of a folder starts from, and where it
         // ends, against the plain evaluation of the commit's own changes.
         made.oracle.verify(base, &reader)?;
-        for file in &made.entries {
-            let mut read = reader.open_file(file, signers)?;
-            while read.next_chunk()?.is_some() {}
-            let _complete = read.finish()?;
-        }
+        reader.read_back_files(&made.entries, signers)?;
         #[cfg(test)]
         fault::note_pack_cache(2, cache.bytes());
         Ok(())

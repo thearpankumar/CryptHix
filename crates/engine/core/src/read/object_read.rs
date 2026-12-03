@@ -4,7 +4,9 @@ use crypthix_crypto::hash::{self, Hash32};
 use crypthix_crypto::mac::Mac;
 use crypthix_types::format_error::FormatError;
 
-use crate::blob::{BlobContext, ChunkEntry, ChunkKeys, MetaKind, ObjectOpener, OpenedChunk};
+use crate::blob::{
+    BlobContext, ChunkEntry, ChunkKeys, MetaKind, ObjectClass, ObjectOpener, OpenedChunk,
+};
 use crate::compress::Decompressor;
 use crate::error::ReadError;
 use crate::index::FileEntry;
@@ -12,11 +14,12 @@ use crate::manifest::{Manifest, ManifestChunk, ManifestKeys, ManifestSigner, ope
 use crate::pack::LocKey;
 use crate::read::{MANIFEST_LOC_KIND, VaultReader, check_chunk_lengths};
 use crate::table::{
-    BackendShards, BlobRef, IndirectSource, LocatedRef, LocatedSource, LocationEntry,
+    BackendShards, BlobRef, Dek, IndirectSource, KeyEntry, LocatedRef, LocatedSource, LocationEntry,
 };
 use crate::tree::TreeReader;
 use crypthix_crypto::label::HashLabel;
 use crypthix_types::id::BlobId;
+use crypthix_types::id::PackId;
 
 type Locations<'a> =
     TreeReader<'a, LocationEntry, LocatedRef, LocatedSource<'a, 'a, BackendShards<'a>>>;
@@ -69,6 +72,19 @@ pub struct ReadComplete {
     pub plaintext_len: u64,
     /// The chunks of the object.
     pub chunks: u64,
+    /// The most chunks that were fetched and not yet handed over at one time: 1 for a read one
+    /// chunk at a time, at most the window of [`ObjectRead::read_ahead`] for a read ahead.
+    pub peak_in_flight: usize,
+}
+
+/// Why [`ObjectRead::read_ahead`] stopped before the end.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum ParallelStop<E> {
+    /// A check of the read failed: the first failure in chunk order.
+    Read(ReadError),
+    /// The sink the caller gave failed.
+    Sink(E),
 }
 
 /// A read of one object version, chunk by chunk. At most one chunk of plaintext is held by the
@@ -87,6 +103,9 @@ pub struct ObjectRead<'a> {
     mac: Mac,
     next: usize,
     failed: bool,
+    /// The pack of each chunk, found beforehand in key order by a batch (the final check of a
+    /// commit); `None` looks each chunk up in the location tree as it is read.
+    chunk_packs: Option<Vec<PackId>>,
 }
 
 impl<'a> ObjectRead<'a> {
@@ -96,12 +115,6 @@ impl<'a> ObjectRead<'a> {
         signers: &[ManifestSigner<'_>],
     ) -> Result<Self, ReadError> {
         let dek = reader.dek(&file.object_id, &file.manifest_ref.dek_id)?;
-        let context = BlobContext::new(
-            *reader.ring.vault_id(),
-            file.object_id,
-            file.manifest_ref.dek_id,
-        );
-        let manifest_keys = ManifestKeys::derive(&dek.key, &dek.salt, context)?;
         let mut locations = reader.location_tree()?;
         let loc_key = LocKey::meta(MANIFEST_LOC_KIND, &file.manifest_ref.blob_id)?;
         let sealed = IndirectSource::new(
@@ -111,27 +124,60 @@ impl<'a> ObjectRead<'a> {
             &reader.table,
         )
         .read(&loc_key)?;
-        // The hash is checked before the blob is decrypted (FS-58).
-        let reference = BlobRef::new(file.manifest_ref.blob_id, file.manifest_ref.blob_hash, None);
-        if !reference.matches(&sealed) {
-            return Err(FormatError::Binding.into());
+        let manifest = check_manifest(reader, file, signers, &dek, &sealed)?;
+        Self::start(reader, file, &dek, manifest, locations, None)
+    }
+
+    /// Opens the manifest of `file` from a DEK entry and a pack that a batch found beforehand:
+    /// every check of [`open`](Self::open), after the lookups. Returns the verified manifest only.
+    pub(crate) fn open_manifest_found(
+        reader: &VaultReader<'_>,
+        file: &FileEntry,
+        signers: &[ManifestSigner<'_>],
+        entry: &KeyEntry,
+        manifest_pack: &PackId,
+    ) -> Result<Manifest, ReadError> {
+        let dek = unwrap_entry(reader, entry)?;
+        let loc_key = LocKey::meta(MANIFEST_LOC_KIND, &file.manifest_ref.blob_id)?;
+        let record = reader
+            .table
+            .record(manifest_pack)
+            .ok_or(FormatError::MissingKey)?;
+        let sealed = reader.packs().blob(record, &loc_key, None)?;
+        check_manifest(reader, file, signers, &dek, &sealed)
+    }
+
+    /// Resumes a read whose manifest [`open_manifest_found`](Self::open_manifest_found) opened
+    /// and whose chunks a batch located: `chunk_packs` holds the pack of each chunk, in order.
+    pub(crate) fn resume(
+        reader: &'a VaultReader<'a>,
+        file: &FileEntry,
+        entry: &KeyEntry,
+        manifest: Manifest,
+        chunk_packs: Vec<PackId>,
+    ) -> Result<Self, ReadError> {
+        if chunk_packs.len() != manifest.chunks.len() {
+            return Err(FormatError::ChunkList.into());
         }
-        let manifest = open_with_any(
-            &manifest_keys,
-            signers,
-            file.object_version,
-            &file.manifest_ref.blob_id,
-            &sealed,
-        )?;
-        file.check_manifest(
-            &manifest,
-            &file.manifest_ref.blob_id,
-            &file.manifest_ref.blob_hash,
-        )?;
-        // The whole chunk list is checked before any chunk is fetched (FS-93).
-        for chunk in &manifest.chunks {
-            check_chunk_lengths(chunk)?;
-        }
+        let dek = unwrap_entry(reader, entry)?;
+        let locations = reader.location_tree()?;
+        Self::start(reader, file, &dek, manifest, locations, Some(chunk_packs))
+    }
+
+    fn start(
+        reader: &'a VaultReader<'a>,
+        file: &FileEntry,
+        dek: &Dek,
+        manifest: Manifest,
+        locations: Locations<'a>,
+        chunk_packs: Option<Vec<PackId>>,
+    ) -> Result<Self, ReadError> {
+        let context = BlobContext::new(
+            *reader.ring.vault_id(),
+            file.object_id,
+            file.manifest_ref.dek_id,
+        );
+        let manifest_keys = ManifestKeys::derive(&dek.key, &dek.salt, context)?;
         let keys = ChunkKeys::derive(&dek.key, &dek.salt, context)?;
         Ok(Self {
             reader,
@@ -142,6 +188,7 @@ impl<'a> ObjectRead<'a> {
             decompressor: Decompressor::new(),
             next: 0,
             failed: false,
+            chunk_packs,
         })
     }
 
@@ -180,20 +227,7 @@ impl<'a> ObjectRead<'a> {
     }
 
     fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<OpenedChunk, ReadError> {
-        let loc_key = LocKey::data(&self.manifest.object_id, &chunk.blob_id);
-        let sealed = IndirectSource::new(
-            self.reader.packs(),
-            MetaKind::Index,
-            &mut self.locations,
-            &self.reader.table,
-        )
-        .read_of_len(&loc_key, chunk.ct_len)?;
-        // The blob the pack gave must be the one the signed list names, by length and hash.
-        if u64::try_from(sealed.len()) != Ok(chunk.ct_len)
-            || hash::hash(HashLabel::Blob, &sealed) != chunk.ct_hash
-        {
-            return Err(FormatError::Binding.into());
-        }
+        let sealed = self.fetch_sealed(self.next, chunk)?;
         let count = self.manifest.chunks.len() as u64;
         let opener = ObjectOpener::new(&self.keys, self.manifest.class, count);
         opener.open(
@@ -201,6 +235,180 @@ impl<'a> ObjectRead<'a> {
             &ChunkEntry::new(chunk.blob_id, chunk.plain_len),
             &sealed,
         )
+    }
+
+    /// The sealed bytes of chunk number `index`: its pack through the location tree and the pack
+    /// reader (every check of the pack and of its header entry), and the blob's length and hash
+    /// against the signed list. Nothing is decrypted.
+    fn fetch_sealed(&mut self, index: usize, chunk: &ManifestChunk) -> Result<Vec<u8>, ReadError> {
+        fetch_sealed_from(
+            self.reader,
+            &mut self.locations,
+            self.chunk_packs.as_deref(),
+            &self.manifest.object_id,
+            index,
+            chunk,
+        )
+    }
+
+    /// Reads every chunk that is left, in order, opening them on `threads` threads while this
+    /// one fetches the next packs, and hands each chunk's plaintext to `sink` in order. At most
+    /// `window` chunks are in flight at once (fetched and waiting, being opened, or opened and
+    /// waiting for their turn), so the memory is `window` chunks of at most 1 MiB of plaintext
+    /// and of sealed bytes, whatever the size of the file. Then [`finish`](Self::finish).
+    ///
+    /// Every chunk passes every check of [`next_chunk`](Self::next_chunk) before `sink` sees any
+    /// byte of it; they are checked by the thread that opens them and handed over in order, and
+    /// the plaintext MAC is fed in order from what the sink was given. The first failure, in
+    /// chunk order, is the error: no later chunk is handed over, queued work is dropped and the
+    /// threads end before this returns. A `sink` that fails stops the read the same way, with
+    /// its own error. `threads` of 0 or 1 reads on this thread alone.
+    ///
+    /// # Errors
+    ///
+    /// [`ParallelStop::Read`] with the first failed check, or [`ParallelStop::Sink`] with the
+    /// sink's error.
+    pub fn read_ahead<E>(
+        mut self,
+        threads: usize,
+        window: usize,
+        mut sink: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<ReadComplete, ParallelStop<E>> {
+        let total = self.manifest.chunks.len();
+        let (threads, window) = (threads.max(1), window.max(1));
+        if self.failed || self.next != 0 {
+            return Err(ParallelStop::Read(FormatError::ChunkList.into()));
+        }
+        if threads == 1 {
+            while let Some(chunk) = self.next_chunk().map_err(ParallelStop::Read)? {
+                sink(chunk.as_slice()).map_err(ParallelStop::Sink)?;
+            }
+            return self.finish().map_err(ParallelStop::Read);
+        }
+        let mut peak = 0usize;
+        let outcome = self.run_ahead(threads, window, total, &mut peak, &mut sink);
+        match outcome {
+            Ok(()) => {
+                self.next = total;
+                let complete = self.finish().map_err(ParallelStop::Read)?;
+                Ok(ReadComplete {
+                    peak_in_flight: peak.max(1),
+                    ..complete
+                })
+            }
+            Err(stop) => {
+                self.failed = true;
+                self.decompressor.wipe();
+                Err(stop)
+            }
+        }
+    }
+
+    fn run_ahead<E>(
+        &mut self,
+        threads: usize,
+        window: usize,
+        total: usize,
+        peak: &mut usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), ParallelStop<E>> {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+
+        let stop = AtomicBool::new(false);
+        let (jobs, job_queue) = mpsc::sync_channel::<Job>(window);
+        let job_queue = Arc::new(Mutex::new(job_queue));
+        let (done_tx, done_rx) = mpsc::channel::<Done>();
+        let (reader, locations, packs) = (
+            self.reader,
+            &mut self.locations,
+            self.chunk_packs.as_deref(),
+        );
+        let (keys, class, mac) = (&self.keys, self.manifest.class, &mut self.mac);
+        let (object_id, chunks) = (&self.manifest.object_id, &self.manifest.chunks);
+        let count = total as u64;
+        let mut result = Ok(());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let (queue, done, stop) = (Arc::clone(&job_queue), done_tx.clone(), &stop);
+                scope.spawn(move || {
+                    open_worker(&queue, &done, stop, (keys, class, count), chunks);
+                });
+            }
+            drop(done_tx);
+            let mut pending: BTreeMap<usize, Result<OpenedChunk, ReadError>> = BTreeMap::new();
+            let (mut sent, mut delivered) = (0usize, 0usize);
+            let mut jobs = Some(jobs);
+            'read: while delivered < total {
+                // Hand over every chunk that is next in order and already opened.
+                while let Some(opened) = pending.remove(&delivered) {
+                    match opened {
+                        Ok(chunk) => {
+                            mac.update(chunk.as_slice());
+                            if let Err(error) = sink(chunk.as_slice()) {
+                                result = Err(ParallelStop::Sink(error));
+                                break 'read;
+                            }
+                            delivered += 1;
+                        }
+                        Err(error) => {
+                            result = Err(ParallelStop::Read(error));
+                            break 'read;
+                        }
+                    }
+                }
+                if delivered == total {
+                    break;
+                }
+                if sent < total && sent - delivered < window {
+                    match fetch_sealed_from(
+                        reader,
+                        locations,
+                        packs,
+                        object_id,
+                        sent,
+                        &chunks[sent],
+                    ) {
+                        Ok(sealed) => {
+                            let Some(queue) = &jobs else { break };
+                            if queue.send((sent, sealed)).is_err() {
+                                result = Err(ParallelStop::Read(FormatError::ChunkList.into()));
+                                break;
+                            }
+                            sent += 1;
+                            *peak = (*peak).max(sent - delivered);
+                        }
+                        Err(error) => {
+                            // Chunks before this one that are already opened are not handed
+                            // over: the read has failed and the caller discards what it has.
+                            result = Err(ParallelStop::Read(error));
+                            break;
+                        }
+                    }
+                    // Take what is ready without waiting.
+                    while let Ok((index, opened)) = done_rx.try_recv() {
+                        pending.insert(index, opened);
+                    }
+                } else {
+                    // The window is full or everything is sent: wait for the next result.
+                    if let Ok((index, opened)) = done_rx.recv() {
+                        pending.insert(index, opened);
+                    } else {
+                        result = Err(ParallelStop::Read(FormatError::ChunkList.into()));
+                        break;
+                    }
+                }
+            }
+            // End the workers: no more jobs, queued ones are dropped unopened.
+            stop.store(true, Ordering::Relaxed);
+            jobs = None;
+            drop(jobs);
+            drop(pending);
+            while done_rx.recv().is_ok() {}
+        });
+        result
     }
 
     /// Ends the read: every chunk must have been read and the MAC of their plaintext must be the
@@ -223,6 +431,7 @@ impl<'a> ObjectRead<'a> {
         Ok(ReadComplete {
             plaintext_len: self.manifest.plaintext_len,
             chunks: self.next as u64,
+            peak_in_flight: 1,
         })
     }
 }
@@ -235,6 +444,123 @@ impl Drop for ObjectRead<'_> {
         // zstd's memory when a reader is dropped early, whichever of the two does it.
         self.decompressor.wipe();
     }
+}
+
+type Job = (usize, Vec<u8>);
+type Done = (usize, Result<OpenedChunk, ReadError>);
+
+/// One thread of [`ObjectRead::read_ahead`]: opens the chunks it is given until the queue ends.
+fn open_worker(
+    queue: &std::sync::Mutex<std::sync::mpsc::Receiver<Job>>,
+    done: &std::sync::mpsc::Sender<Done>,
+    stop: &std::sync::atomic::AtomicBool,
+    (keys, class, count): (&ChunkKeys, ObjectClass, u64),
+    chunks: &[ManifestChunk],
+) {
+    let mut decompressor = Decompressor::new();
+    loop {
+        // A poisoned queue ends the worker: the main thread sees the missing results as a
+        // failure and never as a chunk.
+        let job = match queue.lock() {
+            Ok(queue) => queue.recv(),
+            Err(_) => break,
+        };
+        let Ok((index, sealed)) = job else { break };
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        let chunk = &chunks[index];
+        let result = ObjectOpener::new(keys, class, count).open(
+            &mut decompressor,
+            &ChunkEntry::new(chunk.blob_id, chunk.plain_len),
+            &sealed,
+        );
+        if done.send((index, result)).is_err() {
+            break;
+        }
+    }
+    decompressor.wipe();
+}
+
+/// The sealed bytes of chunk number `index` of an object: its pack through the location tree (or
+/// the pack a batch found) and the pack reader, every check of the pack and of its header entry,
+/// then the blob's length and hash against the signed list. Nothing is decrypted.
+fn fetch_sealed_from<'a>(
+    reader: &VaultReader<'a>,
+    locations: &mut Locations<'a>,
+    chunk_packs: Option<&[PackId]>,
+    object_id: &crypthix_types::id::ObjectId,
+    index: usize,
+    chunk: &ManifestChunk,
+) -> Result<Vec<u8>, ReadError> {
+    let loc_key = LocKey::data(object_id, &chunk.blob_id);
+    let sealed = if let Some(packs) = chunk_packs {
+        // The pack was found by the batch; the pack is still read and checked here.
+        let pack_id = packs.get(index).ok_or(FormatError::ChunkList)?;
+        let record = reader
+            .table
+            .record(pack_id)
+            .ok_or(FormatError::MissingKey)?;
+        reader.packs().blob_of_len(record, &loc_key, chunk.ct_len)?
+    } else {
+        IndirectSource::new(reader.packs(), MetaKind::Index, locations, &reader.table)
+            .read_of_len(&loc_key, chunk.ct_len)?
+    };
+    // The blob the pack gave must be the one the signed list names, by length and hash.
+    if u64::try_from(sealed.len()) != Ok(chunk.ct_len)
+        || hash::hash(HashLabel::Blob, &sealed) != chunk.ct_hash
+    {
+        return Err(FormatError::Binding.into());
+    }
+    Ok(sealed)
+}
+
+/// The DEK a key-table entry wraps, opened under the epoch the entry names.
+fn unwrap_entry(reader: &VaultReader<'_>, entry: &KeyEntry) -> Result<Dek, ReadError> {
+    let key = reader.ring.get(entry.wrap_epoch)?.unwrap_dek(entry)?;
+    Ok(Dek {
+        key,
+        salt: entry.dek_salt,
+    })
+}
+
+/// The checks on a sealed manifest that every way of opening a file shares: its hash before it
+/// is decrypted (FS-58), the signature and binding, the index entry, and every chunk length of
+/// the list before any chunk is fetched (FS-93).
+fn check_manifest(
+    reader: &VaultReader<'_>,
+    file: &FileEntry,
+    signers: &[ManifestSigner<'_>],
+    dek: &Dek,
+    sealed: &[u8],
+) -> Result<Manifest, ReadError> {
+    let context = BlobContext::new(
+        *reader.ring.vault_id(),
+        file.object_id,
+        file.manifest_ref.dek_id,
+    );
+    let manifest_keys = ManifestKeys::derive(&dek.key, &dek.salt, context)?;
+    // The hash is checked before the blob is decrypted (FS-58).
+    let reference = BlobRef::new(file.manifest_ref.blob_id, file.manifest_ref.blob_hash, None);
+    if !reference.matches(sealed) {
+        return Err(FormatError::Binding.into());
+    }
+    let manifest = open_with_any(
+        &manifest_keys,
+        signers,
+        file.object_version,
+        &file.manifest_ref.blob_id,
+        sealed,
+    )?;
+    file.check_manifest(
+        &manifest,
+        &file.manifest_ref.blob_id,
+        &file.manifest_ref.blob_hash,
+    )?;
+    for chunk in &manifest.chunks {
+        check_chunk_lengths(chunk)?;
+    }
+    Ok(manifest)
 }
 
 /// Opens the manifest under the signer whose key the envelope names: a signer that is not the
@@ -346,7 +672,8 @@ mod tests {
                 read.finish(),
                 Ok(ReadComplete {
                     plaintext_len: total,
-                    chunks
+                    chunks,
+                    peak_in_flight: 1,
                 })
             );
         });
