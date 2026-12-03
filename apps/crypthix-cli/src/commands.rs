@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::{EntryKind, FileEntry, IndexPath};
 use crypthix_core::manifest::ManifestSigner;
-use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
+use crypthix_core::read::{ParallelStop, TreeRoots, VaultReader, WalkLimits, referenced_shards};
 use crypthix_core::table::PackCache;
 use crypthix_core::write::Change;
 use crypthix_crypto::key::Passphrase;
@@ -611,20 +611,21 @@ fn write_atomically(
         .mode(0o600)
         .open(tmp)
         .map_err(|e| io_failed("creating the temporary file", &e))?;
-    let mut read = reader
+    let read = reader
         .open_file(file, signers)
         .map_err(|e| CliError::damage("opening the file", &e))?;
-    while let Some(chunk) = read
-        .next_chunk()
-        .map_err(|e| CliError::damage("reading a chunk", &e))?
-    {
-        sink.write_all(chunk.as_slice())
-            .map_err(|e| io_failed("writing the file", &e))?;
-    }
-    // Only a finished read, with the plaintext MAC checked, may become the named file (FS-69).
+    // Chunks are opened on several threads and handed over in order, each after every check;
+    // at most `2 * threads` are in flight (a chunk is at most 1 MiB), so the memory is bounded.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let complete = read
-        .finish()
-        .map_err(|e| CliError::damage("completing the read", &e))?;
+        .read_ahead(threads, 2 * threads, |bytes| sink.write_all(bytes))
+        .map_err(|stop| match stop {
+            ParallelStop::Read(e) => CliError::damage("reading a chunk", &e),
+            ParallelStop::Sink(e) => io_failed("writing the file", &e),
+            _ => CliError::Failed("the read stopped".to_owned()),
+        })?;
+    // Only a finished read, with the plaintext MAC checked, may become the named file (FS-69):
+    // `read_ahead` ends with that check.
     sink.sync_all()
         .map_err(|e| io_failed("syncing the file", &e))?;
     drop(sink);
