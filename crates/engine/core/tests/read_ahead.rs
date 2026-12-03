@@ -4,6 +4,11 @@
 
 mod vault;
 
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::error::ReadError;
 use crypthix_core::index::EntryKind;
@@ -12,9 +17,12 @@ use crypthix_core::read::{ParallelStop, TreeRoots, VaultReader};
 use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::write::Base;
 use crypthix_testkit::MemoryBackend;
-use crypthix_types::backend::ReadMode;
+use crypthix_types::backend::{
+    Backend, BackendError, ByteRange, Capabilities, DeleteOutcome, ListEntry, ObjectMeta, PutMode,
+    PutOutcome, ReadMode,
+};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::store_key::StoreKey;
+use crypthix_types::store_key::{StoreKey, StorePrefix};
 use vault::{TestVault, committed, noise, put_owned};
 
 /// A file of about 40 chunks, so the order and the window both matter.
@@ -203,61 +211,48 @@ fn a_read_that_ends_early_or_is_read_twice_is_not_complete() {
 /// Counts the shard reads, to see how far ahead of the sink the fetching runs.
 struct Counting<'a> {
     inner: &'a MemoryBackend,
-    gets: std::sync::atomic::AtomicUsize,
+    gets: AtomicUsize,
 }
 
-impl crypthix_types::backend::Backend for Counting<'_> {
-    fn capabilities(&self) -> crypthix_types::backend::Capabilities {
+impl Backend for Counting<'_> {
+    fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
     fn get(
         &self,
         key: &StoreKey,
-        range: crypthix_types::backend::ByteRange,
+        range: ByteRange,
         read: ReadMode,
-    ) -> Result<Vec<u8>, crypthix_types::backend::BackendError> {
+    ) -> Result<Vec<u8>, BackendError> {
         if matches!(key, StoreKey::Shard(_)) {
-            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gets.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.get(key, range, read)
     }
-    fn stat(
-        &self,
-        key: &StoreKey,
-    ) -> Result<Option<crypthix_types::backend::ObjectMeta>, crypthix_types::backend::BackendError>
-    {
+    fn stat(&self, key: &StoreKey) -> Result<Option<ObjectMeta>, BackendError> {
         self.inner.stat(key)
     }
-    fn put(
-        &self,
-        key: &StoreKey,
-        bytes: &[u8],
-        mode: crypthix_types::backend::PutMode,
-    ) -> Result<crypthix_types::backend::PutOutcome, crypthix_types::backend::BackendError> {
+    fn put(&self, key: &StoreKey, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, BackendError> {
         self.inner.put(key, bytes, mode)
     }
     fn list(
         &self,
-        prefix: crypthix_types::store_key::StorePrefix,
-        visit: &mut dyn FnMut(crypthix_types::backend::ListEntry) -> std::ops::ControlFlow<()>,
-    ) -> Result<(), crypthix_types::backend::BackendError> {
+        prefix: StorePrefix,
+        visit: &mut dyn FnMut(ListEntry) -> ControlFlow<()>,
+    ) -> Result<(), BackendError> {
         self.inner.list(prefix, visit)
     }
-    fn delete(
-        &self,
-        key: &StoreKey,
-    ) -> Result<crypthix_types::backend::DeleteOutcome, crypthix_types::backend::BackendError> {
+    fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
         self.inner.delete(key)
     }
 }
 
 #[test]
 fn the_fetching_never_runs_more_than_the_window_ahead_of_the_sink() {
-    use std::sync::atomic::Ordering;
     let (vault, memory, root, _) = vault_with_a_big_file();
     let backend = Counting {
         inner: &memory,
-        gets: std::sync::atomic::AtomicUsize::new(0),
+        gets: AtomicUsize::new(0),
     };
     let reader = VaultReader::open(
         &backend,
@@ -290,7 +285,7 @@ fn the_fetching_never_runs_more_than_the_window_ahead_of_the_sink() {
     let complete = read
         .read_ahead(4, window, |_| {
             // A slow sink: the fetching would run far ahead if nothing held it back.
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(20));
             let fetched = backend.gets.load(Ordering::SeqCst) - before;
             worst = worst.max(fetched.saturating_sub(per_chunk * (delivered + 1)));
             delivered += 1;
@@ -326,7 +321,7 @@ fn the_pipeline_scales_with_the_threads() {
     let root = vault.open_root(&file, &LastAccepted::Nothing);
     let mut seconds = Vec::new();
     for (threads, window) in [(1, 1), (2, 4), (4, 8), (8, 16), (8, 64)] {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let _complete =
             read_ahead(&vault, &backend, &root, threads, window, |_| Ok(())).expect("reads");
         seconds.push((threads, window, start.elapsed().as_secs_f64()));
@@ -347,11 +342,10 @@ fn the_pipeline_scales_with_the_threads() {
 /// chunk, 2 s).
 #[test]
 fn a_files_chunks_are_located_in_key_order_so_each_leaf_is_read_once() {
-    use std::sync::atomic::Ordering;
     let (vault, memory, root, data) = vault_with_a_big_file();
     let backend = Counting {
         inner: &memory,
-        gets: std::sync::atomic::AtomicUsize::new(0),
+        gets: AtomicUsize::new(0),
     };
     let reader = VaultReader::open(
         &backend,

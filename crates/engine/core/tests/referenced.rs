@@ -3,21 +3,25 @@
 mod vault;
 
 use std::collections::BTreeSet;
-
-use crypthix_core::blob::ObjectClass;
-use crypthix_core::manifest::ManifestSigner;
-use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
-use crypthix_core::root::{LastAccepted, OpenedRoot};
-use crypthix_core::write::{Base, Change};
-use crypthix_testkit::MemoryBackend;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 
-use crypthix_types::backend::{Backend, BackendError, ByteRange, Capabilities, DeleteOutcome};
-use crypthix_types::backend::{ListEntry, ObjectMeta, PutMode, PutOutcome, ReadMode};
-use crypthix_types::id::ShardId;
-use crypthix_types::store_key::StoreKey;
-use crypthix_types::store_key::StorePrefix;
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::error::ReadError;
+use crypthix_core::manifest::ManifestSigner;
+use crypthix_core::pack::PackKind;
+use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
+use crypthix_core::root::{LastAccepted, OpenedRoot};
+use crypthix_core::table::CandidateEntry;
+use crypthix_core::write::{Base, Change};
+use crypthix_testkit::MemoryBackend;
+use crypthix_types::backend::{
+    Backend, BackendError, ByteRange, Capabilities, DeleteOutcome, ListEntry, ObjectMeta, PutMode,
+    PutOutcome, ReadMode,
+};
+use crypthix_types::format_error::FormatError;
+use crypthix_types::id::{RootSeq, ShardId};
+use crypthix_types::store_key::{StoreKey, StorePrefix};
 use vault::{TestVault, committed, noise, path, put_owned};
 
 fn all_shards(backend: &MemoryBackend) -> BTreeSet<ShardId> {
@@ -118,13 +122,13 @@ fn the_walk_does_not_depend_on_what_a_root_lists_as_candidates() {
     let data: BTreeSet<ShardId> = vault
         .pack_records(&backend, &first)
         .iter()
-        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Data)
+        .filter(|record| record.pack_kind == PackKind::Data)
         .flat_map(|record| record.shard_ids.clone())
         .collect();
     assert!(!data.is_empty(), "data packs");
     let entries: Vec<_> = all_shards(&backend)
         .into_iter()
-        .map(|shard_id| crypthix_core::table::CandidateEntry {
+        .map(|shard_id| CandidateEntry {
             shard_id,
             marked_at_seq: 1,
             marked_at_time: 0,
@@ -152,7 +156,7 @@ fn try_walk(
     vault: &TestVault,
     backend: &dyn Backend,
     root: &OpenedRoot,
-) -> Result<BTreeSet<ShardId>, crypthix_core::error::ReadError> {
+) -> Result<BTreeSet<ShardId>, ReadError> {
     let verifying = vault.signer.verifying_key();
     let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
     referenced_shards(backend, &vault.ring, root, &signers, WalkLimits::DEFAULT)
@@ -184,7 +188,7 @@ fn the_walk_reaches_what_the_last_commit_never_touched() {
     let data: Vec<ShardId> = vault
         .pack_records(&backend, &second)
         .iter()
-        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Data)
+        .filter(|record| record.pack_kind == PackKind::Data)
         .flat_map(|record| record.shard_ids.clone())
         .collect();
     assert!(data.len() >= 2, "{data:?}");
@@ -227,7 +231,7 @@ fn a_lost_node_pack_is_an_error_too() {
     let meta: Vec<ShardId> = vault
         .pack_records(&backend, &root)
         .iter()
-        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Meta)
+        .filter(|record| record.pack_kind == PackKind::Meta)
         .flat_map(|record| record.shard_ids.clone())
         .collect();
     assert!(!meta.is_empty(), "meta packs");
@@ -253,7 +257,7 @@ fn the_marked_entries_of_a_root_are_read_back_whole() {
         vec![put_owned("f", ObjectClass::Ordinary, noise(2_000, 5))],
     );
     let entries: Vec<_> = (1..=3u8)
-        .map(|n| crypthix_core::table::CandidateEntry {
+        .map(|n| CandidateEntry {
             shard_id: ShardId::try_from_bytes([n; 32]).expect("non-zero"),
             marked_at_seq: u64::from(n),
             marked_at_time: 1_000 + u64::from(n),
@@ -265,11 +269,11 @@ fn the_marked_entries_of_a_root_are_read_back_whole() {
             .expect("marks"),
     );
     let marked = vault.open_root(&file, &LastAccepted::Nothing);
-    let reader = crypthix_core::read::VaultReader::open(
+    let reader = VaultReader::open(
         &backend,
         &vault.ring,
-        crypthix_core::read::TreeRoots::from(&marked),
-        crypthix_types::backend::ReadMode::Cached,
+        TreeRoots::from(&marked),
+        ReadMode::Cached,
         None,
     )
     .expect("opens");
@@ -283,7 +287,7 @@ fn the_marked_entries_of_a_root_are_read_back_whole() {
     );
     assert_eq!(
         reader.candidate_entries(marked.gc_candidates(), 2),
-        Err(crypthix_types::format_error::FormatError::Limit.into())
+        Err(FormatError::Limit.into())
     );
 }
 
@@ -301,11 +305,8 @@ fn the_name_a_root_was_stored_under_must_be_its_sequence() {
     );
     let verified = root.verified();
     assert_eq!(verified.check_name(root.root_seq()), Ok(()));
-    let other = crypthix_types::id::RootSeq::try_new(2).expect("non-zero");
-    assert_eq!(
-        verified.check_name(other),
-        Err(crypthix_types::format_error::FormatError::NameMismatch)
-    );
+    let other = RootSeq::try_new(2).expect("non-zero");
+    assert_eq!(verified.check_name(other), Err(FormatError::NameMismatch));
 }
 
 #[test]
@@ -337,7 +338,7 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
     let records = vault.pack_records(&backend, &root);
     let meta = records
         .iter()
-        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Meta)
+        .filter(|record| record.pack_kind == PackKind::Meta)
         .count();
     assert!(meta >= 6, "the nodes of the trees span packs: {meta}");
     let newest = walk(&vault, &backend, &root);
@@ -348,7 +349,7 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
     // roots' superseded nodes took.
     let data: BTreeSet<ShardId> = records
         .iter()
-        .filter(|record| record.pack_kind == crypthix_core::pack::PackKind::Data)
+        .filter(|record| record.pack_kind == PackKind::Data)
         .flat_map(|record| record.shard_ids.clone())
         .collect();
     assert!(data.is_subset(&newest), "every data pack of kept files");
@@ -362,7 +363,7 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
     let latest_meta = records
         .iter()
         .rev()
-        .find(|record| record.pack_kind == crypthix_core::pack::PackKind::Meta)
+        .find(|record| record.pack_kind == PackKind::Meta)
         .expect("a meta pack");
     assert!(latest_meta.shard_ids.iter().all(|s| newest.contains(s)));
 }
@@ -378,7 +379,7 @@ fn a_candidate_list_over_the_walks_limit_stops_the_walk() {
         vec![put_owned("f", ObjectClass::Ordinary, noise(2_000, 5))],
     );
     let entries: Vec<_> = (1..=3u8)
-        .map(|n| crypthix_core::table::CandidateEntry {
+        .map(|n| CandidateEntry {
             shard_id: ShardId::try_from_bytes([n; 32]).expect("non-zero"),
             marked_at_seq: 2,
             marked_at_time: 1,
@@ -398,7 +399,7 @@ fn a_candidate_list_over_the_walks_limit_stops_the_walk() {
     };
     assert_eq!(
         referenced_shards(&backend, &vault.ring, &marked, &signers, tight),
-        Err(crypthix_types::format_error::FormatError::Limit.into())
+        Err(FormatError::Limit.into())
     );
     assert!(
         referenced_shards(
@@ -629,7 +630,7 @@ fn walk_result(
     vault: &TestVault,
     backend: &dyn Backend,
     root: &OpenedRoot,
-) -> Result<BTreeSet<ShardId>, crypthix_core::error::ReadError> {
+) -> Result<BTreeSet<ShardId>, ReadError> {
     let verifying = vault.signer.verifying_key();
     let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
     referenced_shards(backend, &vault.ring, root, &signers, WalkLimits::DEFAULT)
