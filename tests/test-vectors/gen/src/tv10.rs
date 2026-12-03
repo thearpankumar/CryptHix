@@ -1821,6 +1821,8 @@ struct Pack {
     body: Vec<u8>,
     locs: Vec<Vec<u8>>,
     lens: Vec<u64>,
+    /// The pack kind of its header: 1 data, 2 meta.
+    kind: u8,
 }
 
 impl Pack {
@@ -1840,6 +1842,7 @@ impl Pack {
             body,
             locs,
             lens,
+            kind: 2,
         }
     }
 
@@ -1871,7 +1874,7 @@ impl Pack {
     ) -> Vec<u8> {
         let cbor = tv11::header_cbor(inside_id, inside_kind, entries);
         let plain = tv11::plaintext(&cbor, None, tv11::hdr_len_for(cbor.len()));
-        tv11::seal_header(&self.ctx, 2, &plain, rand)
+        tv11::seal_header(&self.ctx, self.kind, &plain, rand)
     }
 
     fn bytes(&self, header: &[u8]) -> Vec<u8> {
@@ -2352,16 +2355,30 @@ pub(crate) fn packed(
     blobs: &[(Vec<u8>, Vec<u8>)],
     seq: u64,
 ) -> Packed {
+    packed_of_kind(stream, kek, ctx, blobs, seq, 2)
+}
+
+/// [`packed`] for a pack of `kind` (1 data, 2 meta): the kind is in the header, its AAD and the
+/// record.
+pub(crate) fn packed_of_kind(
+    stream: &mut Stream,
+    kek: &[u8; 32],
+    ctx: &PackCtx,
+    blobs: &[(Vec<u8>, Vec<u8>)],
+    seq: u64,
+    kind: u8,
+) -> Packed {
     let pack = Pack {
         ctx: ctx.clone(),
         body: blobs.iter().flat_map(|(_, bytes)| bytes.clone()).collect(),
         locs: blobs.iter().map(|(loc, _)| loc.clone()).collect(),
         lens: blobs.iter().map(|(_, bytes)| bytes.len() as u64).collect(),
+        kind,
     };
     let entries = pack.entries();
     let at = entries.iter().map(|e| (e.offset, e.length)).collect();
     let (rand, wrap_rand): ([u8; 32], [u8; 32]) = (stream.bytes(), stream.bytes());
-    let header = pack.header(&ctx.pack_id, 2, &entries, &rand);
+    let header = pack.header(&ctx.pack_id, u64::from(kind), &entries, &rand);
     let bytes = pack.bytes(&header);
     let preamble = pre::pre(0x08, u32::try_from(168 + bytes.len()).expect("fits"));
     let shard_header = tv12::Header {
@@ -2399,7 +2416,7 @@ pub(crate) fn packed(
         (-7, bstr(&tv12::pack_hash(&bytes))),
         (-8, uint(2)),
         (-9, bstr(&wrap)),
-        (-10, uint(2)),
+        (-10, uint(u64::from(kind))),
     ];
     Packed {
         ctx: ctx.clone(),

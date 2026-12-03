@@ -19,7 +19,7 @@ const FILE: &str = "crypthix/v0/tv-20-store-and-collection.json";
 const DAY: u64 = 86_400;
 const NOW: u64 = 100 * DAY;
 
-fn counts() -> [(&'static str, usize); 6] {
+fn counts() -> [(&'static str, usize); 7] {
     [
         ("Names", 24),
         ("NameValue", 7),
@@ -27,6 +27,7 @@ fn counts() -> [(&'static str, usize); 6] {
         ("Crash", 1),
         ("Retention", 9),
         ("Sweep", 10),
+        ("VaultFile", 1),
     ]
 }
 
@@ -402,6 +403,23 @@ fn open_golden(
     test: &serde_json::Value,
     seq: u64,
 ) -> Result<BTreeSet<ShardId>, String> {
+    open_golden_with(backend, test, seq, (0, 0, 2), None)
+}
+
+/// [`open_golden`] for a vault whose trees hold `entries` (index, key table, location tree),
+/// and, if `file` names a path, whose file at that path is read whole, every check of a read
+/// passing, and compared with `plaintext`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one reader, every step of opening a vault"
+)]
+fn open_golden_with(
+    backend: &dyn Backend,
+    test: &serde_json::Value,
+    seq: u64,
+    entries: (u64, u64, u64),
+    file: Option<(&str, &[u8])>,
+) -> Result<BTreeSet<ShardId>, String> {
     use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
     use crypthix_core::root::{
         ActiveEpoch, LastAccepted, ParsedRoot, RootInputs, VerifiedCertificate, VerifiedDeviceSet,
@@ -467,10 +485,11 @@ fn open_golden(
     );
     let root_name = StoreKey::Root(RootSeq::try_new(seq).expect("non-zero"));
     let root_file = read(&root_name)?;
+    let certificates = [certificate];
     let inputs = RootInputs {
         config: config.verified(),
         device_set: &set,
-        certificates: &[certificate],
+        certificates: &certificates,
         active_epoch: &active,
     };
     let root = ParsedRoot::parse(&root_file, config.verified())
@@ -495,9 +514,57 @@ fn open_golden(
     )
     .map_err(|e| fail("reader", &e))?;
     let counts = reader.verify_trees().map_err(|e| fail("trees", &e))?;
-    assert_eq!((counts.index, counts.key_table, counts.location), (0, 0, 2));
-    referenced_shards(backend, &ring, &opened, &[], WalkLimits::DEFAULT)
+    assert_eq!(
+        (counts.index, counts.key_table, counts.location),
+        entries,
+        "the entries of the trees"
+    );
+    if let Some((path, expected)) = file {
+        read_file(&reader, &certificates[0], &vault, path, expected)?;
+    }
+    // The walk opens every manifest, so it needs the device that signed them.
+    let signers = [certificates[0]
+        .manifest_signer(&vault)
+        .map_err(|e| fail("signer", &e))?];
+    referenced_shards(backend, &ring, &opened, &signers, WalkLimits::DEFAULT)
         .map_err(|e| fail("walk", &e))
+}
+
+/// Reads the file at `path` whole through the real read code (the index entry, the DEK, the
+/// manifest, its signature and Merkle root, every data blob, the plaintext MAC) and compares it
+/// with `expected`.
+fn read_file(
+    reader: &crypthix_core::read::VaultReader<'_>,
+    certificate: &crypthix_core::root::VerifiedCertificate,
+    vault: &crypthix_types::id::VaultId,
+    path: &str,
+    expected: &[u8],
+) -> Result<(), String> {
+    use crypthix_core::index::EntryKind;
+
+    let fail = |what: &str, error: &dyn std::fmt::Debug| format!("{what}: {error:?}");
+    let entry = reader
+        .entry(path.as_bytes())
+        .map_err(|e| fail("entry", &e))?
+        .ok_or_else(|| "no entry at the path".to_owned())?;
+    let EntryKind::File(file) = entry.kind() else {
+        return Err("the entry is not a file".to_owned());
+    };
+    let signers = [certificate
+        .manifest_signer(vault)
+        .map_err(|e| fail("signer", &e))?];
+    let mut read = reader
+        .open_file(file, &signers)
+        .map_err(|e| fail("open", &e))?;
+    let mut got = Vec::new();
+    while let Some(chunk) = read.next_chunk().map_err(|e| fail("chunk", &e))? {
+        got.extend_from_slice(chunk.as_slice());
+    }
+    let complete = read.finish().map_err(|e| fail("finish", &e))?;
+    if got != expected || complete.plaintext_len != expected.len() as u64 {
+        return Err("the plaintext is not the one written".to_owned());
+    }
+    Ok(())
 }
 
 fn hex_of(bytes: &[u8]) -> String {
@@ -640,6 +707,65 @@ fn a_changed_byte_in_any_file_of_the_golden_vault_stops_the_reader() {
             assert!(
                 open_golden(&backend, test, 1).is_err(),
                 "{path}: byte {at} changed and the vault still opens"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_golden_vault_with_a_file_reads_the_file_end_to_end_through_the_local_backend() {
+    let set = VectorSet::load_exact(FILE, &counts());
+    let test = &set.group("VaultFile")[0];
+    let dir = VaultDir::create(&scratch("tv20-golden-file").join("v")).expect("creates");
+    for (path, bytes) in golden_files(test) {
+        let full = dir.path().join("store").join(&path);
+        std::fs::create_dir_all(full.parent().expect("a folder")).expect("folder");
+        std::fs::write(&full, bytes).expect("writes");
+    }
+    let backend = dir.backend();
+    let plaintext = common::output(test, "plaintext");
+    let path = common::input_text(test, "filePath");
+    assert_eq!(plaintext.len(), 1_400, "two chunks of 1,000 and 400 bytes");
+    let walked = open_golden_with(&backend, test, 1, (1, 1, 5), Some((path, &plaintext)))
+        .expect("the golden vault with a file opens and its file reads");
+    assert_eq!(walked, shard_set(test), "the walk names the three packs");
+    assert_eq!(walked.len(), 3);
+    assert_eq!(test["rootSeq"].as_u64(), Some(1));
+    // The file is the one the vector says: another plaintext is refused.
+    let mut other = plaintext;
+    other[0] ^= 1;
+    assert!(
+        open_golden_with(&backend, test, 1, (1, 1, 5), Some((path, &other))).is_err(),
+        "a plaintext that is not the file's is not accepted"
+    );
+}
+
+#[test]
+fn a_changed_byte_in_any_file_of_the_golden_vault_with_a_file_stops_the_reader() {
+    // The data pack, the manifest's pack and every other file is checked by something on the
+    // way to the file: the shard by its name, the manifest by its hash, signature and Merkle
+    // root, each chunk by its hash and AEAD and keyed ID, the plaintext by its MAC.
+    use common::sim_fs::SimFs;
+    use crypthix_store::LocalBackend;
+    let set = VectorSet::load_exact(FILE, &counts());
+    let test = &set.group("VaultFile")[0];
+    let files = golden_files(test);
+    let plaintext = common::output(test, "plaintext");
+    let path = common::input_text(test, "filePath");
+    for (target, (name, bytes)) in files.iter().enumerate() {
+        for at in [20, bytes.len() / 2, bytes.len() - 1] {
+            let fs = SimFs::with_layout();
+            for (index, (file_name, original)) in files.iter().enumerate() {
+                let mut copy = original.clone();
+                if index == target {
+                    copy[at] ^= 1;
+                }
+                fs.plant(&format!("store/{file_name}"), &copy);
+            }
+            let backend = LocalBackend::new(fs);
+            assert!(
+                open_golden_with(&backend, test, 1, (1, 1, 5), Some((path, &plaintext))).is_err(),
+                "{name}: byte {at} changed and the file still reads"
             );
         }
     }

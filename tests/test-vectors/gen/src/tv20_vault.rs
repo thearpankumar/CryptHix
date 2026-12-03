@@ -23,8 +23,8 @@ use crate::tv10::{Forest, Packed, Sealed, located_ref, packed};
 use crate::tv11::PackCtx;
 use crate::{cbor, cx, labels, padme, tv06, tv14};
 
-const EPOCH: u32 = 2;
-const CREATED: u64 = 1_700_000_000;
+pub(crate) const EPOCH: u32 = 2;
+pub(crate) const CREATED: u64 = 1_700_000_000;
 
 /// A shard file as its prefix, a run of zero fill and its suffix.
 type ShardPieces = (Vec<u8>, usize, Vec<u8>);
@@ -42,7 +42,7 @@ pub(crate) struct Golden {
     pub(crate) root_two: (String, Vec<u8>),
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
@@ -50,37 +50,42 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn text(s: &str) -> Vec<u8> {
+pub(crate) fn text(s: &str) -> Vec<u8> {
     let mut out = vec![0x60 | u8::try_from(s.len()).expect("short")];
     out.extend_from_slice(s.as_bytes());
     out
 }
 
-fn root_name(seq: u64) -> String {
+pub(crate) fn root_name(seq: u64) -> String {
     format!("roots/{seq:020}.chx")
 }
 
 /// `{ref, level, count}` of a tree root in the sealed part of a root (14.1).
-fn tree_root(reference: Vec<u8>, level: u64, count: u64) -> Vec<u8> {
+pub(crate) fn tree_root(reference: Vec<u8>, level: u64, count: u64) -> Vec<u8> {
     map(&[(-1, reference), (-2, uint(level)), (-3, uint(count))])
 }
 
 /// A root file of sequence `seq`: its clear fields, the sealed part under `K_root_s`, and the
 /// device's signature over the body (FS-13, FS-79).
-struct RootBuild<'a> {
-    vault_id: [u8; 16],
-    kek: [u8; 32],
-    device_seed: [u8; 32],
-    device_id: [u8; 16],
-    certificate_hash: [u8; 32],
-    config_hash: [u8; 32],
-    device_set_hash: [u8; 32],
-    epoch_file_hash: [u8; 32],
-    sealed_map: &'a [u8],
+pub(crate) struct RootBuild<'a> {
+    pub(crate) vault_id: [u8; 16],
+    pub(crate) kek: [u8; 32],
+    pub(crate) device_seed: [u8; 32],
+    pub(crate) device_id: [u8; 16],
+    pub(crate) certificate_hash: [u8; 32],
+    pub(crate) config_hash: [u8; 32],
+    pub(crate) device_set_hash: [u8; 32],
+    pub(crate) epoch_file_hash: [u8; 32],
+    pub(crate) sealed_map: &'a [u8],
 }
 
 impl RootBuild<'_> {
-    fn file(&self, seq: u64, prev_root_hash: Option<[u8; 32]>, issued_at: u64) -> Vec<u8> {
+    pub(crate) fn file(
+        &self,
+        seq: u64,
+        prev_root_hash: Option<[u8; 32]>,
+        issued_at: u64,
+    ) -> Vec<u8> {
         let mut plain = self.sealed_map.to_vec();
         plain.resize(
             usize::try_from(padme::padme(plain.len() as u64)).expect("small"),
@@ -150,7 +155,7 @@ impl RootBuild<'_> {
     }
 }
 
-fn root_chain_hash(file: &[u8]) -> [u8; 32] {
+pub(crate) fn root_chain_hash(file: &[u8]) -> [u8; 32] {
     cx::h(labels::full("hash", "root-chain"), file)
 }
 
@@ -308,7 +313,7 @@ pub(crate) fn golden() -> Golden {
 }
 
 /// The inputs that carry the vault: small files, shards as pieces, and the keys a reader holds.
-fn vault_inputs(vault: &Golden) -> Vec<(&'static str, Input)> {
+pub(crate) fn vault_inputs(vault: &Golden) -> Vec<(&'static str, Input)> {
     let join = |parts: Vec<&[u8]>| Input::Bytes(parts.concat());
     let lens = |parts: &[&[u8]]| {
         Input::Ints(

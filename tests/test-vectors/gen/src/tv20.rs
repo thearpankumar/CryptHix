@@ -573,6 +573,13 @@ pub(crate) fn set() -> VectorSet {
                 "A whole store directory that a reader opens end to end: every name canonical and every file the one its name says.",
             ),
             (
+                "GoldenFile",
+                &[
+                    "FS-55", "FS-65", "FS-66", "FS-69", "FS-73", "FS-93", "M-8", "M-45",
+                ],
+                "The golden vault with a file: a read of it passes every check in the order of FS-93 (index entry, DEK, manifest, signature, Merkle root, each data blob, the plaintext MAC) and gives the plaintext written.",
+            ),
+            (
                 "Layout",
                 &["FS-92", "M-44", "T-90"],
                 "The names and folders of a vault's store, as the spec's tree shows them.",
@@ -630,6 +637,8 @@ pub(crate) fn set() -> VectorSet {
             ("Crash", crate::tv20_vault::crash_tests()),
             ("Retention", retention_tests()),
             ("Sweep", sweep_tests()),
+            // Last, so that no earlier case changes its number.
+            ("VaultFile", crate::tv20_file::file_tests()),
         ],
     }
 }

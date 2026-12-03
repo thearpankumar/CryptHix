@@ -41,11 +41,11 @@ fn merkle(prefix: u8, parts: &[&[u8]]) -> [u8; 32] {
 }
 
 #[derive(Clone)]
-struct Chunk {
-    blob_id: [u8; 32],
-    ct_len: u64,
-    plain_len: u64,
-    ct_hash: [u8; 32],
+pub(crate) struct Chunk {
+    pub(crate) blob_id: [u8; 32],
+    pub(crate) ct_len: u64,
+    pub(crate) plain_len: u64,
+    pub(crate) ct_hash: [u8; 32],
 }
 
 fn leaf(index: u64, chunk: &Chunk) -> [u8; 32] {
@@ -76,7 +76,7 @@ fn tree(leaves: &[[u8; 32]]) -> [u8; 32] {
     }
 }
 
-fn merkle_root(chunks: &[Chunk]) -> [u8; 32] {
+pub(crate) fn merkle_root(chunks: &[Chunk]) -> [u8; 32] {
     let leaves: Vec<[u8; 32]> = chunks
         .iter()
         .enumerate()
@@ -92,25 +92,25 @@ fn merkle_root(chunks: &[Chunk]) -> [u8; 32] {
 // The manifest body of FS-65
 
 #[derive(Clone)]
-struct Mf {
-    vault_id: [u8; 16],
-    object_id: [u8; 16],
-    version: u64,
-    prev: Option<[u8; 32]>,
-    class: u64,
-    dek_id: [u8; 16],
-    plaintext_len: u64,
-    plaintext_mac: [u8; 32],
-    chunks: Vec<Chunk>,
-    count: u64,
-    root: [u8; 32],
-    author: [u8; 16],
-    created_at: u64,
+pub(crate) struct Mf {
+    pub(crate) vault_id: [u8; 16],
+    pub(crate) object_id: [u8; 16],
+    pub(crate) version: u64,
+    pub(crate) prev: Option<[u8; 32]>,
+    pub(crate) class: u64,
+    pub(crate) dek_id: [u8; 16],
+    pub(crate) plaintext_len: u64,
+    pub(crate) plaintext_mac: [u8; 32],
+    pub(crate) chunks: Vec<Chunk>,
+    pub(crate) count: u64,
+    pub(crate) root: [u8; 32],
+    pub(crate) author: [u8; 16],
+    pub(crate) created_at: u64,
 }
 
 impl Mf {
     /// The consistent manifest of these chunks: the count, the length sum and the root follow.
-    fn new(base: &Mf, chunks: Vec<Chunk>) -> Self {
+    pub(crate) fn new(base: &Mf, chunks: Vec<Chunk>) -> Self {
         Self {
             plaintext_len: chunks.iter().map(|c| c.plain_len).sum(),
             count: chunks.len() as u64,
@@ -149,7 +149,7 @@ impl Mf {
         ]
     }
 
-    fn body(&self) -> Vec<u8> {
+    pub(crate) fn body(&self) -> Vec<u8> {
         cbor::map(&self.entries())
     }
 }
@@ -188,12 +188,12 @@ fn chunks(stream: &mut Stream, plain_lens: &[u64]) -> Vec<Chunk> {
 // Keys, signing and sealing
 
 #[derive(Clone)]
-struct Ctx {
-    dek: [u8; 32],
-    dek_salt: [u8; 32],
-    vault_id: [u8; 16],
-    object_id: [u8; 16],
-    dek_id: [u8; 16],
+pub(crate) struct Ctx {
+    pub(crate) dek: [u8; 32],
+    pub(crate) dek_salt: [u8; 32],
+    pub(crate) vault_id: [u8; 16],
+    pub(crate) object_id: [u8; 16],
+    pub(crate) dek_id: [u8; 16],
 }
 
 impl Ctx {
@@ -218,7 +218,7 @@ impl Ctx {
     }
 
     /// `K_man` (FS-38).
-    fn manifest_key(&self) -> [u8; 32] {
+    pub(crate) fn manifest_key(&self) -> [u8; 32] {
         let context = [&self.vault_id[..], &self.object_id, &self.dek_id].concat();
         cx::kdf(
             &self.dek,
@@ -229,7 +229,7 @@ impl Ctx {
     }
 
     /// The AAD of FS-65.
-    fn aad(&self, version: u64, blob_id: &[u8; 32]) -> Vec<u8> {
+    pub(crate) fn aad(&self, version: u64, blob_id: &[u8; 32]) -> Vec<u8> {
         cx::aad(
             labels::full("aad", "manifest"),
             &[
@@ -245,9 +245,9 @@ impl Ctx {
 
 /// A device: its Ed25519 seed, ID, public key and key ID.
 #[derive(Clone)]
-struct Device {
-    seed: [u8; 32],
-    id: [u8; 16],
+pub(crate) struct Device {
+    pub(crate) seed: [u8; 32],
+    pub(crate) id: [u8; 16],
 }
 
 impl Device {
@@ -309,12 +309,18 @@ fn envelope(body: &[u8], key_id: &[u8], signature: &[u8]) -> Vec<u8> {
 }
 
 /// The envelope of a manifest body signed by `device`.
-fn signed(device: &Device, body: &[u8]) -> Vec<u8> {
+pub(crate) fn signed(device: &Device, body: &[u8]) -> Vec<u8> {
     envelope(body, &device.key_id(), &device.sign_manifest(body))
 }
 
 /// Seals `envelope` as the blob `blob_id` of version `version` under `ctx`.
-fn seal(ctx: &Ctx, version: u64, blob_id: &[u8; 32], envelope: &[u8], rand: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn seal(
+    ctx: &Ctx,
+    version: u64,
+    blob_id: &[u8; 32],
+    envelope: &[u8],
+    rand: &[u8; 32],
+) -> Vec<u8> {
     let key = ctx.manifest_key();
     let aad = ctx.aad(version, blob_id);
     let nonce = cx::hedged_nonce(&key, &aad, envelope, rand);
