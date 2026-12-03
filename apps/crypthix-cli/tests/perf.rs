@@ -149,12 +149,12 @@ fn put_and_get_of_large_files() {
     let (code, unlock_time, _, _) = sampled(&store, &["--recovery", "status"], &sheet);
     assert_eq!(code, 0);
     let copy_to = dir.join("one.copy");
-    // Three of each, one after the other (a plain copy's time moves with the disk by tens of
+    // Five of each, one after the other (a plain copy's time moves with the disk by tens of
     // percent), and the medians decide: one run of each is not a measurement.
     let mut ratios = Vec::new();
     let mut gets = Vec::new();
     let mut copies = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..5 {
         let _ = std::fs::remove_file(&out);
         let (code, get_time, _, err) = sampled(
             &store,
@@ -184,7 +184,7 @@ fn put_and_get_of_large_files() {
     }
     let mut sorted = ratios.clone();
     sorted.sort_by(f64::total_cmp);
-    let ratio = sorted[1];
+    let ratio = sorted[2];
     eprintln!(
         "target 3: get of 1 GiB net of the unlock {gets:?}, plain copy with fsync {copies:?}, speed ratios {ratios:.2?}, median {ratio:.2} (target 0.5)"
     );

@@ -306,3 +306,78 @@ fn the_fetching_never_runs_more_than_the_window_ahead_of_the_sink() {
     // With a slow sink the window is full, and never more than full.
     assert_eq!(complete.peak_in_flight, window, "read ahead by the window");
 }
+
+/// How a read of a file of 128 MiB scales with the threads, to a sink that does nothing, from a
+/// memory backend: the work of fetching, hashing and opening, without a disk. Prints the times.
+#[test]
+#[ignore = "slow: commits 128 MiB and reads it five times; run in release"]
+fn the_pipeline_scales_with_the_threads() {
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let file = committed(
+        vault
+            .commit_to(
+                &backend,
+                Base::Empty,
+                vec![put_owned("big", ObjectClass::Ordinary, noise(128 << 20, 5))],
+            )
+            .expect("commits"),
+    );
+    let root = vault.open_root(&file, &LastAccepted::Nothing);
+    let mut seconds = Vec::new();
+    for (threads, window) in [(1, 1), (2, 4), (4, 8), (8, 16), (8, 64)] {
+        let start = std::time::Instant::now();
+        let _complete =
+            read_ahead(&vault, &backend, &root, threads, window, |_| Ok(())).expect("reads");
+        seconds.push((threads, window, start.elapsed().as_secs_f64()));
+    }
+    std::io::Write::write_fmt(
+        &mut std::io::stdout(),
+        format_args!("threads, window, seconds: {seconds:.3?}\n"),
+    )
+    .expect("stdout");
+    let (serial, parallel) = (seconds[0].2, seconds[3].2);
+    assert!(parallel * 2.0 <= serial, "{seconds:.3?}");
+}
+
+/// The chunks of one file are located in key order, each leaf of the location tree read once:
+/// a read of a file of about 40 chunks makes fewer shard reads than it has chunks, where one
+/// lookup for each chunk, in the order of the manifest (random blob IDs), went back to the
+/// leaves again and again with no cache: that was the whole time of a read of 1 GiB (0.55 ms a
+/// chunk, 2 s).
+#[test]
+fn a_files_chunks_are_located_in_key_order_so_each_leaf_is_read_once() {
+    use std::sync::atomic::Ordering;
+    let (vault, memory, root, data) = vault_with_a_big_file();
+    let backend = Counting {
+        inner: &memory,
+        gets: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let reader = VaultReader::open(
+        &backend,
+        &vault.ring,
+        TreeRoots::from(&root),
+        ReadMode::Uncached,
+        None,
+    )
+    .expect("opens");
+    let entry = reader.entry(b"big").expect("reads").expect("there");
+    let EntryKind::File(file) = entry.kind() else {
+        panic!("a file");
+    };
+    let verifying = vault.signer.verifying_key();
+    let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
+    let before = backend.gets.load(Ordering::SeqCst);
+    let complete = reader
+        .open_file(file, &signers)
+        .expect("opens the file")
+        .read_ahead(4, 8, |_| Ok::<(), &str>(()))
+        .expect("reads");
+    let gets = backend.gets.load(Ordering::SeqCst) - before;
+    assert!(complete.chunks > 30 && complete.plaintext_len == data.len() as u64);
+    assert!(
+        (gets as u64) < complete.chunks / 2,
+        "{gets} shard reads for {} chunks",
+        complete.chunks
+    );
+}

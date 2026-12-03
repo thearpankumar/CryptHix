@@ -270,6 +270,9 @@ impl<'a> ObjectRead<'a> {
         if self.failed || self.next != 0 {
             return Err(ParallelStop::Read(FormatError::ChunkList.into()));
         }
+        if self.chunk_packs.is_none() {
+            self.chunk_packs = self.locate_all();
+        }
         if threads == 1 {
             return self.read_serially(sink);
         }
@@ -299,6 +302,37 @@ impl<'a> ObjectRead<'a> {
                 Err(stop)
             }
         }
+    }
+
+    /// The pack of every chunk, found in key order: the location keys of one object share their
+    /// first 17 bytes, so its chunks lie together in the location tree and a run of lookups in
+    /// key order reads each leaf once, where the chunks one at a time (their blob IDs are
+    /// random) went back to the leaves again and again: 0.55 ms a chunk, which for a file of
+    /// 1 GiB was the whole time of a read ahead. A location is not secret and only says which
+    /// pack to read; every check of the pack and of the blob still runs for each chunk. `None`
+    /// if any lookup fails or finds nothing: the chunks then look themselves up one at a time,
+    /// so the first failure, in chunk order, is the same as ever.
+    fn locate_all(&mut self) -> Option<Vec<PackId>> {
+        let mut keys: Vec<(LocKey, usize)> = Vec::with_capacity(self.manifest.chunks.len());
+        for (index, chunk) in self.manifest.chunks.iter().enumerate() {
+            keys.push((
+                LocKey::data(&self.manifest.object_id, &chunk.blob_id),
+                index,
+            ));
+        }
+        keys.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut packs: Vec<Option<PackId>> = vec![None; keys.len()];
+        let mut leaf = None;
+        for (key, index) in &keys {
+            let pack = self
+                .locations
+                .lookup(key.as_bytes(), &mut leaf, |entry| {
+                    entry.map(|entry| entry.pack_id)
+                })
+                .ok()??;
+            packs[*index] = Some(pack);
+        }
+        packs.into_iter().collect()
     }
 
     /// Reads the chunks that are left on this thread, to `sink`, then finishes.
