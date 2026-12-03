@@ -947,9 +947,17 @@ mod tests {
     #[test]
     fn two_located_refs_may_not_disagree_about_one_pack() {
         // 4,097 records make two leaves and a root; the two leaves are put in packs with one ID
-        // but two sequence numbers.
+        // but two sequence numbers. Every record has an ID of its own, so that only the
+        // disagreement of the two located refs can be what is refused.
         let records: Vec<PackRecord> = (1..=4097u64)
-            .map(|seq| record(u8::try_from(seq % 200).expect("small") + 1, seq))
+            .map(|seq| {
+                let mut id = [9_u8; 16];
+                id[..8].copy_from_slice(&seq.to_be_bytes());
+                PackRecord {
+                    pack_id: PackId::try_from_bytes(id).expect("non-zero"),
+                    ..record(1, seq)
+                }
+            })
             .collect();
         let mut writer_packs = Vec::new();
         let key = pack_table_key();
