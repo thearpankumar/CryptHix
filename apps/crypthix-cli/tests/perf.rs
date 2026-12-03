@@ -146,37 +146,54 @@ fn put_and_get_of_large_files() {
     eprintln!("target 2: growth from 1 to 4 GiB {growth:.1} MiB (target 0: NOT MET, known)");
     assert!(growth <= 12.0, "growth from 1 to 4 GiB is {growth:.1} MiB");
     let out = dir.join("one.out");
-    let (code, get_time, _, err) = sampled(
-        &store,
-        &["--recovery", "get", "one", out.to_str().expect("utf8")],
-        &sheet,
-    );
-    assert_eq!(code, 0, "{err}");
     let (code, unlock_time, _, _) = sampled(&store, &["--recovery", "status"], &sheet);
     assert_eq!(code, 0);
     let copy_to = dir.join("one.copy");
-    let started = Instant::now();
-    // A plain read, write and fsync (`fs::copy` would clone the extents on this file system).
-    let mut from = std::fs::File::open(&one).expect("opens");
-    let mut to = std::fs::File::create(&copy_to).expect("creates");
-    let mut block = vec![0_u8; 1 << 20];
-    loop {
-        let n = from.read(&mut block).expect("reads");
-        if n == 0 {
-            break;
+    // Three of each, one after the other (a plain copy's time moves with the disk by tens of
+    // percent), and the medians decide: one run of each is not a measurement.
+    let mut ratios = Vec::new();
+    let mut gets = Vec::new();
+    let mut copies = Vec::new();
+    for _ in 0..3 {
+        let _ = std::fs::remove_file(&out);
+        let (code, get_time, _, err) = sampled(
+            &store,
+            &["--recovery", "get", "one", out.to_str().expect("utf8")],
+            &sheet,
+        );
+        assert_eq!(code, 0, "{err}");
+        let _ = std::fs::remove_file(&copy_to);
+        let started = Instant::now();
+        // A plain read, write and fsync (`fs::copy` would clone the extents on this file system).
+        let mut from = std::fs::File::open(&one).expect("opens");
+        let mut to = std::fs::File::create(&copy_to).expect("creates");
+        let mut block = vec![0_u8; 1 << 20];
+        loop {
+            let n = from.read(&mut block).expect("reads");
+            if n == 0 {
+                break;
+            }
+            to.write_all(&block[..n]).expect("writes");
         }
-        to.write_all(&block[..n]).expect("writes");
+        to.sync_all().expect("syncs");
+        let copy_time = started.elapsed();
+        let get_net = get_time.saturating_sub(unlock_time);
+        ratios.push(copy_time.as_secs_f64() / get_net.as_secs_f64());
+        gets.push(get_net);
+        copies.push(copy_time);
     }
-    to.sync_all().expect("syncs");
-    let copy_time = started.elapsed();
-    let get_net = get_time.saturating_sub(unlock_time);
-    let ratio = copy_time.as_secs_f64() / get_net.as_secs_f64();
+    let mut sorted = ratios.clone();
+    sorted.sort_by(f64::total_cmp);
+    let ratio = sorted[1];
     eprintln!(
-        "target 3: get of 1 GiB {get_time:?} ({get_net:?} without a status-sized unlock), plain copy with fsync {copy_time:?}, speed ratio {ratio:.2} (target 0.5)"
+        "target 3: get of 1 GiB net of the unlock {gets:?}, plain copy with fsync {copies:?}, speed ratios {ratios:.2?}, median {ratio:.2} (target 0.5)"
     );
-    // Chunks are opened and written on other threads than the one that fetches the packs, and a
-    // pack is fetched and hashed once by the worker that owns it (`ObjectRead::read_ahead`).
-    assert!(ratio >= 0.5, "get is at {ratio:.2} of a plain copy");
+    // Chunks are fetched by some threads and opened by others, whichever pack they lie in
+    // (`ObjectRead::read_ahead`).
+    assert!(
+        ratio >= 0.5,
+        "get is at {ratio:.2} of a plain copy: {ratios:.2?}"
+    );
     assert_eq!(std::fs::metadata(&out).expect("stats").len(), 1 << 30);
 }
 

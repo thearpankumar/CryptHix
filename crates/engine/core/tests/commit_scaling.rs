@@ -120,16 +120,24 @@ fn the_read_back_of_a_commit_fetches_each_pack_about_once_whatever_the_number_of
 }
 
 /// The time of one commit of 50,000 objects against one of 20,000: at most 2.5 times (it was
-/// about 30 times: 400 s against 13 s in the debug test profile).
+/// about 30 times: 400 s against 13 s in the debug test profile). Three pairs, one after the
+/// other, and the median ratio decides; the pairs are printed, so the spread is recorded. The
+/// counter test above is the gate of every run; this one is the scheduled deep-test job's
+/// (`cargo test -- --ignored`), since a time moves with the machine.
 #[test]
-#[ignore = "slow: commits of 20,000 and 50,000 objects take a few minutes"]
+#[ignore = "slow: three pairs of commits of 20,000 and 50,000 objects take several minutes"]
 fn fifty_thousand_objects_take_at_most_two_and_a_half_times_as_long_as_twenty_thousand() {
-    let (.., small, _) = one_commit(20_000);
-    let (.., large, _) = one_commit(50_000);
-    std::io::Write::write_fmt(
-        &mut std::io::stdout(),
-        format_args!("20,000 objects {small:.1} s, 50,000 objects {large:.1} s\n"),
-    )
-    .expect("stdout");
-    assert!(large <= small * 2.5, "{small:.1} s then {large:.1} s");
+    let mut ratios = Vec::new();
+    for _ in 0..3 {
+        let (.., small, _) = one_commit(20_000);
+        let (.., large, _) = one_commit(50_000);
+        std::io::Write::write_fmt(
+            &mut std::io::stdout(),
+            format_args!("20,000 objects {small:.1} s, 50,000 objects {large:.1} s\n"),
+        )
+        .expect("stdout");
+        ratios.push(large / small);
+    }
+    ratios.sort_by(f64::total_cmp);
+    assert!(ratios[1] <= 2.5, "the ratios of three runs: {ratios:.2?}");
 }
