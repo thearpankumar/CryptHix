@@ -381,8 +381,8 @@ mod tests {
         let mut input: &[u8] = b"\x04";
         assert_eq!(read_line_editing(&mut input), Err(InputError::Eof));
         // Backspace removes a whole character, not one byte of it.
-        let mut input: &[u8] = "caf\u{e9}\x7f\n".as_bytes();
-        assert_eq!(read_line_editing(&mut input).as_deref(), Ok("caf"));
+        let mut input: &[u8] = "abc\u{e9}\x7f\n".as_bytes();
+        assert_eq!(read_line_editing(&mut input).as_deref(), Ok("abc"));
         // A cooked read keeps these bytes as they are.
         let mut input: &[u8] = b"a\x03b\n";
         assert_eq!(read_line(&mut input).map(|s| s.len()), Ok(3));

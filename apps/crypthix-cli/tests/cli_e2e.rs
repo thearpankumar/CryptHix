@@ -416,7 +416,7 @@ fn init_makes_the_store_folder_private_and_a_passphrase_is_one_whatever_its_form
     let store = base.join("outer/inner");
     // The composed and the decomposed accent, and a full-width letter, are one passphrase
     // (FS-41: NFKC by the writer and by the reader).
-    let nfc = "caf\u{e9} violet kettle sparrow mosaic";
+    let nfc = "violet \u{e9} kettle sparrow mosaic";
     let (made, _) = init(&store, nfc, nfc, &[]);
     assert_eq!(made.code, 0, "{}", made.err);
     for folder in [base.join("outer"), store.clone()] {
@@ -427,17 +427,17 @@ fn init_makes_the_store_folder_private_and_a_passphrase_is_one_whatever_its_form
         assert_eq!(bits & 0o777, 0o700, "{folder:?}");
     }
     for typed in [
-        "cafe\u{301} violet kettle sparrow mosaic",
-        "caf\u{e9} \u{ff56}iolet kettle sparrow mosaic",
+        "violet e\u{301} kettle sparrow mosaic",
+        "\u{ff56}iolet \u{e9} kettle sparrow mosaic",
     ] {
         let r = run(&store, &["status"], &format!("{typed}\n"));
         assert_eq!(r.code, 0, "{typed:?}: {}", r.err);
     }
-    let r = run(&store, &["status"], "cafe violet kettle sparrow mosaic\n");
+    let r = run(&store, &["status"], "violet e kettle sparrow mosaic\n");
     assert_eq!(r.code, 1, "an unaccented e is another passphrase");
     // The writer normalizes as well: made from the decomposed form, opened with the composed.
     let other = base.join("second");
-    let nfd = "cafe\u{301} violet kettle sparrow mosaic";
+    let nfd = "violet e\u{301} kettle sparrow mosaic";
     let (made, _) = init(&other, nfd, nfd, &[]);
     assert_eq!(made.code, 0, "{}", made.err);
     let r = run(&other, &["status"], &format!("{nfc}\n"));
