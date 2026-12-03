@@ -372,6 +372,16 @@ fn a_reader_whose_state_another_process_moved_on_meanwhile_skips_the_catch_up() 
     let _one = common::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let watch = rustix::fs::inotify::init(
+        rustix::fs::inotify::CreateFlags::CLOEXEC | rustix::fs::inotify::CreateFlags::NONBLOCK,
+    )
+    .expect("makes a watch");
+    rustix::fs::inotify::add_watch(
+        &watch,
+        folder.join("device/lock"),
+        rustix::fs::inotify::WatchFlags::OPEN,
+    )
+    .expect("watches the lock file");
     let mut child = Command::new(BIN)
         .arg("--store")
         .arg(&store)
@@ -387,8 +397,27 @@ fn a_reader_whose_state_another_process_moved_on_meanwhile_skips_the_catch_up() 
         .expect("stdin")
         .write_all(pass().as_bytes())
         .expect("writes");
-    // Unlocking takes a moment of Argon2id; the reader then waits for the lock.
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    // The reader opens the lock file for the first time when it has read the state and finds
+    // itself behind (a read takes no lock before): that open is the signal that it waits for the
+    // lock with the old state in hand. A reader that ends first read the state too late and the
+    // test fails instead of passing without the race.
+    let mut event = [0u8; 512];
+    let waited = std::time::Instant::now();
+    loop {
+        match rustix::io::read(&watch, &mut event) {
+            Ok(read) if read > 0 => break,
+            Ok(_) | Err(rustix::io::Errno::AGAIN) => {}
+            Err(error) => panic!("reading the watch: {error}"),
+        }
+        if let Some(status) = child.try_wait().expect("polls") {
+            panic!("the reader ended ({status}) without waiting for the writer lock");
+        }
+        assert!(
+            waited.elapsed() < std::time::Duration::from_secs(120),
+            "the reader never waited for the writer lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     std::fs::rename(&hidden, roots.join(&names[2])).expect("shows root 3");
     std::fs::write(&state, &newest).expect("the other process moves the state on");
     drop(held);
