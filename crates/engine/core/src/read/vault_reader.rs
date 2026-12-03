@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DekId, ObjectId};
+use crypthix_types::id::{DekId, ObjectId, PackId};
 
 use crate::blob::{MetaKind, SplitKey};
 use crate::error::ReadError;
@@ -14,7 +14,7 @@ use crate::pack::LocKey;
 use crate::read::{CandidateSet, ObjectRead, TreeRoots};
 use crate::table::{
     BackendShards, BlobRef, Dek, EpochKeyring, IndirectSource, KeyEntry, LocatedRef, LocatedSource,
-    LocationEntry, PackCache, PackLimits, PackReader, PackTable,
+    LocationEntry, PackCache, PackLimits, PackReader, PackRecord, PackTable,
 };
 use crate::tree::change_feed::ChangeFeed;
 use crate::tree::{NodePlacer, RebuildError, TreeReader, TreeRoot};
@@ -176,10 +176,11 @@ impl<'a> VaultReader<'a> {
         let Some(entry) = self.location_tree()?.get(loc_key.as_bytes())? else {
             return Ok(None);
         };
-        let Some(record) = self.table.record(&entry.pack_id) else {
+        let packs = self.packs();
+        let Some(record) = self.table.record(&entry.pack_id, &packs)? else {
             return Ok(None);
         };
-        self.packs().blob_of_len(record, loc_key, len).map(Some)
+        packs.blob_of_len(&record, loc_key, len).map(Some)
     }
 
     /// A pack reader that keeps and answers from nothing: for a scrub, which reads the medium.
@@ -234,6 +235,20 @@ impl<'a> VaultReader<'a> {
         let source =
             LocatedSource::new(self.packs_uncached(), MetaKind::Location, Some(&self.table));
         TreeReader::new(self.roots.location.clone(), self.ring, source)
+    }
+
+    /// The records of the pack table in `pack_seq` order, each owned; an error ends the walk.
+    pub fn pack_records(&self) -> impl Iterator<Item = Result<PackRecord, ReadError>> + '_ {
+        self.table.iter(self.packs())
+    }
+
+    /// The record of one pack, `None` if the table lists no such pack.
+    ///
+    /// # Errors
+    ///
+    /// The errors of reading the table.
+    pub fn pack_record(&self, pack_id: &PackId) -> Result<Option<PackRecord>, ReadError> {
+        self.table.record(pack_id, &self.packs())
     }
 
     /// The pack table as read.
@@ -551,8 +566,8 @@ impl<'a> VaultReader<'a> {
         };
         Ok(self
             .table
-            .record(&pack_id)
-            .is_none_or(|record| record_has_candidate(set, record)))
+            .record(&pack_id, &self.packs())?
+            .is_none_or(|record| record_has_candidate(set, &record)))
     }
 
     /// [`blob_pack_has_candidate`](Self::blob_pack_has_candidate) for a tree node of `kind`.

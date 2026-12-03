@@ -53,8 +53,11 @@ impl<'tree, 'keys, S: ShardSource, L: NodeSource<LocatedRef>> IndirectSource<'tr
     /// reader and of [`PackReader::blob`].
     pub fn read(&mut self, loc_key: &LocKey) -> Result<Vec<u8>, ReadError> {
         let pack_id = self.locations.pack_of(loc_key)?;
-        let record = self.table.record(&pack_id).ok_or(FormatError::MissingKey)?;
-        self.packs.blob(record, loc_key, None)
+        let record = self
+            .table
+            .record(&pack_id, &self.packs)?
+            .ok_or(FormatError::MissingKey)?;
+        self.packs.blob(&record, loc_key, None)
     }
 
     /// Like [`read`](Self::read) for a blob whose sealed length a signed list gives: a pack
@@ -65,8 +68,11 @@ impl<'tree, 'keys, S: ShardSource, L: NodeSource<LocatedRef>> IndirectSource<'tr
     /// Those of [`read`](Self::read).
     pub fn read_of_len(&mut self, loc_key: &LocKey, len: u64) -> Result<Vec<u8>, ReadError> {
         let pack_id = self.locations.pack_of(loc_key)?;
-        let record = self.table.record(&pack_id).ok_or(FormatError::MissingKey)?;
-        self.packs.blob_of_len(record, loc_key, len)
+        let record = self
+            .table
+            .record(&pack_id, &self.packs)?
+            .ok_or(FormatError::MissingKey)?;
+        self.packs.blob_of_len(&record, loc_key, len)
     }
 }
 
@@ -83,9 +89,12 @@ impl<S: ShardSource, L: NodeSource<LocatedRef>> NodeSource<BlobRef>
         // lookups `sealed` makes, without opening the pack.
         let loc_key = LocKey::meta(self.kind.code(), &reference.blob_id)?;
         let pack_id = self.locations.pack_of(&loc_key)?;
-        let record = self.table.record(&pack_id).ok_or(FormatError::MissingKey)?;
+        let record = self
+            .table
+            .record(&pack_id, &self.packs)?
+            .ok_or(FormatError::MissingKey)?;
         // A read unwraps the pack key for every blob, so a hit does too.
-        self.packs.check_openable(record)
+        self.packs.check_openable(&record)
     }
 }
 

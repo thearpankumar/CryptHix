@@ -879,7 +879,7 @@ mod tests {
                 r
             })
             .collect();
-        let table = PackTable::from_records(records.clone()).expect("table");
+        PackTable::from_records(records.clone()).expect("table");
         let placer = LocatedPlacer::new(
             &store,
             &mut out,
@@ -893,7 +893,7 @@ mod tests {
             key.split_key(),
             NodeLimits::sized(6, 1 << 21),
         );
-        for record in table.iter() {
+        for record in &records {
             writer.push(record.clone()).expect("pushes");
         }
         let root = writer.finish().expect("finishes");

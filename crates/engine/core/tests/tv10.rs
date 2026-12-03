@@ -504,7 +504,11 @@ fn table(test: &Value) -> Result<(), &'static str> {
     let table = PackTable::from_records(records(test)).map_err(format_name)?;
     if common::text(test, "mode") == "check" {
         let inline = PackRecord::decode(&common::input(test, "inline")).expect("a record");
-        return table.check_inline(&inline).map_err(format_name);
+        let ring = EpochKeyring::new(VaultId::try_from_bytes([1; 16]).expect("non-zero"));
+        let nothing = |_: &ShardId| Err(ReadError::NotFound);
+        return table
+            .check_inline(&inline, &PackReader::new(&ring, nothing))
+            .map_err(name);
     }
     Ok(())
 }
@@ -557,10 +561,11 @@ fn located(test: &Value) -> Result<Vec<u8>, &'static str> {
     );
     if common::text(test, "kind") == "pack-table" {
         let table = PackTable::load(root, &ring, shards).map_err(name)?;
-        return Ok(table
-            .iter()
-            .flat_map(|r| r.pack_id.as_bytes().to_vec())
-            .collect());
+        let mut ids = Vec::new();
+        for record in table.iter(PackReader::new(&ring, shards)) {
+            ids.extend_from_slice(record.map_err(name)?.pack_id.as_bytes());
+        }
+        return Ok(ids);
     }
     let table = PackTable::from_records(
         cut(test, "records", "recordLens")

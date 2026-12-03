@@ -207,10 +207,12 @@ impl VaultReader<'_> {
     ) -> Result<(), ReadError> {
         let mut expected = base.map_or(0, |base| base.roots.pack_table.count);
         for record in written.records {
-            if self.table.record(&record.pack_id) != Some(record) {
+            if self.table.record(&record.pack_id, &self.packs())?.as_ref() != Some(record) {
                 return Err(FormatError::Binding.into());
             }
-            if base.is_some_and(|base| base.table.record(&record.pack_id).is_some()) {
+            if let Some(base) = base
+                && base.table.record(&record.pack_id, &base.packs())?.is_some()
+            {
                 return Err(FormatError::Binding.into());
             }
             expected = expected.checked_add(1).ok_or(FormatError::Merkle)?;
@@ -313,18 +315,16 @@ mod tests {
             || empty(None),
             |base| (indexed(base), keyed(base), located(base)),
         );
-        let last = base.map_or(0, |base| {
-            base.table.iter().map(|r| r.pack_seq).max().unwrap_or(0)
-        });
+        let last = base.map_or(0, |base| base.table.last_seq().unwrap_or(0));
         Lists {
             index: diff(&index, &indexed(new)),
             key_table: diff(&keys, &keyed(new)),
             locations: diff(&locs, &located(new)),
             records: new
                 .table
-                .iter()
+                .iter(new.packs())
+                .map(|record| record.expect("reads"))
                 .filter(|record| record.pack_seq > last)
-                .cloned()
                 .collect(),
         }
     }
@@ -729,8 +729,13 @@ mod tests {
     fn a_new_record_of_a_pack_the_base_table_lists_is_refused() {
         assert_eq!(
             check(false, |l, base| {
-                l.records
-                    .push(base.table.iter().next().cloned().expect("a record"));
+                l.records.push(
+                    base.table
+                        .iter(base.packs())
+                        .next()
+                        .expect("a record")
+                        .expect("reads"),
+                );
             }),
             BINDING
         );

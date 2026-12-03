@@ -26,7 +26,8 @@ use crate::root::{
     SealedRoot, SupersededShareSet, seal_root,
 };
 use crate::table::{
-    BlobRef, EpochKeyring, KeyEntry, LocatedRef, LocationEntry, PackCache, PackRecord, PackTable,
+    BlobRef, EpochKeyring, KeyEntry, LocatedRef, LocationEntry, PackCache, PackReader, PackRecord,
+    PackTable, ShardSource,
 };
 #[cfg(test)]
 use crate::tree::fault;
@@ -701,7 +702,7 @@ impl<'a> Writer<'a> {
         // The new records come after every old one, each pack once (FS-58); the tree takes them
         // at its right edge.
         let new_records = edit_hooks::faulted_records(new_records);
-        check_new_records(base.pack_table(), &new_records)?;
+        check_new_records(base.pack_table(), &new_records, &base.packs())?;
         // `reuse_of` is `Reuse::Nothing` when the gate is closed, and then the edit is a rebuild
         // of the old records and the new ones: the whole table written again, as it must be when
         // nothing of the base may be kept (FS-91).
@@ -818,25 +819,24 @@ fn note_caches(
 /// The sequence number of the first pack a commit adds: one past the highest of the base table.
 pub(crate) fn next_pack_seq(base: Option<&VaultReader<'_>>) -> u64 {
     base.map_or(1, |reader| {
-        reader
-            .pack_table()
-            .iter()
-            .map(|record| record.pack_seq)
-            .max()
-            .map_or(1, |seq| seq + 1)
+        reader.pack_table().last_seq().map_or(1, |seq| seq + 1)
     })
 }
 
 /// The records a commit adds to a pack table that lists `base`: each follows every old record in
 /// `pack_seq` and in the order given, and names a pack the table does not list (FS-58).
-fn check_new_records(base: &PackTable, new: &[PackRecord]) -> Result<(), WriteError> {
-    let mut floor = base.iter().map(|record| record.pack_seq).max().unwrap_or(0);
+fn check_new_records<S: ShardSource>(
+    base: &PackTable,
+    new: &[PackRecord],
+    packs: &PackReader<'_, S>,
+) -> Result<(), WriteError> {
+    let mut floor = base.last_seq().unwrap_or(0);
     let mut seen = std::collections::HashSet::with_capacity(new.len());
     for record in new {
         if record.pack_seq <= floor {
             return Err(WriteError::PackTable(FormatError::Merkle));
         }
-        if base.record(&record.pack_id).is_some() || !seen.insert(record.pack_id) {
+        if base.record(&record.pack_id, packs)?.is_some() || !seen.insert(record.pack_id) {
             return Err(WriteError::PackTable(FormatError::Binding));
         }
         floor = record.pack_seq;
@@ -1057,39 +1057,43 @@ fn rename(
 mod tests {
     use super::check_new_records;
     use crate::error::WriteError;
-    use crate::table::PackTable;
     use crate::table::test_support::record;
+    use crate::table::{PackReader, PackTable};
     use crypthix_types::format_error::FormatError;
 
     #[test]
     fn records_to_add_must_follow_the_table_in_sequence_and_name_new_packs() {
+        let ring = crate::tree::test_support::ring();
+        let packs = PackReader::new(&ring, |_: &crypthix_types::id::ShardId| {
+            Err(crate::error::ReadError::NotFound)
+        });
         let base = PackTable::from_records(vec![record(1, 1), record(2, 2)]).expect("a table");
-        assert_eq!(check_new_records(&base, &[]), Ok(()));
+        assert_eq!(check_new_records(&base, &[], &packs), Ok(()));
         assert_eq!(
-            check_new_records(&base, &[record(3, 3), record(4, 4)]),
+            check_new_records(&base, &[record(3, 3), record(4, 4)], &packs),
             Ok(())
         );
         // A sequence number that does not follow every old one.
         assert_eq!(
-            check_new_records(&base, &[record(3, 2)]),
+            check_new_records(&base, &[record(3, 2)], &packs),
             Err(WriteError::PackTable(FormatError::Merkle))
         );
         assert_eq!(
-            check_new_records(&base, &[record(3, 1)]),
+            check_new_records(&base, &[record(3, 1)], &packs),
             Err(WriteError::PackTable(FormatError::Merkle))
         );
         // Records out of order or repeated among themselves.
         assert_eq!(
-            check_new_records(&base, &[record(4, 4), record(3, 3)]),
+            check_new_records(&base, &[record(4, 4), record(3, 3)], &packs),
             Err(WriteError::PackTable(FormatError::Merkle))
         );
         assert_eq!(
-            check_new_records(&base, &[record(3, 3), record(3, 4)]),
+            check_new_records(&base, &[record(3, 3), record(3, 4)], &packs),
             Err(WriteError::PackTable(FormatError::Binding))
         );
         // A pack the table already lists.
         assert_eq!(
-            check_new_records(&base, &[record(2, 3)]),
+            check_new_records(&base, &[record(2, 3)], &packs),
             Err(WriteError::PackTable(FormatError::Binding))
         );
     }

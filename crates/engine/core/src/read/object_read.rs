@@ -127,11 +127,12 @@ impl<'a> ObjectRead<'a> {
     ) -> Result<Manifest, ReadError> {
         let dek = unwrap_entry(reader, entry)?;
         let loc_key = LocKey::meta(MANIFEST_LOC_KIND, &file.manifest_ref.blob_id)?;
+        let packs = reader.packs();
         let record = reader
             .table
-            .record(manifest_pack)
+            .record(manifest_pack, &packs)?
             .ok_or(FormatError::MissingKey)?;
-        let sealed = reader.packs().blob(record, &loc_key, None)?;
+        let sealed = packs.blob(&record, &loc_key, None)?;
         check_manifest(reader, file, signers, &dek, &sealed)
     }
 
@@ -411,11 +412,12 @@ fn fetch_blob_from<'a>(
     let sealed = if let Some(packs) = chunk_packs {
         // The pack was found by the batch; the pack is still read and checked here.
         let pack_id = packs.get(index).ok_or(FormatError::ChunkList)?;
+        let packs = reader.packs();
         let record = reader
             .table
-            .record(pack_id)
+            .record(pack_id, &packs)?
             .ok_or(FormatError::MissingKey)?;
-        reader.packs().blob_of_len(record, &loc_key, chunk.ct_len)?
+        packs.blob_of_len(&record, &loc_key, chunk.ct_len)?
     } else {
         IndirectSource::new(reader.packs(), MetaKind::Index, locations, &reader.table)
             .read_of_len(&loc_key, chunk.ct_len)?

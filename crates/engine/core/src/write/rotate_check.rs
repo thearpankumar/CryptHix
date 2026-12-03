@@ -298,7 +298,8 @@ impl VaultReader<'_> {
             .map(|record| (record.pack_seq, record))
             .collect();
         // The base table is in memory and was verified when it was loaded.
-        let mut entries = old.table.iter().cloned().map(Ok);
+        let old_packs = old.packs();
+        let mut entries = old.table.iter(old_packs);
         let (ring, active) = (self.ring, written.active);
         let mut added = 0_usize;
         walk(

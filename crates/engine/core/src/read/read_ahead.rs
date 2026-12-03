@@ -292,7 +292,7 @@ fn locate_chunk<'a>(
     };
     let record = reader
         .table
-        .record(&pack_id)
+        .record(&pack_id, &reader.packs())?
         .ok_or(FormatError::MissingKey)?;
     Ok((pack_id, record.pack_seq))
 }
@@ -320,11 +320,11 @@ fn fetch_worker(
         let chunk = &shared.chunks[index];
         let fetched = shared
             .table
-            .record(&pack_id)
-            .ok_or_else(|| ReadError::from(FormatError::MissingKey))
+            .record(&pack_id, &packs)
+            .and_then(|record| record.ok_or_else(|| ReadError::from(FormatError::MissingKey)))
             .and_then(|record| {
                 let loc_key = LocKey::data(shared.object_id, &chunk.blob_id);
-                let sealed = packs.blob_of_len(record, &loc_key, chunk.ct_len)?;
+                let sealed = packs.blob_of_len(&record, &loc_key, chunk.ct_len)?;
                 check_sealed(chunk, &sealed)?;
                 Ok(sealed)
             });

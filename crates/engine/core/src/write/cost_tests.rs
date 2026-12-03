@@ -281,7 +281,7 @@ fn the_nodes_of_the_pack_table_never_lie_in_a_pack_the_table_lists() {
             assert_ne!(packs.len(), 0, "a root has a pack");
             for pack in packs {
                 assert!(
-                    reader.table.record(&pack).is_none(),
+                    reader.pack_record(&pack).expect("reads").is_none(),
                     "round {round}: a pack-table node lies in a pack the table lists"
                 );
             }
@@ -533,9 +533,8 @@ fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
                 )
                 .expect("opens");
                 let listed: std::collections::HashSet<_> = reader
-                    .pack_table()
-                    .iter()
-                    .flat_map(|record| record.shard_ids.clone())
+                    .pack_records()
+                    .flat_map(|record| record.expect("reads").shard_ids)
                     .collect();
                 let (mut table, mut rest) = (0u64, 0u64);
                 for op in counting.log() {

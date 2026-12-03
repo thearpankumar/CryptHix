@@ -232,7 +232,12 @@ impl VaultReader<'_> {
     /// A full reference to a kept node carries its pack's record, which must be the new pack
     /// table's (FS-58).
     fn check_kept_record(&self, reference: &crate::table::LocatedRef) -> Result<(), ReadError> {
-        if self.table.record(&reference.record.pack_id) == Some(&reference.record) {
+        if self
+            .table
+            .record(&reference.record.pack_id, &self.packs())?
+            .as_ref()
+            == Some(&reference.record)
+        {
             Ok(())
         } else {
             Err(FormatError::Binding.into())
@@ -266,7 +271,7 @@ impl VaultReader<'_> {
                 let mut finder = BaseNodes::new(&mut base_tree);
                 // The base table is in memory: a record is the base's if the table holds it.
                 let mut in_base = |_: &[u8], record: &PackRecord| {
-                    Ok(base.table.record(&record.pack_id) == Some(record))
+                    Ok(base.table.record(&record.pack_id, &base.packs())?.as_ref() == Some(record))
                 };
                 tree.walk_new(
                     &new,
@@ -335,7 +340,11 @@ mod tests {
             let entry = entry.expect("reads");
             locations.insert(entry.loc_key.as_bytes().to_vec(), Some(entry));
         }
-        let mut records: Vec<PackRecord> = reader.pack_table().iter().cloned().collect();
+        let mut records: Vec<PackRecord> = reader
+            .pack_table()
+            .iter(reader.packs())
+            .map(|record| record.expect("reads"))
+            .collect();
         change(&mut locations, &mut records);
         let nodes = HashSet::new();
         let (index, key_table) = (BTreeMap::new(), BTreeMap::new());
@@ -565,11 +574,11 @@ mod tests {
         let kept = first_child(&base);
         assert_eq!(next.check_kept_record(&kept), Ok(()));
         // The new table holds another record for every pack of the base.
-        let last = base.table.iter().map(|r| r.pack_seq).max().expect("packs");
+        let last = base.table.last_seq().expect("packs");
         let records: Vec<PackRecord> = next
             .table
-            .iter()
-            .cloned()
+            .iter(next.packs())
+            .map(|record| record.expect("reads"))
             .map(|mut record| {
                 if record.pack_seq <= last {
                     record.pack_hash = crate::test_vault::hash(0xee);
@@ -664,8 +673,8 @@ mod tests {
         let wanted = node.reference.record.pack_id;
         let altered: Vec<PackRecord> = next
             .table
-            .iter()
-            .cloned()
+            .iter(next.packs())
+            .map(|record| record.expect("reads"))
             .map(|mut record| {
                 if record.pack_id == wanted {
                     record.pack_hash = crate::test_vault::hash(0xee);

@@ -195,7 +195,10 @@ impl<'a> VaultReader<'a> {
     ) -> Result<Vec<Option<Manifest>>, ReadError> {
         let mut order: Vec<(u64, usize)> = Vec::with_capacity(group.len());
         for (index, pack) in packs.iter().enumerate() {
-            let record = self.table.record(pack).ok_or(FormatError::MissingKey)?;
+            let record = self
+                .table
+                .record(pack, &self.packs())?
+                .ok_or(FormatError::MissingKey)?;
             order.push((record.pack_seq, index));
         }
         order.sort_unstable();

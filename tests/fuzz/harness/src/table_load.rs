@@ -239,6 +239,16 @@ fn read_table(
     PackTable::load(root, &fixture.ring, source)
 }
 
+/// Every record of `table` in order, read through `files`.
+fn walk_table(
+    table: &PackTable,
+    files: &HashMap<ShardId, Vec<u8>>,
+) -> Result<Vec<PackRecord>, ReadError> {
+    let fixture = fixture();
+    let source = |id: &ShardId| files.get(id).cloned().ok_or(ReadError::NotFound);
+    table.iter(PackReader::new(&fixture.ring, source)).collect()
+}
+
 fn read_locations(
     root: TreeRoot<LocatedRef>,
     table: &PackTable,
@@ -302,8 +312,8 @@ pub fn table_load(data: &[u8]) {
     let intact_table =
         read_table(fixture.table_root.clone(), &fixture.shards).expect("the tables read");
     assert_eq!(
-        intact_table.iter().cloned().collect::<Vec<_>>(),
-        fixture.records
+        walk_table(&intact_table, &fixture.shards),
+        Ok(fixture.records.clone())
     );
     let expected: Vec<PackId> = fixture.wanted.iter().map(|(_, pack)| *pack).collect();
     assert_eq!(
@@ -328,7 +338,10 @@ pub fn table_load(data: &[u8]) {
             };
             let root = TreeRoot::new(reference, 0, 2);
             match read_table(root, &fixture.shards) {
-                Ok(table) => assert_eq!(table.iter().cloned().collect::<Vec<_>>(), fixture.records),
+                Ok(table) => match walk_table(&table, &fixture.shards) {
+                    Ok(records) => assert_eq!(records, fixture.records),
+                    Err(error) => assert!(allowed(error), "{error:?}"),
+                },
                 Err(error) => assert!(allowed(error), "{error:?}"),
             }
         }
@@ -342,7 +355,13 @@ pub fn table_load(data: &[u8]) {
             match read_locations(root, &intact_table, &fixture.shards) {
                 Ok(found) => {
                     assert_eq!(found, expected);
-                    assert_eq!(Some(&record), intact_table.record(&record.pack_id));
+                    let source =
+                        |id: &ShardId| fixture.shards.get(id).cloned().ok_or(ReadError::NotFound);
+                    assert_eq!(
+                        intact_table
+                            .record(&record.pack_id, &PackReader::new(&fixture.ring, source)),
+                        Ok(Some(record))
+                    );
                 }
                 Err(error) => assert!(allowed(error), "{error:?}"),
             }

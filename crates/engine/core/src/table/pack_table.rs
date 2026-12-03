@@ -148,8 +148,9 @@ impl PackTable {
         table.inline_weight = inline_bytes;
         for record in inline.values() {
             if table
-                .record(&record.pack_id)
-                .is_some_and(|listed| listed != record)
+                .by_id
+                .get(&record.pack_id)
+                .is_some_and(|index| table.records[*index] != *record)
             {
                 return Err(FormatError::Binding.into());
             }
@@ -208,10 +209,23 @@ impl PackTable {
         writer.finish()
     }
 
-    /// The record of `pack_id`.
-    #[must_use]
-    pub fn record(&self, pack_id: &PackId) -> Option<&PackRecord> {
-        self.by_id.get(pack_id).map(|index| &self.records[*index])
+    /// The record of `pack_id`, owned: `None` if the table lists no such pack.
+    ///
+    /// `packs` is the reader the caller reads with; a table that does not hold its records reads
+    /// them through it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of reading a node of the table, for a table that reads its records.
+    pub fn record<S: ShardSource>(
+        &self,
+        pack_id: &PackId,
+        _packs: &PackReader<'_, S>,
+    ) -> Result<Option<PackRecord>, ReadError> {
+        Ok(self
+            .by_id
+            .get(pack_id)
+            .map(|index| self.records[*index].clone()))
     }
 
     /// The bytes of the records, each counted as encoded, as the limit counts them.
@@ -227,9 +241,18 @@ impl PackTable {
         self.inline_weight
     }
 
-    /// The records in `pack_seq` order.
-    pub fn iter(&self) -> impl Iterator<Item = &PackRecord> {
-        self.records.iter()
+    /// The records in `pack_seq` order, each owned; an error ends the walk.
+    pub fn iter<'t, S: ShardSource>(
+        &'t self,
+        _packs: PackReader<'_, S>,
+    ) -> impl Iterator<Item = Result<PackRecord, ReadError>> + 't {
+        self.records.iter().cloned().map(Ok)
+    }
+
+    /// The highest `pack_seq` the table lists, the last in its order: `None` for an empty table.
+    #[must_use]
+    pub fn last_seq(&self) -> Option<u64> {
+        self.records.last().map(|record| record.pack_seq)
     }
 
     /// The number of packs.
@@ -248,12 +271,17 @@ impl PackTable {
     ///
     /// # Errors
     ///
-    /// `MissingKey` if the table has no such pack, `Binding` if its record differs.
-    pub fn check_inline(&self, inline: &PackRecord) -> Result<(), FormatError> {
-        match self.record(&inline.pack_id) {
-            Some(listed) if listed == inline => Ok(()),
-            Some(_) => Err(FormatError::Binding),
-            None => Err(FormatError::MissingKey),
+    /// `MissingKey` if the table has no such pack, `Binding` if its record differs, and the
+    /// errors of [`record`](Self::record).
+    pub fn check_inline<S: ShardSource>(
+        &self,
+        inline: &PackRecord,
+        packs: &PackReader<'_, S>,
+    ) -> Result<(), ReadError> {
+        match self.record(&inline.pack_id, packs)? {
+            Some(listed) if listed == *inline => Ok(()),
+            Some(_) => Err(FormatError::Binding.into()),
+            None => Err(FormatError::MissingKey.into()),
         }
     }
 }
@@ -265,6 +293,13 @@ mod tests {
     use crate::table::epoch_keys_tests::{kek, vault};
     use crate::table::test_support::{Shards, epoch, located, located_tree, pack_id, record};
     use crate::tree::test_support::ring;
+
+    /// A reader that finds no shard: what a table that holds its records never asks.
+    fn nothing(ring: &EpochKeyring) -> PackReader<'_, impl ShardSource> {
+        PackReader::new(ring, |_: &crypthix_types::id::ShardId| {
+            Err(ReadError::NotFound)
+        })
+    }
 
     fn pack_table_key() -> MetaKey {
         MetaKey::derive(
@@ -285,14 +320,19 @@ mod tests {
         let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n) * 10)).collect();
         let table = load(records.clone(), 100).expect("loads");
         assert_eq!((table.len(), table.is_empty()), (6, false));
-        assert_eq!(table.iter().cloned().collect::<Vec<_>>(), records);
-        assert_eq!(table.record(&pack_id(4)), Some(&records[3]));
-        assert_eq!(table.record(&pack_id(9)), None);
+        let ring = ring();
+        let walked: Result<Vec<PackRecord>, ReadError> = table.iter(nothing(&ring)).collect();
+        assert_eq!(walked, Ok(records.clone()));
+        assert_eq!(
+            table.record(&pack_id(4), &nothing(&ring)),
+            Ok(Some(records[3].clone()))
+        );
+        assert_eq!(table.record(&pack_id(9), &nothing(&ring)), Ok(None));
         let empty = load(Vec::new(), 100).expect("loads");
         assert!(empty.is_empty());
         assert_eq!(
-            empty.check_inline(&records[0]),
-            Err(FormatError::MissingKey)
+            empty.check_inline(&records[0], &nothing(&ring)),
+            Err(ReadError::Format(FormatError::MissingKey))
         );
     }
 
@@ -301,7 +341,11 @@ mod tests {
         let records: Vec<PackRecord> = (1..=4).map(|n| record(n, u64::from(n))).collect();
         let table = PackTable::from_records(records.clone()).expect("valid");
         assert_eq!(table.len(), 4);
-        assert_eq!(table.record(&pack_id(3)), Some(&records[2]));
+        let ring = ring();
+        assert_eq!(
+            table.record(&pack_id(3), &nothing(&ring)),
+            Ok(Some(records[2].clone()))
+        );
         let merkle = Err(FormatError::Merkle);
         let mut again = records.clone();
         again[3].pack_seq = 3;
@@ -526,22 +570,28 @@ mod tests {
     #[test]
     fn a_located_ref_must_agree_with_the_table_about_its_own_pack() {
         let table = load((1..=3).map(|n| record(n, u64::from(n))).collect(), 100).expect("loads");
-        let listed = table.record(&pack_id(2)).expect("listed").clone();
-        assert_eq!(table.check_inline(&listed), Ok(()));
+        let ring = ring();
+        let packs = nothing(&ring);
+        let listed = table
+            .record(&pack_id(2), &packs)
+            .expect("reads")
+            .expect("listed");
+        assert_eq!(table.check_inline(&listed, &packs), Ok(()));
+        let binding = Err(ReadError::Format(FormatError::Binding));
         let changed = PackRecord {
             size_class: 19,
             ..listed.clone()
         };
-        assert_eq!(table.check_inline(&changed), Err(FormatError::Binding));
+        assert_eq!(table.check_inline(&changed, &packs), binding);
         let other_shard = PackRecord {
             k: 1,
             pack_seq: 99,
             ..listed
         };
-        assert_eq!(table.check_inline(&other_shard), Err(FormatError::Binding));
+        assert_eq!(table.check_inline(&other_shard, &packs), binding);
         assert_eq!(
-            table.check_inline(&record(7, 7)),
-            Err(FormatError::MissingKey)
+            table.check_inline(&record(7, 7), &packs),
+            Err(ReadError::Format(FormatError::MissingKey))
         );
     }
 

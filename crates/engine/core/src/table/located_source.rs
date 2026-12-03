@@ -36,7 +36,7 @@ impl<'keys, 'table, S: ShardSource> LocatedSource<'keys, 'table, S> {
 impl<S: ShardSource> NodeSource<LocatedRef> for LocatedSource<'_, '_, S> {
     fn validate(&mut self, reference: &LocatedRef) -> Result<(), ReadError> {
         if let Some(table) = self.table {
-            table.check_inline(&reference.record)?;
+            table.check_inline(&reference.record, &self.packs)?;
         }
         // A read unwraps the pack key for every blob, so a hit does too.
         self.packs.check_openable(&reference.record)
@@ -44,7 +44,7 @@ impl<S: ShardSource> NodeSource<LocatedRef> for LocatedSource<'_, '_, S> {
 
     fn sealed(&mut self, reference: &LocatedRef) -> Result<Vec<u8>, ReadError> {
         if let Some(table) = self.table {
-            table.check_inline(&reference.record)?;
+            table.check_inline(&reference.record, &self.packs)?;
         }
         let loc_key = LocKey::meta(self.kind.code(), &reference.reference.blob_id)?;
         self.packs.blob(

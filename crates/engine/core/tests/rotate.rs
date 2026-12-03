@@ -98,7 +98,8 @@ fn after_a_rotation_the_new_root_opens_with_the_new_epoch_alone() {
         .verify_trees()
         .expect("every node is sealed under epoch 3");
     assert!(counts.key_table >= 3);
-    for table_record in reader.pack_table().iter() {
+    for table_record in reader.pack_records() {
+        let table_record = table_record.expect("reads");
         assert_eq!(table_record.wrap_epoch, epoch(3), "every pack key");
     }
     let mut vault3 = TestVault::new();

@@ -259,11 +259,10 @@ fn manifest_shards(world: &World, name: &str) -> Vec<ShardId> {
         .pack_of(&key)
         .expect("located");
     reader
-        .pack_table()
-        .record(&pack)
+        .pack_record(&pack)
+        .expect("reads")
         .expect("listed")
         .shard_ids
-        .clone()
 }
 
 #[test]
@@ -395,11 +394,10 @@ fn index_shape(world: &World) -> Vec<Shape> {
                 level,
                 id,
                 shards: reader
-                    .pack_table()
-                    .record(&pack)
+                    .pack_record(&pack)
+                    .expect("reads")
                     .expect("listed")
-                    .shard_ids
-                    .clone(),
+                    .shard_ids,
                 children,
             }
         })

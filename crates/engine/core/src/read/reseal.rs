@@ -183,9 +183,10 @@ impl VaultReader<'_> {
         #[cfg(not(test))]
         let skip = 0;
         self.table
-            .iter()
+            .iter(self.packs())
             .skip(skip)
             .map(|record| {
+                let record = record?;
                 let key = self
                     .ring
                     .get(record.wrap_epoch)?
@@ -208,7 +209,7 @@ impl VaultReader<'_> {
                     ..record.clone()
                 };
                 #[cfg(test)]
-                let rewrapped = crate::write::rotate_faults::record(rewrapped, record);
+                let rewrapped = crate::write::rotate_faults::record(rewrapped, &record);
                 Ok(rewrapped)
             })
             .collect()

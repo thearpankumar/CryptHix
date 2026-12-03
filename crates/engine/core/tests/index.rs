@@ -615,9 +615,12 @@ fn read_through_the_trees_of(world: &Vault, opened: &crypthix_core::root::Opened
     )
     .expect("kind");
     let pack_id = locations.pack_of(&loc_key).expect("located");
-    let record = table.record(&pack_id).expect("in the table");
+    let record = table
+        .record(&pack_id, &PackReader::new(&ring, shards))
+        .expect("reads")
+        .expect("in the table");
     let blob = PackReader::new(&ring, shards)
-        .blob(record, &loc_key, None)
+        .blob(&record, &loc_key, None)
         .expect("reads");
     assert_eq!(
         hash::hash(HashLabel::Blob, &blob),

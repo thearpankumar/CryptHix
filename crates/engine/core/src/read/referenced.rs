@@ -122,7 +122,7 @@ pub fn referenced_shards(
         ReadMode::Cached,
         Some(&cache),
     )?;
-    check_layouts(reader.table.iter())?;
+    check_layouts(reader.table.iter(reader.packs()))?;
     count_locations(&reader)?;
     count_keys(&reader)?;
     walk_candidates(&reader, root.gc_candidates(), limits.candidate_entries)?;
@@ -142,10 +142,13 @@ fn check_features(features: Features) -> Result<(), FormatError> {
 
 /// A pack with k above 1 or any parity is not walked: which of its shards a blob needs is the
 /// erasure coding item's to say, so the walk fails closed (FS-91).
-fn check_layouts<'a>(records: impl Iterator<Item = &'a PackRecord>) -> Result<(), FormatError> {
+fn check_layouts(
+    records: impl Iterator<Item = Result<PackRecord, ReadError>>,
+) -> Result<(), ReadError> {
     for record in records {
+        let record = record?;
         if record.k != 1 || record.m != 0 {
-            return Err(FormatError::Feature);
+            return Err(FormatError::Feature.into());
         }
     }
     Ok(())
@@ -294,11 +297,12 @@ mod tests {
 
     #[test]
     fn the_walk_refuses_a_pack_with_more_than_one_data_shard_or_any_parity() {
-        assert_eq!(check_layouts([record(1, 0), record(1, 0)].iter()), Ok(()));
+        let ok = |records: [PackRecord; 2]| records.into_iter().map(Ok);
+        assert_eq!(check_layouts(ok([record(1, 0), record(1, 0)])), Ok(()));
         for (k, m) in [(2, 0), (1, 1), (2, 1), (255, 0)] {
             assert_eq!(
-                check_layouts([record(1, 0), record(k, m)].iter()),
-                Err(FormatError::Feature),
+                check_layouts(ok([record(1, 0), record(k, m)])),
+                Err(ReadError::Format(FormatError::Feature)),
                 "k {k}, m {m}"
             );
         }

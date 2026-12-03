@@ -236,10 +236,9 @@ fn a_pack_the_table_does_not_list_is_never_safe_and_a_listed_one_is_told_by_its_
             .pack_of(key)
             .expect("located");
         let kept: Vec<_> = read
-            .pack_table()
-            .iter()
+            .pack_records()
+            .map(|record| record.expect("reads"))
             .filter(|record| record.pack_id != pack_id)
-            .cloned()
             .collect();
         PackTable::from_records(kept).expect("a table")
     };

@@ -559,18 +559,18 @@ impl TestVault {
         backend: &dyn Backend,
         root: &OpenedRoot,
     ) -> Vec<crypthix_core::table::PackRecord> {
-        VaultReader::open(
+        let reader = VaultReader::open(
             backend,
             &self.ring,
             TreeRoots::from(root),
             ReadMode::Cached,
             None,
         )
-        .expect("opens")
-        .pack_table()
-        .iter()
-        .cloned()
-        .collect()
+        .expect("opens");
+        reader
+            .pack_records()
+            .map(|record| record.expect("reads"))
+            .collect()
     }
 
     pub(crate) fn paths(&self, backend: &dyn Backend, root: &OpenedRoot) -> Vec<String> {

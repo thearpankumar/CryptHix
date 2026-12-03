@@ -181,7 +181,11 @@ fn shard_of(reader: &VaultReader<'_>, key: &crate::pack::LocKey) -> ShardId {
         .expect("opens")
         .pack_of(key)
         .expect("located");
-    reader.table.record(&pack).expect("listed").shard_ids[0]
+    reader
+        .pack_record(&pack)
+        .expect("reads")
+        .expect("listed")
+        .shard_ids[0]
 }
 
 /// The packs of what a commit that changed (`data`: put or modified) or only moved (`moved`) these
@@ -373,7 +377,10 @@ fn history_with_cache(seed: u64, steps: usize, cache: usize) -> Tally {
                 // Mark a few shards of the packs the base root holds (live ones included: a list
                 // a device signed need not be honest), the pack of the first chunk of `big` and of
                 // a manifest, and a shard of nothing.
-                let records: Vec<PackRecord> = reader.pack_table().iter().cloned().collect();
+                let records: Vec<PackRecord> = reader
+                    .pack_records()
+                    .map(|record| record.expect("reads"))
+                    .collect();
                 let mut shards: Vec<ShardId> = (0..=rng.next(4))
                     .map(|_| records[rng.next(records.len())].shard_ids[0])
                     .collect();

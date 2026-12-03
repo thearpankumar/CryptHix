@@ -672,7 +672,10 @@ fn node_is_in(
         .expect("opens")
         .pack_of(&key)
         .expect("located");
-    let record = reader.pack_table().record(&pack_id).expect("listed");
+    let record = reader
+        .pack_record(&pack_id)
+        .expect("reads")
+        .expect("listed");
     record
         .shard_ids
         .iter()
