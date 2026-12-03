@@ -329,6 +329,17 @@ mod tests {
         }
     }
 
+    /// The largest size that is pooled is 16 KiB itself, a node of the largest size a pool keeps.
+    #[test]
+    fn a_buffer_of_exactly_the_largest_size_is_pooled_where_locking_works() {
+        let buf = SecretBuf::try_zeroed_pooled(POOLED_MAX_BYTES).expect("a buffer");
+        assert_eq!(buf.len(), POOLED_MAX_BYTES);
+        let strict = std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_some_and(|v| v == "1");
+        if cfg!(all(target_os = "linux", not(miri))) && strict {
+            assert!(buf.is_pooled());
+        }
+    }
+
     #[test]
     fn nothing_is_pooled_for_an_empty_buffer_or_one_past_the_largest_node() {
         let empty = SecretBuf::try_zeroed_pooled(0).expect("maps nothing");

@@ -478,7 +478,7 @@ impl PackTable {
             TreeReader::<PackRecord, LocatedRef, _>::new(root.clone(), packs.keys(), source)?;
         // The record and the few after it: packs written together lie together in the table,
         // so one descent serves the packs of one file. Each is as the tree gave it, checked
-        // against the index before it is kept.
+        // before it is kept.
         let mut walk = tree.iter_from(&seq.to_be_bytes());
         let record = walk
             .next()
@@ -490,14 +490,10 @@ impl PackTable {
             following.push(next);
         }
         if let Ok(mut cache) = cache.lock() {
+            // Keyed by sequence number and found through the index first, so a record of a
+            // pack the index does not hold is never answered.
             for next in following {
-                let seen = index
-                    .binary_search_by(|(id, _)| id.as_bytes().cmp(next.pack_id.as_bytes()))
-                    .ok()
-                    .map(|at| index[at].1);
-                if seen == Some(next.pack_seq) {
-                    cache.insert(next.pack_seq, next);
-                }
+                cache.insert(next.pack_seq, next);
             }
             // Last, so that the record asked for is the newest and the one kept.
             cache.insert(seq, record.clone());
@@ -689,6 +685,38 @@ mod tests {
         .expect("writes");
         assert_eq!(table.len(), 4);
         assert_eq!((root.count, root.level, placed), (4, 0, 1));
+    }
+
+    /// What the tree gives for a sequence number must be the record of the pack asked for: an
+    /// index that says another is `Binding`, never the other pack's record.
+    #[test]
+    fn a_record_that_the_tree_gives_for_another_pack_than_the_index_says_is_binding() {
+        let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n) * 10)).collect();
+        let (mut table, shards, _) = nodes_of(&records, 100);
+        let Repr::Read(read) = &mut table.repr else {
+            panic!("a loaded table");
+        };
+        let at = |id: PackId| {
+            read.index
+                .iter()
+                .position(|(listed, _)| *listed == id)
+                .expect("listed")
+        };
+        let (two, three) = (at(pack_id(2)), at(pack_id(3)));
+        let (seq_two, seq_three) = (read.index[two].1, read.index[three].1);
+        read.index[two].1 = seq_three;
+        read.index[three].1 = seq_two;
+        let ring = ring();
+        let packs = PackReader::new(&ring, shards.source());
+        assert_eq!(
+            table.record(&pack_id(2), &packs),
+            Err(ReadError::Format(FormatError::Binding))
+        );
+        assert_eq!(
+            table.record(&pack_id(3), &packs),
+            Err(ReadError::Format(FormatError::Binding))
+        );
+        assert!(matches!(table.record(&pack_id(4), &packs), Ok(Some(_))));
     }
 
     #[test]

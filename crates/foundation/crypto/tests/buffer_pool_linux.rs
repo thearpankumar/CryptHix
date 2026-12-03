@@ -113,6 +113,61 @@ fn a_dropped_buffer_is_wiped_and_its_mapping_serves_the_next_of_that_size() {
     );
 }
 
+/// A copy for a cache, which the node cache makes every entry with, comes from the pool too, so
+/// a node that leaves a cache serves the next one that enters it.
+#[test]
+fn a_cache_copy_that_is_dropped_serves_the_next_cache_copy() {
+    if !has_8_mib() {
+        return;
+    }
+    in_child(
+        "a_cache_copy_that_is_dropped_serves_the_next_cache_copy",
+        || {
+            set_memlock(8 * MIB, 8 * MIB);
+            let first = SecretBuf::try_copy_for_cache(&[7; NODE])
+                .expect("size")
+                .expect("room in the share");
+            let address = first.as_slice().as_ptr();
+            assert_eq!(first.as_slice(), &[7; NODE][..]);
+            drop(first);
+            assert_eq!(secure_mem::status().pool_idle, node_pages());
+            let second = SecretBuf::try_copy_for_cache(&[9; NODE])
+                .expect("size")
+                .expect("the idle one");
+            assert_eq!(second.as_slice().as_ptr(), address, "the same mapping");
+            assert_eq!(second.as_slice(), &[9; NODE][..], "the new bytes only");
+        },
+    );
+}
+
+/// The plaintext of an `open` is in a pooled buffer: the next open of a blob of that size has the
+/// mapping of the one before, wiped.
+#[test]
+fn an_open_takes_its_plaintext_buffer_from_the_pool() {
+    use crypthix_crypto::aad::Aad;
+    use crypthix_crypto::cx_aead::{self, NonceKind};
+    use crypthix_crypto::key::SealKey;
+    use crypthix_crypto::label::AadLabel;
+
+    if !has_8_mib() {
+        return;
+    }
+    in_child("an_open_takes_its_plaintext_buffer_from_the_pool", || {
+        set_memlock(8 * MIB, 8 * MIB);
+        let key = SealKey::random().expect("a key");
+        let aad = Aad::new(AadLabel::BlobData).field(&[2; 16]);
+        let sealed = cx_aead::seal(&key, &aad, &[5; NODE], NonceKind::Hedged).expect("seals");
+        let first = cx_aead::open(&key, &aad, &sealed).expect("opens");
+        assert_eq!(first.as_slice(), &[5; NODE][..]);
+        let address = first.as_slice().as_ptr();
+        drop(first);
+        assert_eq!(secure_mem::status().pool_idle, node_pages());
+        let second = cx_aead::open(&key, &aad, &sealed).expect("opens again");
+        assert_eq!(second.as_slice().as_ptr(), address, "the same mapping");
+        assert_eq!(second.as_slice(), &[5; NODE][..]);
+    });
+}
+
 /// A cache that is full of unheld entries, as the node cache is, which `reclaim` can empty.
 struct Cache {
     entries: Mutex<Vec<SecretBuf>>,
