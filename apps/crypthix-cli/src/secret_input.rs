@@ -28,8 +28,9 @@ pub enum InputError {
 /// Reads one line from `input`, without its line end, into a string of fixed capacity.
 ///
 /// It reads one byte at a time, so nothing past the line end is taken from the input and no
-/// hidden buffer keeps a copy of the text; the bytes live in one vector that never grows and is
-/// wiped on every error.
+/// hidden buffer keeps a copy of the text; the bytes live in one buffer that never grows, an
+/// erased character is zeroed where it was, and the buffer is wiped on every path; the string
+/// returned is the one copy, for the caller to wipe.
 ///
 /// # Errors
 ///
@@ -50,12 +51,12 @@ pub fn read_line_editing(input: &mut dyn Read) -> Result<String, InputError> {
 }
 
 fn read_line_with(input: &mut dyn Read, editing: bool) -> Result<String, InputError> {
-    let mut bytes: Vec<u8> = Vec::with_capacity(MAX_BYTES + 1);
+    let mut line = Line::new();
     let mut one = [0_u8; 1];
     let result = loop {
         match input.read(&mut one) {
             Ok(0) => {
-                break if bytes.is_empty() {
+                break if line.used == 0 {
                     Err(InputError::Eof)
                 } else {
                     Ok(())
@@ -63,49 +64,92 @@ fn read_line_with(input: &mut dyn Read, editing: bool) -> Result<String, InputEr
             }
             Ok(_) if one[0] == b'\n' || (editing && one[0] == b'\r') => break Ok(()),
             Ok(_) if editing && one[0] == 0x03 => break Err(InputError::Interrupted),
-            Ok(_) if editing && one[0] == 0x04 && bytes.is_empty() => break Err(InputError::Eof),
-            Ok(_) if editing && (one[0] == 0x7f || one[0] == 0x08) => {
-                // One character back: drop continuation bytes, then the lead byte.
-                while bytes.pop().is_some_and(|b| b & 0xC0 == 0x80) {}
-            }
-            Ok(_) if editing && one[0] == 0x15 => wipe_and_clear(&mut bytes),
+            Ok(_) if editing && one[0] == 0x04 && line.used == 0 => break Err(InputError::Eof),
+            Ok(_) if editing && (one[0] == 0x7f || one[0] == 0x08) => line.erase_char(),
+            Ok(_) if editing && one[0] == 0x15 => line.clear(),
             Ok(_) => {
-                if bytes.len() == MAX_BYTES + 1 {
+                if !line.push(one[0]) {
                     break Err(InputError::TooLong);
                 }
-                bytes.push(one[0]);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break Err(InputError::Io),
         }
     };
     wipe(&mut one);
-    let finished = result.and_then(|()| {
-        if bytes.last() == Some(&b'\r') {
-            bytes.pop();
-        }
-        if bytes.len() > MAX_BYTES {
-            Err(InputError::TooLong)
-        } else {
-            Ok(())
-        }
-    });
-    match finished {
-        Ok(()) => String::from_utf8(bytes).map_err(|error| {
-            let mut bytes = error.into_bytes();
-            wipe(&mut bytes);
-            InputError::NotText
-        }),
-        Err(error) => {
-            wipe(&mut bytes);
-            Err(error)
-        }
+    result?;
+    if line.bytes().last() == Some(&b'\r') {
+        line.erase_last();
+    }
+    if line.used > MAX_BYTES {
+        return Err(InputError::TooLong);
+    }
+    // The one copy that leaves: a string of exactly the line's length, which the caller wipes.
+    match std::str::from_utf8(line.bytes()) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) => Err(InputError::NotText),
     }
 }
 
-fn wipe_and_clear(bytes: &mut Vec<u8>) {
-    wipe(bytes);
-    bytes.clear();
+/// A line being typed, in a buffer of fixed length that is never reallocated: the bytes in use
+/// are `buf[..used]`, an erased byte is zeroed where it was, and the whole buffer is wiped when
+/// the line is dropped.
+struct Line {
+    buf: Vec<u8>,
+    used: usize,
+}
+
+impl Line {
+    fn new() -> Self {
+        Self {
+            buf: vec![0; MAX_BYTES + 1],
+            used: 0,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.buf.get(..self.used).unwrap_or_default()
+    }
+
+    /// Adds a byte; `false` when the buffer is full.
+    fn push(&mut self, byte: u8) -> bool {
+        match self.buf.get_mut(self.used) {
+            Some(slot) => {
+                *slot = byte;
+                self.used += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Erases the last byte, zeroing it; returns it.
+    fn erase_last(&mut self) -> Option<u8> {
+        let last = self.used.checked_sub(1)?;
+        let byte = *self.buf.get(last)?;
+        self.used = last;
+        if let Some(erased) = self.buf.get_mut(last..=last) {
+            wipe(erased);
+        }
+        Some(byte)
+    }
+
+    /// Erases the last character: its continuation bytes, then its lead byte.
+    fn erase_char(&mut self) {
+        while self.erase_last().is_some_and(|byte| byte & 0xC0 == 0x80) {}
+    }
+
+    /// Erases every byte.
+    fn clear(&mut self) {
+        wipe(&mut self.buf);
+        self.used = 0;
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        wipe(&mut self.buf);
+    }
 }
 
 /// Passphrases and phrases that every guessing list starts with. Each one found in a passphrase
@@ -286,6 +330,30 @@ pub fn prompt(text: &str) -> Result<String, InputError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_erased_character_is_zeroed_where_it_was_and_a_dropped_line_is_wiped() {
+        let mut line = Line::new();
+        for byte in "ab\u{20ac}".bytes() {
+            assert!(line.push(byte));
+        }
+        line.erase_char();
+        assert_eq!(line.bytes(), b"ab");
+        assert!(
+            line.buf.iter().skip(2).all(|byte| *byte == 0),
+            "erased bytes are zero"
+        );
+        line.erase_last();
+        assert_eq!(line.buf.get(1), Some(&0));
+        assert!(line.push(b'x'));
+        line.clear();
+        assert!(line.buf.iter().all(|byte| *byte == 0));
+        for _ in 0..=MAX_BYTES {
+            assert!(line.push(7));
+        }
+        assert!(!line.push(7), "the buffer never grows");
+        assert_eq!(line.buf.len(), MAX_BYTES + 1);
+    }
 
     #[test]
     fn reads_one_line_without_its_end() {
