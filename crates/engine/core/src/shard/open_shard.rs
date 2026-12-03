@@ -12,6 +12,7 @@ use crate::pack::{MAX_SIZE_CLASS, MIN_SIZE_CLASS, PackKeys, VerifiedPack};
 use crate::shard::build_shard::shard_header_aad;
 use crate::shard::shard_header::ShardHeader;
 use crate::shard::{SEALED_HEADER_LEN, ShardExpect};
+use crate::spawn;
 
 /// The size of a stripe from which the shard hash and the pack hash are worked out on two threads.
 const CONCURRENT_HASH_FROM: usize = 1 << 20;
@@ -50,9 +51,12 @@ pub fn open_shard<'file>(
     // Hash32 compares in constant time (FS-15); a shard ID is never all zero.
     let (id, ahead) = match ahead {
         Some(stripe) => std::thread::scope(|scope| {
-            let pack = scope.spawn(|| hash::hash(HashLabel::Pack, stripe));
+            // A thread the system refuses (a process limit) is no error: the pack is then
+            // hashed below, on this thread, with the same result.
+            let pack = spawn::scoped(scope, || hash::hash(HashLabel::Pack, stripe)).ok();
             let id = hash::hash(HashLabel::ShardId, file);
-            (id, pack.join().ok().map(|hashed| (stripe, hashed)))
+            let hashed = pack.and_then(|pack| pack.join().ok());
+            (id, hashed.map(|hashed| (stripe, hashed)))
         }),
         None => (hash::hash(HashLabel::ShardId, file), None),
     };
@@ -158,6 +162,30 @@ mod tests {
             run(&keys(), &other, shard.bytes()),
             err(FormatError::ShardHash)
         );
+    }
+
+    /// A system that refuses the second thread is no failure: the pack is hashed on this thread,
+    /// and a damaged one is still the error it is.
+    #[test]
+    fn a_large_shard_opens_when_the_system_refuses_a_thread() {
+        let blob = vec![5u8; 700_000];
+        let pack = crate::pack::build_pack(
+            &keys(),
+            crate::pack::PackKind::Data,
+            &[(crate::pack::test_support::data_key(1), &blob)],
+        )
+        .expect("builds");
+        let shard = build_shard(&keys(), &pack).expect("builds");
+        let expect = expect_for(shard.bytes(), &pack);
+        crate::spawn::allow_only(0);
+        let opened = open_shard(&keys(), &expect, shard.bytes());
+        let mut bytes = shard.bytes().to_vec();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        let damaged = run(&keys(), &expect, &bytes);
+        crate::spawn::allow_all();
+        assert_eq!(opened.expect("opens").as_bytes(), pack.bytes());
+        assert_eq!(damaged, err(FormatError::ShardHash));
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod batch_files;
 mod candidates;
 mod chunk_limits;
 mod object_read;
+mod read_ahead;
 mod referenced;
 mod reseal;
 mod tree_roots;
@@ -16,7 +17,8 @@ pub(crate) const MANIFEST_LOC_KIND: u8 = 0x02;
 
 pub use candidates::CandidateSet;
 pub use chunk_limits::{MAX_SEALED_CHUNK_LEN, MIN_SEALED_CHUNK_LEN, check_chunk_lengths};
-pub use object_read::{ChunkPlaintext, ObjectRead, ParallelStop, ReadComplete};
+pub use object_read::{ChunkPlaintext, ObjectRead, ReadComplete};
+pub use read_ahead::ParallelStop;
 pub use referenced::{WalkLimits, referenced_shards};
 pub use tree_roots::TreeRoots;
 pub use vault_reader::{TreeCounts, VaultReader};

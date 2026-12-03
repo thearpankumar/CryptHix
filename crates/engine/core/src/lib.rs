@@ -238,6 +238,7 @@ pub mod pad;
 pub mod read;
 pub mod root;
 pub mod shard;
+mod spawn;
 pub mod table;
 #[cfg(test)]
 mod test_data;
