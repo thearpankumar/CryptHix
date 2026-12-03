@@ -5,6 +5,7 @@
 mod common;
 
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -176,7 +177,9 @@ fn rotate_changes_the_epoch_and_says_a_root_rotation_is_not_offered() {
 fn the_recovery_share_is_never_written_to_a_file_and_a_weak_passphrase_is_refused() {
     let store = target_dir("refuse");
     let file = File::create(store.join("stdout.txt")).expect("creates");
-    let status = Command::new(BIN)
+    // A good passphrase twice, so that only the refusal stops `init`: without it the sheet would
+    // be printed into the file.
+    let mut child = Command::new(BIN)
         .arg("--store")
         .arg(&store)
         .arg("init")
@@ -184,9 +187,15 @@ fn the_recovery_share_is_never_written_to_a_file_and_a_weak_passphrase_is_refuse
         .stdout(file)
         .stderr(Stdio::piped())
         .spawn()
-        .expect("starts")
-        .wait_with_output()
-        .expect("waits");
+        .expect("starts");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{PASSPHRASE}\n{PASSPHRASE}\n").as_bytes())
+        .expect("writes");
+    let status = child.wait_with_output().expect("waits");
+    assert!(String::from_utf8_lossy(&status.stderr).contains("standard output is a file"));
     assert_eq!(status.status.code(), Some(1));
     assert_eq!(std::fs::read(store.join("stdout.txt")).expect("reads"), b"");
     assert_eq!(vault_dirs(&store), Vec::<PathBuf>::new());
