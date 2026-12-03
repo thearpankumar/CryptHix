@@ -2,163 +2,13 @@
 //! folder: exit codes, output and files. Every command unlocks with Argon2id at the calibrated
 //! cost, so the commands run one at a time.
 
-use std::io::{BufRead, BufReader, Write};
+mod common;
+
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 
-const PASSPHRASE: &str = "correct horse battery staple";
-const BIN: &str = env!("CARGO_BIN_EXE_crypthix");
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-static TEMPLATE: OnceLock<(PathBuf, String)> = OnceLock::new();
-
-struct Run {
-    code: i32,
-    out: Vec<u8>,
-    err: String,
-}
-
-fn target_dir(name: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("e2e-{name}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("makes the folder");
-    dir
-}
-
-fn run(store: &Path, args: &[&str], stdin: &str) -> Run {
-    let _guard = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut child = Command::new(BIN)
-        .arg("--store")
-        .arg(store)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("starts");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(stdin.as_bytes())
-        .expect("writes");
-    let output = child.wait_with_output().expect("waits");
-    Run {
-        code: output.status.code().expect("exit code"),
-        out: output.stdout,
-        err: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-fn text(run: &Run) -> String {
-    String::from_utf8_lossy(&run.out).into_owned()
-}
-
-/// Runs `init` interactively: the recovery share is read from the output and typed back.
-fn init(store: &Path, first: &str, second: &str, extra: &[&str]) -> (Run, Option<String>) {
-    let _guard = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut child = Command::new(BIN)
-        .arg("--store")
-        .arg(store)
-        .arg("init")
-        .args(extra)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("starts");
-    let mut stdin = child.stdin.take().expect("stdin");
-    if extra.is_empty() {
-        stdin
-            .write_all(format!("{first}\n{second}\n").as_bytes())
-            .expect("writes");
-    }
-    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
-    let mut seen = String::new();
-    let mut sheet = None;
-    let mut line = String::new();
-    while reader.read_line(&mut line).expect("reads") > 0 {
-        seen.push_str(&line);
-        if line.starts_with("created:") {
-            let mut words = Vec::new();
-            for _ in 0..6 {
-                let mut next = String::new();
-                reader.read_line(&mut next).expect("reads");
-                seen.push_str(&next);
-                words.push(next.trim().to_owned());
-            }
-            let text = words.join(" ");
-            stdin
-                .write_all(format!("{text}\n").as_bytes())
-                .expect("types it back");
-            sheet = Some(text);
-        }
-        line.clear();
-    }
-    drop(stdin);
-    let status = child.wait().expect("waits");
-    let mut err = String::new();
-    std::io::Read::read_to_string(&mut child.stderr.take().expect("stderr"), &mut err)
-        .expect("stderr");
-    (
-        Run {
-            code: status.code().expect("code"),
-            out: seen.into_bytes(),
-            err,
-        },
-        sheet,
-    )
-}
-
-fn template() -> &'static (PathBuf, String) {
-    TEMPLATE.get_or_init(|| {
-        let store = target_dir("template");
-        let (made, sheet) = init(&store, PASSPHRASE, PASSPHRASE, &[]);
-        assert_eq!(made.code, 0, "init: {}", made.err);
-        (store, sheet.expect("the sheet was shown"))
-    })
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("mkdir");
-    for entry in std::fs::read_dir(from).expect("reads") {
-        let entry = entry.expect("entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("type").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("copies");
-        }
-    }
-}
-
-/// A private copy of the template vault.
-fn vault(name: &str) -> PathBuf {
-    let store = target_dir(name);
-    copy_dir(&template().0, &store);
-    store
-}
-
-fn vault_folder(store: &Path) -> PathBuf {
-    std::fs::read_dir(store)
-        .expect("reads")
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.join("store").is_dir())
-        .expect("a vault folder")
-}
-
-fn pass() -> String {
-    format!("{PASSPHRASE}\n")
-}
+use common::{BIN, PASSPHRASE, init, pass, run, target_dir, template, text, vault, vault_folder};
 
 #[test]
 fn init_put_get_verify_status_round_trip() {
@@ -350,8 +200,6 @@ fn the_recovery_share_is_never_written_to_a_file_and_a_weak_passphrase_is_refuse
         "no vault and no staging folder may remain"
     );
 }
-
-use std::fs::File;
 
 fn vault_dirs(store: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(store)

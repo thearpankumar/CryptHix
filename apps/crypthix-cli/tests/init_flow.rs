@@ -74,3 +74,47 @@ fn a_new_vault_opens_with_its_passphrase_and_with_its_recovery_sheet() {
         _ => panic!("no state"),
     }
 }
+
+#[test]
+fn a_slot_that_asks_for_more_than_the_device_recorded_is_refused() {
+    let backend = LocalBackend::new(SimFs::with_layout());
+    let secret = pass("correct horse battery staple");
+    let made = init_into(
+        &backend,
+        backend.fs(),
+        &InitParams {
+            passphrase: &secret,
+            kdf: floor(),
+            now: NOW,
+        },
+    )
+    .expect("init");
+    let credential = Credential::Passphrase(&secret);
+    let opened = open_vault(
+        &backend,
+        backend.fs(),
+        &made.vault_id,
+        &credential,
+        &Trust::Strict,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // The device recorded less than the slot asks for (a slot a backend made dearer).
+    let StateRead::Known(mut state) =
+        read_state(backend.fs(), &opened.ctx.state_key, true).expect("state")
+    else {
+        panic!("no state")
+    };
+    state.slot_params[0].m_cost /= 2;
+    crypthix_store::retrust_state(backend.fs(), &opened.ctx.state_key, &state).expect("writes");
+    let error = open_vault(
+        &backend,
+        backend.fs(),
+        &made.vault_id,
+        &credential,
+        &Trust::Strict,
+    )
+    .err()
+    .expect("refused");
+    assert!(error.to_string().contains("KdfRaised"), "{error}");
+    assert_eq!(error.exit_code(), 3);
+}

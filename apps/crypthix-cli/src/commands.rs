@@ -13,6 +13,7 @@ use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::{EntryKind, IndexPath};
 use crypthix_core::manifest::ManifestSigner;
 use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
+use crypthix_core::table::PackCache;
 use crypthix_core::write::Change;
 use crypthix_crypto::key::Passphrase;
 use crypthix_crypto::secure_mem;
@@ -32,6 +33,9 @@ use crate::session::{Opened, Trust, hex, open_vault, parse_hex16, state_after};
 
 /// How long a writer waits for the vault's lock before it says another writer holds it.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The bytes of verified packs `get` keeps while it reads one file.
+const GET_CACHE_BYTES: usize = 64 << 20;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -486,12 +490,15 @@ fn get(
     }
     let session = open_session(global, false)?;
     let opened = &session.opened;
+    // Verified packs are kept (ciphertext only, bounded) so a pack is fetched once for all the
+    // chunks it holds, not once for each chunk.
+    let cache = PackCache::new(GET_CACHE_BYTES);
     let reader = VaultReader::open(
         &session.backend,
         &opened.ctx.ring,
         TreeRoots::from(&opened.root),
         ReadMode::Cached,
-        None,
+        Some(&cache),
     )
     .map_err(|e| CliError::damage("opening the trees", &e))?;
     let entry = reader
