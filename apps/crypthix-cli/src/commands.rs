@@ -17,7 +17,9 @@ use crypthix_crypto::key::Passphrase;
 use crypthix_crypto::secure_mem;
 use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::{Credential, TARGET, calibrate, measure_derivation};
-use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock, write_state};
+use crypthix_store::{
+    LocalBackend, RealFs, StateRead, VaultDir, WriterLock, read_state, write_state,
+};
 use crypthix_types::backend::ReadMode;
 use crypthix_types::id::{VaultId, crockford};
 
@@ -261,10 +263,25 @@ fn catch_up(session: &Session) -> Result<(), CliError> {
             .map_err(|e| CliError::failed("device state update (lock)", &e))?;
         &held
     };
+    // The state read before the lock may be stale: another process can have moved it on while
+    // this one waited. Read it again under the lock; a state at this root or past it needs
+    // nothing (a state at this sequence with another hash is left to `write_state`: `Fork`).
+    let current = match read_state(&session.fs, &opened.ctx.state_key, true) {
+        Ok(StateRead::Known(state)) => Some(state),
+        Ok(_) => opened.state.clone(),
+        Err(error) => return Err(CliError::failed("device state update (re-read)", &error)),
+    };
+    if let Some(now) = &current {
+        let same_root = now.last_root_seq == opened.root.root_seq()
+            && now.last_root_hash == *opened.root.root_hash();
+        if now.last_root_seq > opened.root.root_seq() || same_root {
+            return Ok(());
+        }
+    }
     let state = state_after(
         &opened.root,
         &opened.ctx.config,
-        opened.state.as_ref(),
+        current.as_ref(),
         opened.opened_slot.as_ref(),
     );
     write_state(&session.fs, &opened.ctx.state_key, &state)

@@ -341,6 +341,68 @@ fn a_state_one_root_behind_is_caught_up_by_the_next_reader() {
 }
 
 #[test]
+fn a_reader_whose_state_another_process_moved_on_meanwhile_skips_the_catch_up() {
+    let store = vault("catchup-race");
+    let folder = vault_folder(&store);
+    let state = folder.join("device/state.chx");
+    let first = std::fs::read(&state).expect("the state of root 1");
+    let src = store.join("in.bin");
+    std::fs::write(&src, b"x").expect("writes");
+    for name in ["f", "g"] {
+        let put = run(&store, &["put", src.to_str().expect("utf8"), name], &pass());
+        assert_eq!(put.code, 0, "{}", put.err);
+    }
+    let newest = std::fs::read(&state).expect("the state of root 3");
+    // Root 3 is hidden and the state put back to root 1, so a reader sees root 2 and a state
+    // two roots behind it.
+    let roots = folder.join("store/roots");
+    let mut names: Vec<_> = std::fs::read_dir(&roots)
+        .expect("lists")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 3, "{names:?}");
+    let hidden = store.join("hidden-root");
+    std::fs::rename(roots.join(&names[2]), &hidden).expect("hides root 3");
+    std::fs::write(&state, &first).expect("puts the old state back");
+    // This test is the other process: it holds the writer lock while the reader starts, and
+    // moves the state on (and shows root 3) before it lets go.
+    let dir = crypthix_store::VaultDir::open(&folder).expect("opens");
+    let held = dir.lock_writer().expect("locks");
+    let _one = common::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut child = Command::new(BIN)
+        .arg("--store")
+        .arg(&store)
+        .arg("status")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starts");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(pass().as_bytes())
+        .expect("writes");
+    // Unlocking takes a moment of Argon2id; the reader then waits for the lock.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    std::fs::rename(&hidden, roots.join(&names[2])).expect("shows root 3");
+    std::fs::write(&state, &newest).expect("the other process moves the state on");
+    drop(held);
+    let out = child.wait_with_output().expect("waits");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        std::fs::read(&state).expect("reads"),
+        newest,
+        "the reader left the newer state alone"
+    );
+}
+
+#[test]
 fn the_vault_can_be_named_in_crockford_base32_with_its_check_symbol() {
     use crypthix_types::id::crockford;
 
