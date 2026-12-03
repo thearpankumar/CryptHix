@@ -8,9 +8,7 @@ use crate::secure_mem::buffer_pool::BufferPool;
 use crate::secure_mem::fork_generation::{self, Generation};
 use crate::secure_mem::lock_budget::Budget;
 use crate::secure_mem::region::{Refusal, Region};
-use crate::secure_mem::{
-    Config, Fallback, KeySlot, Level, MemError, Reclaim, Status, register_reclaimer,
-};
+use crate::secure_mem::{self, Config, Fallback, KeySlot, Level, MemError, Reclaim, Status};
 
 /// Levels a key arena is tried at, strongest first.
 const TIERS: [Level; 4] = [
@@ -48,7 +46,7 @@ impl KeyPool {
     pub(crate) fn new(config: Config) -> Self {
         let buffers = Arc::new(BufferPool::new());
         let weak: Weak<dyn Reclaim> = Arc::downgrade(&buffers) as _;
-        register_reclaimer(weak);
+        secure_mem::register_reclaimer(weak);
         Self {
             config,
             generation: fork_generation::current(),

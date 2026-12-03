@@ -14,7 +14,7 @@ use crypthix_types::store_key::StoreKey;
 use crate::blob::{MetaKind, ObjectClass};
 use crate::chunk::GearTable;
 use crate::compress::Compressor;
-use crate::error::WriteError;
+use crate::error::{ReadError, WriteError};
 use crate::index::{
     BuildCheck, EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, MAX_PATH_LEN, SymlinkTarget,
 };
@@ -695,7 +695,14 @@ impl<'a> Writer<'a> {
             epoch,
         );
         let Some(base) = base else {
-            PackTable::from_records(new_records.clone()).map_err(WriteError::PackTable)?;
+            // No base: the records must follow each other and name each pack once, as for a
+            // table of no packs, which needs no read.
+            let empty = PackTable::from_records(Vec::new()).map_err(WriteError::PackTable)?;
+            let nothing =
+                crate::table::PackReader::new(self.ring, |_: &crypthix_types::id::ShardId| {
+                    Err(ReadError::NotFound)
+                });
+            check_new_records(&empty, &new_records, &nothing)?;
             return PackTable::write_records(
                 new_records.into_iter().map(Ok::<_, WriteError>),
                 place,
@@ -828,7 +835,7 @@ pub(crate) fn next_pack_seq(base: Option<&VaultReader<'_>>) -> u64 {
 
 /// The records a commit adds to a pack table that lists `base`: each follows every old record in
 /// `pack_seq` and in the order given, and names a pack the table does not list (FS-58).
-fn check_new_records<S: ShardSource>(
+pub(crate) fn check_new_records<S: ShardSource>(
     base: &PackTable,
     new: &[PackRecord],
     packs: &PackReader<'_, S>,

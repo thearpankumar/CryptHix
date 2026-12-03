@@ -48,6 +48,7 @@ regions_are_wiped_before_they_are_freed\
 ))
 | (binary_id(crypthix-crypto::zstd_memory_linux) & test(=a_small_context_is_locked_when_the_limit_has_room))
 | (binary_id(crypthix-crypto) & test(/^secure_mem::buffer_pool::tests::/))
+| (binary_id(crypthix-crypto) & test(/^secure_mem::secret_buf::tests::(a_pooled_buffer_is_whole_zero_and_locked|a_buffer_of_exactly_the_largest_size_is_pooled_where_locking_works)$/))
 | binary_id(crypthix-crypto::cache_share_linux)
 | binary_id(crypthix-crypto::reclaim_linux)
 | binary_id(crypthix-crypto::buffer_pool_linux)

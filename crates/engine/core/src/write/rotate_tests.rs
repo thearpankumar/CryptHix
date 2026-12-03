@@ -124,6 +124,32 @@ fn the_reasons_are_the_right_ones() {
     }
 }
 
+/// A rotation that lists a new pack under the ID of an old one is refused by the table's writer,
+/// as a commit is (FS-58: `pack_id` once), before the final check could meet it.
+#[test]
+fn a_new_pack_that_repeats_an_old_pack_id_is_refused_by_the_writer() {
+    use crypthix_types::format_error::FormatError::Binding;
+    assert_eq!(
+        refused(Tamper::RepeatedPackId),
+        Err(WriteError::PackTable(Binding))
+    );
+}
+
+/// The check of a rotation tells a failed read of the base table from damage: an error of the
+/// walk is that error, and only a table that ran out is `Binding`.
+#[test]
+fn the_check_of_the_old_table_tells_a_failed_read_from_damage() {
+    use crate::error::ReadError;
+    use crate::write::rotate_check::next_old;
+    use crypthix_types::format_error::FormatError::Binding;
+    let mut failing = std::iter::once(Err::<u8, _>(ReadError::NotFound));
+    assert_eq!(next_old(&mut failing), Err(ReadError::NotFound));
+    let mut empty = std::iter::empty::<Result<u8, ReadError>>();
+    assert_eq!(next_old(&mut empty), Err(ReadError::Format(Binding)));
+    let mut one = std::iter::once(Ok::<u8, ReadError>(7));
+    assert_eq!(next_old(&mut one), Ok(7));
+}
+
 mod size_split {
     use super::*;
     use crate::blob::MetaKind;

@@ -309,6 +309,7 @@ mod tests {
     /// A pooled buffer has the length asked for, zeros, and a locked mapping: or is an ordinary
     /// buffer where no locked memory is to be had.
     #[test]
+    #[expect(clippy::print_stderr, reason = "a skipped check says so")]
     fn a_pooled_buffer_is_whole_zero_and_locked() {
         let buf = SecretBuf::try_zeroed_pooled(9_000).expect("a node-sized buffer");
         assert_eq!(buf.len(), 9_000);
@@ -319,6 +320,9 @@ mod tests {
                 buf.is_pooled() || !strict,
                 "a pooled buffer where locking works"
             );
+            if !buf.is_pooled() {
+                eprintln!("skipped: no locked memory for a pooled buffer");
+            }
         }
         if buf.is_pooled() {
             assert_eq!(buf.level(), Some(Level::Locked));
@@ -331,12 +335,15 @@ mod tests {
 
     /// The largest size that is pooled is 16 KiB itself, a node of the largest size a pool keeps.
     #[test]
+    #[expect(clippy::print_stderr, reason = "a skipped check says so")]
     fn a_buffer_of_exactly_the_largest_size_is_pooled_where_locking_works() {
         let buf = SecretBuf::try_zeroed_pooled(POOLED_MAX_BYTES).expect("a buffer");
         assert_eq!(buf.len(), POOLED_MAX_BYTES);
         let strict = std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_some_and(|v| v == "1");
         if cfg!(all(target_os = "linux", not(miri))) && strict {
             assert!(buf.is_pooled());
+        } else if !buf.is_pooled() {
+            eprintln!("skipped: no locked memory for a pooled buffer");
         }
     }
 

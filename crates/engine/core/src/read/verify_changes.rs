@@ -197,8 +197,8 @@ impl VaultReader<'_> {
         )
     }
 
-    /// The pack table is read whole when a reader opens, with every node checked and the count
-    /// compared, so its records are looked up in memory: each new record must be in the new table
+    /// The pack table is read through when a reader opens, with every node checked and the count
+    /// compared, and indexed by pack, so its records are looked up by ID: each new record must be in the new table
     /// as written and must not be in the base's, and the count is the base's plus the new records.
     pub(crate) fn verify_pack_table_changes(
         &self,

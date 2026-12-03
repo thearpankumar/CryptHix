@@ -1,6 +1,6 @@
 //! The pack table (format spec 10.5): every pack, in the order it was added.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 
 use crypthix_crypto::hash::{self, Hash32};
@@ -15,16 +15,17 @@ use crate::table::shard_source::ByRef;
 use crate::table::{EpochKeyring, LocatedRef, LocatedSource, PackReader, PackRecord, ShardSource};
 use crate::tree::{NodePlacer, NodeSource, TreeReader, TreeRoot, TreeWriter};
 
-/// The most packs one root's pack table may list: 2^20. The table is held whole in memory by a
-/// reader and a writer (a pack is found by its ID and the tree is sorted by sequence number), so
-/// a root that names more is refused with `Limit` before any node is read, and a commit that
-/// would name more stops with [`PackTableFull`](crate::error::WriteError::PackTableFull). The
-/// count alone does not bound the memory, since a record lists `k + m` shard IDs (1 to 255):
-/// [`MAX_PACK_TABLE_BYTES`] bounds the bytes of the records too. A record held in memory takes
-/// about 270 bytes with one shard ID (a measured sum of `size_of` and the heap it owns, the
-/// `by_id` slot included) and 32 more for each further ID, against 209 to 221 bytes as encoded;
-/// at the smallest packs (256 KiB) 2^20 records of one shard are 256 GiB of packs and about
-/// 290 MB of table, held twice during a commit; at the default 4 MiB, 4 TiB.
+/// The most packs one root's pack table may list: 2^20. A reader holds an index of the table (a
+/// pack is found by its ID and the tree is sorted by sequence number) and a bounded cache of
+/// records, and a writer that builds a table holds its records, so a root that names more is
+/// refused with `Limit` before any node is read, and a commit that would name more stops with
+/// [`PackTableFull`](crate::error::WriteError::PackTableFull). The count alone does not bound
+/// the work, since a record lists `k + m` shard IDs (1 to 255): [`MAX_PACK_TABLE_BYTES`] bounds
+/// the bytes of the records too. A table that was read holds 24 bytes a pack (about 25 MiB at the
+/// limit, where the whole table took about 270 MB) and 2 MiB of records; a record a writer holds
+/// takes about 270 bytes with one shard ID (a measured sum of `size_of` and the heap it owns) and
+/// 32 more for each further ID, against 209 to 221 bytes as encoded. At the smallest packs
+/// (256 KiB) 2^20 records of one shard are 256 GiB of packs; at the default 4 MiB, 4 TiB.
 pub const MAX_PACK_RECORDS: u64 = 1 << 20;
 
 /// What a pack table may hold, checked before each record or inline copy is kept (FS-87).
@@ -214,6 +215,14 @@ impl RecordCache {
     }
 }
 
+/// The cache, locked. A poisoned lock means a thread panicked inside one of the few lines that
+/// hold it, which is a bug and is not reached into (style guide, Concurrency).
+fn lock(cache: &Mutex<RecordCache>) -> std::sync::MutexGuard<'_, RecordCache> {
+    cache
+        .lock()
+        .expect("the record cache lock is never poisoned")
+}
+
 /// `used` plus `len`, if that stays within `limit`; `Limit` if not, before the record is kept.
 fn charge_len(used: u64, len: usize, limit: u64) -> Result<u64, FormatError> {
     let len = u64::try_from(len).map_err(|_| FormatError::Limit)?;
@@ -275,8 +284,10 @@ impl PackTable {
             None,
         );
         // The digest of the inline record of every located ref met on the way, by pack, each
-        // counted by its encoded length before it is kept.
-        let mut inline: HashMap<PackId, Hash32> = HashMap::new();
+        // counted by its encoded length before it is kept. An ordered map, not a hash map: it
+        // grows entry by entry, where a hash map doubles and holds the old and the new table
+        // at once (147 MiB against 95 MiB for the 1,284,380 entries the limit allows, measured).
+        let mut inline: BTreeMap<PackId, Hash32> = BTreeMap::new();
         let mut inline_bytes = 0_u64;
         let source = |reference: &LocatedRef| {
             let encoded = reference.record.encoded()?;
@@ -405,8 +416,9 @@ impl PackTable {
     }
 
     /// This table with its cache of records bounded by `bytes`.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_record_cache(mut self, bytes: usize) -> Self {
+    pub(crate) fn with_record_cache(mut self, bytes: usize) -> Self {
         if let Repr::Read(read) = &mut self.repr {
             read.cache = Mutex::new(RecordCache::new(bytes));
         }
@@ -420,8 +432,7 @@ impl PackTable {
         match &self.repr {
             Repr::Whole { records, .. } => records.iter().map(record_weight).sum(),
             Repr::Read(read) => {
-                read.index.len() * std::mem::size_of::<(PackId, u64)>()
-                    + read.cache.lock().map_or(0, |cache| cache.bytes)
+                read.index.len() * std::mem::size_of::<(PackId, u64)>() + lock(&read.cache).bytes
             }
         }
     }
@@ -429,19 +440,18 @@ impl PackTable {
     /// Drops the cached records of a table that was read, so that the next lookups read the
     /// tree again: a scrub starts from the medium.
     pub fn forget_records(&self) {
-        if let Repr::Read(read) = &self.repr
-            && let Ok(mut cache) = read.cache.lock()
-        {
+        if let Repr::Read(read) = &self.repr {
+            let mut cache = lock(&read.cache);
             *cache = RecordCache::new(cache.limit);
         }
     }
 
     /// The records the cache of a table that was read holds now (0 for a whole table).
-    #[must_use]
-    pub fn cached_records(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn cached_records(&self) -> usize {
         match &self.repr {
             Repr::Whole { .. } => 0,
-            Repr::Read(read) => read.cache.lock().map_or(0, |cache| cache.map.len()),
+            Repr::Read(read) => lock(&read.cache).map.len(),
         }
     }
 
@@ -470,8 +480,14 @@ impl PackTable {
             return Ok(None);
         };
         let seq = index[at].1;
-        if let Some(held) = cache.lock().ok().and_then(|cache| cache.get(seq)) {
-            return Ok(Some(held));
+        // A held record is answered only if it is the pack's: a cache keyed by sequence number
+        // must not turn an index that says another pack for it into that pack's record.
+        if let Some(held) = lock(cache).get(seq) {
+            return if held.pack_id == *pack_id {
+                Ok(Some(held))
+            } else {
+                Err(FormatError::Binding.into())
+            };
         }
         let source = LocatedSource::new(packs.by_ref(), MetaKind::PackTable, None);
         let mut tree =
@@ -489,15 +505,15 @@ impl PackTable {
         for next in walk.take(LOOKAHEAD - 1).map_while(Result::ok) {
             following.push(next);
         }
-        if let Ok(mut cache) = cache.lock() {
-            // Keyed by sequence number and found through the index first, so a record of a
-            // pack the index does not hold is never answered.
-            for next in following {
-                cache.insert(next.pack_seq, next);
-            }
-            // Last, so that the record asked for is the newest and the one kept.
-            cache.insert(seq, record.clone());
+        let mut cache = lock(cache);
+        // Keyed by sequence number and found through the index first, so a record of a pack
+        // the index does not hold is never answered.
+        for next in following {
+            cache.insert(next.pack_seq, next);
         }
+        // Last, so that the record asked for is the newest and the one kept.
+        cache.insert(seq, record.clone());
+        drop(cache);
         Ok(Some(record))
     }
 
@@ -705,6 +721,41 @@ mod tests {
             Err(ReadError::Format(FormatError::Binding))
         );
         assert!(matches!(table.record(&pack_id(4), &packs), Ok(Some(_))));
+    }
+
+    /// The same, for a record the cache holds: a lookup of one pack reads the next few records
+    /// too and keeps them by sequence number, so an index that then says another pack for a
+    /// held sequence number must not be answered with the held record.
+    #[test]
+    fn a_held_record_of_another_pack_than_the_index_says_is_binding() {
+        let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n) * 10)).collect();
+        let (mut table, shards, _) = nodes_of(&records, 100);
+        let ring = ring();
+        let packs = PackReader::new(&ring, shards.source());
+        // Fills the cache with the records after it.
+        assert!(matches!(table.record(&pack_id(1), &packs), Ok(Some(_))));
+        assert!(table.cached_records() > 2, "the lookahead is held");
+        let Repr::Read(read) = &mut table.repr else {
+            panic!("a loaded table");
+        };
+        let at = |id: PackId| {
+            read.index
+                .iter()
+                .position(|(listed, _)| *listed == id)
+                .expect("listed")
+        };
+        let (two, three) = (at(pack_id(2)), at(pack_id(3)));
+        let (seq_two, seq_three) = (read.index[two].1, read.index[three].1);
+        read.index[two].1 = seq_three;
+        read.index[three].1 = seq_two;
+        assert_eq!(
+            table.record(&pack_id(2), &packs),
+            Err(ReadError::Format(FormatError::Binding))
+        );
+        assert_eq!(
+            table.record(&pack_id(3), &packs),
+            Err(ReadError::Format(FormatError::Binding))
+        );
     }
 
     #[test]

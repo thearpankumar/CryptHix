@@ -44,6 +44,14 @@ fn binding<T>() -> Result<T, ReadError> {
     Err(FormatError::Binding.into())
 }
 
+/// The next entry of the base tree to compare a new one with: an error of reading it is that
+/// error (a backend that failed is not damage), and a base tree that has run out is `Binding`.
+pub(crate) fn next_old<E>(
+    old: &mut impl Iterator<Item = Result<E, ReadError>>,
+) -> Result<E, ReadError> {
+    old.next().unwrap_or_else(binding)
+}
+
 /// Walks the new tree (every node must be one the rotation stored, under the new epoch) and
 /// hands each leaf entry to `step` with the old entries to compare it with, then requires that
 /// the old entries are all used and that every stored node was reached.
@@ -188,9 +196,7 @@ impl VaultReader<'_> {
             active,
             &mut entries,
             &mut |new, old| {
-                let Some(Ok(before)) = old.next() else {
-                    return binding();
-                };
+                let before = next_old(old)?;
                 let same_fields = (new.object_id, new.dek_id, new.dek_salt)
                     == (before.object_id, before.dek_id, before.dek_salt);
                 if !same_fields || new.wrap_epoch != active {
@@ -297,7 +303,7 @@ impl VaultReader<'_> {
             .iter()
             .map(|record| (record.pack_seq, record))
             .collect();
-        // The base table is in memory and was verified when it was loaded.
+        // The base table was verified when it was loaded and is read again here, node by node.
         let old_packs = old.packs();
         let mut entries = old.table.iter(old_packs);
         let (ring, active) = (self.ring, written.active);

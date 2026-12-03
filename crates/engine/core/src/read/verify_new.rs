@@ -269,7 +269,7 @@ impl VaultReader<'_> {
                     base_source,
                 )?;
                 let mut finder = BaseNodes::new(&mut base_tree);
-                // The base table is in memory: a record is the base's if the table holds it.
+                // The base table lists its packs in an index: a record is the base's if the table has it.
                 let mut in_base = |_: &[u8], record: &PackRecord| {
                     Ok(base.table.record(&record.pack_id, &base.packs())?.as_ref() == Some(record))
                 };

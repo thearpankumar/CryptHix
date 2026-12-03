@@ -55,6 +55,14 @@ impl BufferPool {
         }
     }
 
+    /// The idle lists, locked. Nothing that holds the lock can panic (a push, a pop and a resize),
+    /// so a poisoned lock is a bug and is not reached into.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Vec<SecretVec<u8>>>> {
+        self.idle
+            .lock()
+            .expect("the buffer pool lock is never poisoned")
+    }
+
     /// An idle buffer of the class of `len` bytes, or a new locked one charged to the caches'
     /// share; `Ok(None)` if there is none and no locked one can be made.
     ///
@@ -68,11 +76,7 @@ impl BufferPool {
     pub(crate) fn take(&self, len: usize) -> Result<Option<SecretVec<u8>>, MemError> {
         let page = Region::page_size();
         let class = len.div_ceil(page).max(1);
-        let idle = self
-            .idle
-            .lock()
-            .ok()
-            .and_then(|mut idle| idle.get_mut(class - 1).and_then(Vec::pop));
+        let idle = self.lock().get_mut(class - 1).and_then(Vec::pop);
         if let Some(vec) = idle {
             lock_budget::pool_idle_removed(vec.as_slice().len());
             return Ok(Some(vec));
@@ -91,21 +95,19 @@ impl BufferPool {
         vec.as_mut_slice().zeroize();
         let page = Region::page_size();
         let class = (vec.as_slice().len() / page).max(1);
-        let rejected = match self.idle.lock() {
-            Ok(mut idle) => {
-                if idle.len() < class {
-                    idle.resize_with(class, Vec::new);
-                }
-                let list = &mut idle[class - 1];
-                if list.len() < IDLE_PER_CLASS {
-                    lock_budget::pool_idle_added(vec.as_slice().len());
-                    list.push(vec);
-                    None
-                } else {
-                    Some(vec)
-                }
+        let rejected = {
+            let mut idle = self.lock();
+            if idle.len() < class {
+                idle.resize_with(class, Vec::new);
             }
-            Err(_) => Some(vec),
+            let list = &mut idle[class - 1];
+            if list.len() < IDLE_PER_CLASS {
+                lock_budget::pool_idle_added(vec.as_slice().len());
+                list.push(vec);
+                None
+            } else {
+                Some(vec)
+            }
         };
         // Wiped and unmapped with no lock held.
         drop(rejected);
@@ -114,9 +116,7 @@ impl BufferPool {
     /// Buffers idle now.
     #[cfg(test)]
     pub(crate) fn idle_count(&self) -> usize {
-        self.idle
-            .lock()
-            .map_or(0, |idle| idle.iter().map(Vec::len).sum())
+        self.lock().iter().map(Vec::len).sum()
     }
 }
 
@@ -126,7 +126,8 @@ impl Reclaim for BufferPool {
     fn reclaim(&self, bytes: usize) -> usize {
         let mut taken: Vec<SecretVec<u8>> = Vec::new();
         let mut given = 0_usize;
-        if let Ok(mut idle) = self.idle.lock() {
+        {
+            let mut idle = self.lock();
             'classes: for list in idle.iter_mut().rev() {
                 while given < bytes {
                     let Some(vec) = list.pop() else {

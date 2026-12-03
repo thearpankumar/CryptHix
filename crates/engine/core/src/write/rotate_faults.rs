@@ -35,6 +35,8 @@ pub(crate) enum Tamper {
     KeepUnknownKeys,
     /// The packs the rotation writes get their pack keys wrapped under the old epoch.
     NewRecordOldEpoch,
+    /// The first pack the rotation writes is listed under the `pack_id` of the first old pack.
+    RepeatedPackId,
 }
 
 /// The fault now active.
@@ -73,6 +75,21 @@ pub(crate) fn pack_wrap_epoch(new: Epoch, old: Epoch) -> Epoch {
     } else {
         new
     }
+}
+
+/// The records the rotation adds, with the first one named as the first old pack under the fault
+/// `RepeatedPackId`.
+pub(crate) fn repeat_pack_id(
+    mut new: Vec<PackRecord>,
+    reader: &crate::read::VaultReader<'_>,
+) -> Vec<PackRecord> {
+    if active() == Some(Tamper::RepeatedPackId)
+        && let Some(first) = new.first_mut()
+        && let Some(Ok(old)) = reader.pack_table().iter(reader.packs()).next()
+    {
+        first.pack_id = old.pack_id;
+    }
+    new
 }
 
 pub(crate) fn key_entry(new: KeyEntry, old: KeyEntry) -> KeyEntry {

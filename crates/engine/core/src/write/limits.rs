@@ -77,8 +77,9 @@ pub struct WriterLimits {
     /// memory of such a change follows the nodes it writes and not the entries in the directory
     /// (the backlog has the measured figures).
     pub max_changes: usize,
-    /// Packs the pack table may list after a commit: the table is held whole in memory (about
-    /// 270 bytes a record with one shard ID, measured, and twice during a commit), so a commit that would list more stops with
+    /// Packs the pack table may list after a commit: a reader holds 24 bytes of index for each
+    /// pack and a cache of records of 2 MiB, and the table a writer builds holds its records
+    /// (about 270 bytes a record with one shard ID, measured), so a commit that would list more stops with
     /// [`PackTableFull`](crate::error::WriteError::PackTableFull) before the pack that would
     /// pass the limit is stored (the packs stored before it stay, named by no root, until garbage
     /// collection; the volume of a commit is known only as its sources are read, so no limit can

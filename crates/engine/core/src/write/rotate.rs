@@ -18,17 +18,18 @@ use crate::root::{EpochEntry, EpochState, OpenedRoot, RotationPolicy, advance_se
 use crate::table::{BlobRef, LocatedRef, PackCache, PackRecord, PackTable};
 use crate::tree::TreeRoot;
 use crate::write::blob_placer::BlobPlacer;
-use crate::write::commit::next_pack_seq;
+use crate::write::commit::{check_new_records, next_pack_seq};
 use crate::write::located_placer::LocatedPlacer;
 use crate::write::meta_packs::MetaPacks;
 use crate::write::pack_store::{Outputs, PackStore, StoredNodes};
 use crate::write::rotate_check::Resealed;
 use crate::write::{CommitOutcome, CommitParams, RootExtras, Writer};
 
-/// The meta pack class a rotation writes: 2 MiB. The memory of a rotation grows with the pack
-/// table, which is held whole (R-27: about 0.68 KB for each pack record, at most 2^20 records),
-/// and with the bookkeeping of the nodes it writes, and with nothing else of the vault; a pack in flight is built, hashed and read back whole, so smaller packs take less,
-/// and the check's cache then holds more of them.
+/// The meta pack class a rotation writes: 2 MiB. The memory of a rotation grows with the index
+/// of the pack table (24 bytes for each pack, in each of the readers it holds, and the records
+/// are read one at a time and streamed into the new table), and with the bookkeeping of the nodes
+/// it writes, and with nothing else of the vault; a pack in flight is built, hashed and read
+/// back whole, so smaller packs take less, and the check's cache then holds more of them.
 const ROTATE_META_PACK_CLASS: u8 = 21;
 
 /// The bytes of verified packs the base reader's cache keeps: three packs of the largest meta
@@ -332,6 +333,11 @@ impl Writer<'_> {
         drop(new_locations);
         meta.flush(store, &mut out)?;
         let new_records: Vec<PackRecord> = std::mem::take(&mut out.records);
+        #[cfg(test)]
+        let new_records = crate::write::rotate_faults::repeat_pack_id(new_records, reader);
+        // The new packs come after every old one and name packs the table does not list: the
+        // table's writer refuses what a reader rejects (FS-58), as a commit's does.
+        check_new_records(reader.pack_table(), &new_records, &reader.packs())?;
         let pack_table = self.write_resealed_table(
             reader.table.inline_weight(),
             reader.rewrapped_records(epoch),

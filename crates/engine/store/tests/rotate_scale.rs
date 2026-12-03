@@ -9,8 +9,10 @@
 //! ```
 //!
 //! `CRYPTHIX_ROTATE_PER_PACK` (default 500) is the number of objects each pack record stands for:
-//! the pack table is held whole, so the memory of a rotation grows with the records, and a vault
-//! of many small packs (1 here) is the one that shows it.
+//! the pack table is read through its tree with an index of 24 bytes a pack, so the memory of a
+//! rotation and of a reader grows with the records, and a vault of many small packs (1 here) is
+//! the one that shows it. Both tests assert the targets: at most 64 MiB above the process before
+//! it for up to 100,000 pack records, and at most 128 MiB at 1,000,000 or more (`peak_limit_mib`).
 //!
 //! The vault is the synthetic one of `Writer::synthetic_first_root`: real wraps and nodes, no
 //! files, since a rotation reads neither manifests nor data packs.
@@ -59,6 +61,17 @@ fn status_kb(field: &str) -> u64 {
         .and_then(|rest| rest.trim_start_matches(':').split_whitespace().next())
         .and_then(|number| number.parse().ok())
         .expect("a field")
+}
+
+/// The most memory above the process before it that a rotation or a read may hold, in MiB, in a
+/// vault of `n` objects with `per_pack` objects to a pack record: 64 up to 100,000 records, 128
+/// for the bound at 2^20 (the item's targets).
+fn peak_limit_mib(n: u64, per_pack: u64) -> f64 {
+    if n / per_pack.max(1) >= 1_000_000 {
+        128.0
+    } else {
+        64.0
+    }
 }
 
 fn folder_bytes(root: &std::path::Path) -> u64 {
@@ -142,6 +155,11 @@ fn rotate() {
         status.cache_locked,
         status.cache_share
     );
+    let above = peak_kb.saturating_sub(rss_before) as f64 / 1024.0;
+    assert!(
+        above <= peak_limit_mib(n, per_pack()),
+        "a rotation held {above:.1} MiB above the process"
+    );
 }
 
 #[test]
@@ -195,5 +213,10 @@ fn read() {
         lookups * 1e6 / looked.max(1) as f64,
         (peak_kb.saturating_sub(rss_before)) as f64 / 1024.0,
         reader.pack_table().held_bytes(),
+    );
+    let above = peak_kb.saturating_sub(rss_before) as f64 / 1024.0;
+    assert!(
+        above <= peak_limit_mib(n, per_pack()),
+        "a reader held {above:.1} MiB above the process"
     );
 }
