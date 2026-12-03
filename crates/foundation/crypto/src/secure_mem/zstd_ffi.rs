@@ -105,6 +105,17 @@ pub(super) struct Owned<T> {
 // (`zstd_block`). Not `Sync`: the pointer makes it neither, and nothing here changes that.
 unsafe impl<T> Send for Owned<T> {}
 
+/// The version number of the libzstd that is linked; a test replaces it for its own thread to
+/// show that [`Owned::new`] asks the library and passes the answer to the check.
+fn linked_version() -> u32 {
+    #[cfg(test)]
+    if let Some(seam) = tests::LINKED_SEAM.with(std::cell::Cell::get) {
+        return seam;
+    }
+    // SAFETY: a pure function with no arguments.
+    unsafe { zstd_sys::ZSTD_versionNumber() }
+}
+
 impl<T> Owned<T> {
     /// Makes a context with `create`, after the version check: libzstd is not called before it.
     ///
@@ -118,7 +129,7 @@ impl<T> Owned<T> {
     ) -> Result<Self, ZstdFailure> {
         // SAFETY: a pure function with no arguments; the caller's promise about `create` and
         // `free` is passed on.
-        unsafe { Self::new_linked(zstd_sys::ZSTD_versionNumber(), create, free) }
+        unsafe { Self::new_linked(linked_version(), create, free) }
     }
 
     /// [`new`](Self::new) for a given linked version number: a seam, so a test can show that
@@ -198,6 +209,27 @@ mod tests {
     /// takes from `zstd-sys`'s own report (`DEP_ZSTD_INCLUDE`).
     const HEADER: &str = include_str!(env!("CRYPTHIX_ZSTD_HEADER"));
 
+    thread_local! {
+        pub(super) static LINKED_SEAM: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Replaces the linked version for this thread until it is dropped.
+    struct LinkedVersionSeam;
+
+    impl LinkedVersionSeam {
+        fn set(version: u32) -> Self {
+            LINKED_SEAM.with(|seam| seam.set(Some(version)));
+            Self
+        }
+    }
+
+    impl Drop for LinkedVersionSeam {
+        fn drop(&mut self) {
+            LINKED_SEAM.with(|seam| seam.set(None));
+        }
+    }
+
     /// `Owned::new` refuses every version but the pinned one before it makes a context:
     /// the seam takes the linked version, nothing is allocated for another one, and the pinned
     /// one still works.
@@ -230,6 +262,33 @@ mod tests {
             )
         };
         assert!(made.is_ok());
+    }
+
+    /// The same through `Owned::new` itself, so a `new` that passed the build's version number
+    /// (or any number but the linked library's own) to the check would be caught: the linked
+    /// version is replaced for this thread only.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn new_asks_the_linked_library_for_its_version() {
+        use crate::secure_mem::zstd_probe;
+        let pinned = zstd_sys::ZSTD_VERSION_NUMBER;
+        for other in [0, pinned - 1, pinned + 1, u32::MAX] {
+            let _seam = LinkedVersionSeam::set(other);
+            // SAFETY: the matching constructor and destructor of libzstd.
+            let made = unsafe {
+                Owned::<zstd_sys::ZSTD_CCtx>::new(ZSTD_createCCtx_advanced, zstd_sys::ZSTD_freeCCtx)
+            };
+            assert!(
+                matches!(made, Err(ZstdFailure::Version(found)) if found == other),
+                "version {other}"
+            );
+            assert_eq!(zstd_probe::live_blocks().len(), 0, "nothing was allocated");
+        }
+        // SAFETY: as above.
+        let made = unsafe {
+            Owned::<zstd_sys::ZSTD_CCtx>::new(ZSTD_createCCtx_advanced, zstd_sys::ZSTD_freeCCtx)
+        };
+        assert!(made.is_ok(), "the real linked version is accepted");
     }
 
     /// The declarations above are what the vendored header of libzstd 1.5.7 says, line for line.
