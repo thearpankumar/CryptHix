@@ -174,7 +174,10 @@ impl VaultReader<'_> {
     }
 
     /// Every record of the pack table with its pack key wrapped under `active`.
-    pub(crate) fn rewrapped_records(&self, active: Epoch) -> Result<Vec<PackRecord>, WriteError> {
+    pub(crate) fn rewrapped_records(
+        &self,
+        active: Epoch,
+    ) -> impl Iterator<Item = Result<PackRecord, WriteError>> + '_ {
         #[cfg(test)]
         let skip = usize::from(
             crate::write::rotate_faults::active()
@@ -182,36 +185,32 @@ impl VaultReader<'_> {
         );
         #[cfg(not(test))]
         let skip = 0;
-        self.table
-            .iter(self.packs())
-            .skip(skip)
-            .map(|record| {
-                let record = record?;
-                let key = self
-                    .ring
-                    .get(record.wrap_epoch)?
-                    .unwrap_pack_key(&record.pack_id, &record.wrap)?;
-                #[cfg(test)]
-                let key = if crate::write::rotate_faults::active()
-                    == Some(crate::write::rotate_faults::Tamper::WrongPackKey)
-                {
-                    crypthix_crypto::key::KdfKey::random()?
-                } else {
-                    key
-                };
-                let wrap = self
-                    .ring
-                    .get(active)?
-                    .wrap_pack_key(&record.pack_id, &key)?;
-                let rewrapped = PackRecord {
-                    wrap,
-                    wrap_epoch: active,
-                    ..record.clone()
-                };
-                #[cfg(test)]
-                let rewrapped = crate::write::rotate_faults::record(rewrapped, &record);
-                Ok(rewrapped)
-            })
-            .collect()
+        self.table.iter(self.packs()).skip(skip).map(move |record| {
+            let record = record?;
+            let key = self
+                .ring
+                .get(record.wrap_epoch)?
+                .unwrap_pack_key(&record.pack_id, &record.wrap)?;
+            #[cfg(test)]
+            let key = if crate::write::rotate_faults::active()
+                == Some(crate::write::rotate_faults::Tamper::WrongPackKey)
+            {
+                crypthix_crypto::key::KdfKey::random()?
+            } else {
+                key
+            };
+            let wrap = self
+                .ring
+                .get(active)?
+                .wrap_pack_key(&record.pack_id, &key)?;
+            let rewrapped = PackRecord {
+                wrap,
+                wrap_epoch: active,
+                ..record.clone()
+            };
+            #[cfg(test)]
+            let rewrapped = crate::write::rotate_faults::record(rewrapped, &record);
+            Ok(rewrapped)
+        })
     }
 }

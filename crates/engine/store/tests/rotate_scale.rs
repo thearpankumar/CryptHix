@@ -143,3 +143,57 @@ fn rotate() {
         status.cache_share
     );
 }
+
+#[test]
+#[ignore = "slow: reads a synthetic vault on a real disk"]
+fn read() {
+    use crypthix_core::read::{TreeRoots, VaultReader};
+    use crypthix_core::table::PackCache;
+    use crypthix_types::backend::ReadMode;
+
+    let n = objects();
+    let path = dir().join(format!("v{n}-{}", per_pack()));
+    let vault_dir = VaultDir::open(&path.join("v")).expect("opens");
+    let lock = vault_dir.lock_writer().expect("locks");
+    let backend = vault_dir.writer_backend(&lock).expect("backend");
+    let mut vault = TestVault::new();
+    vault.learn_epoch(3, 6);
+    let base = vault.current(&backend).expect("a root");
+    std::fs::write("/proc/self/clear_refs", "5").expect("resets the peak");
+    let rss_before = status_kb("VmRSS");
+    let started = Instant::now();
+    let cache = PackCache::new(64 << 20);
+    let reader = VaultReader::open(
+        &backend,
+        &vault.ring,
+        TreeRoots::from(&base),
+        ReadMode::Cached,
+        Some(&cache),
+    )
+    .expect("opens");
+    let opened = started.elapsed().as_secs_f64();
+    // Every seventh pack in an order that is not the sequence's: random lookups by ID.
+    let ids: Vec<_> = reader
+        .pack_records()
+        .step_by(7)
+        .map(|record| record.expect("reads").pack_id)
+        .collect();
+    let started = Instant::now();
+    let mut looked = 0_u64;
+    for at in 0..ids.len() {
+        let id = &ids[(at * 7919) % ids.len()];
+        reader.pack_record(id).expect("reads").expect("listed");
+        looked += 1;
+    }
+    let lookups = started.elapsed().as_secs_f64();
+    let peak_kb = status_kb("VmHWM");
+    println!(
+        "READ objects={n} per_pack={} packs={} open_seconds={opened:.2} lookups={looked} \
+         lookup_us={:.1} peak_above_mib={:.1} held_bytes={}",
+        per_pack(),
+        reader.pack_table().len(),
+        lookups * 1e6 / looked.max(1) as f64,
+        (peak_kb.saturating_sub(rss_before)) as f64 / 1024.0,
+        reader.pack_table().held_bytes(),
+    );
+}

@@ -15,6 +15,8 @@ mod dek;
 mod epoch_keys;
 mod indirect_source;
 mod key_entry;
+#[cfg(test)]
+mod lazy_table_tests;
 mod located_ref;
 mod located_source;
 mod location_entry;

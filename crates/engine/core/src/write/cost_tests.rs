@@ -421,8 +421,10 @@ fn vault_of(files: usize) -> (TestVault, MemoryBackend, OpenedRoot) {
 }
 
 /// The opens of a path lookup are one for each node on the index path and, for each, one for
-/// each node on the location path: at most `index levels × (1 + location levels)`, so they follow
-/// the depths of the trees and never the size of the vault; every open costs one backend read
+/// each node on the location path, and each of those nodes names a pack whose record is read
+/// from the pack table's tree when the reader does not hold it: at most `index levels ×
+/// (1 + location levels) × (1 + pack table levels)`, so they follow the depths of the trees and
+/// never the size of the vault; every open costs one backend read
 /// without a pack cache, and a warm cache of verified nodes opens and reads nothing.
 #[test]
 fn the_opens_and_reads_of_a_lookup_follow_the_depths_of_the_trees() {
@@ -450,7 +452,7 @@ fn the_opens_and_reads_of_a_lookup_follow_the_depths_of_the_trees() {
                 "{files}: {opens} opens, depths {depth:?}"
             );
             assert!(
-                opens <= (depth[0] * (1 + depth[2])) as u64,
+                opens <= (depth[0] * (1 + depth[2]) * (1 + depth[3])) as u64,
                 "{files}: {opens} opens, depths {depth:?}"
             );
             assert_eq!(

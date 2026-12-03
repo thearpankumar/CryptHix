@@ -17,6 +17,19 @@ pub trait ShardSource {
     fn shard(&self, id: &ShardId) -> Result<Vec<u8>, ReadError>;
 }
 
+/// A shard source that borrows another, so a reader can be made over a source held elsewhere.
+///
+/// The source is behind `dyn`, so a reader made over a borrowed one is of one type however many
+/// are made over it: a lookup in the pack table makes a reader that may look up in the table
+/// again, which a generic wrapper would nest without end.
+pub(crate) struct ByRef<'source>(pub(crate) &'source dyn ShardSource);
+
+impl ShardSource for ByRef<'_> {
+    fn shard(&self, id: &ShardId) -> Result<Vec<u8>, ReadError> {
+        self.0.shard(id)
+    }
+}
+
 impl<F> ShardSource for F
 where
     F: Fn(&ShardId) -> Result<Vec<u8>, ReadError>,

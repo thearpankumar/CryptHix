@@ -167,7 +167,8 @@ impl Writer<'_> {
         meta.flush(&store, &mut out)?;
         let mut all = fake;
         all.append(&mut out.records);
-        let pack_table = self.write_resealed_table(0, all, &[], &mut out, params, &store)?;
+        let pack_table =
+            self.write_resealed_table(0, all.into_iter().map(Ok), &[], &mut out, params, &store)?;
         let roots = TreeRoots {
             index,
             key_table,

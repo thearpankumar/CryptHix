@@ -6,6 +6,7 @@ use crypthix_types::format_error::FormatError;
 use crate::error::ReadError;
 use crate::pack::{LocKey, PackEntry, PackKeys, VerifiedPack, open_pack_header};
 use crate::shard::{ShardExpect, open_shard};
+use crate::table::shard_source::ByRef;
 use crate::table::{
     CachedPack, EpochKeyring, EpochKeys, PackCache, PackCacheKey, PackRecord, ShardSource,
 };
@@ -42,6 +43,20 @@ impl<'keys, S: ShardSource> PackReader<'keys, S> {
             shards,
             cache: Some(cache),
         }
+    }
+
+    /// A reader over the same keys, source and cache that borrows this one.
+    pub(crate) fn by_ref(&self) -> PackReader<'keys, ByRef<'_>> {
+        PackReader {
+            keys: self.keys,
+            shards: ByRef(&self.shards),
+            cache: self.cache,
+        }
+    }
+
+    /// The keyring this reader opens packs with.
+    pub(crate) const fn keys(&self) -> &'keys EpochKeyring {
+        self.keys
     }
 
     /// The sealed blob `loc_key` in the pack `record` names.

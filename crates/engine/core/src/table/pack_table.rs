@@ -1,12 +1,17 @@
 //! The pack table (format spec 10.5): every pack, in the order it was added.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Mutex;
+
+use crypthix_crypto::hash::{self, Hash32};
+use crypthix_crypto::label::HashLabel;
 
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::PackId;
+use crypthix_types::id::{Epoch, PackId};
 
 use crate::blob::{MetaKind, SplitKey};
 use crate::error::{ReadError, WriteError};
+use crate::table::shard_source::ByRef;
 use crate::table::{EpochKeyring, LocatedRef, LocatedSource, PackReader, PackRecord, ShardSource};
 use crate::tree::{NodePlacer, NodeSource, TreeReader, TreeRoot, TreeWriter};
 
@@ -52,27 +57,181 @@ pub const MAX_PACK_TABLE_BYTES: u64 = 1 << 28;
 /// The most bytes the inline records of a pack table's located refs may take: 2^28.
 pub const MAX_PACK_INLINE_BYTES: u64 = 1 << 28;
 
-/// The records of the pack table, read whole and checked: in `pack_seq` order (the tree's key
-/// order), with every `pack_id` once (FS-58). The table is read whole because a pack is found
-/// by ID, which is not its sort key; its size is the number of packs, each of a size class of at
-/// least 256 KiB.
+/// The most bytes of records a table keeps for lookups by default: 2 MiB, about 7,000 records of
+/// one shard.
+const RECORD_CACHE_BYTES: usize = 2 << 20;
+
+/// How many records a miss reads: the one asked for and those after it.
+const LOOKAHEAD: usize = 8;
+
+/// The pack table (FS-58): every pack, in the order it was added, with every `pack_id` once.
+///
+/// A table made of records ([`from_records`](Self::from_records)) holds them, which is what a
+/// writer has before it writes the tree and what tests compare against. A table that was read
+/// ([`load`](Self::load)) holds no record: the tree was read once, node by node, with every
+/// check, and what is kept is an index of every `pack_id` with its `pack_seq` (24 bytes a pack,
+/// since a pack is found by ID and the tree is sorted by sequence number), the counts and
+/// weights, a digest of each inline record met, and a cache of the records asked for, bounded in
+/// bytes. A record that is not in the cache is read from the tree again, through the reader the
+/// caller gives, with the same checks, so a lookup gives what the whole table gave or an error:
+/// never `None` for a pack that is listed. At the limit of 2^20 packs a loaded table holds about
+/// 25 MiB of index, where the whole table took 270 MiB.
 #[derive(Debug)]
 pub struct PackTable {
-    records: Vec<PackRecord>,
-    by_id: HashMap<PackId, usize>,
+    repr: Repr,
+    /// The number of records.
+    count: usize,
+    /// The highest `pack_seq`.
+    last: Option<u64>,
     /// The bytes of the records, each as encoded.
     weight: u64,
     /// The bytes of the inline records the located refs carried, when the table was read.
     inline_weight: u64,
+    /// The epochs the pack keys of the records are wrapped under.
+    epochs: BTreeSet<Epoch>,
 }
 
-/// `used` plus the encoded length of `record`, if that stays within `limit`; `Limit` if not,
-/// before the record is kept.
-fn charge(used: u64, record: &PackRecord, limit: u64) -> Result<u64, FormatError> {
-    let len = u64::try_from(record.encoded_len()?).map_err(|_| FormatError::Limit)?;
+#[derive(Debug)]
+enum Repr {
+    Whole {
+        records: Vec<PackRecord>,
+        by_id: HashMap<PackId, usize>,
+    },
+    Read(Box<ReadTable>),
+}
+
+/// What a table that was read holds.
+#[derive(Debug)]
+struct ReadTable {
+    root: TreeRoot<LocatedRef>,
+    /// `(pack_id, pack_seq)` sorted by ID.
+    index: Vec<(PackId, u64)>,
+    cache: Mutex<RecordCache>,
+}
+
+/// Records kept for lookups, oldest dropped first, bounded by their bytes.
+#[derive(Debug)]
+struct RecordCache {
+    map: HashMap<u64, PackRecord>,
+    order: VecDeque<u64>,
+    bytes: usize,
+    limit: usize,
+}
+
+/// The records of a table that was read, in order, a batch at a time: the walk owns its reader,
+/// which an iterator of the tree reader cannot (it borrows it), so it asks for the next batch
+/// from the sequence number after the last it gave. A batch is [`WALK_BATCH`] records, so one
+/// walk holds that many and one descent of the tree for each batch; it ends after its first
+/// error, which it gives after the records that came before it.
+struct OwnedWalk<'keys, S: ShardSource> {
+    reader: TreeReader<'keys, PackRecord, LocatedRef, LocatedSource<'keys, 'static, S>>,
+    next_seq: Option<u64>,
+    batch: VecDeque<PackRecord>,
+    failure: Option<ReadError>,
+}
+
+/// How many records one step of a walk reads from the tree.
+const WALK_BATCH: usize = 256;
+
+impl<'keys, S: ShardSource> OwnedWalk<'keys, S> {
+    fn new(
+        reader: TreeReader<'keys, PackRecord, LocatedRef, LocatedSource<'keys, 'static, S>>,
+    ) -> Self {
+        Self {
+            reader,
+            next_seq: Some(0),
+            batch: VecDeque::new(),
+            failure: None,
+        }
+    }
+}
+
+impl<S: ShardSource> Iterator for OwnedWalk<'_, S> {
+    type Item = Result<PackRecord, ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.batch.is_empty()
+            && self.failure.is_none()
+            && let Some(from) = self.next_seq
+        {
+            self.next_seq = None;
+            for item in self.reader.iter_from(&from.to_be_bytes()).take(WALK_BATCH) {
+                match item {
+                    Ok(record) => {
+                        self.next_seq = record.pack_seq.checked_add(1);
+                        self.batch.push_back(record);
+                    }
+                    Err(error) => {
+                        self.failure = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        match self.batch.pop_front() {
+            Some(record) => Some(Ok(record)),
+            None => self.failure.take().map(Err),
+        }
+    }
+}
+
+/// What a cached record is counted as: its struct, the shard IDs it owns and the slots of the
+/// map and the queue.
+fn record_weight(record: &PackRecord) -> usize {
+    300 + 32 * record.shard_ids.len()
+}
+
+impl RecordCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn get(&self, seq: u64) -> Option<PackRecord> {
+        self.map.get(&seq).cloned()
+    }
+
+    fn insert(&mut self, seq: u64, record: PackRecord) {
+        let weight = record_weight(&record);
+        if weight > self.limit || self.map.contains_key(&seq) {
+            return;
+        }
+        while self.bytes + weight > self.limit {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(gone) = self.map.remove(&oldest) {
+                self.bytes -= record_weight(&gone);
+            }
+        }
+        self.bytes += weight;
+        self.order.push_back(seq);
+        self.map.insert(seq, record);
+    }
+}
+
+/// `used` plus `len`, if that stays within `limit`; `Limit` if not, before the record is kept.
+fn charge_len(used: u64, len: usize, limit: u64) -> Result<u64, FormatError> {
+    let len = u64::try_from(len).map_err(|_| FormatError::Limit)?;
     used.checked_add(len)
         .filter(|total| *total <= limit)
         .ok_or(FormatError::Limit)
+}
+
+/// `used` plus the encoded length of `record`, if that stays within `limit`.
+fn charge(used: u64, record: &PackRecord, limit: u64) -> Result<u64, FormatError> {
+    charge_len(used, record.encoded_len()?, limit)
+}
+
+/// A digest of an inline record, kept in place of the record: a located ref met again is
+/// compared by it. It is held in memory only and never compared with a stored hash, so the label
+/// is the one registered for hashing a pack, which separates it from every other use.
+fn fingerprint(encoded: &[u8]) -> Hash32 {
+    hash::hash(HashLabel::Pack, encoded)
 }
 
 impl PackTable {
@@ -110,26 +269,34 @@ impl PackTable {
         if root.count > limits.records {
             return Err(FormatError::Limit.into());
         }
-        let mut located =
-            LocatedSource::new(PackReader::new(keys, shards), MetaKind::PackTable, None);
-        // The inline record of every located ref met on the way, by pack, each counted by its
-        // encoded length before it is kept.
-        let mut inline: HashMap<PackId, PackRecord> = HashMap::new();
+        let mut located = LocatedSource::new(
+            PackReader::new(keys, ByRef(&shards)),
+            MetaKind::PackTable,
+            None,
+        );
+        // The digest of the inline record of every located ref met on the way, by pack, each
+        // counted by its encoded length before it is kept.
+        let mut inline: HashMap<PackId, Hash32> = HashMap::new();
         let mut inline_bytes = 0_u64;
         let source = |reference: &LocatedRef| {
+            let encoded = reference.record.encoded()?;
+            let print = fingerprint(&encoded);
             if let Some(seen) = inline.get(&reference.record.pack_id) {
-                if *seen != reference.record {
+                if *seen != print {
                     return Err(FormatError::Binding.into());
                 }
             } else {
-                inline_bytes = charge(inline_bytes, &reference.record, limits.inline_bytes)?;
-                inline.insert(reference.record.pack_id, reference.record.clone());
+                inline_bytes = charge_len(inline_bytes, encoded.len(), limits.inline_bytes)?;
+                inline.insert(reference.record.pack_id, print);
             }
             located.sealed(reference)
         };
-        let mut reader = TreeReader::<PackRecord, LocatedRef, _>::new(root, keys, source)?;
-        // Each record is counted before it is kept: the count and the bytes, checked arithmetic.
-        let mut records: Vec<PackRecord> = Vec::new();
+        let mut reader = TreeReader::<PackRecord, LocatedRef, _>::new(root.clone(), keys, source)?;
+        // Each record is counted before its pack is indexed: the count and the bytes, checked
+        // arithmetic. The count is signed, so the index never takes more than that.
+        let reserve = usize::try_from(root.count).map_err(|_| FormatError::Limit)?;
+        let mut index: Vec<(PackId, u64)> = Vec::with_capacity(reserve);
+        let mut epochs: BTreeSet<Epoch> = BTreeSet::new();
         let mut bytes = 0_u64;
         for record in reader.iter() {
             let record = record?;
@@ -137,20 +304,43 @@ impl PackTable {
             // `root.count` (checked as each node is read, `Merkle` otherwise), which the check
             // above holds to `limits.records`, so no more records than that can be yielded. Kept
             // so that the bound on what is held does not rest on another module's check.
-            if records.len() as u64 >= limits.records {
+            if index.len() as u64 >= limits.records {
                 return Err(FormatError::Limit.into());
             }
             bytes = charge(bytes, &record, limits.bytes)?;
-            records.push(record);
+            if index
+                .last()
+                .is_some_and(|(_, last)| *last >= record.pack_seq)
+            {
+                return Err(FormatError::Merkle.into());
+            }
+            epochs.insert(record.wrap_epoch);
+            index.push((record.pack_id, record.pack_seq));
         }
         drop(reader);
-        let mut table = Self::from_parts(records, bytes)?;
-        table.inline_weight = inline_bytes;
-        for record in inline.values() {
-            if table
-                .by_id
-                .get(&record.pack_id)
-                .is_some_and(|index| table.records[*index] != *record)
+        index.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        if index.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(FormatError::Binding.into());
+        }
+        let last = index.iter().map(|(_, seq)| *seq).max();
+        let table = Self {
+            count: index.len(),
+            last,
+            weight: bytes,
+            inline_weight: inline_bytes,
+            epochs,
+            repr: Repr::Read(Box::new(ReadTable {
+                root,
+                index,
+                cache: Mutex::new(RecordCache::new(RECORD_CACHE_BYTES)),
+            })),
+        };
+        // A pack that the table lists and a located ref names must have one record. Nodes of a
+        // table a writer made lie in packs the table does not list, so this reads nothing then.
+        let packs = PackReader::new(keys, shards);
+        for (pack_id, print) in &inline {
+            if let Some(listed) = table.record(pack_id, &packs)?
+                && fingerprint(&listed.encoded()?) != *print
             {
                 return Err(FormatError::Binding.into());
             }
@@ -159,8 +349,8 @@ impl PackTable {
     }
 
     /// A table of `records`, which must be in strictly increasing `pack_seq` order with every
-    /// `pack_id` once: what a writer holds in memory before it writes the tree, and what
-    /// [`load`](Self::load) returns.
+    /// `pack_id` once: what a writer holds in memory before it writes the tree, and what the
+    /// loaded table is compared with in tests.
     ///
     /// # Errors
     ///
@@ -169,11 +359,6 @@ impl PackTable {
         let weight = records
             .iter()
             .try_fold(0_u64, |used, record| charge(used, record, u64::MAX))?;
-        Self::from_parts(records, weight)
-    }
-
-    /// A table of `records` whose weight is already known (`load_within` counted it as it read).
-    fn from_parts(records: Vec<PackRecord>, weight: u64) -> Result<Self, FormatError> {
         let mut by_id: HashMap<PackId, usize> = HashMap::with_capacity(records.len());
         for (index, record) in records.iter().enumerate() {
             if index > 0 && records[index - 1].pack_seq >= record.pack_seq {
@@ -183,49 +368,141 @@ impl PackTable {
                 return Err(FormatError::Binding);
             }
         }
+        let epochs = records.iter().map(|record| record.wrap_epoch).collect();
         Ok(Self {
-            records,
-            by_id,
+            count: records.len(),
+            last: records.last().map(|record| record.pack_seq),
             weight,
             inline_weight: 0,
+            epochs,
+            repr: Repr::Whole { records, by_id },
         })
     }
 
-    /// Writes the table as a tree whose nodes `place` stores (see [`TreeWriter`]), cut under
-    /// `split`, the pack-table key of the epoch: each node needs its pack before its parent can
-    /// name it, so the references are located refs.
+    /// Writes `records`, in strictly increasing `pack_seq` order, as a tree whose nodes `place`
+    /// stores (see [`TreeWriter`]), cut under `split`, the pack-table key of the epoch: each
+    /// node needs its pack before its parent can name it, so the references are located refs.
+    /// The records come one at a time and none is kept, so a writer that reads the old table
+    /// and rewraps it holds one record, not the table.
     ///
     /// # Errors
     ///
-    /// The errors of [`TreeWriter`] and of `place`.
-    pub fn write<P>(&self, place: P, split: &SplitKey) -> Result<TreeRoot<LocatedRef>, WriteError>
+    /// The errors of [`TreeWriter`], of `place` and of `records`.
+    pub fn write_records<P, E>(
+        records: impl IntoIterator<Item = Result<PackRecord, E>>,
+        place: P,
+        split: &SplitKey,
+    ) -> Result<TreeRoot<LocatedRef>, WriteError>
     where
         P: NodePlacer<Ref = LocatedRef>,
+        WriteError: From<E>,
     {
         let mut writer = TreeWriter::new(place, split);
-        for record in &self.records {
-            writer.push(record.clone())?;
+        for record in records {
+            writer.push(record?)?;
         }
         writer.finish()
     }
 
+    /// This table with its cache of records bounded by `bytes`.
+    #[must_use]
+    pub fn with_record_cache(mut self, bytes: usize) -> Self {
+        if let Repr::Read(read) = &mut self.repr {
+            read.cache = Mutex::new(RecordCache::new(bytes));
+        }
+        self
+    }
+
+    /// The bytes this table holds in memory, as counted: the records and their index of a whole
+    /// table, or the index and the cached records of a table that was read.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        match &self.repr {
+            Repr::Whole { records, .. } => records.iter().map(record_weight).sum(),
+            Repr::Read(read) => {
+                read.index.len() * std::mem::size_of::<(PackId, u64)>()
+                    + read.cache.lock().map_or(0, |cache| cache.bytes)
+            }
+        }
+    }
+
+    /// Drops the cached records of a table that was read, so that the next lookups read the
+    /// tree again: a scrub starts from the medium.
+    pub fn forget_records(&self) {
+        if let Repr::Read(read) = &self.repr
+            && let Ok(mut cache) = read.cache.lock()
+        {
+            *cache = RecordCache::new(cache.limit);
+        }
+    }
+
+    /// The records the cache of a table that was read holds now (0 for a whole table).
+    #[must_use]
+    pub fn cached_records(&self) -> usize {
+        match &self.repr {
+            Repr::Whole { .. } => 0,
+            Repr::Read(read) => read.cache.lock().map_or(0, |cache| cache.map.len()),
+        }
+    }
+
     /// The record of `pack_id`, owned: `None` if the table lists no such pack.
     ///
-    /// `packs` is the reader the caller reads with; a table that does not hold its records reads
-    /// them through it.
+    /// `packs` is the reader the caller reads with (its keys, its source and its cache of
+    /// packs): a table that was read finds a record it does not hold in the tree through it.
     ///
     /// # Errors
     ///
-    /// The errors of reading a node of the table, for a table that reads its records.
+    /// The errors of reading a node of the table (`NotFound`, `ShardHash`, `Binding` and the
+    /// rest of FS-58), for a record that is not held; `Binding` if the tree has no record, or
+    /// another, where the index says one is.
     pub fn record<S: ShardSource>(
         &self,
         pack_id: &PackId,
-        _packs: &PackReader<'_, S>,
+        packs: &PackReader<'_, S>,
     ) -> Result<Option<PackRecord>, ReadError> {
-        Ok(self
-            .by_id
-            .get(pack_id)
-            .map(|index| self.records[*index].clone()))
+        let ReadTable { root, index, cache } = match &self.repr {
+            Repr::Whole { records, by_id } => {
+                return Ok(by_id.get(pack_id).map(|at| records[*at].clone()));
+            }
+            Repr::Read(read) => &**read,
+        };
+        let Ok(at) = index.binary_search_by(|(id, _)| id.as_bytes().cmp(pack_id.as_bytes())) else {
+            return Ok(None);
+        };
+        let seq = index[at].1;
+        if let Some(held) = cache.lock().ok().and_then(|cache| cache.get(seq)) {
+            return Ok(Some(held));
+        }
+        let source = LocatedSource::new(packs.by_ref(), MetaKind::PackTable, None);
+        let mut tree =
+            TreeReader::<PackRecord, LocatedRef, _>::new(root.clone(), packs.keys(), source)?;
+        // The record and the few after it: packs written together lie together in the table,
+        // so one descent serves the packs of one file. Each is as the tree gave it, checked
+        // against the index before it is kept.
+        let mut walk = tree.iter_from(&seq.to_be_bytes());
+        let record = walk
+            .next()
+            .transpose()?
+            .filter(|record| record.pack_id == *pack_id && record.pack_seq == seq)
+            .ok_or(FormatError::Binding)?;
+        let mut following = Vec::new();
+        for next in walk.take(LOOKAHEAD - 1).map_while(Result::ok) {
+            following.push(next);
+        }
+        if let Ok(mut cache) = cache.lock() {
+            for next in following {
+                let seen = index
+                    .binary_search_by(|(id, _)| id.as_bytes().cmp(next.pack_id.as_bytes()))
+                    .ok()
+                    .map(|at| index[at].1);
+                if seen == Some(next.pack_seq) {
+                    cache.insert(next.pack_seq, next);
+                }
+            }
+            // Last, so that the record asked for is the newest and the one kept.
+            cache.insert(seq, record.clone());
+        }
+        Ok(Some(record))
     }
 
     /// The bytes of the records, each counted as encoded, as the limit counts them.
@@ -241,30 +518,59 @@ impl PackTable {
         self.inline_weight
     }
 
-    /// The records in `pack_seq` order, each owned; an error ends the walk.
-    pub fn iter<'t, S: ShardSource>(
+    /// The records in `pack_seq` order, each owned; an error ends the walk. A table that was
+    /// read walks its tree through `packs`, one node at a time.
+    pub fn iter<'t, S: ShardSource + 't>(
         &'t self,
-        _packs: PackReader<'_, S>,
-    ) -> impl Iterator<Item = Result<PackRecord, ReadError>> + 't {
-        self.records.iter().cloned().map(Ok)
+        packs: PackReader<'t, S>,
+    ) -> Box<dyn Iterator<Item = Result<PackRecord, ReadError>> + 't> {
+        match &self.repr {
+            Repr::Whole { records, .. } => Box::new(records.iter().cloned().map(Ok)),
+            Repr::Read(read) => {
+                let root = &read.root;
+                let keys = packs.keys();
+                let source = LocatedSource::new(packs, MetaKind::PackTable, None);
+                match TreeReader::<PackRecord, LocatedRef, _>::new(root.clone(), keys, source) {
+                    Ok(reader) => Box::new(OwnedWalk::new(reader)),
+                    Err(error) => Box::new(std::iter::once(Err(error))),
+                }
+            }
+        }
+    }
+
+    /// The epochs the pack keys of the table's records are wrapped under.
+    pub fn wrap_epochs(&self) -> impl Iterator<Item = &Epoch> {
+        self.epochs.iter()
+    }
+
+    /// Whether the table lists `pack_id`, from what it holds, reading nothing.
+    #[must_use]
+    pub fn lists(&self, pack_id: &PackId) -> bool {
+        match &self.repr {
+            Repr::Whole { by_id, .. } => by_id.contains_key(pack_id),
+            Repr::Read(read) => read
+                .index
+                .binary_search_by(|(id, _)| id.as_bytes().cmp(pack_id.as_bytes()))
+                .is_ok(),
+        }
     }
 
     /// The highest `pack_seq` the table lists, the last in its order: `None` for an empty table.
     #[must_use]
-    pub fn last_seq(&self) -> Option<u64> {
-        self.records.last().map(|record| record.pack_seq)
+    pub const fn last_seq(&self) -> Option<u64> {
+        self.last
     }
 
     /// The number of packs.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.records.len()
+        self.count
     }
 
     /// Whether the table is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.count == 0
     }
 
     /// Checks a located ref's inline record against this table's.
@@ -315,23 +621,35 @@ mod tests {
         PackTable::load(root, &ring(), shards.source())
     }
 
+    /// A reader over the nodes of a table of `records`.
+    fn nodes_of(
+        records: &[PackRecord],
+        first_pack: u8,
+    ) -> (PackTable, Shards, crate::tree::TreeRoot<LocatedRef>) {
+        let (packs, root) = located_tree(records.to_vec(), &pack_table_key(), first_pack);
+        let shards = Shards::new(&packs.iter().collect::<Vec<_>>());
+        let table = PackTable::load(root.clone(), &ring(), shards.source()).expect("loads");
+        (table, shards, root)
+    }
+
     #[test]
     fn a_table_is_read_in_sequence_order_and_found_by_pack_id() {
         let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n) * 10)).collect();
-        let table = load(records.clone(), 100).expect("loads");
+        let (table, shards, _) = nodes_of(&records, 100);
         assert_eq!((table.len(), table.is_empty()), (6, false));
         let ring = ring();
-        let walked: Result<Vec<PackRecord>, ReadError> = table.iter(nothing(&ring)).collect();
+        let reader = || PackReader::new(&ring, shards.source());
+        let walked: Result<Vec<PackRecord>, ReadError> = table.iter(reader()).collect();
         assert_eq!(walked, Ok(records.clone()));
         assert_eq!(
-            table.record(&pack_id(4), &nothing(&ring)),
+            table.record(&pack_id(4), &reader()),
             Ok(Some(records[3].clone()))
         );
-        assert_eq!(table.record(&pack_id(9), &nothing(&ring)), Ok(None));
-        let empty = load(Vec::new(), 100).expect("loads");
+        assert_eq!(table.record(&pack_id(9), &reader()), Ok(None));
+        let (empty, _, _) = nodes_of(&[], 100);
         assert!(empty.is_empty());
         assert_eq!(
-            empty.check_inline(&records[0], &nothing(&ring)),
+            empty.check_inline(&records[0], &reader()),
             Err(ReadError::Format(FormatError::MissingKey))
         );
     }
@@ -360,15 +678,16 @@ mod tests {
             Err(FormatError::Binding)
         );
         let mut placed = 0;
-        let root = table
-            .write(
-                |_: u8, _: &[u8]| {
-                    placed += 1;
-                    Ok(located(u8::try_from(placed).expect("small")))
-                },
-                pack_table_key().split_key(),
-            )
-            .expect("writes");
+        let root = PackTable::write_records(
+            records.iter().cloned().map(Ok::<_, WriteError>),
+            |_: u8, _: &[u8]| {
+                placed += 1;
+                Ok(located(u8::try_from(placed).expect("small")))
+            },
+            pack_table_key().split_key(),
+        )
+        .expect("writes");
+        assert_eq!(table.len(), 4);
         assert_eq!((root.count, root.level, placed), (4, 0, 1));
     }
 
@@ -569,9 +888,12 @@ mod tests {
 
     #[test]
     fn a_located_ref_must_agree_with_the_table_about_its_own_pack() {
-        let table = load((1..=3).map(|n| record(n, u64::from(n))).collect(), 100).expect("loads");
+        let (table, shards, _) = nodes_of(
+            &(1..=3).map(|n| record(n, u64::from(n))).collect::<Vec<_>>(),
+            100,
+        );
         let ring = ring();
-        let packs = nothing(&ring);
+        let packs = PackReader::new(&ring, shards.source());
         let listed = table
             .record(&pack_id(2), &packs)
             .expect("reads")

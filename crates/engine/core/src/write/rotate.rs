@@ -273,8 +273,12 @@ impl Writer<'_> {
         let mut meta = MetaPacks::new(self.limits, self.ring, epoch, verifying, commit.device_id);
         meta.release();
         let keys = self.ring.get(epoch)?;
-        // The pack keys are wrapped first, under the new epoch, from the old table.
-        let rewrapped = reader.rewrapped_records(epoch)?;
+        // The keys of every epoch the old table's pack keys are wrapped under must be held
+        // before anything is stored; the wraps themselves are opened and made again one record
+        // at a time when the table is written, so the old table is never held whole.
+        for held in reader.table.wrap_epochs() {
+            self.ring.get(*held)?;
+        }
         // The trees whose nodes are found by blob ID.
         let index_key = keys.meta_key(MetaKind::Index)?;
         let place = BlobPlacer::new(
@@ -330,7 +334,7 @@ impl Writer<'_> {
         let new_records: Vec<PackRecord> = std::mem::take(&mut out.records);
         let pack_table = self.write_resealed_table(
             reader.table.inline_weight(),
-            rewrapped,
+            reader.rewrapped_records(epoch),
             &new_records,
             &mut out,
             commit,
@@ -356,16 +360,13 @@ impl Writer<'_> {
     pub(crate) fn write_resealed_table(
         &self,
         inline_weight: u64,
-        rewrapped: Vec<PackRecord>,
+        rewrapped: impl Iterator<Item = Result<PackRecord, WriteError>>,
         new_records: &[PackRecord],
         out: &mut Outputs,
         commit: &CommitParams<'_>,
         store: &PackStore<'_>,
     ) -> Result<TreeRoot<LocatedRef>, WriteError> {
         let epoch = commit.inputs.active_epoch.epoch();
-        let mut all = rewrapped;
-        all.extend(new_records.iter().cloned());
-        let table = PackTable::from_records(all).map_err(WriteError::PackTable)?;
         out.room = u64::MAX;
         out.byte_room = self.limits.pack_inline_bytes.saturating_sub(inline_weight);
         let mut own = MetaPacks::new(
@@ -378,7 +379,8 @@ impl Writer<'_> {
         own.release();
         let key = self.ring.get(epoch)?.meta_key(MetaKind::PackTable)?;
         let place = LocatedPlacer::new(store, out, &mut own, MetaKind::PackTable, key, epoch);
-        let root = table.write(place, key.split_key())?;
+        let all = rewrapped.chain(new_records.iter().cloned().map(Ok));
+        let root = PackTable::write_records(all, place, key.split_key())?;
         if root.count > self.limits.pack_records {
             return Err(WriteError::PackTableFull);
         }

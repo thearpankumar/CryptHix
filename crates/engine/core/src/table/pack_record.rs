@@ -50,9 +50,19 @@ impl PackRecord {
     ///
     /// As [`write`](Self::write).
     pub fn encoded_len(&self) -> Result<usize, FormatError> {
+        self.encoded().map(|bytes| bytes.len())
+    }
+
+    /// The bytes of the record as a writer writes it, which equal for two records exactly when
+    /// the records are equal.
+    ///
+    /// # Errors
+    ///
+    /// As [`write`](Self::write).
+    pub fn encoded(&self) -> Result<Vec<u8>, FormatError> {
         let mut encoder = Encoder::new();
         self.write(&mut encoder)?;
-        Ok(encoder.finish(&Limits::FORMAT_0)?.len())
+        encoder.finish(&Limits::FORMAT_0)
     }
 
     /// Writes the map.

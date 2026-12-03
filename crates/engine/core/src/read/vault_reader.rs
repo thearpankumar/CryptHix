@@ -378,6 +378,9 @@ impl<'a> VaultReader<'a> {
     ///
     /// The first failed check.
     pub fn verify_trees(&self) -> Result<TreeCounts, ReadError> {
+        // The pack table's records are read from its tree as the scrub needs them, not answered
+        // from what an earlier read kept.
+        self.table.forget_records();
         let mut locations = self.location_tree_uncached()?;
         let mut located = 0u64;
         for entry in locations.iter() {

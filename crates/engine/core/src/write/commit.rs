@@ -695,9 +695,12 @@ impl<'a> Writer<'a> {
             epoch,
         );
         let Some(base) = base else {
-            return PackTable::from_records(new_records)
-                .map_err(WriteError::PackTable)?
-                .write(place, key.split_key());
+            PackTable::from_records(new_records.clone()).map_err(WriteError::PackTable)?;
+            return PackTable::write_records(
+                new_records.into_iter().map(Ok::<_, WriteError>),
+                place,
+                key.split_key(),
+            );
         };
         // The new records come after every old one, each pack once (FS-58); the tree takes them
         // at its right edge.
