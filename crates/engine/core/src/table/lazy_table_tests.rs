@@ -315,3 +315,20 @@ fn a_miss_keeps_the_records_that_follow_it() {
         "the next five records were kept"
     );
 }
+
+/// The epochs the pack keys are wrapped under are collected as the table is read, so a rotation
+/// can check that it holds every one before it stores anything.
+#[test]
+fn a_table_names_the_epochs_its_pack_keys_are_wrapped_under() {
+    let mut list = records(300);
+    for at in [10, 200] {
+        list[at].wrap_epoch = epoch(5);
+    }
+    let (packs, root) = located_tree(list.clone(), &key(), 1);
+    let (ring, source) = (ring(), Shards::new(&packs.iter().collect::<Vec<_>>()));
+    let loaded = PackTable::load(root, &ring, source.source()).expect("loads");
+    let whole = PackTable::from_records(list).expect("whole");
+    let wanted = vec![epoch(2), epoch(5)];
+    assert_eq!(loaded.wrap_epochs().copied().collect::<Vec<_>>(), wanted);
+    assert_eq!(whole.wrap_epochs().copied().collect::<Vec<_>>(), wanted);
+}

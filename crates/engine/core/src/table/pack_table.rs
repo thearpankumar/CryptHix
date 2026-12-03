@@ -539,18 +539,6 @@ impl PackTable {
         self.epochs.iter()
     }
 
-    /// Whether the table lists `pack_id`, from what it holds, reading nothing.
-    #[must_use]
-    pub fn lists(&self, pack_id: &PackId) -> bool {
-        match &self.repr {
-            Repr::Whole { by_id, .. } => by_id.contains_key(pack_id),
-            Repr::Read(read) => read
-                .index
-                .binary_search_by(|(id, _)| id.as_bytes().cmp(pack_id.as_bytes()))
-                .is_ok(),
-        }
-    }
-
     /// The highest `pack_seq` the table lists, the last in its order: `None` for an empty table.
     #[must_use]
     pub const fn last_seq(&self) -> Option<u64> {
