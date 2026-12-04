@@ -15,5 +15,8 @@ crypthix-core.workspace = true
 crypthix-keys.workspace = true
 crypthix-store.workspace = true
 
+[dev-dependencies]
+crypthix-testkit.workspace = true
+
 [lints]
 workspace = true
