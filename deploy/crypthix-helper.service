@@ -28,7 +28,7 @@ LimitCORE=0
 # `--daemon-exe` is not passed: reading the executable of the daemon's processes, which are
 # non-dumpable, would need CAP_SYS_PTRACE, and the front and the key holder run the same
 # executable, so the check would not tell them apart. The helper takes the daemon's user and the
-# pidfd the kernel took at connect (M-57, R-34).
+# pidfd the kernel took at connect (M-57, R-36).
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 SystemCallFilter=@system-service @mount
