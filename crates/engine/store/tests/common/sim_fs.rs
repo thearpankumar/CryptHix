@@ -169,6 +169,18 @@ impl SimFs {
         state.files.get(path).map(|i| state.inodes[*i].data.clone())
     }
 
+    /// Everything a restarted machine sees: each file with its content, and the folders. Two
+    /// images with the same disk are the same to any reader.
+    pub(crate) fn disk(&self) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
+        let state = self.lock();
+        let files = state
+            .files
+            .iter()
+            .map(|(name, inode)| (name.clone(), state.inodes[*inode].data.clone()))
+            .collect();
+        (files, state.dirs.clone())
+    }
+
     /// Every file name.
     pub(crate) fn names(&self) -> Vec<String> {
         self.lock().files.keys().cloned().collect()

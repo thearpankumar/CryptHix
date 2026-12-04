@@ -1,6 +1,6 @@
 //! The `crypthix` program run as a process against a store folder under the cargo target
-//! folder: exit codes, output and files. Every command unlocks with Argon2id at the calibrated
-//! cost, so the commands run one at a time.
+//! folder: exit codes, output and files. Every command unlocks with Argon2id, so only a few
+//! commands run at a time (see `common::run`).
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -14,7 +14,13 @@ use common::{BIN, PASSPHRASE, init, pass, run, target_dir, template, text, vault
 
 #[test]
 fn init_put_get_verify_status_round_trip() {
-    let store = vault("round");
+    // `init` through the program, with its calibration, and the sheet it showed opens the vault.
+    let store = target_dir("round");
+    let (made, sheet) = init(&store, PASSPHRASE, PASSPHRASE, &[]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    let sheet = sheet.expect("the sheet was shown");
+    let by_sheet = run(&store, &["--recovery", "status"], &format!("{sheet}\n"));
+    assert_eq!(by_sheet.code, 0, "{}", by_sheet.err);
     let src = store.join("input.bin");
     let data: Vec<u8> = (0..3_000_000_u32)
         .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).expect("byte"))
@@ -375,9 +381,7 @@ fn a_reader_whose_state_another_process_moved_on_meanwhile_skips_the_catch_up() 
     // moves the state on (and shows root 3) before it lets go.
     let dir = crypthix_store::VaultDir::open(&folder).expect("opens");
     let held = dir.lock_writer().expect("locks");
-    let _one = common::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slot = common::command_slot();
     let watch = rustix::fs::inotify::init(
         rustix::fs::inotify::CreateFlags::CLOEXEC | rustix::fs::inotify::CreateFlags::NONBLOCK,
     )

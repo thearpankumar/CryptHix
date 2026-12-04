@@ -4,12 +4,42 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 pub(crate) const PASSPHRASE: &str = "violet kettle sparrow mosaic lantern";
 pub(crate) const BIN: &str = env!("CARGO_BIN_EXE_crypthix");
 
-pub(crate) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+/// How many commands of one test binary run at once: each derives Argon2id (256 MiB at the
+/// floor, more for a vault `init` calibrated), so a few at a time keep the memory bounded.
+const AT_ONCE: usize = 4;
+static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// One of the [`AT_ONCE`] places for a command, given back when it is dropped.
+pub(crate) struct CommandSlot;
+
+pub(crate) fn command_slot() -> CommandSlot {
+    let (count, freed) = &RUNNING;
+    let mut held = count
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *held >= AT_ONCE {
+        held = freed
+            .wait(held)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *held += 1;
+    CommandSlot
+}
+
+impl Drop for CommandSlot {
+    fn drop(&mut self) {
+        let (count, freed) = &RUNNING;
+        *count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        freed.notify_one();
+    }
+}
 pub(crate) static TEMPLATE: OnceLock<(PathBuf, String)> = OnceLock::new();
 
 pub(crate) struct Run {
@@ -30,9 +60,7 @@ pub(crate) fn target_dir(name: &str) -> PathBuf {
 }
 
 pub(crate) fn run(store: &Path, args: &[&str], stdin: &str) -> Run {
-    let _guard = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slot = command_slot();
     let mut child = Command::new(BIN)
         .arg("--store")
         .arg(store)
@@ -70,9 +98,7 @@ pub(crate) fn init(
     second: &str,
     extra: &[&str],
 ) -> (Run, Option<String>) {
-    let _guard = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slot = command_slot();
     let mut child = Command::new(BIN)
         .arg("--store")
         .arg(store)
@@ -126,12 +152,39 @@ pub(crate) fn init(
     )
 }
 
+/// A vault made once for the binary, as `init` makes one but at the floor of the Argon2id
+/// parameters (FS-41), so each command that opens a copy derives at the cheapest cost a real
+/// vault may ask for. `init` itself, with its calibration, is run by the tests of `init`.
 pub(crate) fn template() -> &'static (PathBuf, String) {
+    use crypthix_cli::init::{InitParams, init_into};
+    use crypthix_crypto::argon2id::KdfParams;
+    use crypthix_crypto::key::Passphrase;
+    use crypthix_store::VaultDir;
+
     TEMPLATE.get_or_init(|| {
         let store = target_dir("template");
-        let (made, sheet) = init(&store, PASSPHRASE, PASSPHRASE, &[]);
-        assert_eq!(made.code, 0, "init: {}", made.err);
-        (store, sheet.expect("the sheet was shown"))
+        let staging = store.join("staging");
+        let dir = VaultDir::create(&staging).unwrap_or_else(|e| panic!("{e:?}"));
+        let backend = dir.backend();
+        let made = init_into(
+            &backend,
+            backend.fs(),
+            &InitParams {
+                passphrase: &Passphrase::new_normalized(PASSPHRASE.to_owned()).expect("passphrase"),
+                kdf: KdfParams::new(KdfParams::MIN_M_COST, KdfParams::MIN_T_COST, 1)
+                    .expect("the floor"),
+                now: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("after 1970")
+                    .as_secs(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let sheet = String::from_utf8(made.sheet.as_slice().to_vec()).expect("words");
+        drop((dir, backend));
+        std::fs::rename(&staging, store.join(hex16(made.vault_id.as_bytes())))
+            .expect("places the vault folder");
+        (store, sheet)
     })
 }
 
