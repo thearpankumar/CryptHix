@@ -3,205 +3,25 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+mod gc_fixture;
 #[path = "../../core/tests/vault/mod.rs"]
 mod vault;
 
 use std::collections::BTreeSet;
 
-use common::scratch;
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::error::WriteError;
-use crypthix_core::manifest::ManifestSigner;
-use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
-use crypthix_core::root::{
-    ActiveEpoch, LastAccepted, OpenedRoot, ParsedRoot, RootInputs, VerifiedConfig,
-    VerifiedDeviceSet,
-};
+use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits};
+use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::table::CandidateEntry;
 use crypthix_core::write::{Base, Change, CommitOutcome, WriterLimits};
-use crypthix_store::{
-    Candidate, GcError, GcPolicy, Retention, RootSource, VaultDir, WriterLock, plan_mark, sweep,
-};
+use crypthix_store::{Candidate, GcError, GcPolicy, RootSource, plan_mark, sweep};
 use crypthix_types::backend::{Backend, ByteRange, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{RootSeq, ShardId};
-use crypthix_types::store_key::{StoreKey, StorePrefix};
+use crypthix_types::store_key::StoreKey;
+use gc_fixture::{DAY, Fixture, ISSUED, LATER, Source, reads_whole, stored};
 use vault::{TestVault, noise, path, put_owned};
-
-/// Every root of these tests is issued at this time.
-const ISSUED: u64 = 1_700_000_000;
-const DAY: u64 = 86_400;
-/// Forty days on: every root but the newest is out of retention.
-const LATER: u64 = ISSUED + 40 * DAY;
-
-struct Source<'a> {
-    vault: &'a TestVault,
-    backend: &'a dyn Backend,
-    limits: WalkLimits,
-}
-
-impl Source<'_> {
-    fn opened(&self, seq: RootSeq) -> Result<OpenedRoot, GcError> {
-        let fail = |what: &str, e: &dyn std::fmt::Debug| GcError::Source(format!("{what}: {e:?}"));
-        let file = self
-            .backend
-            .get(
-                &StoreKey::Root(seq),
-                ByteRange::prefix(2 << 20),
-                ReadMode::Uncached,
-            )
-            .map_err(|e| fail("read", &e))?;
-        let vault = self.vault;
-        let config = VerifiedConfig::from_verified(vault.config);
-        let set = VerifiedDeviceSet::from_verified(vault.set.clone());
-        let active = ActiveEpoch::from_verified(vault.epoch, vault::hash(12), &vault.kek);
-        let inputs = RootInputs {
-            config: &config,
-            device_set: &set,
-            certificates: &vault.certificates,
-            active_epoch: &active,
-        };
-        let verified = ParsedRoot::parse(&file, &config)
-            .map_err(|e| fail("parse", &e))?
-            .verify(&inputs, &LastAccepted::Nothing)
-            .map_err(|e| fail("verify", &e))?;
-        verified.check_name(seq).map_err(|e| fail("name", &e))?;
-        verified.open(&active).map_err(|e| fail("open", &e))
-    }
-}
-
-impl RootSource for Source<'_> {
-    fn issued_at(&self, seq: RootSeq) -> Result<u64, GcError> {
-        Ok(self.opened(seq)?.verified().issued_at())
-    }
-
-    fn referenced(&self, seq: RootSeq) -> Result<BTreeSet<ShardId>, GcError> {
-        let root = self.opened(seq)?;
-        let verifying = self.vault.signer.verifying_key();
-        let signers = [ManifestSigner::from_verified(
-            &verifying,
-            self.vault.device_id,
-        )];
-        referenced_shards(self.backend, &self.vault.ring, &root, &signers, self.limits)
-            .map_err(|e| GcError::Source(format!("{e:?}")))
-    }
-
-    fn candidates(&self, seq: RootSeq) -> Result<Vec<Candidate>, GcError> {
-        let root = self.opened(seq)?;
-        let reader = VaultReader::open(
-            self.backend,
-            &self.vault.ring,
-            TreeRoots::from(&root),
-            ReadMode::Cached,
-            None,
-        )
-        .map_err(|e| GcError::Source(format!("{e:?}")))?;
-        let entries = reader
-            .candidate_entries(root.gc_candidates(), 1 << 20)
-            .map_err(|e| GcError::Source(format!("{e:?}")))?;
-        Ok(entries
-            .into_iter()
-            .map(|e| Candidate {
-                shard_id: e.shard_id,
-                marked_at_seq: e.marked_at_seq,
-                marked_at_time: e.marked_at_time,
-            })
-            .collect())
-    }
-}
-
-struct Fixture {
-    vault: TestVault,
-    dir: VaultDir,
-    lock: WriterLock,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        Self::with_vault(TestVault::new())
-    }
-
-    fn with_vault(vault: TestVault) -> Self {
-        let dir = VaultDir::create(&scratch("gc-vault").join("v")).expect("creates");
-        let lock = dir.lock_writer().expect("locks");
-        Self { vault, dir, lock }
-    }
-
-    fn backend(&self) -> impl Backend {
-        self.dir.backend()
-    }
-
-    fn source<'a>(&'a self, backend: &'a dyn Backend) -> Source<'a> {
-        Source {
-            vault: &self.vault,
-            backend,
-            limits: WalkLimits::DEFAULT,
-        }
-    }
-
-    fn commit(&self, base: Option<&OpenedRoot>, changes: Vec<Change<'static>>) -> OpenedRoot {
-        let backend = self.backend();
-        let file = vault::committed(
-            self.vault
-                .commit_to(&backend, base.map_or(Base::Empty, Base::After), changes)
-                .expect("commits"),
-        );
-        self.vault.open_root(&file, &LastAccepted::Nothing)
-    }
-
-    fn mark(&self, base: &OpenedRoot, list: &[Candidate]) -> OpenedRoot {
-        let backend = self.backend();
-        let entries: Vec<CandidateEntry> = list
-            .iter()
-            .map(|c| CandidateEntry {
-                shard_id: c.shard_id,
-                marked_at_seq: c.marked_at_seq,
-                marked_at_time: c.marked_at_time,
-            })
-            .collect();
-        let file = vault::committed(
-            self.vault
-                .commit_marked(&backend, Base::After(base), Vec::new(), &entries)
-                .expect("marks"),
-        );
-        self.vault.open_root(&file, &LastAccepted::Nothing)
-    }
-}
-
-fn stored(backend: &dyn Backend) -> BTreeSet<ShardId> {
-    let mut shards = BTreeSet::new();
-    backend
-        .list(StorePrefix::Shards, &mut |entry| {
-            if let crypthix_types::backend::ListEntry::File {
-                key: StoreKey::Shard(id),
-                ..
-            } = entry
-            {
-                shards.insert(id);
-            }
-            std::ops::ControlFlow::Continue(())
-        })
-        .expect("lists");
-    shards
-}
-
-fn reads_whole(fx: &Fixture, root: &OpenedRoot, name: &str, bytes: &[u8]) {
-    let backend = fx.backend();
-    let reader = VaultReader::open(
-        &backend,
-        &fx.vault.ring,
-        TreeRoots::from(root),
-        ReadMode::Uncached,
-        None,
-    )
-    .expect("opens");
-    reader.verify_trees().expect("every node reads");
-    let read = fx
-        .vault
-        .read_file(&backend, root, name, ReadMode::Uncached, None)
-        .expect("reads");
-    assert_eq!(read, bytes);
-}
 
 #[test]
 fn an_end_to_end_collection_deletes_the_garbage_and_nothing_a_root_needs() {
@@ -338,79 +158,6 @@ fn a_marker_that_lists_live_shards_deletes_none_of_them() {
     assert!(!out.deleted.is_empty(), "superseded shards still go");
     reads_whole(&fx, &r3, "a", &a);
     reads_whole(&fx, &r3, "d/b", &b);
-}
-
-#[test]
-fn a_marker_that_lists_every_pack_deletes_no_pack_of_a_retained_roots_stale_leaves() {
-    // Root 1 holds many files and root 2 removes all but one, so the location entries and key
-    // entries of the removed files stay in leaves that no lookup of the one file reaches (only
-    // a full read of the location tree and the key table does). A marker lists every shard;
-    // roots 2 and 3 are retained and root 1 is not. Whatever root 2 reads, through any leaf,
-    // must survive the sweep.
-    let fx = Fixture::with_vault(
-        TestVault::new().with_limits(
-            WriterLimits::DEFAULT
-                .with_meta_pack_class(18)
-                .with_data_pack_class(18),
-        ),
-    );
-    let files = 24_000u64;
-    let r1 = fx.commit(
-        None,
-        (0..files)
-            .map(|n| put_owned(&format!("f{n:05}"), ObjectClass::Ordinary, noise(200, n)))
-            .collect(),
-    );
-    let kept = noise(200, 0);
-    let r2 = fx.commit(
-        Some(&r1),
-        (1..files)
-            .map(|n| Change::Remove(path(&format!("f{n:05}"))))
-            .collect(),
-    );
-    let backend = fx.backend();
-    let every: Vec<Candidate> = stored(&backend)
-        .into_iter()
-        .map(|shard_id| Candidate {
-            shard_id,
-            marked_at_seq: 3,
-            marked_at_time: ISSUED,
-        })
-        .collect();
-    let r3 = fx.mark(&r2, &every);
-    let source = fx.source(&backend);
-    // Ten days on, the two newest roots are retained and root 1 is not.
-    let policy = GcPolicy {
-        retention: Retention {
-            min_count: 2,
-            ..Retention::DEFAULT
-        },
-        ..GcPolicy::DEFAULT
-    };
-    let out = sweep(
-        &backend,
-        &source,
-        &fx.dir,
-        &fx.lock,
-        policy,
-        ISSUED + 10 * DAY,
-        r3.root_seq(),
-    )
-    .expect("sweeps");
-    assert!(
-        !out.deleted.is_empty(),
-        "what only root 1 needed is garbage and goes"
-    );
-    let after = stored(&backend);
-    let walked = source.referenced(r2.root_seq()).expect("walks root 2");
-    for shard in &walked {
-        assert!(
-            after.contains(shard),
-            "a pack that root 2 references was deleted"
-        );
-    }
-    reads_whole(&fx, &r2, "f00000", &kept);
-    reads_whole(&fx, &r3, "f00000", &kept);
 }
 
 #[test]

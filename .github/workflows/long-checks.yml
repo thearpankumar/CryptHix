@@ -180,6 +180,13 @@ jobs:
         # The tests of crypthixd's vm.rs (named vm_*) need root and other users, so they run only in
         # the throwaway virtual machine (see apps/crypthixd/tests/vm.rs), never on a runner.
         run: cargo test --workspace --all-features --release --locked -- --ignored --skip vm_
+      # Checks too large for the main test suite (vaults and commits of tens of thousands of
+      # files), kept as benchmarks that exit non-zero when a check fails.
+      - name: Large checks
+        if: matrix.shard == 'rest'
+        run: |
+          cargo bench -p crypthix-core --locked --bench stale_leaves --bench commit_scaling
+          cargo bench -p crypthix-store --locked --bench gc_stale_leaves
       - name: Benchmarks build
         if: matrix.shard == 'rest'
         run: cargo bench --workspace --no-run --locked

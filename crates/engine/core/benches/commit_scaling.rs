@@ -1,6 +1,10 @@
 //! How a commit of many new objects scales: the shard bytes it fetches and the time it takes.
-//! The read-back of a commit must fetch each pack about once, not once per file.
+//! The read-back of a commit must fetch each pack about once, not once per file:
+//! `cargo bench -p crypthix-core --bench commit_scaling`. Its commits of tens of thousands of
+//! objects are too large for the main test suite; it exits non-zero when a check fails, and the
+//! long checks run it.
 
+#[path = "../tests/vault/mod.rs"]
 mod vault;
 
 use std::ops::ControlFlow;
@@ -103,7 +107,6 @@ fn one_commit(n: usize) -> (u64, u64, f64, u64) {
 /// key order, so each of their packs is fetched about once and not once for each file (the
 /// whole read-back opened each file alone, and past about 25,000 objects fetched a 4 MiB pack
 /// for nearly every lookup: 53 GiB for 30,000 objects against 210 MiB for 20,000).
-#[test]
 fn the_read_back_of_a_commit_fetches_each_pack_about_once_whatever_the_number_of_objects() {
     let (small_gets, small_bytes, ..) = one_commit(10_000);
     let (large_gets, large_bytes, ..) = one_commit(30_000);
@@ -126,10 +129,9 @@ fn the_read_back_of_a_commit_fetches_each_pack_about_once_whatever_the_number_of
 /// for every file in it). On a quiet machine three pairs gave 2.63, 2.65 and 2.66 (9.9 s and
 /// 26.1 s); every phase of the commit grows 2.5 to 2.9 times. Three pairs, one after the other,
 /// and the median ratio decides; the pairs are printed, so the spread is recorded. The counter
-/// test above is the gate of every run; this one is the scheduled deep-test job's
-/// (`cargo test -- --ignored`), since a time moves with the machine.
-#[test]
-#[ignore = "slow: three pairs of commits of 20,000 and 50,000 objects take several minutes"]
+/// check above runs first; this one follows it in the same run of the benchmark (several
+/// minutes: three pairs of commits of 20,000 and 50,000 objects). A time moves with the machine,
+/// so a run on a busy machine can miss it.
 fn fifty_thousand_objects_take_no_longer_than_n_log_n_from_twenty_thousand() {
     let mut ratios = Vec::new();
     for _ in 0..3 {
@@ -149,4 +151,16 @@ fn fifty_thousand_objects_take_no_longer_than_n_log_n_from_twenty_thousand() {
         "the ratios of three runs: {ratios:.2?}, bound {:.2}",
         n_log_n * 1.1
     );
+}
+
+#[expect(clippy::print_stdout, reason = "a benchmark reports what it ran")]
+fn main() {
+    let started = Instant::now();
+    the_read_back_of_a_commit_fetches_each_pack_about_once_whatever_the_number_of_objects();
+    println!(
+        "read-back of 10,000 and 30,000 objects: passed in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    fifty_thousand_objects_take_no_longer_than_n_log_n_from_twenty_thousand();
+    println!("20,000 and 50,000 objects: within n log n");
 }
