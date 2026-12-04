@@ -24,6 +24,7 @@ pub use policy::{MAX_POLICY_BYTES, MAX_PROGRAMS, MAX_PROGRAMS_PER_LIST, MAX_RULE
 pub use policy_error::PolicyError;
 #[cfg(target_os = "linux")]
 pub use policy_file::load_policy_file;
+pub(crate) use program_ref::program_stem;
 pub use program_ref::{
     MAX_PROGRAM_PATH, ProgramKind, ProgramRef, SYSTEM_PREFIXES, UnknownKind, launch_is_untrusted,
 };

@@ -41,7 +41,7 @@ pub fn proc_text(data: &[u8]) {
         }
         3 => {
             let mut flags = LaunchFlags::none();
-            flags.add_environ(b"/usr/bin/git", body, || None);
+            flags.add_environ(body, 1000, || None);
             assert!(
                 !over(MAX_ENVIRON_LEN) || flags.contains(LaunchFlag::EnvironmentUnreadable),
                 "an environment past its bound must not be trusted"
@@ -49,7 +49,7 @@ pub fn proc_text(data: &[u8]) {
         }
         4 => {
             let mut flags = LaunchFlags::none();
-            flags.add_cmdline(b"/usr/bin/git", body);
+            flags.add_cmdline(b"/usr/bin/git", body, || false);
             assert!(
                 !over(MAX_CMDLINE_LEN) || flags.contains(LaunchFlag::EnvironmentUnreadable),
                 "a command line past its bound must not be trusted"

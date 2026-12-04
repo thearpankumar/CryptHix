@@ -53,11 +53,47 @@ pub struct ResolverStats {
 #[derive(Debug)]
 pub struct Resolver {
     cache: HashCache,
+    homes: HomeCache,
     stats: ResolverStats,
     own: NamespaceIds,
     /// What one resolution may hash, and what is left of it in the one that runs.
     allowance: u64,
     remaining: u64,
+}
+
+/// The home directories of users in `/etc/passwd`, read again when the file changes, so a lookup
+/// reads the file only after a change and otherwise costs one `stat` (M-17).
+#[derive(Debug, Default)]
+struct HomeCache {
+    stamp: Option<(u64, u64, i64, i64, i64, i64, u64)>,
+    homes: std::collections::HashMap<u32, Option<Vec<u8>>>,
+}
+
+impl HomeCache {
+    /// The most users kept before the cache starts again.
+    const MAX_USERS: usize = 1024;
+
+    fn home(&mut self, uid: u32) -> Option<Vec<u8>> {
+        let stamp = std::fs::metadata("/etc/passwd").ok().map(|meta| {
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.size(),
+            )
+        });
+        if stamp.is_none() || stamp != self.stamp || self.homes.len() >= Self::MAX_USERS {
+            self.homes.clear();
+            self.stamp = stamp;
+        }
+        self.homes
+            .entry(uid)
+            .or_insert_with(|| crate::identity::passwd_home(uid))
+            .clone()
+    }
 }
 
 /// A process held by its pidfd, with its `/proc` directory opened after it.
@@ -321,6 +357,7 @@ impl Resolver {
             .ok_or(IdentityError::Denied)?;
         Ok(Self {
             cache: HashCache::new(),
+            homes: HomeCache::default(),
             stats: ResolverStats::default(),
             own,
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
@@ -403,14 +440,19 @@ impl Resolver {
         let mut launch = LaunchFlags::none();
         launch.add_exe_path(&exe_path);
         launch.add_tracer(status.tracer_pid);
+        let uid = status.uids[0];
         match target.read("environ", MAX_ENVIRON_LEN) {
-            Ok(environ) => launch.add_environ(&exe_path, &environ, || {
-                crate::identity::passwd_home(status.uids[0])
-            }),
+            Ok(environ) => launch.add_environ(&environ, uid, || self.homes.home(uid)),
             Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
         }
         match target.read("cmdline", MAX_CMDLINE_LEN) {
-            Ok(cmdline) => launch.add_cmdline(&exe_path, &cmdline),
+            Ok(cmdline) => launch.add_cmdline(&exe_path, &cmdline, || {
+                // An input that cannot be read is not a terminal.
+                fs::readlinkat(&target.dir, "fd/0", Vec::new()).is_ok_and(|link| {
+                    let link = link.as_bytes();
+                    link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty")
+                })
+            }),
             Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
         }
         let cgroup = parse_cgroup(&target.read("cgroup", MAX_CGROUP_LEN)?)?;
@@ -645,7 +687,23 @@ mod tests {
                 .is_none_or(|path| path.starts_with('/'))
         );
         assert!(identity.exe_path.ends_with(b"sleep"));
-        assert!(!identity.launch.any(), "{:?}", identity.launch);
+        // `sleep 30`: an operand of a program the check has no parser for, and nothing else.
+        let mut operands = LaunchFlags::none();
+        operands.insert(LaunchFlag::UnparsedArguments);
+        assert_eq!(identity.launch, operands);
+    }
+
+    #[test]
+    fn an_input_that_is_not_a_terminal_is_read_as_one() {
+        // `cat` with no operand reads its standard input, a pipe here.
+        let child = start(command("cat").stdin(Stdio::piped()));
+        let mut resolver = Resolver::new().expect("resolver");
+        let launch = resolver.resolve(child.0.id()).expect("resolves").launch;
+        assert!(launch.contains(LaunchFlag::UnparsedArguments), "{launch:?}");
+        assert!(
+            !launch.any_except(&[LaunchFlag::UnparsedArguments]),
+            "{launch:?}"
+        );
     }
 
     #[test]

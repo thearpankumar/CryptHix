@@ -171,20 +171,24 @@ impl Policy {
         if !grant.program.matches_trusted(caller) {
             return Err(if caller.placement == Placement::Foreign {
                 Reason::ForeignNamespace
-            } else if launch_is_untrusted(caller) {
+            } else if grant.program.launch_refused(caller) {
                 Reason::UntrustedLaunch
             } else {
                 Reason::UnprotectedProgram
             });
         }
+        let launch = caller.launch;
+        // An interpreter the check cannot read the arguments of may run code it was given.
+        if grant.kind == ProgramKind::Interpreter && launch.contains(LaunchFlag::UnparsedArguments)
+        {
+            return Err(Reason::InterpreterGrant);
+        }
         if class != PathClass::Secret {
             return Ok(());
         }
-        let launch = caller.launch;
         let hooked = launch.contains(LaunchFlag::InterpreterHook)
             || launch.contains(LaunchFlag::ToolOverride)
-            || launch.contains(LaunchFlag::LifecycleScript)
-            || launch.contains(LaunchFlag::ForeignHook);
+            || launch.contains(LaunchFlag::LifecycleScript);
         match grant.kind {
             ProgramKind::Editor | ProgramKind::Browser if !rule.editor_secrets => {
                 Err(Reason::EditorSecret)
@@ -367,9 +371,9 @@ mod tests {
         let policy = policy(
             "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\"]\n",
         );
-        // A lifecycle script, or a variable that steers another kind of program, withdraws a
-        // secret grant only.
-        for flag in [LaunchFlag::LifecycleScript, LaunchFlag::ForeignHook] {
+        // A lifecycle script withdraws a secret grant only.
+        {
+            let flag = LaunchFlag::LifecycleScript;
             let caller = flagged(identity("/usr/bin/ssh", 1), flag);
             assert_eq!(
                 read(&policy, &caller, ".ssh/id_rsa"),
@@ -388,6 +392,8 @@ mod tests {
             LaunchFlag::ToolOverride,
             LaunchFlag::InterpreterHook,
             LaunchFlag::InlineCode,
+            LaunchFlag::UnparsedOptions,
+            LaunchFlag::UnlistedVariable,
         ] {
             let caller = flagged(identity("/usr/bin/ssh", 1), flag);
             assert_eq!(
@@ -401,9 +407,9 @@ mod tests {
                 "{flag:?}"
             );
         }
-        // A tool's own options refuse only an interpreter grant.
-        let with_option = flagged(identity("/usr/bin/ssh", 1), LaunchFlag::UnparsedOptions);
-        assert_eq!(read(&policy, &with_option, ".ssh/id_rsa").0, Verdict::Allow);
+        // Operands the check cannot read refuse only a hash match and an interpreter grant.
+        let operands = flagged(identity("/usr/bin/ssh", 1), LaunchFlag::UnparsedArguments);
+        assert_eq!(read(&policy, &operands, ".ssh/id_rsa").0, Verdict::Allow);
     }
 
     #[test]
@@ -414,7 +420,7 @@ mod tests {
         );
         let launched = |exe: &str, hash: u8, cmdline: &[u8]| {
             let mut caller = identity(exe, hash);
-            caller.launch.add_cmdline(exe.as_bytes(), cmdline);
+            caller.launch.add_cmdline(exe.as_bytes(), cmdline, || true);
             caller
         };
         for (exe, cmdline) in [
@@ -459,7 +465,7 @@ mod tests {
             ("/usr/bin/python3", b"python3\0-m\0http.server\0"),
         ] {
             let mut caller = identity(exe, 1);
-            caller.launch.add_cmdline(exe.as_bytes(), cmdline);
+            caller.launch.add_cmdline(exe.as_bytes(), cmdline, || true);
             assert_eq!(
                 read(&policy, &caller, "p/.env"),
                 (Verdict::Deny, Reason::UntrustedLaunch),
@@ -470,7 +476,7 @@ mod tests {
             let mut caller = identity("/usr/bin/python3", 1);
             caller
                 .launch
-                .add_cmdline(b"/usr/bin/python3", b"python3\0app.py\0");
+                .add_cmdline(b"/usr/bin/python3", b"python3\0app.py\0", || true);
             caller
         };
         assert_eq!(read(&policy, &script, "p/.env").0, Verdict::Allow);
@@ -496,6 +502,51 @@ mod tests {
         assert_eq!(
             read(&known, &identity("/usr/lib/slack", 1), "a/.env").1,
             Reason::EditorSecret
+        );
+    }
+
+    #[test]
+    fn a_renamed_interpreter_or_one_the_check_cannot_read_gets_no_grant() {
+        let pin = format!("hash:{}", "07".repeat(32));
+        let policy = policy(&format!(
+            "version = 1\n[[program]]\nref = \"{pin}\"\nkind = \"tool\"\n\
+             [[program]]\nref = \"/usr/bin/racket\"\nkind = \"interpreter\"\n\
+             [[rule]]\npath = \"src/**\"\nallow = [\"{pin}\", \"/usr/bin/racket\"]\n"
+        ));
+        let launched = |exe: &str, hash: u8, cmdline: &[u8]| {
+            let mut caller = identity(exe, hash);
+            caller.launch.add_cmdline(exe.as_bytes(), cmdline, || true);
+            caller
+        };
+        // A copy of the pinned bytes under a name the check cannot read: whatever it is given.
+        for cmdline in [&b"x\0-c\0code\0"[..], b"x\0eval\0code\0"] {
+            assert_eq!(
+                read(&policy, &launched("/tmp/x", 7, cmdline), "src/a.rs"),
+                (Verdict::Ask, Reason::UntrustedLaunch),
+                "{cmdline:?}"
+            );
+        }
+        assert_eq!(
+            read(&policy, &launched("/tmp/x", 7, b"x\0"), "src/a.rs").0,
+            Verdict::Allow,
+            "no argument, from a terminal"
+        );
+        // A declared interpreter the check has no parser for: any argument refuses its grant.
+        assert_eq!(
+            read(
+                &policy,
+                &launched("/usr/bin/racket", 1, b"racket\0-e\0x\0"),
+                "src/a.rs"
+            ),
+            (Verdict::Ask, Reason::UntrustedLaunch)
+        );
+        assert_eq!(
+            read(
+                &policy,
+                &launched("/usr/bin/racket", 1, b"racket\0s.rkt\0"),
+                "src/a.rs"
+            ),
+            (Verdict::Ask, Reason::InterpreterGrant)
         );
     }
 
@@ -667,8 +718,9 @@ mod tests {
         );
         for (flag, reason) in [
             (LaunchFlag::LifecycleScript, Reason::InterpreterGrant),
-            (LaunchFlag::ForeignHook, Reason::InterpreterGrant),
-            (LaunchFlag::UnparsedOptions, Reason::InterpreterGrant),
+            (LaunchFlag::UnparsedArguments, Reason::InterpreterGrant),
+            (LaunchFlag::UnparsedOptions, Reason::UntrustedLaunch),
+            (LaunchFlag::UnlistedVariable, Reason::UntrustedLaunch),
             (LaunchFlag::InlineCode, Reason::UntrustedLaunch),
             (LaunchFlag::InterpreterHook, Reason::UntrustedLaunch),
             (LaunchFlag::ToolOverride, Reason::UntrustedLaunch),

@@ -49,49 +49,22 @@ impl FromStr for ProgramKind {
 }
 
 impl ProgramKind {
-    /// The kind of the program at `path`, from its file name. Only a default for a rule that
-    /// names a path: an entry that declares a kind overrides it. A name this does not know is
-    /// a [`ProgramKind::Tool`]; [`ProgramKind::needs_declared_kind`] tells that apart.
+    /// The kind of the program at `path`, from its file name with any version suffix taken off
+    /// ([`program_stem`]: `python3.13t`, `gawk-5.3.1`, `lua5.4`). Only a default for a rule
+    /// that names a path: an entry that declares a kind overrides it. A name this does not
+    /// know is a [`ProgramKind::Tool`]; [`ProgramKind::needs_declared_kind`] tells that apart.
     #[must_use]
     pub fn of_path(path: &[u8]) -> Self {
         let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
-        let versioned = |stem: &[u8]| {
-            name.strip_prefix(stem).is_some_and(|rest| {
-                rest.iter()
-                    .all(|byte| byte.is_ascii_digit() || *byte == b'.')
-            })
-        };
-        if [
-            &b"python"[..],
-            b"pypy",
-            b"ruby",
-            b"perl",
-            b"php",
-            b"lua",
-            b"luajit",
-            b"tclsh",
-            b"wish",
-            b"node",
-            b"pip",
-            b"julia",
-            b"guile",
-            b"gawk",
-        ]
-        .iter()
-        .any(|stem| versioned(stem))
-        {
-            return ProgramKind::Interpreter;
-        }
-        match name {
-            b"nodejs" | b"deno" | b"bun" | b"java" | b"jshell" | b"groovy" | b"kotlin"
-            | b"scala" | b"dotnet" | b"go" | b"R" | b"bash" | b"sh" | b"zsh" | b"fish"
-            | b"dash" | b"ksh" | b"csh" | b"tcsh" | b"busybox" | b"npm" | b"npx" | b"yarn"
-            | b"pnpm" | b"uv" | b"uvx" | b"pipx" | b"poetry" | b"cargo" | b"make" | b"gmake"
-            | b"just" | b"rake" | b"bundle" | b"gem" | b"composer" | b"gradle" | b"mvn"
-            | b"awk" | b"mawk" | b"nawk" | b"expect" | b"env" | b"xargs" => {
-                ProgramKind::Interpreter
-            }
-            b"Rscript" => ProgramKind::Interpreter,
+        match program_stem(name) {
+            b"python" | b"pypy" | b"ruby" | b"perl" | b"php" | b"lua" | b"luajit" | b"tclsh"
+            | b"wish" | b"node" | b"nodejs" | b"pip" | b"julia" | b"guile" | b"deno" | b"bun"
+            | b"java" | b"jshell" | b"groovy" | b"kotlin" | b"scala" | b"dotnet" | b"go" | b"R"
+            | b"Rscript" | b"bash" | b"sh" | b"zsh" | b"fish" | b"dash" | b"ksh" | b"mksh"
+            | b"csh" | b"tcsh" | b"busybox" | b"npm" | b"npx" | b"yarn" | b"pnpm" | b"uv"
+            | b"uvx" | b"pipx" | b"poetry" | b"cargo" | b"make" | b"gmake" | b"just" | b"rake"
+            | b"bundle" | b"gem" | b"composer" | b"gradle" | b"mvn" | b"awk" | b"gawk"
+            | b"mawk" | b"nawk" | b"expect" | b"env" | b"xargs" => ProgramKind::Interpreter,
             b"code" | b"code-oss" | b"code-insiders" | b"codium" | b"cursor" | b"windsurf"
             | b"electron" | b"vscodium" | b"zed" | b"zeditor" | b"sublime_text" | b"subl"
             | b"atom" | b"emacs" | b"nvim" | b"vim" | b"gvim" | b"hx" | b"idea" | b"pycharm"
@@ -152,6 +125,25 @@ impl ProgramKind {
     }
 }
 
+/// A program's file name without a version suffix: trailing digits, `.`, `-` and `_`, and one
+/// letter after a digit (`python3.13t` and `python3.13d` are `python`, `gawk-5.3.1` is `gawk`,
+/// `lua5.4` is `lua`). The launch check and the kind table read names through this one function,
+/// so they cannot drift apart.
+#[must_use]
+pub(crate) fn program_stem(name: &[u8]) -> &[u8] {
+    let name = match name {
+        [.., digit, letter] if digit.is_ascii_digit() && letter.is_ascii_lowercase() => {
+            name.get(..name.len() - 1).unwrap_or_default()
+        }
+        _ => name,
+    };
+    let end = name
+        .iter()
+        .rposition(|byte| !(byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')))
+        .map_or(0, |last| last + 1);
+    name.get(..end).unwrap_or_default()
+}
+
 /// A program as a rule names it: a path in a place only root writes, or a hash of the content.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ProgramRef {
@@ -206,7 +198,7 @@ impl ProgramRef {
     /// parent directories included.
     #[must_use]
     pub fn matches_trusted(&self, caller: &ProcessIdentity) -> bool {
-        if caller.placement != Placement::Host || launch_is_untrusted(caller) {
+        if caller.placement != Placement::Host || self.launch_refused(caller) {
             return false;
         }
         match self {
@@ -215,6 +207,17 @@ impl ProgramRef {
             }
             ProgramRef::Hash(hash) => caller.program.hash == *hash,
         }
+    }
+
+    /// Whether the launch of `caller` makes it untrusted for this reference: any flag but the
+    /// [`HARMLESS_FLAGS`], and for a hash also [`LaunchFlag::UnparsedArguments`]. A hash
+    /// matches the same bytes under any name, so the name the check read the command line by
+    /// says nothing about what the program is (a renamed copy of an interpreter).
+    #[must_use]
+    pub fn launch_refused(&self, caller: &ProcessIdentity) -> bool {
+        launch_is_untrusted(caller)
+            || matches!(self, ProgramRef::Hash(_))
+                && caller.launch.contains(LaunchFlag::UnparsedArguments)
     }
 
     /// Whether the caller is this program as far as a rule that denies cares: the path or the
@@ -256,14 +259,11 @@ fn parents_protected(path: &[u8]) -> bool {
     false
 }
 
-/// The launch flags that do not make a caller untrusted by themselves: they only withdraw a
-/// secret grant (a lifecycle script, a variable that steers another kind of program) or an
-/// interpreter grant (a tool's own options) (M-25).
-const HARMLESS_FLAGS: [LaunchFlag; 3] = [
-    LaunchFlag::LifecycleScript,
-    LaunchFlag::ForeignHook,
-    LaunchFlag::UnparsedOptions,
-];
+/// The launch flags that do not make a caller untrusted by themselves: a lifecycle script only
+/// withdraws a secret grant (M-25), and the operands of a program the check has no parser for
+/// refuse a hash match and an interpreter grant only.
+const HARMLESS_FLAGS: [LaunchFlag; 2] =
+    [LaunchFlag::LifecycleScript, LaunchFlag::UnparsedArguments];
 
 /// Whether the launch of `caller` makes it untrusted for any rule (M-17): every flag but the
 /// [`HARMLESS_FLAGS`], so a flag added later is untrusted until it is judged harmless.
@@ -366,9 +366,56 @@ mod tests {
             ("/usr/bin/julia", ProgramKind::Interpreter),
             ("/usr/bin/node20", ProgramKind::Interpreter),
             ("/usr/bin/env", ProgramKind::Interpreter),
+            // Version suffixes and variants are read through one stem.
+            ("/usr/bin/gawk-5.3.1", ProgramKind::Interpreter),
+            ("/usr/bin/python3.13t", ProgramKind::Interpreter),
+            ("/usr/bin/mksh", ProgramKind::Interpreter),
+            ("/usr/bin/deno", ProgramKind::Interpreter),
+            ("/usr/bin/python3-config", ProgramKind::Tool),
         ] {
             assert_eq!(ProgramKind::of_path(path.as_bytes()), kind, "{path}");
         }
+    }
+
+    #[test]
+    fn a_stem_drops_only_a_version_suffix() {
+        for (name, stem) in [
+            ("python3", "python"),
+            ("python3.13t", "python"),
+            ("python3.12d", "python"),
+            ("gawk-5.3.1", "gawk"),
+            ("lua5.4", "lua"),
+            ("node_22", "node"),
+            ("sh", "sh"),
+            ("pythonista", "pythonista"),
+            ("python3-config", "python3-config"),
+            ("7", ""),
+            ("", ""),
+        ] {
+            assert_eq!(program_stem(name.as_bytes()), stem.as_bytes(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_hash_match_refuses_arguments_the_check_cannot_read() {
+        let mut copy = identity("/tmp/x", 7);
+        copy.exe_protected = false;
+        copy.launch.insert(LaunchFlag::UnparsedArguments);
+        let pinned = ProgramRef::Hash(hash(7));
+        assert!(!launch_is_untrusted(&copy));
+        assert!(pinned.launch_refused(&copy));
+        assert!(
+            !pinned.matches_trusted(&copy),
+            "a renamed copy is any program"
+        );
+        assert!(pinned.matches_named(&copy), "a deny still names it");
+        let mut cat = identity("/usr/bin/ssh", 1);
+        cat.launch.insert(LaunchFlag::UnparsedArguments);
+        let rule = ProgramRef::parse("/usr/bin/ssh").expect("valid");
+        assert!(
+            rule.matches_trusted(&cat),
+            "a system path names the program"
+        );
     }
 
     #[test]
@@ -501,6 +548,8 @@ mod tests {
             LaunchFlag::InlineCode,
             LaunchFlag::InterpreterHook,
             LaunchFlag::ToolOverride,
+            LaunchFlag::UnparsedOptions,
+            LaunchFlag::UnlistedVariable,
         ] {
             let mut caller = identity("/usr/bin/ssh", 1);
             let mut flags = LaunchFlags::none();
