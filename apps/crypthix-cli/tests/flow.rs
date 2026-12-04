@@ -321,7 +321,7 @@ fn a_crash_at_every_step_of_a_rotation_leaves_a_root_the_state_is_never_ahead_of
 fn the_sixty_fourth_epoch_is_the_last_and_the_next_rotation_says_why() {
     let m = made();
     let mut last = None;
-    // A vault starts with one epoch; the CLI retires none, so a list of 64 is the end.
+    // A vault starts with one epoch; nothing retires one yet (E8), so a list of 64 is the end.
     for round in 1_u64..=63 {
         let o = open(&m.backend, &m.vault_id, &m.sheet, &Trust::Strict)
             .unwrap_or_else(|e| panic!("round {round}: {e}"));
@@ -337,7 +337,7 @@ fn the_sixty_fourth_epoch_is_the_last_and_the_next_rotation_says_why() {
         .err()
         .expect("refused");
     assert!(error.to_string().contains("cannot rotate again"), "{error}");
-    assert!(error.to_string().contains("daemon"), "{error}");
+    assert!(error.to_string().contains("E8"), "{error}");
     assert_eq!(error.exit_code(), 1);
     assert_eq!(
         m.backend.fs().names(),
