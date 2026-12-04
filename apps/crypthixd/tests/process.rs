@@ -266,3 +266,19 @@ fn two_puts_of_one_path_at_once_both_succeed_in_separate_commits() {
     assert!(String::from_utf8_lossy(&bytes).starts_with("version "));
     assert!(first.call(&Request::Verify, &[]).expect("answers").ok);
 }
+
+#[test]
+fn the_front_checks_the_peer_again_before_it_reads_each_request_and_admits_at_accept() {
+    let front = include_str!("../src/front.rs");
+    let serve = front.split("fn serve").nth(1).expect("serve");
+    let admit = serve.find("Peer::admit").expect("admits");
+    let recheck = serve.find("peer.recheck").expect("rechecks");
+    let parse = serve.find("parse_request").expect("parses");
+    assert!(
+        admit < recheck && recheck < parse,
+        "admit, then recheck, then parse"
+    );
+    assert!(
+        serve.contains("recv_frame(stream") && serve.find("recv_frame").expect("reads") < recheck
+    );
+}

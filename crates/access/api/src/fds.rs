@@ -200,6 +200,21 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_control_message_is_refused_whatever_the_caller_allows() {
+        // Forty descriptors do not fit the receiver's room; a caller that allows 100 still gets a
+        // refusal, since the truncation itself is the refusal.
+        let (a, b) = UnixStream::pair().expect("pair");
+        let files: Vec<_> = (0..40).map(|_| open_null()).collect();
+        let raw: Vec<_> = files.iter().map(AsFd::as_fd).collect();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(40))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&raw)));
+        let wire = [0, 0, 0, 1, b'x'];
+        sendmsg(&a, &[IoSlice::new(&wire)], &mut control, SendFlags::empty()).expect("sends");
+        assert!(matches!(recv_frame(&b, 64, 100), Err(FrameError::TooLong)));
+    }
+
+    #[test]
     fn a_closed_stream_is_closed() {
         let (a, b) = UnixStream::pair().expect("pair");
         drop(a);

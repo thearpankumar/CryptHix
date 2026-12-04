@@ -213,3 +213,34 @@ fn more_connections_than_the_limit_are_refused_and_the_rest_still_served() {
     let mut client = connect(&daemon);
     assert!(client.call(&Request::Status, &[]).expect("answers").ok);
 }
+
+#[test]
+fn a_pipe_is_not_a_source_and_a_file_is_not_a_credential_pipe() {
+    let env = make_store("fdkinds", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    // A regular file that holds the true passphrase is still not a credential pipe.
+    let file = env.root.parent().expect("base").join("pass.txt");
+    std::fs::write(&file, common::PASSPHRASE).expect("writes");
+    let handle = std::fs::File::open(&file).expect("open");
+    let unlock = client
+        .call(&Request::Unlock { recovery: false }, &[handle.as_fd()])
+        .expect("answers");
+    assert!(!unlock.ok && unlock.code == "usage", "{unlock:?}");
+    assert!(common::unlock(&mut client, common::PASSPHRASE).ok);
+    // A pipe that holds data is not a source file.
+    let (read_end, write_end) = rustix::pipe::pipe().expect("pipe");
+    let mut writer = std::fs::File::from(write_end);
+    writer.write_all(b"streamed").expect("writes");
+    drop(writer);
+    let put = client
+        .call(
+            &Request::Put {
+                path: "p".into(),
+                secret: false,
+            },
+            &[read_end.as_fd()],
+        )
+        .expect("answers");
+    assert!(!put.ok && put.code == "usage", "{put:?}");
+}
