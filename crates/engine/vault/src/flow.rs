@@ -19,7 +19,7 @@ use crypthix_types::backend::Backend;
 use crypthix_types::registry::Features;
 
 use crate::epoch::CheckedEpoch;
-use crate::error::CliError;
+use crate::error::VaultError;
 use crate::session::{Opened, epoch_keyring, state_after, verify_with};
 
 /// What a landed commit left.
@@ -38,17 +38,17 @@ fn finish(
     fs: &dyn Fs,
     outcome: CommitOutcome,
     epoch: CheckedEpoch,
-) -> Result<Landed, CliError> {
+) -> Result<Landed, VaultError> {
     let sealed = match outcome {
         CommitOutcome::Committed(sealed) => sealed,
         CommitOutcome::LostRace => {
-            return Err(CliError::Failed(
+            return Err(VaultError::Failed(
                 "another writer committed a root first; nothing was changed, run the command again"
                     .to_owned(),
             ));
         }
         other => {
-            return Err(CliError::Failed(format!(
+            return Err(VaultError::Failed(format!(
                 "commit outcome not handled: {other:?}"
             )));
         }
@@ -56,7 +56,7 @@ fn finish(
     let ctx = &opened.ctx;
     let seq = opened.root.root_seq().get() + 1;
     let seq = crypthix_types::id::RootSeq::try_new(seq)
-        .map_err(|error| CliError::failed("root sequence", &error))?;
+        .map_err(|error| VaultError::failed("root sequence", &error))?;
     // The root that landed is read through every check as a reader would, against the root
     // this write was built on, before the device state moves to it.
     let root = verify_with(
@@ -75,7 +75,7 @@ fn finish(
         opened.opened_slot.as_ref(),
     );
     write_state(fs, &ctx.state_key, &state).map_err(|error| {
-        CliError::Failed(format!(
+        VaultError::Failed(format!(
             "the root landed but the device state could not be updated ({error:?}); the next \
              command catches the state up"
         ))
@@ -95,7 +95,7 @@ pub fn commit<'c>(
     fs: &dyn Fs,
     changes: impl IntoIterator<Item = Change<'c>>,
     now: u64,
-) -> Result<Landed, CliError> {
+) -> Result<Landed, VaultError> {
     let ctx = &opened.ctx;
     let active = ctx.epoch.active();
     let params = CommitParams {
@@ -115,7 +115,7 @@ pub fn commit<'c>(
     };
     let outcome = Writer::new(backend, &ctx.ring, &ctx.gear, WriterLimits::DEFAULT)
         .commit(Base::After(&opened.root), changes, &params)
-        .map_err(|error| CliError::failed("commit", &error))?;
+        .map_err(|error| VaultError::failed("commit", &error))?;
     let epoch = CheckedEpoch::from_unlocked(&ctx.unlocked, ctx.epoch.epoch())?;
     finish(opened, lock, fs, outcome, epoch)
 }
@@ -132,13 +132,13 @@ pub fn rotate(
     backend: &dyn Backend,
     fs: &dyn Fs,
     now: u64,
-) -> Result<(Landed, RotateStats), CliError> {
+) -> Result<(Landed, RotateStats), VaultError> {
     let ctx = &opened.ctx;
     // The CLI retires no epoch (it cannot walk the retained roots, which only the daemon does),
     // so every epoch of the list stays live and a list of MAX_EPOCHS refuses one more. Say so
     // before a key file is made for nothing.
     if opened.root.epochs().len() >= MAX_EPOCHS {
-        return Err(CliError::Failed(format!(
+        return Err(VaultError::Failed(format!(
             "the vault lists {MAX_EPOCHS} epochs and the command line retires none, so it cannot \
              rotate again; retiring an epoch needs the daemon's walk of the retained roots"
         )));
@@ -150,14 +150,14 @@ pub fn rotate(
         opened.root.keyring_gen(),
         now,
     )
-    .map_err(|error| CliError::failed("new epoch", &error))?;
+    .map_err(|error| VaultError::failed("new epoch", &error))?;
     let next = CheckedEpoch::from_new(made.epoch, made.file_hash, made.kek);
     let mut ring = epoch_keyring(&ctx.unlocked, &opened.root)?;
     ring.insert(
         EpochKeys::derive(next.kek(), ctx.vault_id, next.epoch())
-            .map_err(|error| CliError::failed("epoch keys", &error))?,
+            .map_err(|error| VaultError::failed("epoch keys", &error))?,
     )
-    .map_err(|error| CliError::failed("epoch keyring", &error))?;
+    .map_err(|error| VaultError::failed("epoch keyring", &error))?;
     let active = next.active();
     let commit = CommitParams {
         inputs: RootInputs {
@@ -190,6 +190,6 @@ pub fn rotate(
     };
     let (outcome, stats) = Writer::new(backend, &ring, &ctx.gear, WriterLimits::DEFAULT)
         .rotate_with_stats(&opened.root, &params)
-        .map_err(|error| CliError::failed("rotation", &error))?;
+        .map_err(|error| VaultError::failed("rotation", &error))?;
     Ok((finish(opened, lock, fs, outcome, next)?, stats))
 }

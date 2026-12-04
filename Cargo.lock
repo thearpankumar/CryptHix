@@ -407,6 +407,7 @@ dependencies = [
  "crypthix-store",
  "crypthix-testkit",
  "crypthix-types",
+ "crypthix-vault",
  "rustix",
 ]
 
@@ -540,6 +541,17 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "crypthix-vault"
+version = "0.0.0"
+dependencies = [
+ "crypthix-core",
+ "crypthix-crypto",
+ "crypthix-keys",
+ "crypthix-store",
+ "crypthix-types",
 ]
 
 [[package]]

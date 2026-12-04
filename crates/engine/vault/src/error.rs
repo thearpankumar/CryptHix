@@ -3,9 +3,9 @@
 
 use std::fmt;
 
-/// How a command failed.
+/// How an operation failed.
 #[derive(Debug)]
-pub enum CliError {
+pub enum VaultError {
     /// The command line was wrong (exit 2).
     Usage(String),
     /// The command could not do its work (exit 1).
@@ -14,37 +14,37 @@ pub enum CliError {
     Damage(String),
 }
 
-impl CliError {
+impl VaultError {
     /// The process exit code.
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
-            CliError::Failed(_) => 1,
-            CliError::Usage(_) => 2,
-            CliError::Damage(_) => 3,
+            VaultError::Failed(_) => 1,
+            VaultError::Usage(_) => 2,
+            VaultError::Damage(_) => 3,
         }
     }
 
     /// A failure from an error whose `Debug` names the check that failed (the error enums of the
     /// engine hold no secret by construction).
     pub fn failed(context: &str, error: &dyn fmt::Debug) -> Self {
-        CliError::Failed(format!("{context}: {error:?}"))
+        VaultError::Failed(format!("{context}: {error:?}"))
     }
 
     /// Damage found by a check, with the exact error.
     pub fn damage(context: &str, error: &dyn fmt::Debug) -> Self {
-        CliError::Damage(format!("{context}: {error:?}"))
+        VaultError::Damage(format!("{context}: {error:?}"))
     }
 }
 
-impl fmt::Display for CliError {
+impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CliError::Usage(text) | CliError::Failed(text) | CliError::Damage(text) => {
+            VaultError::Usage(text) | VaultError::Failed(text) | VaultError::Damage(text) => {
                 f.write_str(text)
             }
         }
     }
 }
 
-impl std::error::Error for CliError {}
+impl std::error::Error for VaultError {}

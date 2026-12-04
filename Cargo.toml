@@ -21,6 +21,7 @@ crypthix-testkit = { path = "crates/foundation/testkit" }
 crypthix-core = { path = "crates/engine/core" }
 crypthix-keys = { path = "crates/engine/keys" }
 crypthix-store = { path = "crates/engine/store" }
+crypthix-vault = { path = "crates/engine/vault" }
 
 # External crates.
 cargo_metadata = "0.23"

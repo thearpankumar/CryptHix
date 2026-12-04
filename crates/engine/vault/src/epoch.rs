@@ -10,7 +10,7 @@ use crypthix_crypto::key::KdfKey;
 use crypthix_keys::Unlocked;
 use crypthix_types::id::Epoch;
 
-use crate::error::CliError;
+use crate::error::VaultError;
 
 /// An epoch whose key file was opened and whose KEK is held.
 #[derive(Debug)]
@@ -27,15 +27,14 @@ impl CheckedEpoch {
     /// # Errors
     ///
     /// `MissingKey` if `unlocked` holds no file or no KEK of that epoch.
-    pub fn from_unlocked(unlocked: &Unlocked, epoch: Epoch) -> Result<Self, CliError> {
-        let file_hash = *unlocked
-            .epoch_file_hashes
-            .get(&epoch)
-            .ok_or_else(|| CliError::Failed("MissingKey: no key file for the epoch".to_owned()))?;
+    pub fn from_unlocked(unlocked: &Unlocked, epoch: Epoch) -> Result<Self, VaultError> {
+        let file_hash = *unlocked.epoch_file_hashes.get(&epoch).ok_or_else(|| {
+            VaultError::Failed("MissingKey: no key file for the epoch".to_owned())
+        })?;
         let kek = unlocked
             .keys
             .epoch_kek(epoch)
-            .map_err(|error| CliError::failed("epoch key", &error))?;
+            .map_err(|error| VaultError::failed("epoch key", &error))?;
         Ok(Self {
             epoch,
             file_hash,

@@ -10,11 +10,14 @@ pub mod args;
 #[cfg(target_os = "linux")]
 pub mod commands;
 #[cfg(target_os = "linux")]
-pub mod epoch;
+pub use crypthix_vault::epoch;
 #[cfg(target_os = "linux")]
-pub mod error;
+pub mod error {
+    //! The errors a command ends with.
+    pub use crypthix_vault::error::VaultError as CliError;
+}
 #[cfg(target_os = "linux")]
-pub mod flow;
+pub use crypthix_vault::flow;
 #[cfg(target_os = "linux")]
 pub mod hardening;
 #[cfg(target_os = "linux")]
@@ -24,4 +27,4 @@ pub mod raw_out;
 #[cfg(target_os = "linux")]
 pub mod secret_input;
 #[cfg(target_os = "linux")]
-pub mod session;
+pub use crypthix_vault::session;
