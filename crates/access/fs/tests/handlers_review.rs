@@ -12,7 +12,8 @@
 
 mod common;
 
-use common::{ROOT, Rig, owner, rig};
+use common::{BLOCK, ROOT, Rig, config, owner, rig, rig_with};
+use crypthix_fs::attr::SetAttr;
 use crypthix_fs::decision::{Caller, Operation, Verdict};
 use crypthix_fs::errno::Errno;
 use crypthix_fs::handlers::{Existing, OpenFlags};
@@ -290,4 +291,94 @@ fn a_file_the_vault_changed_behind_the_mount_is_shown_and_read_as_it_is_now() {
         rig.fs.getattr(&owner(), ino).map(|_| ()),
         Err(Errno::ENOENT)
     );
+}
+
+#[test]
+fn setattr_is_an_attribute_read_first_and_a_change_is_a_write() {
+    let rig = rig();
+    rig.backend.put_file("v/f", b"abc", false);
+    rig.backend.put_dir("v/d");
+    let (f, d) = (rig.ino("v/f"), rig.ino("v/d"));
+    let who = owner();
+    let chmod = SetAttr {
+        mode: Some(0o600),
+        ..SetAttr::default()
+    };
+    // A caller refused the attributes gets them from no setattr, changing or not: the entry is
+    // not there for it, as with getattr.
+    rig.policy.rule("v/f", &[Operation::GetAttr], Verdict::Deny);
+    rig.policy.rule("v/d", &[Operation::GetAttr], Verdict::Deny);
+    for ino in [f, d] {
+        assert_eq!(
+            rig.fs.setattr(&who, ino, &SetAttr::default()),
+            Err(Errno::ENOENT)
+        );
+        assert_eq!(rig.fs.setattr(&who, ino, &chmod), Err(Errno::ENOENT));
+    }
+    assert_eq!(rig.backend.commit_count(), 0);
+    // Allowed to read them and not to write: no change is a read, a change is refused.
+    let rig2 = self::rig();
+    rig2.backend.put_file("f", b"abc", false);
+    let f = rig2.ino("f");
+    rig2.policy.rule("f", &[Operation::Write], Verdict::Deny);
+    assert!(rig2.fs.setattr(&who, f, &SetAttr::default()).is_ok());
+    assert_eq!(rig2.fs.setattr(&who, f, &chmod), Err(Errno::EACCES));
+    rig2.policy.clear_log();
+    let _ = rig2.fs.setattr(&who, f, &SetAttr::default());
+    assert_eq!(rig2.policy.asked(), [("f".to_owned(), Operation::GetAttr)]);
+}
+
+#[test]
+fn an_orphan_whose_content_could_not_be_kept_fails_and_never_shows_its_replacement() {
+    let mut small = config();
+    small.staging_bytes = 2 * BLOCK as u64;
+    let rig = rig_with(small);
+    let who = owner();
+    rig.backend.put_file("f", &vec![b'o'; 4 * BLOCK], false);
+    rig.backend
+        .put_file("g", b"the file that replaced it", false);
+    let old = rig.ino("f");
+    let fh = rig.open("f", true);
+    // Too large to load into the staging budget when the rename replaces it.
+    rig.fs
+        .rename(&who, ROOT, b"g", ROOT, b"f", 0)
+        .expect("rename");
+    assert_eq!(
+        rig.fs.read(&who, fh, 0, 64).map(|b| b.as_slice().to_vec()),
+        Err(Errno::EIO)
+    );
+    assert_eq!(rig.fs.write(&who, fh, 0, b"x"), Err(Errno::EIO));
+    let truncate = SetAttr {
+        size: Some(1),
+        ..SetAttr::default()
+    };
+    assert_eq!(
+        rig.fs.setattr(&who, old, &truncate).map(|_| ()),
+        Err(Errno::EIO)
+    );
+    rig.fs.release(fh).unwrap();
+    assert_eq!(
+        rig.backend.file("f").unwrap(),
+        b"the file that replaced it",
+        "the new file is untouched"
+    );
+}
+
+#[test]
+fn an_orphan_keeps_its_content_across_a_flush() {
+    let rig = rig();
+    let who = owner();
+    rig.backend.put_file("f", b"what it was", false);
+    rig.backend.put_file("g", b"the replacement", false);
+    let fh = rig.open("f", true);
+    rig.fs
+        .rename(&who, ROOT, b"g", ROOT, b"f", 0)
+        .expect("rename");
+    rig.fs.flush(&who, fh).expect("flush");
+    assert_eq!(
+        rig.fs.read(&who, fh, 0, 64).unwrap().as_slice(),
+        b"what it was"
+    );
+    rig.fs.release(fh).unwrap();
+    assert_eq!(rig.backend.file("f").unwrap(), b"the replacement");
 }

@@ -25,6 +25,10 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         // The base's length is the vault's now, not what was known when the file was looked up.
         self.refresh(state, ino)?;
         let inode = state.inodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
+        if inode.orphan && inode.staged.is_none() {
+            // An orphan's content is its staging alone: its path now leads elsewhere or nowhere.
+            return Err(Errno::EIO);
+        }
         if inode.staged.is_none() {
             inode.staged = Some(Staged {
                 staging: Staging::over(self.config.block, inode.stat.size),
@@ -96,7 +100,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             return Ok(());
         }
         if inode.orphan {
-            Self::clear_staging(state, ino);
+            // Never committed, and kept while it is open: it is all the descriptor still has.
             return Ok(());
         }
         self.materialize(state, ino)?;
@@ -318,6 +322,11 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         self.gate(caller)?;
         let mut state = self.lock();
         let inode = state.inodes.get(&ino).ok_or(Errno::ENOENT)?;
+        // Every setattr answers with the attributes: what getattr refuses, it refuses alike
+        // (M-23).
+        if !self.allowed(caller, &inode.path, Operation::GetAttr) {
+            return Err(Errno::ENOENT);
+        }
         let changes = set.mode.is_some() || set.size.is_some() || set.mtime_ns.is_some();
         if changes && !self.allowed(caller, &inode.path, Operation::Write) {
             return Err(Errno::EACCES);

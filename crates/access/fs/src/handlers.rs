@@ -513,6 +513,10 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             return Err(Errno::EACCES);
         }
         let empty = || SecretBuf::try_copy_from(&[]).map_err(|_| Errno::ENOMEM);
+        if inode.orphan && inode.staged.is_none() {
+            // Its content could not be kept, and its path now leads elsewhere or nowhere.
+            return Err(Errno::EIO);
+        }
         if let Some(staged) = &inode.staged {
             let len = staged.staging.len();
             if offset >= len {
