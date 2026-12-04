@@ -18,8 +18,9 @@ pub struct ProcStat {
     pub tty_nr: i64,
     /// Where `exec` placed the image: `startcode`, `endcode`, `startstack`, `arg_start`,
     /// `arg_end`, `env_start` and `env_end` (fields 26 to 28 and 48 to 51). An `exec` sets them
-    /// anew, also of the same file, so a change between two reads is a new program image. The
-    /// kernel shows zeros to a reader that may not trace the process.
+    /// anew, also of the same file, so a change between two reads is a new program image. To a
+    /// reader that may not trace the process the kernel shows 1 for the code addresses and 0 for
+    /// the others.
     pub exec_layout: [u64; 7],
 }
 

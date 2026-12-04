@@ -293,9 +293,11 @@ fn next_hop(collected: usize, ppid: u32) -> Hop {
 
 /// File system types (`statfs` magic numbers) whose files the kernel keeps itself, so their
 /// owner, mode and bytes are what runs: ext2 to ext4, XFS, Btrfs, tmpfs, ramfs, F2FS, squashfs,
-/// EROFS, overlayfs, ZFS and bcachefs. Any other type (FUSE, NFS, CIFS and SMB, 9P, Ceph, AFS and
-/// any not known) is served by a process or a host that can show the daemon something else.
-const TRUSTED_FILE_SYSTEMS: [u64; 11] = [
+/// EROFS, ZFS and bcachefs. Any other type (FUSE, NFS, CIFS and SMB, 9P, Ceph, AFS and any not
+/// known) is served by a process or a host that can show the daemon something else. Overlayfs is
+/// not trusted either: `fstatfs` names the overlay, not the layer the bytes come from, and that
+/// layer can be any of these, also in an overlay a user namespace mounted.
+const TRUSTED_FILE_SYSTEMS: [u64; 10] = [
     0xEF53,
     0x5846_5342,
     0x9123_683E,
@@ -304,7 +306,6 @@ const TRUSTED_FILE_SYSTEMS: [u64; 11] = [
     0xF2F5_2010,
     0x7371_7368,
     0xE0F5_E1E2,
-    0x794C_7630,
     0x2FC1_2FC1,
     0xCA45_1A4E,
 ];
@@ -718,7 +719,30 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        settle(child.id());
         Reaped(child)
+    }
+
+    /// Waits until the process `pid` has finished its `exec`: the kernel names the new
+    /// executable before it sets the command line and the image layout, which the final check
+    /// compares, so a process seen in that window would be refused as changed.
+    fn settle(pid: u32) {
+        let read = || {
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+            let layout = ProcStat::parse(&stat).ok()?.exec_layout;
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            (layout.iter().all(|field| *field != 0) && !cmdline.is_empty())
+                .then_some((layout, cmdline))
+        };
+        let mut last = None;
+        for _ in 0..2000 {
+            let now = read();
+            if now.is_some() && now == last {
+                return;
+            }
+            last = now;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn start(command: &mut Command) -> Reaped {
@@ -925,6 +949,7 @@ mod tests {
             .flat_map(children_of)
             .next()
             .expect("a grandchild");
+        settle(sleep_pid);
         let mut resolver = Resolver::new().expect("resolver");
         let identity = resolver.resolve(sleep_pid).expect("resolves");
         assert!(identity.launch.contains(LaunchFlag::LoaderEnvironment));
@@ -1146,10 +1171,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        let sleep_pid = sleep_pid.expect("a child");
+        settle(sleep_pid);
         let mut resolver = Resolver::new().expect("resolver");
-        let identity = resolver
-            .resolve(sleep_pid.expect("a child"))
-            .expect("resolves");
+        let identity = resolver.resolve(sleep_pid).expect("resolves");
         let harmless = [LaunchFlag::UnparsedArguments];
         assert!(
             !identity.launch.any_except(&harmless),
@@ -1170,8 +1195,10 @@ mod tests {
         for local in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994] {
             assert!(is_trusted_file_system(local), "{local:#x}");
         }
-        // FUSE, NFS, CIFS, SMB, SMB2, 9P, Ceph, AFS, kAFS, and an unknown type.
+        // FUSE, NFS, CIFS, SMB, SMB2, 9P, Ceph, AFS, kAFS, overlayfs (its lower layer can be
+        // any of these, and a user namespace can mount one), and an unknown type.
         for served in [
+            0x794C_7630,
             0x6573_5546,
             0x6969,
             0xFF53_4D42,
@@ -1282,6 +1309,14 @@ mod tests {
         let worker_start = task_start(tid).expect("the worker's start time");
         drop(stop_sender);
         worker.join().expect("worker ends");
+        // `join` returns when the thread has left user space, before the kernel has released
+        // the task, whose directory still names this process until then.
+        for _ in 0..2000 {
+            if std::fs::metadata(format!("/proc/{process}/task/{tid}")).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // The task's directory can outlive the thread for a moment, and then it says the task
         // exited; either way a thread that has ended is not a caller. The kernel may give its TID
         // to a new task at once, and that task is resolved as itself: never the ended thread.
@@ -1348,6 +1383,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let pid = pid.expect("the innermost shell started");
+        settle(pid);
         let mut resolver = Resolver::new().expect("resolver");
         let identity = resolver.resolve(pid).expect("resolves");
         assert_eq!(identity.ancestors.len(), MAX_ANCESTORS);
