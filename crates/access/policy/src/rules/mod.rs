@@ -27,4 +27,5 @@ pub use policy_file::load_policy_file;
 pub(crate) use program_ref::program_stem;
 pub use program_ref::{
     MAX_PROGRAM_PATH, ProgramKind, ProgramRef, SYSTEM_PREFIXES, UnknownKind, launch_is_untrusted,
+    launch_is_untrusted_for_secrets,
 };

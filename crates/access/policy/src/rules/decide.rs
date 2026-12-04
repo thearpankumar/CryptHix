@@ -4,7 +4,7 @@ use crate::identity::{LaunchFlag, Placement, ProcessIdentity};
 use crate::rules::policy::{Grant, Rule};
 use crate::rules::{
     Decision, NormalPath, Operation, PathClass, Policy, ProgramKind, Reason, Verdict,
-    launch_is_untrusted,
+    launch_is_untrusted, launch_is_untrusted_for_secrets,
 };
 
 impl Policy {
@@ -88,10 +88,14 @@ impl Policy {
             class,
             operation,
         };
-        let trusted = caller.placement == Placement::Host && !launch_is_untrusted(caller);
+        let host = caller.placement == Placement::Host;
+        let trusted = host && !launch_is_untrusted(caller);
+        // A secret or a steering write needs more: a lifecycle script or a variable of no known
+        // family withdraws it (M-17, M-25, M-6).
+        let trusted_for_secrets = host && !launch_is_untrusted_for_secrets(caller);
 
         if operation == Operation::Write && self.steers_on_write(path) {
-            let (verdict, reason) = self.decide_steering(caller, path, trusted);
+            let (verdict, reason) = self.decide_steering(caller, path, trusted_for_secrets);
             return decision(verdict, reason);
         }
 
@@ -127,11 +131,14 @@ impl Policy {
                     Ok(()) => Some((0, Verdict::Allow, Reason::RuleAllow)),
                     Err(reason) => Some((withheld.0, withheld.1, reason)),
                 }
-            } else if trusted
-                && rule
-                    .ask
-                    .iter()
-                    .any(|program| program.matches_trusted(caller))
+            } else if (if class == PathClass::Secret {
+                trusted_for_secrets
+            } else {
+                trusted
+            }) && rule
+                .ask
+                .iter()
+                .any(|program| program.matches_trusted(caller))
             {
                 Some((1, Verdict::Ask, Reason::RuleAsk))
             } else {
@@ -161,7 +168,8 @@ impl Policy {
 
     /// A write that can put a steering file in place: the most specific rule that names the
     /// caller decides, a deny before an approval at one rank; an approval whose program check
-    /// fails is a deny at its rank, and no such rule is a deny.
+    /// fails, or whose caller is not `trusted` as a secret needs, is a deny at its rank, and no
+    /// such rule is a deny.
     fn decide_steering(
         &self,
         caller: &ProcessIdentity,
@@ -466,6 +474,50 @@ mod tests {
         assert_eq!(read(&policy, &operands, ".ssh/id_rsa").0, Verdict::Allow);
     }
 
+    #[test]
+    fn a_flag_that_withdraws_secret_grants_refuses_steering_writes_and_secret_asks() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nask = [\"/usr/bin/ssh-keygen\"]\n\
+             steering_write = [\"/usr/bin/ssh-keygen\"]\n\
+             [[rule]]\npath = \".ssh/**\"\nask = [\"/usr/bin/ssh-keygen\"]\n\
+             steering_write = [\"/usr/bin/ssh-keygen\"]\n",
+        );
+        let clean = identity("/usr/bin/ssh-keygen", 1);
+        for steering in [".ssh/authorized_keys", ".ssh/config", ".bashrc"] {
+            assert_eq!(
+                decide(&policy, &clean, steering, Operation::Write),
+                (Verdict::Allow, Reason::SteeringApproved),
+                "{steering}"
+            );
+        }
+        assert_eq!(
+            read(&policy, &clean, ".ssh/id_rsa"),
+            (Verdict::Ask, Reason::RuleAsk)
+        );
+        // A steering write is a way to persist (M-6), so it needs the trust a secret needs, and
+        // a secret is not asked about for a caller it is withheld from.
+        for flag in [LaunchFlag::UnlistedVariable, LaunchFlag::LifecycleScript] {
+            let caller = flagged(identity("/usr/bin/ssh-keygen", 1), flag);
+            for steering in [".ssh/authorized_keys", ".ssh/config", ".bashrc"] {
+                assert_eq!(
+                    decide(&policy, &caller, steering, Operation::Write),
+                    (Verdict::Deny, Reason::SteeringFile),
+                    "{flag:?} {steering}"
+                );
+            }
+            assert_eq!(
+                read(&policy, &caller, ".ssh/id_rsa"),
+                (Verdict::Deny, Reason::DefaultSecret),
+                "{flag:?}"
+            );
+            assert_eq!(
+                read(&policy, &caller, "src/a.rs"),
+                (Verdict::Ask, Reason::RuleAsk),
+                "{flag:?}"
+            );
+        }
+    }
+
     /// A caller launched with the environment `entries`, read as the launch check reads it.
     fn launched(entries: &[&str]) -> ProcessIdentity {
         let mut text = Vec::new();
@@ -539,6 +591,12 @@ mod tests {
             &["TCLLIBPATH=/tmp"],
             &["LUA_PATH=/tmp/?.lua"],
             &["JAVA_TOOL_OPTIONS=-javaagent:/tmp/a.jar"],
+            &["GTK_MODULES=/tmp/x.so"],
+            &["QT_PLUGIN_PATH=/tmp"],
+            &["OPENSSL_CONF=/tmp/x.cnf"],
+            &["VIMINIT=x"],
+            &["GEM_PATH=/tmp"],
+            &["FPATH=/tmp"],
             &["HOME=/tmp/h"],
             &["XDG_CONFIG_HOME=/tmp/c"],
             &["XDG_RUNTIME_DIR=/tmp/r"],

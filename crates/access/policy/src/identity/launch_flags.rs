@@ -10,25 +10,29 @@
 //! the user's own, `EDITOR`, `VISUAL` and `PAGER` against a plain command name). A variable of
 //! a family known to steer a program, a checked one that fails its check, a name set twice and
 //! an environment that cannot be read make the launch untrusted for every rule; any other
-//! variable sets [`LaunchFlag::UnlistedVariable`], which withdraws secret grants only.
+//! variable sets [`LaunchFlag::UnlistedVariable`], which withdraws secret grants, secret asks
+//! and steering writes only.
 
 use crate::rules::{ProgramKind, program_stem};
 
 /// One reason to treat a program as untrusted for this launch (M-17, M-25). Every flag makes a
 /// caller untrusted for every rule except the few that `launch_is_untrusted` names as
 /// harmless (a lifecycle script, a variable of no known family, the operands of a program the
-/// check cannot read), so a flag added later is untrusted too.
+/// check cannot read; the first two still refuse a secret and a steering write), so a flag added
+/// later is untrusted too.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LaunchFlag {
-    /// A variable of the dynamic loader is set: any `LD_` name.
+    /// A variable of the dynamic loader is set (any `LD_` name), or one that names a module,
+    /// plugin, driver or provider a library loads (`GTK_MODULES`, `QT_PLUGIN_PATH`,
+    /// `GIO_EXTRA_MODULES`, `GST_PLUGIN_*`, `VK_*`, `OPENSSL_*` and the like).
     LoaderEnvironment,
     /// `GCONV_PATH` is set.
     GconvPath,
     /// A variable of a family that steers an interpreter is set and is not on the harmless
     /// list: `PYTHON*`, `NODE_*`, `PERL*`, `RUBY*`, `BASH_FUNC_*`, `BASH_ENV`, `ENV`, `PS4`,
-    /// `AWKPATH`, `TCL*`, `JAVA_TOOL_OPTIONS`, `LUA_*`, `ELECTRON_RUN_AS_NODE` and the like,
-    /// for any program.
+    /// `AWKPATH`, `TCL*`, `JAVA_TOOL_OPTIONS`, `LUA_*`, `ELECTRON_RUN_AS_NODE`, `VIMINIT`,
+    /// `GEM_*`, `FPATH` and the like, for any program.
     InterpreterHook,
     /// A git or ssh override: a `GIT_*` or `SSH_*` variable that is not on the harmless list,
     /// or on the command line of git, ssh, scp or sftp an option that is not on the tool's
@@ -44,7 +48,8 @@ pub enum LaunchFlag {
     InlineCode,
     /// A package manager's lifecycle script or a build script runs it (`npm_lifecycle_event`,
     /// `CARGO_MANIFEST_DIR` with `OUT_DIR`, `PIP_BUILD_TRACKER`, `UV_INTERNAL__PARENT_INTERPRETER`)
-    /// (M-25). Harmless for an ordinary grant: it withdraws a secret grant.
+    /// (M-25). Harmless for an ordinary grant: it withdraws a secret grant, a secret ask and a
+    /// steering write.
     LifecycleScript,
     /// Another process traces it.
     Traced,
@@ -68,7 +73,7 @@ pub enum LaunchFlag {
     /// A variable that is not on the harmless list and of no family known to steer a program
     /// is set (`XDG_DATA_DIRS`, `QT_*`, `TMPDIR`, `VIRTUAL_ENV`, a name exported by hand), or
     /// `EDITOR`, `VISUAL` or `PAGER` is more than a plain command name. Harmless for an
-    /// ordinary grant: it withdraws a secret grant.
+    /// ordinary grant: it withdraws a secret grant, a secret ask and a steering write.
     UnlistedVariable,
     /// Its executable is on a file system the kernel does not keep itself (FUSE, NFS, CIFS, 9P,
     /// Ceph, AFS or any type not known to be local), whose server can show the daemon an owner
@@ -697,10 +702,32 @@ const SSH_OPTIONS: [&[u8]; 37] = [
 /// Families of variables known to steer a program, by name or by a prefix that ends in `*`, and
 /// the flag they set, which makes the launch untrusted for every rule. A variable that is not
 /// harmless and of no family sets [`LaunchFlag::UnlistedVariable`], which withdraws secret
-/// grants only.
-const STEERING: [(&[u8], LaunchFlag); 28] = [
+/// grants, secret asks and steering writes only.
+const STEERING: [(&[u8], LaunchFlag); 45] = [
     (b"LD_*", LaunchFlag::LoaderEnvironment),
     (b"GCONV_PATH", LaunchFlag::GconvPath),
+    // Modules, plugins, drivers and providers a library loads from where the variable says.
+    (b"GTK_MODULES", LaunchFlag::LoaderEnvironment),
+    (b"GTK3_MODULES", LaunchFlag::LoaderEnvironment),
+    (b"GTK_PATH", LaunchFlag::LoaderEnvironment),
+    (b"GTK_IM_MODULE_FILE", LaunchFlag::LoaderEnvironment),
+    (b"GDK_PIXBUF_MODULE_FILE", LaunchFlag::LoaderEnvironment),
+    (b"GIO_EXTRA_MODULES", LaunchFlag::LoaderEnvironment),
+    (b"QT_PLUGIN_PATH", LaunchFlag::LoaderEnvironment),
+    (
+        b"QT_QPA_PLATFORM_PLUGIN_PATH",
+        LaunchFlag::LoaderEnvironment,
+    ),
+    (b"GST_PLUGIN_*", LaunchFlag::LoaderEnvironment),
+    (b"VK_*", LaunchFlag::LoaderEnvironment),
+    (b"LIBGL_DRIVERS_PATH", LaunchFlag::LoaderEnvironment),
+    (b"OPENSSL_*", LaunchFlag::LoaderEnvironment),
+    // Startup files and code paths of vim, gem and zsh.
+    (b"VIMINIT", LaunchFlag::InterpreterHook),
+    (b"EXINIT", LaunchFlag::InterpreterHook),
+    (b"MYVIMRC", LaunchFlag::InterpreterHook),
+    (b"GEM_*", LaunchFlag::InterpreterHook),
+    (b"FPATH", LaunchFlag::InterpreterHook),
     (b"GIT_*", LaunchFlag::ToolOverride),
     (b"SSH_*", LaunchFlag::ToolOverride),
     (b"ELECTRON_RUN_AS_NODE", LaunchFlag::InterpreterHook),
@@ -898,7 +925,7 @@ mod tests {
         // A name of no family is unlisted, not a family it looks like.
         assert_eq!(
             environ(&["XGIT_DIR=1"]),
-            environ(&["GTK_MODULES=x"]),
+            environ(&["QT_QPA_PLATFORM=x"]),
             "both unlisted"
         );
         assert!(environ(&["XGIT_DIR=1"]).contains(LaunchFlag::UnlistedVariable));
@@ -988,6 +1015,45 @@ mod tests {
                     assert!(flags.contains(flag), "{entry}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_variable_that_loads_a_module_or_a_startup_file_is_of_a_family() {
+        // Each makes some program load code or a configuration from where it says, so it is
+        // untrusted for every rule, not only for a secret.
+        for entry in [
+            "GTK_MODULES=/tmp/x.so",
+            "GTK3_MODULES=/tmp/x.so",
+            "GTK_PATH=/tmp",
+            "QT_PLUGIN_PATH=/tmp",
+            "QT_QPA_PLATFORM_PLUGIN_PATH=/tmp",
+            "GIO_EXTRA_MODULES=/tmp",
+            "GST_PLUGIN_PATH=/tmp",
+            "GST_PLUGIN_PATH_1_0=/tmp",
+            "GST_PLUGIN_SYSTEM_PATH=/tmp",
+            "VK_LAYER_PATH=/tmp",
+            "VK_ADD_LAYER_PATH=/tmp",
+            "VK_INSTANCE_LAYERS=x",
+            "VK_ICD_FILENAMES=/tmp/x.json",
+            "VK_DRIVER_FILES=/tmp/x.json",
+            "LIBGL_DRIVERS_PATH=/tmp",
+            "OPENSSL_CONF=/tmp/x.cnf",
+            "OPENSSL_MODULES=/tmp",
+            "OPENSSL_ENGINES=/tmp",
+            "VIMINIT=x",
+            "EXINIT=x",
+            "MYVIMRC=/tmp/v",
+            "GEM_PATH=/tmp",
+            "GEM_HOME=/tmp",
+            "FPATH=/tmp",
+        ] {
+            let flags = environ(&[entry]);
+            assert!(flags.any(), "{entry}");
+            assert!(
+                !flags.contains(LaunchFlag::UnlistedVariable),
+                "{entry} {flags:?}"
+            );
         }
     }
 

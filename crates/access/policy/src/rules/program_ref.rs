@@ -260,7 +260,8 @@ fn parents_protected(path: &[u8]) -> bool {
 }
 
 /// The launch flags that do not make a caller untrusted by themselves: a lifecycle script and a
-/// variable of no family known to steer a program only withdraw a secret grant (M-25, M-17),
+/// variable of no family known to steer a program only withdraw a secret grant, a secret ask
+/// and a steering write (M-25, M-17, M-6; see `launch_is_untrusted_for_secrets`),
 /// and the operands of a program the check has no parser for refuse a hash match and an
 /// interpreter grant only.
 const HARMLESS_FLAGS: [LaunchFlag; 3] = [
@@ -274,6 +275,14 @@ const HARMLESS_FLAGS: [LaunchFlag; 3] = [
 #[must_use]
 pub fn launch_is_untrusted(caller: &ProcessIdentity) -> bool {
     caller.launch.any_except(&HARMLESS_FLAGS)
+}
+
+/// Whether the launch of `caller` makes it untrusted for a secret-class path or a steering
+/// write (M-17, M-25, M-6): every flag but the operands of a program the check has no parser
+/// for, so a lifecycle script and a variable of no known family are refused too.
+#[must_use]
+pub fn launch_is_untrusted_for_secrets(caller: &ProcessIdentity) -> bool {
+    caller.launch.any_except(&[LaunchFlag::UnparsedArguments])
 }
 
 #[cfg(test)]
