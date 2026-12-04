@@ -128,8 +128,8 @@ const FUZZ_TARGETS: [FuzzTarget; 33] = [
         name: "index_entry",
         dictionary: None,
         // An entry with a path of 4,096 bytes (FS-71) and a symlink target of 4,097 bytes (FS-73)
-        // is a little over 8 KiB.
-        max_len: 9 * 1024,
+        // is a little over 8 KiB; the largest vector seed (tv-21-0138-entry) is 10,027 bytes.
+        max_len: 16 * 1024,
     },
     FuzzTarget {
         name: "index_read",
@@ -139,13 +139,15 @@ const FUZZ_TARGETS: [FuzzTarget; 33] = [
     FuzzTarget {
         name: "table_structure",
         dictionary: None,
-        max_len: DEFAULT_MAX_LEN,
+        // The largest vector seed (tv-10-0139-structure) is 34,178 bytes.
+        max_len: 64 * 1024,
     },
     FuzzTarget {
         name: "tree_node",
         dictionary: None,
-        // A node of 4,097 items (FS-11) is 4,097 bytes of CBOR, and two bytes more.
-        max_len: 8 * 1024,
+        // A node of 4,097 items (FS-11) is 4,097 bytes of CBOR, and two bytes more; the largest
+        // vector seed (tv-10-0245-node and its neighbours) is about 18,000 bytes.
+        max_len: 32 * 1024,
     },
     FuzzTarget {
         name: "tree_read",
@@ -162,8 +164,9 @@ const FUZZ_TARGETS: [FuzzTarget; 33] = [
         dictionary: None,
         // A root file is about 1.4 KiB with a sealed part of a few hundred bytes, and two bytes
         // more for the mode and the state. The 1 MiB cap of the body is out of reach of an input
-        // this short: `crypthix-core`'s unit tests cover it at its value and one above.
-        max_len: 4096,
+        // this short: `crypthix-core`'s unit tests cover it at its value and one above. The
+        // largest seed (root-plain-names-256, a root with 256 plain names) is 6,402 bytes.
+        max_len: 8 * 1024,
     },
     FuzzTarget {
         name: "vault_read",
