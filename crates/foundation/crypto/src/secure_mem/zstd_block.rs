@@ -160,7 +160,7 @@ mod tests {
 
     fn edge_sizes() -> Vec<usize> {
         let page = Region::page_size();
-        vec![
+        let mut sizes = vec![
             0,
             1,
             63,
@@ -172,8 +172,13 @@ mod tests {
             page,
             page + 1,
             3 * page + 7,
-            (1 << 20) + 1,
-        ]
+        ];
+        // Miri takes minutes to fill and wipe a megabyte, and the page edges above are the
+        // ones that matter to the header and the mapping; native runs keep the large block.
+        if !cfg!(miri) {
+            sizes.push((1 << 20) + 1);
+        }
+        sizes
     }
 
     #[test]
@@ -323,10 +328,13 @@ mod tests {
 
     #[test]
     fn many_threads_allocate_and_free_at_once() {
-        let workers: Vec<_> = (0..8u8)
+        // Miri runs the threads on one core and every byte costs about 100 us there: a few
+        // rounds still interleave allocations and frees across threads.
+        let (threads, rounds) = if cfg!(miri) { (4u8, 6usize) } else { (8, 100) };
+        let workers: Vec<_> = (0..threads)
             .map(|worker| {
                 thread::spawn(move || {
-                    for round in 0..100usize {
+                    for round in 0..rounds {
                         let size = 1 + (round * 977 + usize::from(worker) * 131) % 9000;
                         let block = allocate(size);
                         assert!(!block.is_null());
