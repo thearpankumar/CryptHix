@@ -77,6 +77,7 @@ pub enum Reason {
 
 /// A decision: the verdict, the reason and the class of the path, which the filesystem needs to
 /// store a new file.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Decision {
     /// What to do.

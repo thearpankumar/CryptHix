@@ -17,9 +17,7 @@ use std::fmt::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use crypthix_policy::identity::{
-    Ancestry, ExeHash, FileId, HardeningMode, LaunchFlags, Placement, ProcessIdentity, ProgramId,
-};
+use crypthix_policy::identity::{ExeHash, FileId, ProcessIdentity, ProgramId};
 use crypthix_policy::rules::{NormalPath, Operation, Policy};
 
 const RULES: usize = 1000;
@@ -27,27 +25,11 @@ const DECISIONS: usize = 200_000;
 const MEDIAN_LIMIT: Duration = Duration::from_micros(5);
 
 fn caller(path: &str, byte: u8) -> ProcessIdentity {
-    ProcessIdentity {
-        pid: 1,
-        start_ticks: 1,
-        program: ProgramId {
-            file: FileId {
-                dev: 1,
-                ino: u64::from(byte),
-            },
-            hash: ExeHash::from_hex(&format!("{byte:02x}").repeat(32)).unwrap(),
-        },
-        exe_path: path.as_bytes().to_vec(),
-        exe_protected: true,
-        uids: [1000; 4],
-        cgroup: None,
-        ancestors: Vec::new(),
-        ancestry: Ancestry::Complete,
-        launch: LaunchFlags::none(),
-        has_tty: true,
-        placement: Placement::Host,
-        mode: HardeningMode::Degraded,
-    }
+    let hash = ExeHash::from_hex(&format!("{byte:02x}").repeat(32)).unwrap();
+    let program = ProgramId::new(FileId::new(1, u64::from(byte)), hash);
+    let mut caller = ProcessIdentity::new(program, path.as_bytes().to_vec());
+    caller.exe_protected = true;
+    caller
 }
 
 fn main() -> ExitCode {

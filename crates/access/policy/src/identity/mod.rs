@@ -15,11 +15,16 @@ mod resolver;
 pub use cgroup::{MAX_CGROUP_LEN, parse_cgroup};
 pub use error::IdentityError;
 pub use hash_cache::{ExeStat, HashCache, MAX_CACHE_ENTRIES, RACY_NANOS};
-pub use launch_flags::{LaunchFlag, LaunchFlags, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN};
+pub use launch_flags::{
+    HOOK_VARIABLES, LaunchFlag, LaunchFlags, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, OVERRIDE_VARIABLES,
+};
 pub use namespaces::{NamespaceIds, Placement};
 pub use proc_stat::{MAX_STAT_LEN, ProcStat};
 pub use proc_status::{MAX_STATUS_LEN, ProcStatus};
 pub use process_identity::{Ancestor, Ancestry, HardeningMode, ProcessIdentity};
 pub use program_id::{ExeHash, FileId, ProgramId};
 #[cfg(target_os = "linux")]
-pub use resolver::{MAX_ANCESTORS, MAX_EXE_BYTES, Resolver, ResolverStats, hash_executable};
+pub use resolver::{
+    MAX_ANCESTORS, MAX_EXE_BYTES, MAX_HASH_BYTES_PER_RESOLVE, Resolver, ResolverStats,
+    hash_executable,
+};

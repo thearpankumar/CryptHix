@@ -1,14 +1,13 @@
 //! Loading a policy never panics, stays within its limits, and its errors carry nothing from the
 //! file.
 
-use crypthix_policy::identity::{
-    Ancestry, ExeHash, FileId, HardeningMode, LaunchFlags, Placement, ProcessIdentity, ProgramId,
-};
+use crypthix_policy::identity::{ExeHash, FileId, ProcessIdentity, ProgramId};
 use crypthix_policy::rules::{MAX_RULES, NormalPath, Operation, Policy};
 
 /// The only texts a policy error may start with; the rest is empty or a rule number.
-const MESSAGES: [&str; 10] = [
-    "policy too large or not UTF-8",
+const MESSAGES: [&str; 11] = [
+    "policy too large",
+    "policy is not UTF-8",
     "policy syntax error",
     "policy key unknown, missing or of the wrong type",
     "policy version not supported",
@@ -64,22 +63,8 @@ pub fn policy_toml(data: &[u8]) {
 
 fn caller() -> ProcessIdentity {
     let hash = ExeHash::from_hex(&"01".repeat(32)).expect("hex");
-    ProcessIdentity {
-        pid: 1,
-        start_ticks: 1,
-        program: ProgramId {
-            file: FileId { dev: 1, ino: 1 },
-            hash,
-        },
-        exe_path: b"/usr/bin/ssh".to_vec(),
-        exe_protected: true,
-        uids: [1000; 4],
-        cgroup: None,
-        ancestors: Vec::new(),
-        ancestry: Ancestry::Complete,
-        launch: LaunchFlags::none(),
-        has_tty: true,
-        placement: Placement::Host,
-        mode: HardeningMode::Degraded,
-    }
+    let program = ProgramId::new(FileId::new(1, 1), hash);
+    let mut caller = ProcessIdentity::new(program, b"/usr/bin/ssh".to_vec());
+    caller.exe_protected = true;
+    caller
 }

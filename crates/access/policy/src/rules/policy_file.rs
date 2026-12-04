@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use rustix::fs::{self, FileType, Mode, OFlags};
+use rustix::fs::{self, CWD, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
 use crate::rules::{MAX_POLICY_BYTES, Policy, PolicyError};
@@ -13,7 +13,10 @@ use crate::rules::{MAX_POLICY_BYTES, Policy, PolicyError};
 /// made: policy changes only through the API (M-7), so a file that anyone else could have
 /// written is not policy. The file must
 ///
-/// - be reached without following a link, in a directory that is itself not a link;
+/// - be reached without following a link anywhere on the path (`openat2` with
+///   `RESOLVE_NO_SYMLINKS`, so a link in any component is refused, not only in the last one),
+///   which asks the daemon for the canonical path of its own directory; a kernel without
+///   `openat2` (before Linux 5.6) refuses to load anything;
 /// - be a regular file with one name (no hard link made elsewhere);
 /// - be owned by `owner`, the daemon's user, and have no group or other permission bits (the
 ///   mode `0600` that FS-92 gives it); the directory likewise owned by `owner` with no group or
@@ -39,10 +42,12 @@ pub fn load_policy_file(path: &Path, owner: u32) -> Result<Policy, PolicyError> 
         Errno::LOOP | Errno::NOTDIR | Errno::ISDIR | Errno::XDEV => PolicyError::Untrusted,
         _ => PolicyError::Unreadable,
     };
-    let dir = fs::open(
+    let dir = fs::openat2(
+        CWD,
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
     )
     .map_err(refused)?;
     let dir_stat = fs::fstat(&dir).map_err(|_| PolicyError::Unreadable)?;
@@ -173,6 +178,26 @@ mod tests {
         );
         fs::remove_file(&via).expect("unlink");
         cleanup(&real);
+
+        // A link in an earlier component is refused too, not only one in the last.
+        let (outer, _) = setup("outer", 0o700, 0o600, TEXT);
+        let inner = outer.join("inner");
+        fs::create_dir(&inner).expect("inner");
+        fs::write(inner.join("policy.toml"), TEXT).expect("file");
+        fs::set_permissions(inner.join("policy.toml"), fs::Permissions::from_mode(0o600))
+            .expect("mode");
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).expect("mode");
+        let hop = std::env::temp_dir().join(format!("chx-policy-file-hop-{}", std::process::id()));
+        let _ = fs::remove_file(&hop);
+        symlink(&outer, &hop).expect("symlink");
+        assert!(load_policy_file(&inner.join("policy.toml"), me()).is_ok());
+        assert_eq!(
+            load_policy_file(&hop.join("inner").join("policy.toml"), me()).map(|_| ()),
+            Err(PolicyError::Untrusted),
+            "a link before the last directory"
+        );
+        fs::remove_file(&hop).expect("unlink");
+        cleanup(&outer);
     }
 
     #[test]
@@ -181,6 +206,21 @@ mod tests {
         assert_eq!(
             load_policy_file(&dir.join("absent.toml"), me()).map(|_| ()),
             Err(PolicyError::Unreadable)
+        );
+        // Exactly the limit loads (a comment line of that length), one more is too large.
+        let mut exact = b"version = 1\n".to_vec();
+        exact.resize(crate::rules::MAX_POLICY_BYTES - 1, b'#');
+        exact.push(b'\n');
+        fs::write(&file, &exact).expect("write");
+        assert_eq!(
+            load_policy_file(&file, me()).map(|policy| policy.rule_count()),
+            Ok(0)
+        );
+        exact.push(b'\n');
+        fs::write(&file, &exact).expect("write");
+        assert_eq!(
+            load_policy_file(&file, me()).map(|_| ()),
+            Err(PolicyError::TooLarge)
         );
         fs::write(&file, vec![b'#'; crate::rules::MAX_POLICY_BYTES + 1]).expect("write");
         assert_eq!(

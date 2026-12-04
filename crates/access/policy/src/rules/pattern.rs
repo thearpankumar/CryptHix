@@ -295,9 +295,23 @@ mod tests {
             Pattern::parse(&"a".repeat(256)).map(|_| ()),
             Err(PathError::TooLong)
         );
-        let long = vec!["a".repeat(100); 6].join("/");
-        assert!(long.len() > MAX_PATTERN_LEN);
-        assert_eq!(Pattern::parse(&long).map(|_| ()), Err(PathError::TooLong));
+        // Five components of 100 bytes and four slashes are 504 bytes; the rest of the 512 is a
+        // sixth.
+        let sized = |len: usize| {
+            let last = len - 504 - 1;
+            format!(
+                "{}/{}",
+                vec!["a".repeat(100); 5].join("/"),
+                "b".repeat(last)
+            )
+        };
+        assert_eq!(sized(MAX_PATTERN_LEN).len(), MAX_PATTERN_LEN);
+        assert!(Pattern::parse(&sized(MAX_PATTERN_LEN)).is_ok());
+        assert_eq!(sized(MAX_PATTERN_LEN + 1).len(), MAX_PATTERN_LEN + 1);
+        assert_eq!(
+            Pattern::parse(&sized(MAX_PATTERN_LEN + 1)).map(|_| ()),
+            Err(PathError::TooLong)
+        );
         let deep = vec!["a"; MAX_PATTERN_SEGMENTS].join("/");
         assert!(Pattern::parse(&deep).is_ok());
         let deeper = vec!["a"; MAX_PATTERN_SEGMENTS + 1].join("/");

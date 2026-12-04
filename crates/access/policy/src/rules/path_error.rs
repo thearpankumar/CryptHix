@@ -26,6 +26,8 @@ pub enum PathError {
     TooLong,
     /// The path has more components than the policy allows.
     TooDeep,
+    /// The storage layer refuses the path for a reason the checks above do not name (FS-71).
+    Storage,
     /// A pattern uses a feature this policy does not have: `[`, `]`, `{`, `}`, `\`, or `**`
     /// inside a component.
     Unsupported,
@@ -43,6 +45,7 @@ impl fmt::Display for PathError {
             PathError::Control => "control character in path",
             PathError::TooLong => "path too long",
             PathError::TooDeep => "path too deep",
+            PathError::Storage => "path refused by the storage layer",
             PathError::Unsupported => "unsupported pattern syntax",
         })
     }

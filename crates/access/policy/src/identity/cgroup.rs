@@ -71,4 +71,13 @@ mod tests {
             Err(IdentityError::Limit)
         );
     }
+
+    #[test]
+    fn the_bound_is_exact() {
+        let mut text = b"0::/".to_vec();
+        text.resize(MAX_CGROUP_LEN, b'a');
+        assert!(matches!(parse_cgroup(&text), Ok(Some(_))));
+        text.push(b'a');
+        assert_eq!(parse_cgroup(&text), Err(IdentityError::Limit));
+    }
 }

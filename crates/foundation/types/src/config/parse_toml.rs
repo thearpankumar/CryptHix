@@ -41,6 +41,9 @@ fn classify(message: &str) -> ConfigErrorKind {
         ConfigErrorKind::UnknownField
     } else if message.starts_with("missing field") {
         ConfigErrorKind::MissingField
+    } else if message.starts_with("too many") {
+        // A list longer than the limit its `deserialize_with` reader enforces.
+        ConfigErrorKind::Invalid
     } else if message.starts_with("invalid") || message.starts_with("unknown variant") {
         ConfigErrorKind::InvalidValue
     } else {
@@ -117,6 +120,39 @@ mod tests {
             kind("name = \"a\"\ncount = -1\n"),
             ConfigErrorKind::InvalidValue
         );
+    }
+
+    #[test]
+    fn a_list_over_its_limit_is_invalid() {
+        use serde::de::{Deserializer, Error, SeqAccess, Visitor};
+
+        struct Never;
+
+        impl<'de> Visitor<'de> for Never {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+                Err(A::Error::custom("too many"))
+            }
+        }
+
+        fn short<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+            deserializer.deserialize_seq(Never)
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[expect(dead_code, reason = "fields are only parsed")]
+        struct Listed {
+            #[serde(deserialize_with = "short")]
+            items: Vec<u8>,
+        }
+
+        let error = parse_toml::<Listed>("items = [1]\n").expect_err("too long");
+        assert_eq!(error.kind(), ConfigErrorKind::Invalid);
     }
 
     #[test]

@@ -388,6 +388,105 @@ mod tests {
     }
 
     #[test]
+    fn a_git_started_with_a_config_override_gets_no_secret() {
+        // The vision's own rule: `.ssh/**` for ssh and git (M-17, T-06, T-71).
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\", \"/usr/bin/git\"]\n",
+        );
+        let launched = |exe: &str, hash: u8, cmdline: &[u8]| {
+            let mut caller = identity(exe, hash);
+            caller.launch.add_cmdline(exe.as_bytes(), cmdline);
+            caller
+        };
+        for (exe, cmdline) in [
+            ("/usr/bin/git", &b"git\0-c\0core.sshCommand=x\0status\0"[..]),
+            (
+                "/usr/bin/git",
+                b"git\0--config-env=core.sshCommand=X\0pull\0",
+            ),
+            ("/usr/bin/ssh", b"ssh\0-o\0ProxyCommand=x\0host\0"),
+            ("/usr/bin/ssh", b"ssh\0-F\0/tmp/c\0host\0"),
+        ] {
+            let caller = launched(exe, 1, cmdline);
+            assert_eq!(
+                read(&policy, &caller, ".ssh/id_rsa"),
+                (Verdict::Deny, Reason::UntrustedLaunch),
+                "{exe} {cmdline:?}"
+            );
+        }
+        for (exe, cmdline) in [
+            ("/usr/bin/git", &b"git\0status\0"[..]),
+            ("/usr/bin/git", b"git\0commit\0-c\0abc\0"),
+            ("/usr/bin/ssh", b"ssh\0-p\x0022\0host\0"),
+        ] {
+            let caller = launched(exe, 1, cmdline);
+            assert_eq!(
+                read(&policy, &caller, ".ssh/id_rsa").0,
+                Verdict::Allow,
+                "{exe} {cmdline:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interpreter_started_with_inline_code_in_any_form_gets_no_secret() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**/.env*\"\nallow = [\"/usr/bin/python3\", \"/usr/bin/bash\"]\nproject = \"p\"\n",
+        );
+        for (exe, cmdline) in [
+            ("/usr/bin/python3", &b"python3\0-Bc\0open('.env')\0"[..]),
+            ("/usr/bin/bash", b"bash\0-lc\0cat .env\0"),
+            ("/usr/bin/python3", b"python3\0-\0"),
+            ("/usr/bin/python3", b"python3\0-m\0http.server\0"),
+        ] {
+            let mut caller = identity(exe, 1);
+            caller.launch.add_cmdline(exe.as_bytes(), cmdline);
+            assert_eq!(
+                read(&policy, &caller, "p/.env"),
+                (Verdict::Deny, Reason::InterpreterGrant),
+                "{cmdline:?}"
+            );
+        }
+        let script = {
+            let mut caller = identity("/usr/bin/python3", 1);
+            caller
+                .launch
+                .add_cmdline(b"/usr/bin/python3", b"python3\0app.py\0");
+            caller
+        };
+        assert_eq!(read(&policy, &script, "p/.env").0, Verdict::Allow);
+    }
+
+    #[test]
+    fn a_program_of_an_unknown_name_outside_the_system_tools_must_declare_its_kind() {
+        let undeclared =
+            "version = 1\n[[rule]]\npath = \"**/.env*\"\nallow = [\"/opt/tool/bin/tool\"]\n";
+        assert_eq!(
+            Policy::parse(undeclared.as_bytes()).map(|_| ()),
+            Err(crate::rules::PolicyError::Undeclared { rule: 0 })
+        );
+        let declared = format!(
+            "version = 1\n[[program]]\nref = \"/opt/tool/bin/tool\"\nkind = \"editor\"\n{}",
+            &undeclared["version = 1\n".len()..]
+        );
+        let policy = policy(&declared);
+        let caller = identity("/opt/tool/bin/tool", 1);
+        assert_eq!(read(&policy, &caller, "a/.env").1, Reason::EditorSecret);
+        // A name the table knows needs no entry.
+        let known = policy_of("/opt/slack/slack");
+        assert_eq!(
+            read(&known, &identity("/opt/slack/slack", 1), "a/.env").1,
+            Reason::EditorSecret
+        );
+    }
+
+    fn policy_of(program: &str) -> Policy {
+        policy(&format!(
+            "version = 1\n[[rule]]\npath = \"**/.env*\"\nallow = [\"{program}\"]\n"
+        ))
+    }
+
+    #[test]
     fn the_most_specific_rule_decides() {
         let policy = policy(
             "version = 1\n[[rule]]\npath = \"projects/**\"\nallow = [\"/usr/bin/runner\"]\n\

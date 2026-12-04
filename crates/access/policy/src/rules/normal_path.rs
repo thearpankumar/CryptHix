@@ -69,7 +69,7 @@ impl NormalPath {
         }
         // The storage layer's own rule (FS-71) is the last word, so a path decided on is a path
         // that can be stored.
-        validate_path(path).map_err(|_| PathError::TooLong)?;
+        validate_path(path).map_err(|_| PathError::Storage)?;
         Ok(Self {
             bytes: path.to_vec(),
             folded: path.to_ascii_lowercase(),
@@ -186,6 +186,14 @@ mod tests {
         assert_eq!(
             NormalPath::parse(too_many.as_bytes()),
             Err(PathError::TooDeep)
+        );
+        let part = "b".repeat(240);
+        let exact = vec![part.as_str(); 17].join("/");
+        assert_eq!(exact.len(), MAX_PATH_LEN);
+        assert!(NormalPath::parse(exact.as_bytes()).is_ok());
+        assert_eq!(
+            NormalPath::parse(format!("{exact}b").as_bytes()),
+            Err(PathError::TooLong)
         );
         let long_path = vec![std::str::from_utf8(&component(200)).expect("ascii"); 21].join("/");
         assert_eq!(

@@ -229,7 +229,8 @@ const FUZZ_TARGETS: [FuzzTarget; 37] = [
     FuzzTarget {
         name: "proc_text",
         dictionary: None,
-        max_len: 64 * 1024,
+        // Past the environment bound (256 KiB), so the over-limit branch is reachable.
+        max_len: 260 * 1024,
     },
 ];
 
@@ -525,6 +526,23 @@ mod tests {
             .collect();
         listed.sort();
         assert_eq!(listed, on_disk, "FUZZ_TARGETS must list every fuzz binary");
+    }
+
+    #[test]
+    fn the_long_checks_fuzz_every_target() {
+        let workflow = fs::read_to_string(repo_root().join(".github/workflows/long-checks.yml"))
+            .expect("the long-checks workflow exists");
+        let (_, matrix) = workflow
+            .split_once("        target:\n")
+            .expect("the fuzz job has a target matrix");
+        let mut scheduled: Vec<&str> = matrix
+            .lines()
+            .map_while(|line| line.strip_prefix("          - "))
+            .collect();
+        scheduled.sort_unstable();
+        let mut listed: Vec<&str> = FUZZ_TARGETS.iter().map(|target| target.name).collect();
+        listed.sort_unstable();
+        assert_eq!(scheduled, listed, "the fuzz matrix of long-checks.yml");
     }
 
     #[test]

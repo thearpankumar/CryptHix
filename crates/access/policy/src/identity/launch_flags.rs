@@ -4,18 +4,28 @@
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LaunchFlag {
-    /// `LD_PRELOAD`, `LD_AUDIT` or `LD_LIBRARY_PATH` is set.
+    /// A variable of the dynamic loader is set: `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH` or any
+    /// other `LD_` name (`LD_BIND_NOW` and the like are tuning, but a loader switch that is not
+    /// known today is one that may be tomorrow).
     LoaderEnvironment,
     /// `GCONV_PATH` is set.
     GconvPath,
-    /// An interpreter's hook variable is set: `NODE_OPTIONS`, `PYTHONSTARTUP`, `PYTHONPATH`,
-    /// `PYTHONHOME`, `PERL5OPT`, `RUBYOPT`, `BASH_ENV`, `ENV`.
+    /// An interpreter's hook variable is set: the names of [`HOOK_VARIABLES`] (`NODE_OPTIONS`,
+    /// `PYTHONSTARTUP`, `PERL5LIB`, `RUBYOPT`, `BASH_ENV`, `JAVA_TOOL_OPTIONS` and more) or a
+    /// `BASH_FUNC_` function.
     InterpreterHook,
-    /// A git or ssh command override is set: `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`,
-    /// `GIT_SSH_COMMAND`, `GIT_SSH`.
+    /// A git or ssh command override: a variable of [`OVERRIDE_VARIABLES`] or any `GIT_CONFIG_`
+    /// name, or on the command line `git -c`, `git --config-env`, `ssh -o ProxyCommand=...`
+    /// (also `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`) and `ssh -F` (M-17,
+    /// T-06, T-71). It is judged from the executable's name as the kernel gives it, never from
+    /// `argv[0]`.
     ToolOverride,
-    /// The command line has `-c`, `-e`, `--eval`, `-p` or `--print`: code or a config override
-    /// given inline (`python3 -c`, `node -e`, `git -c`).
+    /// The command line gives code inline or from a module path: a lone `-` (code on standard
+    /// input), `--eval`, `--print`, `--require`, `--import`, `--loader`, `--command` (also with
+    /// `=`), or a short-option cluster that holds `c`, `e`, `E`, `p`, `m` or `r` (`python3 -c`,
+    /// `python3 -Bc`, `bash -lc`, `node -pe`, `perl -E`, `python3 -m`, `ruby -r`). Every argument
+    /// is read, whatever its place: a cluster is not told from a script's own option, so
+    /// `python3 app.py -p 8080` is flagged too, which only withdraws a secret grant.
     InlineCode,
     /// A package manager's lifecycle script or a build script runs it (`npm_lifecycle_event`,
     /// `CARGO_MANIFEST_DIR` with `OUT_DIR`, `PIP_BUILD_TRACKER`, `UV_INTERNAL__PARENT_INTERPRETER`)
@@ -71,19 +81,29 @@ impl LaunchFlags {
         let (mut manifest, mut out_dir) = (false, false);
         for entry in environ.split(|byte| *byte == 0) {
             let name = entry.split(|byte| *byte == b'=').next().unwrap_or_default();
+            if name.starts_with(b"LD_") {
+                self.insert(LaunchFlag::LoaderEnvironment);
+                continue;
+            }
+            if name.starts_with(b"GIT_CONFIG_") {
+                self.insert(LaunchFlag::ToolOverride);
+                continue;
+            }
+            if name.starts_with(b"BASH_FUNC_") {
+                self.insert(LaunchFlag::InterpreterHook);
+                continue;
+            }
             match name {
-                b"LD_PRELOAD" | b"LD_AUDIT" | b"LD_LIBRARY_PATH" => {
-                    self.insert(LaunchFlag::LoaderEnvironment);
-                }
                 b"GCONV_PATH" => self.insert(LaunchFlag::GconvPath),
-                b"NODE_OPTIONS" | b"PYTHONSTARTUP" | b"PYTHONPATH" | b"PYTHONHOME"
-                | b"PERL5OPT" | b"RUBYOPT" | b"BASH_ENV" | b"ENV" => {
+                _ if HOOK_VARIABLES.iter().any(|hook| hook.as_bytes() == name) => {
                     self.insert(LaunchFlag::InterpreterHook);
                 }
-                b"GIT_CONFIG_PARAMETERS"
-                | b"GIT_CONFIG_COUNT"
-                | b"GIT_SSH_COMMAND"
-                | b"GIT_SSH" => self.insert(LaunchFlag::ToolOverride),
+                _ if OVERRIDE_VARIABLES
+                    .iter()
+                    .any(|over| over.as_bytes() == name) =>
+                {
+                    self.insert(LaunchFlag::ToolOverride);
+                }
                 b"npm_lifecycle_event"
                 | b"PIP_BUILD_TRACKER"
                 | b"UV_INTERNAL__PARENT_INTERPRETER" => self.insert(LaunchFlag::LifecycleScript),
@@ -97,15 +117,35 @@ impl LaunchFlags {
         }
     }
 
-    /// Adds what the NUL-separated `cmdline` text shows ([`LaunchFlag::InlineCode`]).
-    pub fn add_cmdline(&mut self, cmdline: &[u8]) {
+    /// Adds what the NUL-separated `cmdline` text of the program at `exe_path` shows
+    /// ([`LaunchFlag::InlineCode`], [`LaunchFlag::ToolOverride`]). It reads at most
+    /// [`MAX_CMDLINE_LEN`] bytes; a longer text sets [`LaunchFlag::EnvironmentUnreadable`], since
+    /// an argument past the bound could hide a flag.
+    ///
+    /// The command line is the process's own memory and it can rewrite it after it started
+    /// (R-34): it is evidence against a program, never for one.
+    pub fn add_cmdline(&mut self, exe_path: &[u8], cmdline: &[u8]) {
+        if cmdline.len() > MAX_CMDLINE_LEN {
+            self.insert(LaunchFlag::EnvironmentUnreadable);
+        }
         let shown = cmdline.get(..MAX_CMDLINE_LEN).unwrap_or(cmdline);
-        let inline = shown
-            .split(|byte| *byte == 0)
-            .skip(1)
-            .any(|arg| matches!(arg, b"-c" | b"-e" | b"-p" | b"--eval" | b"--print"));
-        if inline {
+        let args: Vec<&[u8]> = shown.split(|byte| *byte == 0).skip(1).collect();
+        if args.iter().any(|arg| is_inline(arg)) {
             self.insert(LaunchFlag::InlineCode);
+        }
+        let name = exe_path
+            .strip_suffix(b" (deleted)")
+            .unwrap_or(exe_path)
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .unwrap_or_default();
+        let overridden = match name {
+            b"git" => git_override(&args),
+            b"ssh" | b"scp" | b"sftp" => ssh_override(&args),
+            _ => false,
+        };
+        if overridden {
+            self.insert(LaunchFlag::ToolOverride);
         }
     }
 
@@ -138,6 +178,118 @@ impl LaunchFlags {
     }
 }
 
+/// Variables that run code or load files when an interpreter or a shell starts.
+pub const HOOK_VARIABLES: [&str; 28] = [
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONBREAKPOINT",
+    "PYTHONINSPECT",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "ZDOTDIR",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "LUA_INIT",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    "DOTNET_STARTUP_HOOKS",
+    "R_PROFILE_USER",
+];
+
+/// Variables that make `git` or `ssh` run a command or read a config the user did not choose
+/// (the `GIT_CONFIG_` names are matched by prefix).
+pub const OVERRIDE_VARIABLES: [&str; 8] = [
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_PROXY_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_TEMPLATE_DIR",
+];
+
+/// Whether one argument gives code inline or a module to run (see [`LaunchFlag::InlineCode`]).
+fn is_inline(arg: &[u8]) -> bool {
+    if arg == b"-" {
+        return true;
+    }
+    if let Some(long) = arg.strip_prefix(b"--") {
+        let name = long.split(|byte| *byte == b'=').next().unwrap_or_default();
+        return matches!(
+            name,
+            b"eval" | b"print" | b"require" | b"import" | b"loader" | b"command"
+        );
+    }
+    arg.strip_prefix(b"-")
+        .is_some_and(|cluster| cluster.iter().any(|byte| b"ceEpmr".contains(byte)))
+}
+
+/// `git` global options before the subcommand that set configuration: `-c name=value` and
+/// `--config-env`. Later arguments belong to the subcommand (`git commit -c <commit>`).
+fn git_override(args: &[&[u8]]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            b"-c" => return true,
+            _ if arg.starts_with(b"--config-env") => return true,
+            _ if arg.starts_with(b"--exec-path=") => return true,
+            b"-C" | b"--git-dir" | b"--work-tree" | b"--namespace" => {
+                args.next();
+            }
+            _ if arg.starts_with(b"-") => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `ssh -F file` and `-o` options that run a command.
+fn ssh_override(args: &[&[u8]]) -> bool {
+    let runs_command = |option: &[u8]| {
+        let lower = option.to_ascii_lowercase();
+        [
+            &b"proxycommand"[..],
+            b"localcommand",
+            b"permitlocalcommand",
+            b"knownhostscommand",
+        ]
+        .iter()
+        .any(|name| lower.starts_with(name))
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            b"-F" => return true,
+            b"-o" => {
+                if args.next().is_some_and(|option| runs_command(option)) {
+                    return true;
+                }
+            }
+            _ => {
+                if arg.starts_with(b"-F") || arg.strip_prefix(b"-o").is_some_and(runs_command) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The longest `environ` read, in bytes.
 pub const MAX_ENVIRON_LEN: usize = 256 * 1024;
 /// The longest `cmdline` read, in bytes.
@@ -160,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_clean_environment_has_no_flag() {
-        assert!(!environ(&["PATH=/usr/bin", "HOME=/home/a", "LD_LIBRARY_PATHX=1"]).any());
+        assert!(!environ(&["PATH=/usr/bin", "HOME=/home/a", "XLD_LIBRARY_PATH=1"]).any());
         assert!(!environ(&[]).any());
     }
 
@@ -208,28 +360,180 @@ mod tests {
         assert!(flags.contains(LaunchFlag::EnvironmentUnreadable));
     }
 
+    fn cmdline(exe: &[u8], args: &[u8]) -> LaunchFlags {
+        let mut flags = LaunchFlags::none();
+        flags.add_cmdline(exe, args);
+        flags
+    }
+
     #[test]
     fn inline_code_in_the_command_line() {
         for args in [
             &b"python3\0-c\0print(1)\0"[..],
             b"node\0-e\0x\0",
-            b"git\0-c\0core.sshCommand=x\0status\0",
             b"x\0--eval\0y\0",
             b"x\0-p\0y\0",
+            // Combined short options, attached values, long forms with `=`, standard input,
+            // modules and requires (M-17, M-25).
+            b"python3\0-Bc\0print(1)\0",
+            b"python3\0-Ic\0print(1)\0",
+            b"bash\0-lc\0cat .env\0",
+            b"sh\0-ec\0cat .env\0",
+            b"node\0-pe\x001\0",
+            b"perl\0-E\0say 1\0",
+            b"python3\0-cprint(1)\0",
+            b"node\0--eval=1\0",
+            b"node\0--print=1\0",
+            b"python3\0-\0",
+            b"python3\0-m\0http.server\0",
+            b"node\0-r\0./x.js\0app.js\0",
+            b"node\0--require\0./x.js\0",
+            b"node\0--import=./x.mjs\0",
+            b"ruby\0-rx\0",
+            // An option with a separate value does not hide a later one.
+            b"python3\0-W\0error\0-c\0x\0",
         ] {
-            let mut flags = LaunchFlags::none();
-            flags.add_cmdline(args);
+            let flags = cmdline(b"/usr/bin/python3", args);
             assert!(flags.contains(LaunchFlag::InlineCode), "{args:?}");
         }
         for args in [
             &b"python3\0script.py\0"[..],
-            b"gcc\0-cx\0",
+            b"gcc\0-x\0",
             b"x\0--c\0",
+            b"x\0--cache\0",
+            b"x\0-v\0-W\0",
             b"",
         ] {
-            let mut flags = LaunchFlags::none();
-            flags.add_cmdline(args);
+            let flags = cmdline(b"/usr/bin/python3", args);
             assert!(!flags.any(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn git_and_ssh_overrides_on_the_command_line() {
+        for (exe, args) in [
+            (
+                &b"/usr/bin/git"[..],
+                &b"git\0-c\0core.sshCommand=x\0status\0"[..],
+            ),
+            (b"/usr/bin/git", b"git\0-C\0/p\0-c\0a=b\0pull\0"),
+            (b"/usr/bin/git", b"git\0--config-env=a=B\0pull\0"),
+            (b"/usr/bin/git", b"git\0--config-env\0a=B\0pull\0"),
+            (b"/usr/bin/git", b"git\0--exec-path=/tmp/x\0pull\0"),
+            (b"/usr/bin/git (deleted)", b"git\0-c\0a=b\0"),
+            // Judged from the executable, not from argv[0].
+            (b"/usr/bin/git", b"innocent\0-c\0a=b\0status\0"),
+            (b"/usr/bin/ssh", b"ssh\0-F\0/tmp/c\0host\0"),
+            (b"/usr/bin/ssh", b"ssh\0-F/tmp/c\0host\0"),
+            (b"/usr/bin/ssh", b"ssh\0-o\0ProxyCommand=x\0host\0"),
+            (b"/usr/bin/ssh", b"ssh\0-oProxyCommand=x\0host\0"),
+            (b"/usr/bin/ssh", b"ssh\0-o\0proxycommand=x\0host\0"),
+            (b"/usr/bin/ssh", b"ssh\0-o\0LocalCommand=x\0host\0"),
+            (b"/usr/bin/ssh", b"ssh\0-o\0PermitLocalCommand=yes\0host\0"),
+            (b"/usr/bin/scp", b"scp\0-o\0KnownHostsCommand=x\0a\0b\0"),
+            (b"/usr/bin/sftp", b"sftp\0-o\0ProxyCommand=x\0h\0"),
+        ] {
+            let flags = cmdline(exe, args);
+            assert!(flags.contains(LaunchFlag::ToolOverride), "{exe:?} {args:?}");
+        }
+        for (exe, args) in [
+            (&b"/usr/bin/git"[..], &b"git\0status\0"[..]),
+            // `-c` after the subcommand is the subcommand's (`commit -c <commit>`).
+            (b"/usr/bin/git", b"git\0commit\0-c\0abc\0"),
+            (b"/usr/bin/git", b"git\0-C\0-c\0status\0"),
+            (b"/usr/bin/ssh", b"ssh\0-p\x0022\0host\0"),
+            (
+                b"/usr/bin/ssh",
+                b"ssh\0-o\0StrictHostKeyChecking=yes\0host\0",
+            ),
+            (b"/usr/bin/ssh", b"ssh\0-i\0key\0host\0"),
+            (b"/usr/bin/cat", b"cat\0-c\0"),
+        ] {
+            let flags = cmdline(exe, args);
+            assert!(
+                !flags.contains(LaunchFlag::ToolOverride),
+                "{exe:?} {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_line_is_read_to_its_bound_and_no_further() {
+        let args = |len: usize| {
+            let mut text = b"python3\0".to_vec();
+            text.resize(len, b'a');
+            text
+        };
+        let exact = cmdline(b"/usr/bin/python3", &args(MAX_CMDLINE_LEN));
+        assert!(!exact.any());
+        let over = cmdline(b"/usr/bin/python3", &args(MAX_CMDLINE_LEN + 1));
+        assert!(over.contains(LaunchFlag::EnvironmentUnreadable));
+        // A flag past the bound is not read, and the launch is untrusted instead.
+        let mut hidden = args(MAX_CMDLINE_LEN);
+        hidden.extend_from_slice(b"\0-c\0x\0");
+        let flags = cmdline(b"/usr/bin/python3", &hidden);
+        assert!(!flags.contains(LaunchFlag::InlineCode));
+        assert!(flags.contains(LaunchFlag::EnvironmentUnreadable));
+    }
+
+    #[test]
+    fn an_environment_at_its_bound_is_read() {
+        let mut text = vec![b'a'; MAX_ENVIRON_LEN - 1];
+        text.push(0);
+        assert_eq!(text.len(), MAX_ENVIRON_LEN);
+        let mut flags = LaunchFlags::none();
+        flags.add_environ(&text);
+        assert!(!flags.any());
+    }
+
+    #[test]
+    fn every_listed_hook_variable_and_prefix_sets_its_flag() {
+        for name in HOOK_VARIABLES {
+            let entry = format!("{name}=/tmp/x");
+            assert!(
+                environ(&[&entry]).contains(LaunchFlag::InterpreterHook),
+                "{name}"
+            );
+        }
+        for name in OVERRIDE_VARIABLES {
+            let entry = format!("{name}=/tmp/x");
+            assert!(
+                environ(&[&entry]).contains(LaunchFlag::ToolOverride),
+                "{name}"
+            );
+        }
+        for entry in ["BASH_FUNC_x%%=() { :; }", "BASH_FUNC_y()=() { :; }"] {
+            assert!(
+                environ(&[entry]).contains(LaunchFlag::InterpreterHook),
+                "{entry}"
+            );
+        }
+        for entry in [
+            "GIT_CONFIG_KEY_0=core.sshCommand",
+            "GIT_CONFIG_VALUE_0=x",
+            "GIT_CONFIG_GLOBAL=/tmp/c",
+            "GIT_CONFIG_SYSTEM=/tmp/c",
+            "GIT_CONFIG_NOSYSTEM=1",
+        ] {
+            assert!(
+                environ(&[entry]).contains(LaunchFlag::ToolOverride),
+                "{entry}"
+            );
+        }
+        for entry in ["LD_BIND_NOW=1", "LD_DEBUG=all", "LD_ASSUME_KERNEL=3"] {
+            assert!(
+                environ(&[entry]).contains(LaunchFlag::LoaderEnvironment),
+                "{entry}"
+            );
+        }
+        // Names that only look alike are not flagged.
+        for entry in [
+            "PYTHONUNBUFFERED=1",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "GIT_AUTHOR_NAME=a",
+            "ENVX=1",
+        ] {
+            assert!(!environ(&[entry]).any(), "{entry}");
         }
     }
 

@@ -8,8 +8,10 @@ use std::fmt;
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PolicyError {
-    /// The text is longer than the limit, or is not UTF-8.
+    /// The text is longer than the limit.
     TooLarge,
+    /// The text is not UTF-8.
+    Encoding,
     /// The text is not valid TOML.
     Syntax,
     /// A key is unknown, missing or of the wrong type.
@@ -48,7 +50,8 @@ pub enum PolicyError {
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PolicyError::TooLarge => f.write_str("policy too large or not UTF-8"),
+            PolicyError::TooLarge => f.write_str("policy too large"),
+            PolicyError::Encoding => f.write_str("policy is not UTF-8"),
             PolicyError::Syntax => f.write_str("policy syntax error"),
             PolicyError::Schema => f.write_str("policy key unknown, missing or of the wrong type"),
             PolicyError::Version => f.write_str("policy version not supported"),

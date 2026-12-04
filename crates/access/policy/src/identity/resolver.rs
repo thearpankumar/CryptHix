@@ -32,7 +32,13 @@ use crate::identity::{
 pub const MAX_ANCESTORS: usize = 16;
 
 /// The largest executable hashed, in bytes.
-pub const MAX_EXE_BYTES: u64 = 1 << 31;
+pub const MAX_EXE_BYTES: u64 = 1 << 30;
+
+/// The most executable bytes one [`Resolver::resolve`] hashes from the files themselves, over
+/// the caller and every ancestor, so a chain of large files that change between lookups cannot
+/// make one request read gigabytes (T-63 residual). A parent that does not fit makes the chain
+/// [`Ancestry::Unreadable`]; the caller that does not fit is [`IdentityError::Limit`].
+pub const MAX_HASH_BYTES_PER_RESOLVE: u64 = MAX_EXE_BYTES;
 
 /// Counts of what the resolver did, for tests and for `status`.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -49,11 +55,13 @@ pub struct Resolver {
     cache: HashCache,
     stats: ResolverStats,
     own: NamespaceIds,
+    /// What one resolution may hash, and what is left of it in the one that runs.
+    allowance: u64,
+    remaining: u64,
 }
 
 /// A process held by its pidfd, with its `/proc` directory opened after it.
 struct Target {
-    pid: u32,
     pidfd: OwnedFd,
     dir: OwnedFd,
 }
@@ -76,7 +84,7 @@ impl Target {
             Mode::empty(),
         )
         .map_err(no_such_process)?;
-        let target = Self { pid, pidfd, dir };
+        let target = Self { pidfd, dir };
         // The directory was opened after the pidfd: if the process has not exited, nothing else
         // can have been given its PID, so the directory is this process's.
         target.ensure_running()?;
@@ -100,21 +108,7 @@ impl Target {
     /// Reads `name` in the process's directory, at most `max` bytes. A longer file is a
     /// [`IdentityError::Limit`].
     fn read(&self, name: &str, max: usize) -> Result<Vec<u8>, IdentityError> {
-        let fd = fs::openat(
-            &self.dir,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| io_error(e.raw_os_error()))?;
-        let mut bytes = Vec::new();
-        File::from(fd)
-            .take(max as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > max {
-            return Err(IdentityError::Limit);
-        }
-        Ok(bytes)
+        read_at(&self.dir, name, max)
     }
 
     fn stat(&self) -> Result<ProcStat, IdentityError> {
@@ -153,6 +147,46 @@ impl Target {
     }
 }
 
+/// Reads `name` in the directory `dir`, at most `max` bytes.
+fn read_at(dir: &OwnedFd, name: &str, max: usize) -> Result<Vec<u8>, IdentityError> {
+    let fd = fs::openat(dir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| io_error(e.raw_os_error()))?;
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(IdentityError::Limit);
+    }
+    Ok(bytes)
+}
+
+/// The thread group of the task `id` (M-2, T-03): the FUSE request carries the TID of the
+/// calling thread, which is not a PID for any thread but the leader and cannot be given to
+/// `pidfd_open`. For a task that is not its group's leader, the task's `/proc` directory is held
+/// open and returned; reading it again at the end proves the thread is still alive and still in
+/// that group, since a descriptor of a task never turns into another task's.
+fn thread_group(id: u32) -> Result<(u32, Option<OwnedFd>), IdentityError> {
+    let dir = fs::open(
+        format!("/proc/{id}"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(no_such_process)?;
+    let status = ProcStatus::parse(&read_at(&dir, "status", MAX_STATUS_LEN)?)?;
+    Ok((status.tgid, (status.tgid != id).then_some(dir)))
+}
+
+/// Fails unless the thread whose directory is `dir` still belongs to the group `tgid`.
+fn ensure_thread_in(dir: &OwnedFd, tgid: u32) -> Result<(), IdentityError> {
+    let status = ProcStatus::parse(&read_at(dir, "status", MAX_STATUS_LEN)?)?;
+    if status.tgid == tgid {
+        Ok(())
+    } else {
+        Err(IdentityError::Changed)
+    }
+}
+
 fn no_such_process(error: rustix::io::Errno) -> IdentityError {
     match error.raw_os_error() {
         3 | 2 => IdentityError::NoSuchProcess,
@@ -180,6 +214,27 @@ fn stat_of(file: &File) -> Result<ExeStat, IdentityError> {
         mtime_nanos: nanos(meta.mtime(), meta.mtime_nsec()),
         ctime_nanos: nanos(meta.ctime(), meta.ctime_nsec()),
     })
+}
+
+/// What to do after `collected` ancestors, when the last one has the parent `ppid`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hop {
+    /// The chain ends: no parent.
+    Done,
+    /// The chain is as long as it may be and has more.
+    Cut,
+    /// Hold the parent too.
+    Follow,
+}
+
+fn next_hop(collected: usize, ppid: u32) -> Hop {
+    if ppid == 0 {
+        Hop::Done
+    } else if collected >= MAX_ANCESTORS {
+        Hop::Cut
+    } else {
+        Hop::Follow
+    }
 }
 
 fn ensure_same_start(first: u64, second: u64) -> Result<(), IdentityError> {
@@ -267,6 +322,8 @@ impl Resolver {
             cache: HashCache::new(),
             stats: ResolverStats::default(),
             own,
+            allowance: MAX_HASH_BYTES_PER_RESOLVE,
+            remaining: MAX_HASH_BYTES_PER_RESOLVE,
         })
     }
 
@@ -284,7 +341,8 @@ impl Resolver {
         HardeningMode::Degraded
     }
 
-    /// Resolves the process `pid`: its program (device, inode and content hash of the file it
+    /// Resolves the caller `id`, a PID or the TID of any thread (the FUSE request carries the
+    /// calling thread's, M-2, T-03): its program (device, inode and content hash of the file it
     /// runs), user, cgroup, launch environment, namespaces and parents. Every read goes through
     /// the pidfd's process; a process that exits, execs or is replaced by another with the same
     /// PID while it is read is an error, never a half answer.
@@ -292,28 +350,36 @@ impl Resolver {
     /// # Errors
     ///
     /// Any [`IdentityError`]; the caller must refuse the request.
-    pub fn resolve(&mut self, pid: u32) -> Result<ProcessIdentity, IdentityError> {
+    pub fn resolve(&mut self, id: u32) -> Result<ProcessIdentity, IdentityError> {
+        self.remaining = self.allowance;
+        let (pid, thread) = thread_group(id)?;
         let target = Target::open(pid)?;
         let watcher = target
             .pidfd
             .try_clone()
             .map_err(|_| IdentityError::Denied)?;
-        self.resolve_held(pid, target).map_err(|error| {
-            // A read that failed because the process was gone says so, whatever the kernel's
-            // error for the missing file was.
-            let mut fds = [PollFd::new(&watcher, PollFlags::IN)];
-            let zero = Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            match event::poll(&mut fds, Some(&zero)) {
-                Ok(1..) => IdentityError::Exited,
-                _ => error,
-            }
-        })
+        self.resolve_held(pid, thread.as_ref(), target)
+            .map_err(|error| {
+                // A read that failed because the process was gone says so, whatever the kernel's
+                // error for the missing file was.
+                let mut fds = [PollFd::new(&watcher, PollFlags::IN)];
+                let zero = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                match event::poll(&mut fds, Some(&zero)) {
+                    Ok(1..) => IdentityError::Exited,
+                    _ => error,
+                }
+            })
     }
 
-    fn resolve_held(&mut self, pid: u32, target: Target) -> Result<ProcessIdentity, IdentityError> {
+    fn resolve_held(
+        &mut self,
+        pid: u32,
+        thread: Option<&OwnedFd>,
+        target: Target,
+    ) -> Result<ProcessIdentity, IdentityError> {
         let stat = target.stat()?;
         let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
         if stat.state == b'Z' || stat.state == b'X' {
@@ -341,7 +407,7 @@ impl Resolver {
             Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
         }
         match target.read("cmdline", MAX_CMDLINE_LEN) {
-            Ok(cmdline) => launch.add_cmdline(&cmdline),
+            Ok(cmdline) => launch.add_cmdline(&exe_path, &cmdline),
             Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
         }
         let cgroup = parse_cgroup(&target.read("cgroup", MAX_CGROUP_LEN)?)?;
@@ -357,6 +423,9 @@ impl Resolver {
         #[cfg(test)]
         hook::run();
 
+        if let Some(thread) = thread {
+            ensure_thread_in(thread, pid)?;
+        }
         for link in &held {
             Self::recheck(link)?;
         }
@@ -384,7 +453,11 @@ impl Resolver {
         if let Some(hash) = self.cache.get(&stat) {
             return Ok((hash, true));
         }
+        if stat.size > self.remaining {
+            return Err(IdentityError::Limit);
+        }
         let hash = hash_file(file, &stat)?;
+        self.remaining -= stat.size;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -405,11 +478,10 @@ impl Resolver {
                 Some(last) => last.stat.ppid,
                 None => return Err(IdentityError::Malformed),
             };
-            if ppid == 0 {
-                return Ok((ancestors, Ancestry::Complete));
-            }
-            if ancestors.len() >= MAX_ANCESTORS {
-                return Ok((ancestors, Ancestry::TooDeep));
+            match next_hop(ancestors.len(), ppid) {
+                Hop::Done => return Ok((ancestors, Ancestry::Complete)),
+                Hop::Cut => return Ok((ancestors, Ancestry::TooDeep)),
+                Hop::Follow => {}
             }
             let Ok(link) = self.hold(ppid) else {
                 return Ok((ancestors, Ancestry::Unreadable));
@@ -458,7 +530,6 @@ impl Resolver {
         if link.target.exe_file_id()? != link.exe {
             return Err(IdentityError::Changed);
         }
-        let _ = link.target.pid;
         Ok(())
     }
 }
@@ -896,5 +967,168 @@ mod tests {
             "the times say it changed"
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_worker_thread_is_resolved_to_its_process() {
+        use std::sync::mpsc;
+
+        // M-2, T-03: the FUSE request carries the TID of the calling thread.
+        let (tid_sender, tid_receiver) = mpsc::channel();
+        let (stop_sender, stop_receiver) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let link = std::fs::read_link("/proc/thread-self").expect("thread-self");
+            let tid: u32 = link
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse().ok())
+                .expect("a TID");
+            tid_sender.send(tid).expect("sent");
+            let _ = stop_receiver.recv();
+        });
+        let tid = tid_receiver.recv().expect("a TID");
+        let process = std::process::id();
+        assert_ne!(tid, process, "the worker is not the group leader");
+        let mut resolver = Resolver::new().expect("resolver");
+        let thread = resolver.resolve(tid).expect("a thread resolves");
+        let leader = resolver.resolve(process).expect("the process resolves");
+        assert_eq!(thread.pid, process);
+        assert_eq!(thread.program, leader.program);
+        assert_eq!(thread.start_ticks, leader.start_ticks);
+        drop(stop_sender);
+        worker.join().expect("worker ends");
+        // The task's directory can outlive the thread for a moment, and then it says the task
+        // exited; either way a thread that has ended is not a caller.
+        let gone = resolver.resolve(tid).map(|_| ());
+        assert!(
+            matches!(
+                gone,
+                Err(IdentityError::NoSuchProcess | IdentityError::Exited)
+            ),
+            "{gone:?}"
+        );
+    }
+
+    #[test]
+    fn a_thread_that_left_its_group_fails_closed() {
+        // The thread's directory is read again at the end: a group that is not the one found
+        // first is a changed caller.
+        let own = Target::open(std::process::id()).expect("opens");
+        let dir = fs::open(
+            "/proc/self",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("opens");
+        assert_eq!(super::ensure_thread_in(&dir, std::process::id()), Ok(()));
+        assert_eq!(
+            super::ensure_thread_in(&dir, std::process::id() + 1),
+            Err(IdentityError::Changed)
+        );
+        drop(own);
+    }
+
+    #[test]
+    fn the_chain_of_parents_stops_at_its_bound() {
+        assert_eq!(next_hop(0, 0), Hop::Done);
+        assert_eq!(next_hop(MAX_ANCESTORS, 0), Hop::Done);
+        assert_eq!(next_hop(0, 7), Hop::Follow);
+        assert_eq!(next_hop(MAX_ANCESTORS - 1, 7), Hop::Follow);
+        assert_eq!(next_hop(MAX_ANCESTORS, 7), Hop::Cut);
+        assert_eq!(next_hop(MAX_ANCESTORS + 1, 7), Hop::Cut);
+    }
+
+    #[test]
+    fn a_chain_longer_than_the_bound_is_cut_there() {
+        let dir = std::env::temp_dir().join(format!("chx-policy-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let marker = dir.join("pid");
+        // Twenty subshells, one inside the other, and a sleeper in the innermost, which first
+        // writes its own PID.
+        let script = format!(
+            "f() {{ if [ $1 -gt 0 ]; then ( f $(($1 - 1)); : ); \
+             else read pid _ < /proc/self/stat; echo $pid > {m}.tmp; mv {m}.tmp {m}; sleep 20; fi; }}; f 20",
+            m = marker.display()
+        );
+        let child = start(command("sh").args(["-c", &script]));
+        let mut pid = None;
+        for _ in 0..2000 {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                pid = text.trim().parse::<u32>().ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pid = pid.expect("the innermost shell started");
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(pid).expect("resolves");
+        assert_eq!(identity.ancestors.len(), MAX_ANCESTORS);
+        assert_eq!(identity.ancestry, Ancestry::TooDeep);
+        drop(child);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn the_size_of_a_hashed_executable_is_bounded_exactly() {
+        let at = |size| ExeStat {
+            file: FileId { dev: 0, ino: 0 },
+            size,
+            mtime_nanos: 0,
+            ctime_nanos: 0,
+        };
+        let null = || File::open("/dev/null").expect("open");
+        // At the bound the size is allowed, and the read of an empty file then disagrees with it.
+        assert_eq!(
+            hash_file(null(), &at(MAX_EXE_BYTES)),
+            Err(IdentityError::Changed)
+        );
+        assert_eq!(
+            hash_file(null(), &at(MAX_EXE_BYTES + 1)),
+            Err(IdentityError::Limit)
+        );
+    }
+
+    #[test]
+    fn one_resolution_hashes_a_bounded_number_of_bytes() {
+        let size = std::fs::metadata(sleep_path()).expect("metadata").len();
+        let child = sleeper();
+        // Room for the caller and nothing else: the parent does not fit, so the chain is cut.
+        let mut resolver = Resolver::new().expect("resolver");
+        resolver.allowance = size;
+        let identity = resolver.resolve(child.0.id()).expect("the caller fits");
+        assert_eq!(identity.ancestry, Ancestry::Unreadable);
+        assert_eq!(identity.ancestors.len(), 0);
+        // Room for less than the caller: refused.
+        let mut resolver = Resolver::new().expect("resolver");
+        resolver.allowance = size - 1;
+        assert_eq!(
+            resolver.resolve(child.0.id()).map(|_| ()),
+            Err(IdentityError::Limit)
+        );
+        // The allowance is for each resolution, not for the resolver's life.
+        let mut resolver = Resolver::new().expect("resolver");
+        resolver.allowance = size;
+        resolver.resolve(child.0.id()).expect("the first");
+        resolver
+            .resolve(child.0.id())
+            .expect("the second, from the cache");
+    }
+
+    #[test]
+    fn a_command_line_is_read_to_its_bound_by_the_resolver() {
+        let base = b"sh\0-c\0sleep 30; true\0sh\0";
+        let with_len = |total: usize| {
+            let filler = "a".repeat(total - base.len() - 1);
+            let child = start(command("sh").args(["-c", "sleep 30; true", "sh", &filler]));
+            let mut resolver = Resolver::new().expect("resolver");
+            resolver.resolve(child.0.id()).expect("resolves").launch
+        };
+        let exact = with_len(MAX_CMDLINE_LEN);
+        assert!(
+            !exact.contains(LaunchFlag::EnvironmentUnreadable),
+            "{exact:?}"
+        );
+        let over = with_len(MAX_CMDLINE_LEN + 1);
+        assert!(over.contains(LaunchFlag::EnvironmentUnreadable), "{over:?}");
     }
 }

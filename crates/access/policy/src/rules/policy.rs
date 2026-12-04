@@ -1,6 +1,5 @@
 //! The compiled policy (A2).
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -93,12 +92,6 @@ struct RawRule {
     editor_secrets: bool,
 }
 
-thread_local! {
-    /// Set by the bounded readers below when a list is longer than its limit: the TOML layer
-    /// reports only that a value was invalid, and a limit has its own error.
-    static OVER_LIMIT: Cell<bool> = const { Cell::new(false) };
-}
-
 /// Reads a sequence and stops, before it keeps more, at `max` items.
 fn bounded<'de, D, T>(deserializer: D, max: usize) -> Result<Vec<T>, D::Error>
 where
@@ -118,7 +111,7 @@ where
             let mut items = Vec::new();
             while let Some(item) = seq.next_element()? {
                 if items.len() == self.0 {
-                    OVER_LIMIT.with(|flag| flag.set(true));
+                    // The TOML layer maps this fixed text to `ConfigErrorKind::Invalid`.
                     return Err(serde::de::Error::custom("too many"));
                 }
                 items.push(item);
@@ -192,16 +185,11 @@ impl Policy {
         if text.len() > MAX_POLICY_BYTES {
             return Err(PolicyError::TooLarge);
         }
-        let text = std::str::from_utf8(text).map_err(|_| PolicyError::TooLarge)?;
-        OVER_LIMIT.with(|flag| flag.set(false));
-        let raw: RawPolicy = parse_toml(text).map_err(|error| {
-            if OVER_LIMIT.with(Cell::get) {
-                PolicyError::TooMany
-            } else if error.kind() == ConfigErrorKind::Syntax {
-                PolicyError::Syntax
-            } else {
-                PolicyError::Schema
-            }
+        let text = std::str::from_utf8(text).map_err(|_| PolicyError::Encoding)?;
+        let raw: RawPolicy = parse_toml(text).map_err(|error| match error.kind() {
+            ConfigErrorKind::Invalid => PolicyError::TooMany,
+            ConfigErrorKind::Syntax => PolicyError::Syntax,
+            _ => PolicyError::Schema,
         })?;
         if raw.version != 1 {
             return Err(PolicyError::Version);
@@ -216,8 +204,13 @@ impl Policy {
             let reference =
                 ProgramRef::parse(&program.reference).ok_or(PolicyError::Program { rule: at })?;
             let kind = match (&program.kind, &reference) {
-                (Some(name), _) => ProgramKind::from_name(name).ok_or(PolicyError::Schema)?,
+                (Some(name), _) => name
+                    .parse::<ProgramKind>()
+                    .map_err(|_| PolicyError::Schema)?,
                 (None, ProgramRef::Hash(_)) => return Err(PolicyError::Undeclared { rule: at }),
+                (None, ProgramRef::Path(path)) if ProgramKind::needs_declared_kind(path) => {
+                    return Err(PolicyError::Undeclared { rule: at });
+                }
                 (None, ProgramRef::Path(path)) => ProgramKind::of_path(path),
             };
             if declared.insert(&program.reference, kind).is_some() {
@@ -255,6 +248,9 @@ impl Policy {
             pinned(text, &program)?;
             let kind = match (declared.get(text.as_str()), &program) {
                 (Some(kind), _) => *kind,
+                (None, ProgramRef::Path(path)) if ProgramKind::needs_declared_kind(path) => {
+                    return Err(PolicyError::Undeclared { rule: at });
+                }
                 (None, ProgramRef::Path(path)) => ProgramKind::of_path(path),
                 (None, ProgramRef::Hash(_)) => return Err(PolicyError::Undeclared { rule: at }),
             };
@@ -470,7 +466,7 @@ mod tests {
         assert_eq!(error(&at_limit), PolicyError::TooLarge);
         assert_eq!(
             Policy::parse(b"version = 1\n\xff").expect_err("not UTF-8"),
-            PolicyError::TooLarge
+            PolicyError::Encoding
         );
     }
 
@@ -479,10 +475,7 @@ mod tests {
         for opener in ["[", "{a=", "[{a="] {
             let text = format!("version = 1\nx = {}\n", opener.repeat(100_000));
             let refused = parse(&text);
-            assert!(
-                matches!(refused, Err(PolicyError::Syntax | PolicyError::TooLarge)),
-                "{opener}"
-            );
+            assert!(matches!(refused, Err(PolicyError::Syntax)), "{opener}");
         }
         let deep_table = format!("version = 1\n[{}]\n", vec!["a"; 20_000].join("."));
         assert!(parse(&deep_table).is_err());

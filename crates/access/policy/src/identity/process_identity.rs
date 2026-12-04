@@ -17,6 +17,7 @@ pub enum HardeningMode {
 }
 
 /// A process in the chain above the caller.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ancestor {
     /// Its PID.
@@ -41,9 +42,15 @@ pub enum Ancestry {
 }
 
 /// Who is calling: everything the policy decides on.
+///
+/// The [`Resolver`](crate::identity::Resolver) is the only thing that should make one for a real
+/// caller. [`ProcessIdentity::new`] exists for tests, benchmarks and fuzz targets of the rules,
+/// which set the fields they need.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ProcessIdentity {
-    /// The PID that was resolved.
+    /// The process that was resolved: the thread group's PID, also when the caller was named by
+    /// the TID of one of its threads.
     pub pid: u32,
     /// Its start time in clock ticks since boot; with the PID it names one process.
     pub start_ticks: u64,
@@ -72,4 +79,28 @@ pub struct ProcessIdentity {
     pub placement: Placement,
     /// How much the identity can be trusted.
     pub mode: HardeningMode,
+}
+
+impl ProcessIdentity {
+    /// An identity of `program` at `exe_path`, in the host namespaces, from a terminal, with no
+    /// ancestors, no launch flags and an executable that is not protected: the strictest
+    /// starting point for a rule that asks for protection.
+    #[must_use]
+    pub fn new(program: ProgramId, exe_path: Vec<u8>) -> Self {
+        Self {
+            pid: 1,
+            start_ticks: 1,
+            program,
+            exe_path,
+            exe_protected: false,
+            uids: [1000; 4],
+            cgroup: None,
+            ancestors: Vec::new(),
+            ancestry: Ancestry::Complete,
+            launch: LaunchFlags::none(),
+            has_tty: true,
+            placement: Placement::Host,
+            mode: HardeningMode::Degraded,
+        }
+    }
 }

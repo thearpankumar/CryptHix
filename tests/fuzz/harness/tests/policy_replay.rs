@@ -116,16 +116,26 @@ fn proc_texts_at_their_limits() {
         proc_input(STAT, &stat_body(10)),
         proc_input(STAT, &sized(8192)),
         proc_input(STAT, &sized(8193)),
-        proc_input(STATUS, b"TracerPid:\t0\nUid:\t1\t1\t1\t1\nNSpid:\t5\t1\n"),
+        proc_input(
+            STATUS,
+            b"Tgid:\t5\nTracerPid:\t0\nUid:\t1\t1\t1\t1\nNSpid:\t5\t1\n",
+        ),
         proc_input(STATUS, &sized(32 * 1024)),
         proc_input(STATUS, &sized(32 * 1024 + 1)),
         proc_input(CGROUP, b"0::/user.slice\n"),
         proc_input(CGROUP, &sized(16 * 1024)),
         proc_input(CGROUP, &sized(16 * 1024 + 1)),
         proc_input(ENVIRON, b"LD_PRELOAD=/x\0A=b\0"),
+        proc_input(
+            ENVIRON,
+            b"BASH_FUNC_x%%=() { :; }\0GIT_CONFIG_KEY_0=a\0PERL5LIB=/x\0",
+        ),
         proc_input(ENVIRON, &sized(256 * 1024)),
         proc_input(ENVIRON, &sized(256 * 1024 + 1)),
         proc_input(CMDLINE, b"python3\0-c\0print(1)\0"),
+        proc_input(CMDLINE, b"bash\0-lc\0cat .env\0"),
+        proc_input(CMDLINE, b"git\0-C\0-c\0-\0--config-env=a=B\0"),
+        proc_input(CMDLINE, b"-\0-\0-o\0ProxyCommand=x\0"),
         proc_input(CMDLINE, &sized(64 * 1024)),
         proc_input(CMDLINE, &sized(64 * 1024 + 1)),
         proc_input(EXE_PATH, b"/usr/bin/ld-linux-x86-64.so.2"),
@@ -138,6 +148,14 @@ fn proc_texts_at_their_limits() {
     late.resize(64 * 1024, b'x');
     late.extend_from_slice(b"\0-c\0");
     inputs.push(proc_input(CMDLINE, &late));
+    // One that ends exactly on the last byte read.
+    let mut edge = b"python3\0".to_vec();
+    edge.resize(64 * 1024 - 3, b'x');
+    edge.extend_from_slice(b"\0-c");
+    assert_eq!(edge.len(), 64 * 1024);
+    inputs.push(proc_input(CMDLINE, &edge));
+    edge.push(0);
+    inputs.push(proc_input(CMDLINE, &edge));
     for input in inputs {
         proc_text(&input);
     }

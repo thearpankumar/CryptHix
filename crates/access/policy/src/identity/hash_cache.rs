@@ -14,6 +14,7 @@ pub const RACY_NANOS: i128 = 2_000_000_000;
 /// What `fstat` says about an executable. The cache key is the file; the rest must all be equal
 /// for a hash to be reused. `ctime` cannot be set by a user, `mtime` can (T-63), so a rewrite
 /// that restores `mtime` still changes `ctime`.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExeStat {
     /// Which file.

@@ -1,5 +1,9 @@
 //! How a rule names a program (M-3).
 
+use std::error::Error;
+use std::fmt;
+use std::str::FromStr;
+
 use crate::identity::{ExeHash, LaunchFlag, Placement, ProcessIdentity};
 
 /// What a program is, for the rules that depend on it.
@@ -17,21 +21,37 @@ pub enum ProgramKind {
     Browser,
 }
 
-impl ProgramKind {
+/// The `kind` of a program entry is not `tool`, `interpreter`, `editor` or `browser`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnknownKind;
+
+impl fmt::Display for UnknownKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown program kind")
+    }
+}
+
+impl Error for UnknownKind {}
+
+impl FromStr for ProgramKind {
+    type Err = UnknownKind;
+
     /// Reads the `kind` key of a program entry.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
+    fn from_str(name: &str) -> Result<Self, UnknownKind> {
         match name {
-            "tool" => Some(ProgramKind::Tool),
-            "interpreter" => Some(ProgramKind::Interpreter),
-            "editor" => Some(ProgramKind::Editor),
-            "browser" => Some(ProgramKind::Browser),
-            _ => None,
+            "tool" => Ok(ProgramKind::Tool),
+            "interpreter" => Ok(ProgramKind::Interpreter),
+            "editor" => Ok(ProgramKind::Editor),
+            "browser" => Ok(ProgramKind::Browser),
+            _ => Err(UnknownKind),
         }
     }
+}
 
+impl ProgramKind {
     /// The kind of the program at `path`, from its file name. Only a default for a rule that
-    /// names a path: an entry that declares a kind overrides it.
+    /// names a path: an entry that declares a kind overrides it. A name this does not know is
+    /// a [`ProgramKind::Tool`]; [`ProgramKind::is_known_name`] tells that apart.
     #[must_use]
     pub fn of_path(path: &[u8]) -> Self {
         let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
@@ -41,19 +61,94 @@ impl ProgramKind {
                     .all(|byte| byte.is_ascii_digit() || *byte == b'.')
             })
         };
-        if versioned(b"python") || versioned(b"ruby") || versioned(b"perl") || versioned(b"php") {
+        if [
+            &b"python"[..],
+            b"pypy",
+            b"ruby",
+            b"perl",
+            b"php",
+            b"lua",
+            b"luajit",
+            b"tclsh",
+            b"wish",
+            b"node",
+            b"pip",
+            b"julia",
+            b"guile",
+            b"gawk",
+        ]
+        .iter()
+        .any(|stem| versioned(stem))
+        {
             return ProgramKind::Interpreter;
         }
         match name {
-            b"node" | b"nodejs" | b"deno" | b"bun" | b"lua" | b"java" | b"bash" | b"sh"
-            | b"zsh" | b"fish" | b"dash" | b"ksh" | b"npm" | b"npx" | b"yarn" | b"pnpm"
-            | b"pip" | b"pip3" | b"uv" | b"cargo" | b"make" => ProgramKind::Interpreter,
-            b"code" | b"code-oss" | b"codium" | b"cursor" | b"windsurf" | b"electron"
-            | b"vscodium" | b"zed" => ProgramKind::Editor,
-            b"firefox" | b"chromium" | b"chrome" | b"google-chrome" | b"brave" | b"vivaldi"
-            | b"librewolf" | b"epiphany" | b"msedge" => ProgramKind::Browser,
+            b"nodejs" | b"deno" | b"bun" | b"java" | b"jshell" | b"groovy" | b"kotlin"
+            | b"scala" | b"dotnet" | b"go" | b"R" | b"bash" | b"sh" | b"zsh" | b"fish"
+            | b"dash" | b"ksh" | b"csh" | b"tcsh" | b"busybox" | b"npm" | b"npx" | b"yarn"
+            | b"pnpm" | b"uv" | b"uvx" | b"pipx" | b"poetry" | b"cargo" | b"make" | b"gmake"
+            | b"just" | b"rake" | b"bundle" | b"gem" | b"composer" | b"gradle" | b"mvn"
+            | b"awk" | b"mawk" | b"nawk" | b"expect" | b"env" | b"xargs" => {
+                ProgramKind::Interpreter
+            }
+            b"Rscript" => ProgramKind::Interpreter,
+            b"code" | b"code-oss" | b"code-insiders" | b"codium" | b"cursor" | b"windsurf"
+            | b"electron" | b"vscodium" | b"zed" | b"zeditor" | b"sublime_text" | b"subl"
+            | b"atom" | b"emacs" | b"nvim" | b"vim" | b"gvim" | b"hx" | b"idea" | b"pycharm"
+            | b"webstorm" | b"clion" | b"goland" | b"rustrover" | b"phpstorm" | b"rider"
+            | b"rubymine" | b"datagrip" | b"slack" | b"discord" | b"obsidian"
+            | b"signal-desktop" | b"teams" | b"notion" | b"postman" | b"insomnia" => {
+                ProgramKind::Editor
+            }
+            b"firefox"
+            | b"firefox-bin"
+            | b"firefox-esr"
+            | b"chromium"
+            | b"chromium-browser"
+            | b"chrome"
+            | b"google-chrome"
+            | b"google-chrome-stable"
+            | b"google-chrome-beta"
+            | b"brave"
+            | b"brave-browser"
+            | b"vivaldi"
+            | b"vivaldi-stable"
+            | b"librewolf"
+            | b"epiphany"
+            | b"msedge"
+            | b"microsoft-edge"
+            | b"microsoft-edge-stable"
+            | b"opera"
+            | b"falkon"
+            | b"qutebrowser"
+            | b"tor-browser"
+            | b"waterfox"
+            | b"floorp" => ProgramKind::Browser,
             _ => ProgramKind::Tool,
         }
+    }
+
+    /// Whether a program of this kind and at `path` may be left without a declared kind: its
+    /// name is one [`ProgramKind::of_path`] knows as something other than a tool, or it lives
+    /// in a directory of the system's own tools (`/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`,
+    /// `/usr/local/bin`, `/usr/local/sbin`). Anything else could be an editor, a browser or an
+    /// interpreter under a name this table has never seen, and a rule that grants a secret to
+    /// it must say what it is (M-25, M-26).
+    #[must_use]
+    pub fn needs_declared_kind(path: &[u8]) -> bool {
+        const SYSTEM: [&[u8]; 6] = [
+            b"/usr/bin/",
+            b"/usr/sbin/",
+            b"/bin/",
+            b"/sbin/",
+            b"/usr/local/bin/",
+            b"/usr/local/sbin/",
+        ];
+        Self::of_path(path) == ProgramKind::Tool
+            && !SYSTEM.iter().any(|dir| {
+                path.strip_prefix(*dir)
+                    .is_some_and(|name| !name.contains(&b'/'))
+            })
     }
 }
 
@@ -69,11 +164,11 @@ pub enum ProgramRef {
     Hash(ExeHash),
 }
 
+/// The longest program path.
+pub const MAX_PROGRAM_PATH: usize = 4096;
+
 /// Places a rule may not name a program in, since a user can write there: a rule on such a path
 /// needs a pinned hash instead (M-3).
-/// The longest program path.
-const MAX_PROGRAM_PATH: usize = 4096;
-
 const WRITABLE_PREFIXES: [&str; 8] = [
     "/home/",
     "/tmp/",
@@ -200,9 +295,10 @@ mod tests {
             ("editor", ProgramKind::Editor),
             ("browser", ProgramKind::Browser),
         ] {
-            assert_eq!(ProgramKind::from_name(name), Some(kind));
+            assert_eq!(name.parse::<ProgramKind>(), Ok(kind));
         }
-        assert_eq!(ProgramKind::from_name("Tool"), None);
+        assert_eq!("Tool".parse::<ProgramKind>(), Err(UnknownKind));
+        assert_eq!("".parse::<ProgramKind>(), Err(UnknownKind));
         for (path, kind) in [
             ("/usr/bin/python3", ProgramKind::Interpreter),
             ("/usr/bin/python3.12", ProgramKind::Interpreter),
@@ -217,9 +313,62 @@ mod tests {
             ("/usr/bin/ssh", ProgramKind::Tool),
             ("/usr/bin/git", ProgramKind::Tool),
             ("/usr/bin/pythonista", ProgramKind::Tool),
+            ("/usr/bin/firefox-bin", ProgramKind::Browser),
+            (
+                "/opt/google/chrome/google-chrome-stable",
+                ProgramKind::Browser,
+            ),
+            ("/usr/bin/brave-browser", ProgramKind::Browser),
+            ("/usr/bin/chromium-browser", ProgramKind::Browser),
+            ("/usr/bin/opera", ProgramKind::Browser),
+            ("/usr/bin/code-insiders", ProgramKind::Editor),
+            ("/usr/bin/sublime_text", ProgramKind::Editor),
+            ("/usr/bin/emacs", ProgramKind::Editor),
+            ("/usr/bin/nvim", ProgramKind::Editor),
+            ("/opt/slack/slack", ProgramKind::Editor),
+            ("/usr/bin/discord", ProgramKind::Editor),
+            ("/usr/bin/obsidian", ProgramKind::Editor),
+            ("/usr/bin/lua5.4", ProgramKind::Interpreter),
+            ("/usr/bin/luajit", ProgramKind::Interpreter),
+            ("/usr/bin/tclsh8.6", ProgramKind::Interpreter),
+            ("/usr/bin/awk", ProgramKind::Interpreter),
+            ("/usr/bin/gawk", ProgramKind::Interpreter),
+            ("/usr/bin/Rscript", ProgramKind::Interpreter),
+            ("/usr/bin/julia", ProgramKind::Interpreter),
+            ("/usr/bin/node20", ProgramKind::Interpreter),
+            ("/usr/bin/env", ProgramKind::Interpreter),
         ] {
             assert_eq!(ProgramKind::of_path(path.as_bytes()), kind, "{path}");
         }
+    }
+
+    #[test]
+    fn a_program_of_an_unknown_name_outside_the_system_tools_needs_a_kind() {
+        for (path, needs) in [
+            ("/usr/bin/ssh", false),
+            ("/usr/sbin/sshd", false),
+            ("/bin/cat", false),
+            ("/usr/local/bin/tool", false),
+            ("/opt/slack/slack", false),
+            ("/opt/tool/bin/tool", true),
+            ("/opt/tool", true),
+            ("/usr/bin/sub/tool", true),
+            ("/usr/lib/tool", true),
+            ("/snap/bin/tool", true),
+        ] {
+            assert_eq!(
+                ProgramKind::needs_declared_kind(path.as_bytes()),
+                needs,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_longest_program_path_is_exact() {
+        let path = |len: usize| format!("/{}", "a".repeat(len - 1));
+        assert!(ProgramRef::parse(&path(MAX_PROGRAM_PATH)).is_some());
+        assert_eq!(ProgramRef::parse(&path(MAX_PROGRAM_PATH + 1)), None);
     }
 
     #[test]
