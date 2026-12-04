@@ -307,9 +307,9 @@ mod tests {
         let base = Mem(Vec::new());
         let mut s = Staging::empty(B);
         assert!(s.is_empty());
-        s.write(&base, 0, b"hello", PLENTY).expect("writes");
-        s.write(&base, 3, b"LO world", PLENTY).expect("writes");
-        assert_eq!(whole(&s, &base), b"helLO world");
+        s.write(&base, 0, b"abcde", PLENTY).expect("writes");
+        s.write(&base, 3, b"XY world", PLENTY).expect("writes");
+        assert_eq!(whole(&s, &base), b"abcXY world");
         assert_eq!(s.len(), 11);
         let mut out = [0u8; 4];
         assert_eq!(s.read(&base, 9, &mut out), Ok(2), "only up to the length");
