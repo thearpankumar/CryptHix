@@ -18,6 +18,10 @@ pub struct Global {
     pub retrust: bool,
     /// Unlock with the printed recovery text instead of the passphrase.
     pub recovery: bool,
+    /// The daemon's socket; none means `CRYPTHIX_SOCKET` or the default.
+    pub socket: Option<PathBuf>,
+    /// Never talk to the daemon: open the vault in this process.
+    pub direct: bool,
 }
 
 /// A command.
@@ -55,12 +59,16 @@ pub enum Command {
     },
     /// What the vault and the process look like.
     Status,
+    /// Give the daemon the passphrase (or the recovery text) so it unlocks the vault.
+    Unlock,
+    /// Make the daemon drop the vault's keys.
+    Lock,
     /// The usage text.
     Help,
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: crypthix [--store DIR] [--vault ID] [--retrust] [--recovery] <command>\n\
+pub const USAGE: &str = "usage: crypthix [--store DIR] [--vault ID] [--retrust] [--recovery] [--socket PATH] [--direct] <command>\n\
 \n\
 commands:\n\
   init [--generate-passphrase]       make a vault; prints the recovery share once\n\
@@ -69,6 +77,11 @@ commands:\n\
   verify                             check every node, manifest and chunk reference\n\
   rotate                             rotate the epoch key (KEK, E7)\n\
   status                             vault, device state, hardening and secure memory\n\
+  unlock                             give the daemon the passphrase (or --recovery text)\n\
+  lock                               make the daemon drop the vault's keys\n\
+\n\
+When the daemon's socket (--socket, CRYPTHIX_SOCKET or /run/crypthix/api.sock) answers, every\n\
+command but init goes through it; --direct opens the vault in this process instead.\n\
 \n\
 A root rotation (a copy into a new vault with every blob sealed again) needs E8 and is not\n\
 offered yet. The passphrase is read without echo from the terminal, or one line from standard\n\
@@ -97,6 +110,8 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         vault: None,
         retrust: false,
         recovery: false,
+        socket: None,
+        direct: false,
     };
     let mut iter = args.iter().peekable();
     let command = loop {
@@ -115,6 +130,12 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
                         .clone(),
                 );
             }
+            "--socket" => {
+                global.socket = Some(PathBuf::from(
+                    iter.next().ok_or_else(|| usage("--socket needs a path"))?,
+                ));
+            }
+            "--direct" => global.direct = true,
             "--retrust" => global.retrust = true,
             "--recovery" => global.recovery = true,
             "-h" | "--help" | "help" => return Ok((global, Command::Help)),
@@ -167,7 +188,12 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             root: has("--root"),
         },
         ("status", []) => Command::Status,
-        (name @ ("init" | "put" | "get" | "verify" | "rotate" | "status"), _) => {
+        ("unlock", []) => Command::Unlock,
+        ("lock", []) => Command::Lock,
+        (
+            name @ ("init" | "put" | "get" | "verify" | "rotate" | "status" | "unlock" | "lock"),
+            _,
+        ) => {
             return Err(usage(&format!("wrong arguments for {name}")));
         }
         (other, _) => return Err(usage(&format!("unknown command {other}"))),
@@ -234,6 +260,33 @@ mod tests {
         assert_eq!(
             parsed(&["status", "--retrust"])
                 .expect_err("refused")
+                .exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_daemon_options_and_commands_parse() {
+        let (g, c) = parsed(&["--socket", "/run/x.sock", "--direct", "unlock"]).expect("parses");
+        assert_eq!(g.socket, Some(PathBuf::from("/run/x.sock")));
+        assert!(g.direct);
+        assert_eq!(c, Command::Unlock);
+        assert_eq!(parsed(&["lock"]).expect("p").1, Command::Lock);
+        let (g, _) = parsed(&["status"]).expect("parses");
+        assert!(g.socket.is_none() && !g.direct);
+        assert_eq!(
+            parsed(&["--socket"]).expect_err("needs a path").exit_code(),
+            2
+        );
+        assert_eq!(
+            parsed(&["unlock", "x"])
+                .expect_err("no operands")
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            parsed(&["lock", "--force"])
+                .expect_err("no flags")
                 .exit_code(),
             2
         );

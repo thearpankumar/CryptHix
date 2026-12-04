@@ -1,0 +1,371 @@
+//! The commands through the daemon's socket (T-19, M-29).
+//!
+//! The passphrase, the file to store and the file to write travel as descriptors, so the
+//! daemon's front process never reads them and the key holder gets them directly. A daemon that
+//! answers is used for every command but `init`; a daemon that refuses the user is an error that
+//! names `--direct`, never a silent open of the vault in this process.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use crypthix_api::client::Client;
+use crypthix_api::json::Value;
+use crypthix_api::request::{Answer, Request};
+use crypthix_crypto::wipe::wipe_string;
+
+use crate::args::{Command, Global};
+use crate::commands::{TemporaryFile, io_failed, place_file, say};
+use crate::error::CliError;
+use crate::secret_input;
+use crate::session::hex;
+
+/// The socket when neither `--socket` nor `CRYPTHIX_SOCKET` says otherwise.
+pub const DEFAULT_SOCKET: &str = "/run/crypthix/api.sock";
+
+/// The socket this run would use.
+#[must_use]
+pub fn socket_path(global: &Global) -> PathBuf {
+    global.socket.clone().unwrap_or_else(|| {
+        std::env::var_os("CRYPTHIX_SOCKET")
+            .map_or_else(|| PathBuf::from(DEFAULT_SOCKET), PathBuf::from)
+    })
+}
+
+/// Connects to the daemon, if one answers: `Ok(None)` when there is none (no socket, or nobody
+/// behind it), an error for any other failure.
+///
+/// # Errors
+///
+/// [`CliError::Failed`] when the socket is there and cannot be used.
+pub fn connect(global: &Global) -> Result<Option<Client>, CliError> {
+    if global.direct {
+        return Ok(None);
+    }
+    match Client::connect(&socket_path(global)) {
+        Ok(client) => Ok(Some(client)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(io_failed("the daemon's socket", &e)),
+    }
+}
+
+fn answer_error(answer: &Answer) -> CliError {
+    let text = format!("{}: {}", answer.code, answer.message);
+    match answer.code.as_str() {
+        "locked" => CliError::Failed(format!("{text}; run `crypthix unlock`")),
+        "refused" => CliError::Failed(format!(
+            "the daemon refused this user ({}); use --direct to open a vault you own yourself",
+            answer.message
+        )),
+        "damage" => CliError::Damage(text),
+        "usage" => CliError::Usage(text),
+        _ => CliError::Failed(text),
+    }
+}
+
+fn call(
+    client: &mut Client,
+    request: &Request,
+    fds: &[std::os::fd::BorrowedFd<'_>],
+) -> Result<Answer, CliError> {
+    let answer = client
+        .call(request, fds)
+        .map_err(|e| io_failed("the daemon", &e))?;
+    if answer.ok {
+        Ok(answer)
+    } else {
+        Err(answer_error(&answer))
+    }
+}
+
+fn text<'a>(answer: &'a Answer, key: &str) -> &'a str {
+    match answer.fields.get(key) {
+        Some(Value::Str(s)) => s,
+        _ => "?",
+    }
+}
+
+fn number(answer: &Answer, key: &str) -> u64 {
+    match answer.fields.get(key) {
+        Some(Value::Int(n)) => u64::try_from(*n).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn flag(answer: &Answer, key: &str) -> bool {
+    matches!(answer.fields.get(key), Some(Value::Bool(true)))
+}
+
+/// Runs `command` through the daemon.
+///
+/// # Errors
+///
+/// [`CliError`].
+pub fn run(
+    client: &mut Client,
+    global: &Global,
+    command: &Command,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    match command {
+        Command::Status => status(client, out),
+        Command::Unlock => unlock(client, global, out),
+        Command::Lock => {
+            call(client, &Request::Lock, &[])?;
+            say(out, "locked: the daemon dropped the vault's keys\n")
+        }
+        Command::Put {
+            source,
+            path,
+            secret,
+        } => put(client, source, path, *secret, out),
+        Command::Get {
+            path,
+            out: target,
+            force,
+        } => get(client, path, target, *force, out),
+        Command::Verify => {
+            let answer = call(client, &Request::Verify, &[])?;
+            say(out, &format!("{}\n", text(&answer, "summary")))
+        }
+        Command::Rotate { root } => {
+            if *root {
+                return Err(CliError::Usage(
+                    "a root rotation (a copy into a new vault with every blob sealed again) needs E8's re-encryption and is not offered yet; `crypthix rotate` rotates the epoch key (KEK) only".to_owned(),
+                ));
+            }
+            let answer = call(client, &Request::Rotate, &[])?;
+            say(
+                out,
+                &format!(
+                    "rotated to epoch {} (root {}): {} nodes\n",
+                    number(&answer, "epoch"),
+                    number(&answer, "root"),
+                    number(&answer, "nodes")
+                ),
+            )
+        }
+        Command::Init { .. } | Command::Help => Err(CliError::Failed(
+            "this command does not go through the daemon".to_owned(),
+        )),
+    }
+}
+
+fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::Status, &[])?;
+    let unlocked = flag(&a, "unlocked");
+    say(
+        out,
+        "access: daemon (this command went through the daemon's socket)\n",
+    )?;
+    say(
+        out,
+        &format!("unlocked: {}\n", if unlocked { "yes" } else { "no" }),
+    )?;
+    if unlocked {
+        say(out, &format!("vault: {}\n", text(&a, "vault")))?;
+        say(
+            out,
+            &format!(
+                "root: {} (hash {})\n",
+                number(&a, "root"),
+                text(&a, "root_hash")
+            ),
+        )?;
+        say(
+            out,
+            &format!(
+                "active epoch: {} (keyring generation {})\n",
+                number(&a, "epoch"),
+                number(&a, "keyring_gen")
+            ),
+        )?;
+        say(out, &format!("epochs listed: {}\n", number(&a, "epochs")))?;
+        say(
+            out,
+            &format!("files and folders: {}\n", number(&a, "entries")),
+        )?;
+        say(
+            out,
+            &format!(
+                "keys: {}  locations: {}  packs: {}\n",
+                number(&a, "keys"),
+                number(&a, "locations"),
+                number(&a, "packs")
+            ),
+        )?;
+    }
+    say(
+        out,
+        &format!(
+            "hardening mode: {} ({}; BPF-LSM {})\n",
+            text(&a, "mode"),
+            text(&a, "mode_why"),
+            if flag(&a, "bpf_lsm") {
+                "active"
+            } else {
+                "not active"
+            }
+        ),
+    )?;
+    say(
+        out,
+        &format!(
+            "secure memory: keys {}, buffers {}, minimum {}\n",
+            text(&a, "keys_level"),
+            text(&a, "buffers_level"),
+            text(&a, "minimum_level")
+        ),
+    )?;
+    let dumps = flag(&a, "core_dumps") || flag(&a, "front_core_dumps");
+    say(
+        out,
+        &format!(
+            "core dumps: {}\n",
+            if dumps { "possible" } else { "disabled" }
+        ),
+    )
+}
+
+fn unlock(client: &mut Client, global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let prompt = if global.recovery {
+        "Recovery text: "
+    } else {
+        "Passphrase: "
+    };
+    let secret =
+        secret_input::prompt(prompt).map_err(|e| CliError::Failed(format!("no input: {e:?}")))?;
+    // The text goes into a pipe the daemon reads, and is wiped here at once.
+    let (read_end, write_end) =
+        rustix::pipe::pipe().map_err(|e| CliError::Failed(format!("pipe: {e}")))?;
+    let mut writer = File::from(write_end);
+    let written = writer.write_all(secret.as_bytes());
+    wipe_string(secret);
+    written.map_err(|e| io_failed("the credential pipe", &e))?;
+    drop(writer);
+    let answer = call(
+        client,
+        &Request::Unlock {
+            recovery: global.recovery,
+        },
+        &[read_end.as_fd()],
+    )?;
+    say(
+        out,
+        &format!(
+            "unlocked vault {} at root {}\n",
+            text(&answer, "vault"),
+            number(&answer, "root")
+        ),
+    )
+}
+
+fn put(
+    client: &mut Client,
+    source: &Path,
+    path: &str,
+    secret: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    // `O_NONBLOCK` so that a FIFO or a device is looked at and refused rather than waited for.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0))
+        .open(source)
+        .map_err(|e| io_failed("opening the source file", &e))?;
+    if !file
+        .metadata()
+        .map_err(|e| io_failed("the source file", &e))?
+        .is_file()
+    {
+        return Err(CliError::Usage(
+            "the source is not a regular file".to_owned(),
+        ));
+    }
+    let answer = call(
+        client,
+        &Request::Put {
+            path: path.to_owned(),
+            secret,
+        },
+        &[file.as_fd()],
+    )?;
+    say(
+        out,
+        &format!(
+            "committed root {} (with {} file{} in the commit)\n",
+            number(&answer, "root"),
+            number(&answer, "group"),
+            if number(&answer, "group") == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ),
+    )
+}
+
+fn get(
+    client: &mut Client,
+    path: &str,
+    target: &Path,
+    force: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if target.exists() && !force {
+        return Err(CliError::Failed(
+            "the target exists; use --force to replace it".to_owned(),
+        ));
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CliError::Usage("bad target name".to_owned()))?;
+    let tmp = parent.join(format!(
+        ".{name}.crypthix-{}",
+        hex(&crypthix_crypto::random::bytes::<8>()
+            .map_err(|e| CliError::failed("randomness", &e))?)
+    ));
+    // The daemon writes the plaintext here before the plaintext MAC is checked: whatever ends the
+    // command before the file is placed removes it.
+    let mut temporary = TemporaryFile {
+        path: &tmp,
+        placed: false,
+    };
+    let result = (|| {
+        let sink = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| io_failed("creating the temporary file", &e))?;
+        let answer = call(
+            client,
+            &Request::Get {
+                path: path.to_owned(),
+            },
+            &[sink.as_fd()],
+        )?;
+        sink.sync_all()
+            .map_err(|e| io_failed("syncing the file", &e))?;
+        drop(sink);
+        place_file(&tmp, target, parent, force)?;
+        Ok::<u64, CliError>(number(&answer, "bytes"))
+    })();
+    temporary.placed = result.is_ok();
+    drop(temporary);
+    say(out, &format!("wrote {} bytes\n", result?))
+}

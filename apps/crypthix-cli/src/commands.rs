@@ -35,7 +35,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The bytes of verified packs `get` keeps while it reads one file.
 const GET_CACHE_BYTES: usize = 64 << 20;
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -52,6 +52,12 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
+    // A daemon that answers is used for everything but `init` and the usage text.
+    if !matches!(command, Command::Help | Command::Init { .. })
+        && let Some(mut client) = crate::daemon::connect(global)?
+    {
+        return crate::daemon::run(&mut client, global, command, out);
+    }
     match command {
         Command::Help => write_all(out, crate::args::USAGE.as_bytes()),
         Command::Init { generate } => init(global, /* generated */ *generate, out, err),
@@ -68,6 +74,10 @@ pub fn run(
         Command::Verify => verify(global, out),
         Command::Rotate { root } => rotate(global, /* root rotation */ *root, out),
         Command::Status => status(global, out),
+        Command::Unlock | Command::Lock => Err(CliError::Failed(format!(
+            "no daemon answers on {}: unlock and lock are for the daemon (start crypthixd, or give --socket)",
+            crate::daemon::socket_path(global).display()
+        ))),
     }
 }
 
@@ -77,11 +87,11 @@ fn write_all(out: &mut dyn Write, bytes: &[u8]) -> Result<(), CliError> {
         .map_err(|e| CliError::failed("output", &e.kind()))
 }
 
-fn say(out: &mut dyn Write, text: &str) -> Result<(), CliError> {
+pub(crate) fn say(out: &mut dyn Write, text: &str) -> Result<(), CliError> {
     write_all(out, text.as_bytes())
 }
 
-fn io_failed(context: &str, error: &std::io::Error) -> CliError {
+pub(crate) fn io_failed(context: &str, error: &std::io::Error) -> CliError {
     CliError::failed(context, &error.kind())
 }
 
@@ -557,10 +567,29 @@ fn get(
     say(out, &format!("wrote {bytes} bytes\n"))
 }
 
+/// Gives the finished temporary file its name: a no-replace link, or a rename with `force`,
+/// then a sync of the folder.
+pub(crate) fn place_file(
+    tmp: &Path,
+    target: &Path,
+    parent: &Path,
+    force: bool,
+) -> Result<(), CliError> {
+    if force {
+        fs::rename(tmp, target).map_err(|e| io_failed("placing the file", &e))?;
+    } else {
+        fs::hard_link(tmp, target).map_err(|e| io_failed("placing the file", &e))?;
+        fs::remove_file(tmp).map_err(|e| io_failed("removing the temporary file", &e))?;
+    }
+    File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io_failed("syncing the folder", &e))
+}
+
 /// The temporary file of a `get`, removed when this is dropped unless it was placed.
-struct TemporaryFile<'a> {
-    path: &'a Path,
-    placed: bool,
+pub(crate) struct TemporaryFile<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) placed: bool,
 }
 
 impl Drop for TemporaryFile<'_> {
@@ -606,15 +635,7 @@ fn write_atomically(
     sink.sync_all()
         .map_err(|e| io_failed("syncing the file", &e))?;
     drop(sink);
-    if force {
-        fs::rename(tmp, target).map_err(|e| io_failed("placing the file", &e))?;
-    } else {
-        fs::hard_link(tmp, target).map_err(|e| io_failed("placing the file", &e))?;
-        fs::remove_file(tmp).map_err(|e| io_failed("removing the temporary file", &e))?;
-    }
-    File::open(parent)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| io_failed("syncing the folder", &e))?;
+    place_file(tmp, target, parent, force)?;
     Ok(complete.plaintext_len)
 }
 
@@ -706,6 +727,7 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
     let dump = hardening::dump_state().map_err(CliError::Failed)?;
     let state_seq = opened.state.as_ref().map(|s| s.last_root_seq.get());
     let lines = [
+        "access: direct (this process opened the vault)".to_owned(),
         format!(
             "vault: {}",
             crockford::encode(opened.ctx.vault_id.as_bytes())

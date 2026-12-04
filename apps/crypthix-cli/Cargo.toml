@@ -16,6 +16,7 @@ crypthix-keys.workspace = true
 crypthix-store.workspace = true
 crypthix-vault.workspace = true
 crypthix-hardening.workspace = true
+crypthix-api.workspace = true
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "std", "process", "termios", "stdio"] }
 
 [dev-dependencies]

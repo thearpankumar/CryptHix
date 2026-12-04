@@ -49,7 +49,9 @@ impl Client {
         drop(received);
         let answer =
             parse_answer(&body).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-        if answer.id != id {
+        // A refusal at accept is sent before any request exists, so it carries id 0.
+        let refusal = answer.id == 0 && !answer.ok;
+        if answer.id != id && !refusal {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(answer)
@@ -118,6 +120,31 @@ mod tests {
         let mut client = Client::connect(&path).expect("connects");
         let e = client.call(&Request::Status, &[]).expect_err("wrong id");
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn a_refusal_the_daemon_sends_at_accept_with_id_zero_is_the_answer() {
+        let path = socket("zero");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            send_frame(&stream, &error_response(0, "refused", "no vault"), &[]).expect("refuses");
+        });
+        let mut client = Client::connect(&path).expect("connects");
+        let answer = client.call(&Request::Status, &[]).expect("the refusal");
+        assert_eq!((answer.ok, answer.code.as_str()), (false, "refused"));
+        server.join().expect("server");
+        // An id of zero is for refusals only: a success for id zero is no answer.
+        let path = socket("zero-ok");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = recv_frame(&stream, MAX_ANSWER, 0).expect("request");
+            send_frame(&stream, &ok_response(0, &[]), &[]).expect("answer");
+        });
+        let mut client = Client::connect(&path).expect("connects");
+        assert!(client.call(&Request::Status, &[]).is_err());
         server.join().expect("server");
     }
 
