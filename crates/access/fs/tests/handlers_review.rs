@@ -382,3 +382,32 @@ fn an_orphan_keeps_its_content_across_a_flush() {
     rig.fs.release(fh).unwrap();
     assert_eq!(rig.backend.file("f").unwrap(), b"the replacement");
 }
+
+#[test]
+fn a_mode_or_time_set_on_an_orphan_never_reaches_the_file_that_replaced_it() {
+    let rig = rig();
+    let who = owner();
+    rig.backend.put_file("f", b"what it was", false);
+    rig.backend.put_file("g", b"the replacement", false);
+    let old = rig.ino("f");
+    let fh = rig.open("f", false);
+    rig.fs
+        .rename(&who, ROOT, b"g", ROOT, b"f", 0)
+        .expect("rename");
+    let before = rig.backend.commit_count();
+    let set = SetAttr {
+        mode: Some(0o600),
+        mtime_ns: Some(Some(7)),
+        ..SetAttr::default()
+    };
+    let attr = rig.fs.setattr(&who, old, &set).expect("setattr");
+    assert_eq!(
+        attr.mode & 0o777,
+        0o600,
+        "the descriptor sees its own change"
+    );
+    assert_eq!(rig.backend.commit_count(), before, "nothing is committed");
+    rig.fs.release(fh).unwrap();
+    assert_eq!(rig.backend.commit_count(), before);
+    assert_eq!(rig.backend.file("f").unwrap(), b"the replacement");
+}

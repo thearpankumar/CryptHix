@@ -338,7 +338,8 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             NodeKind::Dir | NodeKind::Symlink => return Ok(self.attr_of(ino, inode)),
             NodeKind::File => {}
         }
-        let was_dirty = inode.dirty();
+        // An orphan's path leads to another file or none: its changes stay in memory.
+        let keep = inode.dirty() || inode.orphan;
         let is_new = inode.staged.as_ref().is_some_and(|s| s.new);
         let (old_mode, old_mtime) = (inode.mode, inode.mtime_ns);
         // A truncation is committed now; a mode or time on a file with changes staged goes
@@ -357,7 +358,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         }
         let result = if staged_change {
             self.commit_inode(&mut state, ino)
-        } else if !was_dirty && (set.mode.is_some() || set.mtime_ns.is_some()) {
+        } else if !keep && (set.mode.is_some() || set.mtime_ns.is_some()) {
             let inode = state.inodes.get(&ino).ok_or(Errno::ENOENT)?;
             let retag = Change::Retag {
                 path: inode.path.clone(),
