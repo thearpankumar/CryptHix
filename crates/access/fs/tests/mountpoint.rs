@@ -158,3 +158,22 @@ fn something_already_mounted_there_is_refused() {
         Err(MountpointError::AlreadyMounted)
     ));
 }
+
+#[test]
+fn a_directory_of_the_user_on_a_kernel_file_system_is_refused() {
+    // systemd gives each user a control group folder of their own, mode 0755: the user's, and
+    // writable by the user alone, but a mount over it would hide the kernel's files.
+    let cgroup = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{0}.slice/user@{0}.service",
+        me()
+    ));
+    let Ok(meta) = fs::symlink_metadata(&cgroup) else {
+        let _ = writeln!(std::io::stderr(), "skipped: no {}", cgroup.display());
+        return;
+    };
+    assert_eq!(meta.uid(), me());
+    assert!(matches!(
+        open(&cgroup, me()),
+        Err(MountpointError::FileSystem)
+    ));
+}
