@@ -1,8 +1,9 @@
 //! The API message parsers and framing (M-29, T-19): no input panics or allocates past its bound,
 //! what the request parser accepts is exactly what an independent reading (`serde_json`) accepts
 //! and means (with exactly the keys of its method), what the answer reader accepts is what that
-//! reading gives, the messages between the daemon's two processes decode only to what they
-//! encode back to byte for byte, and an answer the daemon renders is JSON that reads back to the
+//! reading gives, the messages between the daemon's processes (the front and the key holder, the
+//! mount process and the key holder) decode only to what they encode back to byte for byte, and
+//! an answer the daemon renders is JSON that reads back to the
 //! text it was given.
 
 use crypthix_api::frame::{FrameError, read_frame};
@@ -11,6 +12,7 @@ use crypthix_api::request::{
     ErrorCode, Field, Request, RequestError, error_response, ok_response, parse_answer,
     parse_request,
 };
+use crypthix_api::vault_channel::{self, Answer, Ask};
 
 /// Checks one parse against the independent reading. Split out so a test can show that a
 /// disagreement is caught.
@@ -171,6 +173,22 @@ fn check_internal(data: &[u8]) {
             assert_eq!(code.as_str().parse::<ErrorCode>(), Ok(code));
         }
     }
+    // The vault channel: one reading, within the limits each side reads.
+    if let Ok(ask) = Ask::decode(data) {
+        assert_eq!(ask.encode().as_deref(), Ok(data), "an ask has two readings");
+        assert!(data.len() <= vault_channel::MAX_ASK);
+    }
+    if let Ok(answer) = Answer::decode(data) {
+        assert_eq!(
+            answer.encode().as_deref(),
+            Ok(data),
+            "an answer has two readings"
+        );
+        assert!(data.len() <= vault_channel::MAX_ANSWER);
+        if let Answer::Failed(code) = answer {
+            assert!((1..=4095).contains(&code));
+        }
+    }
 }
 
 /// Runs the properties on `data`.
@@ -277,6 +295,14 @@ mod tests {
         let reply = HolderReply::failure(ErrorCode::Locked, "x");
         check_internal(&reply.encode().expect("encodes"));
         check_internal(&[1, 0, 0]);
+        let ask = Ask::Read {
+            path: b"a".to_vec(),
+            offset: 1,
+            len: 2,
+        };
+        check_internal(&ask.encode().expect("encodes"));
+        check_internal(&Answer::Failed(2).encode().expect("encodes"));
+        check_internal(&[vault_channel::DATA, 1]);
     }
 
     #[test]
