@@ -17,7 +17,10 @@ pub(crate) fn limits(test: &Value) -> ShapeLimits {
     ShapeLimits {
         fanout: usize_of(common::int(test, "fanout")),
         max_bytes: usize_of(common::int(test, "maxBytes")),
-        min_items: usize_of(common::int(test, "minItems")),
+        // A `minItems` above any count turns the natural cuts off (the vectors use 2^40); where
+        // `usize` is 32 bits no node can hold that many items either, so the largest `usize`
+        // means the same, whereas the other bounds are real and must fit.
+        min_items: usize::try_from(common::int(test, "minItems")).unwrap_or(usize::MAX),
         target_shift: u32::try_from(common::int(test, "targetShift")).expect("small"),
     }
 }
