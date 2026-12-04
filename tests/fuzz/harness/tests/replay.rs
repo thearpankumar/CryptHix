@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 32] = [
+const MIN_SEEDS: [(&str, usize); 33] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -79,6 +79,8 @@ const MIN_SEEDS: [(&str, usize); 32] = [
     ("device_state", 28),
     // TV-18: every job file of the set, and seven covered maps the target gives a MAC itself.
     ("job_open", 89),
+    // The requests of the API: every method, each limit at its value, and the mistakes.
+    ("api_message", 16),
 ];
 
 #[test]

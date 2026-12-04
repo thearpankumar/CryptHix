@@ -248,3 +248,10 @@ path = "fuzz_targets/job_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "api_message"
+path = "fuzz_targets/api_message.rs"
+test = false
+doc = false
+bench = false

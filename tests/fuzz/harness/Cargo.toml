@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 arbitrary = "1.5.0"
+crypthix-api = { version = "0.0.0", path = "../../../crates/access/api" }
 crypthix-bus = { version = "0.0.0", path = "../../../crates/foundation/bus" }
 crypthix-cli = { version = "0.0.0", path = "../../../apps/crypthix-cli" }
 crypthix-core = { version = "0.0.0", path = "../../../crates/engine/core", features = ["vectors"] }
@@ -21,6 +22,7 @@ curve25519-dalek = { version = "5.1.0", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 fastcdc = "5.0.0"
 minicbor = { version = "2.3.1", default-features = false, features = ["std", "half"] }
+serde_json = "1.0.154"
 zstd-safe = { version = "8.2.0", default-features = false }
 
 [lints]

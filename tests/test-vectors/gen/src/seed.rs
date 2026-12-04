@@ -18,6 +18,8 @@ pub enum SeedTarget {
     IdText,
     /// The arguments of the `crypthix` program, split at NUL bytes.
     CliArgs,
+    /// A request of the daemon's socket API.
+    ApiMessage,
     /// A CX-AEAD sealed field.
     Sealed,
     /// An Ed25519 public key, signature and message.
@@ -94,6 +96,7 @@ impl SeedTarget {
             SeedTarget::StoreKey => &["store_key"],
             SeedTarget::IdText => &["id_text"],
             SeedTarget::CliArgs => &["cli_args"],
+            SeedTarget::ApiMessage => &["api_message"],
             SeedTarget::Config => &["config_toml"],
             SeedTarget::Sealed => &["cx_open", "data_blob_open"],
             SeedTarget::Signed => &["verifying_key"],
@@ -167,6 +170,38 @@ const CLI_ARGS: [(&str, &str); 12] = [
     ("unknown-option", "status\x00--x"),
     ("missing-value", "--store"),
     ("wrong-count", "put\x00a"),
+];
+
+/// API requests: every method, flags, and the mistakes the parser must refuse.
+const API_MESSAGES: [(&str, &str); 16] = [
+    ("status", r#"{"id":1,"method":"status"}"#),
+    ("lock", r#"{"id":2,"method":"lock"}"#),
+    ("verify", r#"{"id":3,"method":"verify"}"#),
+    ("rotate", r#"{"id":4,"method":"rotate"}"#),
+    ("unlock", r#"{"id":5,"method":"unlock","recovery":true}"#),
+    (
+        "put",
+        r#"{"id":6,"method":"put","path":"a/b.txt","secret":true}"#,
+    ),
+    ("get", r#"{"id":7,"method":"get","path":"a/b\u00e9.txt"}"#),
+    ("unknown-method", r#"{"id":8,"method":"mount"}"#),
+    ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
+    ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
+    ("float-id", r#"{"id":1.5,"method":"status"}"#),
+    (
+        "deep",
+        r#"{"id":1,"method":"status","a":{"b":{"c":{"d":{}}}}}"#,
+    ),
+    (
+        "surrogate",
+        r#"{"id":1,"method":"get","path":"\ud83d\ude00"}"#,
+    ),
+    (
+        "bad-surrogate",
+        r#"{"id":1,"method":"get","path":"\ud83d"}"#,
+    ),
+    ("array", "[1,2]"),
+    ("truncated", r#"{"id":1,"meth"#),
 ];
 
 const ID_TEXTS: [(&str, &str); 9] = [
@@ -435,6 +470,13 @@ fn fixed_seeds() -> Vec<Seed> {
         out.push(Seed {
             target: SeedTarget::IdText,
             name: format!("id-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    for (name, text) in API_MESSAGES {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
             bytes: text.as_bytes().to_vec(),
         });
     }
