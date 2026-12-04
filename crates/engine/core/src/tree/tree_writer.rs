@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn nodes_are_filled_left_to_right_and_the_last_takes_the_remainder() {
         for fanout in [2usize, 3, 4] {
             for n in 0..=70usize {
@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn four_thousand_ninety_six_entries_fit_one_node_and_one_more_makes_a_second() {
         let keys: Vec<u32> = (1..=4096).collect();
         let (placed, root) = write(&keys, 4096).expect("writes");
@@ -504,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_same_content_gives_the_same_nodes() {
         let keys: Vec<u32> = (0..500).map(|i| i * 3 + 1).collect();
         let first = write(&keys, 7).expect("writes");
@@ -516,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_tree_is_at_most_sixteen_levels_deep() {
         // With a fan-out of 2, 2^16 entries make a root at level 15 (16 levels deep), and one
         // more needs a 17th level.
@@ -684,7 +684,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn a_node_of_exactly_the_size_is_one_node_and_one_byte_less_makes_two() {
             // Counts that change the array head (23 and 24, 255 and 256) and some that do not.
             for n in [2u32, 5, 23, 24, 25, 255, 256, 257] {
@@ -732,7 +732,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn inner_nodes_are_split_by_size_too() {
             // Long first keys: a child is about 200 bytes, a leaf holds 3 entries.
             let limits = NodeLimits::sized(4096, 700);
@@ -782,7 +782,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn four_thousand_ninety_six_longest_first_keys_with_the_largest_located_refs_write() {
             // The inner node of the location tree and pack table at its worst: 4,096 children,
             // each with a first key of 4,096 bytes and a located ref of 255 shard IDs, which
@@ -825,7 +825,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn sixteen_levels_hold_two_of_the_largest_entries_per_node() {
             // The smallest bound that holds two entries of 20 bytes each: every node of a full
             // tree holds exactly two, so 2^16 entries need 16 levels and one more needs 17.

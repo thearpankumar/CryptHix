@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_width_limit_holds_at_its_exact_value() {
         let keys: Vec<u32> = (1..=4096).collect();
         assert_eq!(

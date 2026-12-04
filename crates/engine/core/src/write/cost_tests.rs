@@ -118,7 +118,7 @@ fn levels(root: &OpenedRoot) -> [usize; 4] {
 /// right edge, and the new location entries (one for each blob the commit stores) each land in a
 /// leaf of their own, so the location tree writes up to one path per entry.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn one_new_file_writes_a_path_in_each_tree_and_one_path_per_location_entry() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -192,7 +192,7 @@ fn one_new_file_writes_a_path_in_each_tree_and_one_path_per_location_entry() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_change_that_changes_nothing_writes_no_shard() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -259,7 +259,7 @@ fn packs_of_pack_table_nodes(reader: &VaultReader<'_>) -> Vec<crypthix_types::id
 /// The pack table lists every pack but the ones that hold its own nodes, after the first commit
 /// and after commits that edit it.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_nodes_of_the_pack_table_never_lie_in_a_pack_the_table_lists() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -298,7 +298,7 @@ fn the_nodes_of_the_pack_table_never_lie_in_a_pack_the_table_lists() {
 /// keeps the root and writes nothing. A kept location root with blobs waiting to be written
 /// cannot happen: the blobs waiting are the ones the new entries name.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_commit_that_stores_a_blob_has_a_new_location_root_and_one_that_stores_none_keeps_it() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -345,7 +345,7 @@ fn a_commit_that_stores_a_blob_has_a_new_location_root_and_one_that_stores_none_
 /// removes no entry of either (nothing replaces or deletes a location entry or a pack record),
 /// so their counts and levels never fall, whatever the commit removes from the index.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_location_tree_and_the_pack_table_never_shrink_in_a_commit() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -432,7 +432,7 @@ fn vault_of(files: usize) -> (TestVault, MemoryBackend, OpenedRoot) {
 /// never the size of the vault; every open costs one backend read
 /// without a pack cache, and a warm cache of verified nodes opens and reads nothing.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_opens_and_reads_of_a_lookup_follow_the_depths_of_the_trees() {
     use crate::tree::{NodeCache, node_opens};
     NodeLimits::writing_with(SMALL, || {
@@ -600,7 +600,7 @@ fn the_opens_and_reads_of_a_small_commit_follow_the_depths_not_the_vault() {
 /// that starts empty) cuts the node opens of a commit: each new file is read whole by the final
 /// check through the trees, and without the cache every read opens the same nodes again.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_node_caches_of_a_commit_cut_its_node_opens() {
     use crate::tree::{DEFAULT_NODE_CACHE_BYTES, node_opens};
     let opens = |bytes: usize| {

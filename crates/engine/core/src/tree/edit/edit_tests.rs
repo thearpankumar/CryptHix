@@ -219,7 +219,7 @@ fn run<E: Entry>(
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn edits_equal_a_build_from_nothing_with_natural_cuts() {
     for seed in 0..12 {
         run::<Item>(SMALL, split(), seed, 60, 200, 25);
@@ -227,7 +227,7 @@ fn edits_equal_a_build_from_nothing_with_natural_cuts() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn edits_equal_a_build_from_nothing_when_every_cut_is_forced() {
     let limits = NodeLimits::sized(5, 1 << 21);
     for seed in 0..6 {
@@ -236,7 +236,7 @@ fn edits_equal_a_build_from_nothing_when_every_cut_is_forced() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn edits_equal_a_build_when_every_item_or_none_is_a_candidate() {
     for force in [Force::Always, Force::Never] {
         for seed in 0..6 {
@@ -246,14 +246,14 @@ fn edits_equal_a_build_when_every_item_or_none_is_a_candidate() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_empty_tree_grows_and_a_tree_empties() {
     run::<Item>(SMALL, split(), 99, 0, 30, 30);
     run::<Item>(SMALL, split(), 98, 3, 8, 40);
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn edits_equal_a_build_in_a_deep_tree() {
     let narrow = NodeLimits {
         fanout: 4,
@@ -267,7 +267,7 @@ fn edits_equal_a_build_in_a_deep_tree() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn edits_equal_a_build_when_sizes_force_the_cuts() {
     // Entries of 25 to 120 bytes in nodes of 300: size cuts fall between natural ones.
     // Candidates that a minimum of items suppresses, then a forced cut by size: the pairs of
@@ -298,7 +298,7 @@ fn edits_equal_a_build_when_sizes_force_the_cuts() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn ranges_the_front_the_end_and_everything_are_edited_like_single_entries() {
     for limits in [SMALL, NodeLimits::sized(5, 1 << 21)] {
         let mut fixture: Fixture<Item> = Fixture::new(limits, split(), (0..300).map(|k| k * 2));
@@ -369,7 +369,7 @@ fn limit_sets() -> Vec<(NodeLimits, &'static SplitKey)> {
 /// Removing all but a prefix, at every length, with a change that changes nothing beside it: the
 /// tree shrinks by one level or by several, and a kept node may become the root.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn removing_all_but_a_prefix_at_every_length_equals_a_build() {
     for (limits, key) in limit_sets() {
         for noop in 0..6u8 {
@@ -385,7 +385,7 @@ fn removing_all_but_a_prefix_at_every_length_equals_a_build() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn removing_all_but_a_suffix_at_every_length_equals_a_build() {
     for (limits, key) in limit_sets() {
         for noop in 0..3u8 {
@@ -401,7 +401,7 @@ fn removing_all_but_a_suffix_at_every_length_equals_a_build() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn removing_all_but_a_middle_range_at_every_length_equals_a_build() {
     for (limits, key) in limit_sets() {
         for noop in 0..3u8 {
@@ -425,7 +425,7 @@ fn removing_all_but_a_middle_range_at_every_length_equals_a_build() {
 
 /// A removal that shrinks the tree and a later edit that grows it again.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_tree_that_shrank_grows_again_and_equals_a_build() {
     for (limits, key) in limit_sets() {
         for keep in [1u32, 2, 5, 17, 40] {
@@ -442,7 +442,7 @@ fn a_tree_that_shrank_grows_again_and_equals_a_build() {
 /// A removal of keys that are not in the tree, alone, anywhere: the old root stands and
 /// nothing is written.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn removals_of_missing_keys_alone_return_the_old_root_and_write_nothing() {
     for (limits, key) in limit_sets() {
         let mut f: Fixture<Item> = Fixture::new(limits, key, (0..80).map(|k| k * 2));
@@ -462,7 +462,7 @@ fn removals_of_missing_keys_alone_return_the_old_root_and_write_nothing() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_change_that_changes_nothing_keeps_the_old_root_and_writes_nothing() {
     let mut fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..100).map(|k| k * 2));
     let before = fixture.store.len();
@@ -559,7 +559,7 @@ fn an_entry_that_fits_no_node_is_limit() {
 
 /// A tree of 2^16 entries in nodes of two has 16 levels and one entry more would need 17: `Limit`.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_tree_that_would_pass_sixteen_levels_is_limit() {
     let limits = NodeLimits::sized(2, 1 << 21);
     let all = |n: u32| -> BTreeMap<Vec<u8>, Option<Item>> {
@@ -580,7 +580,7 @@ fn a_tree_that_would_pass_sixteen_levels_is_limit() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_node_of_another_epoch_is_never_kept_and_its_tree_is_rebuilt_whole() {
     let fixture: Fixture<Item> =
         Fixture::new(NodeLimits::FORMAT_0, split(), (0..3000).map(|k| k * 2));
@@ -648,7 +648,7 @@ fn a_node_of_another_epoch_is_never_kept_and_its_tree_is_rebuilt_whole() {
 /// that stopped half way, FS-90): a commit edits it whatever its nodes name, by rebuilding it
 /// whole, and never fails with a format error.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_tree_that_is_part_way_through_a_re_seal_is_rebuilt_and_not_refused() {
     let mut both = ring();
     both.insert(
@@ -733,7 +733,7 @@ fn clustered<E: Entry>(limits: NodeLimits, seed: u64) {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn clustered_edits_equal_a_build_from_nothing() {
     let limits = NodeLimits {
         fanout: 40,
@@ -757,7 +757,7 @@ fn clustered_edits_equal_a_build_from_nothing() {
 /// keys, under limits that make three levels of them (narrow nodes, forced cuts only, every
 /// item or no item a candidate).
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn every_subset_of_a_small_set_of_keys_is_edited_into_every_other() {
     let narrow = NodeLimits {
         fanout: 3,
@@ -942,7 +942,7 @@ mod properties {
         /// Shrinks by one level and by several, grows again, and puts changes that change nothing
         /// beside real ones, in deep trees, under natural, forced and size cuts.
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn shrinking_growing_and_empty_changes_equal_a_build_from_nothing(
             pick in 0usize..6,
             start in 0u32..220,
@@ -964,7 +964,7 @@ mod properties {
         #![proptest_config(ProptestConfig::with_cases(cases(24)))]
 
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn edits_equal_a_sorted_map_and_a_build_from_nothing(
             pick in 0usize..7,
             start in 0u32..160,
@@ -1032,7 +1032,7 @@ fn a_split_key_of_another_kind_of_tree_is_binding() {
 /// A kept node that has one child (the tail of a level can) is not the root: the lowest node
 /// under it that has two children, or a leaf, is.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_kept_node_with_one_child_gives_the_root_to_the_node_below_it() {
     use crate::tree::node::Body;
     let mut checked = 0;
@@ -1118,7 +1118,7 @@ fn a_kept_node_with_one_child_gives_the_root_to_the_node_below_it() {
 /// changed to the smallest size in turn, under seven candidate rates and minimums; each edit must equal a build from nothing. A random batch of changes (the test above)
 /// rarely changes exactly that item alone, which is why it missed both safeguards.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_first_item_after_a_forced_cut_that_shrinks_or_goes_is_edited_like_a_build() {
     for (shift, min_items) in [
         (0u32, 2usize),
@@ -1199,7 +1199,7 @@ impl Entry for Long {
 /// of the level above, which follows a candidate the minimum suppressed. As at the leaves, an
 /// edit must start before the node that ends there (`ends_naturally`) and equal a build.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_edit_that_changes_the_first_key_of_a_node_is_edited_like_a_build_in_the_inner_levels() {
     // Rates, minimums and node sizes found by a sweep of the sizes: the first three catch a
     // missing check of the gap before the last candidate, the last two (rate 1/16, minimum 16,
@@ -1328,7 +1328,7 @@ mod feeds {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn an_exact_feed_edits_exactly_as_the_map_does() {
         for seed in 0..8 {
             let mut fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..60).map(|k| k * 2));
@@ -1382,7 +1382,7 @@ mod feeds {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_error_of_the_stream_is_the_edits_error() {
         let fixture: Fixture<Item> = Fixture::new(SMALL, split(), (0..60).map(|k| k * 2));
         for fail_at in 0..3 {
@@ -1439,7 +1439,7 @@ mod feeds {
 
     /// The error of a stream is the error of the rebuild an edit falls back to, too.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_error_of_the_stream_is_the_rebuilds_error_too() {
         let fixture: Fixture<Item> =
             Fixture::new(NodeLimits::FORMAT_0, split(), (0..3000).map(|k| k * 2));
@@ -1473,7 +1473,7 @@ mod feeds {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_rebuild_after_an_edit_gives_up_reads_the_same_stream_again() {
         // A tree whose root and inner nodes name epoch 3 and whose leaves still name epoch 2
         // (a re-seal part way, FS-90): the edit stores nodes and gives up at a leaf, and the

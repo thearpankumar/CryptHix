@@ -61,7 +61,7 @@ fn commit_after(damage: impl FnOnce(&Arc<MemoryBackend>, &[StoreKey]) + 'static)
 /// Every pack of nodes of the base is damaged when the check starts: the commit read them all
 /// before, and the check reads them from the medium and finds them wrong.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_node_changed_on_the_medium_after_the_commit_read_it_stops_the_commit() {
     assert!(
         !commit_after(|backend, keys| {
@@ -79,7 +79,7 @@ fn a_node_changed_on_the_medium_after_the_commit_read_it_stops_the_commit() {
 
 /// With the medium left alone the same commit succeeds, so the refusal is the damage's.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_same_commit_with_the_medium_unchanged_succeeds() {
     assert!(commit_after(|_, _| {}));
 }

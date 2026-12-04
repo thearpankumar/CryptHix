@@ -82,7 +82,7 @@ const SMALL: NodeLimits = NodeLimits {
 proptest! {
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_writer_cuts_where_the_model_does(
         sizes in proptest::collection::vec((4usize..40, 0usize..600), 1..400),
     ) {
@@ -103,7 +103,7 @@ proptest! {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn natural_boundaries_cut_a_big_level_into_nodes_of_at_least_the_minimum() {
     let limits = NodeLimits::FORMAT_0;
     let entries = fats(20_000, 8, 60);
@@ -119,7 +119,7 @@ fn natural_boundaries_cut_a_big_level_into_nodes_of_at_least_the_minimum() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_candidate_too_close_to_the_last_one_cuts_nothing_and_counts_from_the_last_candidate() {
     // Small nodes with a minimum of 3 and a candidate in four: the model and the writer agree
     // on every prefix of a long run, and no closed node is under the minimum.
@@ -140,7 +140,7 @@ fn a_candidate_too_close_to_the_last_one_cuts_nothing_and_counts_from_the_last_c
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_key_under_which_every_item_is_a_candidate_cuts_nowhere_but_at_the_bounds() {
     // Every item is a candidate, so each is one item after the last: never the minimum of 16.
     let limits = NodeLimits::FORMAT_0;
@@ -153,7 +153,7 @@ fn a_key_under_which_every_item_is_a_candidate_cuts_nowhere_but_at_the_bounds() 
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_key_under_which_no_item_is_a_candidate_cuts_nowhere_but_at_the_bounds() {
     let limits = NodeLimits::FORMAT_0;
     let entries = fats(10_000, 8, 20);
@@ -223,7 +223,7 @@ fn check_bounds(entries: &[Fat], label: &str) {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_bounds_hold_for_the_largest_the_smallest_and_mixed_entries_under_every_key() {
     // 1,000 of the largest entries (a size cut every 227), then very small ones, then mixed.
     check_bounds(
@@ -242,7 +242,7 @@ fn the_bounds_hold_for_the_largest_the_smallest_and_mixed_entries_under_every_ke
 
 proptest! {
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_bounds_hold_for_keys_with_long_shared_prefixes_runs_and_any_sizes(
         shapes in proptest::collection::vec((4usize..300, 0usize..9000), 1..300),
         prefix in 0usize..200,

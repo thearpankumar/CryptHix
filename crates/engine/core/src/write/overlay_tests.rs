@@ -314,7 +314,7 @@ fn rename(from: &str, to: &str) -> Op {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_rename_there_and_back_and_of_a_renamed_folder() {
     run(&[
         vec![rename("a", "c"), rename("c", "a")],
@@ -334,7 +334,7 @@ fn a_rename_there_and_back_and_of_a_renamed_folder() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn names_that_sort_between_a_folder_and_its_children() {
     run(&[
         vec![rename("a", "a1")],
@@ -352,7 +352,7 @@ fn names_that_sort_between_a_folder_and_its_children() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn changes_inside_a_moved_or_removed_folder_before_and_after_it() {
     run(&[
         vec![
@@ -379,7 +379,7 @@ fn changes_inside_a_moved_or_removed_folder_before_and_after_it() {
 /// removal took out do not come back at the new place (a rename of a region a hole already
 /// took out has nothing to carve).
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_rename_of_a_path_put_over_a_removed_folder_moves_only_what_was_put() {
     run(&[
         vec![
@@ -408,7 +408,7 @@ fn a_rename_of_a_path_put_over_a_removed_folder_moves_only_what_was_put() {
 /// A folder moved into another that is then moved takes the holes cut out of it along: what was
 /// removed from it after the first move stays removed after the second.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_folder_moved_into_another_that_is_moved_keeps_what_was_removed_from_it() {
     run(&[
         vec![
@@ -428,7 +428,7 @@ fn a_folder_moved_into_another_that_is_moved_keeps_what_was_removed_from_it() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_removed_entry_is_not_held_for_a_path_the_base_never_had() {
     run(&[vec![
         Op::Remove("nope".to_string()),
@@ -446,7 +446,7 @@ fn a_removed_entry_is_not_held_for_a_path_the_base_never_had() {
 /// of explicit and moved entries, and that a removed folder is skipped by one seek and not by
 /// walking its entries.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn removals_of_missing_paths_hold_nothing_and_put_below_sees_what_changes_put() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -535,7 +535,7 @@ fn removals_of_missing_paths_hold_nothing_and_put_below_sees_what_changes_put() 
 /// checks of the writer rules, the edit and the final check each read the stream (the first two
 /// of one feed), and a point change costs the base a lookup each time otherwise.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_feed_looks_a_changed_path_up_in_the_base_once_however_often_it_is_read() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -594,7 +594,7 @@ fn a_feed_looks_a_changed_path_up_in_the_base_once_however_often_it_is_read() {
 /// source through the overlay's batch) and then streamed: the stream reads the source from the
 /// base as many times as a stream of the same overlay with its batch dropped does.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_stream_reads_the_source_of_a_moved_entry_from_the_base_and_not_from_the_applying_batch() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -646,7 +646,7 @@ fn a_stream_reads_the_source_of_a_moved_entry_from_the_base_and_not_from_the_app
 /// the segment it is at and not one for each of them. A merge that began every segment at once
 /// held an entry for each of the segments and then a batch beside them.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_walk_over_many_moved_folders_holds_the_entries_of_the_one_it_is_at() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -703,7 +703,7 @@ fn a_walk_over_many_moved_folders_holds_the_entries_of_the_one_it_is_at() {
 /// folder holds, and the same folder renamed over and over holds the same: where a removal was
 /// kept for every path of the folder and every rename grew it.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_change_of_a_folder_holds_a_few_segments_and_holes_and_no_entries() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -777,7 +777,7 @@ mod random {
         #![proptest_config(ProptestConfig::with_cases(cases(16)))]
 
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn random_changes_of_folders_give_the_answers_of_a_map(
             rounds in prop::collection::vec(
                 prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..10),

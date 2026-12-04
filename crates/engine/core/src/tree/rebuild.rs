@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_changed_tree_has_the_bytes_of_a_tree_built_from_the_new_content() {
         let old = map_of((0..9000).map(|i| i * 2));
         let mut changes = BTreeMap::new();
@@ -303,7 +303,7 @@ mod tests {
             /// and the node bytes of a tree built from the model (a sorted map) with the
             /// same changes applied.
             #[test]
-            #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+            #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
             fn a_rebuilt_tree_is_the_tree_of_the_model(
                 old in btree_set(0u32..300, 0..120),
                 changes in btree_map(0u32..320, proptest::option::of(0u8..255), 0..60),
@@ -503,7 +503,7 @@ mod tests {
             /// the changes and whether they come at once or one by one in reverse, and no
             /// entry is refused.
             #[test]
-            #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+            #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
             fn build_and_rebuild_give_the_nodes_of_the_model(
                 old in btree_map(0u32..200, (4usize..40, 0usize..250), 0..60),
                 changes in btree_map(0u32..220, proptest::option::of((4usize..40, 0usize..250)), 0..30),
@@ -570,7 +570,7 @@ mod tests {
             /// references it is given, not on how the tree came to be, so a rebuild gives the
             /// nodes of a fresh build, every node is within the bound and reads back.
             #[test]
-            #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+            #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
             fn mixed_reference_widths_give_the_same_nodes_whatever_the_history(
                 old in btree_map(0u32..200, (4usize..40, 0usize..250), 0..60),
                 changes in btree_map(0u32..220, proptest::option::of((4usize..40, 0usize..250)), 0..30),
@@ -595,7 +595,7 @@ mod tests {
         }
 
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn a_rebuild_that_removes_most_entries_merges_the_small_leaves() {
             let limits = limits(4096, 0);
             let old: BTreeMap<u32, Fat> = (0..400).map(|k| (k, fat(k, (0, 150)))).collect();

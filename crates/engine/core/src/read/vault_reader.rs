@@ -625,7 +625,7 @@ mod tests {
     /// A reader that is told the final check has begun but was given no cache for it never falls
     /// back to the cache of the commit's own reads: it reads the medium (FS-88).
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_final_phase_without_a_cache_of_its_own_reads_the_medium() {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();
@@ -669,7 +669,7 @@ mod tests {
     /// entry of a directory of 3,000, with the first 2,000 removed it looks at 2,001, and with all
     /// of them removed it has looked at every one and finds none.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_first_entry_below_a_directory_is_found_without_walking_the_rest() {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();

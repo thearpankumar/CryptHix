@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn small_pack_is_the_smallest_class_and_opens_to_its_entries() {
         let a = vec![0xaa; 100];
         let b = vec![0xbb; 5000];
@@ -256,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_class_grows_with_the_blobs() {
         // 1 MiB of blob plus the header and trailer does not fit 2^20.
         let big = vec![1u8; 1 << 20];
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_largest_blob_fits_the_largest_class_and_one_more_byte_does_not() {
         let largest = vec![7u8; usize::try_from(MAX_BLOB_LEN).expect("fits")];
         let built = build(&[(data_key(1), &largest)]);
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_sealed_header_grows_at_exactly_4096_bytes() {
         let fits = 4096 - OVERHEAD;
         assert_eq!(header_len(&entries_with_cbor_len(fits)), Ok(4096));
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn packs_with_few_and_many_entries_round_trip_across_the_header_edges() {
         let blob = vec![0x5a; 72];
         let mut seen = Vec::new();
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn two_blobs_fill_the_largest_class_to_the_byte() {
         // Two blobs that fill the largest class to the byte beside a 4096-byte header, then one
         // byte more: that is over the limit and nothing is written.
@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn fill_is_random_and_the_header_is_at_the_end() {
         let blob = vec![0u8; 100];
         let one = build(&[(data_key(1), &blob)]);

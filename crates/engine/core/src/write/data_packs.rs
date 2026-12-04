@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_read_back_passes_when_the_stored_chunks_are_the_source() {
         let data = text(900_000, 1);
         let blobs = seal_two(&keys(5), &data);
@@ -319,7 +319,7 @@ mod tests {
     /// A fault in chunking or compression: what was sealed is not what the source held, though
     /// every blob is perfectly valid. Only comparing with the source finds it (FS-88, T-91).
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_chunk_that_differs_from_the_source_before_sealing_is_caught() {
         let data = text(900_000, 1);
         let mut wrong = data.clone();
@@ -338,7 +338,7 @@ mod tests {
     /// A fault in sealing: a blob sealed under other keys than the object's, or with a blob ID
     /// that is not the MAC of its chunk, does not open as the object's chunk.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_blob_sealed_wrongly_is_caught_by_opening_it() {
         let data = text(900_000, 1);
         let cut = {
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_plaintext_held_is_wiped_after_every_pack_and_on_failure() {
         let data = text(900_000, 1);
         let blobs = seal_two(&keys(5), &data);
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_pack_fills_and_the_next_blob_starts_another_with_plaintext_bounded() {
         // Plaintext held may not pass the bound: 3 MiB limit forces a pack per 1 MiB chunk.
         let limits = WriterLimits {

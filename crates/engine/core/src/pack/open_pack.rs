@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn crafted_valid_pack_opens() {
         let blob = [0u8; 172];
         let pack = crafted(&[entry(1, 0, 100), entry(2, 100, 72)], &[&blob]);
@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn pack_length_must_be_its_class() {
         let pack = good();
         layout(&open(&pack.bytes()[1..]));
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn header_length_must_be_a_power_of_two_of_at_least_4096_that_fits() {
         let pack = good();
         let n = pack.bytes().len();
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn entries_must_be_in_bounds_sorted_and_apart() {
         let body_end = (1u64 << CLASS) - 4 - 4096;
         let cases = [
@@ -251,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_loc_key_must_fit_the_packs_kind() {
         // A 33-byte meta key in a data pack, and a 49-byte data key in a meta pack.
         let meta = PackEntry::new(
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_blob_comes_only_from_an_entry_in_the_body() {
         let pack = good();
         let verified = VerifiedPack::new(pack.bytes(), pack.size_class());
@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn wrong_key_vault_pack_or_kind_does_not_open() {
         let pack = good();
         let decrypt = Err(ReadError::Format(FormatError::Decrypt));
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_changed_header_byte_does_not_open() {
         let pack = good();
         let n = pack.bytes().len();

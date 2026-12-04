@@ -285,7 +285,7 @@ mod tests {
     /// again from what the medium gave (FS-88, FS-63, FS-64): four passes over the bytes of a
     /// pack, where a record that hashed the pack again was a fifth.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn writing_a_pack_hashes_its_bytes_four_times() {
         use crate::table::test_support::pack_id;
         use crate::tree::test_support::ring;

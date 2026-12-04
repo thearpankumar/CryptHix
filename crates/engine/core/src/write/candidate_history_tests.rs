@@ -475,7 +475,7 @@ fn history_with_cache(seed: u64, steps: usize, cache: usize) -> Tally {
 /// The same histories with a cache of verified nodes that is off, holds about one node or a few:
 /// the exact reuse rule decides from what the commit read, whatever the cache could keep.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn histories_with_changing_candidates_hold_with_a_cache_of_any_size() {
     std::thread::scope(|scope| {
         let handles: Vec<_> = [0usize, 14_000, 60_000]
@@ -494,7 +494,7 @@ fn histories_with_changing_candidates_hold_with_a_cache_of_any_size() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_long_random_history_with_changing_candidates_never_leaves_a_needed_pack_a_candidate() {
     // One thread a seed (the node limits of a test are thread-local: each sets its own).
     let tallies: Vec<Tally> = std::thread::scope(|scope| {

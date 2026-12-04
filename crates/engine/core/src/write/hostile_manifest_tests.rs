@@ -29,7 +29,7 @@ fn commit_with(lie: ManifestLie) -> (Result<(), WriteError>, usize) {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_chunk_length_the_format_does_not_allow_is_refused_when_the_file_is_opened() {
     for (lie, error) in [
         (
@@ -62,7 +62,7 @@ fn a_chunk_length_the_format_does_not_allow_is_refused_when_the_file_is_opened()
 /// With no lie the same commit succeeds, so the refusals above are the lengths' and nothing
 /// else's.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_same_commit_without_a_lie_succeeds() {
     let (outcome, shards) = commit_with(ManifestLie::default());
     assert_eq!(outcome, Ok(()));
@@ -73,7 +73,7 @@ fn the_same_commit_without_a_lie_succeeds() {
 /// a manifest that differs (the seam changes what the writer expects, not what it sealed) is
 /// refused as a failed read-back, and nothing is put as a root.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_manifest_that_reads_back_as_another_is_a_failed_read_back() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
@@ -91,7 +91,7 @@ fn a_manifest_that_reads_back_as_another_is_a_failed_read_back() {
 /// what the chunks opened to. Without that last call every chunk would open and the commit
 /// would sign a manifest no reader could finish (FS-88, FS-69).
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_plaintext_mac_that_is_not_the_sources_stops_the_commit_at_the_end_of_the_read() {
     let (outcome, _) = commit_with(ManifestLie {
         mac: true,
@@ -105,7 +105,7 @@ fn a_plaintext_mac_that_is_not_the_sources_stops_the_commit_at_the_end_of_the_re
 /// goes through (a reused blob under a wrong hash would fail the commit's own read of the new
 /// file).
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_chunk_whose_blob_is_not_the_hash_of_its_manifest_is_stored_again_and_not_reused() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();

@@ -86,7 +86,7 @@ fn stopped(broken: Broken, changes: Vec<Change<'static>>) {
 /// An overlay that loses the removal of a folder: the edit and the check that reads the same
 /// overlay agree that nothing changed, and only an evaluation of its own sees the folder stay.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_a_removal_stops_the_commit() {
     refused(
         Broken::of(Lose::Removals),
@@ -96,7 +96,7 @@ fn an_overlay_that_loses_a_removal_stops_the_commit() {
 
 /// The same for a move.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_a_move_stops_the_commit() {
     refused(
         Broken::of(Lose::Moves),
@@ -109,7 +109,7 @@ fn an_overlay_that_loses_a_move_stops_the_commit() {
 
 /// A removal of a folder inside other changes, a single removal beside it.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_a_removal_among_other_changes_stops_the_commit() {
     refused(
         Broken::of(Lose::Removals),
@@ -123,7 +123,7 @@ fn an_overlay_that_loses_a_removal_among_other_changes_stops_the_commit() {
 
 /// With the overlay whole, the same changes commit: the evaluation agrees with it.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_same_changes_commit_with_the_overlay_whole() {
     for changes in [
         vec![Change::RemoveTree(path("a"))],
@@ -156,7 +156,7 @@ fn the_same_changes_commit_with_the_overlay_whole() {
 /// An overlay that loses an entry put beside a folder change: the places the removals and moves
 /// start from do not cover it, the commit's own record of what it put does.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_a_put_beside_a_folder_change_stops_the_commit() {
     refused(
         Broken::of(Lose::Puts),
@@ -170,7 +170,7 @@ fn an_overlay_that_loses_a_put_beside_a_folder_change_stops_the_commit() {
 /// Two removals of folders, the first one correct: the walk of the first must not end the
 /// check, so the lost removal of the second is found.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_only_the_second_removal_stops_the_commit() {
     refused(
         Broken::at(Lose::Removals, "b"),
@@ -185,7 +185,7 @@ fn an_overlay_that_loses_only_the_second_removal_stops_the_commit() {
 
 /// The same for the second move.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_only_the_second_move_stops_the_commit() {
     refused(
         Broken::at(Lose::Moves, "b"),
@@ -206,7 +206,7 @@ fn an_overlay_that_loses_only_the_second_move_stops_the_commit() {
 /// on to the next place a change starts from, `a/f20`, whose entry lies in a node the commit
 /// keeps.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_lost_removal_is_found_after_names_that_sort_beside_the_folder() {
     refused(
         Broken::at(Lose::SingleRemovals, "a/f20"),
@@ -223,7 +223,7 @@ fn a_lost_removal_is_found_after_names_that_sort_beside_the_folder() {
 
 /// A removal of one path is held as a hole in a segment, so it needs the same check.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_the_removal_of_one_path_stops_the_commit() {
     refused(
         Broken::of(Lose::SingleRemovals),
@@ -237,7 +237,7 @@ fn an_overlay_that_loses_the_removal_of_one_path_stops_the_commit() {
 
 /// The folders a put or a move makes above its path are entries the commit owes too.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_the_folders_made_above_a_path_stops_the_commit() {
     stopped(
         Broken::of(Lose::Parents),
@@ -254,7 +254,7 @@ fn an_overlay_that_loses_the_folders_made_above_a_path_stops_the_commit() {
 
 /// A put lost in a commit of puts alone is found too.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_overlay_that_loses_a_put_in_a_commit_of_puts_stops_the_commit() {
     refused(
         Broken::of(Lose::Puts),
@@ -380,7 +380,7 @@ fn target() -> crate::index::SymlinkTarget {
 /// The indexed evaluation equals the plain walk over every step, for random lists of changes
 /// over names that sort beside each other, for every name and a few below them.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_indexed_evaluation_equals_the_walk_over_every_step() {
     const NAMES: [&str; 9] = ["a", "a-x", "a/b", "a/b/c", "a0", "b", "b/c", "c/d", "m"];
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -419,7 +419,7 @@ fn the_indexed_evaluation_equals_the_walk_over_every_step() {
 /// number of removals either (a removed key, and where a base key ends up, each look at the
 /// removals of that path and at the few removals of folders and moves).
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_cost_of_a_key_does_not_follow_the_removals_of_single_paths() {
     use crate::write::folder_oracle::VISITS;
 
@@ -453,7 +453,7 @@ fn the_cost_of_a_key_does_not_follow_the_removals_of_single_paths() {
 /// folder, the evaluation of every put's path looks at a few steps for each, never at every put
 /// (a walk over all steps for each key is the square of the commit's changes).
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_cost_of_a_key_follows_the_folder_changes_and_not_the_puts() {
     use crate::write::folder_oracle::VISITS;
 
@@ -519,7 +519,7 @@ fn measure_the_evaluation_at_the_most_changes() {
 /// keys between, before, after and far past the entries, in any order, and in key order it reads
 /// the tree once for a batch of keys and not once for each key.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_cursor_answers_as_the_tree_does_and_reads_once_for_a_batch() {
     use crypthix_testkit::{Fault, FaultBackend};
     use crypthix_types::backend::ReadMode;
@@ -631,7 +631,7 @@ fn tree_of<'v>(
 /// The folders above the target of a move are compared with what the commit made: a new tree
 /// without them is `Binding`, with no base to walk (so nothing else of the check can find it).
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_folders_above_the_target_of_a_move_are_compared() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
@@ -651,7 +651,7 @@ fn the_folders_above_the_target_of_a_move_are_compared() {
 /// Where a base key ends up is compared too: a tree that dropped the folder and never made it at
 /// its new path passes the comparisons of the old path and fails this one alone.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn where_a_moved_key_ends_up_is_compared() {
     let vault = TestVault::new();
     let (base_backend, new_backend) = (MemoryBackend::new(), MemoryBackend::new());

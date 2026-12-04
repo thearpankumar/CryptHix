@@ -396,7 +396,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_rename_there_and_back_and_of_a_renamed_folder() {
         let refused = rounds(&[
             vec![rename("a", "c"), rename("c", "a")],
@@ -408,7 +408,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn names_that_sort_just_before_and_after_a_folder_are_left_alone() {
         let refused = rounds(&[
             vec![rename("a", "a1")],
@@ -423,7 +423,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn changes_inside_a_moved_or_removed_folder_before_and_after_it() {
         let refused = rounds(&[
             vec![
@@ -453,7 +453,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_folder_removed_and_made_again_and_puts_and_links_over_removed_entries() {
         let refused = rounds(&[
             vec![Op::RemoveTree(p("b")), Op::Mkdir(p("b")), put("b/f0", 8)],
@@ -474,7 +474,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_path_put_over_a_removed_folder_and_renamed_moves_only_what_was_put() {
         let refused = rounds(&[
             vec![Op::RemoveTree(p("a")), put("a", 1), rename("a", "x")],
@@ -489,7 +489,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_path_put_below_a_removed_folder_and_renamed_moves_only_what_was_put() {
         let refused = rounds(&[
             vec![
@@ -510,7 +510,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_folder_moved_into_another_that_is_moved_keeps_what_was_removed_from_it() {
         let refused = rounds(&[
             vec![
@@ -525,7 +525,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_put_continues_the_committed_version_and_a_second_put_of_a_path_is_refused() {
         let refused = rounds(&[
             vec![put("a/f0", 1), put("new", 3)],
@@ -540,7 +540,7 @@ mod scripts {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn refusals_give_path_and_put_no_root() {
         let refused = rounds(&[
             // A missing source, a target that exists, the new place inside the old one, the same
@@ -606,7 +606,7 @@ mod random {
         /// Random lists of changes of folders and files in a vault of small nodes: the result
         /// equals the map, every refusal is `Path` with no root put.
         #[test]
-        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+        #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
         fn random_changes_of_folders_equal_the_model(
             rounds in prop::collection::vec(
                 prop::collection::vec((any::<u8>(), any::<u32>(), any::<u32>()), 1..8),

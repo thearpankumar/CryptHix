@@ -106,7 +106,7 @@ fn walk(
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_walk_reads_exactly_the_new_nodes_and_not_the_kept_ones() {
     let e = edited(300, &[(101, Some(7))]);
     assert!(!e.new.is_empty());
@@ -119,7 +119,7 @@ fn the_walk_reads_exactly_the_new_nodes_and_not_the_kept_ones() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_new_node_that_the_walk_does_not_reach_is_left_out_of_what_it_reaches() {
     let e = edited(300, &[(101, Some(7))]);
     // A node written that no path from the new root leads to.
@@ -138,7 +138,7 @@ fn a_new_node_that_the_walk_does_not_reach_is_left_out_of_what_it_reaches() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_node_that_is_neither_new_nor_in_the_base_tree_is_refused() {
     let e = edited(300, &[(101, Some(7))]);
     // The same edit checked against a base of other content: its kept nodes are not that tree's.
@@ -162,7 +162,7 @@ fn a_node_that_is_neither_new_nor_in_the_base_tree_is_refused() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_kept_node_that_names_another_epoch_than_the_active_one_is_refused() {
     let e = edited(300, &[(101, Some(7))]);
     let walked = walk(&e, &e.new_root, &e.new, &e.base, epoch(3));
@@ -173,7 +173,7 @@ fn a_kept_node_that_names_another_epoch_than_the_active_one_is_refused() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_root_that_is_not_new_must_be_the_base_root() {
     let e = edited(300, &[(101, Some(7))]);
     let none = HashSet::new();
@@ -232,7 +232,7 @@ fn level_one() -> (Edited, Vec<ChildSpec>) {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn every_field_of_a_link_to_a_kept_node_is_checked_against_the_base_tree() {
     let (e, leaves) = level_one();
     let honest = hand_made(&e, &leaves);
@@ -390,7 +390,7 @@ fn kept_roots() -> Vec<(u32, Edited)> {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_kept_lower_node_of_the_base_tree_is_accepted_as_the_new_root() {
     for (keep, e) in kept_roots() {
         let reached = walk(&e, &e.new_root, &e.new, &e.base, epoch(2));
@@ -399,7 +399,7 @@ fn a_kept_lower_node_of_the_base_tree_is_accepted_as_the_new_root() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_kept_root_is_refused_for_each_field_that_is_wrong() {
     let (_, e) = kept_roots()
         .into_iter()
@@ -507,7 +507,7 @@ fn chain(e: &Edited, level: u8, key: u32) -> (BlobRef, Vec<u8>, Vec<BlobId>) {
 /// A kept inner node of the base followed by a new node that starts inside its last leaf: the
 /// last leaf starts below the new bound and ends at or above it, found only down the right edge.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_kept_inner_node_whose_last_leaf_reaches_the_new_bound_is_refused_at_every_depth() {
     let e = edited(300, &[]);
     let keys = ring();
@@ -705,7 +705,7 @@ fn a_kept_node_listed_twice_and_an_empty_leaf_are_refused() {
 /// A node of the base tree with one child (the tail of a level can have one) is no root: a root has
 /// two children or more, and the root of the tree it makes is the node below it.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_kept_root_with_one_child_is_refused() {
     use crate::tree::node::Body;
     let mut refused = 0;

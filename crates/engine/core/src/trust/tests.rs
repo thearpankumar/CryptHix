@@ -136,7 +136,7 @@ fn a_config_round_trips_and_gives_its_chunker_seed() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_config_is_pinned_by_its_vault_id_and_its_signature() {
     let file = config(1);
     let other_vault = VaultId::try_from_bytes([9; 16]).expect("id");
@@ -181,7 +181,7 @@ fn a_config_is_pinned_by_its_vault_id_and_its_signature() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_config_below_the_devices_sequence_is_a_rollback() {
     let file = config(3);
     let at = |n: u64| Some(ConfigSeq::try_new(n).expect("seq"));
@@ -194,7 +194,7 @@ fn a_config_below_the_devices_sequence_is_a_rollback() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_writer_refuses_the_config_a_reader_would() {
     let build = |classes: Vec<u8>, features: Features| {
         let mut params = config_params(1, file_hash(b"set"));
@@ -240,7 +240,7 @@ fn open_cert(file: &[u8]) -> Result<VerifiedCertificate, ReadError> {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_certificate_round_trips_with_its_proof_of_possession() {
     let caps = CAPABILITY_SIGN_ROOT | CAPABILITY_SIGN_MANIFEST;
     let file = seal_certificate(&master(), &device_key(), &cert_params(caps, 2)).expect("seals");
@@ -273,7 +273,7 @@ fn a_certificate_round_trips_with_its_proof_of_possession() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_certificate_must_be_the_masters_and_this_vaults_and_untouched() {
     let file = seal_certificate(&master(), &device_key(), &cert_params(0b11, 1)).expect("seals");
     let other_master = SigningKey::from_seed(&[2; 32])
@@ -361,7 +361,7 @@ fn forged(
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_proof_of_possession_must_be_the_devices_over_exactly_the_fields() {
     let params = cert_params(0b11, 1);
     let device = device_key();
@@ -417,7 +417,7 @@ fn open_set(file: &[u8]) -> Result<VerifiedDeviceSet, ReadError> {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_device_set_is_sorted_signed_and_this_vaults() {
     let revoked_at = Some(RootSeq::try_new(7).expect("seq"));
     let file = seal_device_set(
@@ -462,7 +462,7 @@ fn a_device_set_is_sorted_signed_and_this_vaults() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_writer_refuses_a_set_a_reader_would() {
     let write = |devices| write_format(&seal_device_set(&master(), &set_params(devices)));
     let at = Some(RootSeq::try_new(1).expect("seq"));
@@ -486,7 +486,7 @@ fn a_writer_refuses_a_set_a_reader_would() {
 /// The whole chain with real files: certificate, device set, config, then a root signed by the
 /// device and read through the checked types.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_root_is_written_and_read_through_checked_files_only() {
     let cert_file = seal_certificate(
         &master(),
@@ -579,7 +579,7 @@ fn select(files: &[&[u8]], set: &VerifiedDeviceSet) -> Result<Vec<u8>, FormatErr
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_certificate_a_root_is_checked_against_is_the_newest_the_set_names() {
     let (a1, a2, b1) = (cert_of(1, 1, 11), cert_of(1, 2, 11), cert_of(2, 1, 12));
     let set = set_naming(&[(1, &a2), (2, &b1)]);

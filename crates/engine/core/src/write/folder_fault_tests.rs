@@ -115,7 +115,7 @@ fn lists() -> Vec<(&'static str, Vec<Change<'static>>, bool)> {
 /// error and no root is put, unless the fault had nothing to work on, and then the commit is
 /// the honest one and succeeds.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_fault_in_the_edit_of_a_folder_change_stops_the_commit_in_every_kind_of_change() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -175,7 +175,7 @@ fn a_fault_in_the_edit_of_a_folder_change_stops_the_commit_in_every_kind_of_chan
 /// change finds (`Binding`); the count would also be wrong (`Merkle`), and a root that still
 /// holds the folder is never put.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_lost_removal_leaves_an_entry_of_the_removed_folder_and_is_binding() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -218,7 +218,7 @@ fn duplicate(change: &Change<'static>) -> Change<'static> {
 /// entries, and a put for each too for a rename), and the commit still has the result of the
 /// change.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_commit_holds_no_entry_of_a_folder_it_removes_or_moves() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -258,7 +258,7 @@ fn the_commit_holds_no_entry_of_a_folder_it_removes_or_moves() {
 /// with `Path` before any root is put (FS-71), and one that makes it exactly as long as one may
 /// be is not.
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_rename_that_makes_a_path_too_long_is_refused_and_one_that_fits_is_not() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();

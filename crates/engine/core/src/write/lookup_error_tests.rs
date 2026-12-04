@@ -116,7 +116,7 @@ fn a_record_entry_of_another_blob_under_a_key_does_not_make_that_blob_stored() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn an_epoch_the_ring_does_not_hold_is_an_error_for_every_caller_and_never_safe() {
     let world = world();
     let blind = world.blind();
@@ -161,7 +161,7 @@ fn an_epoch_the_ring_does_not_hold_is_an_error_for_every_caller_and_never_safe()
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_blob_the_base_tree_does_not_hold_is_an_exact_error_unless_this_commit_stored_it() {
     let world = world();
     let read = reader(&world.vault, &world.backend, &world.root);
@@ -219,7 +219,7 @@ fn a_blob_the_base_tree_does_not_hold_is_an_exact_error_unless_this_commit_store
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_pack_the_table_does_not_list_is_never_safe_and_a_listed_one_is_told_by_its_shards() {
     let world = world();
     let mut read = reader(&world.vault, &world.backend, &world.root);
@@ -298,7 +298,7 @@ fn assert_moved(world: &World, next: &[u8]) {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_file_put_and_renamed_in_one_commit_works_with_an_open_gate() {
     let world = world();
     // A base with no list: the gate is open.
@@ -329,7 +329,7 @@ fn a_file_put_and_renamed_in_one_commit_works_with_an_open_gate() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_file_put_and_renamed_in_one_commit_works_with_the_list_carried_over() {
     let world = world();
     let next = committed(
@@ -342,7 +342,7 @@ fn a_file_put_and_renamed_in_one_commit_works_with_the_list_carried_over() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_file_put_and_renamed_in_one_commit_works_when_the_commit_changes_the_list() {
     let world = world();
     // A marking commit keeps the safe rule for everything of the base; a manifest it stored
@@ -362,7 +362,7 @@ fn a_file_put_and_renamed_in_one_commit_works_when_the_commit_changes_the_list()
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn renaming_a_file_of_the_base_while_the_list_changes_stays_refused() {
     let world = world();
     let result = world.vault.commit_marked(
@@ -378,7 +378,7 @@ fn renaming_a_file_of_the_base_while_the_list_changes_stays_refused() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn reading_a_blob_for_reuse_tells_a_missing_entry_from_an_error() {
     let world = world();
     let read = reader(&world.vault, &world.backend, &world.root);

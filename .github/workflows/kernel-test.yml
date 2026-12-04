@@ -5,7 +5,7 @@
 # (`cargo xtask kernel-test`, see docs/CONTRIBUTING.md). The accounting probe must report the
 # model each kernel is pinned for, so a kernel on the wrong side of the fix fails the run.
 #
-# Called by ci.yml (pull requests that touch the crypto crate, and master) and scheduled.yml.
+# Called by ci.yml (pull requests that touch the crypto crate, and master) and long-checks.yml.
 name: Kernel test
 
 on:

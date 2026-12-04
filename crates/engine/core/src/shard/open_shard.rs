@@ -132,7 +132,7 @@ mod tests {
     /// A pack from 1 MiB up is hashed on two threads; it opens, and every damage and every
     /// wrong expectation is the error it is for a small one.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_large_shard_opens_and_is_refused_as_a_small_one_is() {
         let blob = vec![5u8; 700_000];
         let pack = crate::pack::build_pack(
@@ -168,7 +168,7 @@ mod tests {
     /// A system that refuses the second thread is no failure: the pack is hashed on this thread,
     /// and a damaged one is still the error it is.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_large_shard_opens_when_the_system_refuses_a_thread() {
         let blob = vec![5u8; 700_000];
         let pack = crate::pack::build_pack(
@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_built_shard_opens_to_its_pack() {
         let pack = pack();
         let shard = build_shard(&keys(), &pack).expect("builds");
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_shard_whose_hash_is_not_its_id_is_discarded_first() {
         let pack = pack();
         let shard = build_shard(&keys(), &pack).expect("builds");
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_wrong_pack_hash_is_a_shard_hash_error() {
         let pack = pack();
         let shard = build_shard(&keys(), &pack).expect("builds");
@@ -258,14 +258,14 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn crafted_valid_shard_opens() {
         let (bytes, expect) = crafted(|_| (), 0);
         assert!(open_shard(&keys(), &expect, &bytes).is_ok());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn layout_rules_of_fs_62() {
         type Edit = Box<dyn Fn(&mut ShardHeader)>;
         let cases: Vec<(&str, Edit)> = vec![
@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn reserved_bytes_must_be_zero() {
         let pack = pack();
         let mut header = ShardHeader {
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn body_length_must_be_header_plus_stripe() {
         // A stripe one block short: body_len follows the file, stripe_len in the header does not.
         let (bytes, expect) = crafted(|_| (), 64);
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn wrong_keys_or_a_changed_header_do_not_open() {
         use crypthix_crypto::key::KdfKey;
         use crypthix_types::id::VaultId;
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_bad_preamble_is_its_own_error() {
         let pack = pack();
         let shard = build_shard(&keys(), &pack).expect("builds");
@@ -379,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn only_k_one_m_zero_is_read_in_phase_1() {
         let (bytes, mut expect) = crafted(
             |h| {
@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn the_headers_pack_hash_must_be_the_packs_even_when_the_record_agrees() {
         // The record holds the true hash, the sealed header another: both must match.
         let other = Hash32::try_from_bytes([1; 32]).expect("non-zero");

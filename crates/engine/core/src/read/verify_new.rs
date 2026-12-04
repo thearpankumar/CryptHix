@@ -377,7 +377,7 @@ mod tests {
     /// The roots of a second commit are checked against the first as a base, with nothing marked
     /// new: a tree whose root changed is refused, and a tree whose root is the base's is not.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_root_that_is_neither_new_nor_the_base_roots_is_refused_in_every_tree() {
         let vault = TestVault::new();
         let backend = MemoryBackend::new();
@@ -477,7 +477,7 @@ mod tests {
     /// A kept child of the location tree carries its pack's record, which must be the new pack
     /// table's: a table that has another record for that pack stops the check.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     #[expect(
         clippy::too_many_lines,
         reason = "one commit, its two readers and every wrong record"
@@ -629,7 +629,7 @@ mod tests {
     /// A kept lower node as the root of the new location tree: its record must be the new pack
     /// table's, and a root of another tree or kind is no node of the base tree at all.
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_kept_root_is_refused_for_a_wrong_record_tree_or_kind() {
         use crate::tree::TreeRoot;
         let (vault, backend, root1, root2) = two_commits();
@@ -704,13 +704,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn every_new_location_entry_and_pack_record_is_found_as_written() {
         assert!(check(|_, _| {}).is_ok());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_location_entry_that_names_another_pack_or_is_missing_or_not_removed_is_refused() {
         let binding = Err(ReadError::Format(FormatError::Binding));
         // Another pack.
@@ -756,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+    #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn a_pack_record_that_is_missing_or_differs_from_the_table_is_refused() {
         let binding = Err(ReadError::Format(FormatError::Binding));
         assert_eq!(

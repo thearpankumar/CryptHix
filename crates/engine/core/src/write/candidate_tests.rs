@@ -35,7 +35,7 @@ pub(super) fn some_file() -> Vec<Change<'static>> {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_candidate_tree_is_written_and_read_back_whole() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
@@ -108,7 +108,7 @@ fn format_of(result: Result<crate::read::CandidateSet, ReadError>) -> FormatErro
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_tree_of_three_levels_reads() {
     // About 50 entries a leaf and 50 children an inner node: 6,000 entries need three levels.
     let (vault, backend, root) = marked(6_000);
@@ -121,7 +121,7 @@ fn a_tree_of_three_levels_reads() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_root_over_the_bound_is_limit_before_anything_is_read_and_the_edge_reads() {
     let (vault, backend, root) = marked(300);
     let tree = root.gc_candidates().expect("names a tree").clone();
@@ -134,7 +134,7 @@ fn a_root_over_the_bound_is_limit_before_anything_is_read_and_the_edge_reads() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_root_that_lies_about_its_count_level_or_tree_is_an_exact_error() {
     let (vault, backend, root) = marked(300);
     let tree = root.gc_candidates().expect("names a tree").clone();
@@ -178,7 +178,7 @@ fn a_root_that_lies_about_its_count_level_or_tree_is_an_exact_error() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_damaged_or_missing_pack_is_an_exact_error() {
     let (vault, backend, root) = marked(300);
     let tree = root.gc_candidates().expect("names a tree").clone();
@@ -217,7 +217,7 @@ fn a_damaged_or_missing_pack_is_an_exact_error() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn no_tree_and_a_count_of_zero_are_no_candidates() {
     let (vault, backend, root) = marked(3);
     let reader = reader(&vault, &backend, &root);
@@ -469,7 +469,7 @@ fn kept(world: &Hostile, tree: usize, new: &(OpenedRoot, MemoryBackend)) -> usiz
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_candidate_that_no_node_or_chunk_of_the_commit_touches_stops_no_reuse() {
     // The list names a shard that no pack holds (a shard of nothing), and that of the data pack.
     let world = hostile(|shards| vec![shard(9_999), shards.data]);
@@ -483,7 +483,7 @@ fn a_candidate_that_no_node_or_chunk_of_the_commit_touches_stops_no_reuse() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn nodes_in_a_candidate_pack_are_stored_again_and_the_others_kept() {
     // A's meta pack holds the nodes of H's index and key table.
     let world = hostile(|shards| vec![shards.meta]);
@@ -556,7 +556,7 @@ fn change_big(world: &Hostile) -> (OpenedRoot, MemoryBackend) {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_chunk_is_reused_unless_its_pack_is_a_candidate() {
     // Unrelated candidate (the meta pack): the chunks of the previous version are reused.
     let world = hostile(|shards| vec![shards.meta]);
@@ -584,7 +584,7 @@ fn a_chunk_is_reused_unless_its_pack_is_a_candidate() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_rename_keeps_the_manifest_so_it_is_refused_when_its_pack_is_a_candidate() {
     let rename = |world: &Hostile| {
         NodeLimits::writing_with(SMALL, || {
@@ -618,7 +618,7 @@ fn a_rename_keeps_the_manifest_so_it_is_refused_when_its_pack_is_a_candidate() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_list_that_cannot_be_read_or_is_too_long_is_an_exact_error_and_no_shard_is_written() {
     let world = hostile(|shards| vec![shards.data]);
     let attempt = |limits: crate::write::WriterLimits, h: &OpenedRoot| {
@@ -694,7 +694,7 @@ fn node_is_in(
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_node_below_the_root_in_a_candidate_pack_is_not_kept_though_the_root_is_in_another() {
     // A2 rewrote the path to a few new files into a pack of its own, so the root of H's index
     // is there and most leaves are in A's pack, which is the candidate.
@@ -735,7 +735,7 @@ fn a_node_below_the_root_in_a_candidate_pack_is_not_kept_though_the_root_is_in_a
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn the_old_root_of_a_tree_the_commit_does_not_change_is_not_kept_in_a_candidate_pack() {
     // A directory is made: the index changes, the key table does not, so the key table's old
     // root would be kept as it is, and it lies in A's pack, the candidate.
@@ -764,7 +764,7 @@ fn the_old_root_of_a_tree_the_commit_does_not_change_is_not_kept_in_a_candidate_
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_list_over_the_bound_is_limit_before_any_node_is_read() {
     // The tree the root names does not exist: only a check of the count before the read gives
     // `Limit`; a read first would give `MissingKey`.
@@ -784,7 +784,7 @@ fn a_list_over_the_bound_is_limit_before_any_node_is_read() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_commit_that_changes_the_list_keeps_the_safe_rule_and_reuses_nothing() {
     // The new root drops the list of the base root: the marks of the base are not carried, so
     // nothing is reused (the safe rule): no node of any tree is kept.
@@ -814,7 +814,7 @@ fn a_commit_that_changes_the_list_keeps_the_safe_rule_and_reuses_nothing() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_new_list_that_cannot_be_read_is_an_exact_error_before_any_shard_is_written() {
     // A root that names a list nobody can read would make every later commit fail: the writer
     // reads a list it did not write, and refuses what a reader rejects.
