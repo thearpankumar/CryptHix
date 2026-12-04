@@ -4,7 +4,7 @@
 //! names a path, lookups, listings and attribute reads included (M-23), so a program that may
 //! not read a secret file does not learn that it exists. This crate ships no implementation:
 //! one that allows everything would turn the mount into a plain folder for every program of the
-//! owner. The daemon refuses to mount until the policy engine is wired in, and tests bring their
+//! owner. The daemon's mount process implements it with `crypthix-policy`, and tests bring their
 //! own.
 
 /// Who is asking, as the kernel reported it for this request.

@@ -12,7 +12,8 @@
 //!   order, when the file is flushed, synced or released ([`staging`]);
 //! - extended attributes are never stored or served (OQ-14).
 //!
-//! The vault is reached through [`backend::FsBackend`].
+//! The vault is reached through [`backend::FsBackend`]; in the daemon, the process that serves
+//! the kernel holds no key and reaches it through [`remote::RemoteBackend`].
 
 pub mod attr;
 pub mod backend;
@@ -32,6 +33,8 @@ pub mod mountpoint;
 #[cfg(target_os = "linux")]
 pub mod mounts;
 mod mutate;
+#[cfg(target_os = "linux")]
+pub mod remote;
 pub mod request;
 pub mod staging;
 mod state;
