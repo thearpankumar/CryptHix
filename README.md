@@ -19,7 +19,7 @@ Your editors, compilers and AI tools work on it unchanged. Thieves, malware and 
 
 ---
 
-> **Project status:** CryptHix is pre-alpha. The Phase 1 engine (encryption pipeline, key hierarchy, KEK rotation, local store) and the `crypthix` command line (`init`, `put`, `get`, `verify`, `rotate`, `status`) exist and are tested, but nothing has been audited, and nothing in this repository should be used to protect real data. The daemon (`crypthixd`, with a separate key-holder process and a local socket API) exists in Degraded mode only; the root helper, the filesystem mount, per-program policy, the guard, snapshots and remote backends are not built yet: the sections below that describe them describe the planned product. Unaudited cryptography is experimental until the external audit that gates 1.0.
+> **Project status:** CryptHix is pre-alpha. The Phase 1 engine (encryption pipeline, key hierarchy, KEK rotation, local store) and the `crypthix` command line (`init`, `put`, `get`, `verify`, `rotate`, `status`) exist and are tested, but nothing has been audited, and nothing in this repository should be used to protect real data. The daemon (`crypthixd`, with a separate key-holder process and a local socket API) exists in Degraded mode only. Program identity resolution and the per-program policy engine exist as a library (`crypthix-policy`) that nothing calls yet. The root helper, the filesystem mount, the guard, snapshots and remote backends are not built yet: the sections below that describe them describe the planned product. Unaudited cryptography is experimental until the external audit that gates 1.0.
 
 ## What it is
 
