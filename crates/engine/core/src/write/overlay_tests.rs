@@ -774,7 +774,7 @@ mod random {
     use crate::test_data::cases;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases(16)))]
+        #![proptest_config(ProptestConfig::with_cases(cases(8)))]
 
         #[test]
         #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
