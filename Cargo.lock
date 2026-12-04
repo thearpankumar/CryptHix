@@ -462,6 +462,9 @@ dependencies = [
 [[package]]
 name = "crypthix-fs"
 version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+]
 
 [[package]]
 name = "crypthix-gateway"
