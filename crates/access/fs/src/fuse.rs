@@ -15,6 +15,7 @@
 //! (`tests/kernel_mount.rs`, run at the end of a phase).
 
 use std::ffi::OsStr;
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -28,11 +29,13 @@ use fuser::{
     WriteFlags,
 };
 
+use rustix::fs::OFlags;
+
 use crate::attr::{Attr, SetAttr};
 use crate::backend::{FsBackend, NodeKind};
 use crate::decision::{Caller, Decision};
 use crate::errno::Errno;
-use crate::handlers::{FsCore, OpenFlags};
+use crate::handlers::{Existing, FsCore, OpenFlags};
 
 /// How long the kernel may keep an entry or attributes: not at all.
 pub const TTL: Duration = Duration::ZERO;
@@ -70,16 +73,17 @@ pub fn file_attr(attr: &Attr) -> FileAttr {
 }
 
 /// The access mode bits of an open, and the truncation bit.
-const ACCESS_MODE: i32 = 0o3;
-const O_TRUNC: i32 = 0o1000;
-const O_EXCL: i32 = 0o200;
+fn oflags(flags: i32) -> OFlags {
+    OFlags::from_bits_retain(u32::try_from(flags).unwrap_or(0))
+}
 
 /// What a kernel open asks for.
 #[must_use]
 pub fn open_request(flags: i32) -> OpenFlags {
+    let flags = oflags(flags);
     OpenFlags {
-        write: flags & ACCESS_MODE != 0,
-        truncate: flags & O_TRUNC != 0,
+        write: flags.intersection(OFlags::ACCMODE) != OFlags::RDONLY,
+        truncate: flags.contains(OFlags::TRUNC),
     }
 }
 
@@ -123,16 +127,15 @@ impl<B: FsBackend, D: Decision> FuseFs<B, D> {
     pub const fn core(&self) -> &FsCore<B, D> {
         &self.0
     }
+}
 
-    /// The caller of a request; `None` when the kernel sent no user (an idmapped mount), which
-    /// is never the owner's.
-    fn caller(req: &Request) -> Option<Caller> {
-        Some(Caller {
-            pid: req.pid(),
-            uid: req.uid()?,
-            gid: req.gid()?,
-        })
-    }
+/// The caller of a request; `None` when the kernel sent no user, which is never the owner's.
+fn caller_of(req: &Request) -> Option<Caller> {
+    Some(Caller {
+        pid: req.pid(),
+        uid: req.uid()?,
+        gid: req.gid()?,
+    })
 }
 
 /// Wraps an existing `/dev/fuse` descriptor, handed over by the helper that mounted, in a
@@ -166,9 +169,33 @@ pub fn invalidate<B: FsBackend, D: Decision>(
     Ok(())
 }
 
+/// The caller of a read or a write: a request that no process asked for (write-back of a
+/// mapped page, read-ahead) has user 0 or no user, whatever process the kernel was running in
+/// (measured in a kernel: user 0 and the process that called `msync`), and is the opener's,
+/// which the handlers check against the handle (M-1, T-03).
+fn io_caller(req: &Request) -> Option<Caller> {
+    match caller_of(req) {
+        Some(caller) if caller.is_kernel() => Some(Caller::kernel()),
+        Some(caller) => Some(caller),
+        None => req.uid().is_none().then(Caller::kernel),
+    }
+}
+
+macro_rules! io_caller_or_refuse {
+    ($req:expr, $reply:expr) => {
+        match io_caller($req) {
+            Some(caller) => caller,
+            None => {
+                $reply.error(KernelErrno::EACCES);
+                return;
+            }
+        }
+    };
+}
+
 macro_rules! caller_or_refuse {
     ($req:expr, $reply:expr) => {
-        match Self::caller($req) {
+        match caller_of($req) {
             Some(caller) => caller,
             None => {
                 $reply.error(KernelErrno::EACCES);
@@ -187,9 +214,15 @@ impl<B: FsBackend + 'static, D: Decision + 'static> Filesystem for FuseFs<B, D> 
     }
 
     fn destroy(&mut self) {
-        // What was written and not committed gets its last try; a failure is all there is to
-        // lose, and the mount is going away.
-        let _ = self.0.flush_all();
+        // What was written and not committed gets its last try. A file whose commit fails loses
+        // its changes with the mount: the count is told, never a path.
+        let lost = self.0.flush_all();
+        if lost > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "crypthix-fs: {lost} file(s) could not be committed when the mount ended"
+            );
+        }
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -390,7 +423,7 @@ impl<B: FsBackend + 'static, D: Decision + 'static> Filesystem for FuseFs<B, D> 
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let caller = caller_or_refuse!(req, reply);
+        let caller = io_caller_or_refuse!(req, reply);
         match self.0.read(&caller, fh.0, offset, size) {
             Ok(bytes) => reply.data(bytes.as_slice()),
             Err(e) => reply.error(error(e)),
@@ -409,11 +442,30 @@ impl<B: FsBackend + 'static, D: Decision + 'static> Filesystem for FuseFs<B, D> 
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let caller = caller_or_refuse!(req, reply);
+        let caller = io_caller_or_refuse!(req, reply);
         match self.0.write(&caller, fh.0, offset, data) {
             Ok(n) => reply.written(u32::try_from(n).unwrap_or(0)),
             Err(e) => reply.error(error(e)),
         }
+    }
+
+    /// A server-side copy is refused (`ENOSYS`): the kernel then copies through `read` and
+    /// `write`, so the policy is asked about the source and again about the destination, each
+    /// with the caller's identity, and the class of the destination is its own (M-1, T-09).
+    fn copy_file_range(
+        &self,
+        _req: &Request,
+        _ino_in: INodeNo,
+        _fh_in: FileHandle,
+        _offset_in: u64,
+        _ino_out: INodeNo,
+        _fh_out: FileHandle,
+        _offset_out: u64,
+        _len: u64,
+        _flags: fuser::CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        reply.error(KernelErrno::ENOSYS);
     }
 
     fn flush(
@@ -595,7 +647,11 @@ impl<B: FsBackend + 'static, D: Decision + 'static> Filesystem for FuseFs<B, D> 
             parent.0,
             name.as_bytes(),
             mode,
-            flags & O_EXCL != 0,
+            if oflags(flags).contains(OFlags::EXCL) {
+                Existing::Refuse
+            } else {
+                Existing::Open
+            },
         ) {
             Ok((entry, opened)) => reply.created(
                 &TTL,

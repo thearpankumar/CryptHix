@@ -14,7 +14,7 @@ mod common;
 use common::{ROOT, Rig, owner, rig};
 use crypthix_fs::backend::NodeKind;
 use crypthix_fs::errno::Errno;
-use crypthix_fs::handlers::{OpenFlags, RENAME_EXCHANGE, RENAME_NOREPLACE};
+use crypthix_fs::handlers::{Existing, OpenFlags, RENAME_EXCHANGE, RENAME_NOREPLACE};
 
 fn names(rig: &Rig, dir: &str) -> Vec<String> {
     let ino = if dir.is_empty() { ROOT } else { rig.ino(dir) };
@@ -108,7 +108,10 @@ fn a_directory_is_made_in_one_that_is_only_staged_after_its_file_is_flushed() {
     let rig = rig();
     let who = owner();
     let dir = rig.fs.mkdir(&who, ROOT, b"d").expect("mkdir").ino;
-    let (_, opened) = rig.fs.create(&who, dir, b"f", 0o644, true).expect("create");
+    let (_, opened) = rig
+        .fs
+        .create(&who, dir, b"f", 0o644, Existing::Refuse)
+        .expect("create");
     rig.fs.write(&who, opened.fh, 0, b"data").unwrap();
     // The directory has a child that exists only in memory: it cannot be removed.
     assert_eq!(rig.fs.rmdir(&who, ROOT, b"d"), Err(Errno::ENOTEMPTY));
@@ -127,7 +130,7 @@ fn unlink_removes_and_a_file_that_was_never_flushed_never_reaches_the_vault() {
     let commits = rig.backend.commit_count();
     let (_, opened) = rig
         .fs
-        .create(&who, ROOT, b"tmp", 0o644, true)
+        .create(&who, ROOT, b"tmp", 0o644, Existing::Refuse)
         .expect("create");
     rig.fs.write(&who, opened.fh, 0, b"scratch").unwrap();
     rig.fs.unlink(&who, ROOT, b"tmp").expect("unlink");
@@ -339,7 +342,7 @@ fn a_new_file_that_is_renamed_before_its_flush_lands_under_its_new_name() {
     let who = owner();
     let (_, opened) = rig
         .fs
-        .create(&who, ROOT, b"file.tmp", 0o644, true)
+        .create(&who, ROOT, b"file.tmp", 0o644, Existing::Refuse)
         .expect("create");
     rig.fs.write(&who, opened.fh, 0, b"payload").unwrap();
     rig.fs

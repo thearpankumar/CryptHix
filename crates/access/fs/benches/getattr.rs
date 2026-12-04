@@ -21,7 +21,7 @@ fn main() {
     let mut vault = open(&path, &id);
     fill(&mut vault, "d", 200);
     let fs = FsCore::new(
-        VaultBackend::new(Arc::new(Mutex::new(vault)), || common::NOW),
+        VaultBackend::new(Arc::new(Mutex::new(Some(vault))), || common::NOW),
         Everything,
         config(),
     );

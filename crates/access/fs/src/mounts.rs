@@ -11,7 +11,9 @@
 //! its mount is looked up in `/proc/self/mountinfo` by the mount ID the descriptor itself
 //! reports, and it must be a `fuse.crypthix` mount of that user at that very path.
 
+use std::error::Error;
 use std::ffi::CString;
+use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
@@ -127,6 +129,24 @@ pub enum UnmountError {
     Failed(io::Error),
 }
 
+impl fmt::Display for UnmountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotMounted => f.write_str("nothing of the helper's is mounted there"),
+            Self::Failed(error) => write!(f, "the system refused to unmount: {error}"),
+        }
+    }
+}
+
+impl Error for UnmountError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Failed(error) => Some(error),
+            Self::NotMounted => None,
+        }
+    }
+}
+
 /// What the helper does to the system.
 pub trait MountOps {
     /// Mounts a new FUSE file system on the directory `target`, for `user` and `group`, and
@@ -192,7 +212,13 @@ impl MountOps for KernelMounts {
             return Err(UnmountError::NotMounted);
         }
         // The descriptor names this mount and no other: what is unmounted is what was checked.
-        rustix::mount::unmount(at.as_str(), UnmountFlags::empty())
+        // The descriptor is itself a reference to the mount, which a plain unmount would find
+        // busy (measured in a kernel), and the mount point cannot be named again without a race
+        // that the descriptor exists to close: the unmount is lazy, so the mount leaves the
+        // tree at once and is cleaned up when the last program that still has a file or a
+        // working directory in it lets go. Every request of such a program still goes through
+        // the handlers and the policy.
+        rustix::mount::unmount(at.as_str(), UnmountFlags::DETACH)
             .map_err(|e| UnmountError::Failed(e.into()))
     }
 }

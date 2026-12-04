@@ -40,3 +40,11 @@ impl Errno {
     /// Operation not supported.
     pub const EOPNOTSUPP: Self = Self(95);
 }
+
+impl std::fmt::Display for Errno {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "error number {}", self.0)
+    }
+}
+
+impl std::error::Error for Errno {}

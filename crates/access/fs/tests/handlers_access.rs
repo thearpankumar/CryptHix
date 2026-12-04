@@ -16,7 +16,7 @@ use common::{ROOT, Rig, owner, rig, stranger};
 use crypthix_fs::attr::SetAttr;
 use crypthix_fs::decision::{Caller, Operation, Verdict};
 use crypthix_fs::errno::Errno;
-use crypthix_fs::handlers::{OpenFlags, RENAME_NOREPLACE};
+use crypthix_fs::handlers::{Existing, OpenFlags, RENAME_NOREPLACE};
 
 fn populated() -> Rig {
     let rig = rig();
@@ -61,7 +61,9 @@ fn a_foreign_user_is_refused_on_every_request_before_anything_else() {
         refused
     );
     assert_eq!(
-        rig.fs.create(&who, dir, b"n", 0o600, false).map(|_| ()),
+        rig.fs
+            .create(&who, dir, b"n", 0o600, Existing::Open)
+            .map(|_| ()),
         refused
     );
     assert_eq!(rig.fs.read(&who, fh, 0, 5).map(|_| ()), refused);
@@ -276,7 +278,9 @@ fn a_denied_directory_cannot_be_listed_and_denied_writes_and_opens_are_refused()
     rig.policy.rule("docs", &[Operation::Create], Verdict::Deny);
     let dir = rig.ino("docs");
     assert_eq!(
-        rig.fs.create(&owner(), dir, b"n", 0o600, false).map(|_| ()),
+        rig.fs
+            .create(&owner(), dir, b"n", 0o600, Existing::Open)
+            .map(|_| ()),
         Err(Errno::EACCES)
     );
     assert_eq!(
@@ -320,7 +324,9 @@ fn bad_names_are_refused_before_the_vault_or_the_policy_hear_of_them() {
             "{name:?}"
         );
         assert_eq!(
-            rig.fs.create(&who, dir, name, 0o600, false).map(|_| ()),
+            rig.fs
+                .create(&who, dir, name, 0o600, Existing::Open)
+                .map(|_| ()),
             Err(Errno::EINVAL)
         );
         assert_eq!(
@@ -347,7 +353,9 @@ fn bad_names_are_refused_before_the_vault_or_the_policy_hear_of_them() {
         Err(Errno::ENAMETOOLONG)
     );
     assert_eq!(
-        rig.fs.create(&who, dir, &long, 0o600, false).map(|_| ()),
+        rig.fs
+            .create(&who, dir, &long, 0o600, Existing::Open)
+            .map(|_| ()),
         Err(Errno::ENAMETOOLONG)
     );
     assert_eq!(
@@ -364,7 +372,11 @@ fn bad_names_are_refused_before_the_vault_or_the_policy_hear_of_them() {
     assert_eq!(rig.backend.backend_calls(), calls);
     // A name of exactly 255 bytes is fine.
     let exact = vec![b'y'; 255];
-    assert!(rig.fs.create(&who, dir, &exact, 0o600, false).is_ok());
+    assert!(
+        rig.fs
+            .create(&who, dir, &exact, 0o600, Existing::Open)
+            .is_ok()
+    );
     let _ = RENAME_NOREPLACE;
 }
 

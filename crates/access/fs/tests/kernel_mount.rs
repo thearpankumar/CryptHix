@@ -56,13 +56,16 @@ fn as_user(uid: u32, dir: &Path, script: &str) -> (bool, String, String) {
         .current_dir(dir)
         .uid(uid)
         .gid(uid)
-        .output()
-        .unwrap();
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+        .output();
+    // A user the mount refuses cannot even enter its directory: the program does not start.
+    match out {
+        Ok(out) => (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        Err(error) => (false, String::new(), error.to_string()),
+    }
 }
 
 #[test]
@@ -105,7 +108,7 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
     drop((dir, backend));
     let vault_dir = user_dir.join(crypthix_vault::session::hex(made.vault_id.as_bytes()));
     fs::rename(&staging, &vault_dir).unwrap();
-    let vault = Arc::new(Mutex::new(
+    let vault = Arc::new(Mutex::new(Some(
         HeldVault::open(
             &vault_dir,
             &made.vault_id,
@@ -113,9 +116,14 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
             Duration::from_secs(5),
         )
         .unwrap(),
-    ));
-    // The mount point belongs to the user.
-    let point = base.join("mnt");
+    )));
+    // The mount point belongs to the user, in a folder that every user can reach: the refusal of
+    // another user must come from the mount, not from the permissions of the path to it.
+    let reach = Path::new("/tmp").join(format!("ck-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&reach);
+    fs::create_dir_all(&reach).unwrap();
+    fs::set_permissions(&reach, fs::Permissions::from_mode(0o755)).unwrap();
+    let point = reach.join("mnt");
     fs::create_dir(&point).unwrap();
     fs::set_permissions(&point, fs::Permissions::from_mode(0o755)).unwrap();
     rustix::fs::chown(
@@ -175,10 +183,12 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
         vault
             .lock()
             .unwrap()
+            .as_mut()
+            .unwrap()
             .fs_read(b"f", 0, 10)
             .unwrap()
             .as_slice(),
-        b"hello"
+        b"hello\n"
     );
     // A secret file is opened with direct I/O, and reads back.
     let (ok, out, err) = as_user(
@@ -188,9 +198,16 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
     );
     assert!(ok, "{err}");
     assert_eq!(out, "TOKEN=1\n");
+    // A copy of a file goes through `read` and `write` (the mount refuses `copy_file_range`):
+    // `cp` falls back, and the content arrives.
+    let (ok, out, err) = as_user(USER, &point, "cp .env copy.txt && cat copy.txt");
+    assert!(ok, "{err}");
+    assert_eq!(out, "TOKEN=1\n");
     // The policy hides a path: it is not there, for lookup and for the listing.
     vault
         .lock()
+        .unwrap()
+        .as_mut()
         .unwrap()
         .fs_commit(
             vec![crypthix_vault::fs::FsChange::Put {
@@ -217,10 +234,28 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
             vault
                 .lock()
                 .unwrap()
+                .as_mut()
+                .unwrap()
                 .fs_read(b"m", 0, 5)
                 .unwrap()
                 .as_slice(),
             b"mmap!"
+        );
+        // A page written through a mapping that is closed with no `msync` reaches the vault as
+        // well: the kernel writes dirty pages back at `flush`, in the process's own context.
+        let script = "import mmap\nf=open('n','w+b');f.truncate(4096);mm=mmap.mmap(f.fileno(),4096);mm[0:5]=b'nosyn';mm.close();f.close()\n";
+        let (ok, _, err) = as_user(USER, &point, &format!("python3 -c \"{script}\""));
+        assert!(ok, "{err}");
+        assert_eq!(
+            vault
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .fs_read(b"n", 0, 5)
+                .unwrap()
+                .as_slice(),
+            b"nosyn"
         );
         // A secret file refuses a shared mapping.
         let script = "import mmap\nf=open('.env','r+b')\ntry:\n  mmap.mmap(f.fileno(),0)\n  print('mapped')\nexcept OSError:\n  print('refused')\n";
@@ -235,7 +270,7 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
     // Nobody else gets in: root and another user are refused by the kernel (no allow_other).
     let (ok, _, err) = as_user(0, &point, "ls");
     assert!(!ok && err.contains("Permission denied"), "root: {err}");
-    let (ok, _, err) = as_user(STRANGER, &base, &format!("ls {}", point.display()));
+    let (ok, _, err) = as_user(STRANGER, Path::new("/"), &format!("ls {}", point.display()));
     assert!(!ok && err.contains("Permission denied"), "stranger: {err}");
     // The helper unmounts what it made, and only that.
     let elsewhere = Request {
@@ -256,6 +291,79 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
         !table.contains(&format!(" {} ", point.display())),
         "still mounted"
     );
-    vault.lock().unwrap().verify().unwrap();
+    vault.lock().unwrap().as_ref().unwrap().verify().unwrap();
     let _: PathBuf = base;
+}
+
+/// The capabilities of the shipped unit, as `setpriv` names them.
+fn unit_capabilities() -> Vec<String> {
+    let unit = include_str!("../../../../deploy/crypthix-helper.service");
+    let line = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("CapabilityBoundingSet="))
+        .expect("the unit names its capabilities");
+    line.split_whitespace()
+        .map(|cap| cap.trim_start_matches("CAP_").to_lowercase())
+        .collect()
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs root and a virtual machine"]
+fn root_with_the_units_capabilities_can_look_at_the_store_and_without_one_of_them_cannot() {
+    assert_eq!(
+        rustix::process::geteuid().as_raw(),
+        0,
+        "this test runs as root in the guest"
+    );
+    let base = Path::new("/tmp").join(format!("ck-caps-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+    // The store as the daemon's user keeps it: 0700 and not root's, with a user's folder in it.
+    let store = base.join("store");
+    let folder = store.join(USER.to_string());
+    fs::create_dir_all(&folder).unwrap();
+    for path in [&store, &folder] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        rustix::fs::chown(
+            path,
+            Some(rustix::fs::Uid::from_raw(999)),
+            Some(rustix::fs::Gid::from_raw(999)),
+        )
+        .unwrap();
+    }
+    let look = |caps: &[String]| {
+        let mut set = String::from("-all");
+        for cap in caps {
+            set.push_str(",+");
+            set.push_str(cap);
+        }
+        Command::new("setpriv")
+            .arg(format!("--bounding-set={set}"))
+            .arg("stat")
+            .arg(&folder)
+            .output()
+            .unwrap()
+    };
+    let unit = unit_capabilities();
+    assert!(unit.contains(&"dac_read_search".to_owned()), "{unit:?}");
+    let with = look(&unit);
+    assert!(
+        with.status.success(),
+        "the unit's set can enter the store: {}",
+        String::from_utf8_lossy(&with.stderr)
+    );
+    let without: Vec<String> = unit
+        .iter()
+        .filter(|cap| *cap != "dac_read_search")
+        .cloned()
+        .collect();
+    let denied = look(&without);
+    assert!(
+        !denied.status.success()
+            && String::from_utf8_lossy(&denied.stderr).contains("Permission denied"),
+        "root without CAP_DAC_READ_SEARCH is an ordinary owner to a 0700 folder: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    let _ = fs::remove_dir_all(&base);
 }

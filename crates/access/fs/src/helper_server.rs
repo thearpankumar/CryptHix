@@ -153,6 +153,7 @@ impl<M: MountOps> Helper<M> {
     ///
     /// The connection's error, or a frame over the limit; the caller drops the connection.
     pub fn serve(&mut self, stream: &UnixStream) -> io::Result<()> {
+        let mut mounted: Option<(u32, Vec<u8>)> = None;
         let reply = match admit(stream, &self.config) {
             // A stranger's bytes are not read.
             Err(status) => Reply::refused(status),
@@ -161,25 +162,103 @@ impl<M: MountOps> Helper<M> {
                     .map_err(|_| io::Error::other("a frame the helper does not take"))?;
                 debug_assert!(descriptors.is_empty());
                 match Request::decode(&body) {
-                    Ok(request) => self.handle(&peer, &request),
+                    Ok(request) => {
+                        let reply = self.handle(&peer, &request);
+                        if request.operation == Operation::Mount && reply.device.is_some() {
+                            mounted = Some((request.user, request.path));
+                        }
+                        reply
+                    }
                     Err(_) => Reply::refused(Status::BadRequest),
                 }
             }
         };
+        self.deliver(stream, &reply, mounted)
+    }
+
+    /// Sends the answer. A mount whose descriptor did not reach the daemon has nothing serving
+    /// it: it is taken down at once, so no dead mount is left on the user's directory.
+    fn deliver(
+        &mut self,
+        stream: &UnixStream,
+        reply: &Reply,
+        mounted: Option<(u32, Vec<u8>)>,
+    ) -> io::Result<()> {
         let body = [reply.status.code()];
         debug_assert_eq!(body.len(), MAX_REPLY);
-        match &reply.device {
+        let sent = match &reply.device {
             Some(device) => fds::send_frame(stream, &body, &[device.as_fd()]),
             None => fds::send_frame(stream, &body, &[]),
+        };
+        if sent.is_err()
+            && let Some((user, path)) = mounted
+        {
+            let _ = self.mounts.unmount(user, &path);
         }
+        sent
     }
 }
 
-impl std::fmt::Display for UnmountError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotMounted => f.write_str("nothing of the helper's is mounted there"),
-            Self::Failed(error) => write!(f, "the system refused to unmount: {error}"),
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Taken(Arc<Mutex<Vec<Unmounted>>>);
+
+    type Unmounted = (u32, Vec<u8>);
+
+    impl MountOps for Taken {
+        fn mount(&mut self, _: &OwnedFd, _: u32, _: u32) -> io::Result<OwnedFd> {
+            Err(io::Error::other("not used"))
         }
+
+        fn unmount(&mut self, user: u32, path: &[u8]) -> Result<(), UnmountError> {
+            self.0.lock().expect("lock").push((user, path.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn mounted_reply() -> Reply {
+        Reply {
+            status: Status::Ok,
+            device: Some(OwnedFd::from(File::open("/dev/null").expect("open"))),
+        }
+    }
+
+    fn helper(taken: &Taken) -> Helper<Taken> {
+        Helper::new(
+            HelperConfig {
+                store_root: PathBuf::from("/nonexistent"),
+                store_uid: 0,
+                daemon_uid: 0,
+                daemon_exe: None,
+            },
+            taken.clone(),
+        )
+    }
+
+    #[test]
+    fn a_mount_whose_descriptor_did_not_arrive_is_taken_down_and_one_that_arrived_is_kept() {
+        let taken = Taken::default();
+        let (client, server) = UnixStream::pair().expect("pair");
+        drop(client);
+        let reply = mounted_reply();
+        let sent = helper(&taken).deliver(&server, &reply, Some((1000, b"/home/u/v".to_vec())));
+        assert!(sent.is_err(), "nobody is there to read it");
+        assert_eq!(
+            *taken.0.lock().expect("lock"),
+            [(1000, b"/home/u/v".to_vec())]
+        );
+        let taken = Taken::default();
+        let (client, server) = UnixStream::pair().expect("pair");
+        helper(&taken)
+            .deliver(&server, &reply, Some((1000, b"/home/u/v".to_vec())))
+            .expect("sent");
+        drop(client);
+        assert!(taken.0.lock().expect("lock").is_empty());
     }
 }

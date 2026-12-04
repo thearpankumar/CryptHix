@@ -12,6 +12,9 @@ use crate::request;
 use crate::staging::Base;
 use crate::state::{DirHandle, FileHandle, Inode, ROOT_INO, State};
 
+/// The most entries one directory listing holds; a directory with more is an input/output
+/// error to list.
+pub const MAX_LISTING: usize = 1 << 21;
 /// The rename flag that fails if the target exists.
 pub const RENAME_NOREPLACE: u32 = 1;
 /// The rename flag that swaps two entries; not supported.
@@ -83,6 +86,15 @@ pub struct OpenFlags {
     pub write: bool,
     /// Truncate to zero on open.
     pub truncate: bool,
+}
+
+/// What `create` does when the name is already taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Existing {
+    /// Refuse (`O_EXCL`).
+    Refuse,
+    /// Open the file that is there; a directory or a link is still refused.
+    Open,
 }
 
 /// The handlers.
@@ -193,16 +205,53 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             return Err(Errno::ENOENT);
         }
         let ino = if let Some(ino) = state.by_path.get(&path) {
-            *ino
+            let ino = *ino;
+            self.refresh(&mut state, ino)?;
+            ino
         } else {
+            let generation = self.backend.generation();
             let stat = self.backend.stat(&path)?.ok_or(Errno::ENOENT)?;
             let (mode, mtime) = self.shown(&stat);
-            state.add(path, stat, mode, mtime)
+            let ino = state.add(path, stat, mode, mtime);
+            if let Some(inode) = state.inodes.get_mut(&ino) {
+                inode.generation = generation;
+            }
+            ino
         };
         let inode = state.inodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
         inode.lookups += 1;
         let attr = self.attr_of(ino, inode);
         Ok(Entry { ino, attr })
+    }
+
+    /// Reads the entry again when the vault has changed since it was read (the daemon's own
+    /// `put` commits to the same vault): the size, mode and class are the vault's, and a read
+    /// or a later commit must not build on a length that is gone. Files with changes staged
+    /// here, orphans and directories keep what they have.
+    pub(crate) fn refresh(&self, state: &mut State, ino: u64) -> Result<(), Errno> {
+        let Some(inode) = state.inodes.get(&ino) else {
+            return Ok(());
+        };
+        if inode.orphan || inode.staged.is_some() || inode.kind() == NodeKind::Dir {
+            return Ok(());
+        }
+        let generation = self.backend.generation();
+        if generation.is_some() && generation == inode.generation {
+            return Ok(());
+        }
+        let stat = self
+            .backend
+            .stat(&inode.path)?
+            .filter(|s| s.kind == inode.kind())
+            .ok_or(Errno::ENOENT)?;
+        let (mode, mtime) = self.shown(&stat);
+        if let Some(inode) = state.inodes.get_mut(&ino) {
+            inode.stat = stat;
+            inode.mode = mode;
+            inode.mtime_ns = mtime;
+            inode.generation = generation;
+        }
+        Ok(())
     }
 
     /// The mode and time shown for what the vault stored.
@@ -242,11 +291,13 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     /// As [`lookup`](Self::lookup).
     pub fn getattr(&self, caller: &Caller, ino: u64) -> Result<Attr, Errno> {
         self.gate(caller)?;
-        let state = self.lock();
+        let mut state = self.lock();
         let inode = state.inodes.get(&ino).ok_or(Errno::ENOENT)?;
         if !self.allowed(caller, &inode.path, Operation::GetAttr) {
             return Err(Errno::ENOENT);
         }
+        self.refresh(&mut state, ino)?;
+        let inode = state.inodes.get(&ino).ok_or(Errno::ENOENT)?;
         Ok(self.attr_of(ino, inode))
     }
 
@@ -267,7 +318,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         if !self.allowed(caller, &path, Operation::List) {
             return Err(Errno::EACCES);
         }
-        let mut entries = self.children_of(&state, &path)?;
+        let mut entries = self.children_up_to(&state, &path, MAX_LISTING)?;
         entries.retain(|(name, _)| {
             request::join(&path, name)
                 .is_ok_and(|child| self.allowed(caller, &child, Operation::List))
@@ -287,15 +338,23 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         }
         let fh = state.next_fh;
         state.next_fh += 1;
-        state.dirs.insert(fh, DirHandle { items });
+        state.dirs.insert(fh, DirHandle { path, items });
         Ok(fh)
     }
 
     /// The children of the directory at `path` that the vault has, with those made and not yet
     /// flushed, in name order and without repeats.
-    fn children_of(&self, state: &State, path: &[u8]) -> Result<Vec<(Vec<u8>, NodeKind)>, Errno> {
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::EIO`] for more than `limit` entries (a listing is held whole, in memory).
+    fn children_up_to(
+        &self,
+        state: &State,
+        path: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, NodeKind)>, Errno> {
         const PAGE: usize = 4096;
-        const MAX_ENTRIES: usize = 1 << 21;
         let mut all: Vec<(Vec<u8>, NodeKind)> = Vec::new();
         let mut after: Option<Vec<u8>> = None;
         loop {
@@ -303,7 +362,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             let done = page.len() < PAGE;
             after = page.last().map(|c| c.name.clone());
             all.extend(page.into_iter().map(|c| (c.name, c.kind)));
-            if all.len() > MAX_ENTRIES {
+            if all.len() > limit {
                 return Err(Errno::EIO);
             }
             if done {
@@ -336,20 +395,34 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         self.gate(caller)?;
         let state = self.lock();
         let dir = state.dirs.get(&fh).ok_or(Errno::EBADF)?;
+        // A directory descriptor can reach another program (T-02) and the policy can change
+        // after `opendir`: the question is asked again, for this caller, about the directory
+        // and about each entry before it is shown (M-23, T-65).
+        if !self.allowed(caller, &dir.path, Operation::List) {
+            return Err(Errno::EACCES);
+        }
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(dir.items.len());
-        Ok(dir.items[start..]
-            .iter()
-            .take(max)
-            .enumerate()
-            .map(|(i, (name, kind, ino))| DirItem {
-                ino: *ino,
-                next: (start + i + 1) as u64,
-                kind: *kind,
-                name: name.clone(),
-            })
-            .collect())
+        let mut page = Vec::new();
+        for (index, (name, kind, ino)) in dir.items.iter().enumerate().skip(start) {
+            if page.len() >= max {
+                break;
+            }
+            let dots = name.as_slice() == b"." || name.as_slice() == b"..";
+            let shown = dots
+                || request::join(&dir.path, name)
+                    .is_ok_and(|child| self.allowed(caller, &child, Operation::List));
+            if shown {
+                page.push(DirItem {
+                    ino: *ino,
+                    next: (index + 1) as u64,
+                    kind: *kind,
+                    name: name.clone(),
+                });
+            }
+        }
+        Ok(page)
     }
 
     /// Closes a directory handle.
@@ -366,6 +439,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     pub fn open(&self, caller: &Caller, ino: u64, flags: OpenFlags) -> Result<Opened, Errno> {
         self.gate(caller)?;
         let mut state = self.lock();
+        self.refresh(&mut state, ino)?;
         let inode = state.inodes.get(&ino).ok_or(Errno::ENOENT)?;
         match inode.kind() {
             NodeKind::Dir => return Err(Errno::EISDIR),
@@ -384,12 +458,13 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             }
             self.truncate_staged(&mut state, ino, 0)?;
         }
-        self.open_handle(&mut state, ino, flags.write)
+        self.open_handle(&mut state, caller, ino, flags.write)
     }
 
     pub(crate) fn open_handle(
         &self,
         state: &mut State,
+        caller: &Caller,
         ino: u64,
         write: bool,
     ) -> Result<Opened, Errno> {
@@ -398,7 +473,14 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         let direct_io = self.secret(inode);
         let fh = state.next_fh;
         state.next_fh += 1;
-        state.files.insert(fh, FileHandle { ino, write });
+        state.files.insert(
+            fh,
+            FileHandle {
+                ino,
+                write,
+                opener: *caller,
+            },
+        );
         Ok(Opened { fh, direct_io })
     }
 
@@ -415,14 +497,19 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         offset: u64,
         size: u32,
     ) -> Result<SecretBuf, Errno> {
-        self.gate(caller)?;
+        let kernel = caller.is_kernel() && self.config.owner_uid != 0;
+        if !kernel {
+            self.gate(caller)?;
+        }
         request::check_read(offset, size)?;
         let state = self.lock();
         let handle = state.files.get(&fh).ok_or(Errno::EBADF)?;
         let inode = state.inodes.get(&handle.ino).ok_or(Errno::EBADF)?;
         // Asked again on every read, with this request's caller: a descriptor that another
-        // program holds is that program's question (T-02).
-        if !self.allowed(caller, &inode.path, Operation::Read) {
+        // program holds is that program's question (T-02). A read the kernel makes on its own
+        // (read-ahead) is the opener's question (M-1).
+        let asking = if kernel { &handle.opener } else { caller };
+        if !self.allowed(asking, &inode.path, Operation::Read) {
             return Err(Errno::EACCES);
         }
         let empty = || SecretBuf::try_copy_from(&[]).map_err(|_| Errno::ENOMEM);
@@ -443,11 +530,14 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             }
             return Ok(buf);
         }
-        if offset >= inode.stat.size {
-            return empty();
+        // The vault answers at the end of the file with fewer bytes or none, so a length this
+        // mount read earlier never clips a read.
+        let got = self.backend.read(&inode.path, offset, size as usize)?;
+        if got.as_slice().is_empty() {
+            empty()
+        } else {
+            Ok(got)
         }
-        let want = usize::try_from((inode.stat.size - offset).min(u64::from(size))).unwrap_or(0);
-        self.backend.read(&inode.path, offset, want)
     }
 
     /// Where the link `ino` points.
@@ -553,4 +643,99 @@ fn placeholder(path: &[u8]) -> u64 {
         (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     });
     hash | (1 << 63)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Child;
+
+    /// A vault that has `count` files in its root and nothing else.
+    struct Many(usize);
+
+    impl FsBackend for Many {
+        fn stat(&self, _: &[u8]) -> Result<Option<Stat>, Errno> {
+            Ok(None)
+        }
+
+        fn children(
+            &self,
+            _: &[u8],
+            after: Option<&[u8]>,
+            max: usize,
+        ) -> Result<Vec<Child>, Errno> {
+            let first = after.map_or(0, |a| {
+                String::from_utf8_lossy(&a[1..])
+                    .parse::<usize>()
+                    .unwrap_or(0)
+                    + 1
+            });
+            Ok((first..self.0.min(first + max))
+                .map(|n| Child {
+                    name: format!("f{n:08}").into_bytes(),
+                    kind: NodeKind::File,
+                })
+                .collect())
+        }
+
+        fn read(&self, _: &[u8], _: u64, _: usize) -> Result<SecretBuf, Errno> {
+            Err(Errno::ENOENT)
+        }
+
+        fn readlink(&self, _: &[u8]) -> Result<Vec<u8>, Errno> {
+            Err(Errno::ENOENT)
+        }
+
+        fn commit(&self, _: Vec<crate::backend::Change<'_>>) -> Result<(), Errno> {
+            Err(Errno::EIO)
+        }
+    }
+
+    struct Allow;
+
+    impl Decision for Allow {
+        fn decide(&self, _: &Caller, _: &[u8], _: Operation) -> Verdict {
+            Verdict::Allow
+        }
+
+        fn class_of(&self, _: &[u8]) -> PathClass {
+            PathClass::Ordinary
+        }
+    }
+
+    fn core(count: usize) -> FsCore<Many, Allow> {
+        FsCore::new(
+            Many(count),
+            Allow,
+            FsConfig {
+                owner_uid: 1,
+                owner_gid: 1,
+                block: 1 << 20,
+                staging_bytes: 1 << 20,
+                max_file: 1 << 20,
+                clock: || 0,
+            },
+        )
+    }
+
+    // The limit is tested at its value and one above, with the page size straddled (a count of
+    // 4,096 pages and a bit).
+    #[test]
+    fn a_listing_of_exactly_the_limit_is_made_and_one_more_is_refused() {
+        for limit in [1, 4_095, 4_096, 4_097, 9_000] {
+            let at = core(limit);
+            let state = at.lock();
+            let listed = at.children_up_to(&state, b"", limit).map(|v| v.len());
+            assert_eq!(
+                listed,
+                Ok(limit),
+                "{limit} entries under a limit of {limit}"
+            );
+            drop(state);
+            let over = core(limit + 1);
+            let state = over.lock();
+            let listed = over.children_up_to(&state, b"", limit).map(|v| v.len());
+            assert_eq!(listed, Err(Errno::EIO), "{} entries", limit + 1);
+        }
+    }
 }

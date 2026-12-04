@@ -22,6 +22,33 @@ pub struct Caller {
     pub gid: u32,
 }
 
+impl Caller {
+    /// The user ID the kernel puts in a request that no process asked for, when it puts one.
+    pub const KERNEL_UID: u32 = u32::MAX;
+
+    /// The caller of a request the kernel makes on its own: write-back of a mapped page and
+    /// read-ahead carry no credentials, which the kernel reports as user 0 (measured in a
+    /// kernel, with the process that called `msync` as the process) or as no user (T-03).
+    /// It is served only on a handle that an allowed caller opened, as that caller (M-1: a
+    /// handle stays bound to the identity that opened it).
+    #[must_use]
+    pub const fn kernel() -> Self {
+        Self {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    /// Whether this is a request the kernel made on its own: user 0 or no user, with any
+    /// process. The kernel keeps root and every user but the mount's owner out of the mount (no
+    /// `allow_other`), so no program of any user sends such a request.
+    #[must_use]
+    pub fn is_kernel(&self) -> bool {
+        self.uid == 0 || self.uid == Self::KERNEL_UID
+    }
+}
+
 /// What the caller wants to do.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crypthix_crypto::secure_mem::SecretBuf;
@@ -59,6 +59,8 @@ pub(crate) struct MemBackend {
     pub(crate) stats: AtomicUsize,
     pub(crate) reads: AtomicUsize,
     pub(crate) lists: AtomicUsize,
+    /// Bumped by every change to the nodes, like the vault's root sequence.
+    pub(crate) generation: AtomicU64,
 }
 
 fn parent_of(path: &[u8]) -> &[u8] {
@@ -79,6 +81,7 @@ impl MemBackend {
     }
 
     pub(crate) fn put_file(&self, path: &str, data: &[u8], secret: bool) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.ensure_parents(path.as_bytes());
         self.nodes.lock().unwrap().insert(
             path.as_bytes().to_vec(),
@@ -92,6 +95,7 @@ impl MemBackend {
     }
 
     pub(crate) fn put_dir(&self, path: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.ensure_parents(path.as_bytes());
         self.nodes
             .lock()
@@ -117,6 +121,11 @@ impl MemBackend {
 
     pub(crate) fn node(&self, path: &str) -> Option<Node> {
         self.nodes.lock().unwrap().get(path.as_bytes()).cloned()
+    }
+
+    pub(crate) fn remove_for_test(&self, path: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.nodes.lock().unwrap().remove(path.as_bytes());
     }
 
     pub(crate) fn exists(&self, path: &str) -> bool {
@@ -293,6 +302,10 @@ impl std::ops::Deref for Shared {
 }
 
 impl FsBackend for Shared {
+    fn generation(&self) -> Option<u64> {
+        Some(self.generation.load(Ordering::SeqCst))
+    }
+
     fn stat(&self, path: &[u8]) -> Result<Option<Stat>, Errno> {
         self.stats.fetch_add(1, Ordering::SeqCst);
         if path.is_empty() {
@@ -391,6 +404,7 @@ impl FsBackend for Shared {
             labels.push(apply(&mut staged, change)?);
         }
         *nodes = staged;
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.commits.lock().unwrap().push(labels);
         Ok(())
     }

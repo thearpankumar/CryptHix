@@ -1,5 +1,7 @@
 //! The daemon's side of the helper's protocol: one request, one answer.
 
+use std::error::Error;
+use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -23,6 +25,25 @@ pub enum ClientError {
     Refused(Status),
     /// The helper answered with something that is not an answer.
     Garbled,
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "the helper's socket failed: {error}"),
+            Self::Refused(status) => write!(f, "the helper refused: {status:?}"),
+            Self::Garbled => f.write_str("the helper's answer was not an answer"),
+        }
+    }
+}
+
+impl Error for ClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Refused(_) | Self::Garbled => None,
+        }
+    }
 }
 
 impl From<io::Error> for ClientError {

@@ -31,10 +31,10 @@ pub mod helper_server;
 pub mod mountpoint;
 #[cfg(target_os = "linux")]
 pub mod mounts;
-pub mod mutate;
+mod mutate;
 pub mod request;
 pub mod staging;
-pub mod state;
-pub mod tree_ops;
+mod state;
+mod tree_ops;
 #[cfg(target_os = "linux")]
 pub mod vault_backend;

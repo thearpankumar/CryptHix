@@ -17,7 +17,7 @@ use common::{BLOCK, NOW, ROOT, config, owner, rig, rig_with};
 use crypthix_fs::attr::SetAttr;
 use crypthix_fs::backend::NodeKind;
 use crypthix_fs::errno::Errno;
-use crypthix_fs::handlers::OpenFlags;
+use crypthix_fs::handlers::{Existing, OpenFlags};
 
 fn big() -> Vec<u8> {
     (0..3 * BLOCK + 123).map(|i| (i % 251) as u8).collect()
@@ -45,12 +45,12 @@ fn only_secret_files_are_opened_with_direct_io() {
     // A new file takes the class the policy gives its path.
     let (_, env) = rig
         .fs
-        .create(&who, ROOT, b".env", 0o600, true)
+        .create(&who, ROOT, b".env", 0o600, Existing::Refuse)
         .expect("create");
     assert!(env.direct_io);
     let (_, ordinary) = rig
         .fs
-        .create(&who, ROOT, b"note.txt", 0o644, true)
+        .create(&who, ROOT, b"note.txt", 0o644, Existing::Refuse)
         .expect("create");
     assert!(!ordinary.direct_io);
     // Direct I/O follows the safer of the stored class and the policy's: a file stored as
@@ -65,7 +65,7 @@ fn only_secret_files_are_opened_with_direct_io() {
     assert!(again.direct_io);
     let (_, pem) = rig
         .fs
-        .create(&who, ROOT, b"new.pem", 0o600, true)
+        .create(&who, ROOT, b"new.pem", 0o600, Existing::Refuse)
         .expect("create");
     assert!(pem.direct_io);
 }
@@ -220,7 +220,7 @@ fn a_new_file_exists_in_the_vault_only_when_it_is_flushed_and_shows_meanwhile() 
     let who = owner();
     let (entry, opened) = rig
         .fs
-        .create(&who, ROOT, b"new.txt", 0o600, true)
+        .create(&who, ROOT, b"new.txt", 0o600, Existing::Refuse)
         .expect("create");
     assert_eq!(entry.attr.kind, NodeKind::File);
     assert_eq!(entry.attr.mode, 0o600);
@@ -250,13 +250,13 @@ fn a_new_file_exists_in_the_vault_only_when_it_is_flushed_and_shows_meanwhile() 
     // otherwise.
     assert_eq!(
         rig.fs
-            .create(&who, ROOT, b"new.txt", 0o600, true)
+            .create(&who, ROOT, b"new.txt", 0o600, Existing::Refuse)
             .map(|_| ()),
         Err(Errno::EEXIST)
     );
     let (again, _) = rig
         .fs
-        .create(&who, ROOT, b"new.txt", 0o600, false)
+        .create(&who, ROOT, b"new.txt", 0o600, Existing::Open)
         .expect("open existing");
     assert_eq!(again.ino, entry.ino);
 }
@@ -266,7 +266,7 @@ fn a_secret_new_file_is_committed_as_secret() {
     let rig = rig();
     let (_, opened) = rig
         .fs
-        .create(&owner(), ROOT, b".env", 0o600, true)
+        .create(&owner(), ROOT, b".env", 0o600, Existing::Refuse)
         .expect("create");
     rig.fs.write(&owner(), opened.fh, 0, b"K=V").expect("write");
     rig.fs.release(opened.fh).expect("release");

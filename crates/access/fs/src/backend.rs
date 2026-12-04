@@ -90,6 +90,13 @@ pub enum Change<'a> {
 
 /// The vault, as the mount uses it. Every answer has passed the engine's checks.
 pub trait FsBackend: Send + Sync {
+    /// A number that changes whenever the vault's contents may have changed, by this mount or
+    /// by anything else that commits to the vault (the daemon's own `put`). The handlers keep
+    /// what they know of an entry until it changes. `None`: unknown, so ask every time.
+    fn generation(&self) -> Option<u64> {
+        None
+    }
+
     /// The entry at `path`, or `None`.
     ///
     /// # Errors
@@ -123,7 +130,8 @@ pub trait FsBackend: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Errno::EEXIST`], [`Errno::ENOENT`], [`Errno::ENOTDIR`], [`Errno::EISDIR`],
-    /// [`Errno::ENOTEMPTY`] for a change the vault refuses; [`Errno::EIO`] for the rest.
+    /// [`Errno::ENOENT`] for a file a change names that is not there, [`Errno::EINVAL`] for a
+    /// change the vault's rules refuse (the handlers check the usual causes, such as an entry
+    /// that exists, before they ask); [`Errno::EIO`] for the rest.
     fn commit(&self, changes: Vec<Change<'_>>) -> Result<(), Errno>;
 }

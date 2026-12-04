@@ -5,7 +5,7 @@ use crate::attr::{Attr, SetAttr};
 use crate::backend::{Change, FsBackend, NodeKind, Stat};
 use crate::decision::{Caller, Decision, Operation, PathClass};
 use crate::errno::Errno;
-use crate::handlers::{BackendBase, Entry, FsCore, Opened};
+use crate::handlers::{BackendBase, Entry, Existing, FsCore, Opened};
 use crate::request;
 use crate::staging::Staging;
 use crate::state::{Staged, State};
@@ -22,6 +22,8 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
 
     /// Makes sure the file has a staging area over the vault's version.
     pub(crate) fn ensure_staging(&self, state: &mut State, ino: u64) -> Result<(), Errno> {
+        // The base's length is the vault's now, not what was known when the file was looked up.
+        self.refresh(state, ino)?;
         let inode = state.inodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
         if inode.staged.is_none() {
             inode.staged = Some(Staged {
@@ -116,12 +118,9 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         Ok(())
     }
 
-    /// Commits every file that has staged changes: the unmount's last act.
-    ///
-    /// # Errors
-    ///
-    /// The first commit that failed; the rest are still tried.
-    pub fn flush_all(&self) -> Result<(), Errno> {
+    /// Commits every file that has staged changes: the unmount's last act. Returns how many
+    /// files could not be committed (their changes are lost with the mount); each is tried.
+    pub fn flush_all(&self) -> usize {
         let mut state = self.lock();
         let dirty: Vec<u64> = state
             .inodes
@@ -129,13 +128,10 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             .filter(|(_, i)| i.dirty())
             .map(|(ino, _)| *ino)
             .collect();
-        let mut first = Ok(());
-        for ino in dirty {
-            if let Err(error) = self.commit_inode(&mut state, ino) {
-                first = first.and(Err(error));
-            }
-        }
-        first
+        dirty
+            .into_iter()
+            .filter(|ino| self.commit_inode(&mut state, *ino).is_err())
+            .count()
     }
 
     /// Makes a file in `parent`; it exists in the vault when it is flushed.
@@ -149,7 +145,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         parent: u64,
         name: &[u8],
         mode: u16,
-        exclusive: bool,
+        existing: Existing,
     ) -> Result<(Entry, Opened), Errno> {
         self.gate(caller)?;
         request::check_name(name)?;
@@ -159,11 +155,15 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             return Err(Errno::ENOTDIR);
         }
         let path = request::join(&dir.path, name)?;
-        if !self.allowed(caller, &path, Operation::Create) {
+        if !self.allowed(caller, &path, Operation::Create)
+            || !self.allowed(caller, &path, Operation::Lookup)
+        {
+            // A path the caller may not look up gets one answer whether or not an entry is
+            // there, never "exists" or "is a directory" (M-23, T-65).
             return Err(Errno::EACCES);
         }
         if let Some((kind, known)) = self.entry_kind(&state, &path)? {
-            if exclusive {
+            if existing == Existing::Refuse {
                 return Err(Errno::EEXIST);
             }
             if kind != NodeKind::File {
@@ -180,7 +180,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             let inode = state.inodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
             inode.lookups += 1;
             let attr = self.attr_of(ino, inode);
-            let opened = self.open_handle(&mut state, ino, true)?;
+            let opened = self.open_handle(&mut state, caller, ino, true)?;
             return Ok((Entry { ino, attr }, opened));
         }
         let now = (self.config.clock)();
@@ -200,7 +200,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             new: true,
         });
         let attr = self.attr_of(ino, inode);
-        let opened = self.open_handle(&mut state, ino, true)?;
+        let opened = self.open_handle(&mut state, caller, ino, true)?;
         Ok((Entry { ino, attr }, opened))
     }
 
@@ -224,7 +224,10 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         offset: u64,
         data: &[u8],
     ) -> Result<usize, Errno> {
-        self.gate(caller)?;
+        let kernel = caller.is_kernel() && self.config.owner_uid != 0;
+        if !kernel {
+            self.gate(caller)?;
+        }
         request::check_write(offset, data.len(), self.config.max_file)?;
         let mut state = self.lock();
         let handle = state.files.get(&fh).ok_or(Errno::EBADF)?;
@@ -232,8 +235,11 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             return Err(Errno::EBADF);
         }
         let ino = handle.ino;
+        // Write-back of a mapped page arrives with no process and no user (T-03): it is the
+        // opener's write, and the policy is asked about the opener again (M-1).
+        let asking = if kernel { handle.opener } else { *caller };
         let inode = state.inodes.get(&ino).ok_or(Errno::EBADF)?;
-        if !self.allowed(caller, &inode.path, Operation::Write) {
+        if !self.allowed(&asking, &inode.path, Operation::Write) {
             return Err(Errno::EACCES);
         }
         self.ensure_staging(&mut state, ino)?;

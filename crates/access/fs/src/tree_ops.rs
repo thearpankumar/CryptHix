@@ -3,13 +3,20 @@
 //! so one root holds the whole change (FS-87).
 
 use crate::backend::{Change, FsBackend, NodeKind, Stat};
-use crate::decision::{Caller, Decision, Operation};
+use crate::decision::{Caller, Decision, Operation, PathClass};
 use crate::errno::Errno;
 use crate::handlers::{Entry, FsCore, RENAME_NOREPLACE, parent_of};
 use crate::request;
 use crate::state::State;
 
 const MODE_MASK: u16 = 0o777;
+
+/// What a removal is for: `unlink` takes a file or link, `rmdir` an empty directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removing {
+    NonDirectory,
+    Directory,
+}
 
 impl<B: FsBackend, D: Decision> FsCore<B, D> {
     /// What is at `path`: the table first (it holds files made and not yet flushed), then the
@@ -107,7 +114,10 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         request::check_name(name)?;
         let mut state = self.lock();
         let path = request::join(&Self::dir_path(&state, parent)?, name)?;
-        if !self.allowed(caller, &path, Operation::Create) {
+        if !self.allowed(caller, &path, Operation::Create)
+            || !self.allowed(caller, &path, Operation::Lookup)
+        {
+            // One answer whether or not an entry is there (M-23, T-65).
             return Err(Errno::EACCES);
         }
         if self.entry_kind(&state, &path)?.is_some() {
@@ -141,7 +151,10 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         request::check_target(target)?;
         let mut state = self.lock();
         let path = request::join(&Self::dir_path(&state, parent)?, name)?;
-        if !self.allowed(caller, &path, Operation::Create) {
+        if !self.allowed(caller, &path, Operation::Create)
+            || !self.allowed(caller, &path, Operation::Lookup)
+        {
+            // One answer whether or not an entry is there (M-23, T-65).
             return Err(Errno::EACCES);
         }
         if self.entry_kind(&state, &path)?.is_some() {
@@ -167,7 +180,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     ///
     /// As [`lookup`](Self::lookup), [`Errno::EISDIR`].
     pub fn unlink(&self, caller: &Caller, parent: u64, name: &[u8]) -> Result<(), Errno> {
-        self.remove(caller, parent, name, false)
+        self.remove(caller, parent, name, Removing::NonDirectory)
     }
 
     /// Removes an empty directory.
@@ -176,10 +189,16 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     ///
     /// As [`lookup`](Self::lookup), [`Errno::ENOTDIR`], [`Errno::ENOTEMPTY`].
     pub fn rmdir(&self, caller: &Caller, parent: u64, name: &[u8]) -> Result<(), Errno> {
-        self.remove(caller, parent, name, true)
+        self.remove(caller, parent, name, Removing::Directory)
     }
 
-    fn remove(&self, caller: &Caller, parent: u64, name: &[u8], dir: bool) -> Result<(), Errno> {
+    fn remove(
+        &self,
+        caller: &Caller,
+        parent: u64,
+        name: &[u8],
+        removing: Removing,
+    ) -> Result<(), Errno> {
         self.gate(caller)?;
         request::check_name(name)?;
         let mut state = self.lock();
@@ -187,13 +206,18 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         if !self.allowed(caller, &path, Operation::Remove) {
             return Err(Errno::EACCES);
         }
-        let (kind, known) = self.entry_kind(&state, &path)?.ok_or(Errno::ENOENT)?;
-        match (dir, kind) {
-            (true, NodeKind::Dir) | (false, NodeKind::File | NodeKind::Symlink) => {}
-            (true, _) => return Err(Errno::ENOTDIR),
-            (false, _) => return Err(Errno::EISDIR),
+        if !self.allowed(caller, &path, Operation::Lookup) {
+            // What the caller may not look up is not there for it (M-23).
+            return Err(Errno::ENOENT);
         }
-        if dir && self.has_children(&state, &path)? {
+        let (kind, known) = self.entry_kind(&state, &path)?.ok_or(Errno::ENOENT)?;
+        match (removing, kind) {
+            (Removing::Directory, NodeKind::Dir)
+            | (Removing::NonDirectory, NodeKind::File | NodeKind::Symlink) => {}
+            (Removing::Directory, _) => return Err(Errno::ENOTDIR),
+            (Removing::NonDirectory, _) => return Err(Errno::EISDIR),
+        }
+        if removing == Removing::Directory && self.has_children(&state, &path)? {
             return Err(Errno::ENOTEMPTY);
         }
         let unflushed = known
@@ -240,13 +264,22 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         {
             return Err(Errno::EACCES);
         }
-        let (kind, _) = self.entry_kind(&state, &from)?.ok_or(Errno::ENOENT)?;
+        if !self.allowed(caller, &from, Operation::Lookup) {
+            return Err(Errno::ENOENT);
+        }
+        if !self.allowed(caller, &to, Operation::Lookup) {
+            return Err(Errno::EACCES);
+        }
+        let (kind, known) = self.entry_kind(&state, &from)?.ok_or(Errno::ENOENT)?;
         if from == to {
             return Ok(());
         }
         if to.starts_with(&[from.as_slice(), b"/"].concat()) {
             return Err(Errno::EINVAL);
         }
+        // What lies below a moved directory is moved to paths the policy has not seen, and a
+        // file moved to a path of the secret class must already be of it (M-1, T-09).
+        self.check_moved(&state, caller, kind, known, &from, &to)?;
         let target = self.entry_kind(&state, &to)?;
         if let Some((target_kind, _)) = target {
             self.check_target(&state, kind, target_kind, flags, &to)?;
@@ -275,6 +308,89 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             Self::finish_orphan(&mut state, ino);
         }
         Self::rekey(&mut state, &from, &to);
+        Ok(())
+    }
+
+    /// A rename moves a path, and with a directory everything below it, to a new place. The
+    /// policy is asked about each entry at its old and its new path (a rule that names
+    /// `secrets/**` must be able to refuse `mv secrets pub`), and a file that is not of the
+    /// secret class may not land on a path the policy calls secret: it would be cached and
+    /// mapped there. A file that is secret keeps its class wherever it goes (M-1, T-09).
+    fn check_moved(
+        &self,
+        state: &State,
+        caller: &Caller,
+        kind: NodeKind,
+        known: Option<u64>,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<(), Errno> {
+        let secret_target = |path: &[u8]| self.decision.class_of(path) == PathClass::Secret;
+        if kind == NodeKind::File {
+            if secret_target(to) {
+                let stored = match known.and_then(|ino| state.inodes.get(&ino)) {
+                    Some(inode) => Some(inode.stat),
+                    None => self.backend.stat(from)?,
+                };
+                if stored.is_some_and(|s| !s.secret) {
+                    return Err(Errno::EACCES);
+                }
+            }
+            return Ok(());
+        }
+        if kind != NodeKind::Dir {
+            return Ok(());
+        }
+        let moved = |path: &[u8]| -> Vec<u8> {
+            let mut new = to.to_vec();
+            new.extend_from_slice(&path[from.len()..]);
+            new
+        };
+        let mut dirs = vec![from.to_vec()];
+        while let Some(dir) = dirs.pop() {
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let page = self.backend.children(&dir, after.as_deref(), 4096)?;
+                after = page.last().map(|c| c.name.clone());
+                let done = page.len() < 4096;
+                for child in page {
+                    let old = request::join(&dir, &child.name)?;
+                    let new = moved(&old);
+                    if !self.allowed(caller, &old, Operation::Rename)
+                        || !self.allowed(caller, &new, Operation::Rename)
+                    {
+                        return Err(Errno::EACCES);
+                    }
+                    match child.kind {
+                        NodeKind::Dir => dirs.push(old),
+                        NodeKind::File
+                            if secret_target(&new)
+                                && self.backend.stat(&old)?.is_some_and(|s| !s.secret) =>
+                        {
+                            return Err(Errno::EACCES);
+                        }
+                        _ => {}
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        // Files made below it and not yet flushed are in memory only.
+        let below = [from, b"/"].concat();
+        for inode in state.inodes.values() {
+            if inode.orphan || !inode.path.starts_with(&below) {
+                continue;
+            }
+            let new = moved(&inode.path);
+            if !self.allowed(caller, &inode.path, Operation::Rename)
+                || !self.allowed(caller, &new, Operation::Rename)
+                || (inode.kind() == NodeKind::File && secret_target(&new) && !inode.stat.secret)
+            {
+                return Err(Errno::EACCES);
+            }
+        }
         Ok(())
     }
 

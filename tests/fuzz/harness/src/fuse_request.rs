@@ -15,7 +15,7 @@ use crypthix_fs::attr::SetAttr;
 use crypthix_fs::backend::{Change, Child, FsBackend, NodeKind, Stat};
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
 use crypthix_fs::errno::Errno;
-use crypthix_fs::handlers::{FsConfig, FsCore, OpenFlags};
+use crypthix_fs::handlers::{Existing, FsConfig, FsCore, OpenFlags};
 
 const OWNER: u32 = 1000;
 const BLOCK: usize = 4096;
@@ -292,7 +292,11 @@ pub fn fuse_request(data: &[u8]) {
                     ino,
                     script.bytes(300),
                     0o600,
-                    other_sel.is_multiple_of(2),
+                    if other_sel.is_multiple_of(2) {
+                        Existing::Refuse
+                    } else {
+                        Existing::Open
+                    },
                 )
                 .map(|(e, o)| {
                     inos.push(e.ino);

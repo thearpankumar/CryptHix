@@ -3,25 +3,28 @@
 use std::collections::HashMap;
 
 use crate::backend::{NodeKind, Stat};
+use crate::decision::Caller;
 use crate::staging::Staging;
 
 /// The root directory's inode number.
-pub const ROOT_INO: u64 = 1;
+pub(crate) const ROOT_INO: u64 = 1;
 
 /// A file with changes that are not in the vault yet.
-pub struct Staged {
+pub(crate) struct Staged {
     pub(crate) staging: Staging,
     /// Whether the file is not in the vault at all yet.
     pub(crate) new: bool,
 }
 
 /// One entry the kernel knows.
-pub struct Inode {
+pub(crate) struct Inode {
     /// The path; for an entry that was removed or replaced, the path it had.
     pub(crate) path: Vec<u8>,
     /// Whether the entry was removed or replaced while it was open: no path leads to it.
     pub(crate) orphan: bool,
     pub(crate) stat: Stat,
+    /// The backend's generation when `stat` was read; `None` when it is not known to be current.
+    pub(crate) generation: Option<u64>,
     /// The mode and time shown and stored for a file.
     pub(crate) mode: u16,
     pub(crate) mtime_ns: u64,
@@ -42,18 +45,24 @@ impl Inode {
 }
 
 /// An open file.
-pub struct FileHandle {
+pub(crate) struct FileHandle {
     pub(crate) ino: u64,
     pub(crate) write: bool,
+    /// Who opened it: a request that no process made (write-back, read-ahead) is served as
+    /// this caller, after the policy is asked about it (M-1, T-02, T-03).
+    pub(crate) opener: Caller,
 }
 
 /// An open directory: its listing, made when it was opened.
-pub struct DirHandle {
+pub(crate) struct DirHandle {
+    /// The directory's path: every request for a page asks the policy again about it and about
+    /// each entry, for the caller that asks (M-23, T-02, T-65).
+    pub(crate) path: Vec<u8>,
     pub(crate) items: Vec<(Vec<u8>, NodeKind, u64)>,
 }
 
 /// All of it, behind one lock.
-pub struct State {
+pub(crate) struct State {
     pub(crate) next_ino: u64,
     pub(crate) next_fh: u64,
     pub(crate) inodes: HashMap<u64, Inode>,
@@ -76,6 +85,7 @@ impl State {
                 mode: None,
                 mtime_ns: None,
             },
+            generation: None,
             mode,
             mtime_ns,
             lookups: 1,
@@ -107,6 +117,7 @@ impl State {
                 path,
                 orphan: false,
                 stat,
+                generation: None,
                 mode,
                 mtime_ns,
                 lookups: 0,

@@ -21,7 +21,7 @@ use common::{OWNER, ROOT, Steered, owner};
 use crypthix_crypto::argon2id::KdfParams;
 use crypthix_crypto::key::Passphrase;
 use crypthix_fs::attr::SetAttr;
-use crypthix_fs::handlers::{FsConfig, FsCore, OpenFlags};
+use crypthix_fs::handlers::{Existing, FsConfig, FsCore, OpenFlags};
 use crypthix_fs::vault_backend::VaultBackend;
 use crypthix_keys::Credential;
 use crypthix_store::{LocalBackend, RealFs};
@@ -83,7 +83,7 @@ fn what_a_program_does_through_the_handlers_lands_in_the_vault() {
         Duration::from_secs(1),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let vault = Arc::new(Mutex::new(vault));
+    let vault = Arc::new(Mutex::new(Some(vault)));
     let policy = common::Policy::new();
     let core = FsCore::new(
         VaultBackend::new(vault.clone(), clock),
@@ -98,12 +98,14 @@ fn what_a_program_does_through_the_handlers_lands_in_the_vault() {
         },
     );
     let who = owner();
-    let root_seq = || vault.lock().unwrap().summary().root_seq;
+    let root_seq = || vault.lock().unwrap().as_ref().unwrap().summary().root_seq;
     assert_eq!(root_seq(), 1);
     // A folder, a file written in two pieces across a chunk edge, and a secret file.
     let docs = core.mkdir(&who, ROOT, b"docs").unwrap().ino;
     assert_eq!(root_seq(), 2);
-    let (entry, opened) = core.create(&who, docs, b"big.bin", 0o640, true).unwrap();
+    let (entry, opened) = core
+        .create(&who, docs, b"big.bin", 0o640, Existing::Refuse)
+        .unwrap();
     let first: Vec<u8> = (0..1_300_000u32).map(|i| (i % 253) as u8).collect();
     let second: Vec<u8> = (0..900_000u32).map(|i| (i % 241) as u8).collect();
     core.write(&who, opened.fh, 0, &first[..1 << 20]).unwrap();
@@ -115,7 +117,9 @@ fn what_a_program_does_through_the_handlers_lands_in_the_vault() {
     core.flush(&who, opened.fh).unwrap();
     core.release(opened.fh).unwrap();
     assert_eq!(root_seq(), 3, "one root for the file");
-    let (_, env) = core.create(&who, ROOT, b".env", 0o600, true).unwrap();
+    let (_, env) = core
+        .create(&who, ROOT, b".env", 0o600, Existing::Refuse)
+        .unwrap();
     assert!(env.direct_io);
     core.write(&who, env.fh, 0, b"TOKEN=abc").unwrap();
     core.release(env.fh).unwrap();
@@ -160,6 +164,84 @@ fn what_a_program_does_through_the_handlers_lands_in_the_vault() {
     vault
         .lock()
         .unwrap()
+        .as_ref()
+        .unwrap()
         .verify()
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_missing_file_is_enoent_and_a_refused_change_is_einval_not_a_text_match() {
+    use crypthix_fs::backend::{Change, FsBackend};
+    use crypthix_fs::errno::Errno;
+    let (path, id) = make("errno");
+    let vault = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let backend = VaultBackend::new(Arc::new(Mutex::new(Some(vault))), clock);
+    assert_eq!(backend.read(b"nothing", 0, 1).err(), Some(Errno::ENOENT));
+    let retag = Change::Retag {
+        path: b"nothing".to_vec(),
+        mode: 0o600,
+        mtime_ns: 1,
+    };
+    assert_eq!(backend.commit(vec![retag]).err(), Some(Errno::ENOENT));
+    // A file, then a directory made below it: FS-96 refuses (`Path`), and the vault says so by
+    // its kind.
+    let put = |p: &[u8]| Change::Put {
+        path: p.to_vec(),
+        secret: false,
+        mode: 0o600,
+        mtime_ns: 1,
+        content: Box::new(&b"x"[..]),
+    };
+    backend.commit(vec![put(b"f")]).unwrap();
+    assert_eq!(
+        backend.commit(vec![Change::Mkdir(b"f/d".to_vec())]).err(),
+        Some(Errno::EINVAL)
+    );
+    assert!(backend.stat(b"f/d").unwrap().is_none());
+}
+
+#[test]
+fn a_mount_over_a_vault_that_was_given_up_answers_errors_and_does_not_keep_the_vault() {
+    use crypthix_fs::backend::FsBackend;
+    use crypthix_fs::errno::Errno;
+    let (path, id) = make("given-up");
+    let vault = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let slot = Arc::new(Mutex::new(Some(vault)));
+    let backend = VaultBackend::new(slot.clone(), clock);
+    assert!(backend.stat(b"").unwrap().is_some());
+    // The owner gives the vault up: it is dropped, and with it the writer lock, though the
+    // mount still holds the slot.
+    drop(slot.lock().unwrap().take());
+    assert_eq!(backend.stat(b"x").err(), Some(Errno::EIO));
+    assert_eq!(backend.read(b"x", 0, 1).err(), Some(Errno::EIO));
+    let again = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_millis(200),
+    );
+    assert!(again.is_ok(), "the lock was released");
+    // A poisoned lock is an error as well, never a panic of the mount's thread.
+    let slot2 = Arc::new(Mutex::new(again.ok()));
+    let backend2 = VaultBackend::new(slot2.clone(), clock);
+    let poisoner = slot2.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoner.lock().unwrap();
+        panic!("a fault while the vault is held");
+    })
+    .join();
+    assert_eq!(backend2.stat(b"x").err(), Some(Errno::EIO));
 }

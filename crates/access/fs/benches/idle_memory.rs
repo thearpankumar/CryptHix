@@ -25,7 +25,7 @@ fn main() {
     }
     let before = rss_kib();
     let fs = FsCore::new(
-        VaultBackend::new(Arc::new(Mutex::new(vault)), || common::NOW),
+        VaultBackend::new(Arc::new(Mutex::new(Some(vault))), || common::NOW),
         Everything,
         config(),
     );
