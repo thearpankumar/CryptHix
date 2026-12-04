@@ -71,10 +71,11 @@ pub(super) const MIXED_TRUST_PATTERNS: [&str; 24] = [
 ];
 
 /// Files that steer allowed programs and agents (A-9, M-6): what they hold is run later by a
-/// program with access, so a write to one is a way to borrow that access. A git folder is
-/// steering as a whole (config, hooks, refs, `modules`, `worktrees`) but for the object store,
-/// which [`STEERING_EXCEPTIONS`] takes out.
-pub(super) const STEERING_PATTERNS: [&str; 59] = [
+/// program with access, so a write to one is a way to borrow that access, and so is an
+/// executable on the user's `PATH`. A git folder is steering as a whole (config, hooks, refs,
+/// `modules`, `worktrees`, `objects/info`) but for its object files, which
+/// [`STEERING_EXCEPTIONS`] takes out.
+pub(super) const STEERING_PATTERNS: [&str; 64] = [
     "**/.git/**",
     "**/.gitmodules",
     "**/.ssh/config",
@@ -125,8 +126,13 @@ pub(super) const STEERING_PATTERNS: [&str; 59] = [
     "**/.config/environment.d/**",
     "**/.config/systemd/user/**",
     "**/.vimrc",
-    "**/.config/nvim/init.lua",
-    "**/.config/nvim/init.vim",
+    "**/.config/nvim/**",
+    "**/.vim/**",
+    "**/.bash_aliases",
+    "**/.devcontainer.json",
+    "**/.ssh/config.d/**",
+    "**/.local/bin/**",
+    "**/.cargo/bin/**",
     "**/.husky/**",
     "**/.yarnrc*",
     "**/.pnpmfile.cjs",
@@ -136,10 +142,14 @@ pub(super) const STEERING_PATTERNS: [&str; 59] = [
     "**/pyproject.toml",
 ];
 
-/// Folders under a steering pattern that are not steering: git's object store, whose files are
-/// content addressed and run nothing. Each ends in `/**`, so a path an exception matches has
-/// nothing below it that is steering.
-pub(super) const STEERING_EXCEPTIONS: [&str; 1] = ["**/.git/objects/**"];
+/// Paths that one steering pattern, the first of each pair, does not cover: git's loose and
+/// packed object files, which are content addressed and run nothing. An exception takes a path
+/// out of its own pattern only, and a write to it is still a steering write
+/// (`Policy::steers_on_write`), since a write may make a folder there.
+pub(super) const STEERING_EXCEPTIONS: [(&str, &str); 2] = [
+    ("**/.git/**", "**/.git/objects/??/*"),
+    ("**/.git/**", "**/.git/objects/pack/*"),
+];
 
 /// The built-in class patterns with their classes.
 pub(super) fn class_patterns() -> impl Iterator<Item = (&'static str, PathClass)> {
@@ -191,6 +201,14 @@ mod tests {
             "home/.zlogin",
             "home/.ssh/rc",
             "p/.git",
+            "home/.bash_aliases",
+            "home/.config/nvim/lua/plugins.lua",
+            "home/.config/nvim/plugin/a.vim",
+            "home/.vim/plugin/a.vim",
+            "p/.devcontainer.json",
+            "home/.ssh/config.d/work",
+            "home/.local/bin/ls",
+            "home/.cargo/bin/cargo",
         ] {
             let normal = NormalPath::parse(path.as_bytes()).expect("path");
             assert!(policy.is_steering(&normal), "{path}");
@@ -224,18 +242,12 @@ mod tests {
         ] {
             assert!(steering(path), "{path}");
         }
-        for path in [
-            "p/.git/objects/ab/cdef",
-            "p/.git/objects/pack/pack-1.pack",
-            "p/.git/objects",
-        ] {
+        for path in ["p/.git/objects/ab/cdef", "p/.git/objects/pack/pack-1.pack"] {
             assert!(!steering(path), "object storage: {path}");
         }
-        for exception in STEERING_EXCEPTIONS {
-            assert!(
-                exception.ends_with("/**"),
-                "{exception} covers a whole folder"
-            );
+        for (owner, _) in STEERING_EXCEPTIONS {
+            assert!(STEERING_PATTERNS.contains(&owner), "{owner}");
         }
+        assert_eq!(policy.steering_exceptions.len(), STEERING_EXCEPTIONS.len());
     }
 }

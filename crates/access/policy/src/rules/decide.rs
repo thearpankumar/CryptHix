@@ -36,37 +36,35 @@ impl Policy {
         builtin.max(best.map_or(PathClass::Ordinary, |(_, class)| class))
     }
 
-    /// Whether `path` is a steering file (A-9, M-6).
+    /// Whether `path` is a steering file (A-9, M-6). An exception takes a path out of the one
+    /// pattern it belongs to (git's object files out of `**/.git/**`), never out of the others.
     #[must_use]
     pub fn is_steering(&self, path: &NormalPath) -> bool {
         let mut found = false;
         self.steering_index.candidates(path, |number| {
-            found |= self
-                .steering
-                .get(number as usize)
-                .is_some_and(|pattern| pattern.matches(path));
+            found |=
+                self.steering
+                    .get(number as usize)
+                    .is_some_and(|pattern| pattern.matches(path))
+                    && !self.steering_exceptions.iter().any(|(owner, exception)| {
+                        *owner == number as usize && exception.matches(path)
+                    });
         });
-        found && !self.is_steering_exception(path)
+        found
     }
 
     /// Whether a write to `path` can put a steering file in place: `path` is one, or a rename
     /// to it or a new folder there can bring what it holds under a steering pattern that did
-    /// not match where it was written (`.git`, `.vscode`, `.config/git`). Every pattern is
-    /// tried, since the index files them by components `path` need not have.
+    /// not match where it was written (`.git`, `.vscode`, `.config/git`). A write cannot tell a
+    /// file from a folder, so no exception applies here: a git object file is a steering write.
+    /// Every pattern is tried, since the index files them by components `path` need not have.
     #[must_use]
     pub fn steers_on_write(&self, path: &NormalPath) -> bool {
         self.is_steering(path)
-            || (!self.is_steering_exception(path)
-                && self
-                    .steering
-                    .iter()
-                    .any(|pattern| pattern.matches_below(path)))
-    }
-
-    fn is_steering_exception(&self, path: &NormalPath) -> bool {
-        self.steering_exceptions
-            .iter()
-            .any(|pattern| pattern.matches(path))
+            || self
+                .steering
+                .iter()
+                .any(|pattern| pattern.matches_below(path))
     }
 
     /// Decides whether `caller` may do `operation` on `path`.
@@ -93,23 +91,8 @@ impl Policy {
         let trusted = caller.placement == Placement::Host && !launch_is_untrusted(caller);
 
         if operation == Operation::Write && self.steers_on_write(path) {
-            let mut approved = false;
-            self.rule_index.candidates(path, |number| {
-                let Some(rule) = self.rules.get(number as usize) else {
-                    return;
-                };
-                approved |= trusted
-                    && rule
-                        .steering_write
-                        .iter()
-                        .any(|program| program.matches_trusted(caller))
-                    && rule.pattern.matches(path);
-            });
-            return if approved {
-                decision(Verdict::Allow, Reason::SteeringApproved)
-            } else {
-                decision(Verdict::Deny, Reason::SteeringFile)
-            };
+            let (verdict, reason) = self.decide_steering(caller, path, trusted);
+            return decision(verdict, reason);
         }
 
         // The best rule so far: its rank, then how strict its verdict is (a deny 2, an ask 1, an
@@ -174,6 +157,54 @@ impl Policy {
             Reason::UnknownProgram
         };
         decision(withheld.1, reason)
+    }
+
+    /// A write that can put a steering file in place: the most specific rule that names the
+    /// caller decides, a deny before an approval at one rank; an approval whose program check
+    /// fails is a deny at its rank, and no such rule is a deny.
+    fn decide_steering(
+        &self,
+        caller: &ProcessIdentity,
+        path: &NormalPath,
+        trusted: bool,
+    ) -> (Verdict, Reason) {
+        let mut best: Option<(u64, bool, Reason)> = None;
+        self.rule_index.candidates(path, |number| {
+            let Some(rule) = self.rules.get(number as usize) else {
+                return;
+            };
+            if !rule.pattern.matches(path) {
+                return;
+            }
+            let outcome = if rule
+                .deny
+                .iter()
+                .any(|program| program.matches_named(caller))
+            {
+                Some((true, Reason::RuleDeny))
+            } else {
+                rule.steering_write
+                    .iter()
+                    .find(|program| program.matches_named(caller))
+                    .map(|program| {
+                        if trusted && program.matches_trusted(caller) {
+                            (false, Reason::SteeringApproved)
+                        } else {
+                            (true, Reason::SteeringFile)
+                        }
+                    })
+            };
+            if let Some((deny, reason)) = outcome
+                && best.is_none_or(|held| (rule.rank, deny, reason) > held)
+            {
+                best = Some((rule.rank, deny, reason));
+            }
+        });
+        match best {
+            Some((_, false, reason)) => (Verdict::Allow, reason),
+            Some((_, true, reason)) => (Verdict::Deny, reason),
+            None => (Verdict::Deny, Reason::SteeringFile),
+        }
     }
 
     /// Whether an allow of `grant` in `rule` holds for this caller and path: a caller that is
@@ -906,6 +937,53 @@ mod tests {
     }
 
     #[test]
+    fn a_steering_approval_does_not_override_a_more_specific_rule() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nsteering_write = [\"/usr/bin/git\"]\n\
+             [[rule]]\npath = \"p/.git/**\"\ndeny = [\"/usr/bin/git\"]\n",
+        );
+        let git = identity("/usr/bin/git", 2);
+        assert_eq!(
+            decide(&policy, &git, "p/.git/config", Operation::Write),
+            (Verdict::Deny, Reason::RuleDeny)
+        );
+        assert_eq!(
+            decide(&policy, &git, "q/.git/config", Operation::Write),
+            (Verdict::Allow, Reason::SteeringApproved)
+        );
+        let withdrawn = self::policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nsteering_write = [\"/usr/bin/git\"]\n\
+             [[rule]]\npath = \"p/.git/**\"\nsteering_write = [\"/usr/bin/git\"]\n",
+        );
+        let mut replaceable = identity("/usr/bin/git", 2);
+        replaceable.exe_protected = false;
+        assert_eq!(
+            decide(&withdrawn, &replaceable, "p/.git/config", Operation::Write),
+            (Verdict::Deny, Reason::SteeringFile)
+        );
+    }
+
+    #[test]
+    fn only_object_files_in_a_git_folder_are_not_steering() {
+        let policy = Policy::default();
+        for path_text in [
+            "p/.git/objects/x/.vscode/tasks.json",
+            "p/.git/objects/x/package.json",
+            "p/.git/objects/ab/hooks/pre-commit",
+            "p/.git/objects/info/alternates",
+            "p/.git/objects",
+        ] {
+            assert!(policy.is_steering(&path(path_text)), "{path_text}");
+        }
+        for path_text in ["p/.git/objects/ab/cdef", "p/.git/objects/pack/pack-1.pack"] {
+            assert!(!policy.is_steering(&path(path_text)), "{path_text}");
+            // A write cannot tell a file from a new folder, and a folder there holds steering
+            // paths, so the write is a steering write.
+            assert!(policy.steers_on_write(&path(path_text)), "{path_text}");
+        }
+    }
+
+    #[test]
     fn a_withdrawn_grant_is_not_overridden_by_a_less_specific_allow() {
         let policy = policy(
             "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/code\"]\neditor_secrets = true\n\
@@ -944,7 +1022,7 @@ mod tests {
         "**", "a/**", "a/*", "**/b", "a/b", "**/.env*", "a/**/b", ".git/**",
     ];
     const ORDER_PROGRAMS: [&str; 3] = ["/usr/bin/python3", "/usr/bin/code", "/usr/bin/git"];
-    const ORDER_PATHS: [&str; 8] = [
+    const ORDER_PATHS: [&str; 10] = [
         "a",
         "a/b",
         "a/c",
@@ -952,6 +1030,8 @@ mod tests {
         ".env",
         "a/.env",
         ".git/config",
+        ".git",
+        ".git/objects/ab/cd",
         "b",
     ];
 

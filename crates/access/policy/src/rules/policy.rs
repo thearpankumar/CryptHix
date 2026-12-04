@@ -53,7 +53,8 @@ pub struct Policy {
     pub(super) builtin_class_index: PatternIndex,
     pub(super) steering: Vec<Pattern>,
     pub(super) steering_index: PatternIndex,
-    pub(super) steering_exceptions: Vec<Pattern>,
+    /// Each exception with the number of the steering pattern it takes paths out of.
+    pub(super) steering_exceptions: Vec<(usize, Pattern)>,
 }
 
 /// The `policy.toml` text before it is checked.
@@ -165,7 +166,12 @@ impl Policy {
         let steering_index = PatternIndex::new(&steering);
         let steering_exceptions = defaults::STEERING_EXCEPTIONS
             .iter()
-            .filter_map(|text| Pattern::parse(text).ok())
+            .filter_map(|(owner, text)| {
+                let owner = defaults::STEERING_PATTERNS
+                    .iter()
+                    .position(|p| p == owner)?;
+                Some((owner, Pattern::parse(text).ok()?))
+            })
             .collect();
         Self {
             rules,
