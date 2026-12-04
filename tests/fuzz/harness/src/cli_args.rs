@@ -27,6 +27,12 @@ pub fn cli_args(data: &[u8]) {
             if let Some(vault) = &global.vault {
                 assert!(given(vault), "the vault is an argument");
             }
+            if let Some(socket) = &global.socket {
+                assert!(
+                    given(&socket.to_string_lossy()),
+                    "the socket is an argument"
+                );
+            }
             match command {
                 Command::Put { source, path, .. } => {
                     assert!(given(&source.to_string_lossy()) && given(&path));

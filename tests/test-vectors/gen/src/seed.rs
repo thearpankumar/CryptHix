@@ -154,7 +154,7 @@ const CONFIGS: [(&str, &str); 5] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 12] = [
+const CLI_ARGS: [(&str, &str); 15] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -170,6 +170,9 @@ const CLI_ARGS: [(&str, &str); 12] = [
     ("unknown-option", "status\x00--x"),
     ("missing-value", "--store"),
     ("wrong-count", "put\x00a"),
+    ("unlock", "--socket\x00/run/s\x00--recovery\x00unlock"),
+    ("lock", "lock"),
+    ("direct", "--direct\x00status"),
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
