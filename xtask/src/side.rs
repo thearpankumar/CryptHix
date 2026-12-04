@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 34] = [
+const FUZZ_TARGETS: [FuzzTarget; 37] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -214,6 +214,22 @@ const FUZZ_TARGETS: [FuzzTarget; 34] = [
         name: "job_open",
         dictionary: None,
         max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "policy_toml",
+        dictionary: Some("policy.dict"),
+        // A policy may be 1 MiB; the fuzzer works on much shorter ones.
+        max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "policy_path",
+        dictionary: Some("policy.dict"),
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "proc_text",
+        dictionary: None,
+        max_len: 64 * 1024,
     },
 ];
 

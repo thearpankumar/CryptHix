@@ -255,3 +255,24 @@ path = "fuzz_targets/api_message.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "policy_toml"
+path = "fuzz_targets/policy_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_path"
+path = "fuzz_targets/policy_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proc_text"
+path = "fuzz_targets/proc_text.rs"
+test = false
+doc = false
+bench = false

@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 33] = [
+const MIN_SEEDS: [(&str, usize); 36] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -82,6 +82,11 @@ const MIN_SEEDS: [(&str, usize); 33] = [
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
     ("api_message", 31),
+    // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
+    // their own inputs, at their limits and one over.
+    ("policy_toml", 0),
+    ("policy_path", 0),
+    ("proc_text", 0),
 ];
 
 #[test]

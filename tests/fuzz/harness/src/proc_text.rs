@@ -1,0 +1,60 @@
+//! The parsers of `/proc` text never panic and keep their bounds.
+
+use crypthix_policy::identity::{
+    IdentityError, LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN,
+    MAX_STAT_LEN, MAX_STATUS_LEN, ProcStat, ProcStatus, parse_cgroup,
+};
+
+/// Parses `data[1..]` as the `/proc` file `data[0]` selects: 0 `stat`, 1 `status`, 2 `cgroup`,
+/// 3 `environ`, 4 `cmdline`, anything else the executable's path.
+///
+/// # Panics
+///
+/// If text over a parser's bound is not refused as `Limit`, or an over-long `environ` does not
+/// set the unreadable flag.
+pub fn proc_text(data: &[u8]) {
+    let Some((selector, body)) = data.split_first() else {
+        return;
+    };
+    let over = |bound: usize| body.len() > bound;
+    match selector {
+        0 => {
+            let parsed = ProcStat::parse(body);
+            assert!(
+                !over(MAX_STAT_LEN) || parsed == Err(IdentityError::Limit),
+                "stat bound"
+            );
+        }
+        1 => {
+            let parsed = ProcStatus::parse(body);
+            assert!(
+                !over(MAX_STATUS_LEN) || parsed == Err(IdentityError::Limit),
+                "status bound"
+            );
+        }
+        2 => {
+            let parsed = parse_cgroup(body);
+            assert!(
+                !over(MAX_CGROUP_LEN) || parsed == Err(IdentityError::Limit),
+                "cgroup bound"
+            );
+        }
+        3 => {
+            let mut flags = LaunchFlags::none();
+            flags.add_environ(body);
+            assert!(
+                !over(MAX_ENVIRON_LEN) || flags.contains(LaunchFlag::EnvironmentUnreadable),
+                "an environment past its bound must not be trusted"
+            );
+        }
+        4 => {
+            let mut flags = LaunchFlags::none();
+            flags.add_cmdline(body);
+            let _ = MAX_CMDLINE_LEN;
+        }
+        _ => {
+            let mut flags = LaunchFlags::none();
+            flags.add_exe_path(body);
+        }
+    }
+}

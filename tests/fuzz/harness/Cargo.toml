@@ -15,6 +15,7 @@ crypthix-bus = { version = "0.0.0", path = "../../../crates/foundation/bus" }
 crypthix-cli = { version = "0.0.0", path = "../../../apps/crypthix-cli" }
 crypthix-core = { version = "0.0.0", path = "../../../crates/engine/core", features = ["vectors"] }
 crypthix-crypto = { path = "../../../crates/foundation/crypto", features = ["vectors"] }
+crypthix-policy = { version = "0.0.0", path = "../../../crates/access/policy" }
 crypthix-keys = { version = "0.0.0", path = "../../../crates/engine/keys" }
 crypthix-store = { version = "0.0.0", path = "../../../crates/engine/store" }
 crypthix-types = { version = "0.0.0", path = "../../../crates/foundation/types" }

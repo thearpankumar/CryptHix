@@ -316,6 +316,7 @@ dependencies = [
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-keys",
+ "crypthix-policy",
  "crypthix-store",
  "crypthix-types",
  "crypthix-vector-gen",
@@ -341,6 +342,17 @@ version = "0.0.0"
 dependencies = [
  "crypthix-crypto",
  "crypthix-types",
+]
+
+[[package]]
+name = "crypthix-policy"
+version = "0.0.0"
+dependencies = [
+ "crypthix-core",
+ "crypthix-crypto",
+ "crypthix-types",
+ "rustix",
+ "serde",
 ]
 
 [[package]]
