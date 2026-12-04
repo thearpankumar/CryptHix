@@ -1,0 +1,202 @@
+//! Loading the policy file the daemon owns (M-7, FS-92).
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use rustix::fs::{self, FileType, Mode, OFlags};
+use rustix::io::Errno;
+
+use crate::rules::{MAX_POLICY_BYTES, Policy, PolicyError};
+
+/// Loads and checks `policy.toml` from `path`, a file that only the daemon's user may have
+/// made: policy changes only through the API (M-7), so a file that anyone else could have
+/// written is not policy. The file must
+///
+/// - be reached without following a link, in a directory that is itself not a link;
+/// - be a regular file with one name (no hard link made elsewhere);
+/// - be owned by `owner`, the daemon's user, and have no group or other permission bits (the
+///   mode `0600` that FS-92 gives it); the directory likewise owned by `owner` with no group or
+///   other write bit.
+///
+/// A file that fails these is not read at all; the daemon keeps the policy it has and treats
+/// the file as an edit outside the API (signal S7 of the guard). Reading is bounded by
+/// [`MAX_POLICY_BYTES`](crate::rules::MAX_POLICY_BYTES). This function is a check on a file, not
+/// a way to reload policy from a path a user chooses: the caller names the daemon's own file.
+///
+/// # Errors
+///
+/// [`PolicyError::Untrusted`] for a file or directory that fails the checks,
+/// [`PolicyError::Unreadable`] for a file that does not exist or cannot be read, and what
+/// [`Policy::parse`] gives for the text.
+pub fn load_policy_file(path: &Path, owner: u32) -> Result<Policy, PolicyError> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().ok_or(PolicyError::Unreadable)?;
+    let refused = |errno: rustix::io::Errno| match errno {
+        Errno::LOOP | Errno::NOTDIR | Errno::ISDIR | Errno::XDEV => PolicyError::Untrusted,
+        _ => PolicyError::Unreadable,
+    };
+    let dir = fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(refused)?;
+    let dir_stat = fs::fstat(&dir).map_err(|_| PolicyError::Unreadable)?;
+    if dir_stat.st_uid != owner || dir_stat.st_mode & 0o022 != 0 {
+        return Err(PolicyError::Untrusted);
+    }
+    // No blocking on a FIFO that someone put in the file's place: the type is checked before
+    // anything is read.
+    let fd = fs::openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(refused)?;
+    let stat = fs::fstat(&fd).map_err(|_| PolicyError::Unreadable)?;
+    let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
+    if !regular || stat.st_nlink != 1 || stat.st_uid != owner || stat.st_mode & 0o077 != 0 {
+        return Err(PolicyError::Untrusted);
+    }
+    let mut text = Vec::new();
+    File::from(fd)
+        .take(MAX_POLICY_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|_| PolicyError::Unreadable)?;
+    Policy::parse(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn me() -> u32 {
+        rustix::process::getuid().as_raw()
+    }
+
+    /// A directory with mode `dir_mode` holding `policy.toml` with mode `file_mode`.
+    fn setup(name: &str, dir_mode: u32, file_mode: u32, text: &str) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("chx-policy-file-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("policy.toml");
+        fs::write(&file, text).expect("file");
+        fs::set_permissions(&file, fs::Permissions::from_mode(file_mode)).expect("mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(dir_mode)).expect("mode");
+        (dir, file)
+    }
+
+    fn cleanup(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("mode");
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    const TEXT: &str = "version = 1\n[[rule]]\npath = \"a/**\"\nallow = [\"/usr/bin/ssh\"]\n";
+
+    #[test]
+    fn a_file_the_daemon_owns_is_loaded() {
+        let (dir, file) = setup("ok", 0o700, 0o600, TEXT);
+        let policy = load_policy_file(&file, me()).expect("loads");
+        assert_eq!(policy.rule_count(), 1);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_file_or_directory_anyone_else_could_write_is_refused() {
+        for (name, dir_mode, file_mode) in [
+            ("filegroup", 0o700, 0o660),
+            ("fileother", 0o700, 0o606),
+            ("fileread", 0o700, 0o644),
+            ("dirgroup", 0o770, 0o600),
+            ("dirother", 0o707, 0o600),
+        ] {
+            let (dir, file) = setup(name, dir_mode, file_mode, TEXT);
+            assert_eq!(
+                load_policy_file(&file, me()).map(|_| ()),
+                Err(PolicyError::Untrusted),
+                "{name}"
+            );
+            cleanup(&dir);
+        }
+        let (dir, file) = setup("owner", 0o700, 0o600, TEXT);
+        assert_eq!(
+            load_policy_file(&file, me() + 1).map(|_| ()),
+            Err(PolicyError::Untrusted),
+            "another owner"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn links_and_non_regular_files_are_refused() {
+        let (dir, file) = setup("symlink", 0o700, 0o600, TEXT);
+        let link = dir.join("link.toml");
+        symlink(&file, &link).expect("symlink");
+        assert_eq!(
+            load_policy_file(&link, me()).map(|_| ()),
+            Err(PolicyError::Untrusted)
+        );
+        let hard = dir.join("hard.toml");
+        fs::hard_link(&file, &hard).expect("hard link");
+        assert_eq!(
+            load_policy_file(&file, me()).map(|_| ()),
+            Err(PolicyError::Untrusted),
+            "two names"
+        );
+        fs::remove_file(&hard).expect("unlink");
+        assert!(load_policy_file(&file, me()).is_ok(), "one name again");
+        fs::create_dir(dir.join("sub.toml")).expect("subdir");
+        assert_eq!(
+            load_policy_file(&dir.join("sub.toml"), me()).map(|_| ()),
+            Err(PolicyError::Untrusted)
+        );
+        cleanup(&dir);
+
+        let (real, _) = setup("realdir", 0o700, 0o600, TEXT);
+        let via = std::env::temp_dir().join(format!("chx-policy-file-via-{}", std::process::id()));
+        let _ = fs::remove_file(&via);
+        symlink(&real, &via).expect("symlink");
+        assert_eq!(
+            load_policy_file(&via.join("policy.toml"), me()).map(|_| ()),
+            Err(PolicyError::Untrusted),
+            "a directory that is a link"
+        );
+        fs::remove_file(&via).expect("unlink");
+        cleanup(&real);
+    }
+
+    #[test]
+    fn a_missing_oversized_or_broken_file_says_so() {
+        let (dir, file) = setup("missing", 0o700, 0o600, TEXT);
+        assert_eq!(
+            load_policy_file(&dir.join("absent.toml"), me()).map(|_| ()),
+            Err(PolicyError::Unreadable)
+        );
+        fs::write(&file, vec![b'#'; crate::rules::MAX_POLICY_BYTES + 1]).expect("write");
+        assert_eq!(
+            load_policy_file(&file, me()).map(|_| ()),
+            Err(PolicyError::TooLarge)
+        );
+        fs::write(&file, "version = 7\n").expect("write");
+        assert_eq!(
+            load_policy_file(&file, me()).map(|_| ()),
+            Err(PolicyError::Version)
+        );
+        fs::write(&file, "[[[").expect("write");
+        assert_eq!(
+            load_policy_file(&file, me()).map(|_| ()),
+            Err(PolicyError::Syntax)
+        );
+        cleanup(&dir);
+    }
+}
