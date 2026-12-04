@@ -280,8 +280,16 @@ fn two_puts_of_one_path_at_once_both_succeed_in_separate_commits() {
 #[test]
 fn the_front_checks_the_peer_again_before_it_reads_each_request_and_admits_at_accept() {
     let front = include_str!("../src/front.rs");
-    let serve = front.split("fn serve").nth(1).expect("serve");
-    let admit = serve.find("Peer::admit").expect("admits");
+    let admit_fn = front.split("fn admit(").nth(1).expect("admit");
+    assert!(
+        admit_fn
+            .split("fn serve")
+            .next()
+            .is_some_and(|body| body.contains("Peer::admit")),
+        "the caller is admitted by user and pidfd at accept"
+    );
+    let serve = front.split("fn serve(").nth(1).expect("serve");
+    let admit = serve.find("admit(front").expect("admits");
     let recheck = serve.find("peer.recheck").expect("rechecks");
     let parse = serve.find("parse_request").expect("parses");
     assert!(

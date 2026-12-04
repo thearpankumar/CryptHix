@@ -32,10 +32,10 @@ use crate::mode::{Evidence, determine};
 /// The most bytes of a request.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The most connections served at once.
-pub const MAX_CONNECTIONS: usize = 256;
+pub const MAX_CONNECTIONS: usize = 512;
 /// The most of them one user may hold (R-8): the daemon is shared by every user with a vault,
 /// so one user cannot take every slot and leave the others `busy`.
-pub const MAX_PER_USER: usize = 32;
+pub const MAX_PER_USER: usize = 128;
 /// How long the daemon waits for the key holder to answer one request. A verify or a rotation of
 /// a large vault takes minutes, so the wait is long; it still ends, so a connection cannot hold
 /// a slot for ever behind a key holder that is stuck.

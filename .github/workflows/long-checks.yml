@@ -172,7 +172,9 @@ jobs:
       # crypthix-crypto tests/secure_mem_linux.rs).
       - name: Slow tests
         if: matrix.shard == 'rest'
-        run: cargo test --workspace --all-features --release --locked -- --ignored
+        # The tests of crypthixd's vm.rs (named vm_*) need root and other users, so they run only in
+        # the throwaway virtual machine (see apps/crypthixd/tests/vm.rs), never on a runner.
+        run: cargo test --workspace --all-features --release --locked -- --ignored --skip vm_
       - name: Benchmarks build
         if: matrix.shard == 'rest'
         run: cargo bench --workspace --no-run --locked

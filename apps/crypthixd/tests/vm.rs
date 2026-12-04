@@ -1,5 +1,5 @@
 //! What needs root and other users: run only in the throwaway virtual machine, never on a
-//! development machine (`cargo test -p crypthixd --test vm -- --ignored`, as root, with
+//! development machine (`cargo test -p crypthixd --test vm -- --ignored vm_`, as root, with
 //! `CRYPTHIX_VM_DIR` naming an empty folder on the guest's own tmpfs). The tests make users by
 //! number only, start the daemon as one of them and connect as others.
 #![cfg(target_os = "linux")]
@@ -174,7 +174,8 @@ impl Guest {
             .expect("runs");
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.lines()
-            .find_map(|l| l.strip_prefix("RESULT ").map(str::to_owned))
+            // The harness prints "test client_helper ... " before the helper's own line.
+            .find_map(|l| l.split_once("RESULT ").map(|(_, rest)| rest.to_owned()))
             .unwrap_or_else(|| {
                 panic!(
                     "no result from uid {uid}: {text} {}",
@@ -230,7 +231,7 @@ fn client_helper() {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn the_owner_is_served_and_every_other_user_including_root_is_refused() {
+fn vm_the_owner_is_served_and_every_other_user_including_root_is_refused() {
     let mut guest = store("owner", ALICE);
     guest.start().expect("starts as the daemon's user");
     fs::create_dir_all(guest.base.join("work")).expect("work");
@@ -268,7 +269,7 @@ fn the_owner_is_served_and_every_other_user_including_root_is_refused() {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn a_store_owned_by_another_user_is_refused_at_start() {
+fn vm_a_store_owned_by_another_user_is_refused_at_start() {
     let mut guest = store("owner-wrong", ALICE);
     give(&guest.root, 0, 0o700);
     let error = guest.start().expect_err("started on a root-owned store");
@@ -297,7 +298,7 @@ fn field(pid: u32, name: &str) -> String {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds_nothing() {
+fn vm_the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds_nothing() {
     let guest = store("caps", ALICE);
     // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and nothing else.
     let mut child = Command::new("setpriv")
@@ -363,7 +364,7 @@ fn the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds_no
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn the_mode_is_degraded_even_where_bpf_lsm_is_active_and_secret_memory_is_used() {
+fn vm_the_mode_is_degraded_even_where_bpf_lsm_is_active_and_secret_memory_is_used() {
     let mut guest = store("mode", ALICE);
     guest.start().expect("starts");
     fs::create_dir_all(guest.base.join("work")).expect("work");

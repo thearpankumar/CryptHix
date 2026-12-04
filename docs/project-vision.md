@@ -151,7 +151,7 @@ flowchart TB
 
 ### 5.2 Daemon components and crates
 
-One `crypthixd` process serves each human user and wires together library crates grouped by domain. It runs as a dedicated system user, with a small root helper that mounts the vault, loads BPF-LSM and reports caller identity, so malware running as the human user cannot read its memory or delete its store ([threat model 3.1](threat-model.md#31-daemon-model)). The full layout, layer rules and dependency rules live in [backlog.md](backlog.md#architecture-rules).
+One `crypthixd` service runs for the machine and serves every human who has a vault (one shared system user and a folder for each human, OQ-7), and it wires together library crates grouped by domain. It runs as a dedicated system user, with a small root helper that mounts the vault, loads BPF-LSM and reports caller identity, so malware running as the human user cannot read its memory or delete its store ([threat model 3.1](threat-model.md#31-daemon-model)). The full layout, layer rules and dependency rules live in [backlog.md](backlog.md#architecture-rules).
 
 | Group | Crate | Responsibility | Talks to |
 | --- | --- | --- | --- |
@@ -173,6 +173,7 @@ One `crypthixd` process serves each human user and wires together library crates
 | access | `crypthix-policy` | Caller identity, rules, agent profiles, prompts | fs, api, guard |
 | access | `crypthix-fs` | FUSE / WinFsp / FSKit server, leak-path control | policy, core |
 | access | `crypthix-api` | Local socket API for CLI, extension and prompts; protected admin actions | policy, guard, log |
+| access | `crypthix-vault` | Opening a vault and committing to it in the one order the format requires (opening order, typed epoch path, commit order, a vault held open); used by the CLI and the daemon | core, keys, store |
 | access | `crypthix-gateway` | S3-compatible endpoint (later) | core, store |
 | apps | `crypthixd`, `crypthix-cli`, `git-remote-crypthix` | Binaries that wire the crates together | all |
 
@@ -723,7 +724,7 @@ crypthix/
 │   ├── engine/       core, keys, tokens, store, log, snapshot, metabolism
 │   ├── security/     guard, hardening
 │   ├── sync/         sync, git
-│   └── access/       policy, fs, api, gateway
+│   └── access/       policy, fs, api, vault, gateway
 ├── apps/             crypthixd, crypthix-cli, git-remote-crypthix
 ├── extensions/       vscode, office
 ├── docs/  tests/  deploy/
