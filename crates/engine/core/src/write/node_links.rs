@@ -176,6 +176,7 @@ mod tests {
     use crate::table::BlobRef;
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_offsets_of_a_view_are_those_the_pack_builder_gives_its_entries() {
         // The placer hands out offsets by the same running sum, and every short reference of a
         // node is written with one: they must be the offsets of the pack's own header.

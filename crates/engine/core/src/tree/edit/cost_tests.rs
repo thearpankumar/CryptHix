@@ -83,6 +83,7 @@ fn cost_with(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn one_change_reads_and_writes_the_nodes_of_its_path_and_a_few_neighbours() {
     let store = Store::default();
     let root = built(&store, 20_000);
@@ -115,6 +116,7 @@ fn one_change_reads_and_writes_the_nodes_of_its_path_and_a_few_neighbours() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_cost_follows_the_change_and_not_the_size_of_the_tree() {
     let small = Store::default();
     let big = Store::default();
@@ -139,6 +141,7 @@ fn the_cost_follows_the_change_and_not_the_size_of_the_tree() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_change_that_changes_nothing_reads_its_path_and_writes_nothing() {
     let store = Store::default();
     let root = built(&store, 5_000);
@@ -165,6 +168,7 @@ fn places(count: u32) -> [u32; 3] {
 /// A change that changes nothing, alone, reads the nodes of its own path and nothing else: the
 /// tree is not read to the end of a level, whatever its size, and nothing is written.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_change_that_changes_nothing_reads_exactly_its_path() {
     for count in [200u32, 2_000, 20_000] {
         let store = Store::default();
@@ -195,6 +199,7 @@ fn a_change_that_changes_nothing_reads_exactly_its_path() {
 
 /// Changes that change nothing beside a real change cost their own paths and no more.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn changes_that_change_nothing_beside_a_real_change_cost_one_path_each() {
     for count in [200u32, 2_000, 20_000] {
         let store = Store::default();
@@ -228,6 +233,7 @@ type Changes = Vec<(u32, Option<u8>)>;
 /// its own path, a few neighbours at each level and, for a run of `r` changes, the nodes the run
 /// covers (at most `r` leaves, and one parent per `min_items` of them above): never the level.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn every_kind_of_change_reads_and_writes_what_it_covers_and_the_depth() {
     let store = Store::default();
     let count = 20_000u32;
@@ -292,6 +298,7 @@ fn the_default_bound_of_the_cache_of_old_nodes_is_the_one_the_memory_was_measure
 /// bytes holds no more, a node over the bound is read and not kept, and what fits is not read
 /// again.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_cache_of_old_nodes_is_bounded_in_bytes() {
     let store = Store::default();
     let root = built_with(&store, 2_000, SMALL);
@@ -329,6 +336,7 @@ fn the_cache_of_old_nodes_is_bounded_in_bytes() {
 /// (a second entry for the root under its first key would outlive its eviction and hold up to
 /// 2 MiB beyond the bound).
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn every_cached_node_is_counted_and_can_be_evicted() {
     let store = Store::default();
     let root = built_with(&store, 2_000, SMALL);
@@ -359,6 +367,7 @@ fn every_cached_node_is_counted_and_can_be_evicted() {
 /// A change of every entry of a level holds the old nodes of one emitted node at a time and not
 /// the level (the records of the nodes it replaces are kept, a few hundred bytes each).
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_change_of_a_whole_level_holds_a_few_old_nodes_and_not_the_level() {
     let store = Store::default();
     let count = 2_000u32;
@@ -403,6 +412,7 @@ fn a_change_of_a_whole_level_holds_a_few_old_nodes_and_not_the_level() {
 /// though it emits none inside the stretch: an old node that no later node can equal is let
 /// go as the edit passes it, and not held until a node is emitted after the stretch.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_removal_of_a_stretch_of_a_level_holds_a_few_old_nodes_and_not_the_stretch() {
     let store = Store::default();
     let count = 2_000u32;
@@ -452,6 +462,7 @@ fn a_removal_of_a_stretch_of_a_level_holds_a_few_old_nodes_and_not_the_stretch()
 /// A run of lookups in key order reads each leaf once and answers as `get` does, in any order,
 /// for keys that are there, between two, below the first and past the last.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_run_of_lookups_reads_each_leaf_once_and_answers_as_get_does() {
     let store = Store::default();
     let count = 2_000u32;
@@ -499,6 +510,7 @@ fn a_run_of_lookups_reads_each_leaf_once_and_answers_as_get_does() {
 /// re-cuts every node up to the change; the nodes that come out as they were are kept, so the
 /// edit still writes the path of the change and not the nodes it passed.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn nodes_a_region_cuts_again_that_come_out_the_same_are_not_written() {
     use crate::blob::Force;
     let store = Store::default();

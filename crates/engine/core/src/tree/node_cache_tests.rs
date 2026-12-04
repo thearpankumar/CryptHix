@@ -41,6 +41,7 @@ fn owned(blobs: HashMap<BlobId, Vec<u8>>) -> impl FnMut(&BlobRef) -> Result<Vec<
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_key_is_everything_that_was_verified() {
     let (store, root) = world();
     let ring = ring();
@@ -90,6 +91,7 @@ fn the_key_is_everything_that_was_verified() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_place_is_checked_again_on_every_hit_with_the_errors_of_a_read() {
     let (store, root) = world();
     let ring = ring();
@@ -130,6 +132,7 @@ fn the_place_is_checked_again_on_every_hit_with_the_errors_of_a_read() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_hit_still_needs_the_epochs_key_and_never_answers_another_vault() {
     let (store, root) = world();
     let ring = ring();
@@ -163,6 +166,7 @@ fn a_hit_still_needs_the_epochs_key_and_never_answers_another_vault() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_failed_check_keeps_nothing_and_evicts_nothing() {
     let (store, root) = world();
     let ring = ring();
@@ -220,6 +224,7 @@ proptest! {
     /// With a cache of every size (none, one node, a few, many) and any order of reads, walks and
     /// new readers over the same cache, the answers and the errors are those without a cache.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_cache_of_any_size_changes_no_answer(ops in proptest::collection::vec(op(), 1..60)) {
         let (store, root) = world();
         let ring = ring();
@@ -256,6 +261,7 @@ proptest! {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn threads_that_read_the_same_nodes_get_the_same_answers_and_the_bound_holds() {
     let (store, root) = world();
     let ring = ring();
@@ -289,6 +295,7 @@ fn threads_that_read_the_same_nodes_get_the_same_answers_and_the_bound_holds() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn no_lock_is_held_while_the_source_is_read() {
     let (store, root) = world();
     let ring = ring();
@@ -311,6 +318,7 @@ fn no_lock_is_held_while_the_source_is_read() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_node_is_held_in_protected_memory_and_the_weight_counts_its_pages_and_overheads() {
     let (store, root) = world();
     let ring = ring();
@@ -381,6 +389,7 @@ fn a_huge_limit_is_clamped_so_the_memory_areas_of_a_cache_stay_bounded() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_cache_that_cannot_get_protected_memory_never_fails_a_read() {
     let (store, root) = world();
     let ring = ring();
@@ -447,6 +456,7 @@ fn the_weight_follows_the_page_size_of_the_system() {
 /// The bytes of the lock limit a cache counts are those of the nodes it holds, after every
 /// insertion, eviction and the clear: the share is given back exactly.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_locked_bytes_a_cache_counts_are_those_of_its_nodes_through_evictions_and_clear() {
     let (store, root) = world();
     let ring = ring();
@@ -465,6 +475,7 @@ fn the_locked_bytes_a_cache_counts_are_those_of_its_nodes_through_evictions_and_
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_node_kept_for_one_epoch_is_not_answered_for_another() {
     use crate::table::test_support::epoch;
     let (store, root) = world();
@@ -519,6 +530,7 @@ fn the_least_recently_used_node_leaves_first_and_a_hit_renews_a_node() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_check_that_fails_on_the_place_keeps_nothing() {
     let (store, root) = world();
     let ring = ring();
@@ -536,6 +548,7 @@ fn a_check_that_fails_on_the_place_keeps_nothing() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_lookup_in_a_kept_node_checks_the_level_the_parent_gives() {
     let (store, root) = world();
     let ring = ring();
@@ -679,6 +692,7 @@ mod leaving {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn an_entry_that_leaves_by_eviction_clear_or_drop_leaves_no_copy_and_a_held_one_lives_until_let_go()
      {
         let marker = marker();
@@ -882,6 +896,7 @@ mod share_model {
     /// the eviction of another, which was 40 of 130 microseconds of a cold lookup), and the cache
     /// remembers only the last 4,096 first misses.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn under_a_full_share_a_node_is_kept_at_its_second_miss_and_first_misses_are_bounded() {
         let (full, calls) = (
             Arc::new(AtomicBool::new(false)),

@@ -96,6 +96,7 @@ fn roots_stored(backend: &MemoryBackend) -> usize {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn an_honest_commit_of_the_same_changes_passes() {
     NodeLimits::writing_with(SMALL, || {
         fault::disarm();
@@ -118,6 +119,7 @@ fn an_honest_commit_of_the_same_changes_passes() {
 /// pack table's own. The commit's result is not looked at: the lists are recorded before the
 /// check, so a commit that hands over too little is seen here and not only by failing elsewhere.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_commit_hands_its_final_check_the_changes_it_made() {
     NodeLimits::writing_with(SMALL, || {
         fault::disarm();
@@ -149,6 +151,7 @@ fn the_commit_hands_its_final_check_the_changes_it_made() {
 /// check verified from the medium, never the commit's: after a commit on a base both hold nodes,
 /// and they are two caches (FS-88).
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_final_check_keeps_the_nodes_it_verified_in_a_cache_of_its_own() {
     let vault = TestVault::new();
     let backend = MemoryBackend::new();
@@ -190,6 +193,7 @@ fn the_final_check_keeps_the_nodes_it_verified_in_a_cache_of_its_own() {
 
 /// Each fault in each tree: the commit fails, and no root is put.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn an_edit_that_loses_replaces_adds_or_keeps_the_old_root_stops_the_commit_in_every_tree() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -230,6 +234,7 @@ fn an_edit_that_loses_replaces_adds_or_keeps_the_old_root_stops_the_commit_in_ev
 /// Each stops the commit with `Binding`, which only that check raises here: a break of it lets
 /// every one of them commit.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn an_entry_no_change_names_that_the_edit_alters_stops_the_commit_in_every_tree() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -272,6 +277,7 @@ fn an_entry_no_change_names_that_the_edit_alters_stops_the_commit_in_every_tree(
 /// An edit that stores nodes and then meets a node it may not keep falls back to a rebuild: the
 /// commit still succeeds, through the real final check, for each tree.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_commit_succeeds_when_the_edit_falls_back_after_it_stored_nodes() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -329,6 +335,7 @@ fn a_commit_succeeds_when_the_edit_falls_back_after_it_stored_nodes() {
 /// abandoned attempt named by anything, and the commit then runs again. (The vault of `history`
 /// has no node of another epoch, so the fall back is made by the seam.)
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_commit_that_falls_back_after_storing_nodes_crashed_at_every_step() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -396,6 +403,7 @@ fn a_commit_that_falls_back_after_storing_nodes_crashed_at_every_step() {
 /// After a fall back the check is as strict as ever: a node stored for the tree that no link
 /// reaches, and an edit that loses a change, still stop the commit.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn after_a_fall_back_a_lost_node_and_a_lost_change_are_still_caught() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -417,6 +425,7 @@ fn after_a_fall_back_a_lost_node_and_a_lost_change_are_still_caught() {
 /// A pack record that does not follow the table in sequence is a writer error, not `Binding`
 /// (which means tampering), and nothing is put.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_pack_record_that_does_not_follow_the_table_is_a_writer_error_and_stops_the_commit() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -439,6 +448,7 @@ fn a_pack_record_that_does_not_follow_the_table_is_a_writer_error_and_stops_the_
 /// each of its three caches: a commit that streams a large folder reads far more packs than it
 /// holds, and what it holds is a bound and not the folder.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_packs_a_commit_keeps_are_bounded_by_the_limit() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();

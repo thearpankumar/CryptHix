@@ -95,6 +95,7 @@ fn a_first_root_is_written_read_and_opened() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn two_seals_of_the_same_content_differ_and_each_opens() {
     // The sealed part has a hedged nonce: sealing twice gives two roots, so a replayed seal is
     // never mistaken for the same root (FS-29), and each still opens.
@@ -106,6 +107,7 @@ fn two_seals_of_the_same_content_differ_and_each_opens() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_successor_names_its_predecessor_and_may_follow_it() {
     let fx = Fixture::new();
     let one = first(&fx);
@@ -157,6 +159,7 @@ fn a_successor_names_its_predecessor_and_may_follow_it() {
 // ---- The writer refuses what a reader rejects ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_writer_refuses_a_write_with_an_unknown_ro_compat_bit_the_configs_included() {
     let mut fx = Fixture::new();
     let mut draft = Fixture::draft();
@@ -257,6 +260,7 @@ fn a_writer_refuses_what_the_inputs_forbid() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_writer_refuses_an_epoch_set_that_disagrees_with_the_active_epoch() {
     let fx = Fixture::new();
     for edit in [
@@ -278,6 +282,7 @@ fn a_writer_refuses_an_epoch_set_that_disagrees_with_the_active_epoch() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_writer_stops_at_a_sequence_that_would_wrap_and_at_a_body_over_the_cap() {
     let fx = Fixture::new();
     let top = AcceptedRoot::from_state(
@@ -309,6 +314,7 @@ fn a_writer_stops_at_a_sequence_that_would_wrap_and_at_a_body_over_the_cap() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_writer_refuses_a_predecessor_it_may_not_follow() {
     let fx = Fixture::new();
     let accepted = fx.accepted(&first(&fx));
@@ -380,6 +386,7 @@ fn step_one_reads_the_preamble_in_the_order_of_fs_07() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_body_is_accepted_at_exactly_one_mebibyte_and_refused_one_above() {
     let fx = Fixture::new();
     let file = first(&fx);
@@ -491,6 +498,7 @@ fn the_envelope_must_be_one_array_of_a_body_a_signer_and_a_signature() {
 // ---- FS-79 step 2: the certificate and the signature ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_two_finds_the_certificate_by_the_signers_key_id_and_checks_it() {
     let file = first(&Fixture::new());
     let mut fx = Fixture::new();
@@ -553,6 +561,7 @@ fn step_two_finds_the_certificate_by_the_signers_key_id_and_checks_it() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_two_verifies_the_signature_over_the_raw_body_with_the_root_label_and_context() {
     let fx = Fixture::new();
     let file = first(&fx);
@@ -638,6 +647,7 @@ fn signing_id() -> crypthix_types::id::KeyId {
 // ---- FS-79 step 3: decode and bind ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_three_decodes_only_what_the_signature_covers_and_binds_the_certificate() {
     let fx = Fixture::new();
     let file = first(&fx);
@@ -679,6 +689,7 @@ fn step_three_decodes_only_what_the_signature_covers_and_binds_the_certificate()
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_three_checks_format_suite_minimum_and_features_before_the_binding() {
     let mut fx = Fixture::new();
     let file = first(&fx);
@@ -733,6 +744,7 @@ fn step_three_checks_format_suite_minimum_and_features_before_the_binding() {
 // ---- FS-79 step 4: the config, the device set, the signer and the epoch ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_four_binds_the_config_the_device_set_and_the_active_epoch_by_hash() {
     let fx = Fixture::new();
     let file = first(&fx);
@@ -756,6 +768,7 @@ fn step_four_binds_the_config_the_device_set_and_the_active_epoch_by_hash() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_four_requires_an_active_signer_with_the_named_certificate_in_the_set() {
     let file = first(&Fixture::new());
     let run = |edit: &dyn Fn(&mut Fixture)| {
@@ -791,6 +804,7 @@ fn step_four_requires_an_active_signer_with_the_named_certificate_in_the_set() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_four_holds_the_device_set_to_the_configs_minimum() {
     let file = first(&Fixture::new());
     let run = |seq: u64, hash: Hash32| {
@@ -817,6 +831,7 @@ fn step_four_holds_the_device_set_to_the_configs_minimum() {
 // ---- FS-79 step 5: monotonicity, with the verified root it applies to ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_five_applies_the_last_accepted_root() {
     let fx = Fixture::new();
     let one = first(&fx);
@@ -890,6 +905,7 @@ fn step_six_needs_the_active_epochs_key() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_six_opens_only_the_sealed_part_of_this_root() {
     let fx = Fixture::new();
     let file = first(&fx);
@@ -940,6 +956,7 @@ fn step_six_opens_only_the_sealed_part_of_this_root() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn step_six_checks_the_epoch_set_against_the_clear_fields() {
     let fx = Fixture::new();
     let file = first(&fx);
@@ -960,6 +977,7 @@ fn step_six_checks_the_epoch_set_against_the_clear_fields() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_reserved_field_without_its_feature_bit_is_refused_when_the_root_is_opened() {
     // Key 2 (`log_head`) in the sealed part with no ro_compat bit 0 in the clear fields.
     let fx = Fixture::new();
@@ -979,6 +997,7 @@ fn a_reserved_field_without_its_feature_bit_is_refused_when_the_root_is_opened()
 // ---- Two failures: the first in the order of FS-79 is the one reported ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn of_two_failures_the_earlier_step_decides() {
     let file = first(&Fixture::new());
     let fx = Fixture::new();
@@ -1056,6 +1075,7 @@ fn of_two_failures_the_earlier_step_decides() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn of_two_failures_in_steps_three_to_six_the_earlier_step_decides() {
     let file = first(&Fixture::new());
     let fx = Fixture::new();
@@ -1123,6 +1143,7 @@ fn of_two_failures_in_steps_three_to_six_the_earlier_step_decides() {
 // ---- Tampering ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn no_single_bit_flip_truncation_or_extension_of_a_root_is_accepted() {
     let fx = Fixture::new();
     let accepted = fx.accepted(&first(&fx));
@@ -1153,6 +1174,7 @@ fn no_single_bit_flip_truncation_or_extension_of_a_root_is_accepted() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn every_clear_field_changed_with_a_valid_signature_is_caught_by_the_check_that_owns_it() {
     let fx = Fixture::new();
     let accepted = fx.accepted(&first(&fx));
@@ -1240,6 +1262,7 @@ fn every_clear_field_changed_with_a_valid_signature_is_caught_by_the_check_that_
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_root_cannot_be_mixed_with_parts_of_another_root_of_another_time() {
     // T-43. Roots A (sequence 1) and B (sequence 2), and a later device set, config and epoch.
     let fx = Fixture::new();
@@ -1309,6 +1332,7 @@ fn a_root_cannot_be_mixed_with_parts_of_another_root_of_another_time() {
 // ---- Inputs, pairs of failures and limits that the first tests did not reach ----
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_root_is_verified_against_the_config_it_was_parsed_with() {
     let fx = Fixture::new();
     let file = first(&fx);
@@ -1387,6 +1411,7 @@ fn two_certificates_for_one_key_are_refused_and_never_chosen_between() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn of_two_failures_inside_steps_two_and_four_the_earlier_check_decides() {
     let file = first(&Fixture::new());
     let bad_signature = Fixture::forge(&file, |f| {
@@ -1511,6 +1536,7 @@ fn the_other_epochs_file_hashes_are_checked_against_the_root() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_writer_reaches_the_cap_in_padme_steps_and_refuses_the_step_over_it() {
     // A writer's body is the sealed part (a Padmé length, 72 bytes more) in an envelope, so it
     // grows in steps of 16 KiB near 1 MiB and cannot land on the cap itself: the body of the
@@ -1608,6 +1634,7 @@ const GENERATED_ROOT: &str = concat!(
 );
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_root_sealed_by_the_generator_opens_with_this_codes_key_and_aad() {
     let fx = Fixture::new();
     let file = unhex(GENERATED_ROOT);
@@ -1708,6 +1735,7 @@ fn a_root_built_by_hand_has_the_bytes_this_code_writes_and_verifies() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_keyring_generation_never_goes_down_from_one_root_to_the_next() {
     // content() has keyring_gen 3. A writer refuses a lower one (a rolled-back root's keyring)
     // and a reader that holds the last accepted root refuses it too; equal and higher are fine.

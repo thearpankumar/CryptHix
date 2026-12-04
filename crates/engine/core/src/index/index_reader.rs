@@ -138,6 +138,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_lookup_finds_every_kind_and_a_miss_is_an_ordinary_result() {
         let keys = ring();
         let store = Store::default();
@@ -186,6 +187,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn children_and_walks_are_right_where_other_names_sort_between_a_directory_and_its_children() {
         let keys = ring();
         for fanout in [2, 3, 4096] {
@@ -267,6 +269,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_listing_jumps_past_what_lies_below_a_child_and_reads_a_few_nodes() {
         let keys = ring();
         let store = Store::default();
@@ -465,6 +468,7 @@ mod tests {
 
         proptest! {
             #[test]
+            #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
             fn lookups_listings_and_walks_match_a_sorted_map(
                 model in index(),
                 fanout in 2usize..6,

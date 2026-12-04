@@ -344,6 +344,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_group_of_exactly_the_limit_is_one_group_and_one_more_file_is_two() {
         let (vault, backend, root) = vault_of_files();
         let big = usize::MAX;
@@ -362,6 +363,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_manifest_that_takes_a_group_past_its_chunks_is_read_alone() {
         let (vault, backend, root) = vault_of_files();
         let files = FILES;
@@ -425,6 +427,7 @@ mod tests {
     /// A file taken out of the group is read by `open_file` and so checked as every other is:
     /// a data pack changed on the medium is the error under every limit.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn every_file_is_checked_whether_it_is_in_a_group_or_read_alone() {
         let (vault, backend, root) = vault_of_files();
         let shards: Vec<StoreKey> = vault

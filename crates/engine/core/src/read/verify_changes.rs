@@ -454,6 +454,7 @@ mod tests {
     /// With no base every entry of a new leaf must be named by a change: the leaf check refuses
     /// one that none names with `Binding`, before the count check could say `Merkle`.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn an_entry_of_a_tree_with_no_base_that_no_change_names_is_binding_in_every_tree() {
         assert_eq!(check_first_commit_walk(|_| {}), Ok(()));
         assert_eq!(
@@ -568,12 +569,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_changes_a_commit_made_pass_with_and_without_a_base() {
         assert_eq!(check(false, |_, _| {}), Ok(()));
         assert_eq!(check(true, |_, _| {}), Ok(()));
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_change_that_is_missing_from_the_list_leaves_a_count_that_does_not_add_up() {
         // An added entry, a replaced one (no count change: found by lookup of its neighbours
         // only, see below), a removal, in each tree: dropping one from the list moves the count
@@ -613,6 +616,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn an_entry_that_is_not_as_meant_is_refused_in_every_tree() {
         // The new tree holds another entry under the key (a replaced or repeated entry).
         assert_eq!(
@@ -649,6 +653,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_removal_that_is_not_done_and_an_entry_that_is_not_there_are_refused() {
         // Claims that an entry that stays was removed.
         assert_eq!(
@@ -678,6 +683,7 @@ mod tests {
     /// A first commit has no base: every entry of the new trees is a change, and each is still
     /// looked up and compared, the count being the number of the changes.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn with_no_base_each_entry_is_still_looked_up_and_counted() {
         // An entry dropped from the list: the count of the new root is more than the changes.
         assert_eq!(
@@ -726,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_new_record_of_a_pack_the_base_table_lists_is_refused() {
         assert_eq!(
             check(false, |l, base| {
@@ -742,6 +749,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_new_entry_that_the_list_calls_removed_is_refused() {
         assert_eq!(
             check(false, |l, _| {
@@ -752,6 +760,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn changes_that_change_nothing_are_checked_and_leave_the_count_alone() {
         // A removal of a missing key and an entry put as it is: nothing is added or removed.
         assert_eq!(

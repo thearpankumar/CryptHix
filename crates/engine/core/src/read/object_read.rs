@@ -560,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn finish_before_the_last_chunk_is_a_chunk_list_error() {
         with_file(|mut read, _, _| {
             let _first = read.next_chunk().expect("reads").expect("a chunk");
@@ -569,6 +570,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_mac_that_is_not_the_manifests_fails_the_finish_with_signature() {
         with_file(|mut read, _, _| {
             read.manifest.plaintext_mac = hash::hash(HashLabel::Blob, b"another plaintext");
@@ -581,6 +583,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_whole_read_finishes_with_its_counts() {
         with_file(|mut read, _, _| {
             let mut total = 0u64;
@@ -600,6 +603,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_chunk_whose_hash_is_not_the_manifests_is_binding_and_the_reader_stays_failed() {
         with_file(|mut read, _, _| {
             read.manifest.chunks[1].ct_hash = hash::hash(HashLabel::Blob, b"not the blob");
@@ -619,6 +623,7 @@ mod tests {
     /// The checks of `next_chunk` hold for a read ahead too: a hash or a length that is not the
     /// manifest's is `Binding`, whichever worker meets it, and no byte of that chunk is handed on.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_read_ahead_refuses_a_chunk_whose_hash_or_length_is_not_the_manifests() {
         for change in 0..2 {
             with_file(|mut read, _, _| {
@@ -648,6 +653,7 @@ mod tests {
     /// the opening workers wait for each other at the first chunk each takes, so a read that
     /// gives the whole pack to one thread cannot pass them.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_chunks_of_one_pack_are_opened_on_several_threads() {
         use std::collections::HashSet;
         use std::sync::{Condvar, Mutex};
@@ -698,6 +704,7 @@ mod tests {
     /// that fails its hash before a chunk whose location is missing is the one reported, as in a
     /// serial read.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_first_failure_in_chunk_order_is_the_error_even_if_a_later_chunk_cannot_be_found() {
         for (threads, window) in [(2, 16), (4, 16), (8, 64)] {
             with_file(|mut read, _, _| {
@@ -719,6 +726,7 @@ mod tests {
     /// A system that refuses threads is no panic: with none at all the read goes on this
     /// thread, and with some it is the same.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_system_that_refuses_threads_still_reads_the_file() {
         for allowed in [0, 1, 2, 3, 4, 5, 6] {
             with_file(|read, _, _| {
@@ -737,6 +745,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_signed_length_that_is_not_the_blobs_is_binding() {
         with_file(|mut read, _, _| {
             read.manifest.chunks[0].ct_len += 1;
@@ -746,6 +755,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_manifest_hash_that_is_not_the_index_entry_is_binding_before_anything_is_decrypted() {
         with_file(|_, mut file, reader| {
             file.manifest_ref.blob_hash = hash::hash(HashLabel::Blob, b"another manifest");
@@ -760,6 +770,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_manifest_that_is_not_the_index_entry_is_binding() {
         // A class that the signed manifest does not have: everything before the binding passes.
         with_file(|_, mut file, reader| {

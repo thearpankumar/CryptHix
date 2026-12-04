@@ -77,6 +77,7 @@ fn a_table_can_be_shared_between_threads() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_loaded_table_answers_every_lookup_and_walk_as_the_whole_table_does() {
     let world = world(6_000);
     let (ring, source) = (ring(), shards(&world));
@@ -119,6 +120,7 @@ fn a_loaded_table_answers_every_lookup_and_walk_as_the_whole_table_does() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_loaded_table_holds_an_index_and_a_bounded_cache_and_no_records() {
     let world = world(6_000);
     let (ring, source) = (ring(), shards(&world));
@@ -154,6 +156,7 @@ fn a_loaded_table_holds_an_index_and_a_bounded_cache_and_no_records() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_record_that_was_dropped_to_make_room_is_read_again_and_equals_itself() {
     let world = world(3_000);
     let (ring, source) = (ring(), shards(&world));
@@ -188,6 +191,7 @@ fn a_record_that_was_dropped_to_make_room_is_read_again_and_equals_itself() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_pack_the_index_does_not_hold_is_not_listed_and_costs_no_read() {
     let world = world(600);
     let (ring, source) = (ring(), shards(&world));
@@ -203,6 +207,7 @@ fn a_pack_the_index_does_not_hold_is_not_listed_and_costs_no_read() {
 /// A node of the table that the store no longer gives, or gives damaged, is an error at a
 /// lookup of a record it holds: never "the table does not list the pack", never another record.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_damaged_or_missing_node_is_an_error_at_a_lookup_and_never_a_wrong_answer() {
     let world = world(3_000);
     let (ring, good) = (ring(), shards(&world));
@@ -250,6 +255,7 @@ fn a_damaged_or_missing_node_is_an_error_at_a_lookup_and_never_a_wrong_answer() 
 /// A located ref of a node whose inline record differs from the record the table lists for that
 /// pack is `Binding` at load, whether the table's record comes before the ref or after it.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn an_inline_record_that_differs_from_the_listed_one_is_binding_in_either_order() {
     // 400 records make several leaves; the node packs are packs 1.. (IDs `[n; 16]`).
     for (index, seq) in [(0_usize, 1_u64), (399, 400)] {
@@ -276,6 +282,7 @@ fn an_inline_record_that_differs_from_the_listed_one_is_binding_in_either_order(
 /// The same pack listed twice is `Binding` and a sequence that does not increase is refused by
 /// the tree before any record is kept.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_repeated_pack_id_is_binding_at_load() {
     let mut list = records(900);
     list[700] = PackRecord {
@@ -295,6 +302,7 @@ fn a_repeated_pack_id_is_binding_at_load() {
 /// together in the table: reading the packs of one file costs one read of the table, not one for
 /// each pack.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_miss_keeps_the_records_that_follow_it() {
     let world = world(3_000);
     let (ring, source) = (ring(), shards(&world));
@@ -319,6 +327,7 @@ fn a_miss_keeps_the_records_that_follow_it() {
 /// The epochs the pack keys are wrapped under are collected as the table is read, so a rotation
 /// can check that it holds every one before it stores anything.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_table_names_the_epochs_its_pack_keys_are_wrapped_under() {
     let mut list = records(300);
     for at in [10, 200] {

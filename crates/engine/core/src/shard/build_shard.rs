@@ -151,6 +151,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn layout_is_fs_61() {
         let pack = pack();
         let shard = build_shard(&keys(), &pack).expect("builds");
@@ -169,6 +170,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_rebuilt_shard_is_byte_identical() {
         let pack = pack();
         let one = build_shard(&keys(), &pack).expect("builds");

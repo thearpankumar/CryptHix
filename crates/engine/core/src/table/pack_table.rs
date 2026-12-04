@@ -633,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_table_is_read_in_sequence_order_and_found_by_pack_id() {
         let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n) * 10)).collect();
         let (table, shards, _) = nodes_of(&records, 100);
@@ -694,6 +695,7 @@ mod tests {
     /// What the tree gives for a sequence number must be the record of the pack asked for: an
     /// index that says another is `Binding`, never the other pack's record.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_record_that_the_tree_gives_for_another_pack_than_the_index_says_is_binding() {
         let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n) * 10)).collect();
         let (mut table, shards, _) = nodes_of(&records, 100);
@@ -727,6 +729,7 @@ mod tests {
     /// too and keeps them by sequence number, so an index that then says another pack for a
     /// held sequence number must not be answered with the held record.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_held_record_of_another_pack_than_the_index_says_is_binding() {
         let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n) * 10)).collect();
         let (mut table, shards, _) = nodes_of(&records, 100);
@@ -759,6 +762,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_pack_id_may_appear_once() {
         let mut records: Vec<PackRecord> = (1..=3).map(|n| record(n, u64::from(n))).collect();
         records[2] = PackRecord {
@@ -821,6 +825,7 @@ mod tests {
     /// The bytes of the records are counted as they are encoded, with 255 shard IDs in some of
     /// them, and the limit is exact: the table at the limit loads, one byte under it does not.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_byte_limit_is_exact_for_records_with_255_shard_ids() {
         let records = vec![
             wide(1, 1, 255),
@@ -856,6 +861,7 @@ mod tests {
     /// The count limit stays: a root that names more records than the limit is refused before
     /// any node is fetched, and one at the limit loads.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_count_limit_is_exact_and_refuses_before_any_node_is_read() {
         let records: Vec<PackRecord> = (1..=6).map(|n| record(n, u64::from(n))).collect();
         let at = PackLimits { records: 6, ..FREE };
@@ -870,6 +876,7 @@ mod tests {
 
     /// The inline record of each located ref met is counted too, and the limit on them is exact.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_inline_records_are_counted_and_their_limit_is_exact() {
         let records: Vec<PackRecord> = (1..=200).map(|n| record(n, u64::from(n))).collect();
         let (probe, _, nodes) = load_within(records.clone(), FREE);
@@ -896,6 +903,7 @@ mod tests {
     /// A located ref whose inline record alone passes the limit is refused before that clone is
     /// kept and before its pack is fetched.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn an_inline_record_past_the_limit_is_refused_before_it_is_kept_or_fetched() {
         let records: Vec<PackRecord> = (1..=3).map(|n| record(n, u64::from(n))).collect();
         let (packs, mut root) = located_tree(records, &pack_table_key(), 100);
@@ -954,6 +962,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_located_ref_must_agree_with_the_table_about_its_own_pack() {
         let (table, shards, _) = nodes_of(
             &(1..=3).map(|n| record(n, u64::from(n))).collect::<Vec<_>>(),
@@ -985,6 +994,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_node_pack_that_is_listed_with_another_record_is_binding() {
         // The table lists pack 100 (the pack of its own leaf), but not as the leaf's located
         // ref says.
@@ -996,6 +1006,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn two_located_refs_may_not_disagree_about_one_pack() {
         // 4,097 records make two leaves and a root; the two leaves are put in packs with one ID
         // but two sequence numbers. Every record has an ID of its own, so that only the
@@ -1048,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_missing_node_pack_is_not_found() {
         let (packs, root) = located_tree(
             (1..=3).map(|n| record(n, u64::from(n))),

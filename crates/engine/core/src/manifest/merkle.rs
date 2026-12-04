@@ -266,6 +266,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_big_tree_matches_the_oracle() {
         for n in [31u8, 32, 33, 63, 64, 65, 100] {
             let chunks: Vec<ChunkLeaf> = (1..=n).map(leaf).collect();

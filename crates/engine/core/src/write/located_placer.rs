@@ -398,6 +398,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_parent_joins_its_children_when_it_fits_the_pack_to_the_byte_and_not_one_byte_later() {
         // The sealed parent in its short form is P + 72 bytes; the second leaf is sized so that
         // the pack with the parent and a header of three entries is exactly 2^18.
@@ -723,6 +724,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_location_tree_of_many_packs_reads_back_equal_and_holds_one_pack_while_it_is_built() {
         let mut entries: Vec<LocationEntry> = (0..6_000).map(location_entry).collect();
         entries.sort_by(|a, b| a.key().cmp(&b.key()));
@@ -742,6 +744,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_tree_of_many_packs_has_short_and_full_children_and_both_resolve() {
         let ring = ring();
         let backend = MemoryBackend::new();
@@ -855,6 +858,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_pack_table_of_many_packs_is_built_in_packs_of_its_own_and_reads_back_equal() {
         let ring = ring();
         let backend = MemoryBackend::new();
@@ -1008,6 +1012,7 @@ mod tests {
         #![proptest_config(ProptestConfig { cases: cases(24), ..ProptestConfig::default() })]
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn any_location_tree_over_small_packs_and_nodes_reads_back_as_the_model(
             count in 1u32..700,
             fanout in 2usize..9,
@@ -1023,6 +1028,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_location_tree_rebuilt_over_its_base_reads_as_the_model_and_as_a_fresh_build(
             count in 1u32..500,
             fanout in 2usize..9,
@@ -1065,6 +1071,7 @@ mod tests {
         /// or full as the new parent's pack says, and every tree reads as the model and has the
         /// shape of a build from nothing.
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_location_tree_edited_again_and_again_reads_as_the_model_and_as_a_fresh_build(
             count in 1u32..400,
             fanout in 2usize..9,
@@ -1110,6 +1117,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn any_pack_table_over_small_packs_and_nodes_reads_back_as_the_model(
             count in 1u32..400,
             fanout in 2usize..9,
@@ -1156,6 +1164,7 @@ mod tests {
     /// FS-88 with short references: the read-back of a pack opens each node and checks the
     /// children that lie in the pack against the pack as it was read.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_read_back_of_a_pack_refuses_a_node_whose_short_child_is_not_as_it_says() {
         for lie in [
             "offset",
@@ -1254,6 +1263,7 @@ mod tests {
     /// The placer stores a parent exactly where it decided before the bytes were fixed: bytes
     /// that are not the ones it was asked about, and so do not fit there, are refused.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_parent_is_stored_where_it_was_decided_or_not_at_all() {
         let ring = ring();
         let backend = MemoryBackend::new();

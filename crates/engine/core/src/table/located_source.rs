@@ -69,6 +69,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_hit_is_asked_what_a_read_is_asked_about_the_pack_key() {
         let ring = ring();
         let pack = make_pack(3, 1, PackKind::Meta, &[]);

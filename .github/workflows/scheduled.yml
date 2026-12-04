@@ -147,7 +147,7 @@ jobs:
     name: Miri (crypthix-types, crypthix-crypto, crypthix-core) and nightly doctests
     if: github.event.schedule != '47 3 * * 1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
     permissions:
       contents: read
     steps:
@@ -175,7 +175,12 @@ jobs:
       # run here at their scaled-down sizes (the cut loop, Chunks, StreamChunker against memory,
       # Padmé and the inner plaintext under mutation); under Miri their byte inputs come from
       # one drawn seed at half the length (test_data::bytes), since proptest's tree of one value
-      # per byte cost more than the tests. The crypthix-core tests take about 4.5 minutes.
+      # per byte cost more than the tests. Miri is about 6,000 times slower than a native run and
+      # runs the tests one at a time. The Phase 1 modules (index, manifest, pack, read, root, shard,
+      # table, tree, trust, write) have no unsafe code and models and histories that take seconds
+      # natively (the first run with them was cancelled at 40 minutes), so a test there that takes
+      # half a millisecond or more natively is ignored under Miri and the rest run. The crypthix-core
+      # tests take about 9 minutes, crypthix-crypto 7, crypthix-types 6.5, with 8 to build.
       - name: cargo miri test
         env:
           MIRIFLAGS: -Zmiri-disable-isolation

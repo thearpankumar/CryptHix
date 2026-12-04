@@ -249,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_signed_length_that_is_not_the_entry_is_binding_before_the_blob_is_copied() {
         // FS-67: the entry of key 2 is 300 bytes. Every other length, from the
         // uncached path and from a warm cache, is `Binding`; the right one reads.
@@ -284,6 +285,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_verified_pack_is_fetched_and_hashed_once() {
             let (pack, ring) = setup();
             let shards = Shards::new(&[&pack]);
@@ -305,6 +307,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_reader_without_a_cache_fetches_every_time() {
             let (pack, ring) = setup();
             let shards = Shards::new(&[&pack]);
@@ -318,6 +321,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_warm_cache_is_not_answered_to_a_keyring_that_cannot_open_the_pack() {
             let (pack, ring) = setup();
             let shards = Shards::new(&[&pack]);
@@ -355,6 +359,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_pack_that_failed_a_check_is_never_kept() {
             let (pack, ring) = setup();
             let mut broken = PackFix {
@@ -392,6 +397,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_changed_record_is_not_answered_from_a_pack_kept_for_another() {
             let (pack, ring) = setup();
             let shards = Shards::new(&[&pack]);
@@ -413,6 +419,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_pack_over_the_bound_is_read_and_not_kept() {
             let (pack, ring) = setup();
             let shards = Shards::new(&[&pack]);
@@ -430,6 +437,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_blob_is_read_by_its_location_key_and_checked_against_the_reference() {
         let pack = make_pack(3, 1, PackKind::Meta, &blobs());
         let key = |n| meta_key(n);
@@ -455,6 +463,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_blob_the_header_does_not_list_is_binding() {
         let pack = make_pack(3, 1, PackKind::Meta, &blobs());
         assert_eq!(
@@ -480,6 +489,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_header_of_another_pack_or_kind_is_binding() {
         // The record names pack 3, and a header sealed under pack 3's keys says pack 9, or says
         // it holds data blobs.
@@ -523,6 +533,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_record_is_checked_against_the_pack_in_fs_93_order() {
         let pack = make_pack(3, 1, PackKind::Meta, &blobs());
         let key = meta_key(1);
@@ -586,6 +597,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn an_unheld_epoch_is_refused_before_the_shard_is_fetched() {
         let pack = make_pack(3, 1, PackKind::Meta, &blobs());
         let ring = ring();

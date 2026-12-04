@@ -256,6 +256,7 @@ proptest! {
     /// items, and at each level above the same bound on what the level below changed. The
     /// bound comes from the rule and the depth, never from the size of the tree.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_small_change_changes_only_the_nodes_on_its_paths(
         n in 800usize..3000,
         pad in proptest::collection::vec(0usize..120, 1..8),
@@ -292,6 +293,7 @@ proptest! {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_change_at_the_front_the_middle_and_the_end_each_change_a_path_of_nodes() {
     let n = 3000;
     let entries = content(n, &[40]);
@@ -321,6 +323,7 @@ fn a_change_at_the_front_the_middle_and_the_end_each_change_a_path_of_nodes() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_same_content_gives_the_same_nodes_whatever_the_history() {
     // A tree built from the final content equals one built after the same edits applied in any
     // order to the content: the nodes are a function of the content and the key.
@@ -339,6 +342,7 @@ fn the_same_content_gives_the_same_nodes_whatever_the_history() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_key_with_no_candidate_loses_locality_and_the_real_key_keeps_it() {
     // With no natural cut (the old rule), one insert at the front moves every later boundary
     // and rewrites every node of the level; under the real key it does not.
@@ -521,6 +525,7 @@ proptest! {
     /// touch as it was, and the number and bytes of nodes that differ stay under what the touched
     /// run holds (`check_change`).
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn forced_cuts_stay_inside_their_run_and_the_starts_meet_again(
         n in 100usize..1500,
         pad in proptest::collection::vec(60usize..400, 1..6),
@@ -539,6 +544,7 @@ proptest! {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_value_or_its_size_never_moves_a_natural_boundary() {
     // The same keys with every value replaced by another of another size: every node starts at
     // the same key, level by level, since a natural boundary depends on the keys alone
@@ -558,6 +564,7 @@ fn a_value_or_its_size_never_moves_a_natural_boundary() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn another_epoch_cuts_the_same_content_differently() {
     // The key of each tree changes with the epoch (FS-95 item 6), so a writer that cut under
     // epoch 3 with the key of epoch 2 would make nodes that no rebuild under epoch 3 gives.
@@ -586,6 +593,7 @@ fn another_epoch_cuts_the_same_content_differently() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn only_the_last_node_of_a_level_can_hold_one_child() {
     // With no natural cut and a fan-out of 16, nodes close after 16 items. 257 entries are 16
     // leaves of 16 and a leaf of 1; their 17 children are a node of 16 and a node of 1: a short

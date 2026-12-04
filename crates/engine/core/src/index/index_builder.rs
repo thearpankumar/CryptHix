@@ -228,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_changed_index_adds_replaces_and_removes_and_is_the_index_of_the_new_content() {
         let old: Vec<IndexEntry> = (0..40u8)
             .map(|n| file(&format!("d/f{n:02}"), n + 1))
@@ -315,6 +316,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_big_changed_index_has_levels_and_a_damaged_old_one_stops_the_rebuild() {
         let old: Vec<IndexEntry> = (0..5000u32).map(|n| file(&format!("f{n:05}"), 1)).collect();
         let store = Store::default();
@@ -427,24 +429,28 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn four_thousand_ninety_six_entries_with_the_longest_paths_build_and_read_back() {
             let entries = with_parents((0..4096).map(fat_file));
             assert!(builds_and_reads_back(&entries) > 2);
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn four_thousand_ninety_six_links_with_the_longest_paths_and_targets_build() {
             let entries = with_parents((0..4096).map(|n| fat_link(n, false)));
             assert!(builds_and_reads_back(&entries) > 4);
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn the_largest_entries_with_the_most_unknown_keys_build_and_read_back() {
             let entries = with_parents((0..4096).map(|n| fat_link(n, true)));
             builds_and_reads_back(&entries);
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn a_rebuild_of_the_largest_entries_is_the_index_of_the_new_content() {
             let old = with_parents((0..4096).map(|n| fat_link(n * 2, false)));
             let store = Store::default();

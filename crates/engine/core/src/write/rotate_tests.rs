@@ -57,6 +57,7 @@ fn refused(fault: Tamper) -> Result<(), WriteError> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn an_unfaulted_rotation_reseals_the_candidate_list_too() {
     let (mut vault, backend, base) = vault_with_candidates();
     let file = committed(vault.rotate_to(&backend, &base, 3, 6).expect("rotates"));
@@ -71,6 +72,7 @@ fn an_unfaulted_rotation_reseals_the_candidate_list_too() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn each_fault_of_a_wrap_a_loss_or_an_old_node_is_found_by_the_final_check_alone() {
     for fault in [
         Tamper::OldDekWrap,
@@ -88,6 +90,7 @@ fn each_fault_of_a_wrap_a_loss_or_an_old_node_is_found_by_the_final_check_alone(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_wrap_that_holds_another_key_is_a_binding_error() {
     for fault in [Tamper::WrongDek, Tamper::WrongPackKey] {
         assert_eq!(
@@ -101,6 +104,7 @@ fn a_wrap_that_holds_another_key_is_a_binding_error() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_reasons_are_the_right_ones() {
     use crate::error::ReadError;
     use crypthix_types::format_error::FormatError::{Binding, MissingKey};
@@ -127,6 +131,7 @@ fn the_reasons_are_the_right_ones() {
 /// A rotation that lists a new pack under the ID of an old one is refused by the table's writer,
 /// as a commit is (FS-58: `pack_id` once), before the final check could meet it.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_new_pack_that_repeats_an_old_pack_id_is_refused_by_the_writer() {
     use crypthix_types::format_error::FormatError::Binding;
     assert_eq!(
@@ -165,6 +170,7 @@ mod size_split {
     /// rotated index is read with a reader that holds those same bounds: a node over them is an
     /// error.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_rotated_tree_is_cut_by_size_and_no_node_passes_the_bound() {
         let limits = NodeLimits::sized(6, 1_500);
         let mut vault = TestVault::new();
@@ -234,6 +240,7 @@ mod size_split {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_synthetic_vault_rotates_and_its_trees_read_under_the_new_epoch_alone() {
     let mut vault = TestVault::new();
     vault.learn_epoch(3, 6);
@@ -253,6 +260,7 @@ fn a_synthetic_vault_rotates_and_its_trees_read_under_the_new_epoch_alone() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_rotation_reports_what_it_wrote() {
     let mut vault = TestVault::new();
     vault.learn_epoch(3, 6);
@@ -325,6 +333,7 @@ mod unknown_keys {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_rotation_drops_the_unknown_keys_of_the_entries_it_moves() {
         let (mut vault, backend, base) = base();
         let before = index_entries(&vault, &backend, &base);
@@ -350,6 +359,7 @@ mod unknown_keys {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_rotation_that_keeps_them_is_stopped_by_the_final_check() {
         let (vault, backend, base) = base();
         let before = roots(&backend);

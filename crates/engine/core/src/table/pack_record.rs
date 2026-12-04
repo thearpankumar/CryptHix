@@ -454,6 +454,7 @@ mod tests {
     /// every width of every number the record holds and for the counts of shard IDs at the edges
     /// of the array head.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_computed_length_is_the_length_of_the_bytes_written_at_every_width() {
         let numbers: [u64; 11] = [
             0,

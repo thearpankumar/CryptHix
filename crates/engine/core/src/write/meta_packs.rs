@@ -494,6 +494,7 @@ mod tests {
     /// A node of the index, key table or candidate tree is compared with the plaintext that was
     /// sealed too: a read-back that opened a node of the right ID but other content is refused.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_node_is_compared_with_the_plaintext_that_was_sealed() {
         use crate::blob::seal_meta_blob;
         use crate::table::LocationEntry;
@@ -544,6 +545,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_located_node_is_compared_with_the_plaintext_that_was_sealed() {
         // The read-back compares the sealed bytes first, so a node whose plaintext hash
         // differs is reached only when the sealed bytes were swapped for another valid seal of

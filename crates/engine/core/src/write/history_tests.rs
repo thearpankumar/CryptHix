@@ -90,6 +90,7 @@ fn contents(first: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// second content shares with the first, with reuse on or off (a list that names a shard closes
 /// the gate), in one data pack and across packs.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_second_put_of_a_committed_path_is_refused_before_anything_is_sealed() {
     for len in [300_000, 5 * 1024 * 1024] {
         let (vault, backend, root, first) = world(len);
@@ -112,6 +113,7 @@ fn a_second_put_of_a_committed_path_is_refused_before_anything_is_sealed() {
 /// The same for a new path, and through a rename: the entry the commit made is recognised
 /// wherever it lies.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_path_the_commit_made_is_not_put_again_also_after_a_rename() {
     let (vault, backend, root, _) = world(150_000);
     let new = |name: &str, seed| put_owned(name, ObjectClass::Ordinary, noise(100_000, seed));
@@ -168,6 +170,7 @@ fn a_path_the_commit_made_is_not_put_again_also_after_a_rename() {
 /// that version again is refused, also when the first was removed in between and also when the
 /// version is reached through the other path first.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn two_paths_of_one_version_are_not_made_twice_whatever_the_order() {
     let (vault, backend, root, _) = world(200_000);
     let e1 = file_of(&vault, &backend, &root, "p");
@@ -203,6 +206,7 @@ fn two_paths_of_one_version_are_not_made_twice_whatever_the_order() {
 /// `q` at version 2 of one object, put in turn, each continue their own committed manifest (the
 /// second is not taken for the version the first made), so `q`'s manifest is checked.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_committed_entry_is_told_from_one_made_here_by_the_whole_entry() {
     let (vault, backend, root1, _) = world(200_000);
     let e1 = file_of(&vault, &backend, &root1, "p");
@@ -258,6 +262,7 @@ fn a_committed_entry_is_told_from_one_made_here_by_the_whole_entry() {
 /// is written for it: the version is continued from a manifest opened with the object's DEK, and
 /// a missing DEK is never replaced by a new object (the same path as a damaged manifest).
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_put_on_a_file_whose_object_has_no_key_is_the_key_error_and_stores_nothing() {
     use crypthix_types::format_error::FormatError;
     use crypthix_types::id::ObjectId;

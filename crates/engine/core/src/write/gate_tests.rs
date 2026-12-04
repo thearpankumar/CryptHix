@@ -146,6 +146,7 @@ fn one_more_file(world: &World) -> Result<(OpenedRoot, MemoryBackend), WriteErro
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_carried_list_that_names_every_pack_keeps_no_node_of_any_tree() {
     let world = world(true);
     // Control: with the list as it is (it names no pack), each tree keeps nodes, so the
@@ -179,6 +180,7 @@ fn a_carried_list_that_names_every_pack_keeps_no_node_of_any_tree() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_commit_that_marks_keeps_nothing_with_no_list_before_and_with_the_same_list_carried() {
     for listed in [false, true] {
         let world = world(listed);
@@ -266,6 +268,7 @@ fn manifest_shards(world: &World, name: &str) -> Vec<ShardId> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn renaming_a_directory_checks_the_manifest_of_every_file_it_moves() {
     let world = world(true);
     let files: Vec<String> = (0..15u8).map(|round| format!("d0/f{round:02}0")).collect();
@@ -297,6 +300,7 @@ fn renaming_a_directory_checks_the_manifest_of_every_file_it_moves() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_pack_table_of_a_commit_that_marks_is_the_old_records_and_the_new_ones_written_whole() {
     // With the gate closed the table is rebuilt from the old records and the new ones (the
     // branch that did this on its own is gone: the closed gate's `Reuse::Nothing` is the same
@@ -411,6 +415,7 @@ fn index_shape(world: &World) -> Vec<Shape> {
 /// out, makes it safe. If this test starts to fail because the commit now reaches the lower
 /// node, FS-91, the threat model and the backlog text must change with it.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn the_commit_checks_a_kept_node_but_not_the_nodes_below_it() {
     let world = world_marked_at(Some(3));
     let shape = index_shape(&world);
@@ -480,6 +485,7 @@ fn the_commit_checks_a_kept_node_but_not_the_nodes_below_it() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_marking_commit_never_writes_a_list_longer_than_the_reader_accepts() {
     use crypthix_types::format_error::FormatError;
     let limits = crate::write::WriterLimits {
@@ -521,6 +527,7 @@ fn a_marking_commit_never_writes_a_list_longer_than_the_reader_accepts() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_vault_whose_root_lists_more_than_the_limit_recovers_by_a_marking_commit() {
     use crypthix_types::format_error::FormatError;
     // A root that lists 8 candidates (a faulty or hostile device signed it), read by a writer
@@ -564,6 +571,7 @@ fn a_vault_whose_root_lists_more_than_the_limit_recovers_by_a_marking_commit() {
 /// A list of no entries is no list (FS-91): a first commit that names one has nothing to read it
 /// from and is not refused, and the commits after it reuse as if the root named none.
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_candidate_tree_of_no_entries_is_no_list() {
     use crate::table::BlobRef;
     use crate::tree::TreeRoot;
@@ -613,6 +621,7 @@ fn a_candidate_tree_of_no_entries_is_no_list() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_commit_maps_one_chunker_window_for_all_its_objects() {
     // A window of 2 MiB per object cost half a millisecond of the 2.4 a small file took: one
     // window serves every object of a commit, wiped after each (the part that held input).

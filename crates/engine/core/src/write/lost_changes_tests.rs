@@ -61,6 +61,7 @@ fn assert_vault(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
 fn a_deep_index_shrinks_by_one_level_and_by_many_and_grows_again() {
     NodeLimits::writing_with(SMALL, || {
         let vault = TestVault::new();
@@ -427,6 +428,7 @@ mod history {
 
         /// Small nodes: trees of three or more levels from a few dozen files.
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn histories_of_commits_equal_a_map_with_small_nodes(
             fill in 40usize..70,
             rounds in prop::collection::vec(ops(), 1..5),
@@ -437,6 +439,7 @@ mod history {
         /// A cache of verified nodes that is off, holds one node or a few: every history gives
         /// the same files as with the default cache (the check against the map is the same).
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn histories_of_commits_equal_a_map_with_a_cache_of_any_size(
             cache in prop::sample::select(vec![0usize, 1, 14_000, 40_000, 200_000]),
             fill in 40usize..60,
@@ -447,6 +450,7 @@ mod history {
 
         /// Nodes cut by size and count only (no natural cuts): every cut forced.
         #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
         fn histories_of_commits_equal_a_map_when_every_cut_is_forced(
             fill in 40usize..60,
             rounds in prop::collection::vec(ops(), 1..4),

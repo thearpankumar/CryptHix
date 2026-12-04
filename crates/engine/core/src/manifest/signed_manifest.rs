@@ -412,6 +412,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_sealed_manifest_opens_to_itself() {
         for chunks in [0u8, 1, 3] {
             let manifest = manifest(chunks);
@@ -422,6 +423,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_large_manifest_round_trips() {
         let chunks: Vec<ManifestChunk> = (0..5000u32)
             .map(|n| {
@@ -545,6 +547,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_body_must_name_the_context_and_the_index_version() {
         let verifier = device_key().verifying_key();
         let edits: [(&str, Edit); 3] = [
@@ -580,6 +583,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn list_errors_come_after_the_bindings() {
         let verifier = device_key().verifying_key();
         let base = manifest(3);
@@ -611,6 +615,7 @@ mod tests {
     /// Each manifest a reader rejects, with the error it gives: a writer refuses it with the
     /// same one.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_writer_refuses_what_the_reader_rejects() {
         let cases: [(&str, Edit, FormatError); 10] = [
             (
@@ -683,6 +688,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn the_length_check_is_exact_and_the_envelope_costs_106_bytes() {
         let overhead = cx_aead::OVERHEAD;
         assert_eq!(check_sealed_len(MAX_MANIFEST_LEN - overhead), Ok(()));

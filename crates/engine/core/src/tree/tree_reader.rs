@@ -627,6 +627,7 @@ mod tests {
     /// of the key order) reads the first leaf once: its range reaches down to the bottom of the
     /// tree, since nothing lies below the first child, and not only down to its own first key.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn lookups_below_the_first_key_read_the_first_leaf_once() {
         let keys = ring();
         let store = Store::default();
@@ -670,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_tree_reads_like_the_sorted_map_it_was_built_from() {
         let keys = ring();
         for n in [0u32, 1, 2, 100, 4096, 4097, 9000] {
@@ -693,6 +695,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_lookup_fetches_one_node_per_level_and_nothing_more() {
         let keys = ring();
         let store = Store::default();
@@ -971,6 +974,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_narrow_deep_tree_matches_the_model() {
         let keys = ring();
         let model: BTreeMap<u32, Item> = (0..300).map(|i| (i * 7, item(i * 7))).collect();
@@ -1033,6 +1037,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn iteration_from_a_key_is_the_model_from_that_key_and_reads_only_what_it_needs() {
         let keys = ring();
         for (count, fanout) in [(0u32, 3usize), (1, 3), (5, 3), (300, 3), (200, 4)] {
@@ -1065,6 +1070,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
     fn a_seek_moves_an_iterator_and_a_lookup_does_not_disturb_it() {
         let keys = ring();
         let model: BTreeMap<u32, Item> = (0..100).map(|i| (i * 2, item(i * 2))).collect();
@@ -1150,6 +1156,7 @@ mod tests {
             /// iteration gives it in order, a lookup finds exactly its members, the root count
             /// is its size, and a lookup never reads more nodes than the tree has levels.
             #[test]
+            #[cfg_attr(miri, ignore = "slow under Miri (see scheduled.yml)")]
             fn a_tree_is_a_sorted_map(
                 keys in btree_set(0u32..2000, 0..200),
                 fanout in prop_oneof![Just(2usize), Just(3), Just(5), Just(16)],
