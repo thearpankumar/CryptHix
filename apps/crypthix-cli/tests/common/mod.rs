@@ -42,12 +42,15 @@ pub(crate) fn run(store: &Path, args: &[&str], stdin: &str) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .expect("starts");
-    child
+    // A command that refuses before it reads stdin closes the pipe first; its exit code says why.
+    if let Err(e) = child
         .stdin
         .take()
         .expect("stdin")
         .write_all(stdin.as_bytes())
-        .expect("writes");
+    {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "writes: {e}");
+    }
     let output = child.wait_with_output().expect("waits");
     Run {
         code: output.status.code().expect("exit code"),
