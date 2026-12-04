@@ -255,6 +255,7 @@ mod tests {
     fn the_internal_messages_have_one_reading() {
         let request = HolderRequest {
             uid: 5,
+            gid: 6,
             request: Request::Get { path: "a".into() },
         };
         check_internal(&request.encode().expect("encodes"));

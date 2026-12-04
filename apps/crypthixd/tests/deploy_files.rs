@@ -119,3 +119,51 @@ fn the_user_and_the_folders_are_made_by_the_sysusers_and_tmpfiles_files() {
         .expect("the store root");
     assert!(folder.contains(" 0700 crypthix crypthix"), "{folder}");
 }
+
+#[test]
+fn the_helper_unit_is_root_with_the_mount_capability_and_no_file_system_sandbox() {
+    let unit = deploy("crypthix-helper.service");
+    assert_eq!(values(&unit, "User"), ["root"]);
+    // Mounting needs CAP_SYS_ADMIN; giving its socket to the daemon's user needs CAP_CHOWN;
+    // nothing else (M-21: the helper is as small as possible).
+    assert_eq!(
+        values(&unit, "CapabilityBoundingSet"),
+        ["CAP_SYS_ADMIN CAP_CHOWN"]
+    );
+    assert_eq!(values(&unit, "NoNewPrivileges"), ["yes"]);
+    assert_eq!(values(&unit, "RestrictAddressFamilies"), ["AF_UNIX"]);
+    assert_eq!(values(&unit, "MemoryDenyWriteExecute"), ["yes"]);
+    assert_eq!(values(&unit, "LimitCORE"), ["0"]);
+    assert_eq!(values(&unit, "DevicePolicy"), ["closed"]);
+    assert_eq!(values(&unit, "DeviceAllow"), ["/dev/fuse rw"]);
+    // A private mount namespace would hide the mounts the helper makes from the machine: none of
+    // the settings that make one is used (ProtectSystem, ProtectHome, PrivateTmp, PrivateDevices,
+    // ReadOnlyPaths, ProtectKernelTunables, ProtectControlGroups).
+    for key in [
+        "ProtectSystem",
+        "ProtectHome",
+        "PrivateTmp",
+        "PrivateDevices",
+        "ReadOnlyPaths",
+        "ProtectKernelTunables",
+        "ProtectKernelModules",
+        "ProtectKernelLogs",
+        "ProtectControlGroups",
+        "PrivateMounts",
+        "MountFlags",
+    ] {
+        assert!(values(&unit, key).is_empty(), "{key} would hide the mounts");
+    }
+    // The socket the unit makes is where the daemon looks for it, in a folder of its own that
+    // the daemon's restarts do not remove.
+    let exec = values(&unit, "ExecStart").join(" ");
+    assert!(exec.contains(crypthixd::holder::HELPER_SOCKET), "{exec}");
+    assert!(exec.contains("--store /var/lib/crypthix"), "{exec}");
+    assert_eq!(values(&unit, "RuntimeDirectory"), ["crypthix-helper"]);
+    assert!(crypthixd::holder::HELPER_SOCKET.starts_with("/run/crypthix-helper/"));
+    let filter = values(&unit, "SystemCallFilter").join(" ");
+    assert!(
+        filter.contains("@mount") && filter.contains("@system-service"),
+        "{filter}"
+    );
+}

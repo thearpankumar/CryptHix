@@ -123,6 +123,17 @@ pub fn run(
             call(client, &Request::Lock, &[])?;
             say(out, "locked: the daemon dropped the vault's keys\n")
         }
+        Command::Mount { path } => mount(client, path, out),
+        Command::Unmount { path } => {
+            call(
+                client,
+                &Request::Unmount {
+                    path: mount_text(path)?,
+                },
+                &[],
+            )?;
+            say(out, "unmounted\n")
+        }
         Command::Put {
             source,
             path,
@@ -156,6 +167,18 @@ pub fn run(
             "this command does not go through the daemon".to_owned(),
         )),
     }
+}
+
+fn mount_text(path: &std::path::Path) -> Result<String, CliError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| CliError::Usage("the mount point is not text".to_owned()))
+}
+
+fn mount(client: &mut Client, path: &std::path::Path, out: &mut dyn Write) -> Result<(), CliError> {
+    let text = mount_text(path)?;
+    call(client, &Request::Mount { path: text.clone() }, &[])?;
+    say(out, &format!("mounted at {text}\n"))
 }
 
 fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {

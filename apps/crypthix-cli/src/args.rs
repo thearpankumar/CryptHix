@@ -63,6 +63,16 @@ pub enum Command {
     Unlock,
     /// Make the daemon drop the vault's keys.
     Lock,
+    /// Mount the vault at a directory of the caller's own, through the daemon and its root helper.
+    Mount {
+        /// The mount point.
+        path: PathBuf,
+    },
+    /// Take the mount down.
+    Unmount {
+        /// The mount point.
+        path: PathBuf,
+    },
     /// The usage text.
     Help,
 }
@@ -79,6 +89,8 @@ commands:\n\
   status                             vault, device state, hardening and secure memory\n\
   unlock                             give the daemon the passphrase (or --recovery text)\n\
   lock                               make the daemon drop the vault's keys\n\
+  mount <dir>                        mount the vault at a directory of yours (daemon, root helper)\n\
+  unmount <dir>                      take the mount down\n\
 \n\
 When the daemon's socket (--socket, CRYPTHIX_SOCKET or /run/crypthix/api.sock) answers, every\n\
 command but init goes through it; --direct opens the vault in this process instead.\n\
@@ -86,6 +98,38 @@ command but init goes through it; --direct opens the vault in this process inste
 A root rotation (a copy into a new vault with every blob sealed again) needs E8 and is not\n\
 offered yet. The passphrase is read without echo from the terminal, or one line from standard\n\
 input when that is not a terminal.\n";
+
+/// A mount point as an absolute path, with no link followed here: the directory is made absolute
+/// from the working directory and nothing else; the root helper checks the rest.
+fn mount_point(text: &str) -> Result<PathBuf, CliError> {
+    let path = std::path::absolute(text)
+        .map_err(|e| usage(&format!("the mount point cannot be made absolute: {e}")))?;
+    // The rule of the helper's protocol, which checks it again.
+    let valid = path.to_str().is_some_and(|p| {
+        p.strip_prefix('/').is_some_and(|rest| {
+            !p.contains('\0')
+                && rest
+                    .split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != "..")
+        })
+    });
+    if valid {
+        Ok(path)
+    } else {
+        Err(usage(
+            "the mount point must be a plain path: no empty, . or .. component, no trailing slash",
+        ))
+    }
+}
+
+fn mount_command(mount: bool, dir: &str) -> Result<Command, CliError> {
+    let path = mount_point(dir)?;
+    Ok(if mount {
+        Command::Mount { path }
+    } else {
+        Command::Unmount { path }
+    })
+}
 
 fn usage(text: &str) -> CliError {
     CliError::Usage(format!("{text}\n{USAGE}"))
@@ -190,8 +234,10 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("status", []) => Command::Status,
         ("unlock", []) => Command::Unlock,
         ("lock", []) => Command::Lock,
+        (which @ ("mount" | "unmount"), [dir]) => mount_command(which == "mount", dir)?,
         (
-            name @ ("init" | "put" | "get" | "verify" | "rotate" | "status" | "unlock" | "lock"),
+            name @ ("init" | "put" | "get" | "verify" | "rotate" | "status" | "unlock" | "lock"
+            | "mount" | "unmount"),
             _,
         ) => {
             return Err(usage(&format!("wrong arguments for {name}")));
@@ -272,6 +318,41 @@ mod tests {
         assert!(g.direct);
         assert_eq!(c, Command::Unlock);
         assert_eq!(parsed(&["lock"]).expect("p").1, Command::Lock);
+        assert_eq!(
+            parsed(&["mount", "/home/u/vault"]).expect("p").1,
+            Command::Mount {
+                path: "/home/u/vault".into()
+            }
+        );
+        assert_eq!(
+            parsed(&["unmount", "/home/u/vault"]).expect("p").1,
+            Command::Unmount {
+                path: "/home/u/vault".into()
+            }
+        );
+        // A relative path is made absolute from here, and a path the helper would refuse is
+        // refused before anything is sent.
+        let here = std::env::current_dir().expect("cwd");
+        let Command::Mount { path } = parsed(&["mount", "vault"]).expect("p").1 else {
+            panic!("a mount");
+        };
+        assert_eq!(path, here.join("vault"));
+        // Repeated slashes are folded by making the path absolute; a `..` is not resolved here.
+        assert_eq!(
+            parsed(&["mount", "/a//b"]).expect("p").1,
+            Command::Mount {
+                path: "/a/b".into()
+            }
+        );
+        for bad in [
+            &["mount"][..],
+            &["mount", "a", "b"],
+            &["mount", "/a/../b"],
+            &["mount", "--force", "/a"],
+            &["unmount"],
+        ] {
+            assert_eq!(parsed(bad).expect_err("refused").exit_code(), 2, "{bad:?}");
+        }
         let (g, _) = parsed(&["status"]).expect("parses");
         assert!(g.socket.is_none() && !g.direct);
         assert_eq!(

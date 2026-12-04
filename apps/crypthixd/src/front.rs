@@ -439,7 +439,14 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
         let Some(session) = &link else { return };
         let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
         let is_status = request == Request::Status;
-        let mut reply = match session.call(&HolderRequest { uid, request }, &borrowed) {
+        let mut reply = match session.call(
+            &HolderRequest {
+                uid,
+                gid: peer.gid(),
+                request,
+            },
+            &borrowed,
+        ) {
             Ok(reply) => reply,
             // This connection's session with the key holder is unusable (a late or malformed
             // answer, a timeout): this connection ends. A key holder that is dead is found by

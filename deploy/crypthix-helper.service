@@ -1,0 +1,45 @@
+[Unit]
+Description=CryptHix root helper (mounts a user's vault and hands the FUSE descriptor to the daemon)
+Documentation=https://github.com/thearpankumar/CryptHix/blob/master/docs/threat-model.md
+After=local-fs.target
+Before=crypthixd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/crypthix-helper --store /var/lib/crypthix --socket /run/crypthix-helper/helper.sock
+Restart=on-failure
+RestartSec=5s
+
+# The one root component of the mount (M-21, T-62): it answers one question, asked by the daemon
+# alone, and holds no keys, no plaintext and no state. The folder of its socket is its own, so a
+# restart of the daemon does not remove it.
+User=root
+RuntimeDirectory=crypthix-helper
+RuntimeDirectoryMode=0755
+UMask=0077
+LimitCORE=0
+
+# CAP_SYS_ADMIN for mount and umount, CAP_CHOWN to give its socket to the daemon's user, and
+# nothing else.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN
+NoNewPrivileges=yes
+SystemCallFilter=@system-service @mount
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+
+# /dev/fuse is the one device it opens.
+DevicePolicy=closed
+DeviceAllow=/dev/fuse rw
+
+# Not set, on purpose: ProtectSystem, ProtectHome, PrivateTmp, PrivateDevices, ReadOnlyPaths,
+# ProtectKernelTunables, ProtectKernelModules, ProtectKernelLogs and ProtectControlGroups each give the service a mount namespace of its
+# own, and a mount made inside it is not seen by the user's programs.
+
+[Install]
+WantedBy=multi-user.target

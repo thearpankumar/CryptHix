@@ -81,3 +81,42 @@ pub trait Decision: Send + Sync {
     /// secret if it is, whatever this says.
     fn class_of(&self, path: &[u8]) -> PathClass;
 }
+
+impl<D: Decision + ?Sized> Decision for Box<D> {
+    fn decide(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        (**self).decide(caller, path, operation)
+    }
+
+    fn class_of(&self, path: &[u8]) -> PathClass {
+        (**self).class_of(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Deny;
+
+    impl Decision for Deny {
+        fn decide(&self, _: &Caller, _: &[u8], _: Operation) -> Verdict {
+            Verdict::Deny
+        }
+
+        fn class_of(&self, _: &[u8]) -> PathClass {
+            PathClass::Secret
+        }
+    }
+
+    #[test]
+    fn a_boxed_decision_answers_as_the_one_inside_it() {
+        let boxed: Box<dyn Decision> = Box::new(Deny);
+        let who = Caller {
+            pid: 1,
+            uid: 2,
+            gid: 3,
+        };
+        assert_eq!(boxed.decide(&who, b"a", Operation::Read), Verdict::Deny);
+        assert_eq!(boxed.class_of(b"a"), PathClass::Secret);
+    }
+}

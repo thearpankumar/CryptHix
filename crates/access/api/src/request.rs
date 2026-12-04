@@ -41,6 +41,9 @@ pub enum ErrorCode {
     Internal,
     /// The daemon could not start.
     Startup,
+    /// The request is understood and the daemon cannot do it in this build or state: nothing
+    /// the caller can fix by asking differently.
+    Unavailable,
 }
 
 impl ErrorCode {
@@ -57,6 +60,7 @@ impl ErrorCode {
             ErrorCode::Busy => "busy",
             ErrorCode::Internal => "internal",
             ErrorCode::Startup => "startup",
+            ErrorCode::Unavailable => "unavailable",
         }
     }
 }
@@ -93,6 +97,7 @@ impl std::str::FromStr for ErrorCode {
             ErrorCode::Busy,
             ErrorCode::Internal,
             ErrorCode::Startup,
+            ErrorCode::Unavailable,
         ]
         .into_iter()
         .find(|code| code.as_str() == text)
@@ -130,6 +135,19 @@ pub enum Request {
     Verify,
     /// A KEK rotation (E7).
     Rotate,
+    /// Mount the caller's vault at `path`, a directory of the caller's own (A1). The daemon
+    /// asks the root helper to mount, and serves the mount.
+    Mount {
+        /// The mount point: absolute, as the helper's protocol takes it.
+        path: String,
+    },
+    /// Take down the mount of the caller's vault at `path`.
+    Unmount {
+        /// The mount point.
+        path: String,
+    },
+    /// Whether the caller's vault is mounted, and where.
+    MountStatus,
 }
 
 impl Request {
@@ -138,7 +156,13 @@ impl Request {
     pub const fn descriptors(&self) -> usize {
         match self {
             Request::Unlock { .. } | Request::Put { .. } | Request::Get { .. } => 1,
-            Request::Status | Request::Lock | Request::Verify | Request::Rotate => 0,
+            Request::Status
+            | Request::Lock
+            | Request::Verify
+            | Request::Rotate
+            | Request::Mount { .. }
+            | Request::Unmount { .. }
+            | Request::MountStatus => 0,
         }
     }
 }
@@ -191,10 +215,10 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     let method = text(&value, "method")?;
     // Each method names the keys it takes besides `id` and `method`; any other key is refused.
     let allowed: &[&str] = match method {
-        "status" | "lock" | "verify" | "rotate" => &[],
+        "status" | "lock" | "verify" | "rotate" | "mount_status" => &[],
         "unlock" => &["recovery"],
         "put" => &["path", "secret"],
-        "get" => &["path"],
+        "get" | "mount" | "unmount" => &["path"],
         _ => return Err(RequestError::Schema),
     };
     if members
@@ -215,6 +239,9 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "lock" => Request::Lock,
         "verify" => Request::Verify,
         "rotate" => Request::Rotate,
+        "mount_status" => Request::MountStatus,
+        "mount" => Request::Mount { path: path()? },
+        "unmount" => Request::Unmount { path: path()? },
         "unlock" => Request::Unlock {
             recovery: flag("recovery")?,
         },
@@ -247,6 +274,9 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
             ],
         ),
         Request::Get { path } => ("get", vec![("path", Field::Str(path.clone()))]),
+        Request::Mount { path } => ("mount", vec![("path", Field::Str(path.clone()))]),
+        Request::Unmount { path } => ("unmount", vec![("path", Field::Str(path.clone()))]),
+        Request::MountStatus => ("mount_status", vec![]),
     };
     quote(&mut out, method);
     for (key, field) in extra {
@@ -433,9 +463,63 @@ mod tests {
     }
 
     #[test]
+    fn the_mount_methods_parse_with_their_keys_and_no_others() {
+        assert_eq!(
+            parse(r#"{"id":5,"method":"mount","path":"/home/u/vault"}"#),
+            Ok((
+                5,
+                Request::Mount {
+                    path: "/home/u/vault".into()
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":6,"method":"unmount","path":"/home/u/vault"}"#),
+            Ok((
+                6,
+                Request::Unmount {
+                    path: "/home/u/vault".into()
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":7,"method":"mount_status"}"#),
+            Ok((7, Request::MountStatus))
+        );
+        for bad in [
+            r#"{"id":5,"method":"mount"}"#,
+            r#"{"id":5,"method":"mount","path":3}"#,
+            r#"{"id":5,"method":"mount","path":"/a","options":"allow_other"}"#,
+            r#"{"id":5,"method":"mount","path":"/a","user":0}"#,
+            r#"{"id":5,"method":"unmount"}"#,
+            r#"{"id":5,"method":"mount_status","path":"/a"}"#,
+            r#"{"id":5,"method":"mounts"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_unavailable_code_is_one_of_the_protocols() {
+        assert_eq!(
+            "unavailable".parse::<ErrorCode>(),
+            Ok(ErrorCode::Unavailable)
+        );
+        assert_eq!(ErrorCode::Unavailable.as_str(), "unavailable");
+    }
+
+    #[test]
     fn descriptors_are_counted_per_method() {
         assert_eq!(Request::Status.descriptors(), 0);
         assert_eq!(Request::Rotate.descriptors(), 0);
+        assert_eq!(
+            Request::Mount {
+                path: String::new()
+            }
+            .descriptors(),
+            0
+        );
+        assert_eq!(Request::MountStatus.descriptors(), 0);
         assert_eq!(Request::Unlock { recovery: false }.descriptors(), 1);
         assert_eq!(
             Request::Put {
@@ -567,6 +651,13 @@ mod tests {
                 secret: true,
             },
             Request::Get { path: "x/y".into() },
+            Request::Mount {
+                path: "/home/u/my vault".into(),
+            },
+            Request::Unmount {
+                path: "/home/u/vault".into(),
+            },
+            Request::MountStatus,
         ] {
             let bytes = render_request(77, &request);
             assert_eq!(parse_request(&bytes), Ok((77, request)));

@@ -13,4 +13,6 @@ pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod mode;
 #[cfg(target_os = "linux")]
+pub mod mount;
+#[cfg(target_os = "linux")]
 pub mod startup;

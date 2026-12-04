@@ -60,6 +60,9 @@ impl<'a> Cursor<'a> {
 pub struct HolderRequest {
     /// The caller's user: the front admitted the caller as this vault's owner.
     pub uid: u32,
+    /// The caller's group, as the kernel recorded it at connect: a mount lets in only
+    /// processes of this user and group.
+    pub gid: u32,
     /// What the caller asked.
     pub request: Request,
 }
@@ -92,6 +95,9 @@ impl HolderRequest {
             Request::Get { path } => (5, false, path.as_str()),
             Request::Verify => (6, false, ""),
             Request::Rotate => (7, false, ""),
+            Request::Mount { path } => (8, false, path.as_str()),
+            Request::Unmount { path } => (9, false, path.as_str()),
+            Request::MountStatus => (10, false, ""),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -99,6 +105,7 @@ impl HolderRequest {
         let length = u16::try_from(path.len()).map_err(|_| InternalError)?;
         let mut out = vec![VERSION];
         out.extend_from_slice(&self.uid.to_be_bytes());
+        out.extend_from_slice(&self.gid.to_be_bytes());
         out.push(op);
         out.push(u8::from(flag));
         out.extend_from_slice(&length.to_be_bytes());
@@ -117,6 +124,7 @@ impl HolderRequest {
             return Err(InternalError);
         }
         let uid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
+        let gid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
         let op = cursor.u8()?;
         let flag = match cursor.u8()? {
             0 => false,
@@ -141,9 +149,12 @@ impl HolderRequest {
             (5, false, _) => Request::Get { path },
             (6, false, true) => Request::Verify,
             (7, false, true) => Request::Rotate,
+            (8, false, _) => Request::Mount { path },
+            (9, false, _) => Request::Unmount { path },
+            (10, false, true) => Request::MountStatus,
             _ => return Err(InternalError),
         };
-        Ok(Self { uid, request })
+        Ok(Self { uid, gid, request })
     }
 }
 
@@ -300,6 +311,13 @@ mod tests {
             Request::Lock,
             Request::Verify,
             Request::Rotate,
+            Request::Mount {
+                path: "/home/u/vault".into(),
+            },
+            Request::Unmount {
+                path: "/home/u/vault".into(),
+            },
+            Request::MountStatus,
             Request::Unlock { recovery: true },
             Request::Unlock { recovery: false },
             Request::Put {
@@ -319,7 +337,11 @@ mod tests {
     #[test]
     fn every_request_round_trips() {
         for request in requests() {
-            let message = HolderRequest { uid: 1234, request };
+            let message = HolderRequest {
+                uid: 1234,
+                gid: 77,
+                request,
+            };
             assert_eq!(
                 HolderRequest::decode(&message.encode().expect("within the limits")),
                 Ok(message)
@@ -331,6 +353,7 @@ mod tests {
     fn a_request_of_any_other_shape_is_refused() {
         let good = HolderRequest {
             uid: 1,
+            gid: 2,
             request: Request::Put {
                 path: "ab".into(),
                 secret: true,
@@ -370,6 +393,7 @@ mod tests {
         let at = |n: usize| {
             HolderRequest {
                 uid: 1,
+                gid: 2,
                 request: Request::Get {
                     path: "a".repeat(n),
                 },

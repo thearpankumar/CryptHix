@@ -97,6 +97,12 @@ impl Peer {
         self.credentials.uid
     }
 
+    /// The caller's group at connect: the mount lets in only processes of this user and group.
+    #[must_use]
+    pub const fn gid(&self) -> u32 {
+        self.credentials.gid
+    }
+
     /// The caller's process ID at connect (informational: the pidfd is the identity).
     #[must_use]
     pub const fn pid(&self) -> u32 {
