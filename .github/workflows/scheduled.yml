@@ -116,14 +116,37 @@ jobs:
           retention-days: 30
 
   deep-tests:
-    name: Deep property tests (release)
+    name: Deep property tests (release, ${{ matrix.shard }})
     if: github.event.schedule != '47 3 * * 1'
     runs-on: ubuntu-24.04
-    # 4096 cases of every property test of the engine core (Phase 1 added the tree, index,
-    # history and folder models) ran past 40 minutes; the cases are not cut to fit.
-    timeout-minutes: 90
+    # 4096 cases of every property test; the cases are not cut to fit. The commit history
+    # models take 75 to 90 minutes each at 4096 cases on 4 threads, and the folder models 35 to
+    # 55, so each runs in a shard of its own and the rest of the workspace in one more.
+    timeout-minutes: 300
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: rest
+            target: --workspace
+            filter: >-
+              --skip write::lost_changes_tests::history::
+              --skip write::overlay_tests::random::
+              --skip write::folder_model_tests::random::
+          - shard: history with small nodes
+            target: -p crypthix-core --lib
+            filter: "--exact write::lost_changes_tests::history::histories_of_commits_equal_a_map_with_small_nodes"
+          - shard: history with every cut forced
+            target: -p crypthix-core --lib
+            filter: "--exact write::lost_changes_tests::history::histories_of_commits_equal_a_map_when_every_cut_is_forced"
+          - shard: history with any cache
+            target: -p crypthix-core --lib
+            filter: "--exact write::lost_changes_tests::history::histories_of_commits_equal_a_map_with_a_cache_of_any_size"
+          - shard: folder models
+            target: -p crypthix-core --lib
+            filter: "write::overlay_tests::random:: write::folder_model_tests::random::"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,20 +159,27 @@ jobs:
       - name: Property tests at 4096 cases, release profile
         env:
           PROPTEST_CASES: "4096"
-        run: cargo test --workspace --all-features --release --locked
+          TARGET: ${{ matrix.target }}
+          FILTER: ${{ matrix.filter }}
+        run: |
+          # The two lists are split into words on purpose.
+          # shellcheck disable=SC2086
+          cargo test $TARGET --all-features --release --locked -- $FILTER
       # Tests marked slow, in every target (unit, integration and doc tests): Argon2id at its
       # 256 MiB floor (FS-94), and the same derive with its blocks past the lock limit (O1,
       # crypthix-crypto tests/secure_mem_linux.rs).
       - name: Slow tests
+        if: matrix.shard == 'rest'
         run: cargo test --workspace --all-features --release --locked -- --ignored
       - name: Benchmarks build
+        if: matrix.shard == 'rest'
         run: cargo bench --workspace --no-run --locked
 
   miri:
     name: Miri (crypthix-types, crypthix-crypto, crypthix-core) and nightly doctests
     if: github.event.schedule != '47 3 * * 1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -182,7 +212,7 @@ jobs:
       # table, tree, trust, write) have no unsafe code and models and histories that take seconds
       # natively (the first run with them was cancelled at 40 minutes), so a test there that takes
       # half a millisecond or more natively is ignored under Miri and the rest run. The crypthix-core
-      # tests take about 9 minutes, crypthix-crypto 7, crypthix-types 6.5, with 8 to build.
+      # tests take about 9 minutes, crypthix-crypto 7 to 13, crypthix-types 6.5, with 8 to build.
       - name: cargo miri test
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
