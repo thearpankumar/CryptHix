@@ -51,7 +51,7 @@ impl FromStr for ProgramKind {
 impl ProgramKind {
     /// The kind of the program at `path`, from its file name. Only a default for a rule that
     /// names a path: an entry that declares a kind overrides it. A name this does not know is
-    /// a [`ProgramKind::Tool`]; [`ProgramKind::is_known_name`] tells that apart.
+    /// a [`ProgramKind::Tool`]; [`ProgramKind::needs_declared_kind`] tells that apart.
     #[must_use]
     pub fn of_path(path: &[u8]) -> Self {
         let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
