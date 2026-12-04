@@ -1,5 +1,7 @@
 //! What a commit holds in ordinary memory grows by a measured amount for each of its objects.
-//! Alone in its process, so the peak resident memory is the commit's and no other test's.
+//! Alone in its process, so the peak resident memory is the commit's and no other test's. The
+//! peak comes from `/proc`, so this runs on Linux only.
+#![cfg(target_os = "linux")]
 
 mod vault;
 

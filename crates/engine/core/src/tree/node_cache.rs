@@ -543,8 +543,9 @@ impl NodeCache {
     }
 
     /// What the caches' share would get back if `bytes` were asked for (the call of
-    /// `Reclaim::reclaim` a refused working buffer makes), for the tests.
-    #[cfg(test)]
+    /// `Reclaim::reclaim` a refused working buffer makes), for the tests that run where memory is
+    /// locked.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) fn give_back(&self, bytes: usize) -> usize {
         Reclaim::reclaim(&*self.shared, bytes)
     }

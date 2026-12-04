@@ -2,6 +2,9 @@
 //! file I/O and with every kind of lost or torn unsynced write (M-44, T-90, FS-87): a restart
 //! finds the old root or the new one, complete and readable, never a root that names a missing
 //! or partial shard, and the next commit works.
+//! The local backend is the Linux file backend (no-replace links, folder fsyncs), so this runs
+//! on Linux only, like the store's other tests of it.
+#![cfg(target_os = "linux")]
 
 mod common;
 #[path = "../../core/tests/vault/mod.rs"]
