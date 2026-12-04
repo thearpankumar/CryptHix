@@ -1,6 +1,6 @@
 //! The daemon and the API build neither the active epoch nor a root from unchecked parts: they
 //! go through `crypthix-vault` (the opening order, `CheckedEpoch`, the commit order), which is
-//! the one place `ActiveEpoch::from_verified` is called (finding F-072).
+//! the one place `ActiveEpoch::from_verified` is called.
 #![cfg(target_os = "linux")]
 
 use std::fs;
