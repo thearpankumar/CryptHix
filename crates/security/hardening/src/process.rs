@@ -51,6 +51,45 @@ pub fn bpf_lsm_active(lsm_list: &str) -> bool {
     lsm_list.trim().split(',').any(|name| name == "bpf")
 }
 
+/// Drops every capability of the process: the ambient set, then the effective, permitted and
+/// inheritable sets. The key holder calls it first (M-29): it needs none, and the one capability
+/// of the daemon (`CAP_SYS_PTRACE`, OQ-7) belongs to the front process.
+///
+/// # Errors
+///
+/// The system's error text, or a capability that is still held after the attempt.
+pub fn drop_all_capabilities() -> Result<(), String> {
+    use rustix::thread::{
+        CapabilitySet, CapabilitySets, clear_ambient_capability_set, set_capabilities,
+    };
+    clear_ambient_capability_set()
+        .map_err(|error| format!("cannot clear the ambient capabilities: {error}"))?;
+    set_capabilities(
+        None,
+        CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: CapabilitySet::empty(),
+            inheritable: CapabilitySet::empty(),
+        },
+    )
+    .map_err(|error| format!("cannot drop the capabilities: {error}"))?;
+    if holds_any_capability()? {
+        return Err("a capability is still held after dropping them".to_owned());
+    }
+    Ok(())
+}
+
+/// Whether the process holds any capability in its effective, permitted or inheritable set.
+///
+/// # Errors
+///
+/// The system's error text.
+pub fn holds_any_capability() -> Result<bool, String> {
+    let sets = rustix::thread::capabilities(None)
+        .map_err(|error| format!("cannot read the capabilities: {error}"))?;
+    Ok(!sets.effective.is_empty() || !sets.permitted.is_empty() || !sets.inheritable.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +100,16 @@ mod tests {
         let state = dump_state().expect("reads");
         assert!(!state.dumpable, "still dumpable");
         assert_eq!(state.core_limit, Some(0));
+    }
+
+    #[test]
+    fn dropping_every_capability_leaves_none() {
+        // Run on a thread of its own is not enough (capabilities are per thread), so this test
+        // only checks the end state: nothing held, whatever it held before.
+        drop_all_capabilities().expect("drops");
+        assert!(!holds_any_capability().expect("reads"));
+        // Dropping twice is fine.
+        drop_all_capabilities().expect("drops again");
     }
 
     #[test]

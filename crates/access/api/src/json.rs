@@ -30,6 +30,14 @@ impl JsonLimits {
     };
 }
 
+impl JsonLimits {
+    /// The limits of an answer: as a request's, with as many items as the key holder may send.
+    pub const ANSWER: Self = Self {
+        items: 32,
+        ..Self::API
+    };
+}
+
 /// A value of a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {

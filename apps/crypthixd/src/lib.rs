@@ -5,6 +5,10 @@
 //! together (backlog rule 6).
 
 #[cfg(target_os = "linux")]
+pub mod front;
+#[cfg(target_os = "linux")]
+pub mod holder;
+#[cfg(target_os = "linux")]
 pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod mode;

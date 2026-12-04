@@ -185,7 +185,7 @@ pub struct Answer {
 ///
 /// [`RequestError`] for anything that is not exactly an answer the daemon renders.
 pub fn parse_answer(bytes: &[u8]) -> Result<Answer, RequestError> {
-    let value = json::parse(bytes, &JsonLimits::API).map_err(RequestError::Json)?;
+    let value = json::parse(bytes, &JsonLimits::ANSWER).map_err(RequestError::Json)?;
     let Value::Object(members) = &value else {
         return Err(RequestError::Schema);
     };
@@ -467,6 +467,21 @@ mod tests {
         );
         assert_eq!(parse_answer(b"{}"), Err(RequestError::Schema));
         assert!(parse_answer(b"[").is_err());
+    }
+
+    #[test]
+    fn an_answer_may_have_up_to_the_holder_s_field_limit() {
+        let fields = |n: usize| -> Vec<(String, Field)> {
+            (0..n).map(|i| (format!("k{i}"), Field::Int(1))).collect()
+        };
+        let render = |n: usize| {
+            let owned = fields(n);
+            let borrowed: Vec<(&str, Field)> =
+                owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            ok_response(1, &borrowed)
+        };
+        assert!(parse_answer(&render(crate::internal::MAX_FIELDS)).is_ok());
+        assert!(parse_answer(&render(crate::internal::MAX_FIELDS + 1)).is_err());
     }
 
     #[test]
