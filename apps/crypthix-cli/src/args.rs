@@ -122,9 +122,9 @@ fn mount_point(text: &str) -> Result<PathBuf, CliError> {
     }
 }
 
-fn mount_command(mount: bool, dir: &str) -> Result<Command, CliError> {
+fn mount_command(which: &str, dir: &str) -> Result<Command, CliError> {
     let path = mount_point(dir)?;
-    Ok(if mount {
+    Ok(if which == "mount" {
         Command::Mount { path }
     } else {
         Command::Unmount { path }
@@ -234,7 +234,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("status", []) => Command::Status,
         ("unlock", []) => Command::Unlock,
         ("lock", []) => Command::Lock,
-        (which @ ("mount" | "unmount"), [dir]) => mount_command(which == "mount", dir)?,
+        (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         (
             name @ ("init" | "put" | "get" | "verify" | "rotate" | "status" | "unlock" | "lock"
             | "mount" | "unmount"),
