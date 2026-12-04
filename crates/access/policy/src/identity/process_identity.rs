@@ -41,7 +41,6 @@ pub enum Ancestry {
 }
 
 /// Who is calling: everything the policy decides on.
-#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ProcessIdentity {
     /// The PID that was resolved.
@@ -66,6 +65,9 @@ pub struct ProcessIdentity {
     pub ancestry: Ancestry,
     /// The launch-environment check (M-17).
     pub launch: LaunchFlags,
+    /// Whether it has a controlling terminal: a command typed in a shell has one, a program that
+    /// an editor task or a package manager starts usually has none.
+    pub has_tty: bool,
     /// Whether it lives in the daemon's namespaces.
     pub placement: Placement,
     /// How much the identity can be trusted.

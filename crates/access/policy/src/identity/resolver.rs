@@ -361,6 +361,7 @@ impl Resolver {
             ancestors,
             ancestry,
             launch,
+            has_tty: stat.tty_nr != 0,
             placement,
             mode: self.mode(),
         })
@@ -763,5 +764,18 @@ mod tests {
         let mut resolver = Resolver::new().expect("resolver");
         let identity = resolver.resolve(target).expect("resolves");
         assert_eq!(identity.placement, Placement::Foreign);
+    }
+
+    #[test]
+    fn the_terminal_flag_is_the_stat_field() {
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver
+            .resolve(std::process::id())
+            .expect("resolves itself");
+        let stat = std::fs::read_to_string("/proc/self/stat").expect("stat");
+        let fields: Vec<&str> = stat.rsplit_once(") ").expect("name").1.split(' ').collect();
+        // Field 7 of the file is tty_nr, the fifth after the name.
+        let tty: i64 = fields[4].parse().expect("number");
+        assert_eq!(identity.has_tty, tty != 0);
     }
 }
