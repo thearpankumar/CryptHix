@@ -149,8 +149,9 @@ impl Target {
 
 /// Reads `name` in the directory `dir`, at most `max` bytes.
 fn read_at(dir: &OwnedFd, name: &str, max: usize) -> Result<Vec<u8>, IdentityError> {
+    // A task that ended between the directory's open and this one has no files left.
     let fd = fs::openat(dir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|e| io_error(e.raw_os_error()))?;
+        .map_err(no_such_process)?;
     let mut bytes = Vec::new();
     File::from(fd)
         .take(max as u64 + 1)
@@ -995,16 +996,25 @@ mod tests {
         assert_eq!(thread.pid, process);
         assert_eq!(thread.program, leader.program);
         assert_eq!(thread.start_ticks, leader.start_ticks);
+        let task_start = |id: u32| {
+            let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+            let (_, after_name) = stat.rsplit_once(')')?;
+            after_name.split_whitespace().nth(19).map(str::to_owned)
+        };
+        let worker_start = task_start(tid).expect("the worker's start time");
         drop(stop_sender);
         worker.join().expect("worker ends");
         // The task's directory can outlive the thread for a moment, and then it says the task
-        // exited; either way a thread that has ended is not a caller.
+        // exited; either way a thread that has ended is not a caller. The kernel may give its TID
+        // to a new task at once, and that task is resolved as itself: never the ended thread.
         let gone = resolver.resolve(tid).map(|_| ());
+        let reused = task_start(tid).is_some_and(|start| start != worker_start);
         assert!(
-            matches!(
-                gone,
-                Err(IdentityError::NoSuchProcess | IdentityError::Exited)
-            ),
+            reused
+                || matches!(
+                    gone,
+                    Err(IdentityError::NoSuchProcess | IdentityError::Exited)
+                ),
             "{gone:?}"
         );
     }
