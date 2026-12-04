@@ -15,7 +15,7 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
-use crate::frame::FrameError;
+use crate::frame::{self, FrameError};
 
 /// The most descriptors one frame may carry.
 pub const MAX_FDS: usize = 8;
@@ -29,10 +29,7 @@ pub fn send_frame(stream: &UnixStream, body: &[u8], fds: &[BorrowedFd<'_>]) -> i
     if fds.len() > MAX_FDS {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let len = u32::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut wire = Vec::with_capacity(body.len() + 4);
-    wire.extend_from_slice(&len.to_be_bytes());
-    wire.extend_from_slice(body);
+    let wire = frame::wire(body)?;
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let rights = SendAncillaryMessage::ScmRights(fds);
@@ -100,10 +97,7 @@ pub fn recv_frame(
     reader
         .read_exact(&mut head[received.bytes..])
         .map_err(FrameError::Io)?;
-    let len = usize::try_from(u32::from_be_bytes(head)).map_err(|_| FrameError::TooLong)?;
-    if len > max {
-        return Err(FrameError::TooLong);
-    }
+    let len = frame::body_length(head, max)?;
     let mut body = vec![0_u8; len];
     reader.read_exact(&mut body).map_err(FrameError::Io)?;
     Ok((body, fds))
@@ -212,6 +206,38 @@ mod tests {
         let wire = [0, 0, 0, 1, b'x'];
         sendmsg(&a, &[IoSlice::new(&wire)], &mut control, SendFlags::empty()).expect("sends");
         assert!(matches!(recv_frame(&b, 64, 100), Err(FrameError::TooLong)));
+    }
+
+    #[test]
+    fn a_frame_of_exactly_the_limit_arrives_and_one_byte_more_does_not() {
+        for (len, ok) in [(8, true), (9, false)] {
+            let (a, b) = UnixStream::pair().expect("pair");
+            send_frame(&a, &vec![7; len], &[]).expect("sends");
+            let got = recv_frame(&b, 8, 1);
+            assert_eq!(got.is_ok(), ok, "a body of {len} bytes with the limit 8");
+            if let Ok((body, _)) = got {
+                assert_eq!(body.len(), 8);
+            }
+        }
+        // Zero bytes is a frame too (the limit is on the high side only).
+        let (a, b) = UnixStream::pair().expect("pair");
+        send_frame(&a, b"", &[]).expect("sends");
+        assert_eq!(recv_frame(&b, 8, 1).expect("empty").0.len(), 0);
+    }
+
+    #[test]
+    fn exactly_the_allowed_descriptors_arrive_and_one_more_does_not() {
+        for (count, ok) in [(2, true), (3, false)] {
+            let (a, b) = UnixStream::pair().expect("pair");
+            let files: Vec<_> = (0..count).map(|_| open_null()).collect();
+            let borrowed: Vec<_> = files.iter().map(AsFd::as_fd).collect();
+            send_frame(&a, b"x", &borrowed).expect("sends");
+            let got = recv_frame(&b, 8, 2);
+            assert_eq!(got.is_ok(), ok, "{count} descriptors with the limit 2");
+            if let Ok((_, fds)) = got {
+                assert_eq!(fds.len(), 2);
+            }
+        }
     }
 
     #[test]

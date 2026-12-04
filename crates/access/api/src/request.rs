@@ -8,7 +8,97 @@
 use crate::json::{self, JsonLimits, Value};
 
 /// The longest path of a `put` or `get` in a message (the index's own limit applies on top).
-pub const MAX_PATH: usize = 4096;
+/// It is the JSON string limit, which the parser checks before a path is ever read as one.
+pub const MAX_PATH: usize = JsonLimits::API.string;
+
+/// The most bytes of an answer: what the reader of an answer takes ([`JsonLimits::ANSWER`]).
+pub const MAX_ANSWER: usize = JsonLimits::ANSWER.bytes;
+
+/// The largest request id: the parser reads ids as signed numbers.
+pub const MAX_ID: u64 = i64::MAX as u64;
+
+/// The short code of a failure answer. The set is fixed by the protocol: the daemon, the key
+/// holder and the command line all name codes through this type, so a misspelt code does not
+/// compile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// The request was wrong, or does not fit the state.
+    Usage,
+    /// The work failed.
+    Failed,
+    /// A check found damage or a refused root.
+    Damage,
+    /// The vault is locked.
+    Locked,
+    /// The caller or the store folder is refused.
+    Refused,
+    /// A message is over a limit.
+    Limit,
+    /// Too many connections, or no room for another.
+    Busy,
+    /// A message between the daemon's own processes was refused.
+    Internal,
+    /// The daemon could not start.
+    Startup,
+}
+
+impl ErrorCode {
+    /// The text on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::Usage => "usage",
+            ErrorCode::Failed => "failed",
+            ErrorCode::Damage => "damage",
+            ErrorCode::Locked => "locked",
+            ErrorCode::Refused => "refused",
+            ErrorCode::Limit => "limit",
+            ErrorCode::Busy => "busy",
+            ErrorCode::Internal => "internal",
+            ErrorCode::Startup => "startup",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A code that is not one of the protocol's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownCode;
+
+impl std::fmt::Display for UnknownCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not an error code of the protocol")
+    }
+}
+
+impl std::error::Error for UnknownCode {}
+
+impl std::str::FromStr for ErrorCode {
+    type Err = UnknownCode;
+
+    fn from_str(text: &str) -> Result<Self, UnknownCode> {
+        [
+            ErrorCode::Usage,
+            ErrorCode::Failed,
+            ErrorCode::Damage,
+            ErrorCode::Locked,
+            ErrorCode::Refused,
+            ErrorCode::Limit,
+            ErrorCode::Busy,
+            ErrorCode::Internal,
+            ErrorCode::Startup,
+        ]
+        .into_iter()
+        .find(|code| code.as_str() == text)
+        .ok_or(UnknownCode)
+    }
+}
 
 /// One request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,12 +145,24 @@ impl Request {
 
 /// Why a request was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RequestError {
     /// The message is not JSON within the limits.
     Json(json::JsonError),
     /// A missing, extra or mistyped key, or an unknown method.
     Schema,
 }
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::Json(error) => write!(f, "not a message within the limits: {error}"),
+            RequestError::Schema => f.write_str("not a request or an answer of the protocol"),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RequestError> {
     match value {
@@ -106,13 +208,8 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(RequestError::Schema),
     };
-    let path = || {
-        let p = text(&value, "path")?;
-        if p.len() > MAX_PATH {
-            return Err(RequestError::Schema);
-        }
-        Ok(p.to_owned())
-    };
+    // A string is at most `MAX_PATH` bytes: the JSON limit has refused anything longer.
+    let path = || text(&value, "path").map(str::to_owned);
     let request = match method {
         "status" => Request::Status,
         "lock" => Request::Lock,
@@ -130,9 +227,11 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     Ok((id, request))
 }
 
-/// Renders a request as a caller sends it.
+/// Renders a request as a caller sends it. An `id` above [`MAX_ID`] is sent as [`MAX_ID`], the
+/// largest the parser reads.
 #[must_use]
 pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
+    let id = id.min(MAX_ID);
     let mut out = format!("{{\"id\":{id},\"method\":");
     let (method, extra): (&str, Vec<(&str, Field)>) = match request {
         Request::Status => ("status", vec![]),
@@ -154,11 +253,7 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         out.push(',');
         quote(&mut out, key);
         out.push(':');
-        match field {
-            Field::Str(s) => quote(&mut out, &s),
-            Field::Int(i) => out.push_str(&i.to_string()),
-            Field::Bool(b) => out.push_str(if b { "true" } else { "false" }),
-        }
+        push_field(&mut out, &field);
     }
     out.push('}');
     out.into_bytes()
@@ -228,6 +323,14 @@ pub enum Field {
     Bool(bool),
 }
 
+fn push_field(out: &mut String, field: &Field) {
+    match field {
+        Field::Str(s) => quote(out, s),
+        Field::Int(i) => out.push_str(&i.to_string()),
+        Field::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+    }
+}
+
 fn quote(out: &mut String, text: &str) {
     use std::fmt::Write;
     out.push('"');
@@ -255,11 +358,7 @@ pub fn ok_response(id: u64, fields: &[(&str, Field)]) -> Vec<u8> {
         }
         quote(&mut out, key);
         out.push(':');
-        match field {
-            Field::Str(s) => quote(&mut out, s),
-            Field::Int(i) => out.push_str(&i.to_string()),
-            Field::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        }
+        push_field(&mut out, field);
     }
     out.push_str("}}");
     out.into_bytes()
@@ -267,9 +366,9 @@ pub fn ok_response(id: u64, fields: &[(&str, Field)]) -> Vec<u8> {
 
 /// Renders a failure answer: a short code and a text without secrets.
 #[must_use]
-pub fn error_response(id: u64, code: &str, message: &str) -> Vec<u8> {
+pub fn error_response(id: u64, code: ErrorCode, message: &str) -> Vec<u8> {
     let mut out = format!("{{\"id\":{id},\"ok\":false,\"error\":{{\"code\":");
-    quote(&mut out, code);
+    quote(&mut out, code.as_str());
     out.push_str(",\"message\":");
     quote(&mut out, message);
     out.push_str("}}");
@@ -396,6 +495,34 @@ mod tests {
     }
 
     #[test]
+    fn a_rendered_id_is_never_above_what_the_parser_reads() {
+        for id in [1, MAX_ID, MAX_ID + 1, u64::MAX] {
+            let bytes = render_request(id, &Request::Status);
+            assert_eq!(parse_request(&bytes), Ok((id.min(MAX_ID), Request::Status)));
+        }
+    }
+
+    #[test]
+    fn every_error_code_round_trips_and_others_are_refused() {
+        for code in [
+            ErrorCode::Usage,
+            ErrorCode::Failed,
+            ErrorCode::Damage,
+            ErrorCode::Locked,
+            ErrorCode::Refused,
+            ErrorCode::Limit,
+            ErrorCode::Busy,
+            ErrorCode::Internal,
+            ErrorCode::Startup,
+        ] {
+            assert_eq!(code.as_str().parse::<ErrorCode>(), Ok(code));
+            assert_eq!(code.to_string(), code.as_str());
+        }
+        assert_eq!("Usage".parse::<ErrorCode>(), Err(UnknownCode));
+        assert_eq!("".parse::<ErrorCode>(), Err(UnknownCode));
+    }
+
+    #[test]
     fn the_id_is_a_u64_that_fits_the_json_integer() {
         assert_eq!(
             parse(r#"{"id":9223372036854775807,"method":"status"}"#),
@@ -460,7 +587,7 @@ mod tests {
         assert_eq!((a.id, a.ok), (5, true));
         assert_eq!(a.fields["s"], Value::Str("v".into()));
         assert_eq!(a.fields["n"], Value::Int(2));
-        let e = parse_answer(&error_response(6, "failed", "why \"x\"")).expect("answer");
+        let e = parse_answer(&error_response(6, ErrorCode::Failed, "why \"x\"")).expect("answer");
         assert_eq!(
             (e.id, e.ok, e.code.as_str(), e.message.as_str()),
             (6, false, "failed", "why \"x\"")
@@ -486,7 +613,7 @@ mod tests {
 
     #[test]
     fn an_error_answer_escapes_its_text() {
-        let e = error_response(1, "failed", "quote \" back \\ nl \n ctl \u{1} é");
+        let e = error_response(1, ErrorCode::Failed, "quote \" back \\ nl \n ctl \u{1} é");
         let Ok(Value::Object(m)) = json::parse(&e, &JsonLimits::API) else {
             panic!("not json: {}", String::from_utf8_lossy(&e));
         };

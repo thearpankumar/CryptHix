@@ -5,16 +5,19 @@
 //! exact: a length that does not match, an unknown operation or flag, or more than the limits
 //! is refused.
 
-use crate::request::{Field, MAX_PATH, Request};
+use crate::request::{ErrorCode, Field, MAX_PATH, Request};
 
 /// The most fields of one reply.
 pub const MAX_FIELDS: usize = 32;
 /// The longest text in a reply.
 pub const MAX_TEXT: usize = 4096;
-/// The most bytes of one internal frame.
+/// The longest failure message the key holder sends; longer ones are cut.
+pub const MAX_MESSAGE: usize = 1024;
+/// The most bytes of one internal frame. A reply that would be longer is not sent
+/// ([`HolderReply::encode`] refuses it), so no legal reply is over what the receiver reads.
 pub const MAX_FRAME: usize = 16 * 1024;
-
-const VERSION: u8 = 1;
+/// The longest name of a field of a reply.
+pub const VERSION: u8 = 1;
 const MAX_KEY: usize = 64;
 
 struct Cursor<'a>(&'a [u8]);
@@ -60,14 +63,26 @@ pub struct HolderRequest {
     pub request: Request,
 }
 
-/// Why an internal message was refused.
+/// Why an internal message was refused, or could not be written within its limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InternalError;
 
+impl std::fmt::Display for InternalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an internal message that is not exactly what the protocol allows")
+    }
+}
+
+impl std::error::Error for InternalError {}
+
 impl HolderRequest {
     /// The bytes.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for a path over [`MAX_PATH`]: nothing is written with a length that
+    /// does not match its body.
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
         let (op, flag, path) = match &self.request {
             Request::Status => (1_u8, false, ""),
             Request::Unlock { recovery } => (2, *recovery, ""),
@@ -77,13 +92,17 @@ impl HolderRequest {
             Request::Verify => (6, false, ""),
             Request::Rotate => (7, false, ""),
         };
+        if path.len() > MAX_PATH {
+            return Err(InternalError);
+        }
+        let length = u16::try_from(path.len()).map_err(|_| InternalError)?;
         let mut out = vec![VERSION];
         out.extend_from_slice(&self.uid.to_be_bytes());
         out.push(op);
         out.push(u8::from(flag));
-        out.extend_from_slice(&u16::try_from(path.len()).unwrap_or(u16::MAX).to_be_bytes());
+        out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(path.as_bytes());
-        out
+        Ok(out)
     }
 
     /// Reads the bytes back.
@@ -132,8 +151,8 @@ impl HolderRequest {
 pub struct HolderReply {
     /// Whether the request succeeded.
     pub ok: bool,
-    /// A short code of a failure (empty on success).
-    pub code: String,
+    /// The code of a failure (none on success).
+    pub code: Option<ErrorCode>,
     /// A text of a failure without secrets (empty on success).
     pub message: String,
     /// The fields of a success.
@@ -141,24 +160,57 @@ pub struct HolderReply {
 }
 
 impl HolderReply {
-    /// The bytes.
+    /// A failure. The message is cut to [`MAX_MESSAGE`] bytes (at a character boundary), so a
+    /// failure always fits a frame whatever text the failed work produced.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        fn text(out: &mut Vec<u8>, text: &str) {
-            out.extend_from_slice(&u16::try_from(text.len()).unwrap_or(u16::MAX).to_be_bytes());
+    pub fn failure(code: ErrorCode, message: &str) -> Self {
+        let mut end = message.len().min(MAX_MESSAGE);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self {
+            ok: false,
+            code: Some(code),
+            message: message[..end].to_owned(),
+            fields: Vec::new(),
+        }
+    }
+
+    /// The bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] when the reply is over a limit (a text over [`MAX_TEXT`], a field name
+    /// over [`MAX_KEY`], more than [`MAX_FIELDS`] fields, or more than [`MAX_FRAME`] bytes):
+    /// nothing is written with a length that does not match its body, and the sender learns
+    /// that the reply cannot be sent.
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        fn text(out: &mut Vec<u8>, text: &str) -> Result<(), InternalError> {
+            if text.len() > MAX_TEXT {
+                return Err(InternalError);
+            }
+            let length = u16::try_from(text.len()).map_err(|_| InternalError)?;
+            out.extend_from_slice(&length.to_be_bytes());
             out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        if self.fields.len() > MAX_FIELDS {
+            return Err(InternalError);
         }
         let mut out = vec![u8::from(self.ok)];
-        text(&mut out, &self.code);
-        text(&mut out, &self.message);
-        out.push(u8::try_from(self.fields.len()).unwrap_or(u8::MAX));
+        text(&mut out, self.code.map_or("", ErrorCode::as_str))?;
+        text(&mut out, &self.message)?;
+        out.push(u8::try_from(self.fields.len()).map_err(|_| InternalError)?);
         for (key, field) in &self.fields {
-            out.push(u8::try_from(key.len()).unwrap_or(u8::MAX));
+            if key.len() > MAX_KEY {
+                return Err(InternalError);
+            }
+            out.push(u8::try_from(key.len()).map_err(|_| InternalError)?);
             out.extend_from_slice(key.as_bytes());
             match field {
                 Field::Str(s) => {
                     out.push(0);
-                    text(&mut out, s);
+                    text(&mut out, s)?;
                 }
                 Field::Int(i) => {
                     out.push(1);
@@ -170,7 +222,10 @@ impl HolderReply {
                 }
             }
         }
-        out
+        if out.len() > MAX_FRAME {
+            return Err(InternalError);
+        }
+        Ok(out)
     }
 
     /// Reads the bytes back.
@@ -185,13 +240,18 @@ impl HolderReply {
             1 => true,
             _ => return Err(InternalError),
         };
-        let code = cursor.text()?;
+        let code_text = cursor.text()?;
         let message = cursor.text()?;
         let count = usize::from(cursor.u8()?);
-        if count > MAX_FIELDS
-            || (ok && (!code.is_empty() || !message.is_empty()))
-            || (!ok && count > 0)
-        {
+        let code = if ok {
+            if !code_text.is_empty() || !message.is_empty() {
+                return Err(InternalError);
+            }
+            None
+        } else {
+            Some(code_text.parse::<ErrorCode>().map_err(|_| InternalError)?)
+        };
+        if count > MAX_FIELDS || (!ok && count > 0) {
             return Err(InternalError);
         }
         let mut fields = Vec::with_capacity(count);
@@ -259,7 +319,10 @@ mod tests {
     fn every_request_round_trips() {
         for request in requests() {
             let message = HolderRequest { uid: 1234, request };
-            assert_eq!(HolderRequest::decode(&message.encode()), Ok(message));
+            assert_eq!(
+                HolderRequest::decode(&message.encode().expect("within the limits")),
+                Ok(message)
+            );
         }
     }
 
@@ -272,7 +335,8 @@ mod tests {
                 secret: true,
             },
         }
-        .encode();
+        .encode()
+        .expect("within the limits");
         assert!(good.len() > 3, "a message has a body");
         for n in 0..good.len() {
             assert!(HolderRequest::decode(&good[..n]).is_err(), "prefix {n}");
@@ -286,7 +350,7 @@ mod tests {
             if let Ok(decoded) = HolderRequest::decode(&bad) {
                 assert_ne!(bad, good);
                 assert_eq!(
-                    decoded.encode(),
+                    decoded.encode().expect("within the limits"),
                     bad,
                     "a message that decodes re-encodes to itself"
                 );
@@ -301,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_at_the_limit_is_taken_and_one_above_is_not() {
+    fn a_path_at_the_limit_is_taken_and_one_above_cannot_be_written() {
         let at = |n: usize| {
             HolderRequest {
                 uid: 1,
@@ -311,14 +375,14 @@ mod tests {
             }
             .encode()
         };
-        assert!(HolderRequest::decode(&at(MAX_PATH)).is_ok());
-        assert!(HolderRequest::decode(&at(MAX_PATH + 1)).is_err());
+        assert!(HolderRequest::decode(&at(MAX_PATH).expect("at the limit")).is_ok());
+        assert_eq!(at(MAX_PATH + 1), Err(InternalError));
     }
 
     fn reply() -> HolderReply {
         HolderReply {
             ok: true,
-            code: String::new(),
+            code: None,
             message: String::new(),
             fields: vec![
                 ("a".into(), Field::Str("x".into())),
@@ -332,18 +396,21 @@ mod tests {
     fn a_reply_round_trips() {
         let failure = HolderReply {
             ok: false,
-            code: "failed".into(),
+            code: Some(ErrorCode::Failed),
             message: "why".into(),
             fields: Vec::new(),
         };
         for r in [reply(), failure] {
-            assert_eq!(HolderReply::decode(&r.encode()), Ok(r));
+            assert_eq!(
+                HolderReply::decode(&r.encode().expect("within the limits")),
+                Ok(r)
+            );
         }
     }
 
     #[test]
     fn a_reply_of_any_other_shape_is_refused() {
-        let good = reply().encode();
+        let good = reply().encode().expect("within the limits");
         assert!(good.len() > 3, "a message has a body");
         for n in 0..good.len() {
             assert!(HolderReply::decode(&good[..n]).is_err(), "prefix {n}");
@@ -357,19 +424,73 @@ mod tests {
     fn the_reply_limits_are_exact() {
         let with = |n: usize| HolderReply {
             ok: true,
-            code: String::new(),
+            code: None,
             message: String::new(),
             fields: (0..n).map(|i| (format!("k{i}"), Field::Int(1))).collect(),
         };
-        assert!(HolderReply::decode(&with(MAX_FIELDS).encode()).is_ok());
-        assert!(HolderReply::decode(&with(MAX_FIELDS + 1).encode()).is_err());
+        assert!(HolderReply::decode(&with(MAX_FIELDS).encode().expect("fits")).is_ok());
+        assert_eq!(with(MAX_FIELDS + 1).encode(), Err(InternalError));
         let text = |n: usize| HolderReply {
             ok: false,
-            code: "c".into(),
+            code: Some(ErrorCode::Failed),
             message: "m".repeat(n),
             fields: Vec::new(),
         };
-        assert!(HolderReply::decode(&text(MAX_TEXT).encode()).is_ok());
-        assert!(HolderReply::decode(&text(MAX_TEXT + 1).encode()).is_err());
+        assert!(HolderReply::decode(&text(MAX_TEXT).encode().expect("fits")).is_ok());
+        assert_eq!(text(MAX_TEXT + 1).encode(), Err(InternalError));
+        let key = |n: usize| HolderReply {
+            ok: true,
+            code: None,
+            message: String::new(),
+            fields: vec![("k".repeat(n), Field::Int(1))],
+        };
+        assert!(HolderReply::decode(&key(MAX_KEY).encode().expect("fits")).is_ok());
+        assert_eq!(key(MAX_KEY + 1).encode(), Err(InternalError));
+    }
+
+    #[test]
+    fn a_reply_is_written_up_to_the_frame_limit_and_not_a_byte_over() {
+        // Header: ok, empty code (2), empty message (2), field count = 6 bytes. A text field
+        // takes key length, key, kind and text length (5 bytes with a one-byte key) and its text.
+        let reply = |last: usize| HolderReply {
+            ok: true,
+            code: None,
+            message: String::new(),
+            fields: vec![
+                ("a".into(), Field::Str("x".repeat(MAX_TEXT))),
+                ("b".into(), Field::Str("x".repeat(MAX_TEXT))),
+                ("c".into(), Field::Str("x".repeat(MAX_TEXT))),
+                ("z".into(), Field::Str("y".repeat(last))),
+            ],
+        };
+        let last = MAX_FRAME - 6 - 3 * (5 + MAX_TEXT) - 5;
+        let exact = reply(last).encode().expect("exactly the limit");
+        assert_eq!(exact.len(), MAX_FRAME);
+        assert_eq!(HolderReply::decode(&exact), Ok(reply(last)));
+        assert_eq!(reply(last + 1).encode(), Err(InternalError));
+    }
+
+    #[test]
+    fn a_failure_text_is_cut_at_a_character_boundary_and_always_fits() {
+        let long = "é".repeat(MAX_MESSAGE);
+        let failure = HolderReply::failure(ErrorCode::Failed, &long);
+        assert!(failure.message.len() <= MAX_MESSAGE);
+        assert!(failure.message.chars().all(|c| c == 'é'));
+        assert!(HolderReply::decode(&failure.encode().expect("fits")).is_ok());
+        let exact = "m".repeat(MAX_MESSAGE);
+        assert_eq!(HolderReply::failure(ErrorCode::Busy, &exact).message, exact);
+    }
+
+    #[test]
+    fn an_unknown_code_or_a_code_on_a_success_is_refused() {
+        let mut failure = HolderReply::failure(ErrorCode::Locked, "x")
+            .encode()
+            .expect("fits");
+        // The code text starts after the ok byte and its 2-byte length: "locked" -> "lockeD".
+        failure[3 + 5] = b'D';
+        assert!(HolderReply::decode(&failure).is_err());
+        let mut success = reply().encode().expect("fits");
+        success[2] = 1; // a code of one byte on a success
+        assert!(HolderReply::decode(&success).is_err());
     }
 }

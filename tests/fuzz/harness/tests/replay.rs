@@ -79,8 +79,9 @@ const MIN_SEEDS: [(&str, usize); 33] = [
     ("device_state", 28),
     // TV-18: every job file of the set, and seven covered maps the target gives a MAC itself.
     ("job_open", 89),
-    // The requests of the API: every method, each limit at its value, and the mistakes.
-    ("api_message", 16),
+    // The requests of the API (every method, each limit at its value and one above, and the
+    // mistakes), the answers a caller reads and the messages between the daemon's processes.
+    ("api_message", 31),
 ];
 
 #[test]

@@ -33,13 +33,28 @@ pub fn read_frame(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, FrameEr
             Err(e) => return Err(FrameError::Io(e)),
         }
     }
+    let len = body_length(head, max)?;
+    let mut body = vec![0_u8; len];
+    reader.read_exact(&mut body).map_err(FrameError::Io)?;
+    Ok(body)
+}
+
+/// The length a frame's 4-byte head claims, checked against `max` before anything is allocated.
+pub(crate) fn body_length(head: [u8; 4], max: usize) -> Result<usize, FrameError> {
     let len = usize::try_from(u32::from_be_bytes(head)).map_err(|_| FrameError::TooLong)?;
     if len > max {
         return Err(FrameError::TooLong);
     }
-    let mut body = vec![0_u8; len];
-    reader.read_exact(&mut body).map_err(FrameError::Io)?;
-    Ok(body)
+    Ok(len)
+}
+
+/// The bytes of a frame: the 4-byte length, then the body, in one buffer.
+pub(crate) fn wire(body: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u32::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut wire = Vec::with_capacity(body.len() + 4);
+    wire.extend_from_slice(&len.to_be_bytes());
+    wire.extend_from_slice(body);
+    Ok(wire)
 }
 
 /// Writes one frame.
@@ -48,12 +63,8 @@ pub fn read_frame(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, FrameEr
 ///
 /// The write's error, or `InvalidInput` for a body that does not fit the length.
 pub fn write_frame(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     // One write, so a frame is never split by another writer of the same stream.
-    let mut wire = Vec::with_capacity(body.len() + 4);
-    wire.extend_from_slice(&len.to_be_bytes());
-    wire.extend_from_slice(body);
-    writer.write_all(&wire)
+    writer.write_all(&wire(body)?)
 }
 
 #[cfg(test)]

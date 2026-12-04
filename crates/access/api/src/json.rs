@@ -57,6 +57,7 @@ pub enum Value {
 
 /// Why a message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JsonError {
     /// More bytes than the limit.
     TooLong,
@@ -75,6 +76,23 @@ pub enum JsonError {
     /// The top level is not an object.
     NotObject,
 }
+
+impl std::fmt::Display for JsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            JsonError::TooLong => "more bytes than the limit",
+            JsonError::TooDeep => "nested deeper than the limit",
+            JsonError::TooMany => "more items than the limit",
+            JsonError::StringTooLong => "a string longer than the limit",
+            JsonError::Syntax => "not JSON this reader accepts",
+            JsonError::DuplicateKey => "the same key twice in one object",
+            JsonError::Utf8 => "not valid UTF-8",
+            JsonError::NotObject => "the top level is not an object",
+        })
+    }
+}
+
+impl std::error::Error for JsonError {}
 
 /// Reads one message.
 ///

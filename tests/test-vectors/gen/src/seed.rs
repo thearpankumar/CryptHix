@@ -431,6 +431,107 @@ const INDEX_READS: [(&str, &[u8]); 10] = [
     ("children-edit-twice", &[2, 0, 0, 1, 0, 9, 1, 1, 0, 9, 1]),
 ];
 
+/// The seeds of the API target: the requests, the answers a caller reads and the messages between
+/// the daemon's two processes.
+fn api_seeds(out: &mut Vec<Seed>) {
+    for (name, text) in API_MESSAGES {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    // Each limit of the API reader at its value and one above (depth 4 and 5, 16 and 17 members,
+    // strings of 4,096 and 4,097 bytes): random fuzzing rarely lands on an exact length.
+    let path = |n: usize| format!(r#"{{"id":1,"method":"get","path":"{}"}}"#, "a".repeat(n));
+    let members = |n: usize| {
+        let extra: Vec<String> = (0..n - 2).map(|i| format!(r#""k{i}":1"#)).collect();
+        format!(r#"{{"id":1,"method":"status",{}}}"#, extra.join(","))
+    };
+    for (name, text) in [
+        (
+            "depth-4",
+            r#"{"id":1,"method":"status","a":{"b":{"c":{}}}}"#.to_owned(),
+        ),
+        ("members-16", members(16)),
+        ("members-17", members(17)),
+        ("string-4096", path(4096)),
+        ("string-4097", path(4097)),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes: text.into_bytes(),
+        });
+    }
+    // The answers a caller reads: a success, a failure, and what is not an answer.
+    for (name, text) in [
+        (
+            "answer-ok",
+            r#"{"id":1,"ok":true,"result":{"a":1,"b":"x","c":true}}"#,
+        ),
+        (
+            "answer-failure",
+            r#"{"id":2,"ok":false,"error":{"code":"locked","message":"m"}}"#,
+        ),
+        ("answer-no-result", r#"{"id":3,"ok":true}"#),
+        (
+            "answer-wrong-type",
+            r#"{"id":4,"ok":false,"error":{"code":1,"message":"m"}}"#,
+        ),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    // The messages between the daemon's two processes (version 1, big-endian lengths): a request
+    // is version, user (4), operation, flag, path length (2) and path; a reply is ok, code and
+    // message (each a 2-byte length and text), the number of fields and each field as key length,
+    // key, kind (0 text with a 2-byte length, 1 number of 8 bytes, 2 flag of 1 byte).
+    let request = |op: u8, flag: u8, path: &str| {
+        let mut b = vec![1_u8];
+        b.extend_from_slice(&1000_u32.to_be_bytes());
+        b.push(op);
+        b.push(flag);
+        b.extend_from_slice(&u16::try_from(path.len()).expect("short").to_be_bytes());
+        b.extend_from_slice(path.as_bytes());
+        b
+    };
+    let text = |b: &mut Vec<u8>, t: &str| {
+        b.extend_from_slice(&u16::try_from(t.len()).expect("short").to_be_bytes());
+        b.extend_from_slice(t.as_bytes());
+    };
+    let mut success = vec![1_u8];
+    text(&mut success, "");
+    text(&mut success, "");
+    success.push(3);
+    success.extend_from_slice(&[1, b'a', 0]);
+    text(&mut success, "x");
+    success.extend_from_slice(&[1, b'b', 1]);
+    success.extend_from_slice(&u64::MAX.to_be_bytes());
+    success.extend_from_slice(&[1, b'c', 2, 1]);
+    let mut failure = vec![0_u8];
+    text(&mut failure, "damage");
+    text(&mut failure, "a check failed");
+    failure.push(0);
+    for (name, bytes) in [
+        ("internal-put", request(4, 1, "a/b")),
+        ("internal-status", request(1, 0, "")),
+        ("internal-path-4096", request(5, 0, &"p".repeat(4096))),
+        ("internal-path-4097", request(5, 0, &"p".repeat(4097))),
+        ("internal-reply-ok", success),
+        ("internal-reply-failure", failure),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes,
+        });
+    }
+}
+
 /// The seeds that no vector gives: edits of sealed trees, configs, signed messages and ID texts.
 fn fixed_seeds() -> Vec<Seed> {
     let mut out = Vec::new();
@@ -476,13 +577,7 @@ fn fixed_seeds() -> Vec<Seed> {
             bytes: text.as_bytes().to_vec(),
         });
     }
-    for (name, text) in API_MESSAGES {
-        out.push(Seed {
-            target: SeedTarget::ApiMessage,
-            name: format!("api-{name}"),
-            bytes: text.as_bytes().to_vec(),
-        });
-    }
+    api_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,

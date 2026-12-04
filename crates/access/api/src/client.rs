@@ -7,10 +7,7 @@ use std::path::Path;
 
 use crate::fds::{recv_frame, send_frame};
 use crate::frame::FrameError;
-use crate::request::{Answer, Request, parse_answer, render_request};
-
-/// The most bytes of an answer.
-pub const MAX_ANSWER: usize = 64 * 1024;
+use crate::request::{Answer, MAX_ANSWER, Request, parse_answer, render_request};
 
 /// A connection to the daemon.
 pub struct Client {
@@ -63,7 +60,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use super::*;
-    use crate::request::{Field, error_response, ok_response, parse_request};
+    use crate::request::{ErrorCode, Field, error_response, ok_response, parse_request};
 
     fn socket(name: &str) -> std::path::PathBuf {
         // Short, since a socket path is limited to about 107 bytes.
@@ -88,7 +85,11 @@ mod tests {
                 let (id, request) = parse_request(&body).expect("parses");
                 let answer = match request {
                     Request::Status => ok_response(id, &[("n", Field::Int(1))]),
-                    _ => error_response(id, "refused", &format!("{} descriptors", fds.len())),
+                    _ => error_response(
+                        id,
+                        ErrorCode::Refused,
+                        &format!("{} descriptors", fds.len()),
+                    ),
                 };
                 send_frame(&stream, &answer, &[]).expect("answer");
             }
@@ -129,7 +130,12 @@ mod tests {
         let listener = UnixListener::bind(&path).expect("bind");
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            send_frame(&stream, &error_response(0, "refused", "no vault"), &[]).expect("refuses");
+            send_frame(
+                &stream,
+                &error_response(0, ErrorCode::Refused, "no vault"),
+                &[],
+            )
+            .expect("refuses");
         });
         let mut client = Client::connect(&path).expect("connects");
         let answer = client.call(&Request::Status, &[]).expect("the refusal");
