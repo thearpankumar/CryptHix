@@ -56,10 +56,16 @@ pub fn check(
     };
     // The keys each method may carry besides `id` and `method`, and the ones it needs.
     let (allowed, required): (&[&str], &[&str]) = match request {
-        Request::Status | Request::Lock | Request::Verify | Request::Rotate => (&[], &[]),
+        Request::Status
+        | Request::Lock
+        | Request::Verify
+        | Request::Rotate
+        | Request::MountStatus => (&[], &[]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
-        Request::Get { .. } => (&["path"], &["path"]),
+        Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {
+            (&["path"], &["path"])
+        }
         _ => panic!("a request the harness does not know"),
     };
     for key in object.keys() {
@@ -92,6 +98,15 @@ pub fn check(
             assert_eq!(method, "get");
             assert_eq!(Some(p.clone()), path("path"));
         }
+        Request::Mount { path: p } => {
+            assert_eq!(method, "mount");
+            assert_eq!(Some(p.clone()), path("path"));
+        }
+        Request::Unmount { path: p } => {
+            assert_eq!(method, "unmount");
+            assert_eq!(Some(p.clone()), path("path"));
+        }
+        Request::MountStatus => assert_eq!(method, "mount_status"),
         _ => panic!("a request the harness does not know"),
     }
 }

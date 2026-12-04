@@ -20,6 +20,11 @@ pub enum SeedTarget {
     CliArgs,
     /// A request of the daemon's socket API.
     ApiMessage,
+    /// A script of requests of the kernel's file-system protocol (an operation byte, a caller byte,
+    /// two selectors, then the fields of the operation).
+    FuseRequest,
+    /// A mode byte, then a request of the root helper or a mount table.
+    HelperRequest,
     /// A CX-AEAD sealed field.
     Sealed,
     /// An Ed25519 public key, signature and message.
@@ -97,6 +102,8 @@ impl SeedTarget {
             SeedTarget::IdText => &["id_text"],
             SeedTarget::CliArgs => &["cli_args"],
             SeedTarget::ApiMessage => &["api_message"],
+            SeedTarget::FuseRequest => &["fuse_request"],
+            SeedTarget::HelperRequest => &["helper_request"],
             SeedTarget::Config => &["config_toml"],
             SeedTarget::Sealed => &["cx_open", "data_blob_open"],
             SeedTarget::Signed => &["verifying_key"],
@@ -176,7 +183,7 @@ const CLI_ARGS: [(&str, &str); 15] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 16] = [
+const API_MESSAGES: [(&str, &str); 20] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -187,7 +194,17 @@ const API_MESSAGES: [(&str, &str); 16] = [
         r#"{"id":6,"method":"put","path":"a/b.txt","secret":true}"#,
     ),
     ("get", r#"{"id":7,"method":"get","path":"a/b\u00e9.txt"}"#),
-    ("unknown-method", r#"{"id":8,"method":"mount"}"#),
+    ("unknown-method", r#"{"id":8,"method":"mounts"}"#),
+    (
+        "mount",
+        r#"{"id":20,"method":"mount","path":"/home/u/vault"}"#,
+    ),
+    (
+        "unmount",
+        r#"{"id":21,"method":"unmount","path":"/home/u/vault"}"#,
+    ),
+    ("mount-status", r#"{"id":22,"method":"mount_status"}"#),
+    ("mount-without-path", r#"{"id":23,"method":"mount"}"#),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
     ("float-id", r#"{"id":1.5,"method":"status"}"#),
@@ -431,6 +448,219 @@ const INDEX_READS: [(&str, &[u8]); 10] = [
     ("children-edit-twice", &[2, 0, 0, 1, 0, 9, 1, 1, 0, 9, 1]),
 ];
 
+/// One request of a script: the operation, the caller (0 mod 6 is another user, 0 mod 11 has no
+/// process), two selectors, then the fields. A name or a payload is a 2-byte length and the bytes.
+fn script_request(op: u8, who: u8, ino: u8, other: u8, fields: &[u8]) -> Vec<u8> {
+    let mut out = vec![op, who, ino, other];
+    out.extend_from_slice(fields);
+    out
+}
+
+fn counted(bytes: &[u8]) -> Vec<u8> {
+    let mut out = u16::try_from(bytes.len())
+        .expect("short")
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Scripts of the kernel's requests: every limit of a name, a path, a size and an offset at its
+/// value and one above, the foreign and the processless caller, and the operations in the orders
+/// that matter (a write, a flush, a rename, a removal while open).
+#[allow(clippy::too_many_lines, reason = "one table of seeds")]
+fn fuse_seeds(out: &mut Vec<Seed>) {
+    let ok = 1; // a caller that is the owner
+    let name = |text: &[u8]| counted(text);
+    let mut seeds: Vec<(&str, Vec<u8>)> = vec![
+        ("lookup", script_request(0, ok, 1, 0, &name(b"docs"))),
+        ("lookup-slash", script_request(0, ok, 1, 0, &name(b"a/b"))),
+        ("lookup-dotdot", script_request(0, ok, 1, 0, &name(b".."))),
+        ("lookup-empty", script_request(0, ok, 1, 0, &name(b""))),
+        ("lookup-nul", script_request(0, ok, 1, 0, &name(b"a\0b"))),
+        ("name-255", script_request(0, ok, 1, 0, &name(&[b'n'; 255]))),
+        ("name-256", script_request(0, ok, 1, 0, &name(&[b'n'; 256]))),
+        ("foreign-user", script_request(0, 6, 1, 0, &name(b"docs"))),
+        ("no-process", script_request(0, 11, 1, 0, &name(b"docs"))),
+        (
+            "getxattr",
+            script_request(15, ok, 1, 0, &name(b"security.selinux")),
+        ),
+        (
+            "getxattr-long",
+            script_request(15, ok, 1, 0, &name(&[b'x'; 256])),
+        ),
+        ("listxattr", script_request(16, ok, 1, 0, &[])),
+        (
+            "symlink",
+            script_request(14, ok, 1, 0, &[name(b"l"), name(b"../x")].concat()),
+        ),
+        (
+            "mkdir-rmdir",
+            [
+                script_request(3, ok, 1, 0, &name(b"d")),
+                script_request(5, ok, 1, 0, &name(b"d")),
+            ]
+            .concat(),
+        ),
+    ];
+    // A file made, written in two places, flushed, renamed and removed while it is open.
+    let mut life = script_request(2, ok, 1, 0, &name(b"f"));
+    life.extend(script_request(
+        9,
+        ok,
+        0,
+        1,
+        &[&0u64.to_be_bytes()[..], &name(b"hello")].concat(),
+    ));
+    life.extend(script_request(
+        9,
+        ok,
+        0,
+        1,
+        &[&5000u64.to_be_bytes()[..], &name(b"world")].concat(),
+    ));
+    life.extend(script_request(10, ok, 0, 1, &[]));
+    life.extend(script_request(
+        6,
+        ok,
+        1,
+        1,
+        &[name(b"f"), name(b"g"), vec![0]].concat(),
+    ));
+    life.extend(script_request(
+        8,
+        ok,
+        0,
+        1,
+        &[&0u64.to_be_bytes()[..], &[0, 0, 4, 0]].concat(),
+    ));
+    life.extend(script_request(4, ok, 1, 0, &name(b"g")));
+    life.extend(script_request(11, ok, 0, 1, &[]));
+    seeds.push(("life-of-a-file", life));
+    // Offsets and sizes at their limits.
+    let mut limits = script_request(2, ok, 1, 0, &name(b"big"));
+    for offset in [
+        u64::MAX,
+        i64::MAX as u64,
+        i64::MAX as u64 - 1,
+        1 << 20,
+        (1 << 20) - 1,
+    ] {
+        limits.extend(script_request(
+            9,
+            ok,
+            0,
+            1,
+            &[&offset.to_be_bytes()[..], &name(b"x")].concat(),
+        ));
+    }
+    for size in [u32::MAX, (1 << 20) + 1, 1 << 20] {
+        limits.extend(script_request(
+            8,
+            ok,
+            0,
+            1,
+            &[&0u64.to_be_bytes()[..], &size.to_be_bytes()[..]].concat(),
+        ));
+    }
+    limits.extend(script_request(12, ok, 1, 3, &u64::MAX.to_be_bytes()));
+    seeds.push(("offsets-and-sizes", limits));
+    // A listing.
+    let mut listing = script_request(2, ok, 1, 0, &name(b"a"));
+    listing.extend(script_request(3, ok, 1, 0, &name(b"b")));
+    listing.extend(script_request(13, ok, 1, 0, &[]));
+    seeds.push(("listing", listing));
+    for (label, bytes) in seeds {
+        out.push(Seed {
+            target: SeedTarget::FuseRequest,
+            name: format!("fuse-{label}"),
+            bytes,
+        });
+    }
+}
+
+/// A request of the root helper as the protocol of format spec text and the threat model gives it
+/// (version 1, operation, user, group, path length, path), written here, and mount tables.
+fn helper_request_bytes(
+    version: u8,
+    op: u8,
+    user: u32,
+    group: u32,
+    path: &[u8],
+    length: u16,
+) -> Vec<u8> {
+    let mut out = vec![0, version, op];
+    out.extend_from_slice(&user.to_be_bytes());
+    out.extend_from_slice(&group.to_be_bytes());
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(path);
+    out
+}
+
+fn helper_seeds(out: &mut Vec<Seed>) {
+    let exact = |path: &[u8]| u16::try_from(path.len()).expect("short");
+    let long_ok = [b"/".to_vec(), vec![b'a'; 4095]].concat();
+    let long_bad = [b"/".to_vec(), vec![b'a'; 4096]].concat();
+    let table = b"\x01\
+97 24 0:50 / /home/u/vault rw,nosuid,nodev,relatime shared:55 - fuse.crypthix crypthix rw,user_id=1000,group_id=100,default_permissions\n\
+98 24 0:51 / /home/u/my\\040vault rw,nosuid - fuse.crypthix crypthix rw,user_id=10000,group_id=100\n\
+99 24 0:52 / /home/v/s rw - fuse.sshfs u@h:/ rw,user_id=1000\n\
+garbage\n";
+    let mut seeds: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "mount",
+            helper_request_bytes(1, 1, 1000, 100, b"/home/u/vault", 13),
+        ),
+        (
+            "unmount",
+            helper_request_bytes(1, 2, 1000, 100, b"/home/u/vault", 13),
+        ),
+        (
+            "path-4096",
+            helper_request_bytes(1, 1, 1000, 100, &long_ok, exact(&long_ok)),
+        ),
+        (
+            "path-4097",
+            helper_request_bytes(1, 1, 1000, 100, &long_bad, exact(&long_bad)),
+        ),
+        ("user-0", helper_request_bytes(1, 1, 0, 100, b"/a", 2)),
+        ("group-0", helper_request_bytes(1, 1, 1000, 0, b"/a", 2)),
+        ("version-2", helper_request_bytes(2, 1, 1000, 100, b"/a", 2)),
+        (
+            "operation-3",
+            helper_request_bytes(1, 3, 1000, 100, b"/a", 2),
+        ),
+        ("relative", helper_request_bytes(1, 1, 1000, 100, b"a/b", 3)),
+        (
+            "dotdot",
+            helper_request_bytes(1, 1, 1000, 100, b"/a/../b", 7),
+        ),
+        (
+            "double-slash",
+            helper_request_bytes(1, 1, 1000, 100, b"/a//b", 5),
+        ),
+        ("nul", helper_request_bytes(1, 1, 1000, 100, b"/a\0b", 4)),
+        (
+            "short-length",
+            helper_request_bytes(1, 1, 1000, 100, b"/home/u/vault", 12),
+        ),
+        (
+            "long-length",
+            helper_request_bytes(1, 1, 1000, 100, b"/home/u/vault", 14),
+        ),
+        ("empty", vec![0]),
+        ("mount-table", table.to_vec()),
+    ];
+    for (label, bytes) in seeds.drain(..) {
+        out.push(Seed {
+            target: SeedTarget::HelperRequest,
+            name: format!("helper-{label}"),
+            bytes,
+        });
+    }
+}
+
 /// The seeds of the API target: the requests, the answers a caller reads and the messages between
 /// the daemon's two processes.
 fn api_seeds(out: &mut Vec<Seed>) {
@@ -578,6 +808,8 @@ fn fixed_seeds() -> Vec<Seed> {
         });
     }
     api_seeds(&mut out);
+    fuse_seeds(&mut out);
+    helper_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,

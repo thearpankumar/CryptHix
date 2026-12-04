@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 37] = [
+const FUZZ_TARGETS: [FuzzTarget; 39] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -66,6 +66,16 @@ const FUZZ_TARGETS: [FuzzTarget; 37] = [
     },
     FuzzTarget {
         name: "api_message",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "fuse_request",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "helper_request",
         dictionary: None,
         max_len: DEFAULT_MAX_LEN,
     },
