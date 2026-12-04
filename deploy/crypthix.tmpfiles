@@ -1,0 +1,3 @@
+# The store root: owned by the daemon user, nobody else (FS-92). The folder of each human
+# (named for the user ID) is made by the daemon's administrator when a vault is made for them.
+d /var/lib/crypthix 0700 crypthix crypthix -

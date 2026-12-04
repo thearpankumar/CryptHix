@@ -1,3 +1,17 @@
 # Deploy
 
 Packaging, systemd unit, release signing and the confidential-VM template.
+
+## The daemon
+
+| File | What it does |
+| --- | --- |
+| `crypthixd.service` | The one service of the machine. Runs `crypthixd` as the system user `crypthix` with `LimitMEMLOCK=` (the daemon does not raise its own limit: that would need a second capability), `SystemCallFilter=` that names `memfd_secret` (in no systemd group), no new privileges, `CAP_SYS_PTRACE` as its only capability (it reads the caller's identity from `/proc` in Degraded mode), `ProtectSystem=strict` and a private state folder. |
+| `crypthix.sysusers` | The user and group `crypthix`, with no login and `/var/lib/crypthix` as its home. |
+| `crypthix.tmpfiles` | `/var/lib/crypthix`, mode `0700`, owned by `crypthix`. |
+
+Install with `install -m 0644 crypthixd.service /etc/systemd/system/`, `install -m 0644 crypthix.sysusers /usr/lib/sysusers.d/crypthix.conf`, `install -m 0644 crypthix.tmpfiles /usr/lib/tmpfiles.d/crypthix.conf`, then `systemd-sysusers`, `systemd-tmpfiles --create` and `systemctl enable --now crypthixd`.
+
+Each human's vault lives in `/var/lib/crypthix/<uid>/<vault id>/`, a folder owned by `crypthix` with mode `0700` at every level; the daemon refuses a folder with another owner or mode. A vault is made, for now, by running `crypthix --store /var/lib/crypthix/<uid> init` as the `crypthix` user (for example `sudo -u crypthix`); the daemon does not make vaults. The human then runs `crypthix unlock`, and every command goes through the daemon's socket (`/run/crypthix/api.sock`) until `crypthix lock`.
+
+The daemon starts only on a kernel that has `memfd_secret` enabled (Linux 6.5 or later, or `secretmem.enable=y` on the kernel command line) and a high enough `LimitMEMLOCK=`; it says which is missing and what to do, and no setting lowers the requirement.
