@@ -1,4 +1,4 @@
-//! Measurement: a hundred puts in one window write a tenth of the packs of separate commits. Run with `cargo bench -p crypthixd --bench group_commit` (release build); prints the
+//! Measurement: a hundred puts that arrive together write a tenth of the packs of separate commits. Run with `cargo bench -p crypthixd --bench group_commit` (release build); prints the
 //! measurement and exits non-zero when the target is missed.
 #![cfg(target_os = "linux")]
 #![allow(
