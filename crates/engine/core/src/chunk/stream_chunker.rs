@@ -633,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_window_given_back_is_wiped_and_serves_the_next_object_like_a_new_one() {
         let gear = table(1);
         let first = pseudo_random(7, 3_500_000);
@@ -696,6 +697,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_reader_that_fills_its_whole_buffer_and_reports_less_leaves_a_zero_window() {
         let gear = table(1);
         let mut calls = 0;
@@ -716,6 +718,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_reader_that_fills_its_whole_buffer_and_returns_zero_leaves_a_zero_window() {
         let gear = table(1);
         let reader = Scripted(|buf: &mut [u8]| {
@@ -729,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_reader_that_writes_and_is_interrupted_leaves_a_zero_window() {
         let gear = table(1);
         let mut calls = 0;
@@ -748,6 +752,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_reader_that_writes_and_fails_leaves_a_zero_window() {
         let gear = table(1);
         let reader = Scripted(|buf: &mut [u8]| {
@@ -761,6 +766,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_reader_that_reports_more_than_it_was_lent_is_an_exact_error_and_leaves_a_zero_window() {
         let gear = table(1);
         let reader = Scripted(|buf: &mut [u8]| {
@@ -777,6 +783,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_reader_that_writes_and_panics_leaves_a_zero_window() {
         let gear = table(1);
         let reader = Scripted(|buf: &mut [u8]| -> io::Result<usize> {
@@ -792,6 +799,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a 2 MiB window takes minutes under Miri")]
     fn a_window_reused_after_a_scribbling_reader_shows_the_next_reader_only_zeros() {
         let gear = table(1);
         let mut calls = 0;
