@@ -822,4 +822,42 @@ mod tests {
         let hash = hash_executable(File::open(&path).expect("open")).expect("hashes");
         assert_eq!(hash, independent_hash(&path));
     }
+
+    #[test]
+    fn the_final_check_refuses_a_forged_start_time_parent_or_executable() {
+        let child = sleeper();
+        let target = Target::open(child.0.id()).expect("opens");
+        let stat = target.stat().expect("stat");
+        let exe = target.exe_file_id().expect("exe");
+        let held = |stat: ProcStat, exe: FileId| Held {
+            target: Target::open(child.0.id()).expect("opens"),
+            stat,
+            exe,
+        };
+        assert_eq!(Resolver::recheck(&held(stat, exe)), Ok(()));
+        let reused = ProcStat {
+            start_ticks: stat.start_ticks + 1,
+            ..stat
+        };
+        assert_eq!(
+            Resolver::recheck(&held(reused, exe)),
+            Err(IdentityError::StartTimeChanged)
+        );
+        let reparented = ProcStat {
+            ppid: stat.ppid + 1,
+            ..stat
+        };
+        assert_eq!(
+            Resolver::recheck(&held(reparented, exe)),
+            Err(IdentityError::Changed)
+        );
+        let other = FileId {
+            ino: exe.ino + 1,
+            ..exe
+        };
+        assert_eq!(
+            Resolver::recheck(&held(stat, other)),
+            Err(IdentityError::Changed)
+        );
+    }
 }
