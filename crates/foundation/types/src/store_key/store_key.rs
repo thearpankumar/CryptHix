@@ -5,7 +5,10 @@ use std::str::FromStr;
 
 use crate::format_error::FormatError;
 use crate::id::hex;
-use crate::id::{ConfigSeq, DeviceId, DeviceSetSeq, Epoch, KeyringGen, RootSeq, ShardId, SlotId};
+use crate::id::{
+    ConfigSeq, DeviceId, DeviceSetSeq, Epoch, KeyringGen, LogEntryId, LogSeq, RootSeq, ShardId,
+    SlotId,
+};
 use crate::preamble::Preamble;
 use crate::registry::FileType;
 
@@ -49,6 +52,8 @@ pub enum StoreKey {
     DeviceSet(DeviceSetSeq),
     /// `shards/<2 hex>/<64 hex>.chx`.
     Shard(ShardId),
+    /// `log/<last seq, 20 digits>-<last entry hash, 64 hex>.chx`.
+    LogSegment(LogSeq, LogEntryId),
 }
 
 const EXTENSION: &str = ".chx";
@@ -73,6 +78,7 @@ impl StoreKey {
             ["roots", file] => stem(file).map(root).transpose()?.flatten(),
             ["keys", file] => stem(file).map(key_file).transpose()?.flatten(),
             ["devices", file] => stem(file).map(device_file).transpose()?.flatten(),
+            ["log", file] => stem(file).map(log_segment).transpose()?.flatten(),
             ["shards", fanout, file] => stem(file)
                 .map(|stem| shard(fanout, stem))
                 .transpose()?
@@ -96,6 +102,7 @@ impl StoreKey {
             StoreKey::DeviceCertificate(_) => FileType::DeviceCertificate,
             StoreKey::DeviceSet(_) => FileType::DeviceSet,
             StoreKey::Shard(_) => FileType::Shard,
+            StoreKey::LogSegment(..) => FileType::LogSegment,
         }
     }
 
@@ -131,6 +138,9 @@ impl fmt::Display for StoreKey {
             StoreKey::LogKey => f.write_str("keys/log-key.chx"),
             StoreKey::DeviceCertificate(id) => write!(f, "devices/{id}{EXTENSION}"),
             StoreKey::DeviceSet(seq) => write!(f, "devices/set-{seq}{EXTENSION}"),
+            StoreKey::LogSegment(seq, hash) => {
+                write!(f, "log/{:020}-{hash}{EXTENSION}", seq.get())
+            }
             StoreKey::Shard(id) => {
                 f.write_str("shards/")?;
                 hex::write_lower(&id.as_bytes()[..1], f)?;
@@ -183,6 +193,27 @@ fn device_file(stem: &str) -> Result<Option<StoreKey>, FormatError> {
         return decimal(number).map(|number| number.map(StoreKey::DeviceSet));
     }
     hex_id(stem).map(|id| id.map(StoreKey::DeviceCertificate))
+}
+
+/// `<20 digits>-<64 hex>`: the sequence number of the segment's last entry and its hash.
+fn log_segment(stem: &str) -> Result<Option<StoreKey>, FormatError> {
+    let Some((number, hash)) = stem.split_once('-') else {
+        return Ok(None);
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(None);
+    }
+    if !hex::is_hex_shaped(hash) {
+        return Ok(None);
+    }
+    if number.len() != 20 {
+        return Err(FormatError::NameMismatch);
+    }
+    let value = crate::id::parse_decimal(number.trim_start_matches('0'))
+        .map_err(|_| FormatError::NameMismatch)?;
+    let seq = LogSeq::try_new(value).map_err(|_| FormatError::NameMismatch)?;
+    let hash: LogEntryId = hash.parse().map_err(|_| FormatError::NameMismatch)?;
+    Ok(Some(StoreKey::LogSegment(seq, hash)))
 }
 
 fn shard(fanout: &str, stem: &str) -> Result<Option<StoreKey>, FormatError> {
@@ -246,6 +277,38 @@ mod tests {
         for key in keys {
             let name = key.to_string();
             assert_eq!(StoreKey::parse(&name), Ok(Some(key)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_log_segment_is_named_by_its_last_entry() {
+        // FS-92, FS-85: the name carries the last sequence number (20 digits) and the entry hash.
+        let hash = LogEntryId::try_from_bytes([0xcd; 32]).expect("non-zero");
+        let key = StoreKey::LogSegment(LogSeq::try_new(7).expect("non-zero"), hash);
+        let name = format!("log/00000000000000000007-{}.chx", "cd".repeat(32));
+        assert_eq!(key.to_string(), name);
+        assert_eq!(StoreKey::parse(&name), Ok(Some(key)));
+        assert_eq!(key.file_type(), FileType::LogSegment);
+        assert_eq!(key.max_file_len(), 20 + 16 * 1024 * 1024);
+        for bad in [
+            format!("log/7-{}.chx", "cd".repeat(32)),
+            format!("log/00000000000000000000-{}.chx", "cd".repeat(32)),
+            format!("log/00000000000000000007-{}.chx", "CD".repeat(32)),
+            format!("log/00000000000000000007-{}.chx", "cd".repeat(31)),
+            format!("log/00000000000000000007-{}.chx", "00".repeat(32)),
+        ] {
+            assert_eq!(
+                StoreKey::parse(&bad),
+                Err(FormatError::NameMismatch),
+                "{bad}"
+            );
+        }
+        for ignored in [
+            "log/notes.chx",
+            "log/x/y.chx",
+            "log/00000000000000000007.tmp",
+        ] {
+            assert_eq!(StoreKey::parse(ignored), Ok(None), "{ignored}");
         }
     }
 

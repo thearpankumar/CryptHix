@@ -1,1 +1,35 @@
-//! Genome log: append, sign, verify, publish heads and anti-rollback.
+//! The genome log (format spec 15, E12): an append-only, hash-chained, signed log of what
+//! happens to a vault.
+//!
+//! Entries are signed envelopes (FS-13, nested type `0x21`) whose body is sealed under the log key
+//! (FS-27): the `kind` and the details never show on a backend. They sit in immutable segments
+//! under `log/`, each named by the sequence number and hash of its last entry, so the chain is
+//! followed backwards from the head that a vault root commits to (FS-85) and a segment that a
+//! crashed commit left behind is never reached. Nothing here knows roots, devices or keys beyond
+//! the key types of `crypthix-crypto`: who may sign is asked through [`SignerLookup`], which the
+//! access layer answers from the verified certificates (FS-76).
+
+mod append;
+mod chain;
+mod details;
+mod entry;
+mod error;
+mod kind;
+mod segment;
+mod used;
+
+pub use append::{Appended, Log, Stamp, Tail};
+pub use chain::ChainReport;
+pub use details::{commit_details, describe, put_details, rotate_details};
+pub use entry::{
+    CertifiedSigner, Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_LEN,
+    SignerLookup,
+};
+pub use error::{Cause, LogError};
+pub use kind::{Class, KIND_APPROVAL, KIND_COMMIT, KIND_POLICY_CHANGE, KIND_PUT, KIND_ROTATE};
+pub use kind::{class_of, is_grease, name};
+pub use segment::MAX_SEGMENT_ENTRIES;
+pub use used::{ORDINARY_QUOTA, PROTECTED_QUOTA, Used};
+
+#[cfg(test)]
+mod test_support;

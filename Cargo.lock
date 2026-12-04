@@ -518,6 +518,11 @@ dependencies = [
 [[package]]
 name = "crypthix-log"
 version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+ "crypthix-testkit",
+ "crypthix-types",
+]
 
 [[package]]
 name = "crypthix-metabolism"
