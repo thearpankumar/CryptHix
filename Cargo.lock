@@ -566,6 +566,17 @@ dependencies = [
 [[package]]
 name = "crypthixd"
 version = "0.0.0"
+dependencies = [
+ "crypthix-api",
+ "crypthix-core",
+ "crypthix-crypto",
+ "crypthix-hardening",
+ "crypthix-keys",
+ "crypthix-store",
+ "crypthix-types",
+ "crypthix-vault",
+ "rustix",
+]
 
 [[package]]
 name = "crypto-common"
