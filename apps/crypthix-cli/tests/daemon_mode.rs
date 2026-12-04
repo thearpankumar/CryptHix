@@ -12,6 +12,32 @@ use std::time::{Duration, Instant};
 
 use common::{PASSPHRASE, Run, copy_dir, run, target_dir, template, text};
 
+/// Whether this system gives the secret memory the daemon requires (OQ-18): where it does not,
+/// a test that starts a daemon says so on standard error and passes, and it fails where
+/// `CRYPTHIX_REQUIRE_SECRETMEM=1` says the system has it (style guide, Testing).
+fn can_run(test: &str) -> bool {
+    use crypthix_crypto::secure_mem::{self, Config, Level};
+    static SECRET: OnceLock<Result<(), String>> = OnceLock::new();
+    match SECRET.get_or_init(|| {
+        secure_mem::init(Config::default().with_minimum(Level::Secret))
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }) {
+        Ok(()) => true,
+        Err(error) => {
+            assert!(
+                std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_none_or(|v| v != "1"),
+                "{test}: this system must have secret memory: {error}"
+            );
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("skipped {test}: this system cannot give secret memory: {error}\n"),
+            );
+            false
+        }
+    }
+}
+
 /// Builds `crypthixd` (the daemon is another package, so its binary is not built for these
 /// tests) and returns its path.
 fn daemon_binary() -> &'static Path {
@@ -103,6 +129,9 @@ fn cli(store: &Path, socket: &Path, args: &[&str], stdin: &str) -> Run {
     reason = "one session in order: the order is the test"
 )]
 fn every_command_goes_through_the_daemon_when_it_answers() {
+    if !can_run("every_command_goes_through_the_daemon_when_it_answers") {
+        return;
+    }
     let (root, socket) = daemon_store("cli-daemon");
     let daemon = start(&root, &socket);
     let store = target_dir("cli-unused-store");
@@ -232,6 +261,9 @@ fn without_a_daemon_the_command_opens_the_vault_itself_and_says_so() {
 
 #[test]
 fn a_daemon_that_does_not_keep_a_vault_for_the_user_is_an_error_and_never_a_silent_direct_open() {
+    if !can_run("a_daemon_that_does_not_keep_a_vault_for_the_user_is_an_error") {
+        return;
+    }
     let base = target_dir("cli-nouser");
     let root = base.join("store");
     std::fs::create_dir_all(&root).expect("root");

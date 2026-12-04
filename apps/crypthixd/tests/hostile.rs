@@ -119,6 +119,9 @@ fn hostile_messages() -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn every_hostile_message_is_refused_and_the_daemon_keeps_serving() {
+    if !common::can_run("every_hostile_message_is_refused_and_the_daemon_keeps_serving") {
+        return;
+    }
     let env = make_store("hostile", me());
     let daemon = spawn(&env);
     for round in 0..10 {
@@ -133,6 +136,9 @@ fn every_hostile_message_is_refused_and_the_daemon_keeps_serving() {
 
 #[test]
 fn descriptors_that_do_not_belong_to_the_request_are_refused_and_closed() {
+    if !common::can_run("descriptors_that_do_not_belong_to_the_request_are_refused_and_closed") {
+        return;
+    }
     let env = make_store("fds", me());
     let daemon = spawn(&env);
     let null = std::fs::File::open("/dev/null").expect("open");
@@ -158,6 +164,9 @@ fn descriptors_that_do_not_belong_to_the_request_are_refused_and_closed() {
 
 #[test]
 fn a_descriptor_that_is_not_a_file_cannot_be_put_or_used_as_a_credential() {
+    if !common::can_run("a_descriptor_that_is_not_a_file_cannot_be_put_or_used_as_a_credential") {
+        return;
+    }
     let env = make_store("fdtypes", me());
     let daemon = spawn(&env);
     let mut client = connect(&daemon);
@@ -183,6 +192,9 @@ fn a_descriptor_that_is_not_a_file_cannot_be_put_or_used_as_a_credential() {
 
 #[test]
 fn silent_connections_do_not_stop_others_from_being_served() {
+    if !common::can_run("silent_connections_do_not_stop_others_from_being_served") {
+        return;
+    }
     let env = make_store("idle", me());
     let daemon = spawn(&env);
     let _silent: Vec<UnixStream> = (0..10).map(|_| raw(&daemon)).collect();
@@ -190,32 +202,84 @@ fn silent_connections_do_not_stop_others_from_being_served() {
     assert!(client.call(&Request::Status, &[]).expect("answers").ok);
 }
 
+/// R-8: one user holds at most `MAX_PER_USER` connections, so it cannot take the pool and leave
+/// the others `busy`. At exactly the share every connection is served; the next one is refused
+/// with `busy`, and a slot given back is used again. (The pool of `MAX_CONNECTIONS` for all users
+/// together is pinned by the unit tests of `front`, since one user cannot reach it.)
 #[test]
-fn more_connections_than_the_limit_are_refused_and_the_rest_still_served() {
+fn a_user_holds_exactly_its_share_of_connections_and_the_next_is_refused() {
+    if !common::can_run("a_user_holds_exactly_its_share_of_connections_and_the_next_is_refused") {
+        return;
+    }
     let env = make_store("busy", me());
+    let daemon = spawn(&env);
+    let mut held = Vec::new();
+    for n in 0..crypthixd::front::MAX_PER_USER {
+        let mut client = connect(&daemon);
+        let answer = client.call(&Request::Status, &[]).expect("answers");
+        assert!(answer.ok, "connection {n} of the share: {answer:?}");
+        held.push(client);
+    }
+    let mut over = connect(&daemon);
+    let refused = over
+        .call(&Request::Status, &[])
+        .expect("a refusal is an answer");
+    assert!(!refused.ok && refused.code == "busy", "{refused:?}");
+    // Giving one back frees a slot: wait for the daemon to see the close, by asking again.
+    held.pop();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let answer = connect(&daemon)
+            .call(&Request::Status, &[])
+            .expect("answers");
+        if answer.ok {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slot was not given back"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Silent connections that never send a request hold a slot until they close, and when they all
+/// close the daemon serves again; the daemon's own count shows it (no fixed wait).
+#[test]
+fn many_silent_connections_are_dropped_and_the_daemon_counts_them_down() {
+    if !common::can_run("many_silent_connections_are_dropped_and_the_daemon_counts_them_down") {
+        return;
+    }
+    let env = make_store("silent", me());
     let daemon = spawn(&env);
     let held: Vec<UnixStream> = (0..crypthixd::front::MAX_CONNECTIONS + 16)
         .map(|_| raw(&daemon))
         .collect();
-    let mut refused = 0;
-    for stream in &held {
-        let mut peek = [0_u8; 4];
-        stream
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("timeout");
-        if (&*stream).read(&mut peek).is_ok_and(|n| n > 0) {
-            refused += 1;
-        }
-    }
-    assert!(refused >= 15, "refused {refused}");
     drop(held);
-    std::thread::sleep(Duration::from_millis(200));
-    let mut client = connect(&daemon);
-    assert!(client.call(&Request::Status, &[]).expect("answers").ok);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let answer = connect(&daemon)
+            .call(&Request::Status, &[])
+            .expect("answers");
+        if answer.ok {
+            // Only this connection is left.
+            if answer.fields.get("connections") == Some(&crypthix_api::json::Value::Int(1)) {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "connections were not counted down"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
 fn a_pipe_is_not_a_source_and_a_file_is_not_a_credential_pipe() {
+    if !common::can_run("a_pipe_is_not_a_source_and_a_file_is_not_a_credential_pipe") {
+        return;
+    }
     let env = make_store("fdkinds", me());
     let daemon = spawn(&env);
     let mut client = connect(&daemon);

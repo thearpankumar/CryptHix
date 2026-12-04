@@ -27,6 +27,9 @@ fn alive(pid: u32) -> bool {
 
 #[test]
 fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
+    if !common::can_run("a_killed_key_holder_stops_the_daemon_and_removes_its_socket") {
+        return;
+    }
     let env = make_store("holderkill", me());
     let mut daemon = spawn(&env);
     let mut client = connect(&daemon);
@@ -59,6 +62,9 @@ fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
 
 #[test]
 fn a_killed_daemon_takes_its_key_holder_with_it() {
+    if !common::can_run("a_killed_daemon_takes_its_key_holder_with_it") {
+        return;
+    }
     let env = make_store("daemonkill", me());
     let mut daemon = spawn(&env);
     let mut client = connect(&daemon);
@@ -104,39 +110,33 @@ fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
     );
 }
 
+/// M-29: the key holder never forks, so no key reaches a child without `exec`. Seen from
+/// outside, not from its source text: after an unlock, a put and a get the key holder has no
+/// child process and exactly one process was started by the front (the holder itself).
 #[test]
-fn the_key_holder_never_forks_and_only_the_front_starts_a_process() {
-    let holder = include_str!("../src/holder.rs");
-    let product: String = holder
-        .split("#[cfg(test)]")
-        .next()
-        .expect("source")
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    for forbidden in [
-        "fork",
-        "Command::new",
-        "process::Command",
-        "spawn_process",
-        "posix_spawn",
-    ] {
-        assert!(
-            !product.contains(forbidden),
-            "holder.rs mentions {forbidden}"
-        );
+fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_one() {
+    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_one")
+    {
+        return;
     }
-    let front = include_str!("../src/front.rs");
+    let env = make_store("nochild", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let work = env.root.parent().expect("base").join("work");
+    fs::create_dir_all(&work).expect("work");
+    assert!(put(&mut client, &work, "a", b"alpha").ok);
+    assert!(get(&mut client, &work, "a").0.ok);
+    let holders = children(daemon.child.id());
     assert_eq!(
-        front.matches("Command::new").count(),
+        holders.len(),
         1,
-        "one process is started, the key holder"
+        "the front started one process: {holders:?}"
     );
-    // The one start comes before the socket exists and before any request: `run` starts the
-    // holder, then binds.
-    let run = front.split("pub fn run").nth(1).expect("run");
-    assert!(run.find("start_holder").expect("starts") < run.find("bind(").expect("binds"));
+    assert!(
+        children(holders[0]).is_empty(),
+        "the key holder has a child process"
+    );
 }
 
 #[test]
@@ -159,14 +159,21 @@ fn startup_sets_hardening_before_secret_memory_and_secret_memory_before_the_firs
 }
 
 #[test]
-fn callers_that_put_while_a_commit_runs_share_the_next_commit() {
+fn callers_that_put_at_once_all_succeed_and_every_file_reads_back() {
+    if !common::can_run("callers_that_put_at_once_all_succeed_and_every_file_reads_back") {
+        return;
+    }
     let env = make_store("group", me());
     let daemon = spawn(&env);
     let mut first = connect(&daemon);
     assert!(unlock(&mut first, PASSPHRASE).ok);
     let work = env.root.parent().expect("base").join("work");
     fs::create_dir_all(&work).expect("work");
-    // A large file keeps the first commit busy while the small puts arrive.
+    // A large file and many small ones at once. Which puts share a commit depends on when each
+    // arrives, so nothing here depends on timing: that puts which wait together share one commit
+    // is pinned without a clock by the unit tests of `collect_group`, and measured by the
+    // `group_commit` benchmark. What must hold whatever the grouping is checked: every put is
+    // answered `ok` with a group size within the limit, and every file reads back.
     let big: Vec<u8> = (0..6_000_000_u32)
         .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).expect("byte"))
         .collect();
@@ -178,7 +185,6 @@ fn callers_that_put_while_a_commit_runs_share_the_next_commit() {
             let answer = put(&mut client, work, "big.bin", &big);
             assert!(answer.ok, "{}", answer.message);
         });
-        std::thread::sleep(Duration::from_millis(30));
         let small: Vec<_> = (0..16)
             .map(|n| {
                 let socket = socket.clone();
@@ -205,9 +211,10 @@ fn callers_that_put_while_a_commit_runs_share_the_next_commit() {
             .map(|h| h.join().expect("small"))
             .collect()
     });
+    let max = u64::try_from(crypthixd::holder::MAX_GROUP).expect("fits");
     assert!(
-        groups.iter().any(|g| *g > 1),
-        "no commit took more than one put: {groups:?}"
+        groups.iter().all(|g| (1..=max).contains(g)),
+        "a group size is out of range: {groups:?}"
     );
     for n in 0..16 {
         let (answer, bytes) = get(&mut first, &work, &format!("small/{n}.txt"));
@@ -223,6 +230,9 @@ fn callers_that_put_while_a_commit_runs_share_the_next_commit() {
 
 #[test]
 fn two_puts_of_one_path_at_once_both_succeed_in_separate_commits() {
+    if !common::can_run("two_puts_of_one_path_at_once_both_succeed_in_separate_commits") {
+        return;
+    }
     let env = make_store("dup", me());
     let daemon = spawn(&env);
     let mut first = connect(&daemon);

@@ -12,14 +12,15 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
-use crypthix_api::request::{Field, Request};
+use crypthix_api::request::{ErrorCode, Field, Request};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_crypto::key::Passphrase;
@@ -40,8 +41,13 @@ pub const MAX_GROUP: usize = 64;
 /// How long an open waits for the vault's writer lock.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// The longest credential, in bytes.
-const MAX_SECRET: usize = 1024;
+/// What the front sends on the control channel with a session's socket.
+pub const SESSION_MARKER: &[u8] = b"s";
+
+/// The longest credential, in bytes, without the line ends a script adds after it.
+pub const MAX_SECRET: usize = 1024;
+/// The most bytes read from a credential pipe, line ends included.
+const MAX_READ: usize = 4096;
 
 enum Cmd {
     Put {
@@ -62,9 +68,13 @@ enum Cmd {
 type SharedSummary = Arc<Mutex<Option<Summary>>>;
 
 struct Handle {
+    // Tells one unlock from the next, so a stopped owner removes only its own entry.
+    id: u64,
     tx: Sender<Cmd>,
     summary: Arc<Mutex<Option<Summary>>>,
 }
+
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 enum Slot {
     Unlocking,
@@ -74,23 +84,73 @@ enum Slot {
 struct Shared {
     root: StoreRoot,
     vaults: Mutex<HashMap<u32, Slot>>,
+    guesses: Mutex<Backoff>,
 }
 
-fn fail(code: &str, message: impl Into<String>) -> HolderReply {
-    HolderReply {
-        ok: false,
-        code: code.to_owned(),
-        message: message.into(),
-        fields: Vec::new(),
+/// Failed unlocks that cost nothing before the waiting starts.
+const FREE_FAILURES: u32 = 3;
+/// The longest wait after failed unlocks.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// What a user's failed unlocks cost (T-19, R-33): any process of the vault owner's user may ask
+/// to unlock, and each wrong passphrase costs one Argon2id derivation, so after
+/// [`FREE_FAILURES`] failures in a row the next try waits twice as long as the one before, up to
+/// [`MAX_BACKOFF`]. A success clears it. The count is a number, never a passphrase.
+#[derive(Default)]
+struct Backoff {
+    users: HashMap<u32, (u32, Instant)>,
+}
+
+impl Backoff {
+    /// `Ok` when `uid` may try now, else how long it must wait.
+    fn allow(&self, uid: u32, now: Instant) -> Result<(), Duration> {
+        match self.users.get(&uid) {
+            Some(&(_, until)) if until > now => Err(until - now),
+            _ => Ok(()),
+        }
     }
+
+    /// Records a failed unlock and returns the user's count of failures in a row.
+    fn failed(&mut self, uid: u32, now: Instant) -> u32 {
+        let entry = self.users.entry(uid).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let over = entry.0.saturating_sub(FREE_FAILURES);
+        let wait = if over == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(1_u64 << (over - 1).min(6)).min(MAX_BACKOFF)
+        };
+        entry.1 = now + wait;
+        entry.0
+    }
+
+    fn succeeded(&mut self, uid: u32) {
+        self.users.remove(&uid);
+    }
+}
+
+fn fail(code: ErrorCode, message: impl AsRef<str>) -> HolderReply {
+    HolderReply::failure(code, message.as_ref())
 }
 
 fn success(fields: Vec<(String, Field)>) -> HolderReply {
     HolderReply {
         ok: true,
-        code: String::new(),
+        code: None,
         message: String::new(),
         fields,
+    }
+}
+
+/// Sends a reply. One that is over a limit is replaced by a short failure: the caller always
+/// gets an answer that decodes, and nothing is written with a length that does not match.
+fn send_reply(stream: &UnixStream, reply: &HolderReply) -> std::io::Result<()> {
+    let body = reply
+        .encode()
+        .or_else(|_| fail(ErrorCode::Internal, "the reply was over a limit").encode());
+    match body {
+        Ok(body) => send_frame(stream, &body, &[]),
+        Err(_) => Err(std::io::ErrorKind::InvalidData.into()),
     }
 }
 
@@ -100,11 +160,17 @@ fn field(name: &str, value: Field) -> (String, Field) {
 
 fn from_vault_error(error: &VaultError) -> HolderReply {
     let code = match error {
-        VaultError::Usage(_) => "usage",
-        VaultError::Failed(_) => "failed",
-        VaultError::Damage(_) => "damage",
+        VaultError::Usage(_) => ErrorCode::Usage,
+        VaultError::Damage(_) => ErrorCode::Damage,
+        // `Failed` and `Behind`, and any kind a later version adds, are a failure of the work.
+        _ => ErrorCode::Failed,
     };
     fail(code, error.to_string())
+}
+
+fn eprintln_note(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 fn now() -> u64 {
@@ -158,30 +224,10 @@ fn owner_thread(
         };
         match cmd {
             Cmd::Put { path, job, reply } => {
-                let mut group = vec![(path.clone(), job, reply)];
-                let mut paths: HashSet<String> = HashSet::from([path]);
-                while group.len() < MAX_GROUP {
-                    let Some(next) = pending.pop_front().or_else(|| rx.try_recv().ok()) else {
-                        break;
-                    };
-                    match next {
-                        // A second put of one path waits for the next commit: a commit makes a
-                        // path once (FS-96).
-                        Cmd::Put { path, job, reply } if !paths.contains(&path) => {
-                            paths.insert(path.clone());
-                            group.push((path, job, reply));
-                        }
-                        other => {
-                            pending.push_front(other);
-                            break;
-                        }
-                    }
-                }
+                let group = collect_group((path, job, reply), &mut pending, rx);
                 let size = group.len() as u64;
-                let (jobs, replies): (Vec<PutJob>, Vec<Sender<HolderReply>>) = group
-                    .into_iter()
-                    .map(|(_, job, reply)| (job, reply))
-                    .unzip();
+                let (jobs, replies): (Vec<PutJob>, Vec<Sender<HolderReply>>) =
+                    group.into_iter().unzip();
                 let result = vault.commit_group(jobs, now());
                 set_summary(summary, Some(vault.summary()));
                 for reply in replies {
@@ -192,6 +238,9 @@ fn owner_thread(
                         ]),
                         Err(error) => from_vault_error(error),
                     });
+                }
+                if vault.is_behind() {
+                    return give_up(summary, vault);
                 }
             }
             Cmd::Get {
@@ -221,6 +270,9 @@ fn owner_thread(
                     ]),
                     Err(error) => from_vault_error(&error),
                 });
+                if vault.is_behind() {
+                    return give_up(summary, vault);
+                }
             }
             Cmd::Lock(reply) => {
                 set_summary(summary, None);
@@ -230,6 +282,42 @@ fn owner_thread(
             }
         }
     }
+}
+
+/// A write landed that the vault could not follow: it is dropped, with its lock, and the user
+/// unlocks again, which catches the device state up (FS-81, FS-87). The senders of anything still
+/// queued see the owner gone and answer `locked`.
+fn give_up(summary: &Arc<Mutex<Option<Summary>>>, vault: HeldVault) {
+    set_summary(summary, None);
+    drop(vault);
+}
+
+/// The puts that go in one commit (FS-59), starting from `first`: those already queued, at most
+/// [`MAX_GROUP`], one for each path (a commit makes a path once, FS-96). A second put of a path
+/// and every other command waits, in order, for the next turn.
+fn collect_group(
+    first: (String, PutJob, Sender<HolderReply>),
+    pending: &mut VecDeque<Cmd>,
+    rx: &Receiver<Cmd>,
+) -> Vec<(PutJob, Sender<HolderReply>)> {
+    let mut paths: HashSet<String> = HashSet::from([first.0]);
+    let mut group = vec![(first.1, first.2)];
+    while group.len() < MAX_GROUP {
+        let Some(next) = pending.pop_front().or_else(|| rx.try_recv().ok()) else {
+            break;
+        };
+        match next {
+            Cmd::Put { path, job, reply } if !paths.contains(&path) => {
+                paths.insert(path);
+                group.push((job, reply));
+            }
+            other => {
+                pending.push_front(other);
+                break;
+            }
+        }
+    }
+    group
 }
 
 fn set_summary(slot: &Arc<Mutex<Option<Summary>>>, value: Option<Summary>) {
@@ -267,14 +355,14 @@ fn read_credential(fd: OwnedFd, recovery: bool) -> Result<Secret, String> {
     rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK)
         .map_err(|e| format!("credential pipe: {e}"))?;
     let mut file = File::from(fd);
-    let mut buffer = [0_u8; MAX_SECRET + 1];
+    let mut buffer = [0_u8; MAX_READ + 1];
     let mut length = 0;
     let outcome = loop {
         match file.read(&mut buffer[length..]) {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 length += n;
-                if length > MAX_SECRET {
+                if length > MAX_READ {
                     break Err("the credential is longer than the limit".to_owned());
                 }
             }
@@ -289,6 +377,9 @@ fn read_credential(fd: OwnedFd, recovery: bool) -> Result<Secret, String> {
         let mut end = length;
         while end > 0 && matches!(buffer[end - 1], b'\n' | b'\r') {
             end -= 1;
+        }
+        if end > MAX_SECRET {
+            return Err("the credential is longer than the limit".to_owned());
         }
         let mut text = String::with_capacity(MAX_SECRET);
         text.push_str(
@@ -318,38 +409,87 @@ fn is_regular(fd: &OwnedFd) -> bool {
     })
 }
 
+/// Whether reads and writes on a file system of this magic number can be stalled by a program
+/// that is not this daemon: a FUSE server the caller runs, a network share. A source or sink
+/// there could hold the vault's one owner thread, and with it every later request of the user,
+/// `lock` included, for as long as the caller likes (R-8, R-33).
+const fn can_stall(magic: u64) -> bool {
+    matches!(
+        magic,
+        0x6573_5546 // FUSE
+        | 0x6969 // NFS
+        | 0x517B // SMB
+        | 0xFE53_4D42 // SMB2
+        | 0xFF53_4D42 // CIFS
+        | 0x0102_1997 // 9P
+        | 0x00C3_6400 // Ceph
+        | 0x5346_414F // AFS
+    )
+}
+
+fn is_local(fd: &OwnedFd) -> bool {
+    rustix::fs::fstatfs(fd).is_ok_and(|s| !can_stall(u64::try_from(s.f_type).unwrap_or(0)))
+}
+
 fn is_pipe(fd: &OwnedFd) -> bool {
     rustix::fs::fstat(fd)
         .is_ok_and(|s| rustix::fs::FileType::from_raw_mode(s.st_mode) == rustix::fs::FileType::Fifo)
 }
 
-fn open_handle(shared: &Shared, uid: u32) -> Option<(Sender<Cmd>, SharedSummary)> {
+fn open_handle(shared: &Shared, uid: u32) -> Option<(u64, Sender<Cmd>, SharedSummary)> {
     let map = shared
         .vaults
         .lock()
         .expect("the map lock is never poisoned");
     match map.get(&uid) {
-        Some(Slot::Open(h)) => Some((h.tx.clone(), Arc::clone(&h.summary))),
+        Some(Slot::Open(h)) => Some((h.id, h.tx.clone(), Arc::clone(&h.summary))),
         _ => None,
     }
 }
 
 fn ask(shared: &Shared, uid: u32, make: impl FnOnce(Sender<HolderReply>) -> Cmd) -> HolderReply {
-    let Some((tx, _)) = open_handle(shared, uid) else {
-        return fail("locked", "the vault is locked: unlock it first");
+    let Some((id, tx, _)) = open_handle(shared, uid) else {
+        return fail(ErrorCode::Locked, "the vault is locked: unlock it first");
     };
     let (reply_tx, reply_rx) = mpsc::channel();
-    if tx.send(make(reply_tx)).is_err() {
-        return fail("failed", "the vault's owner is gone");
-    }
-    reply_rx
-        .recv()
-        .unwrap_or_else(|_| fail("failed", "the vault's owner is gone"))
+    let answer = if tx.send(make(reply_tx)).is_ok() {
+        reply_rx.recv().ok()
+    } else {
+        None
+    };
+    answer.unwrap_or_else(|| {
+        // The owner stopped (a write it could not follow, FS-81): the vault is locked now.
+        let mut map = shared
+            .vaults
+            .lock()
+            .expect("the map lock is never poisoned");
+        if matches!(map.get(&uid), Some(Slot::Open(h)) if h.id == id) {
+            map.remove(&uid);
+        }
+        fail(
+            ErrorCode::Locked,
+            "the vault was locked after a write it could not follow: unlock it again",
+        )
+    })
 }
 
 fn unlock(shared: &Arc<Shared>, uid: u32, recovery: bool, fd: OwnedFd) -> HolderReply {
     if !is_pipe(&fd) {
-        return fail("usage", "the credential descriptor is not a pipe");
+        return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+    }
+    let wait = shared
+        .guesses
+        .lock()
+        .expect("the guess lock is never poisoned")
+        .allow(uid, Instant::now());
+    if let Err(wait) = wait {
+        return fail(
+            ErrorCode::Busy,
+            format!(
+                "too many failed unlocks in a row: try again in {} seconds",
+                wait.as_secs() + 1
+            ),
+        );
     }
     {
         let mut map = shared
@@ -357,11 +497,29 @@ fn unlock(shared: &Arc<Shared>, uid: u32, recovery: bool, fd: OwnedFd) -> Holder
             .lock()
             .expect("the map lock is never poisoned");
         if map.contains_key(&uid) {
-            return fail("usage", "the vault is already unlocked");
+            return fail(ErrorCode::Usage, "the vault is already unlocked");
         }
         map.insert(uid, Slot::Unlocking);
     }
     let result = unlock_inner(shared, uid, recovery, fd);
+    {
+        // Only a failure to open the vault counts: a bad descriptor or an unusable folder is not
+        // a guess. The log line holds the user and a count, never a credential.
+        let mut guesses = shared
+            .guesses
+            .lock()
+            .expect("the guess lock is never poisoned");
+        match &result {
+            Ok(_) => guesses.succeeded(uid),
+            Err(reply) if matches!(reply.code, Some(ErrorCode::Failed | ErrorCode::Damage)) => {
+                let count = guesses.failed(uid, Instant::now());
+                eprintln_note(&format!(
+                    "crypthixd: unlock failed for user {uid} ({count} in a row)"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
     let mut map = shared
         .vaults
         .lock()
@@ -384,14 +542,19 @@ fn unlock_inner(
     recovery: bool,
     fd: OwnedFd,
 ) -> Result<(Handle, Summary), HolderReply> {
-    let layout = |e: LayoutError| fail("refused", format!("the store folder is not usable: {e:?}"));
+    let layout = |e: LayoutError| {
+        fail(
+            ErrorCode::Refused,
+            format!("the store folder is not usable: {e:?}"),
+        )
+    };
     let user_dir = shared.root.user_dir(uid).map_err(layout)?;
     let (name, path) = shared.root.the_vault(&user_dir).map_err(layout)?;
-    let bytes =
-        parse_hex16(&name).ok_or_else(|| fail("failed", "the vault folder name is not an ID"))?;
-    let vault_id =
-        VaultId::try_from_bytes(bytes).map_err(|_| fail("failed", "the vault ID is not valid"))?;
-    let secret = read_credential(fd, recovery).map_err(|m| fail("usage", m))?;
+    let bytes = parse_hex16(&name)
+        .ok_or_else(|| fail(ErrorCode::Failed, "the vault folder name is not an ID"))?;
+    let vault_id = VaultId::try_from_bytes(bytes)
+        .map_err(|_| fail(ErrorCode::Failed, "the vault ID is not valid"))?;
+    let secret = read_credential(fd, recovery).map_err(|m| fail(ErrorCode::Usage, m))?;
     let (tx, rx) = mpsc::channel();
     let summary = Arc::new(Mutex::new(None));
     let (opened_tx, opened_rx) = mpsc::channel();
@@ -401,14 +564,24 @@ fn unlock_inner(
         .spawn(move || owner_thread(&path, vault_id, secret, &rx, &shared_summary, &opened_tx))
         .map_err(|e| {
             fail(
-                "failed",
+                ErrorCode::Failed,
                 format!("cannot start the vault's owner: {}", e.kind()),
             )
         })?;
     match opened_rx.recv() {
-        Ok(Ok(first)) => Ok((Handle { tx, summary }, first)),
+        Ok(Ok(first)) => Ok((
+            Handle {
+                id: NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
+                tx,
+                summary,
+            },
+            first,
+        )),
         Ok(Err(error)) => Err(from_vault_error(&error)),
-        Err(_) => Err(fail("failed", "the vault's owner stopped while opening")),
+        Err(_) => Err(fail(
+            ErrorCode::Failed,
+            "the vault's owner stopped while opening",
+        )),
     }
 }
 
@@ -432,7 +605,7 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
         ),
     ];
     match open_handle(shared, uid) {
-        Some((_, summary)) => {
+        Some((_, _, summary)) => {
             let held = summary
                 .lock()
                 .expect("the summary lock is never poisoned")
@@ -450,13 +623,13 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
 fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -> HolderReply {
     let uid = request.uid;
     if fds.len() != request.request.descriptors() {
-        return fail("usage", "wrong number of descriptors");
+        return fail(ErrorCode::Usage, "wrong number of descriptors");
     }
     match request.request {
         Request::Status => status(shared, uid),
         Request::Unlock { recovery } => match fds.pop() {
             Some(fd) => unlock(shared, uid, recovery, fd),
-            None => fail("usage", "wrong number of descriptors"),
+            None => fail(ErrorCode::Usage, "wrong number of descriptors"),
         },
         Request::Lock => {
             let reply = ask(shared, uid, Cmd::Lock);
@@ -471,13 +644,19 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         }
         Request::Put { path, secret } => {
             let Some(fd) = fds.pop() else {
-                return fail("usage", "wrong number of descriptors");
+                return fail(ErrorCode::Usage, "wrong number of descriptors");
             };
             if !is_regular(&fd) {
-                return fail("usage", "the source is not a regular file");
+                return fail(ErrorCode::Usage, "the source is not a regular file");
+            }
+            if !is_local(&fd) {
+                return fail(
+                    ErrorCode::Usage,
+                    "the source is on a file system that another program serves",
+                );
             }
             let Ok(index_path) = IndexPath::try_new(path.as_bytes()) else {
-                return fail("usage", "the vault path is refused");
+                return fail(ErrorCode::Usage, "the vault path is refused");
             };
             let class = if secret {
                 ObjectClass::Secret
@@ -493,17 +672,23 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         }
         Request::Get { path } => {
             let Some(fd) = fds.pop() else {
-                return fail("usage", "wrong number of descriptors");
+                return fail(ErrorCode::Usage, "wrong number of descriptors");
             };
             if !is_regular(&fd) {
-                return fail("usage", "the target is not a regular file");
+                return fail(ErrorCode::Usage, "the target is not a regular file");
+            }
+            if !is_local(&fd) {
+                return fail(
+                    ErrorCode::Usage,
+                    "the target is on a file system that another program serves",
+                );
             }
             let sink = File::from(fd);
             ask(shared, uid, |reply| Cmd::Get { path, sink, reply })
         }
         Request::Verify => ask(shared, uid, Cmd::Verify),
         Request::Rotate => ask(shared, uid, Cmd::Rotate),
-        _ => fail("usage", "unknown request"),
+        _ => fail(ErrorCode::Usage, "unknown request"),
     }
 }
 
@@ -514,15 +699,14 @@ fn session(shared: &Arc<Shared>, stream: &UnixStream) {
             Err(FrameError::Closed | FrameError::TooLong | FrameError::Io(_)) => return,
         };
         let Ok(request) = HolderRequest::decode(&body) else {
-            let _ = send_frame(
+            let _ = send_reply(
                 stream,
-                &fail("internal", "a message the holder refused").encode(),
-                &[],
+                &fail(ErrorCode::Internal, "a message the holder refused"),
             );
             return;
         };
         let reply = handle(shared, request, fds);
-        if send_frame(stream, &reply.encode(), &[]).is_err() {
+        if send_reply(stream, &reply).is_err() {
             return;
         }
     }
@@ -546,19 +730,23 @@ pub fn run(store_root: PathBuf) -> Result<(), String> {
         .and_then(|()| startup::begin().map(|_| ()).map_err(|e| e.0));
     let ready = match &started {
         Ok(()) => success(Vec::new()),
-        Err(reason) => fail("startup", reason.clone()),
+        Err(reason) => fail(ErrorCode::Startup, reason),
     };
-    send_frame(&control, &ready.encode(), &[])
-        .map_err(|e| format!("control channel: {}", e.kind()))?;
+    send_reply(&control, &ready).map_err(|e| format!("control channel: {}", e.kind()))?;
     started?;
     let daemon_uid = rustix::process::geteuid().as_raw();
     let shared = Arc::new(Shared {
         root: StoreRoot::new(store_root, daemon_uid),
         vaults: Mutex::new(HashMap::new()),
+        guesses: Mutex::new(Backoff::default()),
     });
     loop {
         match recv_frame(&control, 64, 1) {
-            Ok((_, mut fds)) => {
+            Ok((body, mut fds)) => {
+                // The front's one message: `s` and the holder's end of a new session.
+                if body != SESSION_MARKER {
+                    return Err("the front sent a control message that is not a session".to_owned());
+                }
                 let Some(fd) = fds.pop() else { continue };
                 let shared = Arc::clone(&shared);
                 let stream = UnixStream::from(fd);
@@ -570,5 +758,217 @@ pub fn run(store_root: PathBuf) -> Result<(), String> {
             // The front is gone: leave, and the keys with the process.
             Err(_) => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use crypthix_api::internal::MAX_FIELDS;
+
+    use super::*;
+
+    /// A pipe that holds `bytes`, with its write end closed.
+    fn filled(bytes: &[u8]) -> OwnedFd {
+        let (r, w) = rustix::pipe::pipe().expect("pipe");
+        let mut writer = File::from(w);
+        writer.write_all(bytes).expect("fits the pipe");
+        r
+    }
+
+    fn recovery(bytes: &[u8]) -> Result<String, String> {
+        read_credential(filled(bytes), true).map(|secret| match &secret {
+            Secret::Recovery(text) => text.clone(),
+            Secret::Passphrase(_) => String::from("passphrase"),
+        })
+    }
+
+    #[test]
+    fn a_credential_of_exactly_the_limit_is_read_and_one_byte_more_is_not() {
+        assert_eq!(
+            recovery(&[b'a'; MAX_SECRET]).map(|t| t.len()),
+            Ok(MAX_SECRET)
+        );
+        let error = recovery(&[b'a'; MAX_SECRET + 1]).expect_err("over the limit");
+        assert!(error.contains("longer than the limit"), "{error}");
+        let mut over_with_newline = vec![b'a'; MAX_SECRET + 1];
+        over_with_newline.push(b'\n');
+        assert!(recovery(&over_with_newline).is_err());
+        // The pipe read is bounded too: line ends do not make it unbounded.
+        assert!(recovery(&vec![b'\n'; MAX_READ + 1]).is_err());
+        // The newline a script adds is not counted against the limit.
+        let mut with_newline = vec![b'a'; MAX_SECRET];
+        with_newline.push(b'\n');
+        assert_eq!(recovery(&with_newline).map(|t| t.len()), Ok(MAX_SECRET));
+    }
+
+    #[test]
+    fn trailing_line_ends_are_cut_and_nothing_else() {
+        assert_eq!(recovery(b"words here\r\n\n"), Ok("words here".to_owned()));
+        assert_eq!(recovery(b" a b \n"), Ok(" a b ".to_owned()));
+        assert_eq!(recovery(b"a\nb\n"), Ok("a\nb".to_owned()));
+    }
+
+    #[test]
+    fn an_empty_or_unreadable_credential_is_refused() {
+        assert!(recovery(b"").expect_err("empty").contains("empty"));
+        assert!(
+            recovery(b"\n\r\n")
+                .expect_err("only line ends")
+                .contains("empty")
+        );
+        assert!(
+            recovery(&[0xff, 0xfe])
+                .expect_err("bytes")
+                .contains("not text")
+        );
+    }
+
+    #[test]
+    fn a_pipe_that_its_writer_still_holds_is_an_error_and_not_a_wait() {
+        let (r, w) = rustix::pipe::pipe().expect("pipe");
+        let mut writer = File::from(w);
+        writer.write_all(b"abc").expect("writes");
+        let error = read_credential(r, true)
+            .map(|_| ())
+            .expect_err("still open");
+        assert!(error.contains("not closed by its writer"), "{error}");
+    }
+
+    fn put(path: &str) -> (Cmd, Receiver<HolderReply>) {
+        let (reply, answers) = mpsc::channel();
+        let source = File::open("/dev/null").expect("open");
+        let job = PutJob {
+            path: IndexPath::try_new(path.as_bytes()).expect("path"),
+            class: ObjectClass::Ordinary,
+            source,
+        };
+        (
+            Cmd::Put {
+                path: path.to_owned(),
+                job,
+                reply,
+            },
+            answers,
+        )
+    }
+
+    fn first(cmd: Cmd) -> (String, PutJob, Sender<HolderReply>) {
+        match cmd {
+            Cmd::Put { path, job, reply } => (path, job, reply),
+            _ => unreachable!("a put"),
+        }
+    }
+
+    /// FS-59: the puts that wait together share a commit, at most `MAX_GROUP`, at exactly that
+    /// value and one above.
+    #[test]
+    fn a_group_takes_up_to_max_group_puts_and_the_next_waits() {
+        for (queued, group, left) in [
+            (MAX_GROUP - 1, MAX_GROUP - 1, 0),
+            (MAX_GROUP, MAX_GROUP, 0),
+            (MAX_GROUP + 1, MAX_GROUP, 1),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut keep = Vec::new();
+            let (head, answers) = put("p0");
+            keep.push(answers);
+            for n in 1..queued {
+                let (cmd, answers) = put(&format!("p{n}"));
+                keep.push(answers);
+                tx.send(cmd).expect("queued");
+            }
+            let mut pending = VecDeque::new();
+            let taken = collect_group(first(head), &mut pending, &rx);
+            assert_eq!(taken.len(), group, "{queued} queued");
+            let waiting = pending.len() + rx.try_iter().count();
+            assert_eq!(waiting, left, "{queued} queued");
+        }
+    }
+
+    #[test]
+    fn a_second_put_of_one_path_and_any_other_command_wait_their_turn_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let (head, _a) = put("same");
+        let (again, _b) = put("same");
+        let (other, _c) = put("other");
+        tx.send(again).expect("queued");
+        tx.send(other).expect("queued");
+        let mut pending = VecDeque::new();
+        let taken = collect_group(first(head), &mut pending, &rx);
+        assert_eq!(
+            taken.len(),
+            1,
+            "the second put of a path starts the next commit"
+        );
+        // The put of another path behind it is not taken out of order either.
+        assert_eq!(pending.len(), 1);
+        assert_eq!(rx.try_iter().count(), 1);
+        let (lock, _) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(Cmd::Lock(lock)).expect("queued");
+        let (head, _d) = put("x");
+        let mut pending = VecDeque::new();
+        assert_eq!(collect_group(first(head), &mut pending, &rx2).len(), 1);
+        assert!(matches!(pending.pop_front(), Some(Cmd::Lock(_))));
+    }
+
+    #[test]
+    fn failed_unlocks_cost_nothing_at_first_then_double_up_to_a_cap_and_a_success_clears_them() {
+        let mut backoff = Backoff::default();
+        let t0 = Instant::now();
+        for n in 1..=FREE_FAILURES {
+            assert_eq!(backoff.failed(7, t0), n);
+            assert_eq!(backoff.allow(7, t0), Ok(()), "failure {n} is free");
+        }
+        backoff.failed(7, t0);
+        assert_eq!(backoff.allow(7, t0), Err(Duration::from_secs(1)));
+        assert_eq!(backoff.allow(7, t0 + Duration::from_secs(1)), Ok(()));
+        backoff.failed(7, t0);
+        assert_eq!(backoff.allow(7, t0), Err(Duration::from_secs(2)));
+        for _ in 0..40 {
+            backoff.failed(7, t0);
+        }
+        assert_eq!(backoff.allow(7, t0), Err(MAX_BACKOFF), "capped");
+        assert_eq!(backoff.allow(8, t0), Ok(()), "another user is not slowed");
+        backoff.succeeded(7);
+        assert_eq!(backoff.allow(7, t0), Ok(()));
+        assert_eq!(backoff.failed(7, t0), 1, "the count starts again");
+    }
+
+    #[test]
+    fn file_systems_that_another_program_serves_are_told_from_local_ones() {
+        for magic in [0x6573_5546, 0x6969, 0x517B, 0xFE53_4D42, 0xFF53_4D42] {
+            assert!(can_stall(magic), "{magic:#x}");
+        }
+        // ext4, btrfs, xfs, tmpfs, overlayfs.
+        for magic in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994, 0x794C_7630] {
+            assert!(!can_stall(magic), "{magic:#x}");
+        }
+        let file = File::open("/dev/null").expect("open");
+        assert!(is_local(&OwnedFd::from(file)));
+    }
+
+    #[test]
+    fn a_failure_that_is_too_long_still_goes_out_as_a_reply_that_decodes() {
+        let long = "x".repeat(10 * MAX_FRAME);
+        let (a, b) = UnixStream::pair().expect("pair");
+        send_reply(&a, &fail(ErrorCode::Failed, &long)).expect("sent");
+        let (body, _) = recv_frame(&b, MAX_FRAME, 0).expect("received");
+        let reply = HolderReply::decode(&body).expect("decodes");
+        assert_eq!(reply.code, Some(ErrorCode::Failed));
+        // A success that is over the frame is replaced by a refusal.
+        let big = success(
+            (0..MAX_FIELDS)
+                .map(|n| (format!("k{n}"), Field::Str("y".repeat(4096))))
+                .collect(),
+        );
+        send_reply(&a, &big).expect("sent");
+        let (body, _) = recv_frame(&b, MAX_FRAME, 0).expect("received");
+        assert_eq!(
+            HolderReply::decode(&body).expect("decodes").code,
+            Some(ErrorCode::Internal)
+        );
     }
 }

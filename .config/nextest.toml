@@ -25,6 +25,16 @@ binary_id(crypthix-crypto::secure_mem_linux) & (
 """
 threads-required = "num-test-threads"
 
+# The daemon's tests start key holders that require secret memory (OQ-18), in parallel; where
+# the kernel charges secret pages to the user they share one budget, so a test that starts a
+# daemon runs alone, like the ones above.
+[[profile.default.overrides]]
+filter = """
+binary_id(crypthixd::daemon) | binary_id(crypthixd::hostile) | binary_id(crypthixd::process)
+| binary_id(crypthix-cli::daemon_mode)
+"""
+threads-required = "num-test-threads"
+
 # Tests that skip a check the system cannot run say so on standard error and pass; their output
 # is shown at the end of the run, passed or not, so a skip is never mistaken for a full pass.
 # CI sets CRYPTHIX_REQUIRE_SECRETMEM=1, which turns those skips into failures.
@@ -53,6 +63,11 @@ regions_are_wiped_before_they_are_freed\
 | binary_id(crypthix-crypto::reclaim_linux)
 | binary_id(crypthix-crypto::buffer_pool_linux)
 | binary_id(crypthix-core::node_cache_share)
+| binary_id(crypthixd::daemon)
+| binary_id(crypthixd::hostile)
+| binary_id(crypthixd::process)
+| binary_id(crypthix-cli::daemon_mode)
+| (binary_id(crypthixd) & test(/^startup::tests::/))
 """
 success-output = "final"
 

@@ -20,6 +20,36 @@ use crypthix_vault::init::{InitParams, init_into};
 pub(crate) const PASSPHRASE: &str = "violet kettle sparrow mosaic lantern";
 pub(crate) const BIN: &str = env!("CARGO_BIN_EXE_crypthixd");
 
+/// Whether this system gives the secret memory the daemon requires (OQ-18). A test that starts
+/// a daemon needs it: where it is missing the test says so on standard error and passes, never
+/// silently, and fails where `CRYPTHIX_REQUIRE_SECRETMEM=1` says the system has it (style guide,
+/// Testing).
+pub(crate) fn can_run(test: &str) -> bool {
+    use std::sync::OnceLock;
+
+    use crypthix_crypto::secure_mem::{self, Config, Level};
+    static SECRET: OnceLock<Result<(), String>> = OnceLock::new();
+    let probe = SECRET.get_or_init(|| {
+        secure_mem::init(Config::default().with_minimum(Level::Secret))
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    });
+    match probe {
+        Ok(()) => true,
+        Err(error) => {
+            assert!(
+                std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_none_or(|v| v != "1"),
+                "{test}: this system must have secret memory: {error}"
+            );
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped {test}: this system cannot give secret memory: {error}"
+            );
+            false
+        }
+    }
+}
+
 pub(crate) fn me() -> u32 {
     rustix::process::geteuid().as_raw()
 }

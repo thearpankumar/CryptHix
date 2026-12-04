@@ -297,7 +297,7 @@ fn field(pid: u32, name: &str) -> String {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn the_front_holds_only_cap_sys_ptrace_and_the_key_holder_holds_nothing() {
+fn the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds_nothing() {
     let guest = store("caps", ALICE);
     // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and nothing else.
     let mut child = Command::new("setpriv")
@@ -339,8 +339,15 @@ fn the_front_holds_only_cap_sys_ptrace_and_the_key_holder_holds_nothing() {
         "front: eff {front_eff} bnd {front_bnd}; holder: eff {holder_eff} prm {holder_prm} inh {holder_inh} amb {holder_amb}"
     );
     let ptrace = format!("{:016x}", 1_u64 << 19);
-    assert_eq!(front_eff, ptrace, "the front holds CAP_SYS_PTRACE only");
-    assert_eq!(front_bnd, ptrace);
+    // The unit grants it (the bounding set shows the grant), and the front drops it at start
+    // since nothing in it uses it yet.
+    assert_eq!(front_bnd, ptrace, "the unit's bounding set");
+    assert_eq!(
+        front_eff, "0000000000000000",
+        "the front holds a capability"
+    );
+    assert_eq!(field(front, "CapPrm"), "0000000000000000");
+    assert_eq!(field(front, "CapAmb"), "0000000000000000");
     for held in [&holder_eff, &holder_prm, &holder_inh, &holder_amb] {
         assert_eq!(
             held, "0000000000000000",

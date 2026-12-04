@@ -7,13 +7,13 @@
 //! here, so plaintext and credentials never pass through this process. If the key holder dies
 //! or answers wrongly the daemon exits: nothing falls back to serving without it.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,15 +21,28 @@ use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::peer::{Peer, PeerSource, SocketSource};
-use crypthix_api::request::{Field, Request, error_response, ok_response, parse_request};
+use crypthix_api::request::{
+    ErrorCode, Field, MAX_ANSWER, Request, error_response, ok_response, parse_request,
+};
 
+use crate::holder::SESSION_MARKER;
 use crate::layout::StoreRoot;
-use crate::mode::{Evidence, Mode, determine};
+use crate::mode::{Evidence, determine};
 
 /// The most bytes of a request.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The most connections served at once.
 pub const MAX_CONNECTIONS: usize = 256;
+/// The most of them one user may hold (R-8): the daemon is shared by every user with a vault,
+/// so one user cannot take every slot and leave the others `busy`.
+pub const MAX_PER_USER: usize = 32;
+/// How long the daemon waits for the key holder to answer one request. A verify or a rotation of
+/// a large vault takes minutes, so the wait is long; it still ends, so a connection cannot hold
+/// a slot for ever behind a key holder that is stuck.
+const HOLDER_WAIT: Duration = Duration::from_mins(30);
+/// How long the accept loop rests after a failed accept (no descriptors left, no memory): a
+/// failure that lasts must not become a loop that uses a whole processor.
+const ACCEPT_REST: Duration = Duration::from_millis(100);
 /// How long a connection may sit idle between requests.
 const IDLE: Duration = Duration::from_secs(60);
 /// How long the key holder has to report that it started.
@@ -46,11 +59,87 @@ pub struct Config {
     pub socket: PathBuf,
 }
 
+/// Who holds the connection slots: one pool for all connections and a share of it for each user.
+struct Slots {
+    limit: usize,
+    per_user: usize,
+    total: usize,
+    users: HashMap<u32, usize>,
+}
+
+impl Slots {
+    fn new(limit: usize, per_user: usize) -> Self {
+        Self {
+            limit,
+            per_user,
+            total: 0,
+            users: HashMap::new(),
+        }
+    }
+
+    /// A connection arrives, before anything is known about its caller.
+    fn enter(&mut self) -> bool {
+        if self.total >= self.limit {
+            return false;
+        }
+        self.total += 1;
+        true
+    }
+
+    /// The caller is known to be `uid`: it takes one of its user's slots.
+    fn claim(&mut self, uid: u32) -> bool {
+        let held = self.users.entry(uid).or_insert(0);
+        if *held >= self.per_user {
+            return false;
+        }
+        *held += 1;
+        true
+    }
+
+    fn leave(&mut self, uid: Option<u32>) {
+        self.total = self.total.saturating_sub(1);
+        let Some(uid) = uid else { return };
+        if let Some(held) = self.users.get_mut(&uid) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                self.users.remove(&uid);
+            }
+        }
+    }
+}
+
+/// A slot, given back when the connection ends.
+struct Permit<'a> {
+    slots: &'a Mutex<Slots>,
+    uid: Option<u32>,
+}
+
+impl Permit<'_> {
+    fn claim(&mut self, uid: u32) -> bool {
+        let taken = lock(self.slots).claim(uid);
+        if taken {
+            self.uid = Some(uid);
+        }
+        taken
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        lock(self.slots).leave(self.uid);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // A poisoned lock is a bug, as the style guide says.
+    mutex.lock().expect("a lock of the front is never poisoned")
+}
+
 struct Front {
     root: StoreRoot,
     socket: PathBuf,
     control: Mutex<UnixStream>,
-    connections: AtomicUsize,
+    slots: Mutex<Slots>,
 }
 
 impl Front {
@@ -148,14 +237,29 @@ struct Link {
     stream: UnixStream,
 }
 
+/// Why a session with the key holder could not be opened.
+enum LinkError {
+    /// This process has no room for another socket pair: one caller waits, nothing else stops.
+    NoRoom,
+    /// The control channel to the key holder failed: the key holder is gone.
+    Control(io::Error),
+}
+
+/// Why one request to the key holder had no usable answer. The key holder's death is seen by the
+/// watcher of the child process; this is about the one connection.
+enum CallError {
+    Send,
+    NoAnswer,
+    BadAnswer,
+}
+
 impl Link {
-    fn open(front: &Front) -> io::Result<Self> {
-        let (mine, theirs) = UnixStream::pair()?;
-        let control = front
-            .control
-            .lock()
-            .map_err(|_| io::Error::other("poisoned"))?;
-        send_frame(&control, b"s", &[theirs.as_fd()])?;
+    fn open(front: &Front) -> Result<Self, LinkError> {
+        let (mine, theirs) = UnixStream::pair().map_err(|_| LinkError::NoRoom)?;
+        mine.set_read_timeout(Some(HOLDER_WAIT))
+            .map_err(|_| LinkError::NoRoom)?;
+        let control = lock(&front.control);
+        send_frame(&control, SESSION_MARKER, &[theirs.as_fd()]).map_err(LinkError::Control)?;
         Ok(Self { stream: mine })
     }
 
@@ -163,15 +267,18 @@ impl Link {
         &self,
         request: &HolderRequest,
         fds: &[std::os::fd::BorrowedFd<'_>],
-    ) -> Result<HolderReply, ()> {
-        send_frame(&self.stream, &request.encode(), fds).map_err(|_| ())?;
-        let (body, _) = recv_frame(&self.stream, MAX_FRAME, 0).map_err(|_| ())?;
-        HolderReply::decode(&body).map_err(|_| ())
+    ) -> Result<HolderReply, CallError> {
+        let body = request.encode().map_err(|_| CallError::Send)?;
+        send_frame(&self.stream, &body, fds).map_err(|_| CallError::Send)?;
+        let (body, _) = recv_frame(&self.stream, MAX_FRAME, 0).map_err(|_| CallError::NoAnswer)?;
+        HolderReply::decode(&body).map_err(|_| CallError::BadAnswer)
     }
 }
 
+/// The answer for a reply. The text of an answer grows when it is escaped, so one that is over
+/// what the caller reads ([`MAX_ANSWER`]) is replaced by a failure that fits.
 fn render(id: u64, reply: &HolderReply) -> Vec<u8> {
-    if reply.ok {
+    let answer = if reply.ok {
         let fields: Vec<(&str, Field)> = reply
             .fields
             .iter()
@@ -179,27 +286,32 @@ fn render(id: u64, reply: &HolderReply) -> Vec<u8> {
             .collect();
         ok_response(id, &fields)
     } else {
-        error_response(id, &reply.code, &reply.message)
+        error_response(
+            id,
+            reply.code.unwrap_or(ErrorCode::Internal),
+            &reply.message,
+        )
+    };
+    if answer.len() > MAX_ANSWER {
+        return error_response(id, ErrorCode::Limit, "the answer is over the limit");
     }
+    answer
 }
 
-fn front_status_fields() -> Vec<(String, Field)> {
+fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
     let memory = crypthix_crypto::secure_mem::status();
     let bpf = read_lsm();
     let report = determine(&Evidence {
         bpf_lsm_active: bpf,
-        helper: None,
     });
     vec![
         (
             "mode".to_owned(),
-            Field::Str(
-                match report.mode {
-                    Mode::Full => "full",
-                    Mode::Degraded => "degraded",
-                }
-                .to_owned(),
-            ),
+            Field::Str(report.mode.as_str().to_owned()),
+        ),
+        (
+            "connections".to_owned(),
+            Field::Int(lock(&front.slots).total as u64),
         ),
         ("mode_why".to_owned(), Field::Str(report.why)),
         ("bpf_lsm".to_owned(), Field::Bool(bpf)),
@@ -220,35 +332,56 @@ fn front_status_fields() -> Vec<(String, Field)> {
     ]
 }
 
-struct Guard<'a>(&'a AtomicUsize);
-
-impl Drop for Guard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn refuse(stream: &UnixStream, code: &str, message: &str) {
+fn refuse(stream: &UnixStream, code: ErrorCode, message: &str) {
     let _ = send_frame(stream, &error_response(0, code, message), &[]);
 }
 
-fn serve(front: &Front, stream: &UnixStream) {
-    let _ = stream.set_read_timeout(Some(IDLE));
-    let _ = stream.set_write_timeout(Some(IDLE));
-    let source = SocketSource(stream);
-    // Admission: the caller's user must have a vault folder this daemon owns, and the pidfd the
-    // kernel took at connect must name the process the credentials name.
+/// Admits the caller of `stream`: its user must have a vault folder this daemon owns, the pidfd
+/// the kernel took at connect must name the process the credentials name, and the user must have
+/// a slot left. Returns the user and the peer, or answers the refusal and returns nothing.
+fn admit(
+    front: &Front,
+    permit: &mut Permit<'_>,
+    stream: &UnixStream,
+    source: &SocketSource<'_>,
+) -> Option<(u32, Peer)> {
     let Ok(credentials) = source.credentials() else {
-        refuse(stream, "refused", "the caller cannot be identified");
-        return;
+        refuse(
+            stream,
+            ErrorCode::Refused,
+            "the caller cannot be identified",
+        );
+        return None;
     };
     let uid = credentials.uid;
     if front.root.user_dir(uid).is_err() {
-        refuse(stream, "refused", "no vault is kept for this user");
-        return;
+        refuse(stream, ErrorCode::Refused, "no vault is kept for this user");
+        return None;
     }
-    let Ok(peer) = Peer::admit(&source, uid) else {
-        refuse(stream, "refused", "the caller cannot be identified");
+    let Ok(peer) = Peer::admit(source, uid) else {
+        refuse(
+            stream,
+            ErrorCode::Refused,
+            "the caller cannot be identified",
+        );
+        return None;
+    };
+    if !permit.claim(uid) {
+        refuse(
+            stream,
+            ErrorCode::Busy,
+            "this user holds too many connections",
+        );
+        return None;
+    }
+    Some((uid, peer))
+}
+
+fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
+    let _ = stream.set_read_timeout(Some(IDLE));
+    let _ = stream.set_write_timeout(Some(IDLE));
+    let source = SocketSource(stream);
+    let Some((uid, peer)) = admit(front, permit, stream, &source) else {
         return;
     };
     let mut link: Option<Link> = None;
@@ -259,25 +392,27 @@ fn serve(front: &Front, stream: &UnixStream) {
             Err(FrameError::TooLong) => {
                 refuse(
                     stream,
-                    "limit",
+                    ErrorCode::Limit,
                     "the message or its descriptors are over the limit",
                 );
                 return;
             }
         };
-        // Every request is checked again: the peer must still be that process and that user.
+        // Every request is checked again: the peer must still be that process (a pidfd the
+        // kernel took at connect) and that user. A socket that was passed on to another process
+        // is not seen by this: the kernel's record is the connecting process's (R-33).
         if peer.recheck(&source, uid).is_err() {
-            refuse(stream, "refused", "the caller changed or left");
+            refuse(stream, ErrorCode::Refused, "the caller changed or left");
             return;
         }
         let Ok((id, request)) = parse_request(&body) else {
-            refuse(stream, "usage", "not a request");
+            refuse(stream, ErrorCode::Usage, "not a request");
             return;
         };
         if fds.len() != request.descriptors() {
             let _ = send_frame(
                 stream,
-                &error_response(id, "usage", "wrong number of descriptors"),
+                &error_response(id, ErrorCode::Usage, "wrong number of descriptors"),
                 &[],
             );
             return;
@@ -285,23 +420,42 @@ fn serve(front: &Front, stream: &UnixStream) {
         if link.is_none() {
             match Link::open(front) {
                 Ok(l) => link = Some(l),
-                Err(e) => front.lost_holder(&format!("{:?}", e.kind())),
+                Err(LinkError::NoRoom) => {
+                    let _ = send_frame(
+                        stream,
+                        &error_response(
+                            id,
+                            ErrorCode::Busy,
+                            "the daemon has no room for another session",
+                        ),
+                        &[],
+                    );
+                    return;
+                }
+                Err(LinkError::Control(e)) => front.lost_holder(&format!("{:?}", e.kind())),
             }
         }
         let Some(session) = &link else { return };
         let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
         let is_status = request == Request::Status;
-        let Ok(mut reply) = session.call(&HolderRequest { uid, request }, &borrowed) else {
-            let _ = send_frame(
-                stream,
-                &error_response(id, "failed", "the key holder did not answer"),
-                &[],
-            );
-            front.lost_holder("no answer");
+        let mut reply = match session.call(&HolderRequest { uid, request }, &borrowed) {
+            Ok(reply) => reply,
+            // This connection's session with the key holder is unusable (a late or malformed
+            // answer, a timeout): this connection ends. A key holder that is dead is found by
+            // its watcher, which stops the daemon.
+            Err(error) => {
+                let why = match error {
+                    CallError::Send => "the request could not be passed on",
+                    CallError::NoAnswer => "the key holder did not answer",
+                    CallError::BadAnswer => "the key holder's answer was refused",
+                };
+                let _ = send_frame(stream, &error_response(id, ErrorCode::Failed, why), &[]);
+                return;
+            }
         };
         drop(fds);
         if is_status && reply.ok {
-            reply.fields.extend(front_status_fields());
+            reply.fields.extend(front_status_fields(front));
         }
         if send_frame(stream, &render(id, &reply), &[]).is_err() {
             return;
@@ -316,6 +470,11 @@ fn serve(front: &Front, stream: &UnixStream) {
 /// The reason the daemon could not start.
 pub fn run(config: &Config) -> Result<(), String> {
     crypthix_hardening::process::harden()?;
+    // The unit grants `CAP_SYS_PTRACE` for reading a caller's identity from /proc (OQ-7), which
+    // the identity item will do. Nothing here uses it, so the process that parses callers' bytes
+    // drops it before it starts a thread or a process (capabilities are per thread): the grant
+    // is for the item that needs it to keep.
+    crypthix_hardening::process::drop_all_capabilities()?;
     let daemon_uid = rustix::process::geteuid().as_raw();
     let root = StoreRoot::new(config.store_root.clone(), daemon_uid);
     root.check_root().map_err(|e| {
@@ -334,7 +493,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         root,
         socket: config.socket.clone(),
         control: Mutex::new(control),
-        connections: AtomicUsize::new(0),
+        slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
     });
     let watcher = Arc::clone(&front);
     std::thread::Builder::new()
@@ -345,23 +504,106 @@ pub fn run(config: &Config) -> Result<(), String> {
         })
         .map_err(|e| format!("cannot start the watcher: {}", e.kind()))?;
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        if front.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            front.connections.fetch_sub(1, Ordering::SeqCst);
-            refuse(&stream, "busy", "too many connections");
+        let Ok(stream) = stream else {
+            std::thread::sleep(ACCEPT_REST);
+            continue;
+        };
+        if !lock(&front.slots).enter() {
+            refuse(&stream, ErrorCode::Busy, "too many connections");
             continue;
         }
-        let front = Arc::clone(&front);
         let spawned = std::thread::Builder::new().name("conn".to_owned()).spawn({
             let front = Arc::clone(&front);
+            let stream = stream.try_clone();
             move || {
-                let _guard = Guard(&front.connections);
-                serve(&front, &stream);
+                let mut permit = Permit {
+                    slots: &front.slots,
+                    uid: None,
+                };
+                if let Ok(stream) = stream {
+                    serve(&front, &mut permit, &stream);
+                }
             }
         });
         if spawned.is_err() {
-            front.connections.fetch_sub(1, Ordering::SeqCst);
+            lock(&front.slots).leave(None);
+            refuse(
+                &stream,
+                ErrorCode::Busy,
+                "the daemon cannot start another session",
+            );
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_whole_pool_serves_exactly_its_limit_and_refuses_the_next() {
+        let mut slots = Slots::new(MAX_CONNECTIONS, MAX_PER_USER);
+        for n in 0..MAX_CONNECTIONS {
+            assert!(slots.enter(), "connection {n}");
+        }
+        assert!(!slots.enter(), "the {}th connection", MAX_CONNECTIONS + 1);
+        slots.leave(None);
+        assert!(slots.enter(), "a slot that was given back is used again");
+    }
+
+    #[test]
+    fn one_user_holds_exactly_its_share_and_the_others_are_not_starved() {
+        let mut slots = Slots::new(MAX_CONNECTIONS, MAX_PER_USER);
+        for _ in 0..MAX_PER_USER {
+            assert!(slots.enter() && slots.claim(1000));
+        }
+        assert!(slots.enter());
+        assert!(!slots.claim(1000), "one above the user's share");
+        slots.leave(None);
+        assert!(
+            slots.enter() && slots.claim(1001),
+            "another user still gets in"
+        );
+        // A connection that ends gives its user's slot back.
+        slots.leave(Some(1000));
+        assert!(slots.enter() && slots.claim(1000));
+    }
+
+    #[test]
+    fn the_shares_fit_in_the_pool_more_than_once() {
+        const { assert!(MAX_PER_USER * 2 <= MAX_CONNECTIONS) };
+    }
+
+    #[test]
+    fn an_answer_over_what_a_caller_reads_becomes_a_failure_that_fits() {
+        // A control character is six bytes once it is escaped.
+        let reply = HolderReply {
+            ok: true,
+            code: None,
+            message: String::new(),
+            fields: (0..16)
+                .map(|n| (format!("k{n}"), Field::Str("\u{1}".repeat(4096))))
+                .collect(),
+        };
+        let answer = render(9, &reply);
+        assert!(answer.len() <= MAX_ANSWER);
+        let parsed = crypthix_api::request::parse_answer(&answer).expect("an answer");
+        assert_eq!(
+            (parsed.id, parsed.ok, parsed.code.as_str()),
+            (9, false, "limit")
+        );
+        // One that fits is sent as it is.
+        let small = HolderReply {
+            ok: true,
+            code: None,
+            message: String::new(),
+            fields: vec![("a".into(), Field::Int(1))],
+        };
+        assert!(
+            crypthix_api::request::parse_answer(&render(1, &small))
+                .expect("an answer")
+                .ok
+        );
+    }
 }

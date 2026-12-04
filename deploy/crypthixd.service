@@ -26,14 +26,18 @@ UMask=0077
 # which fall back to dump-excluded memory when it runs out.
 LimitMEMLOCK=512M
 LimitCORE=0
+# Each connection takes a few descriptors (the socket, a pair to the key holder, the caller's
+# own); 256 connections are about a thousand, so the default soft limit of 1024 is too close.
+LimitNOFILE=4096
 # memfd_secret is in no systemd group, so the filter names it (T-31); pidfd_open is for the
 # caller's pidfd (T-10). Everything else the daemon uses is in @system-service and @memlock.
 SystemCallFilter=@system-service @memlock memfd_secret pidfd_open
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 
-# CAP_SYS_PTRACE and no other capability: in Degraded mode it reads the caller's identity from
-# /proc (M-20). The key holder drops it at once.
+# CAP_SYS_PTRACE and no other capability (OQ-7): in Degraded mode the daemon reads the caller's
+# identity from /proc (M-20), which a later item does. Until then the front drops it at start
+# and the key holder drops it at once.
 CapabilityBoundingSet=CAP_SYS_PTRACE
 AmbientCapabilities=CAP_SYS_PTRACE
 NoNewPrivileges=yes

@@ -45,6 +45,9 @@ fn the_unit_sets_the_memory_lock_limit_and_allows_secret_memory_through_the_filt
         "{limit:?}"
     );
     assert_eq!(values(&unit, "LimitCORE"), ["0"]);
+    // 256 connections of a few descriptors each must not sit at the default soft limit of 1024.
+    let files: u64 = values(&unit, "LimitNOFILE")[0].parse().expect("a number");
+    assert!(files >= 4 * 256 + 256, "{files}");
     let filter = values(&unit, "SystemCallFilter").join(" ");
     for needed in ["memfd_secret", "@memlock", "pidfd_open", "@system-service"] {
         assert!(

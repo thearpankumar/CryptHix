@@ -11,6 +11,9 @@ use crypthix_api::request::Request;
 
 #[test]
 fn status_before_unlock_shows_mode_memory_and_that_it_is_locked() {
+    if !common::can_run("status_before_unlock_shows_mode_memory_and_that_it_is_locked") {
+        return;
+    }
     let env = make_store("status", me());
     let daemon = spawn(&env);
     let mut client = connect(&daemon);
@@ -53,6 +56,9 @@ fn status_before_unlock_shows_mode_memory_and_that_it_is_locked() {
 
 #[test]
 fn a_vault_unlocks_stores_reads_back_verifies_and_rotates() {
+    if !common::can_run("a_vault_unlocks_stores_reads_back_verifies_and_rotates") {
+        return;
+    }
     let env = make_store("roundtrip", me());
     let daemon = spawn(&env);
     let mut client = connect(&daemon);
@@ -63,6 +69,7 @@ fn a_vault_unlocks_stores_reads_back_verifies_and_rotates() {
     assert!((!locked.ok) && locked.code == "locked", "{locked:?}");
     let wrong = unlock(&mut client, "a different passphrase entirely");
     assert!(!wrong.ok, "wrong passphrase unlocked");
+    assert_eq!(wrong.code, "failed", "{wrong:?}");
     let opened = unlock(&mut client, PASSPHRASE);
     assert!(opened.ok, "{}: {}", opened.code, opened.message);
     assert_eq!(
@@ -77,6 +84,8 @@ fn a_vault_unlocks_stores_reads_back_verifies_and_rotates() {
     assert_eq!(bytes, vec![9; 10_000]);
     let (missing, _) = get(&mut client, &work, "nope");
     assert!(!missing.ok);
+    assert_eq!(missing.code, "failed", "{missing:?}");
+    assert!(missing.message.contains("NotFound"), "{missing:?}");
     let verified = client.call(&Request::Verify, &[]).expect("answers");
     assert!(verified.ok, "{}", verified.message);
     let rotated = client.call(&Request::Rotate, &[]).expect("answers");
@@ -96,6 +105,9 @@ fn a_vault_unlocks_stores_reads_back_verifies_and_rotates() {
 
 #[test]
 fn a_user_without_a_vault_folder_is_refused_at_accept() {
+    if !common::can_run("a_user_without_a_vault_folder_is_refused_at_accept") {
+        return;
+    }
     let env = make_store("nouser", me() + 1);
     let daemon = spawn(&env);
     let mut client = connect(&daemon);

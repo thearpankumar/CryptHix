@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
-fn parse(args: &[String]) -> Result<(PathBuf, PathBuf), String> {
+fn parse(args: &[String], takes_socket: bool) -> Result<(PathBuf, PathBuf), String> {
     let mut store_root = PathBuf::from("/var/lib/crypthix");
     let mut socket = PathBuf::from("/run/crypthix/api.sock");
     let mut words = args.iter();
@@ -14,7 +14,7 @@ fn parse(args: &[String]) -> Result<(PathBuf, PathBuf), String> {
         let mut value = |name: &str| words.next().ok_or_else(|| format!("{name} needs a value"));
         match word.as_str() {
             "--store-root" => store_root = PathBuf::from(value("--store-root")?),
-            "--socket" => socket = PathBuf::from(value("--socket")?),
+            "--socket" if takes_socket => socket = PathBuf::from(value("--socket")?),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -26,12 +26,12 @@ fn main() -> ExitCode {
     use crypthixd::{front, holder};
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = if args.first().map(String::as_str) == Some("key-holder") {
-        match parse(&args[1..]) {
+        match parse(&args[1..], false) {
             Ok((root, _)) => holder::run(root),
             Err(e) => Err(e),
         }
     } else {
-        match parse(&args) {
+        match parse(&args, true) {
             Ok((store_root, socket)) => front::run(&front::Config { store_root, socket }),
             Err(e) => Err(e),
         }
