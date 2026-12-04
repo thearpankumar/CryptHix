@@ -22,4 +22,4 @@ pub use proc_status::{MAX_STATUS_LEN, ProcStatus};
 pub use process_identity::{Ancestor, Ancestry, HardeningMode, ProcessIdentity};
 pub use program_id::{ExeHash, FileId, ProgramId};
 #[cfg(target_os = "linux")]
-pub use resolver::{MAX_ANCESTORS, MAX_EXE_BYTES, Resolver, ResolverStats};
+pub use resolver::{MAX_ANCESTORS, MAX_EXE_BYTES, Resolver, ResolverStats, hash_executable};

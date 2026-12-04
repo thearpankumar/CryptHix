@@ -214,6 +214,18 @@ mod hook {
     }
 }
 
+/// The hash of the executable `file`, as a rule pins it (`hash:` and its 64 hex digits): `H(File,
+/// bytes)`. It fails with [`IdentityError::Changed`] if the file changes while it is read and
+/// with [`IdentityError::Limit`] over [`MAX_EXE_BYTES`].
+///
+/// # Errors
+///
+/// As above, or the error of a failed read.
+pub fn hash_executable(file: File) -> Result<ExeHash, IdentityError> {
+    let before = stat_of(&file)?;
+    hash_file(file, &before)
+}
+
 /// Hashes the executable `file`, which was seen with `before`: the bytes read must be as many
 /// as `before` says and the file must still show the same size and times afterwards, or it
 /// changed while it was read ([`IdentityError::Changed`]). The result is `H(File, bytes)`.
@@ -802,5 +814,12 @@ mod tests {
         // Field 7 of the file is tty_nr, the fifth after the name.
         let tty: i64 = fields[4].parse().expect("number");
         assert_eq!(identity.has_tty, tty != 0);
+    }
+
+    #[test]
+    fn the_public_hash_of_an_executable_is_the_pinned_form() {
+        let path = sleep_path();
+        let hash = hash_executable(File::open(&path).expect("open")).expect("hashes");
+        assert_eq!(hash, independent_hash(&path));
     }
 }

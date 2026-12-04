@@ -23,3 +23,19 @@ proptest = "1.12.0"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "identity_lookup"
+harness = false
+
+[[bench]]
+name = "decision"
+harness = false
+
+[[bench]]
+name = "policy_load"
+harness = false
+
+[[bench]]
+name = "cold_hash"
+harness = false
