@@ -52,6 +52,15 @@ fn status_before_unlock_shows_mode_memory_and_that_it_is_locked() {
         answer.fields["front_core_dumps"],
         crypthix_api::json::Value::Bool(false)
     );
+    // The mount process, which parses the kernel's protocol, holds no key and is non-dumpable.
+    assert_eq!(
+        answer.fields["mount_key_slots"],
+        crypthix_api::json::Value::Int(0)
+    );
+    assert_eq!(
+        answer.fields["mount_core_dumps"],
+        crypthix_api::json::Value::Bool(false)
+    );
 }
 
 #[test]
@@ -98,6 +107,11 @@ fn a_vault_unlocks_stores_reads_back_verifies_and_rotates() {
         crypthix_api::json::Value::Bool(true)
     );
     assert_eq!(status.fields["epoch"], crypthix_api::json::Value::Int(2));
+    // With the vault unlocked and used, the keys are the key holder's alone.
+    assert_eq!(
+        status.fields["mount_key_slots"],
+        crypthix_api::json::Value::Int(0)
+    );
     let locked_again = client.call(&Request::Lock, &[]).expect("answers");
     assert!(locked_again.ok);
     assert_eq!(put(&mut client, &work, "b", b"x").code, "locked");

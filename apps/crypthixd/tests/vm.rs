@@ -298,7 +298,8 @@ fn field(pid: u32, name: &str) -> String {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn vm_the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds_nothing() {
+fn vm_the_unit_grants_cap_sys_ptrace_the_mount_process_keeps_it_the_front_drops_it_and_the_key_holder_holds_nothing()
+ {
     let guest = store("caps", ALICE);
     // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and nothing else.
     let mut child = Command::new("setpriv")
@@ -328,7 +329,8 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds
         std::thread::sleep(Duration::from_millis(10));
     }
     let front = child.id();
-    let holder = common::children(front)[0];
+    let holder = common::child_as(front, "key-holder");
+    let mount_process = common::child_as(front, "mount-server");
     let (front_eff, front_bnd) = (field(front, "CapEff"), field(front, "CapBnd"));
     let (holder_eff, holder_prm, holder_inh, holder_amb) = (
         field(holder, "CapEff"),
@@ -340,8 +342,9 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds
         "front: eff {front_eff} bnd {front_bnd}; holder: eff {holder_eff} prm {holder_prm} inh {holder_inh} amb {holder_amb}"
     );
     let ptrace = format!("{:016x}", 1_u64 << 19);
-    // The unit grants it (the bounding set shows the grant), and the front drops it at start
-    // since nothing in it uses it yet.
+    // The unit grants it (the bounding set shows the grant); the mount process, which reads its
+    // callers' identity from /proc, keeps it, and the front drops it at start once the mount
+    // process is started.
     assert_eq!(front_bnd, ptrace, "the unit's bounding set");
     assert_eq!(
         front_eff, "0000000000000000",
@@ -349,6 +352,12 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_front_drops_it_and_the_key_holder_holds
     );
     assert_eq!(field(front, "CapPrm"), "0000000000000000");
     assert_eq!(field(front, "CapAmb"), "0000000000000000");
+    assert_eq!(
+        field(mount_process, "CapEff"),
+        ptrace,
+        "the mount process's grant"
+    );
+    assert_eq!(field(mount_process, "CapPrm"), ptrace);
     for held in [&holder_eff, &holder_prm, &holder_inh, &holder_amb] {
         assert_eq!(
             held, "0000000000000000",

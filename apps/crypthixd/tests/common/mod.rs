@@ -230,3 +230,16 @@ pub(crate) fn children(pid: u32) -> Vec<u32> {
         .filter_map(|p| p.parse().ok())
         .collect()
 }
+
+/// The child of `front` started as `role` (`key-holder` or `mount-server`).
+pub(crate) fn child_as(front: u32, role: &str) -> u32 {
+    let found: Vec<u32> = children(front)
+        .into_iter()
+        .filter(|pid| {
+            fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|line| line.split(|b| *b == 0).nth(1) == Some(role.as_bytes()))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one {role} under {front}: {found:?}");
+    found[0]
+}

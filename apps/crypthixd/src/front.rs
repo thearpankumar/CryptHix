@@ -25,7 +25,7 @@ use crypthix_api::request::{
     ErrorCode, Field, MAX_ANSWER, Request, error_response, ok_response, parse_request,
 };
 
-use crate::holder::SESSION_MARKER;
+use crate::holder::{MOUNT_MARKER, SESSION_MARKER};
 use crate::layout::StoreRoot;
 use crate::mode::{Evidence, determine};
 
@@ -48,7 +48,7 @@ const ACCEPT_REST: Duration = Duration::from_millis(100);
 const IDLE: Duration = Duration::from_secs(60);
 /// How long the key holder has to report that it started.
 const START_WAIT: Duration = Duration::from_secs(30);
-/// The exit code of a daemon that lost its key holder.
+/// The exit code of a daemon that lost its key holder or its mount process.
 pub const EXIT_HOLDER_LOST: i32 = 70;
 
 /// What the front is started with.
@@ -144,12 +144,13 @@ struct Front {
 }
 
 impl Front {
-    /// The daemon cannot serve without its key holder: leave, and the socket with it.
+    /// The daemon cannot serve without its key holder or its mount process: leave, and the
+    /// socket with it.
     fn lost_holder(&self, why: &str) -> ! {
         let _ = std::fs::remove_file(&self.socket);
         std::process::exit({
             eprintln_note(&format!(
-                "crypthixd: the key holder is gone ({why}); stopping"
+                "crypthixd: the key holder or the mount process is gone ({why}); stopping"
             ));
             EXIT_HOLDER_LOST
         })
@@ -199,12 +200,18 @@ fn bind(socket: &Path, daemon_uid: u32) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// Starts the key holder and waits for it to report that it is ready.
-fn start_holder(root: &Path) -> Result<(std::process::Child, UnixStream), String> {
+/// Starts the key holder (`role` `key-holder`) or the mount process (`mount-server`), each with
+/// `exec`, and waits for it to report that it is ready.
+fn start_child(role: &str, root: &Path) -> Result<(std::process::Child, UnixStream), String> {
+    let name = if role == "key-holder" {
+        "the key holder"
+    } else {
+        "the mount process"
+    };
     let (mine, theirs) = UnixStream::pair().map_err(|e| format!("socket pair: {}", e.kind()))?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {}", e.kind()))?;
     let mut child = Command::new(exe)
-        .arg("key-holder")
+        .arg(role)
         .arg("--store-root")
         .arg(root)
         .env_clear()
@@ -212,7 +219,7 @@ fn start_holder(root: &Path) -> Result<(std::process::Child, UnixStream), String
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("starting the key holder: {}", e.kind()))?;
+        .map_err(|e| format!("starting {name}: {}", e.kind()))?;
     mine.set_read_timeout(Some(START_WAIT))
         .map_err(|e| format!("{}", e.kind()))?;
     let ready = recv_frame(&mine, MAX_FRAME, 0)
@@ -229,7 +236,7 @@ fn start_holder(root: &Path) -> Result<(std::process::Child, UnixStream), String
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            Err("the key holder did not report that it started".to_owned())
+            Err(format!("{name} did not report that it started"))
         }
     }
 }
@@ -476,29 +483,53 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
     }
 }
 
-/// Runs the daemon until the key holder is lost.
+/// Stops the processes the front started, for a start that fails.
+fn stop_all(children: &mut [&mut std::process::Child]) {
+    for child in children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Runs the daemon until the key holder or the mount process is lost.
 ///
 /// # Errors
 ///
 /// The reason the daemon could not start.
 pub fn run(config: &Config) -> Result<(), String> {
     crypthix_hardening::process::harden()?;
-    // The unit grants `CAP_SYS_PTRACE` for reading a caller's identity from /proc (OQ-7), which
-    // the identity item will do. Nothing here uses it, so the process that parses callers' bytes
-    // drops it before it starts a thread or a process (capabilities are per thread): the grant
-    // is for the item that needs it to keep.
-    crypthix_hardening::process::drop_all_capabilities()?;
     let daemon_uid = rustix::process::geteuid().as_raw();
     let root = StoreRoot::new(config.store_root.clone(), daemon_uid);
     root.check_root().map_err(|e| {
         format!("the store folder is not usable ({e:?}): it must be a real folder owned by the daemon's user with mode 0700")
     })?;
-    let (mut child, control) = start_holder(&config.store_root)?;
+    // The unit grants `CAP_SYS_PTRACE` for reading a caller's identity from /proc (OQ-7), which
+    // the mount process does to decide each request of the kernel. It is started first, with
+    // `exec` and before any key exists, and keeps the grant; the process that parses callers'
+    // bytes then drops it before it starts a thread or another process (capabilities are per
+    // thread), and the key holder holds none.
+    let (mut mounter, mount_channel) = start_child("mount-server", &config.store_root)?;
+    if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
+        stop_all(&mut [&mut mounter]);
+        return Err(reason);
+    }
+    let (mut child, control) = match start_child("key-holder", &config.store_root) {
+        Ok(started) => started,
+        Err(reason) => {
+            stop_all(&mut [&mut mounter]);
+            return Err(reason);
+        }
+    };
+    // The key holder's channel to the mount process; the front keeps no end of it.
+    if let Err(e) = send_frame(&control, MOUNT_MARKER, &[mount_channel.as_fd()]) {
+        stop_all(&mut [&mut mounter, &mut child]);
+        return Err(format!("passing on the mount process: {}", e.kind()));
+    }
+    drop(mount_channel);
     let listener = match bind(&config.socket, daemon_uid) {
         Ok(listener) => listener,
         Err(reason) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_all(&mut [&mut mounter, &mut child]);
             return Err(reason);
         }
     };
@@ -508,14 +539,17 @@ pub fn run(config: &Config) -> Result<(), String> {
         control: Mutex::new(control),
         slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
     });
-    let watcher = Arc::clone(&front);
-    std::thread::Builder::new()
-        .name("holder-watch".to_owned())
-        .spawn(move || {
-            let status = child.wait();
-            watcher.lost_holder(&format!("{status:?}"));
-        })
-        .map_err(|e| format!("cannot start the watcher: {}", e.kind()))?;
+    // Either process lost stops the daemon: a mount cannot be served without both.
+    for (name, mut process) in [("holder-watch", child), ("mount-watch", mounter)] {
+        let watcher = Arc::clone(&front);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let status = process.wait();
+                watcher.lost_holder(&format!("{name}: {status:?}"));
+            })
+            .map_err(|e| format!("cannot start the watcher: {}", e.kind()))?;
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             std::thread::sleep(ACCEPT_REST);

@@ -1,6 +1,7 @@
 //! `crypthix mount`, `unmount` and the answers it gets: against a stand-in for the daemon that
-//! answers as the shipped build does (no policy engine wired, A1), so the command's whole path,
-//! from the arguments to the exit code, runs without secret memory or a root helper.
+//! answers as the shipped build does on a machine where the root helper is not running (A1), so
+//! the command's whole path, from the arguments to the exit code, runs without secret memory or
+//! a root helper.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -15,8 +16,7 @@ use crypthix_api::request::{
     ErrorCode, MAX_ANSWER, Request, error_response, ok_response, parse_request,
 };
 
-const REASON: &str =
-    "the per-program policy engine is not wired into this build, so no vault is mounted";
+const REASON: &str = "the root helper is not running";
 
 /// Answers `count` requests, one connection each, as the daemon of this build does.
 fn fake_daemon(socket: &Path, count: usize) -> JoinHandle<Vec<Request>> {
@@ -56,7 +56,7 @@ fn a_mount_the_daemon_cannot_make_says_why_and_fails() {
     );
     assert_ne!(mounted.code, 0, "{}", mounted.err);
     assert!(
-        mounted.err.contains("policy engine is not wired"),
+        mounted.err.contains("root helper is not running"),
         "{}",
         mounted.err
     );

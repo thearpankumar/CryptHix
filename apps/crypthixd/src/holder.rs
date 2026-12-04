@@ -1,10 +1,12 @@
 //! The key-holder process (M-29, T-74).
 //!
-//! It is the only process that holds a key or a plaintext. It never reads a caller's bytes: its
-//! input is the fixed binary messages of [`crypthix_api::internal`], from a front process that
-//! parsed and admitted the caller, and descriptors the front checked. It holds no capability,
-//! never forks (so no key can reach a child without `exec`), and exits when its control channel
-//! closes, so keys do not outlive the daemon.
+//! It is the only process that holds a key. It never reads a caller's bytes: its input is the
+//! fixed binary messages of [`crypthix_api::internal`], from a front process that parsed and
+//! admitted the caller, and descriptors the front checked; and, for a mounted vault, the fixed
+//! binary messages of [`crypthix_api::vault_channel`] from the mount process, which parses the
+//! kernel's file-system protocol (this process has no code path that does). It holds no
+//! capability, never forks (so no key can reach a child without `exec`), and exits when its
+//! control channel closes, so keys do not outlive the daemon.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -35,7 +37,7 @@ use crypthix_vault::session::parse_hex16;
 use crate::layout::{LayoutError, StoreRoot};
 use crypthix_fs::vault_backend::SharedVault;
 
-use crate::mount::{self, Mounted, NOT_WIRED, NotWired, Wiring};
+use crate::mount::{self, Mounted, Mounter};
 use crate::startup;
 
 /// The most puts one commit takes (the memory of a commit grows with its files).
@@ -46,6 +48,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// What the front sends on the control channel with a session's socket.
 pub const SESSION_MARKER: &[u8] = b"s";
+/// What the front sends on the control channel, once, with the channel to the mount process.
+pub const MOUNT_MARKER: &[u8] = b"m";
 
 /// The longest credential, in bytes, without the line ends a script adds after it.
 pub const MAX_SECRET: usize = 1024;
@@ -92,8 +96,8 @@ struct Shared {
     vaults: Mutex<HashMap<u32, Slot>>,
     guesses: Mutex<Backoff>,
     sessions: Mutex<HashMap<u32, usize>>,
-    // Where the decisions of the mount come from, and where the root helper listens (A1).
-    wiring: Box<dyn Wiring>,
+    // The mount process, and where the root helper listens (A1).
+    mounter: Mounter,
     helper: PathBuf,
     mounts: Mutex<HashMap<u32, Mounted>>,
 }
@@ -667,6 +671,26 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
             Field::Bool(dump.map_or(true, |d| d.dumpable || d.core_limit != Some(0))),
         ),
     ];
+    // What the mount process holds, which is no key: only the fields it is asked for are taken.
+    if shared.mounter.present()
+        && let Ok(reply) = shared.mounter.order(
+            &HolderRequest {
+                uid,
+                gid: 0,
+                request: Request::Status,
+            },
+            &[],
+        )
+        && reply.ok
+    {
+        fields.extend(
+            reply
+                .fields
+                .into_iter()
+                .filter(|(name, _)| matches!(name.as_str(), "mount_key_slots" | "mount_core_dumps"))
+                .take(2),
+        );
+    }
     match open_handle(shared, uid) {
         Some((_, _, summary)) => {
             let held = summary
@@ -690,12 +714,13 @@ fn mounts(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, Mounted>> {
         .expect("the mount lock is never poisoned")
 }
 
-/// Mounts the caller's unlocked vault at `path`: only with a decision to serve it by (no policy
-/// engine, no mount), only for a path the helper would take, and through the helper.
+/// Mounts the caller's unlocked vault at `path`: only with a mount process to serve it, only
+/// for a path the helper would take, and through the helper. The table's lock is not held while
+/// the helper or the mount process is asked.
 fn mount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderReply {
-    let Some(decision) = shared.wiring.decision(uid) else {
-        return fail(ErrorCode::Unavailable, NOT_WIRED);
-    };
+    if !shared.mounter.present() {
+        return fail(ErrorCode::Unavailable, NO_MOUNT_PROCESS);
+    }
     if !crypthix_fs::helper_proto::valid_path(path.as_bytes()) {
         return fail(
             ErrorCode::Usage,
@@ -717,7 +742,7 @@ fn mount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderRe
     let Some(vault) = vault else {
         return fail(ErrorCode::Locked, "the vault is locked: unlock it first");
     };
-    match mount::start(&shared.helper, vault, decision, (uid, gid), path) {
+    match mount::start(&shared.helper, &shared.mounter, vault, (uid, gid), path) {
         Ok(mounted) => {
             mounts(shared).insert(uid, mounted);
             success(vec![field("path", Field::Str(path.to_owned()))])
@@ -791,11 +816,14 @@ fn reap(shared: &Arc<Shared>, uid: u32, gid: u32) {
     }
 }
 
+/// Why no vault can be mounted.
+const NO_MOUNT_PROCESS: &str = "the mount process is not running, so no vault can be mounted";
+
 fn mount_status(shared: &Arc<Shared>, uid: u32) -> HolderReply {
-    let available = shared.wiring.decision(uid).is_some();
+    let available = shared.mounter.present();
     let mut fields = vec![field("available", Field::Bool(available))];
     if !available {
-        fields.push(field("why", Field::Str(NOT_WIRED.to_owned())));
+        fields.push(field("why", Field::Str(NO_MOUNT_PROCESS.to_owned())));
     }
     match mounts(shared).get(&uid) {
         Some(mounted) => {
@@ -974,23 +1002,18 @@ fn session(shared: &Arc<Shared>, stream: &UnixStream) {
 ///
 /// The reason the holder could not start, also sent to the front.
 pub fn run(store_root: PathBuf) -> Result<(), String> {
-    run_with(store_root, Box::new(NotWired), PathBuf::from(HELPER_SOCKET))
+    run_with(store_root, PathBuf::from(HELPER_SOCKET))
 }
 
 /// Where the root helper listens.
 pub const HELPER_SOCKET: &str = "/run/crypthix-helper/helper.sock";
 
-/// [`run`] with the decisions of the mount and the helper's socket given: how the policy engine
-/// is wired in when it exists, and how the virtual-machine tests of the mount bring their own.
+/// [`run`] with the helper's socket given.
 ///
 /// # Errors
 ///
 /// As [`run`].
-pub fn run_with(
-    store_root: PathBuf,
-    wiring: Box<dyn Wiring>,
-    helper: PathBuf,
-) -> Result<(), String> {
+pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
     use std::os::fd::AsFd;
     let control = UnixStream::from(
         std::io::stdin()
@@ -1012,18 +1035,25 @@ pub fn run_with(
         vaults: Mutex::new(HashMap::new()),
         guesses: Mutex::new(Backoff::default()),
         sessions: Mutex::new(HashMap::new()),
-        wiring,
+        mounter: Mounter::default(),
         helper,
         mounts: Mutex::new(HashMap::new()),
     });
     loop {
         match recv_frame(&control, 64, 1) {
             Ok((body, mut fds)) => {
-                // The front's one message: `s` and the holder's end of a new session.
+                // The front's messages: `m` and the channel to the mount process, once; `s`
+                // and the holder's end of a new session.
+                let Some(fd) = fds.pop() else { continue };
+                if body == MOUNT_MARKER {
+                    if !shared.mounter.attach(UnixStream::from(fd)) {
+                        return Err("the front sent a second mount process".to_owned());
+                    }
+                    continue;
+                }
                 if body != SESSION_MARKER {
                     return Err("the front sent a control message that is not a session".to_owned());
                 }
-                let Some(fd) = fds.pop() else { continue };
                 let shared = Arc::clone(&shared);
                 let stream = UnixStream::from(fd);
                 std::thread::Builder::new()
@@ -1060,14 +1090,36 @@ mod tests {
         })
     }
 
-    /// A holder with no vault open for anyone, for the requests that need none.
-    fn shared_with(wiring: Box<dyn Wiring>) -> Arc<Shared> {
+    /// A holder with no vault open for anyone, for the requests that need none; with a
+    /// stand-in for the mount process when `mount_process` says so, which answers a status and
+    /// refuses every mount.
+    fn shared_with(mount_process: bool) -> Arc<Shared> {
         let uid = rustix::process::geteuid().as_raw();
+        let mounter = Mounter::default();
+        if mount_process {
+            let (ours, theirs) = UnixStream::pair().expect("pair");
+            assert!(mounter.attach(ours));
+            assert!(
+                !mounter.attach(UnixStream::pair().expect("pair").0),
+                "one only"
+            );
+            std::thread::spawn(move || {
+                while let Ok((body, _)) = recv_frame(&theirs, MAX_FRAME, 2) {
+                    let reply = match HolderRequest::decode(&body).map(|r| r.request) {
+                        Ok(Request::Status) => {
+                            success(vec![field("mount_key_slots", Field::Int(0))])
+                        }
+                        _ => fail(ErrorCode::Refused, "a stand-in"),
+                    };
+                    let _ = send_reply(&theirs, &reply);
+                }
+            });
+        }
         Arc::new(Shared {
             root: StoreRoot::new(std::env::temp_dir(), uid),
             vaults: Mutex::new(HashMap::new()),
             guesses: Mutex::new(Backoff::default()),
-            wiring,
+            mounter,
             sessions: Mutex::new(HashMap::new()),
             helper: PathBuf::from("/nonexistent/helper.sock"),
             mounts: Mutex::new(HashMap::new()),
@@ -1116,32 +1168,9 @@ mod tests {
         )
     }
 
-    /// A policy that says what the test wants; never shipped.
-    struct Everyone;
-
-    impl Wiring for Everyone {
-        fn decision(&self, _uid: u32) -> Option<Box<dyn crypthix_fs::decision::Decision>> {
-            struct Allow;
-            impl crypthix_fs::decision::Decision for Allow {
-                fn decide(
-                    &self,
-                    _: &crypthix_fs::decision::Caller,
-                    _: &[u8],
-                    _: crypthix_fs::decision::Operation,
-                ) -> crypthix_fs::decision::Verdict {
-                    crypthix_fs::decision::Verdict::Allow
-                }
-                fn class_of(&self, _: &[u8]) -> crypthix_fs::decision::PathClass {
-                    crypthix_fs::decision::PathClass::Ordinary
-                }
-            }
-            Some(Box::new(Allow))
-        }
-    }
-
     #[test]
-    fn without_a_policy_engine_a_mount_is_refused_with_the_reason_and_nothing_else_is_tried() {
-        let shared = shared_with(Box::new(NotWired));
+    fn without_a_mount_process_a_mount_is_refused_with_the_reason_and_nothing_else_is_tried() {
+        let shared = shared_with(false);
         let reply = ask_holder(
             &shared,
             Request::Mount {
@@ -1151,11 +1180,11 @@ mod tests {
         assert!(!reply.ok);
         assert_eq!(reply.code, Some(ErrorCode::Unavailable));
         assert!(
-            reply.message.contains("policy engine is not wired"),
+            reply.message.contains("mount process is not running"),
             "{}",
             reply.message
         );
-        // Even for a user whose vault is unlocked: the decision comes first.
+        // Even for a user whose vault is unlocked: the mount process is asked about first.
         assert!(shared.mounts.lock().expect("lock").is_empty());
         // Nothing is mounted, so there is nothing to take down.
         let reply = ask_holder(
@@ -1185,12 +1214,12 @@ mod tests {
         let Some(Field::Str(why)) = field("why") else {
             panic!("a reason")
         };
-        assert!(why.contains("not wired"), "{why}");
+        assert!(why.contains("mount process"), "{why}");
     }
 
     #[test]
-    fn with_a_policy_a_mount_still_needs_an_unlocked_vault_and_a_helper() {
-        let shared = shared_with(Box::new(Everyone));
+    fn with_a_mount_process_a_mount_still_needs_an_unlocked_vault_and_a_helper() {
+        let shared = shared_with(true);
         // Locked: the vault is asked for first.
         let reply = ask_holder(
             &shared,
@@ -1213,7 +1242,7 @@ mod tests {
 
     #[test]
     fn a_mounted_vault_is_not_locked_and_not_mounted_twice() {
-        let shared = shared_with(Box::new(Everyone));
+        let shared = shared_with(true);
         let _owner = open_slot(&shared, 1000, true);
         mounts(&shared).insert(
             1000,
@@ -1277,7 +1306,7 @@ mod tests {
     fn a_vault_the_owner_gave_up_does_not_keep_its_mount_from_the_next_unlock() {
         // The owner dropped the vault (a write it could not follow): the summary is empty, the
         // slot is stale and the mount entry is of a vault that is gone.
-        let shared = shared_with(Box::new(Everyone));
+        let shared = shared_with(true);
         let _owner = open_slot(&shared, 1000, false);
         mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
         let reply = ask_holder(&shared, Request::Lock);
@@ -1291,7 +1320,7 @@ mod tests {
 
     #[test]
     fn a_mount_whose_serving_thread_ended_is_reaped_and_the_vault_can_lock() {
-        let shared = shared_with(Box::new(Everyone));
+        let shared = shared_with(true);
         let _owner = open_slot(&shared, 1000, true);
         let ended = std::thread::spawn(|| ());
         while !ended.is_finished() {
@@ -1310,7 +1339,7 @@ mod tests {
 
     #[test]
     fn a_mount_that_cannot_be_taken_down_stays_in_the_table_and_no_lock_is_held_meanwhile() {
-        let shared = shared_with(Box::new(Everyone));
+        let shared = shared_with(true);
         let _owner = open_slot(&shared, 1000, true);
         mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
         // The helper is not there: the mount stays, and the reply says why.
@@ -1325,6 +1354,81 @@ mod tests {
             (false, Some(ErrorCode::Unavailable))
         );
         assert!(mounts(&shared).contains_key(&1000));
+    }
+
+    /// One user's unmount that waits on a slow helper holds no lock of the table: another
+    /// user's requests are answered meanwhile, and the wait for the helper is bounded by its
+    /// client's timeout.
+    #[test]
+    fn a_slow_unmount_of_one_user_does_not_hold_the_table_for_the_others() {
+        use std::os::unix::net::UnixListener;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/slow-helper-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("h.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let helper = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = recv_frame(&stream, 8192, 0).expect("a request");
+            std::thread::sleep(Duration::from_millis(1500));
+            let code = crypthix_fs::helper_proto::Status::NotMounted.code();
+            send_frame(&stream, &[code], &[]).expect("answer");
+        });
+        let shared = Arc::new(Shared {
+            root: StoreRoot::new(std::env::temp_dir(), 0),
+            vaults: Mutex::new(HashMap::new()),
+            guesses: Mutex::new(Backoff::default()),
+            sessions: Mutex::new(HashMap::new()),
+            mounter: Mounter::default(),
+            helper: socket,
+            mounts: Mutex::new(HashMap::new()),
+        });
+        let _owners = (
+            open_slot(&shared, 1000, true),
+            open_slot(&shared, 1001, true),
+        );
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        mounts(&shared).insert(1001, mounted_entry("/home/v/vault", None));
+        let unmounting = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                ask_holder(
+                    &shared,
+                    Request::Unmount {
+                        path: "/home/u/vault".into(),
+                    },
+                )
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        let other = handle(
+            &shared,
+            HolderRequest {
+                uid: 1001,
+                gid: 100,
+                request: Request::MountStatus,
+            },
+            Vec::new(),
+        );
+        assert!(other.ok);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "another user waited on the table: {:?}",
+            started.elapsed()
+        );
+        assert!(mounts(&shared).contains_key(&1001));
+        assert!(unmounting.join().expect("joins").ok, "taken down already");
+        assert!(!mounts(&shared).contains_key(&1000));
+        helper.join().expect("joins");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1349,7 +1453,7 @@ mod tests {
 
     #[test]
     fn a_mount_path_that_the_helper_would_refuse_is_refused_here_first() {
-        let shared = shared_with(Box::new(Everyone));
+        let shared = shared_with(true);
         for path in ["relative", "/a/../b", "/a//b", "/", ""] {
             let reply = ask_holder(&shared, Request::Mount { path: path.into() });
             assert_eq!(
@@ -1571,7 +1675,7 @@ mod tests {
             vaults: Mutex::new(HashMap::new()),
             guesses: Mutex::new(Backoff::default()),
             sessions: Mutex::new(HashMap::new()),
-            wiring: Box::new(crate::mount::NotWired),
+            mounter: Mounter::default(),
             helper: PathBuf::from("/nonexistent/helper.sock"),
             mounts: Mutex::new(HashMap::new()),
         });

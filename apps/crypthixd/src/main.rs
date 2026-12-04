@@ -1,5 +1,6 @@
 //! `crypthixd`: the daemon. `crypthixd [--store-root DIR] [--socket PATH]` runs the front
-//! process, which starts the key holder (`crypthixd key-holder --store-root DIR`) itself.
+//! process, which starts the mount process (`crypthixd mount-server --store-root DIR`) and the
+//! key holder (`crypthixd key-holder --store-root DIR`) itself.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -23,11 +24,16 @@ fn parse(args: &[String], takes_socket: bool) -> Result<(PathBuf, PathBuf), Stri
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    use crypthixd::{front, holder};
+    use crypthixd::{front, holder, mountproc};
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = if args.first().map(String::as_str) == Some("key-holder") {
+    let child: Option<fn(PathBuf) -> Result<(), String>> = match args.first().map(String::as_str) {
+        Some("key-holder") => Some(holder::run),
+        Some("mount-server") => Some(mountproc::run),
+        _ => None,
+    };
+    let result = if let Some(run) = child {
         match parse(&args[1..], false) {
-            Ok((root, _)) => holder::run(root),
+            Ok((root, _)) => run(root),
             Err(e) => Err(e),
         }
     } else {

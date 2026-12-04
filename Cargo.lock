@@ -603,6 +603,7 @@ dependencies = [
  "crypthix-fs",
  "crypthix-hardening",
  "crypthix-keys",
+ "crypthix-policy",
  "crypthix-store",
  "crypthix-types",
  "crypthix-vault",

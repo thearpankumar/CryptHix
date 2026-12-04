@@ -1,5 +1,5 @@
-//! The processes: a killed key holder, a killed daemon, a limit too low for secret memory, and
-//! the group commit across callers.
+//! The processes: a killed key holder or mount process, a killed daemon, a limit too low for
+//! secret memory, what each process holds, and the group commit across callers.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -8,7 +8,9 @@ use std::fs;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{BIN, PASSPHRASE, children, connect, get, make_store, me, put, spawn, unlock};
+use common::{
+    BIN, PASSPHRASE, child_as, children, connect, get, make_store, me, put, spawn, unlock,
+};
 use crypthix_api::json::Value;
 use crypthix_api::request::Request;
 
@@ -35,16 +37,16 @@ fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
     let mut client = connect(&daemon);
     assert!(unlock(&mut client, PASSPHRASE).ok);
     let front = daemon.child.id();
-    let holders = children(front);
+    let started = children(front);
     assert_eq!(
-        holders.len(),
-        1,
-        "the front has one child, the key holder: {holders:?}"
+        started.len(),
+        2,
+        "the front has two children, the key holder and the mount process: {started:?}"
     );
     // SAFETY-free kill: the shell's kill, since the crates forbid `unsafe` here.
     assert!(
         Command::new("kill")
-            .args(["-9", &holders[0].to_string()])
+            .args(["-9", &child_as(front, "key-holder").to_string()])
             .status()
             .expect("kill")
             .success()
@@ -69,7 +71,8 @@ fn a_killed_daemon_takes_its_key_holder_with_it() {
     let mut daemon = spawn(&env);
     let mut client = connect(&daemon);
     assert!(unlock(&mut client, PASSPHRASE).ok);
-    let holder = children(daemon.child.id())[0];
+    let holder = child_as(daemon.child.id(), "key-holder");
+    let mount_process = child_as(daemon.child.id(), "mount-server");
     assert!(
         Command::new("kill")
             .args(["-9", &daemon.child.id().to_string()])
@@ -81,6 +84,39 @@ fn a_killed_daemon_takes_its_key_holder_with_it() {
     wait_until("the key holder to leave", Duration::from_secs(10), || {
         !alive(holder)
     });
+    // The mount process's channel closes with the key holder, and it leaves too.
+    wait_until(
+        "the mount process to leave",
+        Duration::from_secs(10),
+        || !alive(mount_process),
+    );
+}
+
+/// A mount cannot be served without the mount process: losing it stops the daemon, as losing
+/// the key holder does.
+#[test]
+fn a_killed_mount_process_stops_the_daemon_and_removes_its_socket() {
+    if !common::can_run("a_killed_mount_process_stops_the_daemon_and_removes_its_socket") {
+        return;
+    }
+    let env = make_store("mountkill", me());
+    let mut daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let mount_process = child_as(daemon.child.id(), "mount-server");
+    assert!(
+        Command::new("kill")
+            .args(["-9", &mount_process.to_string()])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    wait_until("the daemon to stop", Duration::from_secs(10), || {
+        daemon.child.try_wait().expect("polls").is_some()
+    });
+    let status = daemon.child.try_wait().expect("polls").expect("exited");
+    assert_eq!(status.code(), Some(70), "{status:?}");
+    assert!(!env.socket.exists(), "the socket outlived the daemon");
 }
 
 #[test]
@@ -112,10 +148,11 @@ fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
 
 /// M-29: the key holder never forks, so no key reaches a child without `exec`. Seen from
 /// outside, not from its source text: after an unlock, a put and a get the key holder has no
-/// child process and exactly one process was started by the front (the holder itself).
+/// child process and the front started exactly two (the holder itself and the mount process,
+/// which has none either).
 #[test]
-fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_one() {
-    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_one")
+fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_two() {
+    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_two")
     {
         return;
     }
@@ -127,15 +164,19 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_one() {
     fs::create_dir_all(&work).expect("work");
     assert!(put(&mut client, &work, "a", b"alpha").ok);
     assert!(get(&mut client, &work, "a").0.ok);
-    let holders = children(daemon.child.id());
+    let started = children(daemon.child.id());
     assert_eq!(
-        holders.len(),
-        1,
-        "the front started one process: {holders:?}"
+        started.len(),
+        2,
+        "the front started two processes: {started:?}"
     );
     assert!(
-        children(holders[0]).is_empty(),
+        children(child_as(daemon.child.id(), "key-holder")).is_empty(),
         "the key holder has a child process"
+    );
+    assert!(
+        children(child_as(daemon.child.id(), "mount-server")).is_empty(),
+        "the mount process has a child process"
     );
 }
 
@@ -300,4 +341,152 @@ fn the_front_checks_the_peer_again_before_it_reads_each_request_and_admits_at_ac
     assert!(
         serve.contains("recv_frame(stream") && serve.find("recv_frame").expect("reads") < recheck
     );
+}
+
+/// M-29, M-56, TB-13: the key holder has no code path that parses the kernel's file-system
+/// protocol. What it reaches of `crypthix_fs` is the helper's client, the vault as a backend and
+/// the key holder's side of the vault channel, none of which names the protocol's parser
+/// (`fuse`, the handlers, the `fuser` crate); only the mount process does, and the key holder's
+/// entry point never reaches the mount process's code.
+#[test]
+fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_kernel() {
+    fn code(source: &str) -> String {
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let parser = ["fuser", "FuseFs", "FsCore", "fuse::", "handlers", "Session"];
+    let holder_side = [
+        ("holder.rs", code(include_str!("../src/holder.rs"))),
+        ("mount.rs", code(include_str!("../src/mount.rs"))),
+        (
+            "remote.rs",
+            code(include_str!("../../../crates/access/fs/src/remote.rs")),
+        ),
+        (
+            "vault_backend.rs",
+            code(include_str!(
+                "../../../crates/access/fs/src/vault_backend.rs"
+            )),
+        ),
+    ];
+    for (name, source) in &holder_side {
+        for word in parser {
+            assert!(!source.contains(word), "{name} names {word}");
+        }
+        for module in ["mountproc", "crate::policy", "crypthix_policy"] {
+            assert!(!source.contains(module), "{name} reaches {module}");
+        }
+        for (at, _) in source.match_indices("crypthix_fs::") {
+            let rest = &source[at + "crypthix_fs::".len()..];
+            let used: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '{')
+                .collect();
+            assert!(
+                ["helper_client", "helper_proto", "remote", "vault_backend"]
+                    .contains(&used.as_str()),
+                "{name} uses crypthix_fs::{used}"
+            );
+        }
+    }
+    // The vault channel's server side and the vault backend reach nothing of the parser inside
+    // their own crate either.
+    for (name, source) in &holder_side[2..] {
+        for module in [
+            "crate::fuse",
+            "crate::handlers",
+            "crate::request",
+            "crate::staging",
+        ] {
+            assert!(!source.contains(module), "{name} reaches {module}");
+        }
+    }
+    let mount_process = code(include_str!("../src/mountproc.rs"));
+    assert!(mount_process.contains("crypthix_fs::fuse::{FuseFs, session}"));
+    assert!(!mount_process.contains("vault_backend") && !mount_process.contains("crypthix_keys"));
+    let main = code(include_str!("../src/main.rs"));
+    assert!(main.contains("Some(\"key-holder\") => Some(holder::run)"));
+    assert!(main.contains("Some(\"mount-server\") => Some(mountproc::run)"));
+}
+
+/// The mount process holds no key, is non-dumpable, and refuses a mount it cannot decide: run
+/// alone, as the front starts it, with its channel in a test's hand.
+#[test]
+fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_load() {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    use crypthix_api::fds::{recv_frame, send_frame};
+    use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
+    use crypthix_api::request::{ErrorCode, Field};
+
+    let base = common::folder("mountproc");
+    let (ours, theirs) = UnixStream::pair().expect("pair");
+    let mut child = Command::new(BIN)
+        .args(["mount-server", "--store-root"])
+        .arg(base.join("missing-store"))
+        .env_clear()
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("starts");
+    ours.set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    let call = |order: &HolderRequest, fds: &[std::os::fd::BorrowedFd<'_>]| {
+        send_frame(&ours, &order.encode().expect("encodes"), fds).expect("sent");
+        let (body, _) = recv_frame(&ours, MAX_FRAME, 0).expect("an answer");
+        HolderReply::decode(&body).expect("decodes")
+    };
+    let (ready, _) = recv_frame(&ours, MAX_FRAME, 0).expect("ready");
+    assert!(HolderReply::decode(&ready).expect("decodes").ok);
+    let status = call(
+        &HolderRequest {
+            uid: me(),
+            gid: 0,
+            request: Request::Status,
+        },
+        &[],
+    );
+    let field = |name: &str| {
+        status
+            .fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(field("mount_key_slots"), Some(Field::Int(0)));
+    assert_eq!(field("mount_core_dumps"), Some(Field::Bool(false)));
+    // A mount for a user whose vault folder (and so policy) cannot be read is refused, and the
+    // descriptors it came with are let go.
+    let device = fs::File::open("/dev/null").expect("open");
+    let (channel, far) = UnixStream::pair().expect("pair");
+    let refused = call(
+        &HolderRequest {
+            uid: me(),
+            gid: 0,
+            request: Request::Mount {
+                path: "/home/u/vault".into(),
+            },
+        },
+        &[device.as_fd(), channel.as_fd()],
+    );
+    assert_eq!(refused.code, Some(ErrorCode::Refused), "{refused:?}");
+    drop(channel);
+    far.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut byte = [0_u8; 1];
+    assert_eq!(
+        std::io::Read::read(&mut &far, &mut byte).expect("closed"),
+        0,
+        "the mount process kept the channel of a mount it refused"
+    );
+    // Its channel closed, it leaves.
+    drop(ours);
+    let status = child.wait().expect("exits");
+    assert!(status.success(), "{status:?}");
 }

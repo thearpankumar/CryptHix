@@ -36,8 +36,8 @@ SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 
 # CAP_SYS_PTRACE and no other capability (OQ-7): in Degraded mode the daemon reads the caller's
-# identity from /proc (M-20), which a later item does. Until then the front drops it at start
-# and the key holder drops it at once.
+# identity from /proc (M-20). The mount process, which decides each request of the mount, keeps
+# it; the front drops it once it has started the mount process, and the key holder at once.
 CapabilityBoundingSet=CAP_SYS_PTRACE
 AmbientCapabilities=CAP_SYS_PTRACE
 NoNewPrivileges=yes
