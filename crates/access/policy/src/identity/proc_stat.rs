@@ -16,6 +16,11 @@ pub struct ProcStat {
     pub state: u8,
     /// The controlling terminal's device number (0 for none).
     pub tty_nr: i64,
+    /// Where `exec` placed the image: `startcode`, `endcode`, `startstack`, `arg_start`,
+    /// `arg_end`, `env_start` and `env_end` (fields 26 to 28 and 48 to 51). An `exec` sets them
+    /// anew, also of the same file, so a change between two reads is a new program image. The
+    /// kernel shows zeros to a reader that may not trace the process.
+    pub exec_layout: [u64; 7],
 }
 
 impl ProcStat {
@@ -34,22 +39,30 @@ impl ProcStat {
             .rposition(|byte| *byte == b')')
             .ok_or(IdentityError::Malformed)?;
         let rest = std::str::from_utf8(&text[close + 1..]).map_err(|_| IdentityError::Malformed)?;
-        let fields: Vec<&str> = rest.split_ascii_whitespace().take(20).collect();
-        // state is field 3 of the file, so field 22 (starttime) is the 20th after the name.
-        let [state, ppid, _, _, tty_nr, .., start] = fields.as_slice() else {
+        let fields: Vec<&str> = rest.split_ascii_whitespace().take(49).collect();
+        // state is field 3 of the file, so field n is at index n - 3 after the name.
+        if fields.len() != 49 {
+            return Err(IdentityError::Malformed);
+        }
+        let [state, ppid, _, _, tty_nr, ..] = fields.as_slice() else {
             return Err(IdentityError::Malformed);
         };
-        if fields.len() != 20 {
-            return Err(IdentityError::Malformed);
+        let number = |index: usize| -> Result<u64, IdentityError> {
+            fields[index].parse().map_err(|_| IdentityError::Malformed)
+        };
+        let mut exec_layout = [0; 7];
+        for (slot, index) in exec_layout.iter_mut().zip([23, 24, 25, 45, 46, 47, 48]) {
+            *slot = number(index)?;
         }
         let &[state] = state.as_bytes() else {
             return Err(IdentityError::Malformed);
         };
         Ok(Self {
             ppid: ppid.parse().map_err(|_| IdentityError::Malformed)?,
-            start_ticks: start.parse().map_err(|_| IdentityError::Malformed)?,
+            start_ticks: number(19)?,
             state,
             tty_nr: tty_nr.parse().map_err(|_| IdentityError::Malformed)?,
+            exec_layout,
         })
     }
 }
@@ -58,7 +71,7 @@ impl ProcStat {
 mod tests {
     use super::*;
 
-    const REAL: &[u8] = b"4242 (sleep) S 4000 4242 4000 34816 4242 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 5632000 99 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n";
+    const REAL: &[u8] = b"4242 (sleep) S 4000 4242 4000 34816 4242 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 5632000 99 18446744073709551615 11 12 13 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0 0 0 0 14 15 16 17 0\n";
 
     #[test]
     fn reads_the_fields() {
@@ -67,12 +80,24 @@ mod tests {
         assert_eq!(stat.start_ticks, 987_654);
         assert_eq!(stat.state, b'S');
         assert_eq!(stat.tty_nr, 34816);
+        assert_eq!(stat.exec_layout, [11, 12, 13, 14, 15, 16, 17]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_exec_layout_is_where_the_kernel_put_the_arguments_and_environment() {
+        let stat =
+            ProcStat::parse(&std::fs::read("/proc/self/stat").expect("stat")).expect("parses");
+        let [_, _, _, arg_start, arg_end, env_start, env_end] = stat.exec_layout;
+        let len = |name| std::fs::read(name).expect("reads").len() as u64;
+        assert_eq!(arg_end - arg_start, len("/proc/self/cmdline"));
+        assert_eq!(env_end - env_start, len("/proc/self/environ"));
     }
 
     #[test]
     fn a_name_with_spaces_and_parentheses_cannot_move_the_fields() {
         // The process named itself so that a naive split reads another start time and parent.
-        let after_name = format!("R 5{} 424242 1 1\n", " 0".repeat(17));
+        let after_name = format!("R 5{} 424242{}\n", " 0".repeat(17), " 1".repeat(29));
         let text = format!("7 (a) S 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 111 ) S 9) {after_name}");
         let text = text.as_bytes();
         let stat = ProcStat::parse(text).expect("parses");

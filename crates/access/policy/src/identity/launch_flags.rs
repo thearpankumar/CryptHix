@@ -66,6 +66,10 @@ pub enum LaunchFlag {
     /// base directory, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`) is not
     /// the user's own.
     UnlistedVariable,
+    /// Its executable is on a file system the kernel does not keep itself (FUSE, NFS, CIFS, 9P,
+    /// Ceph, AFS or any type not known to be local), whose server can show the daemon an owner
+    /// and bytes that are not what runs.
+    UntrustedFileSystem,
 }
 
 /// The set of [`LaunchFlag`]s of one launch.

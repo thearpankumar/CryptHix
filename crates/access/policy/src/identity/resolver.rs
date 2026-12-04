@@ -4,7 +4,9 @@
 //! directory is opened second and checked against the pidfd (a pidfd that has not signalled is a
 //! process that has not exited, so its PID has not been given to another and the directory is
 //! its own); every read goes through that directory descriptor; the start time, the parent, the
-//! executable's device and inode and the pidfd are checked again at the end. One thing the
+//! executable's device and inode, where `exec` placed the image, the tracer, the user IDs, the
+//! command line, the environment and the pidfd are checked again at the end, for the caller and
+//! for each parent, so a new `exec` of the same file is seen too. One thing the
 //! kernel cannot give: a PID that was already recycled before `pidfd_open` is the new process,
 //! and the caller of this function, which took the PID from a request that was being served,
 //! must have taken it while the caller waited (the FUSE request blocks its sender).
@@ -24,8 +26,9 @@ use crypthix_crypto::label::HashLabel;
 
 use crate::identity::{
     Ancestor, Ancestry, ExeHash, ExeStat, FileId, HardeningMode, HashCache, IdentityError,
-    LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, MAX_STAT_LEN, MAX_STATUS_LEN,
-    NamespaceIds, Placement, ProcStat, ProcStatus, ProcessIdentity, ProgramId, parse_cgroup,
+    LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, MAX_STAT_LEN,
+    MAX_STATUS_LEN, NamespaceIds, Placement, ProcStat, ProcStatus, ProcessIdentity, ProgramId,
+    parse_cgroup,
 };
 
 /// The longest chain of parents followed.
@@ -106,7 +109,21 @@ struct Target {
 struct Held {
     target: Target,
     stat: ProcStat,
+    status: ProcStatus,
     exe: FileId,
+    environ: Option<Vec<u8>>,
+    cmdline: Option<Vec<u8>>,
+}
+
+/// What one process shows, read alike for the caller and for each parent.
+struct Inspected {
+    held: Held,
+    program: ProgramId,
+    exe_path: Vec<u8>,
+    exe_protected: bool,
+    launch: LaunchFlags,
+    placement: Placement,
+    cached: bool,
 }
 
 impl Target {
@@ -274,6 +291,37 @@ fn next_hop(collected: usize, ppid: u32) -> Hop {
     }
 }
 
+/// File system types (`statfs` magic numbers) whose files the kernel keeps itself, so their
+/// owner, mode and bytes are what runs: ext2 to ext4, XFS, Btrfs, tmpfs, ramfs, F2FS, squashfs,
+/// EROFS, overlayfs, ZFS and bcachefs. Any other type (FUSE, NFS, CIFS and SMB, 9P, Ceph, AFS and
+/// any not known) is served by a process or a host that can show the daemon something else.
+const TRUSTED_FILE_SYSTEMS: [u64; 11] = [
+    0xEF53,
+    0x5846_5342,
+    0x9123_683E,
+    0x0102_1994,
+    0x8584_58F6,
+    0xF2F5_2010,
+    0x7371_7368,
+    0xE0F5_E1E2,
+    0x794C_7630,
+    0x2FC1_2FC1,
+    0xCA45_1A4E,
+];
+
+fn is_trusted_file_system(magic: u64) -> bool {
+    TRUSTED_FILE_SYSTEMS.contains(&magic)
+}
+
+/// Whether `file` lives on a file system of [`TRUSTED_FILE_SYSTEMS`]; a failed `fstatfs` is not.
+fn on_trusted_file_system(file: &File) -> bool {
+    fs::fstatfs(file).is_ok_and(|stat| {
+        // shortcut: a 32-bit target with a signed f_type sees high magics as negative and so
+        // untrusted (fails closed); widen with a mask if such a target is supported.
+        u64::try_from(stat.f_type).is_ok_and(is_trusted_file_system)
+    })
+}
+
 fn ensure_same_start(first: u64, second: u64) -> Result<(), IdentityError> {
     if first == second {
         Ok(())
@@ -418,51 +466,24 @@ impl Resolver {
         thread: Option<&OwnedFd>,
         target: Target,
     ) -> Result<ProcessIdentity, IdentityError> {
-        let stat = target.stat()?;
-        let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
-        if stat.state == b'Z' || stat.state == b'X' {
-            return Err(IdentityError::Exited);
-        }
-        let exe_file = target.open_exe()?;
-        let exe_meta = exe_file.metadata()?;
-        let exe_id = file_id(&exe_meta);
-        let exe_path = fs::readlinkat(&target.dir, "exe", Vec::new())
-            .map_err(|e| io_error(e.raw_os_error()))?
-            .into_bytes();
-        let exe_stat = stat_of(&exe_file)?;
-        let (hash, cached) = self.exe_hash(exe_file, exe_stat)?;
-        if cached {
+        let inspected = self.inspect(target)?;
+        if inspected.cached {
             self.stats.cache_hits += 1;
         } else {
             self.stats.cold_hashes += 1;
         }
-
-        let mut launch = LaunchFlags::none();
-        launch.add_exe_path(&exe_path);
-        launch.add_tracer(status.tracer_pid);
-        let uid = status.uids[0];
-        match target.read("environ", MAX_ENVIRON_LEN) {
-            Ok(environ) => launch.add_environ(&environ, uid, || self.homes.home(uid)),
-            Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
-        }
-        match target.read("cmdline", MAX_CMDLINE_LEN) {
-            Ok(cmdline) => launch.add_cmdline(&exe_path, &cmdline, || {
-                // An input that cannot be read is not a terminal.
-                fs::readlinkat(&target.dir, "fd/0", Vec::new()).is_ok_and(|link| {
-                    let link = link.as_bytes();
-                    link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty")
-                })
-            }),
-            Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
-        }
-        let cgroup = parse_cgroup(&target.read("cgroup", MAX_CGROUP_LEN)?)?;
-        let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
-
-        let mut held = vec![Held {
-            target,
-            stat,
-            exe: exe_id,
-        }];
+        let cgroup = parse_cgroup(&inspected.held.target.read("cgroup", MAX_CGROUP_LEN)?)?;
+        let Inspected {
+            held: first,
+            program,
+            exe_path,
+            exe_protected,
+            launch,
+            placement,
+            ..
+        } = inspected;
+        let (stat, uids) = (first.stat, first.status.uids);
+        let mut held = vec![first];
         let (ancestors, ancestry) = self.walk_ancestors(&mut held)?;
 
         #[cfg(test)]
@@ -474,15 +495,13 @@ impl Resolver {
         for link in &held {
             Self::recheck(link)?;
         }
-        let mode_bits = exe_meta.mode();
-        let exe_protected = exe_meta.uid() == 0 && mode_bits & 0o022 == 0;
         Ok(ProcessIdentity {
             pid,
             start_ticks: stat.start_ticks,
-            program: ProgramId { file: exe_id, hash },
+            program,
             exe_path,
             exe_protected,
-            uids: status.uids,
+            uids,
             cgroup,
             ancestors,
             ancestry,
@@ -493,9 +512,77 @@ impl Resolver {
         })
     }
 
-    /// The hash of the executable `file`, from the cache when the file is as it was.
-    fn exe_hash(&mut self, file: File, stat: ExeStat) -> Result<(ExeHash, bool), IdentityError> {
-        if let Some(hash) = self.cache.get(&stat) {
+    /// Reads what identifies the process `target` and how it was launched (M-3, M-17): its
+    /// program, the launch flags, its namespaces, and what the final check compares.
+    fn inspect(&mut self, target: Target) -> Result<Inspected, IdentityError> {
+        let stat = target.stat()?;
+        let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
+        if stat.state == b'Z' || stat.state == b'X' {
+            return Err(IdentityError::Exited);
+        }
+        let exe_file = target.open_exe()?;
+        let exe_meta = exe_file.metadata()?;
+        let exe_id = file_id(&exe_meta);
+        let trusted_fs = on_trusted_file_system(&exe_file);
+        let exe_path = fs::readlinkat(&target.dir, "exe", Vec::new())
+            .map_err(|e| io_error(e.raw_os_error()))?
+            .into_bytes();
+        let exe_stat = stat_of(&exe_file)?;
+        let (hash, cached) = self.exe_hash(exe_file, exe_stat, trusted_fs)?;
+
+        let mut launch = LaunchFlags::none();
+        launch.add_exe_path(&exe_path);
+        launch.add_tracer(status.tracer_pid);
+        if !trusted_fs {
+            launch.insert(LaunchFlag::UntrustedFileSystem);
+        }
+        let uid = status.uids[0];
+        let environ = target.read("environ", MAX_ENVIRON_LEN).ok();
+        match &environ {
+            Some(environ) => launch.add_environ(environ, uid, || self.homes.home(uid)),
+            None => launch.insert(LaunchFlag::EnvironmentUnreadable),
+        }
+        let cmdline = target.read("cmdline", MAX_CMDLINE_LEN).ok();
+        match &cmdline {
+            Some(cmdline) => launch.add_cmdline(&exe_path, cmdline, || {
+                // An input that cannot be read is not a terminal.
+                fs::readlinkat(&target.dir, "fd/0", Vec::new()).is_ok_and(|link| {
+                    let link = link.as_bytes();
+                    link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty")
+                })
+            }),
+            None => launch.insert(LaunchFlag::EnvironmentUnreadable),
+        }
+        let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
+        let mode_bits = exe_meta.mode();
+        Ok(Inspected {
+            held: Held {
+                target,
+                stat,
+                status,
+                exe: exe_id,
+                environ,
+                cmdline,
+            },
+            program: ProgramId { file: exe_id, hash },
+            exe_path,
+            exe_protected: trusted_fs && exe_meta.uid() == 0 && mode_bits & 0o022 == 0,
+            launch,
+            placement,
+            cached,
+        })
+    }
+
+    /// The hash of the executable `file`, from the cache when the file is as it was and lives
+    /// on a file system the kernel keeps (`trusted_fs`); any other is hashed each time and never
+    /// cached.
+    fn exe_hash(
+        &mut self,
+        file: File,
+        stat: ExeStat,
+        trusted_fs: bool,
+    ) -> Result<(ExeHash, bool), IdentityError> {
+        if trusted_fs && let Some(hash) = self.cache.get(&stat) {
             return Ok((hash, true));
         }
         if stat.size > self.remaining {
@@ -503,6 +590,9 @@ impl Resolver {
         }
         let hash = hash_file(file, &stat)?;
         self.remaining -= stat.size;
+        if !trusted_fs {
+            return Ok((hash, false));
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -528,54 +618,45 @@ impl Resolver {
                 Hop::Cut => return Ok((ancestors, Ancestry::TooDeep)),
                 Hop::Follow => {}
             }
-            let Ok(link) = self.hold(ppid) else {
+            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(target)) else {
                 return Ok((ancestors, Ancestry::Unreadable));
             };
-            let program = link.1;
             ancestors.push(Ancestor {
                 pid: ppid,
-                start_ticks: link.0.stat.start_ticks,
-                program,
+                start_ticks: link.held.stat.start_ticks,
+                program: link.program,
+                launch: link.launch,
+                placement: link.placement,
             });
             let top = ppid == 1;
-            held.push(link.0);
+            held.push(link.held);
             if top {
                 return Ok((ancestors, Ancestry::Complete));
             }
         }
     }
 
-    fn hold(&mut self, pid: u32) -> Result<(Held, ProgramId), IdentityError> {
-        let target = Target::open(pid)?;
-        let stat = target.stat()?;
-        let exe_file = target.open_exe()?;
-        let exe_id = file_id(&exe_file.metadata()?);
-        let exe_stat = stat_of(&exe_file)?;
-        let (hash, _) = self.exe_hash(exe_file, exe_stat)?;
-        let program = ProgramId { file: exe_id, hash };
-        Ok((
-            Held {
-                target,
-                stat,
-                exe: exe_id,
-            },
-            program,
-        ))
-    }
-
     /// The final checks of one held process: still running, same start time, same parent, same
-    /// executable file.
+    /// image (a new `exec`, of the same file too, places it anew), same executable file, same
+    /// tracer and user IDs, same command line and environment. Any difference is a changed
+    /// process.
     fn recheck(link: &Held) -> Result<(), IdentityError> {
         link.target.ensure_running()?;
         let again = link.target.stat()?;
         ensure_same_start(link.stat.start_ticks, again.start_ticks)?;
-        if again.ppid != link.stat.ppid {
-            return Err(IdentityError::Changed);
+        let status = ProcStatus::parse(&link.target.read("status", MAX_STATUS_LEN)?)?;
+        let same = again.ppid == link.stat.ppid
+            && again.exec_layout == link.stat.exec_layout
+            && link.target.exe_file_id()? == link.exe
+            && status.tracer_pid == link.status.tracer_pid
+            && status.uids == link.status.uids
+            && link.target.read("environ", MAX_ENVIRON_LEN).ok() == link.environ
+            && link.target.read("cmdline", MAX_CMDLINE_LEN).ok() == link.cmdline;
+        if same {
+            Ok(())
+        } else {
+            Err(IdentityError::Changed)
         }
-        if link.target.exe_file_id()? != link.exe {
-            return Err(IdentityError::Changed);
-        }
-        Ok(())
     }
 }
 
@@ -800,6 +881,37 @@ mod tests {
     }
 
     #[test]
+    fn a_re_exec_of_the_same_binary_during_resolution_fails_closed() {
+        // The program file, the start time and the parent stay the same; the command line does not.
+        let mut child = start(
+            command("sh")
+                .args(["-c", "read line; exec sh -c 'read again'"])
+                .stdin(Stdio::piped()),
+        );
+        let pid = child.0.id();
+        // Held open here, so the new image waits in its own read after the hook drops its copy.
+        let pipe = File::from(OwnedFd::from(child.0.stdin.take().expect("piped")));
+        let mut stdin = pipe.try_clone().expect("clone");
+        let cmdline = format!("/proc/{pid}/cmdline");
+        let mut resolver = Resolver::new().expect("resolver");
+        super::hook::set(Box::new(move || {
+            stdin.write_all(b"go\n").expect("write");
+            stdin.flush().expect("flush");
+            for _ in 0..2000 {
+                if std::fs::read(&cmdline).is_ok_and(|now| now == b"sh\0-c\0read again\0") {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the child never exec'd");
+        }));
+        let result = resolver.resolve(pid).map(|_| ());
+        super::hook::clear();
+        drop(pipe);
+        assert_eq!(result, Err(IdentityError::Changed));
+    }
+
+    #[test]
     fn the_launch_environment_and_the_parent_chain_are_read() {
         let child = start(
             command("sh")
@@ -960,13 +1072,19 @@ mod tests {
     #[test]
     fn the_final_check_refuses_a_forged_start_time_parent_or_executable() {
         let child = sleeper();
-        let target = Target::open(child.0.id()).expect("opens");
-        let stat = target.stat().expect("stat");
-        let exe = target.exe_file_id().expect("exe");
+        let mut resolver = Resolver::new().expect("resolver");
+        let first = resolver
+            .inspect(Target::open(child.0.id()).expect("opens"))
+            .expect("inspects")
+            .held;
+        let (stat, exe) = (first.stat, first.exe);
         let held = |stat: ProcStat, exe: FileId| Held {
             target: Target::open(child.0.id()).expect("opens"),
             stat,
+            status: first.status,
             exe,
+            environ: first.environ.clone(),
+            cmdline: first.cmdline.clone(),
         };
         assert_eq!(Resolver::recheck(&held(stat, exe)), Ok(()));
         let reused = ProcStat {
@@ -993,6 +1111,104 @@ mod tests {
             Resolver::recheck(&held(stat, other)),
             Err(IdentityError::Changed)
         );
+        let mut relaid = stat;
+        relaid.exec_layout[3] += 1;
+        assert_eq!(
+            Resolver::recheck(&held(relaid, exe)),
+            Err(IdentityError::Changed)
+        );
+        for change in [
+            |held: &mut Held| held.status.tracer_pid += 1,
+            |held: &mut Held| held.status.uids[1] += 1,
+            |held: &mut Held| held.environ = None,
+            |held: &mut Held| held.cmdline = Some(b"other\0".to_vec()),
+        ] {
+            let mut link = held(stat, exe);
+            change(&mut link);
+            assert_eq!(Resolver::recheck(&link), Err(IdentityError::Changed));
+        }
+    }
+
+    #[test]
+    fn each_parent_is_checked_like_the_caller() {
+        // The shell is started with a loader variable and starts the sleeper without it.
+        let child = start(
+            command("sh")
+                .args(["-c", "env -u LD_PRELOAD sleep 30; true"])
+                .env("LD_PRELOAD", "/nonexistent.so"),
+        );
+        let mut sleep_pid = None;
+        for _ in 0..2000 {
+            sleep_pid = children_of(child.0.id()).first().copied();
+            let exe = sleep_pid.and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
+            if exe.is_some_and(|exe| exe.ends_with("sleep")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver
+            .resolve(sleep_pid.expect("a child"))
+            .expect("resolves");
+        let harmless = [LaunchFlag::UnparsedArguments];
+        assert!(
+            !identity.launch.any_except(&harmless),
+            "{:?}",
+            identity.launch
+        );
+        let parent = identity.ancestors[0];
+        assert_eq!(parent.pid, child.0.id());
+        assert!(
+            parent.launch.contains(LaunchFlag::LoaderEnvironment),
+            "{parent:?}"
+        );
+        assert_eq!(parent.placement, Placement::Host);
+    }
+
+    #[test]
+    fn only_file_systems_the_kernel_keeps_are_trusted() {
+        for local in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994] {
+            assert!(is_trusted_file_system(local), "{local:#x}");
+        }
+        // FUSE, NFS, CIFS, SMB, SMB2, 9P, Ceph, AFS, kAFS, and an unknown type.
+        for served in [
+            0x6573_5546,
+            0x6969,
+            0xFF53_4D42,
+            0x517B,
+            0xFE53_4D42,
+            0x0102_1997,
+            0x00C3_6400,
+            0x5346_414F,
+            0x6B41_4653,
+            0,
+        ] {
+            assert!(!is_trusted_file_system(served), "{served:#x}");
+        }
+        assert!(on_trusted_file_system(
+            &File::open(sleep_path()).expect("open")
+        ));
+        assert!(!on_trusted_file_system(
+            &File::open("/proc/self/stat").expect("open")
+        ));
+    }
+
+    #[test]
+    fn an_executable_on_an_untrusted_file_system_is_never_cached() {
+        let path = sleep_path();
+        let mut resolver = Resolver::new().expect("resolver");
+        resolver.cache = HashCache::with_racy_nanos(0);
+        resolver.remaining = MAX_HASH_BYTES_PER_RESOLVE;
+        let file = || File::open(&path).expect("open");
+        let stat = stat_of(&file()).expect("fstat");
+        for _ in 0..2 {
+            let (hash, cached) = resolver.exe_hash(file(), stat, false).expect("hashes");
+            assert_eq!(hash, independent_hash(&path));
+            assert!(!cached);
+        }
+        assert!(resolver.cache.get(&stat).is_none());
+        resolver.exe_hash(file(), stat, true).expect("hashes");
+        assert!(resolver.exe_hash(file(), stat, true).expect("hashes").1);
     }
 
     #[test]

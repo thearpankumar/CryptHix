@@ -16,7 +16,10 @@ pub enum HardeningMode {
     Degraded,
 }
 
-/// A process in the chain above the caller.
+/// A process in the chain above the caller, checked as the caller is: its launch and its
+/// namespaces are read and read again at the end. A rule that matches through an ancestor must
+/// refuse one whose launch is untrusted or that is not in the daemon's namespaces, as it refuses
+/// such a caller, and treat the chain above it as unknown.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ancestor {
@@ -26,6 +29,10 @@ pub struct Ancestor {
     pub start_ticks: u64,
     /// Its program.
     pub program: ProgramId,
+    /// Its launch-environment check (M-17).
+    pub launch: LaunchFlags,
+    /// Whether it lives in the daemon's namespaces.
+    pub placement: Placement,
 }
 
 /// Whether the chain of ancestors reaches the top.
@@ -59,8 +66,9 @@ pub struct ProcessIdentity {
     /// The executable's path as the kernel gives it, for display and for rules by path. Never an
     /// identity alone.
     pub exe_path: Vec<u8>,
-    /// Whether the executable is owned by root and writable by no one else, which a rule by path
-    /// needs (M-3: a binary in a user-writable place can be replaced).
+    /// Whether the executable is owned by root and writable by no one else, on a file system the
+    /// kernel keeps itself, which a rule by path needs (M-3: a binary in a user-writable place can
+    /// be replaced, and a FUSE or network file system can show any owner).
     pub exe_protected: bool,
     /// Real, effective, saved and file-system user IDs.
     pub uids: [u32; 4],

@@ -550,6 +550,7 @@ mod tests {
             LaunchFlag::ToolOverride,
             LaunchFlag::UnparsedOptions,
             LaunchFlag::UnlistedVariable,
+            LaunchFlag::UntrustedFileSystem,
         ] {
             let mut caller = identity("/usr/bin/ssh", 1);
             let mut flags = LaunchFlags::none();
