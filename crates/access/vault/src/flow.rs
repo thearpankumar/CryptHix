@@ -1,7 +1,7 @@
 //! The order of a write: lock, commit, root, device state (FS-87, FS-81, M-44).
 //!
 //! The functions here take the proof that the writer lock is held (`&WriterLock`) and are the
-//! only place the CLI turns a landed root into an updated device state. The commit puts the
+//! only place the CLI and the daemon turn a landed root into an updated device state. The commit puts the
 //! root with a no-replace link (the compare-and-swap); only after that put is accepted and the
 //! root read back through every check does the device state move, by temp file, fsync, rename
 //! and folder fsync. A crash between the root and the state leaves the state one root behind,
@@ -67,7 +67,13 @@ fn finish(
         &ctx.set,
         &ctx.certificates,
         &LastAccepted::Root(opened.root.accepted()),
-    )?;
+    )
+    .map_err(|error| {
+        VaultError::Behind(format!(
+            "the root landed but did not verify as the root that was written ({error}); the vault \
+             must be opened again"
+        ))
+    })?;
     let state = state_after(
         &root,
         &ctx.config,
@@ -75,9 +81,9 @@ fn finish(
         opened.opened_slot.as_ref(),
     );
     write_state(fs, &ctx.state_key, &state).map_err(|error| {
-        VaultError::Failed(format!(
-            "the root landed but the device state could not be updated ({error:?}); the next \
-             command catches the state up"
+        VaultError::Behind(format!(
+            "the root landed but the device state could not be updated ({error:?}); opening the \
+             vault again catches the state up"
         ))
     })?;
     Ok(Landed { root, state, epoch })
@@ -134,13 +140,14 @@ pub fn rotate(
     now: u64,
 ) -> Result<(Landed, RotateStats), VaultError> {
     let ctx = &opened.ctx;
-    // The CLI retires no epoch (it cannot walk the retained roots, which only the daemon does),
+    // Neither the CLI nor the daemon retires an epoch (that needs the walk of the retained roots of
+    // E8, DEK rotation and epoch retirement),
     // so every epoch of the list stays live and a list of MAX_EPOCHS refuses one more. Say so
     // before a key file is made for nothing.
     if opened.root.epochs().len() >= MAX_EPOCHS {
         return Err(VaultError::Failed(format!(
-            "the vault lists {MAX_EPOCHS} epochs and the command line retires none, so it cannot \
-             rotate again; retiring an epoch needs the daemon's walk of the retained roots"
+            "the vault lists {MAX_EPOCHS} epochs and nothing retires one yet, so it cannot \
+             rotate again; retiring an epoch comes with E8's walk of the retained roots"
         )));
     }
     let made = new_epoch(
@@ -175,8 +182,8 @@ pub fn rotate(
         features: Features::EMPTY,
         now,
     };
-    // Nothing is retired from the command line: a retained root may still list an epoch live and
-    // only the daemon walks the retained roots, so every epoch is listed as needed.
+    // Nothing is retired here: a retained root may still list an epoch live and
+    // only E8 will walk the retained roots, so every epoch is listed as needed.
     let needed: Vec<_> = opened
         .root
         .epochs()

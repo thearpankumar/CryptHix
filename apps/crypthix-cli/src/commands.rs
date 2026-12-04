@@ -8,17 +8,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crypthix_core::blob::ObjectClass;
-use crypthix_core::index::{EntryKind, FileEntry, IndexPath};
-use crypthix_core::manifest::ManifestSigner;
-use crypthix_core::read::{ParallelStop, TreeRoots, VaultReader, WalkLimits, referenced_shards};
-use crypthix_core::table::PackCache;
+use crypthix_core::index::IndexPath;
 use crypthix_core::write::Change;
 use crypthix_crypto::key::Passphrase;
 use crypthix_crypto::secure_mem;
 use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::{Credential, TARGET, calibrate, measure_derivation};
 use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock};
-use crypthix_types::backend::ReadMode;
 use crypthix_types::id::{VaultId, crockford};
 
 use crate::args::{Command, Global};
@@ -28,12 +24,10 @@ use crate::hardening;
 use crate::init::{InitParams, init_into};
 use crate::secret_input::{self, MIN_BITS};
 use crate::session::{Opened, Trust, hex, open_vault, parse_hex16};
+use crypthix_vault::read;
 
 /// How long a writer waits for the vault's lock before it says another writer holds it.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
-
-/// The bytes of verified packs `get` keeps while it reads one file.
-const GET_CACHE_BYTES: usize = 64 << 20;
 
 pub(crate) fn now() -> u64 {
     SystemTime::now()
@@ -519,39 +513,7 @@ fn get(
         ));
     }
     let session = open_session(global, Access::Read)?;
-    let opened = &session.opened;
-    // Verified packs are kept (ciphertext only, bounded) so a pack is fetched once for all the
-    // chunks it holds, not once for each chunk.
-    let cache = PackCache::new(GET_CACHE_BYTES);
-    let reader = VaultReader::open(
-        &session.backend,
-        &opened.ctx.ring,
-        TreeRoots::from(&opened.root),
-        ReadMode::Cached,
-        Some(&cache),
-    )
-    .map_err(|e| CliError::damage("opening the trees", &e))?;
-    let entry = reader
-        .entry(path.as_bytes())
-        .map_err(|e| CliError::damage("index lookup", &e))?
-        .ok_or_else(|| CliError::Failed("NotFound: no such file in the vault".to_owned()))?;
-    let EntryKind::File(file) = entry.kind() else {
-        return Err(CliError::Failed("that path is not a file".to_owned()));
-    };
-    let signers = signers_of(opened)?;
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CliError::Usage("bad target name".to_owned()))?;
-    let tmp = parent.join(format!(
-        ".{name}.crypthix-{}",
-        hex(&crypthix_crypto::random::bytes::<8>()
-            .map_err(|e| CliError::failed("randomness", &e))?)
-    ));
+    let (parent, tmp) = temporary_path(target)?;
     // The temporary file holds plaintext that no check has passed yet: whatever ends the
     // command before the file is placed (an error, or a panic that unwinds) removes it.
     let mut temporary = TemporaryFile {
@@ -559,7 +521,7 @@ fn get(
         placed: false,
     };
     let result = write_atomically(
-        &reader, file, &signers, &tmp, target, parent, /* replace */ force,
+        &session, path, &tmp, target, &parent, /* replace */ force,
     );
     temporary.placed = result.is_ok();
     drop(temporary);
@@ -600,10 +562,27 @@ impl Drop for TemporaryFile<'_> {
     }
 }
 
+/// The folder of a `get`'s target and the name of its temporary file in that folder (on the same
+/// file system, so the placing is one link or rename).
+pub(crate) fn temporary_path(target: &Path) -> Result<(PathBuf, PathBuf), CliError> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CliError::Usage("bad target name".to_owned()))?;
+    let random =
+        crypthix_crypto::random::bytes::<8>().map_err(|e| CliError::failed("randomness", &e))?;
+    let tmp = parent.join(format!(".{name}.crypthix-{}", hex(&random)));
+    Ok((parent, tmp))
+}
+
 fn write_atomically(
-    reader: &VaultReader<'_>,
-    file: &FileEntry,
-    signers: &[ManifestSigner<'_>],
+    session: &Session,
+    path: &str,
     tmp: &Path,
     target: &Path,
     parent: &Path,
@@ -617,81 +596,25 @@ fn write_atomically(
         .mode(0o600)
         .open(tmp)
         .map_err(|e| io_failed("creating the temporary file", &e))?;
-    let read = reader
-        .open_file(file, signers)
-        .map_err(|e| CliError::damage("opening the file", &e))?;
-    // Chunks are opened on several threads and handed over in order, each after every check;
-    // at most `2 * threads` are in flight (a chunk is at most 1 MiB), so the memory is bounded.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    let complete = read
-        .read_ahead(threads, 2 * threads, |bytes| sink.write_all(bytes))
-        .map_err(|stop| match stop {
-            ParallelStop::Read(e) => CliError::damage("reading a chunk", &e),
-            ParallelStop::Sink(e) => io_failed("writing the file", &e),
-            _ => CliError::Failed("the read stopped".to_owned()),
-        })?;
+    let length = read::read_file(&session.backend, &session.opened, path, &mut sink)?;
     // Only a finished read, with the plaintext MAC checked, may become the named file (FS-69):
-    // `read_ahead` ends with that check.
+    // `read_file` ends with that check.
     sink.sync_all()
         .map_err(|e| io_failed("syncing the file", &e))?;
     drop(sink);
     place_file(tmp, target, parent, force)?;
-    Ok(complete.plaintext_len)
-}
-
-fn signers_of(opened: &Opened) -> Result<Vec<ManifestSigner<'_>>, CliError> {
-    opened
-        .ctx
-        .certificates
-        .iter()
-        .map(|c| {
-            c.manifest_signer(&opened.ctx.vault_id)
-                .map_err(|e| CliError::damage("manifest signer", &e))
-        })
-        .collect()
+    Ok(length)
 }
 
 fn verify(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
     let session = open_session(global, Access::Read)?;
-    let opened = &session.opened;
-    let reader = VaultReader::open(
-        &session.backend,
-        &opened.ctx.ring,
-        TreeRoots::from(&opened.root),
-        ReadMode::Uncached,
-        None,
-    )
-    .map_err(|e| CliError::damage("opening the trees", &e))?;
-    let counts = reader
-        .verify_trees()
-        .map_err(|e| CliError::damage("tree walk", &e))?;
-    let signers = signers_of(opened)?;
-    let shards = referenced_shards(
-        &session.backend,
-        &opened.ctx.ring,
-        &opened.root,
-        &signers,
-        WalkLimits::DEFAULT,
-    )
-    .map_err(|e| CliError::damage("verified walk", &e))?;
-    say(
-        out,
-        &format!(
-            "verified root {}: {} index entries, {} keys, {} locations, {} shards referenced\n",
-            opened.root.root_seq().get(),
-            counts.index,
-            counts.key_table,
-            counts.location,
-            shards.len()
-        ),
-    )
+    let summary = read::verify_all(&session.backend, &session.opened)?;
+    say(out, &format!("{summary}\n"))
 }
 
 fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliError> {
     if root {
-        return Err(CliError::Usage(
-            "a root rotation (a copy into a new vault with every blob sealed again) needs E8's re-encryption and is not offered yet; `crypthix rotate` rotates the epoch key (KEK) only".to_owned(),
-        ));
+        return Err(CliError::Usage(read::ROOT_ROTATION_REFUSAL.to_owned()));
     }
     let session = open_session(global, Access::Write)?;
     let lock = session

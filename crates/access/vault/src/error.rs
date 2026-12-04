@@ -3,15 +3,21 @@
 
 use std::fmt;
 
-/// How an operation failed.
+/// How an operation failed. The command line maps each kind to an exit code.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum VaultError {
-    /// The command line was wrong (exit 2).
+    /// The request was wrong (exit 2 on the command line).
     Usage(String),
     /// The command could not do its work (exit 1).
     Failed(String),
     /// A check found damage or a refused root in the vault (exit 3).
     Damage(String),
+    /// The write landed (its root is in the store) but what must follow it failed: the device
+    /// state could not move, or the root that landed did not read back as one that was written.
+    /// Whatever holds the opened vault is behind its store and must open it again, which
+    /// catches the state up (exit 1).
+    Behind(String),
 }
 
 impl VaultError {
@@ -19,7 +25,7 @@ impl VaultError {
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
-            VaultError::Failed(_) => 1,
+            VaultError::Failed(_) | VaultError::Behind(_) => 1,
             VaultError::Usage(_) => 2,
             VaultError::Damage(_) => 3,
         }
@@ -40,9 +46,10 @@ impl VaultError {
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VaultError::Usage(text) | VaultError::Failed(text) | VaultError::Damage(text) => {
-                f.write_str(text)
-            }
+            VaultError::Usage(text)
+            | VaultError::Failed(text)
+            | VaultError::Damage(text)
+            | VaultError::Behind(text) => f.write_str(text),
         }
     }
 }

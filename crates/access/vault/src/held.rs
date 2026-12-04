@@ -7,27 +7,20 @@
 //! the epoch comes from [`CheckedEpoch`](crate::epoch::CheckedEpoch) and the opening from [`open_vault`].
 
 use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
 use crypthix_core::blob::ObjectClass;
-use crypthix_core::index::{EntryKind, IndexPath};
-use crypthix_core::manifest::ManifestSigner;
-use crypthix_core::read::{ParallelStop, TreeRoots, VaultReader, WalkLimits, referenced_shards};
-use crypthix_core::table::PackCache;
+use crypthix_core::index::IndexPath;
 use crypthix_core::write::Change;
 use crypthix_keys::Credential;
 use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock};
-use crypthix_types::backend::ReadMode;
 use crypthix_types::id::{VaultId, crockford};
 
 use crate::error::VaultError;
 use crate::flow;
+use crate::read;
 use crate::session::{Opened, Trust, catch_up, epoch_keyring, hex, open_vault};
-
-/// The bytes of verified packs a read keeps.
-const GET_CACHE_BYTES: usize = 64 << 20;
 
 /// One file to store.
 pub struct PutJob {
@@ -83,6 +76,9 @@ pub struct HeldVault {
     fs: RealFs,
     dir: VaultDir,
     lock: WriterLock,
+    // Set when a write landed in the store but this vault could not follow it: what it holds is
+    // behind the store, so it answers nothing more (FS-81, FS-87: fail closed).
+    behind: bool,
 }
 
 impl HeldVault {
@@ -114,7 +110,32 @@ impl HeldVault {
             fs,
             dir,
             lock,
+            behind: false,
         })
+    }
+
+    /// Whether a write landed that this vault could not follow. It then refuses every request
+    /// and must be dropped and opened again, which catches the device state up.
+    #[must_use]
+    pub const fn is_behind(&self) -> bool {
+        self.behind
+    }
+
+    fn check_current(&self) -> Result<(), VaultError> {
+        if self.behind {
+            return Err(VaultError::Behind(
+                "an earlier write landed but this vault could not follow it; lock and unlock it \
+                 again"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, error: &VaultError) {
+        if matches!(error, VaultError::Behind(_)) {
+            self.behind = true;
+        }
     }
 
     /// What the vault shows, from the root alone.
@@ -144,6 +165,7 @@ impl HeldVault {
     /// [`VaultError`]; nothing is changed when it fails, and the root this holds stays the old
     /// one.
     pub fn commit_group(&mut self, jobs: Vec<PutJob>, now: u64) -> Result<u64, VaultError> {
+        self.check_current()?;
         let changes: Vec<Change<'static>> = jobs
             .into_iter()
             .map(|job| Change::PutFile {
@@ -159,23 +181,12 @@ impl HeldVault {
             &self.fs,
             changes,
             now,
-        )?;
+        )
+        .inspect_err(|error| self.note(error))?;
         let seq = landed.root.root_seq().get();
         self.opened.root = landed.root;
         self.opened.state = Some(landed.state);
         Ok(seq)
-    }
-
-    fn signers(&self) -> Result<Vec<ManifestSigner<'_>>, VaultError> {
-        self.opened
-            .ctx
-            .certificates
-            .iter()
-            .map(|c| {
-                c.manifest_signer(&self.opened.ctx.vault_id)
-                    .map_err(|e| VaultError::damage("manifest signer", &e))
-            })
-            .collect()
     }
 
     /// Writes the plaintext of `path` to `sink`, every chunk after its checks and the plaintext
@@ -185,36 +196,8 @@ impl HeldVault {
     ///
     /// [`VaultError`]: no such file, damage, or a failed write.
     pub fn get_into(&self, path: &str, sink: &mut File) -> Result<u64, VaultError> {
-        let opened = &self.opened;
-        let cache = PackCache::new(GET_CACHE_BYTES);
-        let reader = VaultReader::open(
-            &self.backend,
-            &opened.ctx.ring,
-            TreeRoots::from(&opened.root),
-            ReadMode::Cached,
-            Some(&cache),
-        )
-        .map_err(|e| VaultError::damage("opening the trees", &e))?;
-        let entry = reader
-            .entry(path.as_bytes())
-            .map_err(|e| VaultError::damage("index lookup", &e))?
-            .ok_or_else(|| VaultError::Failed("NotFound: no such file in the vault".to_owned()))?;
-        let EntryKind::File(file) = entry.kind() else {
-            return Err(VaultError::Failed("that path is not a file".to_owned()));
-        };
-        let signers = self.signers()?;
-        let read = reader
-            .open_file(file, &signers)
-            .map_err(|e| VaultError::damage("opening the file", &e))?;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-        let complete = read
-            .read_ahead(threads, 2 * threads, |bytes| sink.write_all(bytes))
-            .map_err(|stop| match stop {
-                ParallelStop::Read(e) => VaultError::damage("reading a chunk", &e),
-                ParallelStop::Sink(e) => VaultError::failed("writing the file", &e.kind()),
-                _ => VaultError::Failed("the read stopped".to_owned()),
-            })?;
-        Ok(complete.plaintext_len)
+        self.check_current()?;
+        read::read_file(&self.backend, &self.opened, path, sink)
     }
 
     /// The complete verified walk. Returns a one-line summary.
@@ -223,35 +206,8 @@ impl HeldVault {
     ///
     /// [`VaultError::Damage`] with the exact error.
     pub fn verify(&self) -> Result<String, VaultError> {
-        let opened = &self.opened;
-        let reader = VaultReader::open(
-            &self.backend,
-            &opened.ctx.ring,
-            TreeRoots::from(&opened.root),
-            ReadMode::Uncached,
-            None,
-        )
-        .map_err(|e| VaultError::damage("opening the trees", &e))?;
-        let counts = reader
-            .verify_trees()
-            .map_err(|e| VaultError::damage("tree walk", &e))?;
-        let signers = self.signers()?;
-        let shards = referenced_shards(
-            &self.backend,
-            &opened.ctx.ring,
-            &opened.root,
-            &signers,
-            WalkLimits::DEFAULT,
-        )
-        .map_err(|e| VaultError::damage("verified walk", &e))?;
-        Ok(format!(
-            "verified root {}: {} index entries, {} keys, {} locations, {} shards referenced",
-            opened.root.root_seq().get(),
-            counts.index,
-            counts.key_table,
-            counts.location,
-            shards.len()
-        ))
+        self.check_current()?;
+        read::verify_all(&self.backend, &self.opened)
     }
 
     /// One KEK rotation (E7). The next write builds on the new root and the new epoch.
@@ -260,7 +216,9 @@ impl HeldVault {
     ///
     /// [`VaultError`]; the root this holds stays the old one when it fails.
     pub fn rotate(&mut self, now: u64) -> Result<Rotated, VaultError> {
-        let (landed, stats) = flow::rotate(&self.opened, &self.lock, &self.backend, &self.fs, now)?;
+        self.check_current()?;
+        let (landed, stats) = flow::rotate(&self.opened, &self.lock, &self.backend, &self.fs, now)
+            .inspect_err(|error| self.note(error))?;
         let epoch = landed.epoch.epoch();
         let kek = landed
             .epoch

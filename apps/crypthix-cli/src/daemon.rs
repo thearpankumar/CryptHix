@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 
 use crypthix_api::client::Client;
 use crypthix_api::json::Value;
-use crypthix_api::request::{Answer, Request};
+use crypthix_api::request::{Answer, ErrorCode, Request};
 use crypthix_crypto::wipe::wipe_string;
 
 use crate::args::{Command, Global};
-use crate::commands::{TemporaryFile, io_failed, place_file, say};
+use crate::commands::{TemporaryFile, io_failed, place_file, say, temporary_path};
 use crate::error::CliError;
 use crate::secret_input;
-use crate::session::hex;
+use crypthix_vault::read;
 
 /// The socket when neither `--socket` nor `CRYPTHIX_SOCKET` says otherwise.
 pub const DEFAULT_SOCKET: &str = "/run/crypthix/api.sock";
@@ -60,14 +60,14 @@ pub fn connect(global: &Global) -> Result<Option<Client>, CliError> {
 
 fn answer_error(answer: &Answer) -> CliError {
     let text = format!("{}: {}", answer.code, answer.message);
-    match answer.code.as_str() {
-        "locked" => CliError::Failed(format!("{text}; run `crypthix unlock`")),
-        "refused" => CliError::Failed(format!(
+    match answer.code.parse::<ErrorCode>() {
+        Ok(ErrorCode::Locked) => CliError::Failed(format!("{text}; run `crypthix unlock`")),
+        Ok(ErrorCode::Refused) => CliError::Failed(format!(
             "the daemon refused this user ({}); use --direct to open a vault you own yourself",
             answer.message
         )),
-        "damage" => CliError::Damage(text),
-        "usage" => CliError::Usage(text),
+        Ok(ErrorCode::Damage) => CliError::Damage(text),
+        Ok(ErrorCode::Usage) => CliError::Usage(text),
         _ => CliError::Failed(text),
     }
 }
@@ -139,9 +139,7 @@ pub fn run(
         }
         Command::Rotate { root } => {
             if *root {
-                return Err(CliError::Usage(
-                    "a root rotation (a copy into a new vault with every blob sealed again) needs E8's re-encryption and is not offered yet; `crypthix rotate` rotates the epoch key (KEK) only".to_owned(),
-                ));
+                return Err(CliError::Usage(read::ROOT_ROTATION_REFUSAL.to_owned()));
             }
             let answer = call(client, &Request::Rotate, &[])?;
             say(
@@ -326,19 +324,7 @@ fn get(
             "the target exists; use --force to replace it".to_owned(),
         ));
     }
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CliError::Usage("bad target name".to_owned()))?;
-    let tmp = parent.join(format!(
-        ".{name}.crypthix-{}",
-        hex(&crypthix_crypto::random::bytes::<8>()
-            .map_err(|e| CliError::failed("randomness", &e))?)
-    ));
+    let (parent, tmp) = temporary_path(target)?;
     // The daemon writes the plaintext here before the plaintext MAC is checked: whatever ends the
     // command before the file is placed removes it.
     let mut temporary = TemporaryFile {
@@ -362,7 +348,7 @@ fn get(
         sink.sync_all()
             .map_err(|e| io_failed("syncing the file", &e))?;
         drop(sink);
-        place_file(&tmp, target, parent, force)?;
+        place_file(&tmp, target, &parent, force)?;
         Ok::<u64, CliError>(number(&answer, "bytes"))
     })();
     temporary.placed = result.is_ok();

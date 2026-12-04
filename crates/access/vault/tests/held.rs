@@ -197,3 +197,72 @@ fn a_failing_commit_changes_nothing_that_this_holds() {
         2
     );
 }
+
+fn root_names(path: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(path.join("store/roots"))
+        .expect("roots")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// FS-81, FS-87: a write whose root landed but whose device state could not move leaves the held
+/// vault behind its store. It must not answer from the old root and must not build on it (which
+/// would collide with the landed root on every later write): it refuses everything until it is
+/// opened again, and opening it again catches up and sees the landed file.
+#[test]
+fn a_write_that_landed_but_could_not_move_the_state_leaves_a_vault_that_refuses_everything() {
+    let (path, id) = make("behind");
+    let mut vault = open(&path, &id);
+    // A directory where the state's temporary file goes makes the state update fail, after the
+    // root has landed.
+    let blocker = path.join("device/tmp/state.new");
+    fs::create_dir_all(blocker.join("x")).expect("blocker");
+    let error = vault
+        .commit_group(vec![job(&path, "late.txt", b"landed")], NOW + 1)
+        .expect_err("the state cannot move");
+    assert!(
+        matches!(error, crypthix_vault::VaultError::Behind(_)),
+        "{error:?}"
+    );
+    assert_eq!(root_names(&path).len(), 2, "the root landed in the store");
+    assert!(vault.is_behind());
+    // Every later request says so, instead of building on the old root.
+    for result in [
+        vault
+            .commit_group(vec![job(&path, "next.txt", b"x")], NOW + 2)
+            .map(|_| ()),
+        vault.rotate(NOW + 3).map(|_| ()),
+        vault.verify().map(|_| ()),
+        vault
+            .get_into(
+                "late.txt",
+                &mut File::create(path.join("out")).expect("out"),
+            )
+            .map(|_| ()),
+    ] {
+        let error = result.expect_err("a vault that is behind answers nothing");
+        assert!(
+            matches!(error, crypthix_vault::VaultError::Behind(_)),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        root_names(&path).len(),
+        2,
+        "nothing was built on the old root"
+    );
+    drop(vault);
+    // Opened again, the state is one root behind, which the open accepts and catches up.
+    fs::remove_dir_all(&blocker).expect("unblock");
+    let mut vault = open(&path, &id);
+    assert_eq!(vault.summary().root_seq, 2);
+    let mut sink = File::create(path.join("late.out")).expect("sink");
+    assert_eq!(vault.get_into("late.txt", &mut sink).expect("reads"), 6);
+    assert_eq!(fs::read(path.join("late.out")).expect("file"), b"landed");
+    let seq = vault
+        .commit_group(vec![job(&path, "after.txt", b"ok")], NOW + 4)
+        .expect("writes again");
+    assert_eq!(seq, 3);
+}

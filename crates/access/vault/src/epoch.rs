@@ -1,7 +1,7 @@
 //! The typed path from an opened epoch key file to the active epoch of a root.
 //!
 //! `ActiveEpoch::from_verified` of `crypthix-core` trusts its caller. This is the one place in
-//! the CLI that calls it, and only with an epoch number, key file hash and KEK that
+//! the CLI and the daemon that calls it, and only with an epoch number, key file hash and KEK that
 //! `crypthix_keys::unlock` produced by opening that very file.
 
 use crypthix_core::root::ActiveEpoch;
