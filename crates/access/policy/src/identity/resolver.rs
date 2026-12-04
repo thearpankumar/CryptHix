@@ -1,0 +1,767 @@
+//! Resolving a caller from a pidfd and `/proc` (M-2, M-3, M-17, T-03, T-04, T-63).
+//!
+//! The order is what makes PID reuse harmless. A pidfd is taken first; the process's `/proc`
+//! directory is opened second and checked against the pidfd (a pidfd that has not signalled is a
+//! process that has not exited, so its PID has not been given to another and the directory is
+//! its own); every read goes through that directory descriptor; the start time, the parent, the
+//! executable's device and inode and the pidfd are checked again at the end. One thing the
+//! kernel cannot give: a PID that was already recycled before `pidfd_open` is the new process,
+//! and the caller of this function, which took the PID from a request that was being served,
+//! must have taken it while the caller waited (the FUSE request blocks its sender).
+
+use std::fs::{File, Metadata};
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustix::event::{self, PollFd, PollFlags, Timespec};
+use rustix::fs::{self, Mode, OFlags};
+use rustix::process::{self, Pid, PidfdFlags};
+
+use crypthix_crypto::hash::Hasher;
+use crypthix_crypto::label::HashLabel;
+
+use crate::identity::{
+    Ancestor, Ancestry, ExeHash, ExeStat, FileId, HardeningMode, HashCache, IdentityError,
+    LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, MAX_STAT_LEN, MAX_STATUS_LEN,
+    NamespaceIds, Placement, ProcStat, ProcStatus, ProcessIdentity, ProgramId, parse_cgroup,
+};
+
+/// The longest chain of parents followed.
+pub const MAX_ANCESTORS: usize = 16;
+
+/// The largest executable hashed, in bytes.
+pub const MAX_EXE_BYTES: u64 = 1 << 31;
+
+/// Counts of what the resolver did, for tests and for `status`.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct ResolverStats {
+    /// Executables hashed from their bytes.
+    pub cold_hashes: u64,
+    /// Hashes taken from the cache.
+    pub cache_hits: u64,
+}
+
+/// Resolves callers. It holds the daemon's own namespaces and the cache of executable hashes.
+#[derive(Debug)]
+pub struct Resolver {
+    cache: HashCache,
+    stats: ResolverStats,
+    own: NamespaceIds,
+}
+
+/// A process held by its pidfd, with its `/proc` directory opened after it.
+struct Target {
+    pid: u32,
+    pidfd: OwnedFd,
+    dir: OwnedFd,
+}
+
+/// What was read of a process the first time, and is read again at the end.
+struct Held {
+    target: Target,
+    stat: ProcStat,
+    exe: FileId,
+}
+
+impl Target {
+    fn open(pid: u32) -> Result<Self, IdentityError> {
+        let raw = i32::try_from(pid).map_err(|_| IdentityError::NoSuchProcess)?;
+        let process = Pid::from_raw(raw).ok_or(IdentityError::NoSuchProcess)?;
+        let pidfd = process::pidfd_open(process, PidfdFlags::empty()).map_err(no_such_process)?;
+        let dir = fs::open(
+            format!("/proc/{pid}"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(no_such_process)?;
+        let target = Self { pid, pidfd, dir };
+        // The directory was opened after the pidfd: if the process has not exited, nothing else
+        // can have been given its PID, so the directory is this process's.
+        target.ensure_running()?;
+        Ok(target)
+    }
+
+    fn ensure_running(&self) -> Result<(), IdentityError> {
+        let mut fds = [PollFd::new(&self.pidfd, PollFlags::IN)];
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let ready = event::poll(&mut fds, Some(&zero)).map_err(|e| io_error(e.raw_os_error()))?;
+        if ready == 0 {
+            Ok(())
+        } else {
+            Err(IdentityError::Exited)
+        }
+    }
+
+    /// Reads `name` in the process's directory, at most `max` bytes. A longer file is a
+    /// [`IdentityError::Limit`].
+    fn read(&self, name: &str, max: usize) -> Result<Vec<u8>, IdentityError> {
+        let fd = fs::openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io_error(e.raw_os_error()))?;
+        let mut bytes = Vec::new();
+        File::from(fd)
+            .take(max as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max {
+            return Err(IdentityError::Limit);
+        }
+        Ok(bytes)
+    }
+
+    fn stat(&self) -> Result<ProcStat, IdentityError> {
+        ProcStat::parse(&self.read("stat", MAX_STAT_LEN)?)
+    }
+
+    fn open_exe(&self) -> Result<File, IdentityError> {
+        let fd = fs::openat(
+            &self.dir,
+            "exe",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io_error(e.raw_os_error()))?;
+        Ok(File::from(fd))
+    }
+
+    fn exe_file_id(&self) -> Result<FileId, IdentityError> {
+        Ok(file_id(&self.open_exe()?.metadata()?))
+    }
+
+    fn namespace(&self, name: &str) -> Option<FileId> {
+        let stat = fs::statat(&self.dir, name, fs::AtFlags::empty()).ok()?;
+        Some(FileId {
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+        })
+    }
+
+    fn namespaces(&self) -> Option<NamespaceIds> {
+        Some(NamespaceIds {
+            mnt: self.namespace("ns/mnt")?,
+            pid: self.namespace("ns/pid")?,
+            user: self.namespace("ns/user")?,
+        })
+    }
+}
+
+fn no_such_process(error: rustix::io::Errno) -> IdentityError {
+    match error.raw_os_error() {
+        3 | 2 => IdentityError::NoSuchProcess,
+        other => io_error(other),
+    }
+}
+
+fn io_error(errno: i32) -> IdentityError {
+    IdentityError::from(std::io::Error::from_raw_os_error(errno))
+}
+
+fn file_id(meta: &Metadata) -> FileId {
+    FileId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+fn stat_of(file: &File) -> Result<ExeStat, IdentityError> {
+    let meta = file.metadata()?;
+    let nanos = |secs: i64, nsec: i64| i128::from(secs) * 1_000_000_000 + i128::from(nsec);
+    Ok(ExeStat {
+        file: file_id(&meta),
+        size: meta.size(),
+        mtime_nanos: nanos(meta.mtime(), meta.mtime_nsec()),
+        ctime_nanos: nanos(meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+fn ensure_same_start(first: u64, second: u64) -> Result<(), IdentityError> {
+    if first == second {
+        Ok(())
+    } else {
+        Err(IdentityError::StartTimeChanged)
+    }
+}
+
+#[cfg(test)]
+mod hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set(hook: Box<dyn FnMut()>) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(super) fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    /// Runs the test's hook between the reads and the final checks.
+    pub(super) fn run() {
+        if let Some(mut hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+/// Hashes the executable `file`, which was seen with `before`: the bytes read must be as many
+/// as `before` says and the file must still show the same size and times afterwards, or it
+/// changed while it was read ([`IdentityError::Changed`]). The result is `H(File, bytes)`.
+fn hash_file(mut file: File, before: &ExeStat) -> Result<ExeHash, IdentityError> {
+    if before.size > MAX_EXE_BYTES {
+        return Err(IdentityError::Limit);
+    }
+    let mut hasher = Hasher::new(HashLabel::File);
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > before.size {
+            return Err(IdentityError::Changed);
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if total != before.size || stat_of(&file)? != *before {
+        return Err(IdentityError::Changed);
+    }
+    Ok(ExeHash::from_hash(&hasher.finalize()))
+}
+
+impl Resolver {
+    /// A resolver for the running process.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError`] when the daemon's own namespaces cannot be read.
+    pub fn new() -> Result<Self, IdentityError> {
+        let own = Target::open(std::process::id())?
+            .namespaces()
+            .ok_or(IdentityError::Denied)?;
+        Ok(Self {
+            cache: HashCache::new(),
+            stats: ResolverStats::default(),
+            own,
+        })
+    }
+
+    /// What the resolver has done so far.
+    #[must_use]
+    pub const fn stats(&self) -> ResolverStats {
+        self.stats
+    }
+
+    /// The hardening mode of every identity this resolver gives: always
+    /// [`HardeningMode::Degraded`], since the root helper's exec-time record (M-20) is not
+    /// there to read.
+    #[must_use]
+    pub const fn mode(&self) -> HardeningMode {
+        HardeningMode::Degraded
+    }
+
+    /// Resolves the process `pid`: its program (device, inode and content hash of the file it
+    /// runs), user, cgroup, launch environment, namespaces and parents. Every read goes through
+    /// the pidfd's process; a process that exits, execs or is replaced by another with the same
+    /// PID while it is read is an error, never a half answer.
+    ///
+    /// # Errors
+    ///
+    /// Any [`IdentityError`]; the caller must refuse the request.
+    pub fn resolve(&mut self, pid: u32) -> Result<ProcessIdentity, IdentityError> {
+        let target = Target::open(pid)?;
+        let watcher = target
+            .pidfd
+            .try_clone()
+            .map_err(|_| IdentityError::Denied)?;
+        self.resolve_held(pid, target).map_err(|error| {
+            // A read that failed because the process was gone says so, whatever the kernel's
+            // error for the missing file was.
+            let mut fds = [PollFd::new(&watcher, PollFlags::IN)];
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            match event::poll(&mut fds, Some(&zero)) {
+                Ok(1..) => IdentityError::Exited,
+                _ => error,
+            }
+        })
+    }
+
+    fn resolve_held(&mut self, pid: u32, target: Target) -> Result<ProcessIdentity, IdentityError> {
+        let stat = target.stat()?;
+        let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
+        if stat.state == b'Z' || stat.state == b'X' {
+            return Err(IdentityError::Exited);
+        }
+        let exe_file = target.open_exe()?;
+        let exe_meta = exe_file.metadata()?;
+        let exe_id = file_id(&exe_meta);
+        let exe_path = fs::readlinkat(&target.dir, "exe", Vec::new())
+            .map_err(|e| io_error(e.raw_os_error()))?
+            .into_bytes();
+        let exe_stat = stat_of(&exe_file)?;
+        let (hash, cached) = self.exe_hash(exe_file, exe_stat)?;
+        if cached {
+            self.stats.cache_hits += 1;
+        } else {
+            self.stats.cold_hashes += 1;
+        }
+
+        let mut launch = LaunchFlags::none();
+        launch.add_exe_path(&exe_path);
+        launch.add_tracer(status.tracer_pid);
+        match target.read("environ", MAX_ENVIRON_LEN) {
+            Ok(environ) => launch.add_environ(&environ),
+            Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
+        }
+        match target.read("cmdline", MAX_CMDLINE_LEN) {
+            Ok(cmdline) => launch.add_cmdline(&cmdline),
+            Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
+        }
+        let cgroup = parse_cgroup(&target.read("cgroup", MAX_CGROUP_LEN)?)?;
+        let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
+
+        let mut held = vec![Held {
+            target,
+            stat,
+            exe: exe_id,
+        }];
+        let (ancestors, ancestry) = self.walk_ancestors(&mut held)?;
+
+        #[cfg(test)]
+        hook::run();
+
+        for link in &held {
+            Self::recheck(link)?;
+        }
+        let mode_bits = exe_meta.mode();
+        let exe_protected = exe_meta.uid() == 0 && mode_bits & 0o022 == 0;
+        Ok(ProcessIdentity {
+            pid,
+            start_ticks: stat.start_ticks,
+            program: ProgramId { file: exe_id, hash },
+            exe_path,
+            exe_protected,
+            uids: status.uids,
+            cgroup,
+            ancestors,
+            ancestry,
+            launch,
+            placement,
+            mode: self.mode(),
+        })
+    }
+
+    /// The hash of the executable `file`, from the cache when the file is as it was.
+    fn exe_hash(&mut self, file: File, stat: ExeStat) -> Result<(ExeHash, bool), IdentityError> {
+        if let Some(hash) = self.cache.get(&stat) {
+            return Ok((hash, true));
+        }
+        let hash = hash_file(file, &stat)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        self.cache
+            .insert(stat, hash, i128::try_from(now).unwrap_or(i128::MAX));
+        Ok((hash, false))
+    }
+
+    /// Follows the parents of `held[0]`, each through its own pidfd, and keeps them held for the
+    /// final check.
+    fn walk_ancestors(
+        &mut self,
+        held: &mut Vec<Held>,
+    ) -> Result<(Vec<Ancestor>, Ancestry), IdentityError> {
+        let mut ancestors = Vec::new();
+        loop {
+            let ppid = match held.last() {
+                Some(last) => last.stat.ppid,
+                None => return Err(IdentityError::Malformed),
+            };
+            if ppid == 0 {
+                return Ok((ancestors, Ancestry::Complete));
+            }
+            if ancestors.len() >= MAX_ANCESTORS {
+                return Ok((ancestors, Ancestry::TooDeep));
+            }
+            let Ok(link) = self.hold(ppid) else {
+                return Ok((ancestors, Ancestry::Unreadable));
+            };
+            let program = link.1;
+            ancestors.push(Ancestor {
+                pid: ppid,
+                start_ticks: link.0.stat.start_ticks,
+                program,
+            });
+            let top = ppid == 1;
+            held.push(link.0);
+            if top {
+                return Ok((ancestors, Ancestry::Complete));
+            }
+        }
+    }
+
+    fn hold(&mut self, pid: u32) -> Result<(Held, ProgramId), IdentityError> {
+        let target = Target::open(pid)?;
+        let stat = target.stat()?;
+        let exe_file = target.open_exe()?;
+        let exe_id = file_id(&exe_file.metadata()?);
+        let exe_stat = stat_of(&exe_file)?;
+        let (hash, _) = self.exe_hash(exe_file, exe_stat)?;
+        let program = ProgramId { file: exe_id, hash };
+        Ok((
+            Held {
+                target,
+                stat,
+                exe: exe_id,
+            },
+            program,
+        ))
+    }
+
+    /// The final checks of one held process: still running, same start time, same parent, same
+    /// executable file.
+    fn recheck(link: &Held) -> Result<(), IdentityError> {
+        link.target.ensure_running()?;
+        let again = link.target.stat()?;
+        ensure_same_start(link.stat.start_ticks, again.start_ticks)?;
+        if again.ppid != link.stat.ppid {
+            return Err(IdentityError::Changed);
+        }
+        if link.target.exe_file_id()? != link.exe {
+            return Err(IdentityError::Changed);
+        }
+        let _ = link.target.pid;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    use crypthix_crypto::hash;
+    use crypthix_crypto::label::HashLabel;
+
+    use super::*;
+    use crate::identity::{Ancestry, FileId, HardeningMode, LaunchFlag, Placement};
+
+    struct Reaped(Child);
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A command without the loader variable cargo sets for tests, which would be flagged.
+    fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut command = Command::new(program);
+        command.env_remove("LD_LIBRARY_PATH");
+        command
+    }
+
+    fn sleeper() -> Reaped {
+        Reaped(command("sleep").arg("30").spawn().expect("sleep starts"))
+    }
+
+    fn sleep_path() -> std::path::PathBuf {
+        let output = Command::new("which").arg("sleep").output().expect("which");
+        let text = String::from_utf8(output.stdout).expect("utf8");
+        std::fs::canonicalize(text.trim()).expect("sleep exists")
+    }
+
+    fn independent_hash(path: &std::path::Path) -> ExeHash {
+        let bytes = std::fs::read(path).expect("reads the binary");
+        ExeHash::from_hash(&hash::hash(HashLabel::File, &bytes))
+    }
+
+    #[test]
+    fn a_child_is_resolved_to_its_file_hash_parent_and_user() {
+        let child = sleeper();
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(child.0.id()).expect("resolves");
+        let path = sleep_path();
+        let meta = std::fs::metadata(&path).expect("metadata");
+        assert_eq!(
+            identity.program.file,
+            FileId {
+                dev: meta.dev(),
+                ino: meta.ino()
+            }
+        );
+        assert_eq!(identity.program.hash, independent_hash(&path));
+        assert_eq!(identity.pid, child.0.id());
+        assert_eq!(identity.uids[0], rustix::process::getuid().as_raw());
+        assert_eq!(identity.ancestors[0].pid, std::process::id());
+        assert_eq!(identity.placement, Placement::Host);
+        assert_eq!(identity.mode, HardeningMode::Degraded);
+        assert!(
+            identity
+                .cgroup
+                .as_deref()
+                .is_none_or(|path| path.starts_with('/'))
+        );
+        assert!(identity.exe_path.ends_with(b"sleep"));
+        assert!(!identity.launch.any(), "{:?}", identity.launch);
+    }
+
+    #[test]
+    fn a_forged_name_or_argv0_gives_the_same_identity() {
+        let honest = sleeper();
+        let liar = Reaped(
+            Command::new("sleep")
+                .arg0("sshd")
+                .arg("30")
+                .spawn()
+                .expect("sleep starts"),
+        );
+        let mut resolver = Resolver::new().expect("resolver");
+        let (a, b) = (
+            resolver.resolve(honest.0.id()).expect("resolves"),
+            resolver.resolve(liar.0.id()).expect("resolves"),
+        );
+        assert_eq!(a.program, b.program, "argv[0] is not an identity (M-3)");
+    }
+
+    #[test]
+    fn a_second_lookup_of_an_old_binary_comes_from_the_cache() {
+        let first = sleeper();
+        let second = sleeper();
+        let mut resolver = Resolver::new().expect("resolver");
+        resolver.resolve(first.0.id()).expect("resolves");
+        resolver.resolve(second.0.id()).expect("resolves");
+        let stats = resolver.stats();
+        assert_eq!(stats.cold_hashes, 1, "{stats:?}");
+        assert!(stats.cache_hits >= 1, "{stats:?}");
+    }
+
+    #[test]
+    fn a_process_that_is_gone_fails_closed() {
+        let mut child = sleeper();
+        let pid = child.0.id();
+        child.0.kill().expect("kill");
+        for _ in 0..2000 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+            if stat
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z'))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // A zombie: still in /proc, but its pidfd says it exited.
+        let mut resolver = Resolver::new().expect("resolver");
+        assert_eq!(
+            resolver.resolve(pid).map(|_| ()),
+            Err(IdentityError::Exited)
+        );
+        child.0.wait().expect("reaped");
+        let gone = resolver.resolve(pid).map(|_| ());
+        assert!(
+            matches!(
+                gone,
+                Err(IdentityError::NoSuchProcess | IdentityError::Exited)
+            ),
+            "{gone:?}"
+        );
+        assert_eq!(
+            resolver.resolve(0).map(|_| ()),
+            Err(IdentityError::NoSuchProcess)
+        );
+        assert_eq!(
+            resolver.resolve(u32::MAX).map(|_| ()),
+            Err(IdentityError::NoSuchProcess)
+        );
+    }
+
+    #[test]
+    fn an_exec_during_resolution_fails_closed() {
+        let mut child = command("sh")
+            .args(["-c", "read line; exec sleep 30"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("sh starts");
+        let pid = child.id();
+        let mut stdin = child.stdin.take().expect("piped");
+        let link = format!("/proc/{pid}/exe");
+        let before = std::fs::read_link(&link).expect("exe");
+        let _guard = Reaped(child);
+        // Wait for sh to be a process of its own before resolving it.
+        let mut resolver = Resolver::new().expect("resolver");
+        super::hook::set(Box::new(move || {
+            stdin.write_all(b"go\n").expect("write");
+            stdin.flush().expect("flush");
+            for _ in 0..2000 {
+                if std::fs::read_link(&link).ok().as_ref() != Some(&before) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the child never exec'd");
+        }));
+        let result = resolver.resolve(pid).map(|_| ());
+        super::hook::clear();
+        assert_eq!(result, Err(IdentityError::Changed));
+    }
+
+    #[test]
+    fn the_launch_environment_and_the_parent_chain_are_read() {
+        let child = Reaped(
+            command("sh")
+                .args(["-c", "sh -c 'sleep 30; true'; true"])
+                .env("LD_PRELOAD", "/nonexistent.so")
+                .spawn()
+                .expect("sh starts"),
+        );
+        // Let the shells start their children.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let sleep_pid = children_of(child.0.id())
+            .into_iter()
+            .flat_map(children_of)
+            .next()
+            .expect("a grandchild");
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(sleep_pid).expect("resolves");
+        assert!(identity.launch.contains(LaunchFlag::LoaderEnvironment));
+        // Above the test's own parents lie processes this user may not inspect (a sandbox, a login
+        // manager), which the chain says by ending as Unreadable, never as Complete.
+        assert_ne!(identity.ancestry, Ancestry::TooDeep);
+        assert!(identity.ancestors.len() >= 3, "{:?}", identity.ancestors);
+        assert_eq!(identity.ancestors[1].pid, child.0.id());
+    }
+
+    fn children_of(pid: u32) -> Vec<u32> {
+        let text =
+            std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+        text.split_whitespace()
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_rewritten_or_replaced_binary_is_hashed_again() {
+        let dir = std::env::temp_dir().join(format!("chx-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let copy = dir.join("tool");
+        std::fs::copy(sleep_path(), &copy).expect("copy");
+        let run = |path: &std::path::Path| Reaped(command(path).arg("30").spawn().expect("starts"));
+        let mut resolver = Resolver::new().expect("resolver");
+        resolver.cache = HashCache::with_racy_nanos(0);
+        let original = resolver.resolve(run(&copy).0.id()).expect("resolves");
+        assert_eq!(resolver.stats().cold_hashes, 1);
+
+        // Same inode, new content: the size and the times change.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&copy)
+            .expect("open");
+        file.write_all(b"\0tail").expect("append");
+        drop(file);
+        let rewritten = resolver.resolve(run(&copy).0.id()).expect("resolves");
+        assert_eq!(rewritten.program.file, original.program.file);
+        assert_ne!(rewritten.program.hash, original.program.hash);
+        assert_eq!(resolver.stats().cold_hashes, 2);
+
+        // Same path, new inode.
+        let replacement = dir.join("replacement");
+        std::fs::copy(sleep_path(), &replacement).expect("copy");
+        std::fs::rename(&replacement, &copy).expect("rename");
+        let replaced = resolver.resolve(run(&copy).0.id()).expect("resolves");
+        assert_ne!(replaced.program.file, original.program.file);
+        assert_eq!(replaced.program.hash, original.program.hash);
+        assert_eq!(resolver.stats().cold_hashes, 3);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_fresh_binary_is_never_trusted_from_the_cache() {
+        let dir = std::env::temp_dir().join(format!("chx-policy-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let copy = dir.join("fresh");
+        std::fs::copy(sleep_path(), &copy).expect("copy");
+        let mut resolver = Resolver::new().expect("resolver");
+        for _ in 0..2 {
+            let child = Reaped(command(&copy).arg("30").spawn().expect("starts"));
+            resolver.resolve(child.0.id()).expect("resolves");
+        }
+        assert_eq!(
+            resolver.stats().cold_hashes,
+            2,
+            "changed within the racy window"
+        );
+        assert_eq!(resolver.stats().cache_hits, 0);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn hashing_refuses_an_executable_that_changed_under_it() {
+        let dir = std::env::temp_dir().join(format!("chx-policy-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("f");
+        std::fs::write(&path, b"abc").expect("write");
+        let stat_of = |file: &File| super::stat_of(file).expect("fstat");
+        let file = File::open(&path).expect("open");
+        let before = stat_of(&file);
+        let hash = hash_file(file, &before).expect("hashes");
+        assert_eq!(hash, independent_hash(&path));
+        std::fs::write(&path, b"abcd").expect("rewrite");
+        let file = File::open(&path).expect("open");
+        assert_eq!(hash_file(file, &before), Err(IdentityError::Changed));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn the_same_start_time_is_required_before_and_after() {
+        assert_eq!(super::ensure_same_start(5, 5), Ok(()));
+        assert_eq!(
+            super::ensure_same_start(5, 6),
+            Err(IdentityError::StartTimeChanged)
+        );
+    }
+
+    #[test]
+    #[expect(clippy::print_stderr, reason = "a skipped check says so")]
+    fn a_caller_in_a_user_namespace_is_foreign() {
+        let probe = Command::new("unshare")
+            .args(["--user", "--map-root-user", "true"])
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            eprintln!(
+                "skipped: this host does not let an unprivileged user create a user namespace"
+            );
+            return;
+        }
+        let child = Command::new("unshare")
+            .args(["--user", "--map-root-user", "sleep", "30"])
+            .spawn()
+            .expect("unshare starts");
+        let child = Reaped(child);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let target = children_of(child.0.id())
+            .first()
+            .copied()
+            .unwrap_or(child.0.id());
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(target).expect("resolves");
+        assert_eq!(identity.placement, Placement::Foreign);
+    }
+}
