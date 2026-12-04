@@ -250,11 +250,28 @@ fn many_silent_connections_are_dropped_and_the_daemon_counts_them_down() {
     if !common::can_run("many_silent_connections_are_dropped_and_the_daemon_counts_them_down") {
         return;
     }
+    // More sockets than the pool, in this process and in the daemon it starts: raise the soft
+    // descriptor limit (often 1,024) to the unit's `LimitNOFILE`, as far as the hard limit allows.
+    let wanted = crypthixd::front::MAX_CONNECTIONS + 16;
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let raised = limit.maximum.map_or(8192, |hard| hard.min(8192));
+    assert!(
+        raised >= u64::try_from(wanted).expect("fits") + 64,
+        "the hard descriptor limit {raised} is too low for {wanted} sockets"
+    );
+    if limit.current.is_some_and(|soft| soft < raised) {
+        rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(raised),
+                maximum: limit.maximum,
+            },
+        )
+        .expect("raises the descriptor limit");
+    }
     let env = make_store("silent", me());
     let daemon = spawn(&env);
-    let held: Vec<UnixStream> = (0..crypthixd::front::MAX_CONNECTIONS + 16)
-        .map(|_| raw(&daemon))
-        .collect();
+    let held: Vec<UnixStream> = (0..wanted).map(|_| raw(&daemon)).collect();
     drop(held);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
