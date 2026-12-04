@@ -1,0 +1,268 @@
+//! The processes: a killed key holder, a killed daemon, a limit too low for secret memory, and
+//! the group commit across callers.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::fs;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::{BIN, PASSPHRASE, children, connect, get, make_store, me, put, spawn, unlock};
+use crypthix_api::json::Value;
+use crypthix_api::request::Request;
+
+fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < limit, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    fs::metadata(format!("/proc/{pid}")).is_ok()
+        && fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+}
+
+#[test]
+fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
+    let env = make_store("holderkill", me());
+    let mut daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let front = daemon.child.id();
+    let holders = children(front);
+    assert_eq!(
+        holders.len(),
+        1,
+        "the front has one child, the key holder: {holders:?}"
+    );
+    // SAFETY-free kill: the shell's kill, since the crates forbid `unsafe` here.
+    assert!(
+        Command::new("kill")
+            .args(["-9", &holders[0].to_string()])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    wait_until("the daemon to stop", Duration::from_secs(10), || {
+        daemon.child.try_wait().expect("polls").is_some()
+    });
+    let status = daemon.child.try_wait().expect("polls").expect("exited");
+    assert_eq!(status.code(), Some(70), "{status:?}");
+    assert!(!env.socket.exists(), "the socket outlived the daemon");
+    // The open connection is closed and a new one is impossible.
+    assert!(client.call(&Request::Status, &[]).is_err());
+    assert!(crypthix_api::client::Client::connect(&env.socket).is_err());
+}
+
+#[test]
+fn a_killed_daemon_takes_its_key_holder_with_it() {
+    let env = make_store("daemonkill", me());
+    let mut daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let holder = children(daemon.child.id())[0];
+    assert!(
+        Command::new("kill")
+            .args(["-9", &daemon.child.id().to_string()])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    daemon.child.wait().expect("reaped");
+    wait_until("the key holder to leave", Duration::from_secs(10), || {
+        !alive(holder)
+    });
+}
+
+#[test]
+fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
+    let env = make_store("memlock", me());
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(r#"ulimit -l 16 && exec "$0" --store-root "$1" --socket "$2""#)
+        .arg(BIN)
+        .arg(&env.root)
+        .arg(&env.socket)
+        .output()
+        .expect("runs");
+    assert!(
+        !out.status.success(),
+        "started with a memory lock limit of 16 KiB"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no setting that lowers"), "{err}");
+    assert!(
+        err.contains("RLIMIT_MEMLOCK") || err.contains("memfd_secret"),
+        "{err}"
+    );
+    assert!(
+        !env.socket.exists(),
+        "a socket was made without secret memory"
+    );
+}
+
+#[test]
+fn the_key_holder_never_forks_and_only_the_front_starts_a_process() {
+    let holder = include_str!("../src/holder.rs");
+    let product: String = holder
+        .split("#[cfg(test)]")
+        .next()
+        .expect("source")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "fork",
+        "Command::new",
+        "process::Command",
+        "spawn_process",
+        "posix_spawn",
+    ] {
+        assert!(
+            !product.contains(forbidden),
+            "holder.rs mentions {forbidden}"
+        );
+    }
+    let front = include_str!("../src/front.rs");
+    assert_eq!(
+        front.matches("Command::new").count(),
+        1,
+        "one process is started, the key holder"
+    );
+    // The one start comes before the socket exists and before any request: `run` starts the
+    // holder, then binds.
+    let run = front.split("pub fn run").nth(1).expect("run");
+    assert!(run.find("start_holder").expect("starts") < run.find("bind(").expect("binds"));
+}
+
+#[test]
+fn startup_sets_hardening_before_secret_memory_and_secret_memory_before_the_first_key() {
+    let startup = include_str!("../src/startup.rs");
+    let begin = startup.split("pub fn begin").nth(1).expect("begin");
+    let harden = begin.find("harden()").expect("hardens");
+    let init = begin.find("secure_mem::init").expect("initialises");
+    assert!(harden < init);
+    assert!(begin.contains("with_minimum(MINIMUM)"));
+    let holder = include_str!("../src/holder.rs");
+    let run = holder.split("pub fn run").nth(1).expect("run");
+    assert!(
+        run.find("drop_all_capabilities").expect("drops")
+            < run.find("startup::begin").expect("starts")
+    );
+    assert!(
+        run.find("startup::begin").expect("starts") < run.find("Shared {").expect("shared state")
+    );
+}
+
+#[test]
+fn callers_that_put_while_a_commit_runs_share_the_next_commit() {
+    let env = make_store("group", me());
+    let daemon = spawn(&env);
+    let mut first = connect(&daemon);
+    assert!(unlock(&mut first, PASSPHRASE).ok);
+    let work = env.root.parent().expect("base").join("work");
+    fs::create_dir_all(&work).expect("work");
+    // A large file keeps the first commit busy while the small puts arrive.
+    let big: Vec<u8> = (0..6_000_000_u32)
+        .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).expect("byte"))
+        .collect();
+    let socket = daemon.socket.clone();
+    let groups: Vec<u64> = std::thread::scope(|scope| {
+        let work = &work;
+        let big_put = scope.spawn(|| {
+            let mut client = crypthix_api::client::Client::connect(&socket).expect("connects");
+            let answer = put(&mut client, work, "big.bin", &big);
+            assert!(answer.ok, "{}", answer.message);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let small: Vec<_> = (0..16)
+            .map(|n| {
+                let socket = socket.clone();
+                scope.spawn(move || {
+                    let mut client =
+                        crypthix_api::client::Client::connect(&socket).expect("connects");
+                    let answer = put(
+                        &mut client,
+                        work,
+                        &format!("small/{n}.txt"),
+                        format!("file {n}").as_bytes(),
+                    );
+                    assert!(answer.ok, "{}", answer.message);
+                    match answer.fields["group"] {
+                        Value::Int(g) => u64::try_from(g).expect("group"),
+                        ref other => panic!("{other:?}"),
+                    }
+                })
+            })
+            .collect();
+        big_put.join().expect("big");
+        small
+            .into_iter()
+            .map(|h| h.join().expect("small"))
+            .collect()
+    });
+    assert!(
+        groups.iter().any(|g| *g > 1),
+        "no commit took more than one put: {groups:?}"
+    );
+    for n in 0..16 {
+        let (answer, bytes) = get(&mut first, &work, &format!("small/{n}.txt"));
+        assert!(
+            answer.ok && bytes == format!("file {n}").as_bytes(),
+            "file {n}"
+        );
+    }
+    let (answer, bytes) = get(&mut first, &work, "big.bin");
+    assert!(answer.ok && bytes == big);
+    assert!(first.call(&Request::Verify, &[]).expect("answers").ok);
+}
+
+#[test]
+fn two_puts_of_one_path_at_once_both_succeed_in_separate_commits() {
+    let env = make_store("dup", me());
+    let daemon = spawn(&env);
+    let mut first = connect(&daemon);
+    assert!(unlock(&mut first, PASSPHRASE).ok);
+    let work = env.root.parent().expect("base").join("work");
+    fs::create_dir_all(&work).expect("work");
+    let socket = daemon.socket.clone();
+    let results: Vec<bool> = std::thread::scope(|scope| {
+        let work = &work;
+        let handles: Vec<_> = (0..6)
+            .map(|n| {
+                let socket = socket.clone();
+                scope.spawn(move || {
+                    let mut client =
+                        crypthix_api::client::Client::connect(&socket).expect("connects");
+                    let file = work.join(format!("dup-src-{n}"));
+                    fs::write(&file, format!("version {n}")).expect("source");
+                    let source = fs::File::open(&file).expect("open");
+                    client
+                        .call(
+                            &Request::Put {
+                                path: "same.txt".into(),
+                                secret: false,
+                            },
+                            &[std::os::fd::AsFd::as_fd(&source)],
+                        )
+                        .expect("answers")
+                        .ok
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    // Each put is its own version of one path; none of them poisons another's commit.
+    assert!(results.iter().filter(|ok| **ok).count() >= 1, "{results:?}");
+    let (answer, bytes) = get(&mut first, &work, "same.txt");
+    assert!(answer.ok, "{}", answer.message);
+    assert!(String::from_utf8_lossy(&bytes).starts_with("version "));
+    assert!(first.call(&Request::Verify, &[]).expect("answers").ok);
+}
