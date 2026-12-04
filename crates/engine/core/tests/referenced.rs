@@ -355,9 +355,9 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
     assert!(data.is_subset(&newest), "every data pack of kept files");
     let unreferenced: BTreeSet<ShardId> = stored.difference(&newest).copied().collect();
     // Each commit writes the pack table's nodes again (it lists the commit's new packs), so the
-    // packs of the older tables are left behind whatever else a commit keeps. Which shared meta
-    // pack a later commit leaves wholly behind depends on how the random object IDs spread the
-    // key table and the location tree, so the check is over every stored shard.
+    // packs of the older tables are left behind whatever else a commit keeps. Whether a listed
+    // meta pack is left wholly behind here depends on how the random object IDs spread the key
+    // table and the location tree, so the listed packs are checked after the removal below.
     assert!(!unreferenced.is_empty(), "older nodes were superseded");
     let used_before: BTreeSet<ShardId> = older
         .iter()
@@ -374,6 +374,47 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
         .find(|record| record.pack_kind == PackKind::Meta)
         .expect("a meta pack");
     assert!(latest_meta.shard_ids.iter().all(|s| newest.contains(s)));
+    // A commit that removes every file and changes the candidate list keeps no node of the base
+    // (it writes each tree whole again): each pack the newest table lists from the earlier
+    // commits is left out of the walk, and only the commit's own packs are read.
+    let last_seq = records.last().expect("packs").pack_seq;
+    let marked = CandidateEntry {
+        shard_id: ShardId::try_from_bytes([7; 32]).expect("non-zero"),
+        marked_at_seq: 5,
+        marked_at_time: 1,
+    };
+    let emptied = committed(
+        vault
+            .commit_marked(
+                &backend,
+                Base::After(root),
+                (0..7)
+                    .map(|d| Change::RemoveTree(path(&format!("dir{d}"))))
+                    .collect(),
+                &[marked],
+            )
+            .expect("commits"),
+    );
+    let emptied = vault.open_root(&emptied, &LastAccepted::Nothing);
+    let walked = walk(&vault, &backend, &emptied);
+    let records = vault.pack_records(&backend, &emptied);
+    let (earlier, own): (Vec<_>, Vec<_>) = records
+        .iter()
+        .partition(|record| record.pack_seq <= last_seq);
+    assert_eq!(earlier.len(), usize::try_from(last_seq).expect("fits"));
+    assert!(
+        earlier
+            .iter()
+            .flat_map(|record| &record.shard_ids)
+            .all(|shard| !walked.contains(shard)),
+        "older nodes were superseded"
+    );
+    assert!(
+        own.iter()
+            .flat_map(|record| &record.shard_ids)
+            .all(|shard| walked.contains(shard))
+    );
+    assert!(walked.is_subset(&all_shards(&backend)));
 }
 
 #[test]
