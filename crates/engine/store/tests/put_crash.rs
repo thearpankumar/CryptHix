@@ -2,6 +2,9 @@
 //! write below the backend (M-44, FS-87): a file is there whole or not at all, a root never
 //! names a shard that is missing or partial, and the number of fsyncs is a fixed function of
 //! what is written.
+//! The local backend is the Linux file backend (no-replace links, folder fsyncs), so this runs
+//! on Linux only, like the store's other tests of it.
+#![cfg(target_os = "linux")]
 
 mod common;
 

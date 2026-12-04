@@ -3,6 +3,9 @@
 //! restart finds the old root or the rotated one, complete and readable under its own epoch,
 //! never both and never a root that names a missing or partial shard, and the rotation runs again
 //! on what is left.
+//! The local backend is the Linux file backend (no-replace links, folder fsyncs), so this runs
+//! on Linux only, like the store's other tests of it.
+#![cfg(target_os = "linux")]
 
 mod common;
 #[path = "../../core/tests/vault/mod.rs"]
