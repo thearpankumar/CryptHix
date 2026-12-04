@@ -32,9 +32,10 @@ use crate::mode::{Evidence, determine};
 /// The most bytes of a request.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The most connections served at once.
-pub const MAX_CONNECTIONS: usize = 512;
+pub const MAX_CONNECTIONS: usize = 1024;
 /// The most of them one user may hold (R-8): the daemon is shared by every user with a vault,
-/// so one user cannot take every slot and leave the others `busy`.
+/// so one user cannot take every slot and leave the others `busy`. It is at most an eighth of
+/// the pool, and room for 100 puts of one user at once (the daemon's group-commit target).
 pub const MAX_PER_USER: usize = 128;
 /// How long the daemon waits for the key holder to answer one request. A verify or a rotation of
 /// a large vault takes minutes, so the wait is long; it still ends, so a connection cannot hold
@@ -571,8 +572,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shares_fit_in_the_pool_more_than_once() {
-        const { assert!(MAX_PER_USER * 2 <= MAX_CONNECTIONS) };
+    fn the_shares_fit_in_the_pool_eight_times() {
+        const { assert!(MAX_PER_USER * 8 <= MAX_CONNECTIONS) };
+        const { assert!(MAX_PER_USER >= 100) };
     }
 
     #[test]

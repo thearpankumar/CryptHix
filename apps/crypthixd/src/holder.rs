@@ -85,6 +85,7 @@ struct Shared {
     root: StoreRoot,
     vaults: Mutex<HashMap<u32, Slot>>,
     guesses: Mutex<Backoff>,
+    sessions: Mutex<HashMap<u32, usize>>,
 }
 
 /// Failed unlocks that cost nothing before the waiting starts.
@@ -692,7 +693,44 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
     }
 }
 
+/// A session's place in its user's share, given back when the session ends.
+struct Place<'a> {
+    sessions: &'a Mutex<HashMap<u32, usize>>,
+    uid: u32,
+}
+
+impl<'a> Place<'a> {
+    /// One of `uid`'s places (R-8), as the front's share: the front bounds its connections, and
+    /// this bounds the sessions that outlive them (a connection whose wait ran out leaves its
+    /// session queued behind the vault's owner).
+    fn take(sessions: &'a Mutex<HashMap<u32, usize>>, uid: u32) -> Option<Self> {
+        let mut held = sessions.lock().expect("the session lock is never poisoned");
+        let count = held.entry(uid).or_insert(0);
+        if *count >= crate::front::MAX_PER_USER {
+            return None;
+        }
+        *count += 1;
+        Some(Self { sessions, uid })
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut held = self
+            .sessions
+            .lock()
+            .expect("the session lock is never poisoned");
+        if let Some(count) = held.get_mut(&self.uid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.uid);
+            }
+        }
+    }
+}
+
 fn session(shared: &Arc<Shared>, stream: &UnixStream) {
+    let mut place: Option<Place<'_>> = None;
     loop {
         let (body, fds) = match recv_frame(stream, MAX_FRAME, 1) {
             Ok(frame) => frame,
@@ -705,6 +743,25 @@ fn session(shared: &Arc<Shared>, stream: &UnixStream) {
             );
             return;
         };
+        // A session speaks for the one user it started with: the front opens one for each
+        // connection, after it admitted that connection's user.
+        let refusal = match &place {
+            Some(p) if p.uid != request.uid => {
+                Some(fail(ErrorCode::Refused, "a session serves one user"))
+            }
+            Some(_) => None,
+            None => match Place::take(&shared.sessions, request.uid) {
+                Some(p) => {
+                    place = Some(p);
+                    None
+                }
+                None => Some(fail(ErrorCode::Busy, "too many sessions for this user")),
+            },
+        };
+        if let Some(refusal) = refusal {
+            let _ = send_reply(stream, &refusal);
+            return;
+        }
         let reply = handle(shared, request, fds);
         if send_reply(stream, &reply).is_err() {
             return;
@@ -739,6 +796,7 @@ pub fn run(store_root: PathBuf) -> Result<(), String> {
         root: StoreRoot::new(store_root, daemon_uid),
         vaults: Mutex::new(HashMap::new()),
         guesses: Mutex::new(Backoff::default()),
+        sessions: Mutex::new(HashMap::new()),
     });
     loop {
         match recv_frame(&control, 64, 1) {
@@ -970,5 +1028,57 @@ mod tests {
             HolderReply::decode(&body).expect("decodes").code,
             Some(ErrorCode::Internal)
         );
+    }
+
+    fn status_of(stream: &UnixStream, uid: u32) -> HolderReply {
+        let body = HolderRequest {
+            uid,
+            request: Request::Status,
+        }
+        .encode()
+        .expect("encodes");
+        send_frame(stream, &body, &[]).expect("sent");
+        let (body, _) = recv_frame(stream, MAX_FRAME, 0).expect("an answer");
+        HolderReply::decode(&body).expect("decodes")
+    }
+
+    /// R-8: the key holder bounds the sessions of each user itself, as the front does, so a
+    /// session the front gave up on (its wait ran out while the vault's owner was busy) cannot
+    /// pile up behind it; and a session speaks for the one user it started with.
+    #[test]
+    fn one_user_holds_at_most_its_share_of_sessions_and_a_session_keeps_its_user() {
+        let shared = Arc::new(Shared {
+            root: StoreRoot::new(PathBuf::from("/nonexistent"), 0),
+            vaults: Mutex::new(HashMap::new()),
+            guesses: Mutex::new(Backoff::default()),
+            sessions: Mutex::new(HashMap::new()),
+        });
+        let start = || {
+            let (mine, theirs) = UnixStream::pair().expect("pair");
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || session(&shared, &theirs));
+            mine
+        };
+        let held: Vec<UnixStream> = (0..crate::front::MAX_PER_USER)
+            .map(|n| {
+                let s = start();
+                assert!(status_of(&s, 1000).ok, "session {n}");
+                s
+            })
+            .collect();
+        let over = start();
+        assert_eq!(status_of(&over, 1000).code, Some(ErrorCode::Busy));
+        assert!(status_of(&start(), 1001).ok, "another user still gets in");
+        // A session that ends gives its user's place back.
+        drop(held);
+        let mut tries = 0;
+        while !status_of(&start(), 1000).ok {
+            tries += 1;
+            assert!(tries < 1000, "the places were not given back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mixed = start();
+        assert!(status_of(&mixed, 1002).ok);
+        assert_eq!(status_of(&mixed, 1003).code, Some(ErrorCode::Refused));
     }
 }
