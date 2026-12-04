@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc fd900089818a485424cbee438191431a0b382de8052ac58dd0ec349f5b658698 # shrinks to pick = 5, start = 120, ops = [(187, 0, 1964690854), (64, 1417457922, 0), (115, 174035, 1449971390), (42, 3965545346, 0)]
+cc 7362a742b3a42974e37a0daee8cb6572f274538779b860b001844755f0db91f3 # shrinks to pick = 0, start = 0, ops = [(0, 0, 0)]
+cc e0be684158416fea2d7e578a0dea79213d96973382a1a45bf923dfdcbdb763b9 # shrinks to pick = 0, start = 0, batches = [{0: None}]

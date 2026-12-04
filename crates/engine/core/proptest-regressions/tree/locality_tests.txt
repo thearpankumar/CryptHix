@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 92200a32f1fd6bb19a91263ff858a9a0f7c9e04045c62b5c31ee68c18c6588cb # shrinks to n = 537, pad = [60], (place, any, kind, range, pad_to) = (0, 0, 0, 1, 152), small = 1
+cc c0236b56c5042ce3517f6603cdbe9a1cbbc16c5b48d1b57e0d00a4349924d12a # shrinks to n = 100, pad = [60], (place, any, kind, range, pad_to) = (0, 0, 0, 1, 0), small = 0
+cc a994f9f6918d4f3ca0b6197efc0d5c2f375ab34e4c340dc054eff3cf663c3669 # shrinks to n = 803, pad = [0], (place, any, kind, range, pad_to) = (0, 0, 0, 1, 0)

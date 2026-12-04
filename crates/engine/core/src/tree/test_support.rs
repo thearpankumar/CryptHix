@@ -361,15 +361,27 @@ pub(crate) fn model_widths(
     }
 }
 
-/// The split key of [`Item`]'s tree (a leaked key, so a writer can hold it for a whole test).
+/// The split key of [`Item`]'s tree: one key for the whole test process, so a writer can hold it
+/// for a whole test. A key per call (leaked) took a slot of the process's key pool each time, and
+/// the tests that call this in a loop, or run their cases by the thousand, used the pool up.
 pub(crate) fn split() -> &'static crate::blob::SplitKey {
-    Box::leak(Box::new(node_key())).split_key()
+    static KEY: std::sync::OnceLock<crate::blob::MetaKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(node_key).split_key()
 }
 
 /// A split key of [`Item`]'s tree whose words a test forces, to show that a bound does not
-/// depend on luck.
+/// depend on luck; one key of each force for the process, as [`split`].
 pub(crate) fn forced(force: crate::blob::Force) -> &'static crate::blob::SplitKey {
-    let key = node_key();
-    let derived = crate::blob::SplitKey::derive(&kek(5), key.context()).expect("derives");
-    Box::leak(Box::new(derived.with_force(force)))
+    use crate::blob::{Force, SplitKey};
+    static ALWAYS: std::sync::OnceLock<SplitKey> = std::sync::OnceLock::new();
+    static NEVER: std::sync::OnceLock<SplitKey> = std::sync::OnceLock::new();
+    let cell = match force {
+        Force::Always => &ALWAYS,
+        Force::Never => &NEVER,
+    };
+    cell.get_or_init(|| {
+        let key = node_key();
+        let derived = SplitKey::derive(&kek(5), key.context()).expect("derives");
+        derived.with_force(force)
+    })
 }
