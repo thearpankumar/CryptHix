@@ -147,6 +147,12 @@ impl Pattern {
         self.segments.contains(&Segment::AnyDepth)
     }
 
+    /// The last component that has no wildcard: every path the pattern matches has it somewhere.
+    #[must_use]
+    pub fn anchor(&self) -> Option<&[u8]> {
+        self.segments.iter().rev().find_map(Segment::literal)
+    }
+
     /// The first component, if it has no wildcard.
     #[must_use]
     pub fn first_literal(&self) -> Option<&[u8]> {

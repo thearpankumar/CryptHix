@@ -1,0 +1,502 @@
+//! The compiled policy (A2).
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::Deserialize;
+use serde::de::{Deserializer, SeqAccess, Visitor};
+
+use crypthix_types::config::{ConfigErrorKind, parse_toml};
+
+use crate::rules::defaults;
+use crate::rules::{
+    NormalPath, PathClass, Pattern, PatternIndex, PolicyError, ProgramKind, ProgramRef,
+};
+
+/// The most bytes a policy text may have, checked before anything is parsed.
+pub const MAX_POLICY_BYTES: usize = 1 << 20;
+/// The most `[[rule]]` entries.
+pub const MAX_RULES: usize = 4096;
+/// The most `[[program]]` entries.
+pub const MAX_PROGRAMS: usize = 1024;
+/// The most programs in one list of a rule.
+pub const MAX_PROGRAMS_PER_LIST: usize = 64;
+
+/// An allowed program with its kind.
+#[derive(Debug)]
+pub(super) struct Grant {
+    pub(super) program: ProgramRef,
+    pub(super) kind: ProgramKind,
+}
+
+/// One compiled `[[rule]]`.
+#[derive(Debug)]
+pub(super) struct Rule {
+    pub(super) pattern: Pattern,
+    pub(super) rank: u64,
+    pub(super) allow: Vec<Grant>,
+    pub(super) deny: Vec<ProgramRef>,
+    pub(super) ask: Vec<ProgramRef>,
+    pub(super) steering_write: Vec<ProgramRef>,
+    pub(super) class: Option<PathClass>,
+    /// The project root, folded, that an interpreter's grant is bound to.
+    pub(super) project: Option<Vec<u8>>,
+    pub(super) editor_secrets: bool,
+}
+
+/// What a policy is made of: the user's rules and the built-in patterns, each with an index.
+#[derive(Debug)]
+pub struct Policy {
+    pub(super) rules: Vec<Rule>,
+    pub(super) rule_index: PatternIndex,
+    pub(super) builtin_classes: Vec<(Pattern, PathClass)>,
+    pub(super) builtin_class_index: PatternIndex,
+    pub(super) steering: Vec<Pattern>,
+    pub(super) steering_index: PatternIndex,
+}
+
+/// The `policy.toml` text before it is checked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    version: u32,
+    #[serde(default, deserialize_with = "programs")]
+    program: Vec<RawProgram>,
+    #[serde(default, deserialize_with = "rules")]
+    rule: Vec<RawRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProgram {
+    #[serde(rename = "ref")]
+    reference: String,
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    path: String,
+    #[serde(default, deserialize_with = "lists")]
+    allow: Vec<String>,
+    #[serde(default, deserialize_with = "lists")]
+    deny: Vec<String>,
+    #[serde(default, deserialize_with = "lists")]
+    ask: Vec<String>,
+    #[serde(default, deserialize_with = "lists")]
+    steering_write: Vec<String>,
+    class: Option<String>,
+    project: Option<String>,
+    #[serde(default)]
+    editor_secrets: bool,
+}
+
+thread_local! {
+    /// Set by the bounded readers below when a list is longer than its limit: the TOML layer
+    /// reports only that a value was invalid, and a limit has its own error.
+    static OVER_LIMIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reads a sequence and stops, before it keeps more, at `max` items.
+fn bounded<'de, D, T>(deserializer: D, max: usize) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Bounded<T>(usize, std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Bounded<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a short list")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if items.len() == self.0 {
+                    OVER_LIMIT.with(|flag| flag.set(true));
+                    return Err(serde::de::Error::custom("too many"));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_seq(Bounded(max, std::marker::PhantomData))
+}
+
+fn programs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RawProgram>, D::Error> {
+    bounded(deserializer, MAX_PROGRAMS)
+}
+
+fn rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RawRule>, D::Error> {
+    bounded(deserializer, MAX_RULES)
+}
+
+fn lists<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    bounded(deserializer, MAX_PROGRAMS_PER_LIST)
+}
+
+impl Default for Policy {
+    /// The policy with no rules of its own: the built-in classes and steering files, secrets
+    /// denied and every program asked about.
+    fn default() -> Self {
+        Self::from_rules(Vec::new())
+    }
+}
+
+/// The rank of a pattern: more literal bytes first, then more components, then no `**`.
+fn rank(pattern: &Pattern) -> u64 {
+    let literal = u64::try_from(pattern.literal_bytes()).unwrap_or(u64::MAX >> 40);
+    let segments = u64::try_from(pattern.segment_count()).unwrap_or(0);
+    (literal << 24) | (segments << 8) | u64::from(!pattern.has_any_depth())
+}
+
+impl Policy {
+    fn from_rules(rules: Vec<Rule>) -> Self {
+        let rule_index = PatternIndex::new(rules.iter().map(|rule| &rule.pattern));
+        let builtin_classes: Vec<(Pattern, PathClass)> = defaults::class_patterns()
+            .filter_map(|(text, class)| Pattern::parse(text).ok().map(|pattern| (pattern, class)))
+            .collect();
+        let builtin_class_index = PatternIndex::new(builtin_classes.iter().map(|(p, _)| p));
+        let steering: Vec<Pattern> = defaults::STEERING_PATTERNS
+            .iter()
+            .filter_map(|text| Pattern::parse(text).ok())
+            .collect();
+        let steering_index = PatternIndex::new(&steering);
+        Self {
+            rules,
+            rule_index,
+            builtin_classes,
+            builtin_class_index,
+            steering,
+            steering_index,
+        }
+    }
+
+    /// Parses and checks a policy text. The text must be what the daemon's API accepted or
+    /// what [`load_policy_file`](crate::rules::load_policy_file) read from a file the daemon
+    /// owns (M-7): this function does not know where it came from. The size is bounded before
+    /// anything is parsed and every list before it is kept (the TOML parser has its own limit on
+    /// nesting, which the tests pin).
+    ///
+    /// # Errors
+    ///
+    /// The first rule the text breaks.
+    pub fn parse(text: &[u8]) -> Result<Self, PolicyError> {
+        if text.len() > MAX_POLICY_BYTES {
+            return Err(PolicyError::TooLarge);
+        }
+        let text = std::str::from_utf8(text).map_err(|_| PolicyError::TooLarge)?;
+        OVER_LIMIT.with(|flag| flag.set(false));
+        let raw: RawPolicy = parse_toml(text).map_err(|error| {
+            if OVER_LIMIT.with(Cell::get) {
+                PolicyError::TooMany
+            } else if error.kind() == ConfigErrorKind::Syntax {
+                PolicyError::Syntax
+            } else {
+                PolicyError::Schema
+            }
+        })?;
+        if raw.version != 1 {
+            return Err(PolicyError::Version);
+        }
+        Self::compile(&raw)
+    }
+
+    fn compile(raw: &RawPolicy) -> Result<Self, PolicyError> {
+        let mut declared: HashMap<&str, ProgramKind> = HashMap::new();
+        for (number, program) in raw.program.iter().enumerate() {
+            let at = u32::try_from(number).unwrap_or(u32::MAX);
+            let reference =
+                ProgramRef::parse(&program.reference).ok_or(PolicyError::Program { rule: at })?;
+            let kind = match (&program.kind, &reference) {
+                (Some(name), _) => ProgramKind::from_name(name).ok_or(PolicyError::Schema)?,
+                (None, ProgramRef::Hash(_)) => return Err(PolicyError::Undeclared { rule: at }),
+                (None, ProgramRef::Path(path)) => ProgramKind::of_path(path),
+            };
+            if declared.insert(&program.reference, kind).is_some() {
+                return Err(PolicyError::Program { rule: at });
+            }
+        }
+        let mut rules = Vec::with_capacity(raw.rule.len());
+        for (number, rule) in raw.rule.iter().enumerate() {
+            rules.push(Self::compile_rule(
+                u32::try_from(number).unwrap_or(u32::MAX),
+                rule,
+                &declared,
+            )?);
+        }
+        Ok(Self::from_rules(rules))
+    }
+
+    fn compile_rule(
+        at: u32,
+        raw: &RawRule,
+        declared: &HashMap<&str, ProgramKind>,
+    ) -> Result<Rule, PolicyError> {
+        let pattern = Pattern::parse(&raw.path).map_err(|_| PolicyError::Pattern { rule: at })?;
+        let refer =
+            |text: &String| ProgramRef::parse(text).ok_or(PolicyError::Program { rule: at });
+        let pinned = |text: &String, reference: &ProgramRef| match reference {
+            ProgramRef::Hash(_) if !declared.contains_key(text.as_str()) => {
+                Err(PolicyError::Undeclared { rule: at })
+            }
+            _ => Ok(()),
+        };
+        let mut allow = Vec::new();
+        for text in &raw.allow {
+            let program = refer(text)?;
+            pinned(text, &program)?;
+            let kind = match (declared.get(text.as_str()), &program) {
+                (Some(kind), _) => *kind,
+                (None, ProgramRef::Path(path)) => ProgramKind::of_path(path),
+                (None, ProgramRef::Hash(_)) => return Err(PolicyError::Undeclared { rule: at }),
+            };
+            allow.push(Grant { program, kind });
+        }
+        let named = |list: &[String]| -> Result<Vec<ProgramRef>, PolicyError> {
+            list.iter()
+                .map(|text| {
+                    let program = refer(text)?;
+                    pinned(text, &program)?;
+                    Ok(program)
+                })
+                .collect()
+        };
+        let class = match raw.class.as_deref() {
+            None => None,
+            Some("ordinary") => Some(PathClass::Ordinary),
+            Some("uncompressed") => Some(PathClass::Uncompressed),
+            Some("secret") => Some(PathClass::Secret),
+            Some(_) => return Err(PolicyError::Schema),
+        };
+        let project = match &raw.project {
+            None => None,
+            Some(text) => Some(
+                NormalPath::parse(text.as_bytes())
+                    .map_err(|_| PolicyError::Project { rule: at })?
+                    .folded()
+                    .to_vec(),
+            ),
+        };
+        Ok(Rule {
+            rank: rank(&pattern),
+            pattern,
+            allow,
+            deny: named(&raw.deny)?,
+            ask: named(&raw.ask)?,
+            steering_write: named(&raw.steering_write)?,
+            class,
+            project,
+            editor_secrets: raw.editor_secrets,
+        })
+    }
+
+    /// How many rules of its own the policy has.
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use super::*;
+
+    fn parse(text: &str) -> Result<Policy, PolicyError> {
+        Policy::parse(text.as_bytes())
+    }
+
+    fn error(text: &str) -> PolicyError {
+        parse(text).expect_err("refused")
+    }
+
+    #[test]
+    fn a_minimal_policy_and_the_default_agree() {
+        let empty = parse("version = 1\n").expect("valid");
+        assert_eq!(empty.rule_count(), 0);
+        assert_eq!(Policy::default().rule_count(), 0);
+    }
+
+    #[test]
+    fn version_and_keys_are_strict() {
+        assert_eq!(error(""), PolicyError::Schema);
+        assert_eq!(error("version = 2\n"), PolicyError::Version);
+        assert_eq!(error("version = 0\n"), PolicyError::Version);
+        assert_eq!(error("version = \"1\"\n"), PolicyError::Schema);
+        assert_eq!(error("version = 1\nextra = 1\n"), PolicyError::Schema);
+        assert_eq!(
+            error("version = 1\n[[rule]]\n"),
+            PolicyError::Schema,
+            "a rule needs a path"
+        );
+        assert_eq!(
+            error("version = 1\n[[rule]]\npath = \"a\"\ntypo = 1\n"),
+            PolicyError::Schema
+        );
+        assert_eq!(
+            error("version = 1\n[[rule]]\npath = \"a\"\nallow = \"/usr/bin/x\"\n"),
+            PolicyError::Schema
+        );
+        assert_eq!(
+            error("version = 1\n[[rule]]\npath = \"a\"\nclass = \"public\"\n"),
+            PolicyError::Schema
+        );
+        assert_eq!(
+            error("version = 1\n[[program]]\nref = \"/usr/bin/x\"\nkind = \"shell\"\n"),
+            PolicyError::Schema
+        );
+        assert_eq!(error("version = [1"), PolicyError::Syntax);
+        assert_eq!(error("\u{0}"), PolicyError::Syntax);
+    }
+
+    #[test]
+    fn the_agent_tables_of_the_sketch_are_not_part_of_this_policy() {
+        let text =
+            "version = 1\n[[agent]]\nname = \"claude-code\"\nmatch_ancestor = [\"claude\"]\n";
+        assert_eq!(error(text), PolicyError::Schema);
+        assert_eq!(
+            error("version = 1\n[[rule]]\npath = \"a\"\ndeny_under_agents = true\n"),
+            PolicyError::Schema
+        );
+    }
+
+    #[test]
+    fn a_bad_pattern_project_or_program_names_its_entry() {
+        let rule = |body: &str| format!("version = 1\n[[rule]]\npath = \"ok\"\n[[rule]]\n{body}\n");
+        assert_eq!(
+            error(&rule("path = \"../x\"")),
+            PolicyError::Pattern { rule: 1 }
+        );
+        assert_eq!(
+            error(&rule("path = \"/abs\"")),
+            PolicyError::Pattern { rule: 1 }
+        );
+        assert_eq!(
+            error(&rule("path = \"a\"\nproject = \"../x\"")),
+            PolicyError::Project { rule: 1 }
+        );
+        assert_eq!(
+            error(&rule("path = \"a\"\nallow = [\"relative\"]")),
+            PolicyError::Program { rule: 1 }
+        );
+        assert_eq!(
+            error(&rule("path = \"a\"\ndeny = [\"/home/u/x\"]")),
+            PolicyError::Program { rule: 1 }
+        );
+        assert_eq!(
+            error(&rule("path = \"a\"\nask = [\"/tmp/x\"]")),
+            PolicyError::Program { rule: 1 }
+        );
+        assert_eq!(
+            error(&rule("path = \"a\"\nsteering_write = [\"/dev/shm/x\"]")),
+            PolicyError::Program { rule: 1 }
+        );
+        let hash = format!("hash:{}", "ab".repeat(32));
+        assert_eq!(
+            error(&rule(&format!("path = \"a\"\nallow = [\"{hash}\"]"))),
+            PolicyError::Undeclared { rule: 1 }
+        );
+        let program = |body: &str| format!("version = 1\n[[program]]\n{body}\n");
+        assert_eq!(
+            error(&program("ref = \"/home/u/x\"")),
+            PolicyError::Program { rule: 0 }
+        );
+        assert_eq!(
+            error(&program(&format!("ref = \"{hash}\""))),
+            PolicyError::Undeclared { rule: 0 }
+        );
+        assert_eq!(
+            error(
+                "version = 1\n[[program]]\nref = \"/usr/bin/x\"\n[[program]]\nref = \"/usr/bin/x\"\nkind = \"tool\"\n"
+            ),
+            PolicyError::Program { rule: 1 },
+            "a program declared twice"
+        );
+    }
+
+    #[test]
+    fn the_limits_are_exact() {
+        let rules = |count: usize| {
+            let mut text = String::from("version = 1\n");
+            for _ in 0..count {
+                text.push_str("[[rule]]\npath = \"a\"\n");
+            }
+            text
+        };
+        assert_eq!(
+            parse(&rules(MAX_RULES)).expect("at the limit").rule_count(),
+            MAX_RULES
+        );
+        assert_eq!(error(&rules(MAX_RULES + 1)), PolicyError::TooMany);
+
+        let programs = |count: usize| {
+            let mut text = String::from("version = 1\n");
+            for number in 0..count {
+                let _ = writeln!(text, "[[program]]\nref = \"/usr/bin/p{number}\"");
+            }
+            text
+        };
+        assert!(parse(&programs(MAX_PROGRAMS)).is_ok());
+        assert_eq!(error(&programs(MAX_PROGRAMS + 1)), PolicyError::TooMany);
+
+        let list = |count: usize| {
+            let items: Vec<String> = (0..count).map(|n| format!("\"/usr/bin/p{n}\"")).collect();
+            format!(
+                "version = 1\n[[rule]]\npath = \"a\"\nallow = [{}]\n",
+                items.join(", ")
+            )
+        };
+        assert!(parse(&list(MAX_PROGRAMS_PER_LIST)).is_ok());
+        assert_eq!(
+            error(&list(MAX_PROGRAMS_PER_LIST + 1)),
+            PolicyError::TooMany
+        );
+
+        let mut at_limit = String::from("version = 1\n");
+        at_limit.push_str(&"#".repeat(MAX_POLICY_BYTES - at_limit.len() - 1));
+        at_limit.push('\n');
+        assert_eq!(at_limit.len(), MAX_POLICY_BYTES);
+        assert!(parse(&at_limit).is_ok());
+        at_limit.push('\n');
+        assert_eq!(error(&at_limit), PolicyError::TooLarge);
+        assert_eq!(
+            Policy::parse(b"version = 1\n\xff").expect_err("not UTF-8"),
+            PolicyError::TooLarge
+        );
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_and_does_not_crash() {
+        for opener in ["[", "{a=", "[{a="] {
+            let text = format!("version = 1\nx = {}\n", opener.repeat(100_000));
+            let refused = parse(&text);
+            assert!(
+                matches!(refused, Err(PolicyError::Syntax | PolicyError::TooLarge)),
+                "{opener}"
+            );
+        }
+        let deep_table = format!("version = 1\n[{}]\n", vec!["a"; 20_000].join("."));
+        assert!(parse(&deep_table).is_err());
+    }
+
+    #[test]
+    fn error_texts_never_carry_the_policy() {
+        let secret = "SUPER-SECRET-PATH";
+        let shown = error(&format!("version = 1\n[[rule]]\npath = \"../{secret}\"\n")).to_string();
+        assert!(!shown.contains(secret), "{shown}");
+        let shown = error(&format!(
+            "version = 1\n[[rule]]\npath = \"a\"\n{secret} = 1\n"
+        ))
+        .to_string();
+        assert!(!shown.contains(secret), "{shown}");
+    }
+}

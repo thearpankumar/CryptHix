@@ -62,6 +62,9 @@ pub enum Reason {
     ForeignNamespace,
     /// The caller was launched in a way that makes it untrusted (M-17).
     UntrustedLaunch,
+    /// A rule names the program by a path, and the file the caller runs is one a user could have
+    /// replaced (M-3, T-04).
+    UnprotectedProgram,
     /// A steering file may be written only by a program approved for it (M-6).
     SteeringFile,
     /// A steering file is written by a program approved for it.

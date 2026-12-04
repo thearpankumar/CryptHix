@@ -474,12 +474,49 @@ mod tests {
     /// A command without the loader variable cargo sets for tests, which would be flagged.
     fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        command.env_remove("LD_LIBRARY_PATH");
+        // Null streams, so a grandchild that outlives its parent cannot hold the test harness's pipes.
+        command
+            .env_remove("LD_LIBRARY_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         command
     }
 
+    /// Only one test forks at a time: a child forked while another thread has a file open for
+    /// writing holds that descriptor until its own `exec`, and executing the file then fails
+    /// with ETXTBSY.
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        SPAWN
+            .lock()
+            .expect("no test panics while it holds the spawn lock")
+    }
+
+    /// Starts `command` and waits until its process has become the new program: `spawn` can
+    /// return while the kernel is still in the middle of `exec`, when `/proc/<pid>/exe` still
+    /// names the old image, which a resolution rightly refuses as a changed program.
+    fn start_locked(command: &mut Command, _guard: &std::sync::MutexGuard<'static, ()>) -> Reaped {
+        let child = command.spawn().expect("starts");
+        let own = std::fs::read_link("/proc/self/exe").expect("own exe");
+        for _ in 0..2000 {
+            let link = std::fs::read_link(format!("/proc/{}/exe", child.id())).ok();
+            if link.is_some_and(|link| link != own) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Reaped(child)
+    }
+
+    fn start(command: &mut Command) -> Reaped {
+        let guard = lock();
+        start_locked(command, &guard)
+    }
+
     fn sleeper() -> Reaped {
-        Reaped(command("sleep").arg("30").spawn().expect("sleep starts"))
+        start(command("sleep").arg("30"))
     }
 
     fn sleep_path() -> std::path::PathBuf {
@@ -526,13 +563,7 @@ mod tests {
     #[test]
     fn a_forged_name_or_argv0_gives_the_same_identity() {
         let honest = sleeper();
-        let liar = Reaped(
-            Command::new("sleep")
-                .arg0("sshd")
-                .arg("30")
-                .spawn()
-                .expect("sleep starts"),
-        );
+        let liar = start(command("sleep").arg0("sshd").arg("30"));
         let mut resolver = Resolver::new().expect("resolver");
         let (a, b) = (
             resolver.resolve(honest.0.id()).expect("resolves"),
@@ -596,17 +627,15 @@ mod tests {
 
     #[test]
     fn an_exec_during_resolution_fails_closed() {
-        let mut child = command("sh")
-            .args(["-c", "read line; exec sleep 30"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("sh starts");
-        let pid = child.id();
-        let mut stdin = child.stdin.take().expect("piped");
+        let mut child = start(
+            command("sh")
+                .args(["-c", "read line; exec sleep 30"])
+                .stdin(Stdio::piped()),
+        );
+        let pid = child.0.id();
+        let mut stdin = child.0.stdin.take().expect("piped");
         let link = format!("/proc/{pid}/exe");
         let before = std::fs::read_link(&link).expect("exe");
-        let _guard = Reaped(child);
-        // Wait for sh to be a process of its own before resolving it.
         let mut resolver = Resolver::new().expect("resolver");
         super::hook::set(Box::new(move || {
             stdin.write_all(b"go\n").expect("write");
@@ -626,12 +655,10 @@ mod tests {
 
     #[test]
     fn the_launch_environment_and_the_parent_chain_are_read() {
-        let child = Reaped(
+        let child = start(
             command("sh")
                 .args(["-c", "sh -c 'sleep 30; true'; true"])
-                .env("LD_PRELOAD", "/nonexistent.so")
-                .spawn()
-                .expect("sh starts"),
+                .env("LD_PRELOAD", "/nonexistent.so"),
         );
         // Let the shells start their children.
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -662,9 +689,10 @@ mod tests {
     fn a_rewritten_or_replaced_binary_is_hashed_again() {
         let dir = std::env::temp_dir().join(format!("chx-policy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
+        let guard = lock();
         let copy = dir.join("tool");
         std::fs::copy(sleep_path(), &copy).expect("copy");
-        let run = |path: &std::path::Path| Reaped(command(path).arg("30").spawn().expect("starts"));
+        let run = |path: &std::path::Path| start_locked(command(path).arg("30"), &guard);
         let mut resolver = Resolver::new().expect("resolver");
         resolver.cache = HashCache::with_racy_nanos(0);
         let original = resolver.resolve(run(&copy).0.id()).expect("resolves");
@@ -697,11 +725,12 @@ mod tests {
     fn a_fresh_binary_is_never_trusted_from_the_cache() {
         let dir = std::env::temp_dir().join(format!("chx-policy-fresh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
+        let guard = lock();
         let copy = dir.join("fresh");
         std::fs::copy(sleep_path(), &copy).expect("copy");
         let mut resolver = Resolver::new().expect("resolver");
         for _ in 0..2 {
-            let child = Reaped(command(&copy).arg("30").spawn().expect("starts"));
+            let child = start_locked(command(&copy).arg("30"), &guard);
             resolver.resolve(child.0.id()).expect("resolves");
         }
         assert_eq!(
@@ -751,11 +780,7 @@ mod tests {
             );
             return;
         }
-        let child = Command::new("unshare")
-            .args(["--user", "--map-root-user", "sleep", "30"])
-            .spawn()
-            .expect("unshare starts");
-        let child = Reaped(child);
+        let child = start(command("unshare").args(["--user", "--map-root-user", "sleep", "30"]));
         std::thread::sleep(std::time::Duration::from_millis(300));
         let target = children_of(child.0.id())
             .first()
