@@ -455,6 +455,11 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
             }
         };
         drop(fds);
+        // The key holder ends a session it refuses (a user over its share of sessions), so a
+        // session that answered a failure is not used again: the next request opens another.
+        if !reply.ok {
+            link = None;
+        }
         if is_status && reply.ok {
             reply.fields.extend(front_status_fields(front));
         }
@@ -569,6 +574,83 @@ mod tests {
         // A connection that ends gives its user's slot back.
         slots.leave(Some(1000));
         assert!(slots.enter() && slots.claim(1000));
+    }
+
+    /// The key holder ends a session it refuses (a user over its share of sessions): the front
+    /// does not send the connection's next request down that dead session, it opens another.
+    #[test]
+    fn a_session_the_key_holder_refused_is_not_used_again() {
+        use std::os::unix::fs::DirBuilderExt;
+        let me = rustix::process::geteuid().as_raw();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!("target/tmp-tests/f-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root.join(me.to_string()))
+            .expect("dirs");
+        let (control, holder) = UnixStream::pair().expect("pair");
+        // A key holder that refuses its first session and closes it, and serves the next.
+        std::thread::spawn(move || {
+            let mut first = true;
+            while let Ok((_, mut fds)) = recv_frame(&holder, 64, 1) {
+                let session = UnixStream::from(fds.pop().expect("a session"));
+                let refuse = std::mem::take(&mut first);
+                std::thread::spawn(move || {
+                    while recv_frame(&session, MAX_FRAME, 1).is_ok() {
+                        let reply = if refuse {
+                            HolderReply::failure(ErrorCode::Busy, "too many sessions")
+                        } else {
+                            HolderReply::failure(ErrorCode::Locked, "served")
+                        };
+                        let _ = send_frame(&session, &reply.encode().expect("encodes"), &[]);
+                        if refuse {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let front = Arc::new(Front {
+            root: StoreRoot::new(root.clone(), me),
+            socket: root.join("unused.sock"),
+            control: Mutex::new(control),
+            slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
+        });
+        let (client, served) = UnixStream::pair().expect("pair");
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let serving = std::thread::spawn({
+            let front = Arc::clone(&front);
+            move || {
+                assert!(lock(&front.slots).enter());
+                let mut permit = Permit {
+                    slots: &front.slots,
+                    uid: None,
+                };
+                serve(&front, &mut permit, &served);
+            }
+        });
+        let ask = |id: u64| {
+            let request = crypthix_api::request::render_request(id, &Request::Status);
+            send_frame(&client, &request, &[]).expect("sent");
+            let (body, _) = recv_frame(&client, MAX_ANSWER, 0).expect("an answer");
+            crypthix_api::request::parse_answer(&body).expect("parses")
+        };
+        assert_eq!(ask(1).code, "busy");
+        let second = ask(2);
+        assert_eq!(
+            (second.code.as_str(), second.message.as_str()),
+            ("locked", "served")
+        );
+        drop(client);
+        serving.join().expect("served");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
