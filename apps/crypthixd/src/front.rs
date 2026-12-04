@@ -29,7 +29,7 @@ use crate::mode::{Evidence, Mode, determine};
 /// The most bytes of a request.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The most connections served at once.
-pub const MAX_CONNECTIONS: usize = 64;
+pub const MAX_CONNECTIONS: usize = 256;
 /// How long a connection may sit idle between requests.
 const IDLE: Duration = Duration::from_secs(60);
 /// How long the key holder has to report that it started.

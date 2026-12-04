@@ -194,7 +194,9 @@ fn silent_connections_do_not_stop_others_from_being_served() {
 fn more_connections_than_the_limit_are_refused_and_the_rest_still_served() {
     let env = make_store("busy", me());
     let daemon = spawn(&env);
-    let held: Vec<UnixStream> = (0..80).map(|_| raw(&daemon)).collect();
+    let held: Vec<UnixStream> = (0..crypthixd::front::MAX_CONNECTIONS + 16)
+        .map(|_| raw(&daemon))
+        .collect();
     let mut refused = 0;
     for stream in &held {
         let mut peek = [0_u8; 4];
@@ -205,10 +207,7 @@ fn more_connections_than_the_limit_are_refused_and_the_rest_still_served() {
             refused += 1;
         }
     }
-    assert!(
-        refused >= 80 - crypthixd::front::MAX_CONNECTIONS - 1,
-        "refused {refused}"
-    );
+    assert!(refused >= 15, "refused {refused}");
     drop(held);
     std::thread::sleep(Duration::from_millis(200));
     let mut client = connect(&daemon);
