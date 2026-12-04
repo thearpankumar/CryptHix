@@ -77,6 +77,7 @@ jobs:
           - device_state
           - job_open
           - vault_read
+          - api_message
           - policy_toml
           - policy_path
           - proc_text
