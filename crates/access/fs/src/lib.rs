@@ -18,9 +18,12 @@ pub mod attr;
 pub mod backend;
 pub mod decision;
 pub mod errno;
+#[cfg(target_os = "linux")]
+pub mod fuse;
 pub mod handlers;
 pub mod mutate;
 pub mod request;
 pub mod staging;
 pub mod state;
 pub mod tree_ops;
+pub mod vault_backend;
