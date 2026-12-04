@@ -4,7 +4,8 @@
 //! asked by the daemon alone, and holds no keys, no state and no plaintext.
 //!
 //! `crypthix-helper --store DIR --socket PATH [--daemon-exe PATH]`: the daemon is the owner of
-//! the store `DIR`; the socket is made with that owner's name on it and mode `0600`.
+//! the store `DIR`; the socket is made with that owner's name on it and mode `0600`, in a folder
+//! that only root (the helper's user) can write, checked with every folder above it at start.
 
 use std::io::Write;
 use std::process::ExitCode;

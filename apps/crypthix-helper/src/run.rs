@@ -1,9 +1,9 @@
 //! Starting up and the accept loop.
 
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crypthix_fs::helper_server::{Helper, HelperConfig};
@@ -42,9 +42,42 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// Makes the listening socket: nothing else may be there, the umask keeps it private from the
-/// first moment, and it is the daemon's (the store's owner) alone.
+/// Checks the socket's folder: an absolute path with no `..`, every folder on the way a real
+/// directory (no link) that root or this process's user owns and that neither group nor others
+/// can write. Nobody else can then put a link where the socket goes, so root never acts on a
+/// path someone else chose.
+fn check_folder(socket: &Path) -> Result<(), String> {
+    let bad = |why: &str| format!("the socket's folder {why}");
+    if !socket.is_absolute()
+        || socket
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err("the socket path must be absolute, with no `.` or `..`".to_owned());
+    }
+    let me = rustix::process::geteuid().as_raw();
+    let folder = socket.parent().ok_or_else(|| bad("is missing"))?;
+    for dir in folder.ancestors() {
+        let meta =
+            std::fs::symlink_metadata(dir).map_err(|e| bad(&format!("cannot be read: {e}")))?;
+        if !meta.file_type().is_dir() {
+            return Err(bad("is reached through a link or is not a directory"));
+        }
+        if meta.uid() != 0 && meta.uid() != me {
+            return Err(bad("belongs to another user"));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(bad("can be written by others"));
+        }
+    }
+    Ok(())
+}
+
+/// Makes the listening socket: nothing else may be there, the umask keeps it at mode 0600 from
+/// the first moment, and it is the daemon's (the store's owner) alone. Its folder was checked,
+/// and the owner is changed without following a link, on the socket that was just bound.
 fn listen(args: &Args, owner: u32) -> Result<UnixListener, String> {
+    check_folder(&args.socket)?;
     if args.socket.exists() {
         // A helper that answers is already running; one that does not left a file behind.
         if UnixStream::connect(&args.socket).is_ok() {
@@ -57,10 +90,19 @@ fn listen(args: &Args, owner: u32) -> Result<UnixListener, String> {
     let listener = UnixListener::bind(&args.socket);
     rustix::process::umask(before);
     let listener = listener.map_err(|e| format!("cannot listen on the socket: {e}"))?;
-    rustix::fs::chown(&args.socket, Some(rustix::fs::Uid::from_raw(owner)), None)
-        .map_err(|e| format!("cannot give the socket to the daemon's user: {e}"))?;
-    std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("cannot set the socket's mode: {e}"))?;
+    let meta = std::fs::symlink_metadata(&args.socket)
+        .map_err(|e| format!("cannot read the socket: {e}"))?;
+    if !meta.file_type().is_socket() || meta.mode() & 0o777 != 0o600 {
+        return Err("the socket is not the one just made".to_owned());
+    }
+    rustix::fs::chownat(
+        rustix::fs::CWD,
+        &args.socket,
+        Some(rustix::fs::Uid::from_raw(owner)),
+        None,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|e| format!("cannot give the socket to the daemon's user: {e}"))?;
     Ok(listener)
 }
 

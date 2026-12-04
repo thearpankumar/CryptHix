@@ -12,7 +12,7 @@
 )]
 
 use std::fs::{self, File};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -146,4 +146,76 @@ fn the_helper_serves_only_its_socket_refuses_what_is_not_the_users_and_runs_once
         .unwrap();
     assert!(!out.status.success());
     let _ = File::open(&socket);
+}
+
+/// Starts the helper and expects it to stop at once, refusing; returns what it said.
+fn refused_start(store: &Path, socket: &Path) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
+        .args([
+            "--store",
+            store.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the helper started with its socket at {}", socket.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+    said
+}
+
+#[test]
+fn the_socket_goes_only_in_a_folder_that_nobody_else_can_change() {
+    let root = scratch("folder");
+    let store = root.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    // A folder others can write: they could put a link where the socket is and have the helper
+    // change the owner of what it points to.
+    for mode in [0o777, 0o1777, 0o770, 0o757] {
+        let open = root.join(format!("open{mode:o}"));
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(mode)).unwrap();
+        let said = refused_start(&store, &open.join("h.sock"));
+        assert!(said.contains("socket's folder"), "{mode:o}: {said}");
+        assert!(!open.join("h.sock").exists());
+    }
+    // A folder above it that others can write is as bad.
+    let above = root.join("above");
+    fs::create_dir(&above).unwrap();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o777)).unwrap();
+    let inner = above.join("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).unwrap();
+    let said = refused_start(&store, &inner.join("h.sock"));
+    assert!(said.contains("socket's folder"), "{said}");
+    // A link on the way.
+    let real = root.join("real");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = root.join("link");
+    symlink(&real, &link).unwrap();
+    let said = refused_start(&store, &link.join("h.sock"));
+    assert!(said.contains("socket's folder"), "{said}");
+    assert!(!real.join("h.sock").exists());
+    // A relative path, or one that climbs.
+    let said = refused_start(&store, Path::new("h.sock"));
+    assert!(said.contains("socket"), "{said}");
+    let said = refused_start(&store, &real.join("../real/h.sock"));
+    assert!(said.contains("socket"), "{said}");
 }
