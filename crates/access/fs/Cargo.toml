@@ -10,11 +10,13 @@ publish.workspace = true
 
 [dependencies]
 crypthix-crypto.workspace = true
-crypthix-vault.workspace = true
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process", "event"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crypthix-api.workspace = true
+crypthix-hardening.workspace = true
+crypthix-vault.workspace = true
 fuser = { version = "0.19", default-features = false }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process"] }
 
 [dev-dependencies]
 crypthix-keys.workspace = true

@@ -1,7 +1,14 @@
 //! The handlers over a real held vault: what a program does through the mount lands in the
 //! vault, whole, one root for each change, and reads back through the engine's checks.
 #![cfg(target_os = "linux")]
-#![allow(clippy::unwrap_used, clippy::too_many_lines, reason = "tests")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::assert_is_empty,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    reason = "tests"
+)]
 
 mod common;
 

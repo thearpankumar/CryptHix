@@ -463,7 +463,9 @@ dependencies = [
 name = "crypthix-fs"
 version = "0.0.0"
 dependencies = [
+ "crypthix-api",
  "crypthix-crypto",
+ "crypthix-hardening",
  "crypthix-keys",
  "crypthix-store",
  "crypthix-types",
@@ -489,6 +491,15 @@ name = "crypthix-hardening"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "rustix",
+]
+
+[[package]]
+name = "crypthix-helper"
+version = "0.0.0"
+dependencies = [
+ "crypthix-fs",
+ "crypthix-hardening",
  "rustix",
 ]
 
