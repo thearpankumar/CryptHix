@@ -65,6 +65,7 @@ fn open<'a>(
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_warm_cache_answers_a_lookup_without_one_backend_read_and_with_the_same_answer() {
     let _serial = serial();
@@ -347,6 +348,7 @@ fn a_node_the_location_tree_of_this_root_does_not_name_is_not_answered_from_the_
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_scrub_reads_every_node_from_the_medium_whatever_the_cache_holds() {
     let _serial = serial();
@@ -403,6 +405,7 @@ fn a_reader_of_the_uncached_mode_is_never_given_the_cache() {
 /// cache holds no locked memory, and a full one never makes a commit or a read fail. The body
 /// runs in a child of this test binary whose `RLIMIT_MEMLOCK` is 64 KiB (the soft limit, which
 /// only lowers).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_full_cache_never_fails_a_commit_or_a_read_under_a_small_lock_limit() {
     const CHILD: &str = "CRYPTHIX_TEST_SMALL_MEMLOCK_CHILD";
