@@ -125,10 +125,19 @@ fn the_helper_unit_is_root_with_the_mount_capability_and_no_file_system_sandbox(
     let unit = deploy("crypthix-helper.service");
     assert_eq!(values(&unit, "User"), ["root"]);
     // Mounting needs CAP_SYS_ADMIN; giving its socket to the daemon's user needs CAP_CHOWN;
-    // nothing else (M-21: the helper is as small as possible).
+    // looking at the store (0700, the daemon's) and at a user's mount point needs
+    // CAP_DAC_READ_SEARCH, since root without it is an ordinary owner; nothing else (M-21: the
+    // helper is as small as possible).
     assert_eq!(
         values(&unit, "CapabilityBoundingSet"),
-        ["CAP_SYS_ADMIN CAP_CHOWN"]
+        ["CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_READ_SEARCH"]
+    );
+    // The executable check would need CAP_SYS_PTRACE and cannot tell the front from the key
+    // holder, so it is not asked for (M-57).
+    assert!(
+        !values(&unit, "ExecStart")
+            .join(" ")
+            .contains("--daemon-exe")
     );
     assert_eq!(values(&unit, "NoNewPrivileges"), ["yes"]);
     assert_eq!(values(&unit, "RestrictAddressFamilies"), ["AF_UNIX"]);

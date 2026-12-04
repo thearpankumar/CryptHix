@@ -29,10 +29,12 @@ use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::Credential;
 use crypthix_types::id::VaultId;
 use crypthix_vault::error::VaultError;
-use crypthix_vault::held::{HeldVault, PutJob, Summary};
+use crypthix_vault::held::{HeldVault, PutJob, Rotated, Summary};
 use crypthix_vault::session::parse_hex16;
 
 use crate::layout::{LayoutError, StoreRoot};
+use crypthix_fs::vault_backend::SharedVault;
+
 use crate::mount::{self, Mounted, NOT_WIRED, NotWired, Wiring};
 use crate::startup;
 
@@ -66,7 +68,7 @@ enum Cmd {
     Lock(Sender<HolderReply>),
     // The vault itself, for the thread that serves a mount: the owner thread and that thread
     // take turns on it through the lock.
-    Vault(Sender<Arc<Mutex<HeldVault>>>),
+    Vault(Sender<SharedVault>),
 }
 
 type SharedSummary = Arc<Mutex<Option<Summary>>>;
@@ -224,8 +226,7 @@ fn owner_thread(
     drop(credential);
     set_summary(summary, Some(opened_vault.summary()));
     let _ = opened.send(Ok(opened_vault.summary()));
-    let vault = Arc::new(Mutex::new(opened_vault));
-    let held = || vault.lock().expect("the vault lock is never poisoned");
+    let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
     let mut pending: VecDeque<Cmd> = VecDeque::new();
     loop {
         let Some(cmd) = pending.pop_front().or_else(|| rx.recv().ok()) else {
@@ -239,10 +240,15 @@ fn owner_thread(
                 let size = group.len() as u64;
                 let (jobs, replies): (Vec<PutJob>, Vec<Sender<HolderReply>>) =
                     group.into_iter().unzip();
-                let (result, summed, behind) = {
-                    let mut v = held();
+                let Some((result, summed, behind)) = with_vault(&vault, |v| {
                     let result = v.commit_group(jobs, now());
                     (result, v.summary(), v.is_behind())
+                }) else {
+                    // The vault is gone or its lock was poisoned: nothing can be trusted.
+                    for reply in replies {
+                        let _ = reply.send(unusable());
+                    }
+                    return give_up(summary, &vault);
                 };
                 set_summary(summary, Some(summed));
                 for reply in replies {
@@ -255,7 +261,7 @@ fn owner_thread(
                     });
                 }
                 if behind {
-                    return give_up(summary, vault);
+                    return give_up(summary, &vault);
                 }
             }
             Cmd::Get {
@@ -263,42 +269,44 @@ fn owner_thread(
                 mut sink,
                 reply,
             } => {
-                let _ = reply.send(match held().get_into(&path, &mut sink) {
+                let Some(result) = with_vault(&vault, |v| v.get_into(&path, &mut sink)) else {
+                    let _ = reply.send(unusable());
+                    return give_up(summary, &vault);
+                };
+                let _ = reply.send(match result {
                     Ok(bytes) => success(vec![field("bytes", Field::Int(bytes))]),
                     Err(error) => from_vault_error(&error),
                 });
             }
             Cmd::Verify(reply) => {
-                let _ = reply.send(match held().verify() {
+                let Some(result) = with_vault(&vault, |v| v.verify()) else {
+                    let _ = reply.send(unusable());
+                    return give_up(summary, &vault);
+                };
+                let _ = reply.send(match result {
                     Ok(text) => success(vec![field("summary", Field::Str(text))]),
                     Err(error) => from_vault_error(&error),
                 });
             }
             Cmd::Rotate(reply) => {
-                let (result, summed, behind) = {
-                    let mut v = held();
+                let Some((result, summed, behind)) = with_vault(&vault, |v| {
                     let result = v.rotate(now());
                     (result, v.summary(), v.is_behind())
+                }) else {
+                    let _ = reply.send(unusable());
+                    return give_up(summary, &vault);
                 };
                 set_summary(summary, Some(summed));
-                let _ = reply.send(match result {
-                    Ok(done) => success(vec![
-                        field("epoch", Field::Int(u64::from(done.epoch))),
-                        field("root", Field::Int(done.root_seq)),
-                        field("nodes", Field::Int(done.nodes)),
-                    ]),
-                    Err(error) => from_vault_error(&error),
-                });
+                let _ = reply.send(rotate_reply(&result));
                 if behind {
-                    return give_up(summary, vault);
+                    return give_up(summary, &vault);
                 }
             }
             Cmd::Vault(reply) => {
                 let _ = reply.send(Arc::clone(&vault));
             }
             Cmd::Lock(reply) => {
-                set_summary(summary, None);
-                drop(vault);
+                give_up(summary, &vault);
                 let _ = reply.send(success(Vec::new()));
                 return;
             }
@@ -306,12 +314,45 @@ fn owner_thread(
     }
 }
 
-/// A write landed that the vault could not follow: it is dropped, with its lock, and the user
-/// unlocks again, which catches the device state up (FS-81, FS-87). The senders of anything still
-/// queued see the owner gone and answer `locked`.
-fn give_up(summary: &Arc<Mutex<Option<Summary>>>, vault: Arc<Mutex<HeldVault>>) {
+/// Runs `f` on the vault; `None` when it was given up already or a panic of another thread (the
+/// one that serves a mount) poisoned its lock. Poison is a bug and is never reached into: the
+/// caller gives the vault up.
+fn with_vault<T>(vault: &SharedVault, f: impl FnOnce(&mut HeldVault) -> T) -> Option<T> {
+    let mut guard = vault.lock().ok()?;
+    guard.as_mut().map(f)
+}
+
+fn rotate_reply(result: &Result<Rotated, VaultError>) -> HolderReply {
+    match result {
+        Ok(done) => success(vec![
+            field("epoch", Field::Int(u64::from(done.epoch))),
+            field("root", Field::Int(done.root_seq)),
+            field("nodes", Field::Int(done.nodes)),
+        ]),
+        Err(error) => from_vault_error(error),
+    }
+}
+
+fn unusable() -> HolderReply {
+    fail(
+        ErrorCode::Locked,
+        "the vault was locked because it can no longer be trusted: unlock it again",
+    )
+}
+
+/// The vault is dropped, with its writer lock, whoever else holds the handle (the thread that
+/// serves a mount sees an empty slot and answers every request with an error): for a lock, and
+/// after a write that landed but that the vault could not follow, so that the user unlocks again
+/// and the open catches the device state up (FS-81, FS-87). The senders of anything still queued
+/// see the owner gone and answer `locked`.
+fn give_up(summary: &Arc<Mutex<Option<Summary>>>, vault: &SharedVault) {
     set_summary(summary, None);
-    drop(vault);
+    // A poisoned lock still holds the vault: it is dropped all the same, which is the one
+    // thing to do with it.
+    let mut guard = vault
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(guard.take());
 }
 
 /// The puts that go in one commit (FS-59), starting from `first`: those already queued, at most
@@ -686,16 +727,67 @@ fn mount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderRe
 }
 
 fn unmount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderReply {
-    let mut table = mounts(shared);
-    let Some(mounted) = table.get_mut(&uid).filter(|m| m.path == path) else {
+    // The entry leaves the table before the slow part (a request to the helper, then the end of
+    // the serving thread), so no other request of any user waits on the table meanwhile; it goes
+    // back if the helper could not take the mount down.
+    let taken = {
+        let mut table = mounts(shared);
+        if table.get(&uid).is_some_and(|m| m.path == path) {
+            table.remove(&uid)
+        } else {
+            None
+        }
+    };
+    let Some(mut mounted) = taken else {
         return fail(ErrorCode::Usage, "nothing is mounted there");
     };
     match mounted.stop(&shared.helper, (uid, gid)) {
-        Ok(()) => {
-            table.remove(&uid);
-            success(Vec::new())
+        Ok(()) => success(Vec::new()),
+        Err(reply) => {
+            mounts(shared).entry(uid).or_insert(mounted);
+            reply
         }
-        Err(reply) => reply,
+    }
+}
+
+/// Lets go of what a user's mount and vault left behind when the vault was given up (a lock, a
+/// write the vault could not follow) or the serving thread ended (the kernel closed the
+/// connection, the mount was taken down from outside): the mount is taken down through the
+/// helper as far as it can be, and the entry goes, so that the vault can be locked, unlocked and
+/// mounted again. Called before every request of the user (M-11: a mount must never keep a vault
+/// from locking).
+fn reap(shared: &Arc<Shared>, uid: u32, gid: u32) {
+    let gone = {
+        let mut map = shared
+            .vaults
+            .lock()
+            .expect("the map lock is never poisoned");
+        let given_up = match map.get(&uid) {
+            Some(Slot::Open(h)) => h
+                .summary
+                .lock()
+                .expect("the summary lock is never poisoned")
+                .is_none(),
+            Some(Slot::Unlocking) => false,
+            None => true,
+        };
+        if given_up && matches!(map.get(&uid), Some(Slot::Open(_))) {
+            // The owner gave the vault up: the slot is stale, and an unlock may take its place.
+            map.remove(&uid);
+        }
+        given_up
+    };
+    let taken = {
+        let mut table = mounts(shared);
+        if table.get(&uid).is_some_and(|m| gone || m.ended()) {
+            table.remove(&uid)
+        } else {
+            None
+        }
+    };
+    if let Some(mut mounted) = taken {
+        // Whether the helper can still take it down or nothing is left of it, the entry is gone.
+        let _ = mounted.stop(&shared.helper, (uid, gid));
     }
 }
 
@@ -720,6 +812,7 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
     if fds.len() != request.request.descriptors() {
         return fail(ErrorCode::Usage, "wrong number of descriptors");
     }
+    reap(shared, uid, request.gid);
     match request.request {
         Request::Status => status(shared, uid),
         Request::Unlock { recovery } => match fds.pop() {
@@ -981,6 +1074,36 @@ mod tests {
         })
     }
 
+    fn dummy_summary() -> Summary {
+        Summary {
+            vault: "V".into(),
+            root_seq: 1,
+            root_hash: String::new(),
+            epoch: 1,
+            keyring_gen: 1,
+            epochs: 1,
+            entries: 0,
+            keys: 0,
+            locations: 0,
+            packs: 0,
+        }
+    }
+
+    /// An unlocked slot for `uid` with nothing behind it: the receiver keeps the owner's end of
+    /// the channel alive. `held` says whether the owner still holds a vault.
+    fn open_slot(shared: &Arc<Shared>, uid: u32, held: bool) -> Receiver<Cmd> {
+        let (tx, rx) = mpsc::channel();
+        shared.vaults.lock().expect("lock").insert(
+            uid,
+            Slot::Open(Handle {
+                id: 1,
+                tx,
+                summary: Arc::new(Mutex::new(held.then(dummy_summary))),
+            }),
+        );
+        rx
+    }
+
     fn ask_holder(shared: &Arc<Shared>, request: Request) -> HolderReply {
         handle(
             shared,
@@ -1091,6 +1214,7 @@ mod tests {
     #[test]
     fn a_mounted_vault_is_not_locked_and_not_mounted_twice() {
         let shared = shared_with(Box::new(Everyone));
+        let _owner = open_slot(&shared, 1000, true);
         mounts(&shared).insert(
             1000,
             Mounted {
@@ -1140,6 +1264,87 @@ mod tests {
             Vec::new(),
         );
         assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+    }
+
+    fn mounted_entry(path: &str, server: Option<std::thread::JoinHandle<()>>) -> Mounted {
+        Mounted {
+            path: path.into(),
+            server,
+        }
+    }
+
+    #[test]
+    fn a_vault_the_owner_gave_up_does_not_keep_its_mount_from_the_next_unlock() {
+        // The owner dropped the vault (a write it could not follow): the summary is empty, the
+        // slot is stale and the mount entry is of a vault that is gone.
+        let shared = shared_with(Box::new(Everyone));
+        let _owner = open_slot(&shared, 1000, false);
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        let reply = ask_holder(&shared, Request::Lock);
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Locked)));
+        assert!(mounts(&shared).is_empty(), "the mount entry is gone");
+        assert!(
+            shared.vaults.lock().expect("lock").is_empty(),
+            "the stale slot is gone, so an unlock can take its place"
+        );
+    }
+
+    #[test]
+    fn a_mount_whose_serving_thread_ended_is_reaped_and_the_vault_can_lock() {
+        let shared = shared_with(Box::new(Everyone));
+        let _owner = open_slot(&shared, 1000, true);
+        let ended = std::thread::spawn(|| ());
+        while !ended.is_finished() {
+            std::thread::yield_now();
+        }
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", Some(ended)));
+        let reply = ask_holder(&shared, Request::MountStatus);
+        let mounted = reply
+            .fields
+            .iter()
+            .find(|(k, _)| k == "mounted")
+            .map(|(_, v)| v.clone());
+        assert_eq!(mounted, Some(Field::Bool(false)));
+        assert!(mounts(&shared).is_empty());
+    }
+
+    #[test]
+    fn a_mount_that_cannot_be_taken_down_stays_in_the_table_and_no_lock_is_held_meanwhile() {
+        let shared = shared_with(Box::new(Everyone));
+        let _owner = open_slot(&shared, 1000, true);
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        // The helper is not there: the mount stays, and the reply says why.
+        let reply = ask_holder(
+            &shared,
+            Request::Unmount {
+                path: "/home/u/vault".into(),
+            },
+        );
+        assert_eq!(
+            (reply.ok, reply.code),
+            (false, Some(ErrorCode::Unavailable))
+        );
+        assert!(mounts(&shared).contains_key(&1000));
+    }
+
+    #[test]
+    fn a_poisoned_or_given_up_vault_is_never_reached_into() {
+        let slot: SharedVault = Arc::new(Mutex::new(None));
+        assert!(with_vault(&slot, |_| ()).is_none(), "nothing to run on");
+        let poisoned = Arc::clone(&slot);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().expect("not yet poisoned");
+            panic!("a thread of the mount fails while it holds the vault");
+        })
+        .join();
+        assert!(slot.is_poisoned());
+        assert!(
+            with_vault(&slot, |_| ()).is_none(),
+            "a poisoned lock is refused"
+        );
+        let summary = Arc::new(Mutex::new(Some(dummy_summary())));
+        give_up(&summary, &slot);
+        assert!(summary.lock().expect("lock").is_none());
     }
 
     #[test]

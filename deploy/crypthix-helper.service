@@ -19,9 +19,17 @@ RuntimeDirectoryMode=0755
 UMask=0077
 LimitCORE=0
 
-# CAP_SYS_ADMIN for mount and umount, CAP_CHOWN to give its socket to the daemon's user, and
-# nothing else.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN
+# CAP_SYS_ADMIN for mount and umount, CAP_CHOWN to give its socket to the daemon's user,
+# CAP_DAC_READ_SEARCH to enter the folders it must look at but root does not own (the store is
+# 0700 and belongs to the daemon's user; a user's home is often 0700) and so to check them, and
+# nothing else. Root without CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH is an ordinary owner to the
+# file system, and every check of a vault folder or a mount point would fail closed.
+#
+# `--daemon-exe` is not passed: reading the executable of the daemon's processes, which are
+# non-dumpable, would need CAP_SYS_PTRACE, and the front and the key holder run the same
+# executable, so the check would not tell them apart. The helper takes the daemon's user and the
+# pidfd the kernel took at connect (M-57, R-34).
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 SystemCallFilter=@system-service @mount
 SystemCallErrorNumber=EPERM
