@@ -425,7 +425,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fs_attrs_round_trip_and_sit_at_key_one_after_the_critical_keys() {
+    fn fs_attrs_round_trip_and_key_one_is_the_first_key_on_the_wire() {
         use crypthix_types::cbor::{Document, Limits};
         let mut with = manifest(2);
         with.fs_attrs = Some(attrs(0o640, 1_700_000_000_123_456_789));
@@ -439,7 +439,17 @@ pub(crate) mod tests {
             .iter()
             .map(|(k, _)| k)
             .collect();
-        assert_eq!(keys.last(), Some(&1), "{keys:?}");
+        assert!(keys.contains(&1), "{keys:?}");
+        // Deterministic CBOR sorts a map by the bytes of its encoded keys (FS-09), and a small
+        // positive key (0x01) sorts before every negative one (0x20 and up): on the wire key 1
+        // is the first key, straight after the map head. The iterator above gives another order,
+        // so the bytes are what this checks.
+        assert_eq!(
+            usize::from(body[0]),
+            0xa0 + keys.len(),
+            "a one-byte map head"
+        );
+        assert_eq!(body[1], 0x01, "key 1 first: {:02x?}", &body[..8]);
         // No attributes: no key 1.
         let plain = manifest(2).encode().expect("encodes");
         let document = Document::parse(&plain, &Limits::FORMAT_0).expect("canonical");
