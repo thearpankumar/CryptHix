@@ -4,7 +4,7 @@
 //! writer lock is held from the unlock until the vault is dropped, every write goes through
 //! [`crate::flow`] (lock, commit, root, device state) and what the commit landed replaces the
 //! root this holds, so the next write builds on it. Nothing here is built from unchecked parts:
-//! the epoch comes from [`CheckedEpoch`] and the opening from [`open_vault`].
+//! the epoch comes from [`CheckedEpoch`](crate::epoch::CheckedEpoch) and the opening from [`open_vault`].
 
 use std::fs::File;
 use std::io::Write;

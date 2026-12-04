@@ -44,12 +44,7 @@ fn neither_the_daemon_nor_the_api_calls_the_unchecked_epoch_constructors() {
 fn only_the_vault_crate_calls_from_verified() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
-    for dir in [
-        "apps",
-        "crates/access",
-        "crates/security",
-        "crates/engine/vault/src",
-    ] {
+    for dir in ["apps", "crates/access", "crates/security"] {
         sources(&root.join(dir), &mut files);
     }
     let callers: Vec<_> = files

@@ -4,7 +4,7 @@
 //! state is never ahead of the root, and the next commit works on what is left (FS-87, FS-88).
 #![cfg(target_os = "linux")]
 
-#[path = "../../store/tests/common/sim_fs.rs"]
+#[path = "../../../engine/store/tests/common/sim_fs.rs"]
 mod sim_fs;
 
 use std::io::Cursor;
