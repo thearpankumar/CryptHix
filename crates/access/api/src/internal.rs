@@ -17,8 +17,9 @@ pub const MAX_MESSAGE: usize = 1024;
 /// ([`HolderReply::encode`] refuses it), so no legal reply is over what the receiver reads.
 pub const MAX_FRAME: usize = 16 * 1024;
 /// The longest name of a field of a reply.
-pub const VERSION: u8 = 1;
-const MAX_KEY: usize = 64;
+pub const MAX_KEY: usize = 64;
+
+const VERSION: u8 = 1;
 
 struct Cursor<'a>(&'a [u8]);
 
