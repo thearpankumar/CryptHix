@@ -247,7 +247,8 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
 #[test]
 fn without_a_daemon_the_command_opens_the_vault_itself_and_says_so() {
     let store = common::vault("cli-direct");
-    let nowhere = target_dir("cli-nowhere").join("none.sock");
+    // A short path that names no socket: a long test folder could pass the 107-byte limit.
+    let nowhere = std::path::PathBuf::from("/nonexistent-crypthix-socket/none.sock");
     let status = cli(&store, &nowhere, &["status"], &common::pass());
     assert_eq!(status.code, 0, "{}", status.err);
     assert!(
