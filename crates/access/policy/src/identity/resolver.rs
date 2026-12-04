@@ -860,4 +860,41 @@ mod tests {
             Err(IdentityError::Changed)
         );
     }
+
+    #[test]
+    fn a_pidfd_that_has_signalled_is_refused_at_open() {
+        let mut child = sleeper();
+        let pid = child.0.id();
+        child.0.kill().expect("kill");
+        for _ in 0..2000 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+            if stat
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z'))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(Target::open(pid).map(|_| ()), Err(IdentityError::Exited));
+    }
+
+    #[test]
+    fn hashing_refuses_a_rewrite_of_the_same_size() {
+        let dir = std::env::temp_dir().join(format!("chx-policy-same-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("f");
+        std::fs::write(&path, b"abc").expect("write");
+        let before = stat_of(&File::open(&path).expect("open")).expect("fstat");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, b"abd").expect("rewrite");
+        let result = hash_file(File::open(&path).expect("open"), &before);
+        assert_eq!(
+            result,
+            Err(IdentityError::Changed),
+            "the times say it changed"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }
