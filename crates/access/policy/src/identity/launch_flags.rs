@@ -6,15 +6,18 @@
 //! harmless list makes the launch untrusted. A program the check has no parser for is untrusted
 //! for any option, and any argument of an interpreter it knows is inline code. Every variable
 //! of the environment must be on one harmless list or be one of the few whose value is checked
-//! against the user's own (`HOME`, the XDG base directories, the runtime directory, the agent
-//! and bus sockets); anything else makes the launch untrusted.
+//! (`HOME`, the XDG base directories, the runtime directory, the agent and bus sockets against
+//! the user's own, `EDITOR`, `VISUAL` and `PAGER` against a plain command name). A variable of
+//! a family known to steer a program, a checked one that fails its check, a name set twice and
+//! an environment that cannot be read make the launch untrusted for every rule; any other
+//! variable sets [`LaunchFlag::UnlistedVariable`], which withdraws secret grants only.
 
 use crate::rules::{ProgramKind, program_stem};
 
 /// One reason to treat a program as untrusted for this launch (M-17, M-25). Every flag makes a
 /// caller untrusted for every rule except the few that `launch_is_untrusted` names as
-/// harmless (a lifecycle script, the operands of a program the check cannot read), so a flag
-/// added later is untrusted too.
+/// harmless (a lifecycle script, a variable of no known family, the operands of a program the
+/// check cannot read), so a flag added later is untrusted too.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LaunchFlag {
@@ -62,14 +65,19 @@ pub enum LaunchFlag {
     /// it runs code it was given. Harmless only for a rule that names the program by a system
     /// path and does not declare it an interpreter.
     UnparsedArguments,
-    /// A variable that is not on the harmless list is set, or a checked one (`HOME`, an XDG
-    /// base directory, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`) is not
-    /// the user's own.
+    /// A variable that is not on the harmless list and of no family known to steer a program
+    /// is set (`XDG_DATA_DIRS`, `QT_*`, `TMPDIR`, `VIRTUAL_ENV`, a name exported by hand), or
+    /// `EDITOR`, `VISUAL` or `PAGER` is more than a plain command name. Harmless for an
+    /// ordinary grant: it withdraws a secret grant.
     UnlistedVariable,
     /// Its executable is on a file system the kernel does not keep itself (FUSE, NFS, CIFS, 9P,
     /// Ceph, AFS or any type not known to be local), whose server can show the daemon an owner
     /// and bytes that are not what runs.
     UntrustedFileSystem,
+    /// A checked variable (`HOME`, an XDG base directory, `XDG_RUNTIME_DIR`,
+    /// `DBUS_SESSION_BUS_ADDRESS`) is not the user's own, so a program reads its configuration
+    /// or reaches its bus elsewhere.
+    ForeignLocation,
 }
 
 /// The set of [`LaunchFlag`]s of one launch.
@@ -111,7 +119,7 @@ impl LaunchFlags {
 
     /// Adds what the NUL-separated `environ` text of a process of user `uid` shows. Every
     /// variable must be on `HARMLESS_VARIABLES` (or be an `LC_` name) or be a checked one
-    /// whose value is the user's own; `home` gives the user's home directory from the password
+    /// whose value passes its check; `home` gives the user's home directory from the password
     /// database and is asked only when a variable needs it. A text longer than
     /// [`MAX_ENVIRON_LEN`], or one that names a variable twice (the C library reads the first,
     /// a program may read another), sets [`LaunchFlag::EnvironmentUnreadable`].
@@ -154,35 +162,45 @@ impl LaunchFlags {
                 own_home()
                     .is_some_and(|own| value == Some([own.as_slice(), suffix].concat().as_slice()))
             };
-            let harmless = match name {
+            let foreign = Some(LaunchFlag::ForeignLocation);
+            // Whether the variable is harmless, and the flag it sets if not when that is not
+            // the one its name gives.
+            let (harmless, flag) = match name {
                 b"npm_lifecycle_event"
                 | b"PIP_BUILD_TRACKER"
                 | b"UV_INTERNAL__PARENT_INTERPRETER" => {
                     self.insert(LaunchFlag::LifecycleScript);
-                    true
+                    (true, None)
                 }
                 b"CARGO_MANIFEST_DIR" => {
                     manifest = true;
-                    true
+                    (true, None)
                 }
                 b"OUT_DIR" => {
                     out_dir = true;
-                    true
+                    (true, None)
                 }
-                b"HOME" => base(b""),
-                b"XDG_CONFIG_HOME" => base(b"/.config"),
-                b"XDG_DATA_HOME" => base(b"/.local/share"),
-                b"XDG_STATE_HOME" => base(b"/.local/state"),
-                b"XDG_CACHE_HOME" => base(b"/.cache"),
-                b"XDG_RUNTIME_DIR" => value == Some(runtime.as_bytes()),
-                b"SSH_AUTH_SOCK" => below(runtime.as_bytes()),
-                b"DBUS_SESSION_BUS_ADDRESS" => {
-                    value == Some(format!("unix:path={runtime}/bus").as_bytes())
-                }
-                _ => name.starts_with(b"LC_") || HARMLESS_VARIABLES.contains(&name),
+                b"HOME" => (base(b""), foreign),
+                b"XDG_CONFIG_HOME" => (base(b"/.config"), foreign),
+                b"XDG_DATA_HOME" => (base(b"/.local/share"), foreign),
+                b"XDG_STATE_HOME" => (base(b"/.local/state"), foreign),
+                b"XDG_CACHE_HOME" => (base(b"/.cache"), foreign),
+                b"XDG_RUNTIME_DIR" => (value == Some(runtime.as_bytes()), foreign),
+                b"SSH_AUTH_SOCK" => (below(runtime.as_bytes()), None),
+                b"DBUS_SESSION_BUS_ADDRESS" => (
+                    value == Some(format!("unix:path={runtime}/bus").as_bytes()),
+                    foreign,
+                ),
+                // A command a program starts, often through a shell: a plain name is looked up
+                // in `PATH` and runs as a process with its own launch check.
+                b"EDITOR" | b"VISUAL" | b"PAGER" => (value.is_some_and(plain_command), None),
+                _ => (
+                    name.starts_with(b"LC_") || HARMLESS_VARIABLES.contains(&name),
+                    None,
+                ),
             };
             if !harmless {
-                self.insert(steering(name));
+                self.insert(flag.unwrap_or_else(|| steering(name)));
             }
         }
         if manifest && out_dir {
@@ -677,8 +695,9 @@ const SSH_OPTIONS: [&[u8]; 37] = [
 ];
 
 /// Families of variables known to steer a program, by name or by a prefix that ends in `*`, and
-/// the flag they set. Only the flag depends on this table: any variable that is not harmless
-/// makes the launch untrusted, and one of no family sets [`LaunchFlag::UnlistedVariable`].
+/// the flag they set, which makes the launch untrusted for every rule. A variable that is not
+/// harmless and of no family sets [`LaunchFlag::UnlistedVariable`], which withdraws secret
+/// grants only.
 const STEERING: [(&[u8], LaunchFlag); 28] = [
     (b"LD_*", LaunchFlag::LoaderEnvironment),
     (b"GCONV_PATH", LaunchFlag::GconvPath),
@@ -713,9 +732,7 @@ const STEERING: [(&[u8], LaunchFlag); 28] = [
 /// The variables that change no code, file, socket or command any program runs or reads, so
 /// any program may have them; `LC_` names are harmless too. A name is added here only when no
 /// program the check knows reads code, a library, a configuration or a socket through it.
-/// `EDITOR`, `VISUAL` and `PAGER` name a program that is started as a process of its own, which
-/// has its own launch check.
-const HARMLESS_VARIABLES: [&[u8]; 62] = [
+const HARMLESS_VARIABLES: [&[u8]; 59] = [
     b"PATH",
     b"TERM",
     b"COLORTERM",
@@ -748,9 +765,6 @@ const HARMLESS_VARIABLES: [&[u8]; 62] = [
     b"XDG_SEAT",
     b"XDG_VTNR",
     b"DESKTOP_SESSION",
-    b"EDITOR",
-    b"VISUAL",
-    b"PAGER",
     b"GPG_TTY",
     b"SSH_AGENT_PID",
     b"SSH_CONNECTION",
@@ -779,6 +793,17 @@ const HARMLESS_VARIABLES: [&[u8]; 62] = [
     b"GIT_TRACE2_PARENT_NAME",
     b"GIT_OPTIONAL_LOCKS",
 ];
+
+/// Whether `value` is a plain command name: letters, digits, `-`, `_`, `.` and `+`, not
+/// starting with `-` or `.`, so no path, argument or shell syntax.
+fn plain_command(value: &[u8]) -> bool {
+    value
+        .first()
+        .is_some_and(|first| *first != b'-' && *first != b'.')
+        && value
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.+".contains(byte))
+}
 
 /// The flag a variable that is not harmless sets.
 fn steering(name: &[u8]) -> LaunchFlag {
@@ -1043,12 +1068,16 @@ mod tests {
         ] {
             let flags = with(own, &[entry]);
             assert!(
-                flags.any_except(&[LaunchFlag::LifecycleScript, LaunchFlag::UnparsedArguments]),
+                flags.any_except(&[
+                    LaunchFlag::LifecycleScript,
+                    LaunchFlag::UnlistedVariable,
+                    LaunchFlag::UnparsedArguments,
+                ]),
                 "{entry}"
             );
         }
         assert!(
-            with(None, &["HOME=/home/a"]).contains(LaunchFlag::UnlistedVariable),
+            with(None, &["HOME=/home/a"]).contains(LaunchFlag::ForeignLocation),
             "no passwd entry"
         );
         assert!(
@@ -1400,6 +1429,36 @@ mod tests {
         assert!(flags.contains(LaunchFlag::EnvironmentUnreadable));
         // An empty command line (argv wiped, or nothing to read) is not a clean one.
         assert!(cmdline(b"/usr/bin/python3", b"").contains(LaunchFlag::EnvironmentUnreadable));
+    }
+
+    #[test]
+    fn a_command_variable_is_harmless_only_as_a_plain_name() {
+        for entry in [
+            "EDITOR=vim",
+            "VISUAL=nvim",
+            "PAGER=less",
+            "EDITOR=g++.1_x-y",
+        ] {
+            assert!(!environ(&[entry]).any(), "{entry}");
+        }
+        for entry in [
+            "EDITOR=",
+            "EDITOR",
+            "EDITOR=/tmp/vim",
+            "VISUAL=vim -c x",
+            "PAGER=sh -c id",
+            "PAGER=less;id",
+            "PAGER=$(id)",
+            "EDITOR=-x",
+            "EDITOR=.hidden",
+        ] {
+            let flags = environ(&[entry]);
+            assert!(flags.contains(LaunchFlag::UnlistedVariable), "{entry}");
+            assert!(
+                !flags.any_except(&[LaunchFlag::UnlistedVariable]),
+                "{entry}: secret grants only"
+            );
+        }
     }
 
     #[test]

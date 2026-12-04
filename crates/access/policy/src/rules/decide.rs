@@ -234,6 +234,11 @@ impl Policy {
         if class != PathClass::Secret {
             return Ok(());
         }
+        // A variable the check does not know steers nothing it knows of, which is enough for an
+        // ordinary grant and not for a secret (M-17).
+        if launch.contains(LaunchFlag::UnlistedVariable) {
+            return Err(Reason::UntrustedLaunch);
+        }
         let hooked = launch.contains(LaunchFlag::InterpreterHook)
             || launch.contains(LaunchFlag::ToolOverride)
             || launch.contains(LaunchFlag::LifecycleScript);
@@ -421,9 +426,8 @@ mod tests {
         let policy = policy(
             "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\"]\n",
         );
-        // A lifecycle script withdraws a secret grant only.
-        {
-            let flag = LaunchFlag::LifecycleScript;
+        // A lifecycle script or a variable of no steering family withdraws a secret grant only.
+        for flag in [LaunchFlag::LifecycleScript, LaunchFlag::UnlistedVariable] {
             let caller = flagged(identity("/usr/bin/ssh", 1), flag);
             assert_eq!(
                 read(&policy, &caller, ".ssh/id_rsa"),
@@ -443,7 +447,7 @@ mod tests {
             LaunchFlag::InterpreterHook,
             LaunchFlag::InlineCode,
             LaunchFlag::UnparsedOptions,
-            LaunchFlag::UnlistedVariable,
+            LaunchFlag::ForeignLocation,
         ] {
             let caller = flagged(identity("/usr/bin/ssh", 1), flag);
             assert_eq!(
@@ -460,6 +464,95 @@ mod tests {
         // Operands the check cannot read refuse only a hash match and an interpreter grant.
         let operands = flagged(identity("/usr/bin/ssh", 1), LaunchFlag::UnparsedArguments);
         assert_eq!(read(&policy, &operands, ".ssh/id_rsa").0, Verdict::Allow);
+    }
+
+    /// A caller launched with the environment `entries`, read as the launch check reads it.
+    fn launched(entries: &[&str]) -> ProcessIdentity {
+        let mut text = Vec::new();
+        for entry in entries {
+            text.extend_from_slice(entry.as_bytes());
+            text.push(0);
+        }
+        let mut caller = identity("/usr/bin/ssh", 1);
+        caller
+            .launch
+            .add_environ(&text, 1000, || Some(b"/home/a".to_vec()));
+        caller
+    }
+
+    #[test]
+    fn a_desktop_variable_withdraws_a_secret_grant_and_keeps_an_ordinary_one() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\"]\n",
+        );
+        for entry in [
+            "XDG_DATA_DIRS=/usr/share",
+            "QT_QPA_PLATFORM=wayland",
+            "GTK_THEME=Adwaita",
+            "TMPDIR=/tmp/a",
+            "VIRTUAL_ENV=/home/a/venv",
+            "CARGO_HOME=/home/a/.cargo",
+            "PAGER=sh -c id",
+            "EDITOR=/tmp/vim",
+        ] {
+            let caller = launched(&["PATH=/usr/bin", entry]);
+            assert_eq!(
+                read(&policy, &caller, "src/a.rs"),
+                (Verdict::Allow, Reason::RuleAllow),
+                "{entry}"
+            );
+            assert_eq!(
+                read(&policy, &caller, ".ssh/id_rsa"),
+                (Verdict::Deny, Reason::UntrustedLaunch),
+                "{entry}"
+            );
+        }
+        let plain = launched(&["PATH=/usr/bin", "EDITOR=vim", "VISUAL=nvim", "PAGER=less"]);
+        assert_eq!(read(&policy, &plain, ".ssh/id_rsa").0, Verdict::Allow);
+    }
+
+    #[test]
+    fn a_steering_variable_or_a_doubled_name_withdraws_an_ordinary_grant() {
+        let policy = policy("version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n");
+        assert_eq!(
+            read(&policy, &launched(&["PATH=/usr/bin"]), "src/a.rs").0,
+            Verdict::Allow
+        );
+        for entries in [
+            &["LD_PRELOAD=/tmp/x.so"][..],
+            &["LD_LIBRARY_PATH=/tmp"],
+            &["BASH_FUNC_ls%%=() { id; }"],
+            &["BASH_ENV=/tmp/x"],
+            &["GCONV_PATH=/tmp"],
+            &["PYTHONPATH=/tmp"],
+            &["NODE_OPTIONS=--require /tmp/x.js"],
+            &["NODE_PATH=/tmp"],
+            &["PERL5LIB=/tmp"],
+            &["PERL5OPT=-Mx"],
+            &["RUBYLIB=/tmp"],
+            &["RUBYOPT=-rx"],
+            &["GIT_DIR=/tmp/g"],
+            &["GIT_CONFIG_GLOBAL=/tmp/c"],
+            &["SSH_ASKPASS=/tmp/p"],
+            &["SSH_AUTH_SOCK=/tmp/agent"],
+            &["ELECTRON_RUN_AS_NODE=1"],
+            &["TCLLIBPATH=/tmp"],
+            &["LUA_PATH=/tmp/?.lua"],
+            &["JAVA_TOOL_OPTIONS=-javaagent:/tmp/a.jar"],
+            &["HOME=/tmp/h"],
+            &["XDG_CONFIG_HOME=/tmp/c"],
+            &["XDG_RUNTIME_DIR=/tmp/r"],
+            &["DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/bus"],
+            &["TERM=xterm", "TERM=dumb"],
+            &["XDG_DATA_DIRS=/usr/share", "XDG_DATA_DIRS=/tmp"],
+        ] {
+            let caller = launched(entries);
+            assert_eq!(
+                read(&policy, &caller, "src/a.rs"),
+                (Verdict::Ask, Reason::UntrustedLaunch),
+                "{entries:?}"
+            );
+        }
     }
 
     #[test]

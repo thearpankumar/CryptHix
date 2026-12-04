@@ -259,11 +259,15 @@ fn parents_protected(path: &[u8]) -> bool {
     false
 }
 
-/// The launch flags that do not make a caller untrusted by themselves: a lifecycle script only
-/// withdraws a secret grant (M-25), and the operands of a program the check has no parser for
-/// refuse a hash match and an interpreter grant only.
-const HARMLESS_FLAGS: [LaunchFlag; 2] =
-    [LaunchFlag::LifecycleScript, LaunchFlag::UnparsedArguments];
+/// The launch flags that do not make a caller untrusted by themselves: a lifecycle script and a
+/// variable of no family known to steer a program only withdraw a secret grant (M-25, M-17),
+/// and the operands of a program the check has no parser for refuse a hash match and an
+/// interpreter grant only.
+const HARMLESS_FLAGS: [LaunchFlag; 3] = [
+    LaunchFlag::LifecycleScript,
+    LaunchFlag::UnlistedVariable,
+    LaunchFlag::UnparsedArguments,
+];
 
 /// Whether the launch of `caller` makes it untrusted for any rule (M-17): every flag but the
 /// `HARMLESS_FLAGS`, so a flag added later is untrusted until it is judged harmless.
@@ -549,8 +553,8 @@ mod tests {
             LaunchFlag::InterpreterHook,
             LaunchFlag::ToolOverride,
             LaunchFlag::UnparsedOptions,
-            LaunchFlag::UnlistedVariable,
             LaunchFlag::UntrustedFileSystem,
+            LaunchFlag::ForeignLocation,
         ] {
             let mut caller = identity("/usr/bin/ssh", 1);
             let mut flags = LaunchFlags::none();
