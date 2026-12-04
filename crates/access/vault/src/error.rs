@@ -18,6 +18,11 @@ pub enum VaultError {
     /// Whatever holds the opened vault is behind its store and must open it again, which
     /// catches the state up (exit 1).
     Behind(String),
+    /// The path names no file, link or directory the command can use (exit 1).
+    NotFound(String),
+    /// The vault's rules refuse the change, for example a parent that is a file or a directory
+    /// that is not empty (FS-96, `Path`); nothing was written (exit 1).
+    Refused(String),
 }
 
 impl VaultError {
@@ -25,7 +30,10 @@ impl VaultError {
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
-            VaultError::Failed(_) | VaultError::Behind(_) => 1,
+            VaultError::Failed(_)
+            | VaultError::Behind(_)
+            | VaultError::NotFound(_)
+            | VaultError::Refused(_) => 1,
             VaultError::Usage(_) => 2,
             VaultError::Damage(_) => 3,
         }
@@ -49,7 +57,9 @@ impl fmt::Display for VaultError {
             VaultError::Usage(text)
             | VaultError::Failed(text)
             | VaultError::Damage(text)
-            | VaultError::Behind(text) => f.write_str(text),
+            | VaultError::Behind(text)
+            | VaultError::NotFound(text)
+            | VaultError::Refused(text) => f.write_str(text),
         }
     }
 }

@@ -8,6 +8,7 @@
 
 use std::io::{self, Read};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::{EntryKind, FileEntry, IndexPath, ListedChild, SymlinkTarget};
@@ -35,7 +36,12 @@ const NODE_CACHE_BYTES: usize = 16 << 20;
 struct Hot {
     object: ObjectId,
     version: u64,
-    lens: Vec<u64>,
+    /// The path the entry was found at, and the root it was found in: while both hold, the
+    /// entry (and so the manifest) is the one read.
+    path: Vec<u8>,
+    root_seq: u64,
+    /// Where each chunk ends: the running sum of the chunk lengths.
+    ends: Vec<u64>,
     chunk: Option<(usize, SecretBuf)>,
 }
 
@@ -44,6 +50,7 @@ pub struct FsCache {
     packs: PackCache,
     nodes: NodeCache,
     hot: Mutex<Option<Hot>>,
+    opens: AtomicU64,
 }
 
 impl FsCache {
@@ -52,7 +59,15 @@ impl FsCache {
             packs: PackCache::new(PACK_CACHE_BYTES),
             nodes: NodeCache::new(NODE_CACHE_BYTES),
             hot: Mutex::new(None),
+            opens: AtomicU64::new(0),
         }
+    }
+
+    /// How many times a read opened a file's manifest (the signature, Merkle root and chunk list
+    /// checks): once for a file, and again for each chunk a read crosses into.
+    #[must_use]
+    pub fn manifest_opens(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
     }
 }
 
@@ -287,87 +302,160 @@ impl HeldVault {
 
     /// Up to `len` bytes of the file at `offset`, fewer only at its end.
     ///
+    /// A request for the file whose chunk was read last, while the vault's root has not moved,
+    /// opens neither the trees nor the manifest; a request that needs another chunk opens the
+    /// manifest once (the checks of the signature, the Merkle root and the chunk list) and reads
+    /// the chunks it covers. A sequential read therefore opens the manifest once for each chunk
+    /// it crosses into ([`FsCache::manifest_opens`]).
+    ///
     /// # Errors
     ///
     /// [`VaultError`]: no such file, or damage.
     pub fn fs_read(&self, path: &[u8], offset: u64, len: usize) -> Result<SecretBuf, VaultError> {
-        let reader = self.fs_reader()?;
-        let Some(FileOrOther::File(file)) = Self::fs_file(&reader, path)? else {
-            return Err(VaultError::Failed(
-                "NotFound: no such file in the vault".to_owned(),
-            ));
-        };
+        let root_seq = self.opened.root.root_seq().get();
         let mut guard = self
             .fs_cache
             .hot
             .lock()
             .map_err(|_| VaultError::Failed("the read cache is poisoned".to_owned()))?;
-        let mut read: Option<ObjectRead<'_>> = None;
-        if !guard
+        let fresh = guard
             .as_ref()
-            .is_some_and(|h| h.object == file.object_id && h.version == file.object_version)
-        {
-            let opened = self.open_read(&reader, &file)?;
-            let lens = opened
-                .manifest()
-                .chunks
-                .iter()
-                .map(|c| c.plain_len)
-                .collect();
-            *guard = Some(Hot {
-                object: file.object_id,
-                version: file.object_version,
-                lens,
-                chunk: None,
-            });
-            read = Some(opened);
+            .is_some_and(|h| h.root_seq == root_seq && h.path == path);
+        let reader;
+        let mut read: Option<ObjectRead<'_>> = None;
+        let mut file: Option<FileEntry> = None;
+        if fresh {
+            self.check_current()?;
+        } else {
+            reader = self.fs_reader()?;
+            let Some(FileOrOther::File(entry)) = Self::fs_file(&reader, path)? else {
+                return Err(VaultError::NotFound(
+                    "NotFound: no such file in the vault".to_owned(),
+                ));
+            };
+            if !guard
+                .as_ref()
+                .is_some_and(|h| h.object == entry.object_id && h.version == entry.object_version)
+            {
+                let opened = self.open_read(&reader, &entry)?;
+                self.fs_cache.opens.fetch_add(1, Ordering::Relaxed);
+                let mut ends = Vec::new();
+                let mut sum = 0u64;
+                for chunk in &opened.manifest().chunks {
+                    sum = sum.saturating_add(chunk.plain_len);
+                    ends.push(sum);
+                }
+                *guard = Some(Hot {
+                    object: entry.object_id,
+                    version: entry.object_version,
+                    path: path.to_vec(),
+                    root_seq,
+                    ends,
+                    chunk: None,
+                });
+                read = Some(opened);
+            } else if let Some(hot) = guard.as_mut() {
+                hot.path = path.to_vec();
+                hot.root_seq = root_seq;
+            }
+            file = Some(entry);
         }
         let hot = guard
             .as_mut()
             .ok_or_else(|| VaultError::Failed("the read cache is empty".to_owned()))?;
-        let total: u64 = hot.lens.iter().sum();
+        let total = hot.ends.last().copied().unwrap_or(0);
         if len == 0 || offset >= total {
             return SecretBuf::try_copy_from(&[]).map_err(|e| VaultError::failed("buffer", &e));
         }
         let end = total.min(offset.saturating_add(len as u64));
         let mut out = SecretBuf::try_zeroed(usize::try_from(end - offset).unwrap_or(0))
             .map_err(|e| VaultError::failed("buffer", &e))?;
-        let mut start = 0u64;
-        for index in 0..hot.lens.len() {
-            let stop = start + hot.lens[index];
-            if stop > offset && start < end {
-                if hot.chunk.as_ref().is_none_or(|(i, _)| *i != index) {
-                    if read.is_none() {
-                        read = Some(self.open_read(&reader, &file)?);
-                    }
-                    let opened = read
-                        .as_mut()
-                        .ok_or_else(|| VaultError::Failed("the file is not open".to_owned()))?;
-                    let plain = opened
-                        .chunk_at(index)
-                        .map_err(|e| VaultError::damage("reading a chunk", &e))?;
-                    let copy = SecretBuf::try_copy_from(plain.as_slice())
-                        .map_err(|e| VaultError::failed("buffer", &e))?;
-                    hot.chunk = Some((index, copy));
-                }
-                let (_, chunk) = hot
-                    .chunk
-                    .as_ref()
-                    .ok_or_else(|| VaultError::Failed("the chunk is not loaded".to_owned()))?;
-                let first = offset.max(start);
-                let last = end.min(stop);
-                let (from, to) = (first - start, last - start);
-                let at = usize::try_from(first - offset).unwrap_or(0);
-                let (from, to) = (
-                    usize::try_from(from).unwrap_or(0),
-                    usize::try_from(to).unwrap_or(0),
-                );
-                out.as_mut_slice()[at..at + (to - from)]
-                    .copy_from_slice(&chunk.as_slice()[from..to]);
+        // The first chunk that ends after `offset`: prefix sums and a binary search, not a scan.
+        let first = hot.ends.partition_point(|stop| *stop <= offset);
+        for index in first..hot.ends.len() {
+            let start = if index == 0 { 0 } else { hot.ends[index - 1] };
+            if start >= end {
+                break;
             }
-            start = stop;
+            let stop = hot.ends[index];
+            if hot.chunk.as_ref().is_none_or(|(i, _)| *i != index) {
+                let copy = match (read.as_mut(), file.take()) {
+                    (Some(opened), _) => Self::copy_chunk(opened, index)?,
+                    (None, entry) => {
+                        let (object, version) = (hot.object, hot.version);
+                        match self.reload_chunk(path, entry, (object, version), index) {
+                            Ok(copy) => copy,
+                            Err(error) => {
+                                *guard = None;
+                                return Err(error);
+                            }
+                        }
+                    }
+                };
+                hot.chunk = Some((index, copy));
+            }
+            let (_, chunk) = hot
+                .chunk
+                .as_ref()
+                .ok_or_else(|| VaultError::Failed("the chunk is not loaded".to_owned()))?;
+            let first_byte = offset.max(start);
+            let last_byte = end.min(stop);
+            let from = usize::try_from(first_byte - start).unwrap_or(0);
+            let to = usize::try_from(last_byte - start).unwrap_or(0);
+            let at = usize::try_from(first_byte - offset).unwrap_or(0);
+            out.as_mut_slice()[at..at + (to - from)].copy_from_slice(&chunk.as_slice()[from..to]);
         }
         Ok(out)
+    }
+
+    /// The sequence number of the root this vault holds: it changes with every commit, whoever
+    /// makes it, so what a mount read of an entry is current while it stays the same.
+    #[must_use]
+    pub fn fs_generation(&self) -> u64 {
+        self.opened.root.root_seq().get()
+    }
+
+    fn copy_chunk(opened: &mut ObjectRead<'_>, index: usize) -> Result<SecretBuf, VaultError> {
+        let plain = opened
+            .chunk_at(index)
+            .map_err(|e| VaultError::damage("reading a chunk", &e))?;
+        SecretBuf::try_copy_from(plain.as_slice()).map_err(|e| VaultError::failed("buffer", &e))
+    }
+
+    /// One chunk of the file at `path`, whose manifest is opened again: the trees are read
+    /// again, and the entry must still be the version the cache holds.
+    fn reload_chunk(
+        &self,
+        path: &[u8],
+        entry: Option<FileEntry>,
+        version: (ObjectId, u64),
+        index: usize,
+    ) -> Result<SecretBuf, VaultError> {
+        let reader = self.fs_reader()?;
+        let entry = match entry {
+            Some(entry) => entry,
+            None => match Self::fs_file(&reader, path)? {
+                Some(FileOrOther::File(entry))
+                    if (entry.object_id, entry.object_version) == version =>
+                {
+                    entry
+                }
+                _ => {
+                    return Err(VaultError::Failed(
+                        "the file changed while it was read".to_owned(),
+                    ));
+                }
+            },
+        };
+        let mut opened = self.open_read(&reader, &entry)?;
+        self.fs_cache.opens.fetch_add(1, Ordering::Relaxed);
+        Self::copy_chunk(&mut opened, index)
+    }
+
+    /// How many times a ranged read opened a file's manifest ([`FsCache::manifest_opens`]).
+    #[must_use]
+    pub fn fs_manifest_opens(&self) -> u64 {
+        self.fs_cache.manifest_opens()
     }
 
     fn open_read<'r>(
@@ -424,7 +512,7 @@ impl HeldVault {
                             .next()
                             .ok_or_else(|| VaultError::Failed("retag".to_owned()))?;
                         let Some(FileOrOther::File(file)) = Self::fs_file(reader, &path)? else {
-                            return Err(VaultError::Failed(
+                            return Err(VaultError::NotFound(
                                 "NotFound: no such file in the vault".to_owned(),
                             ));
                         };

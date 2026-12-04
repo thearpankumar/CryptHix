@@ -66,7 +66,7 @@ pub fn read_file(
     let entry = reader
         .entry(path.as_bytes())
         .map_err(|e| VaultError::damage("index lookup", &e))?
-        .ok_or_else(|| VaultError::Failed("NotFound: no such file in the vault".to_owned()))?;
+        .ok_or_else(|| VaultError::NotFound("NotFound: no such file in the vault".to_owned()))?;
     let EntryKind::File(file) = entry.kind() else {
         return Err(VaultError::Failed("that path is not a file".to_owned()));
     };

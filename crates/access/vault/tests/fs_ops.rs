@@ -315,3 +315,52 @@ fn a_held_vault_serves_the_mount() {
     // The vault verifies end to end.
     vault.verify().unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[test]
+fn a_sequential_read_opens_the_manifest_once_for_each_chunk_it_crosses_into() {
+    let (path, id) = make("opens");
+    let mut vault = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    // Secret class: fixed chunks of 1 MiB, so the chunk count is known.
+    let data = noise(5 << 20, 7);
+    vault
+        .fs_commit(vec![put("big", true, 0o600, 1, data.clone())], NOW)
+        .unwrap();
+    let before = vault.fs_manifest_opens();
+    let mut offset = 0usize;
+    let mut got = Vec::new();
+    while offset < data.len() {
+        let part = vault.fs_read(b"big", offset as u64, 64 << 10).unwrap();
+        assert!(!part.as_slice().is_empty());
+        offset += part.as_slice().len();
+        got.extend_from_slice(part.as_slice());
+    }
+    assert_eq!(got, data);
+    // 5 chunks: one open to start the file and one for each of the 4 later chunks at most, and
+    // not one for each of the 80 requests.
+    let opens = vault.fs_manifest_opens() - before;
+    assert!(opens <= 6, "{opens} manifest opens for 80 requests");
+    // A request inside the chunk that was read last opens nothing.
+    let before = vault.fs_manifest_opens();
+    vault.fs_read(b"big", (4 << 20) + 5, 100).unwrap();
+    vault.fs_read(b"big", (4 << 20) + 500, 100).unwrap();
+    assert_eq!(vault.fs_manifest_opens(), before);
+    // A commit of another file moves the root: the next read looks the file up again, finds
+    // the same version and still reads right, from a chunk the cache does not hold.
+    vault
+        .fs_commit(vec![put("other", false, 0o600, 1, b"o".to_vec())], NOW)
+        .unwrap();
+    let again = vault.fs_read(b"big", 1 << 20, 16).unwrap();
+    assert_eq!(again.as_slice(), &data[1 << 20..(1 << 20) + 16]);
+    // A commit moves the root: the next read looks the file up again and sees the new version.
+    vault
+        .fs_commit(vec![put("big", true, 0o600, 2, b"new".to_vec())], NOW)
+        .unwrap();
+    assert_eq!(vault.fs_read(b"big", 0, 10).unwrap().as_slice(), b"new");
+    assert!(vault.fs_read(b"big", 3, 10).unwrap().as_slice().is_empty());
+}

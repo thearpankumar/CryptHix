@@ -7,6 +7,7 @@
 //! and folder fsync. A crash between the root and the state leaves the state one root behind,
 //! which the next open accepts as the direct successor.
 
+use crypthix_core::error::WriteError;
 use crypthix_core::root::{LastAccepted, MAX_EPOCHS, OpenedRoot, RootInputs, RotationPolicy};
 use crypthix_core::table::EpochKeys;
 use crypthix_core::write::{
@@ -16,6 +17,7 @@ use crypthix_core::write::{
 use crypthix_keys::new_epoch;
 use crypthix_store::{DeviceState, Fs, WriterLock, write_state};
 use crypthix_types::backend::Backend;
+use crypthix_types::format_error::FormatError;
 use crypthix_types::registry::Features;
 
 use crate::epoch::CheckedEpoch;
@@ -121,7 +123,12 @@ pub fn commit<'c>(
     };
     let outcome = Writer::new(backend, &ctx.ring, &ctx.gear, WriterLimits::DEFAULT)
         .commit(Base::After(&opened.root), changes, &params)
-        .map_err(|error| VaultError::failed("commit", &error))?;
+        .map_err(|error| match error {
+            WriteError::Format(FormatError::Path) => {
+                VaultError::Refused(format!("commit: {error:?}"))
+            }
+            _ => VaultError::failed("commit", &error),
+        })?;
     let epoch = CheckedEpoch::from_unlocked(&ctx.unlocked, ctx.epoch.epoch())?;
     finish(opened, lock, fs, outcome, epoch)
 }
