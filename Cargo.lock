@@ -506,6 +506,13 @@ version = "0.0.0"
 [[package]]
 name = "crypthix-policy"
 version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+ "crypthix-types",
+ "proptest",
+ "rustix",
+ "serde",
+]
 
 [[package]]
 name = "crypthix-snapshot"

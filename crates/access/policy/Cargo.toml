@@ -9,6 +9,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-crypto.workspace = true
+crypthix-types.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "event"] }
+
+[dev-dependencies]
+crypthix-crypto = { workspace = true, features = ["vectors"] }
+proptest = "1.12.0"
 
 [lints]
 workspace = true
