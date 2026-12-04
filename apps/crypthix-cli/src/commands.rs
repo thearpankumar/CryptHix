@@ -17,9 +17,7 @@ use crypthix_crypto::key::Passphrase;
 use crypthix_crypto::secure_mem;
 use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::{Credential, TARGET, calibrate, measure_derivation};
-use crypthix_store::{
-    LocalBackend, RealFs, StateRead, VaultDir, WriterLock, read_state, write_state,
-};
+use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock};
 use crypthix_types::backend::ReadMode;
 use crypthix_types::id::{VaultId, crockford};
 
@@ -29,7 +27,7 @@ use crate::flow;
 use crate::hardening;
 use crate::init::{InitParams, init_into};
 use crate::secret_input::{self, MIN_BITS};
-use crate::session::{Opened, Trust, hex, open_vault, parse_hex16, state_after};
+use crate::session::{Opened, Trust, hex, open_vault, parse_hex16};
 
 /// How long a writer waits for the vault's lock before it says another writer holds it.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -238,54 +236,14 @@ fn open_session(global: &Global, access: Access) -> Result<Session, CliError> {
         fs,
         opened,
     };
-    catch_up(&session)?;
+    crypthix_vault::session::catch_up(
+        &session.dir,
+        session.lock.as_ref(),
+        &session.fs,
+        &session.opened,
+        LOCK_WAIT,
+    )?;
     Ok(session)
-}
-
-/// A reader that accepted a root newer than the stored state brings the state up (FS-81); it
-/// takes the writer lock for that, and says so on failure instead of staying silent.
-fn catch_up(session: &Session) -> Result<(), CliError> {
-    let opened = &session.opened;
-    let behind = opened
-        .state
-        .as_ref()
-        .is_none_or(|s| s.last_root_seq < opened.root.root_seq());
-    if !behind {
-        return Ok(());
-    }
-    let held;
-    let _guard: &WriterLock = if let Some(lock) = &session.lock {
-        lock
-    } else {
-        held = session
-            .dir
-            .lock_writer_for(LOCK_WAIT)
-            .map_err(|e| CliError::failed("device state update (lock)", &e))?;
-        &held
-    };
-    // The state read before the lock may be stale: another process can have moved it on while
-    // this one waited. Read it again under the lock; a state at this root or past it needs
-    // nothing (a state at this sequence with another hash is left to `write_state`: `Fork`).
-    let current = match read_state(&session.fs, &opened.ctx.state_key, true) {
-        Ok(StateRead::Known(state)) => Some(state),
-        Ok(_) => opened.state.clone(),
-        Err(error) => return Err(CliError::failed("device state update (re-read)", &error)),
-    };
-    if let Some(now) = &current {
-        let same_root = now.last_root_seq == opened.root.root_seq()
-            && now.last_root_hash == *opened.root.root_hash();
-        if now.last_root_seq > opened.root.root_seq() || same_root {
-            return Ok(());
-        }
-    }
-    let state = state_after(
-        &opened.root,
-        &opened.ctx.config,
-        current.as_ref(),
-        opened.opened_slot.as_ref(),
-    );
-    write_state(&session.fs, &opened.ctx.state_key, &state)
-        .map_err(|e| CliError::failed("device state update", &e))
 }
 
 fn civil(unix: u64) -> String {

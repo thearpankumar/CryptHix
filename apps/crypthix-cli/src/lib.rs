@@ -21,7 +21,7 @@ pub use crypthix_vault::flow;
 #[cfg(target_os = "linux")]
 pub mod hardening;
 #[cfg(target_os = "linux")]
-pub mod init;
+pub use crypthix_vault::init;
 #[cfg(target_os = "linux")]
 pub mod raw_out;
 #[cfg(target_os = "linux")]

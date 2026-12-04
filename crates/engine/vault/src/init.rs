@@ -34,7 +34,7 @@ use crypthix_core::chunk::GearTable;
 use crypthix_core::table::{EpochKeyring, EpochKeys};
 
 use crate::epoch::CheckedEpoch;
-use crate::error::CliError;
+use crate::error::VaultError;
 use crate::session::{DEVICE_KEY_PATH, state_after, verify_with};
 
 /// What a new vault is made with.
@@ -66,7 +66,7 @@ pub struct Initialised {
 ///
 /// # Errors
 ///
-/// [`CliError`].
+/// [`VaultError`].
 #[expect(
     clippy::too_many_lines,
     reason = "one ordered sequence: the order is the crash safety"
@@ -75,10 +75,10 @@ pub fn init_into(
     backend: &dyn Backend,
     fs: &dyn Fs,
     params: &InitParams<'_>,
-) -> Result<Initialised, CliError> {
-    let one_epoch = Epoch::try_new(1).map_err(|e| CliError::failed("epoch", &e))?;
-    let one_gen = KeyringGen::try_new(1).map_err(|e| CliError::failed("keyring", &e))?;
-    let version = ShareSetVersion::try_new(1).map_err(|e| CliError::failed("version", &e))?;
+) -> Result<Initialised, VaultError> {
+    let one_epoch = Epoch::try_new(1).map_err(|e| VaultError::failed("epoch", &e))?;
+    let one_gen = KeyringGen::try_new(1).map_err(|e| VaultError::failed("keyring", &e))?;
+    let version = ShareSetVersion::try_new(1).map_err(|e| VaultError::failed("version", &e))?;
     let new = create_vault(
         backend,
         &CreateParams {
@@ -90,18 +90,18 @@ pub fn init_into(
             share_set_version: version,
         },
     )
-    .map_err(|e| CliError::failed("keys", &e))?;
+    .map_err(|e| VaultError::failed("keys", &e))?;
     let unlocked = &new.unlocked;
     let vault_id = unlocked.vault_id;
     let root_key = unlocked
         .root
         .root_key(&vault_id)
-        .map_err(|e| CliError::failed("root key", &e))?;
-    let device = SigningKey::random().map_err(|e| CliError::failed("device key", &e))?;
+        .map_err(|e| VaultError::failed("root key", &e))?;
+    let device = SigningKey::random().map_err(|e| VaultError::failed("device key", &e))?;
     let device_id = DeviceId::try_from_bytes(
-        random::bytes::<16>().map_err(|e| CliError::failed("randomness", &e))?,
+        random::bytes::<16>().map_err(|e| VaultError::failed("randomness", &e))?,
     )
-    .map_err(|e| CliError::failed("device id", &e))?;
+    .map_err(|e| VaultError::failed("device id", &e))?;
     let cert_file = seal_certificate(
         &unlocked.master,
         &device,
@@ -111,12 +111,12 @@ pub fn init_into(
             capabilities: CAPABILITY_SIGN_ROOT | CAPABILITY_SIGN_MANIFEST | CAPABILITY_ADMIN,
             valid_from: params.now,
             valid_until: 0,
-            cert_seq: CertSeq::try_new(1).map_err(|e| CliError::failed("cert seq", &e))?,
+            cert_seq: CertSeq::try_new(1).map_err(|e| VaultError::failed("cert seq", &e))?,
         },
     )
-    .map_err(|e| CliError::failed("certificate", &e))?;
+    .map_err(|e| VaultError::failed("certificate", &e))?;
     let cert_hash = hash::hash(HashLabel::File, &cert_file);
-    let set_seq = DeviceSetSeq::try_new(1).map_err(|e| CliError::failed("set seq", &e))?;
+    let set_seq = DeviceSetSeq::try_new(1).map_err(|e| VaultError::failed("set seq", &e))?;
     let set_file = seal_device_set(
         &unlocked.master,
         &DeviceSetParams {
@@ -132,13 +132,13 @@ pub fn init_into(
             )],
         },
     )
-    .map_err(|e| CliError::failed("device set", &e))?;
+    .map_err(|e| VaultError::failed("device set", &e))?;
     let set_hash = hash::hash(HashLabel::File, &set_file);
     let k_cfg =
-        config_seal_key(&root_key, &vault_id).map_err(|e| CliError::failed("config key", &e))?;
-    let chunker_seed =
-        crypthix_crypto::key::KdfKey::random().map_err(|e| CliError::failed("chunker seed", &e))?;
-    let config_seq = ConfigSeq::try_new(1).map_err(|e| CliError::failed("config seq", &e))?;
+        config_seal_key(&root_key, &vault_id).map_err(|e| VaultError::failed("config key", &e))?;
+    let chunker_seed = crypthix_crypto::key::KdfKey::random()
+        .map_err(|e| VaultError::failed("chunker seed", &e))?;
+    let config_seq = ConfigSeq::try_new(1).map_err(|e| VaultError::failed("config seq", &e))?;
     let config_file = seal_config(
         &unlocked.master,
         &k_cfg,
@@ -153,7 +153,7 @@ pub fn init_into(
             features: Features::EMPTY,
         },
     )
-    .map_err(|e| CliError::failed("config", &e))?;
+    .map_err(|e| VaultError::failed("config", &e))?;
     for (key, file) in [
         (StoreKey::DeviceCertificate(device_id), &cert_file),
         (StoreKey::DeviceSet(set_seq), &set_file),
@@ -161,27 +161,27 @@ pub fn init_into(
     ] {
         match backend.put(&key, file, PutMode::IfAbsent) {
             Ok(PutOutcome::Created) => {}
-            Ok(_) => return Err(CliError::Failed("a trust file already exists".to_owned())),
-            Err(e) => return Err(CliError::failed("store write", &e)),
+            Ok(_) => return Err(VaultError::Failed("a trust file already exists".to_owned())),
+            Err(e) => return Err(VaultError::failed("store write", &e)),
         }
     }
     // The first root, through the same checks a reader applies.
     let config = ConfigFile::open(&config_file, &vault_id, None)
-        .map_err(|e| CliError::failed("config check", &e))?;
+        .map_err(|e| VaultError::failed("config check", &e))?;
     let set = VerifiedDeviceSet::open(&set_file, config.master_pk(), &vault_id)
-        .map_err(|e| CliError::failed("device set check", &e))?;
+        .map_err(|e| VaultError::failed("device set check", &e))?;
     let certificate = VerifiedCertificate::open(&cert_file, config.master_pk(), &vault_id)
-        .map_err(|e| CliError::failed("certificate check", &e))?;
+        .map_err(|e| VaultError::failed("certificate check", &e))?;
     let epoch = CheckedEpoch::from_unlocked(unlocked, one_epoch)?;
     let active = epoch.active();
     let mut ring = EpochKeyring::new(vault_id);
     ring.insert(
         EpochKeys::derive(epoch.kek(), vault_id, one_epoch)
-            .map_err(|e| CliError::failed("epoch keys", &e))?,
+            .map_err(|e| VaultError::failed("epoch keys", &e))?,
     )
-    .map_err(|e| CliError::failed("epoch keyring", &e))?;
+    .map_err(|e| VaultError::failed("epoch keyring", &e))?;
     let gear = GearTable::derive(&chunker_seed, &vault_id)
-        .map_err(|e| CliError::failed("chunker table", &e))?;
+        .map_err(|e| VaultError::failed("chunker table", &e))?;
     let certificates = [certificate];
     let commit = CommitParams {
         inputs: RootInputs {
@@ -210,18 +210,18 @@ pub fn init_into(
     };
     let sealed = match Writer::new(backend, &ring, &gear, WriterLimits::DEFAULT)
         .commit(Base::Empty, Vec::new(), &commit)
-        .map_err(|e| CliError::failed("first root", &e))?
+        .map_err(|e| VaultError::failed("first root", &e))?
     {
         CommitOutcome::Committed(sealed) => sealed,
         other => {
-            return Err(CliError::Failed(format!(
+            return Err(VaultError::Failed(format!(
                 "first root not written: {other:?}"
             )));
         }
     };
     let root = verify_with(
         sealed.bytes(),
-        RootSeq::try_new(1).map_err(|e| CliError::failed("root seq", &e))?,
+        RootSeq::try_new(1).map_err(|e| VaultError::failed("root seq", &e))?,
         &epoch,
         &config,
         &set,
@@ -236,22 +236,22 @@ pub fn init_into(
     };
     let state: DeviceState = state_after(&root, &config, None, Some(&opened_slot));
     let key = state_key(&root_key, &vault_id, &device_id)
-        .map_err(|e| CliError::failed("state key", &e))?;
-    write_state(fs, &key, &state).map_err(|e| CliError::failed("device state", &e))?;
+        .map_err(|e| VaultError::failed("state key", &e))?;
+    write_state(fs, &key, &state).map_err(|e| VaultError::failed("device state", &e))?;
     // Enrolment: the device key file lands last, by a link that cannot replace.
     let key_file = seal_device_key_file(&root_key, &vault_id, &device_id, &device)
-        .map_err(|e| CliError::failed("device key file", &e))?;
+        .map_err(|e| VaultError::failed("device key file", &e))?;
     let tmp = Path::new("device/tmp/device-key.new");
     fs.remove(tmp)
-        .map_err(|e| CliError::failed("device key file", &e))?;
+        .map_err(|e| VaultError::failed("device key file", &e))?;
     fs.create_synced(tmp, &key_file)
-        .map_err(|e| CliError::failed("device key file", &e))?;
+        .map_err(|e| VaultError::failed("device key file", &e))?;
     fs.link_new(tmp, Path::new(DEVICE_KEY_PATH))
-        .map_err(|e| CliError::failed("device key file", &e))?;
+        .map_err(|e| VaultError::failed("device key file", &e))?;
     fs.remove(tmp)
-        .map_err(|e| CliError::failed("device key file", &e))?;
+        .map_err(|e| VaultError::failed("device key file", &e))?;
     fs.sync_dir(Path::new("device"))
-        .map_err(|e| CliError::failed("device folder", &e))?;
+        .map_err(|e| VaultError::failed("device folder", &e))?;
     Ok(Initialised {
         vault_id,
         share_set_id: new.share_set_id,

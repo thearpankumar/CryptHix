@@ -9,6 +9,8 @@
 pub mod epoch;
 pub mod error;
 pub mod flow;
+pub mod held;
+pub mod init;
 pub mod session;
 
 pub use error::VaultError;

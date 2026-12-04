@@ -7,6 +7,7 @@
 
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::Duration;
 
 use crypthix_core::chunk::GearTable;
 use crypthix_core::root::{
@@ -22,8 +23,8 @@ use crypthix_keys::{
     Credential, KeysError, UnlockHints, Unlocked, config_seal_key, open_device_key_file, unlock,
 };
 use crypthix_store::{
-    DeviceState, Fs, SlotParams, StateError, StateRead, WriterLock, is_enrolled, read_state,
-    retrust_state, state_key, unauthenticated_slot_params,
+    DeviceState, Fs, RealFs, SlotParams, StateError, StateRead, VaultDir, WriterLock, is_enrolled,
+    read_state, retrust_state, state_key, unauthenticated_slot_params, write_state,
 };
 use crypthix_types::backend::{Backend, BackendError, ByteRange, ListEntry, ReadMode};
 use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, Epoch, RootSeq, SlotId, VaultId};
@@ -31,6 +32,61 @@ use crypthix_types::store_key::{StoreKey, StorePrefix};
 
 use crate::epoch::CheckedEpoch;
 use crate::error::VaultError;
+
+/// A reader that accepted a root newer than the stored state brings the state up (FS-81); it
+/// takes the writer lock for that (or uses the one held), and says so on failure instead of
+/// staying silent.
+///
+/// # Errors
+///
+/// A lock that cannot be taken in `wait`, or a state that cannot be read or written.
+pub fn catch_up(
+    dir: &VaultDir,
+    lock: Option<&WriterLock>,
+    fs: &RealFs,
+    opened: &Opened,
+    wait: Duration,
+) -> Result<(), VaultError> {
+    let behind = opened
+        .state
+        .as_ref()
+        .is_none_or(|s| s.last_root_seq < opened.root.root_seq());
+    if !behind {
+        return Ok(());
+    }
+    let held;
+    let _guard: &WriterLock = if let Some(lock) = lock {
+        lock
+    } else {
+        held = dir
+            .lock_writer_for(wait)
+            .map_err(|e| VaultError::failed("device state update (lock)", &e))?;
+        &held
+    };
+    // The state read before the lock may be stale: another process can have moved it on while
+    // this one waited. Read it again under the lock; a state at this root or past it needs
+    // nothing (a state at this sequence with another hash is left to `write_state`: `Fork`).
+    let current = match read_state(fs, &opened.ctx.state_key, true) {
+        Ok(StateRead::Known(state)) => Some(state),
+        Ok(_) => opened.state.clone(),
+        Err(error) => return Err(VaultError::failed("device state update (re-read)", &error)),
+    };
+    if let Some(now) = &current {
+        let same_root = now.last_root_seq == opened.root.root_seq()
+            && now.last_root_hash == *opened.root.root_hash();
+        if now.last_root_seq > opened.root.root_seq() || same_root {
+            return Ok(());
+        }
+    }
+    let state = state_after(
+        &opened.root,
+        &opened.ctx.config,
+        current.as_ref(),
+        opened.opened_slot.as_ref(),
+    );
+    write_state(fs, &opened.ctx.state_key, &state)
+        .map_err(|e| VaultError::failed("device state update", &e))
+}
 
 /// Where the device key lives, relative to the vault folder (FS-92).
 pub const DEVICE_KEY_PATH: &str = "device/device-key.chx";
