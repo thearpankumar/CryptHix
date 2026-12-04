@@ -4,3 +4,4 @@
 //! that caller may do with a path (A2).
 
 pub mod identity;
+pub mod rules;

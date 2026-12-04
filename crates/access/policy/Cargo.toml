@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-core.workspace = true
 crypthix-crypto.workspace = true
 crypthix-types.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
