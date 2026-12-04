@@ -50,7 +50,7 @@ impl FromStr for ProgramKind {
 
 impl ProgramKind {
     /// The kind of the program at `path`, from its file name with any version suffix taken off
-    /// ([`program_stem`]: `python3.13t`, `gawk-5.3.1`, `lua5.4`). Only a default for a rule
+    /// (`program_stem`: `python3.13t`, `gawk-5.3.1`, `lua5.4`). Only a default for a rule
     /// that names a path: an entry that declares a kind overrides it. A name this does not
     /// know is a [`ProgramKind::Tool`]; [`ProgramKind::needs_declared_kind`] tells that apart.
     #[must_use]
@@ -210,7 +210,7 @@ impl ProgramRef {
     }
 
     /// Whether the launch of `caller` makes it untrusted for this reference: any flag but the
-    /// [`HARMLESS_FLAGS`], and for a hash also [`LaunchFlag::UnparsedArguments`]. A hash
+    /// `HARMLESS_FLAGS`, and for a hash also [`LaunchFlag::UnparsedArguments`]. A hash
     /// matches the same bytes under any name, so the name the check read the command line by
     /// says nothing about what the program is (a renamed copy of an interpreter).
     #[must_use]
@@ -266,7 +266,7 @@ const HARMLESS_FLAGS: [LaunchFlag; 2] =
     [LaunchFlag::LifecycleScript, LaunchFlag::UnparsedArguments];
 
 /// Whether the launch of `caller` makes it untrusted for any rule (M-17): every flag but the
-/// [`HARMLESS_FLAGS`], so a flag added later is untrusted until it is judged harmless.
+/// `HARMLESS_FLAGS`, so a flag added later is untrusted until it is judged harmless.
 #[must_use]
 pub fn launch_is_untrusted(caller: &ProcessIdentity) -> bool {
     caller.launch.any_except(&HARMLESS_FLAGS)

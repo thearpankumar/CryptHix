@@ -110,7 +110,7 @@ impl LaunchFlags {
     }
 
     /// Adds what the NUL-separated `environ` text of a process of user `uid` shows. Every
-    /// variable must be on [`HARMLESS_VARIABLES`] (or be an `LC_` name) or be a checked one
+    /// variable must be on `HARMLESS_VARIABLES` (or be an `LC_` name) or be a checked one
     /// whose value is the user's own; `home` gives the user's home directory from the password
     /// database and is asked only when a variable needs it. A text longer than
     /// [`MAX_ENVIRON_LEN`], or one that names a variable twice (the C library reads the first,
