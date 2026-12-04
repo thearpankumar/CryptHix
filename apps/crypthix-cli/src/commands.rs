@@ -482,6 +482,7 @@ fn put(
         ObjectClass::Ordinary
     };
     let change = Change::PutFile {
+        fs_attrs: None,
         path: index_path,
         class,
         source: Box::new(file),

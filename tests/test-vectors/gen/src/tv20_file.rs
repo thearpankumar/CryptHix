@@ -127,6 +127,7 @@ pub(crate) fn golden_file() -> GoldenFile {
         root: merkle_root(&[]),
         author: device_id,
         created_at: CREATED + 5,
+        fs: None,
     };
     let manifest = Mf::new(&base, chunks);
     let manifest_ctx = Ctx {

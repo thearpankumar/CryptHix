@@ -8,6 +8,7 @@ use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{BlobId, DekId, DeviceId, ObjectId, VaultId};
 
 use crate::blob::ObjectClass;
+use crate::manifest::fs_attrs::FsAttrs;
 use crate::manifest::merkle::{ChunkLeaf, merkle_root};
 
 /// A body that passed the CBOR and schema rules, with the count and root it declares.
@@ -36,8 +37,8 @@ pub struct ManifestChunk {
 }
 
 /// The signed fields of a manifest (FS-65 table). `chunk_count` and `merkle_root` follow from
-/// `chunks` when it is written and are checked against it when it is read. The reserved keys
-/// (`fs_attrs`, `merge_parents`) are not fields yet, and a format 0 reader drops them; a new
+/// `chunks` when it is written and are checked against it when it is read. The reserved key
+/// `merge_parents` is not a field yet, and a format 0 reader drops it; a new
 /// field comes with a new struct version, so a struct literal builds a manifest.
 ///
 /// Its `Debug` leaves out the chunks' blob IDs and `plaintext_mac`, which are MACs of file
@@ -66,6 +67,9 @@ pub struct Manifest {
     pub author_device_id: DeviceId,
     /// Unix seconds.
     pub created_at: u64,
+    /// Mode and modification time (`fs_attrs`, key 1), written by the mount; `None` for a file
+    /// the command line stored.
+    pub fs_attrs: Option<FsAttrs>,
 }
 
 impl fmt::Debug for ManifestChunk {
@@ -149,6 +153,8 @@ impl Manifest {
     pub(crate) fn parse(body: &[u8]) -> Result<ParsedManifest, FormatError> {
         let document = Document::parse(body, &Limits::FORMAT_0)?;
         let mut map = document.root().map()?;
+        // Key 1 sorts before every negative key (FS-09).
+        let fs_attrs = map.optional(1)?.map(FsAttrs::read).transpose()?;
         let vault_id = VaultId::try_from_bytes(map.required(-1)?.bytes_exact()?)?;
         let object_id = ObjectId::try_from_bytes(map.required(-2)?.bytes_exact()?)?;
         let object_version = map.required(-3)?.uint()?;
@@ -184,8 +190,8 @@ impl Manifest {
         let declared_root = Hash32::try_from_bytes(map.required(-11)?.bytes_exact()?)?;
         let author_device_id = DeviceId::try_from_bytes(map.required(-12)?.bytes_exact()?)?;
         let created_at = map.required(-13)?.uint()?;
-        // Optional keys 1 (`fs_attrs`) and 4096 (`merge_parents`) are not read in Phase 1;
-        // an unknown negative key is `UnknownCritical`.
+        // Optional key 4096 (`merge_parents`) is not read in Phase 1; an unknown negative key is
+        // `UnknownCritical`.
         map.finish()?;
 
         // FS-04: a counter of 0 is `ZeroValue`; a count that does not fit 32 bits is `Schema`.
@@ -208,6 +214,7 @@ impl Manifest {
                 chunks,
                 author_device_id,
                 created_at,
+                fs_attrs,
             },
             chunk_count,
             merkle_root: declared_root,
@@ -279,6 +286,9 @@ impl Manifest {
     ) -> Result<Vec<u8>, FormatError> {
         let mut encoder = Encoder::new();
         encoder.map(|map| {
+            if let Some(attrs) = &self.fs_attrs {
+                map.entry(1, |e| attrs.write(e))?;
+            }
             map.entry(-1, |e| {
                 e.bytes(self.vault_id.as_bytes());
                 Ok(())
@@ -381,6 +391,7 @@ pub(crate) mod tests {
             chunks,
             author_device_id: DeviceId::try_from_bytes(id(5)).expect("non-zero"),
             created_at: 1_700_000_000,
+            fs_attrs: None,
         }
     }
 
@@ -407,6 +418,157 @@ pub(crate) mod tests {
         manifest
             .encode_with(manifest.chunks.len() as u64, &root_of(manifest))
             .expect("encodes")
+    }
+
+    fn attrs(mode: u16, mtime_ns: u64) -> FsAttrs {
+        FsAttrs::new(mode, mtime_ns).expect("valid")
+    }
+
+    #[test]
+    fn fs_attrs_round_trip_and_sit_at_key_one_after_the_critical_keys() {
+        use crypthix_types::cbor::{Document, Limits};
+        let mut with = manifest(2);
+        with.fs_attrs = Some(attrs(0o640, 1_700_000_000_123_456_789));
+        let body = with.encode().expect("encodes");
+        assert_eq!(Manifest::decode(&body).expect("decodes"), with);
+        let document = Document::parse(&body, &Limits::FORMAT_0).expect("canonical");
+        let keys: Vec<i32> = document
+            .root()
+            .map()
+            .expect("map")
+            .iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys.last(), Some(&1), "{keys:?}");
+        // No attributes: no key 1.
+        let plain = manifest(2).encode().expect("encodes");
+        let document = Document::parse(&plain, &Limits::FORMAT_0).expect("canonical");
+        assert!(
+            !document
+                .root()
+                .map()
+                .expect("map")
+                .iter()
+                .any(|(k, _)| k == 1)
+        );
+    }
+
+    #[test]
+    fn fs_attrs_bytes_are_the_two_keys_of_the_table() {
+        // { -1: mode, -2: mtime_ns } with the shortest encodings, in this order.
+        let mut with = manifest(1);
+        with.fs_attrs = Some(attrs(0o755, 5));
+        let body = with.encode().expect("encodes");
+        let want: &[u8] = &[0x01, 0xa2, 0x20, 0x19, 0x01, 0xed, 0x21, 0x05];
+        assert!(body.windows(want.len()).any(|w| w == want), "{body:02x?}");
+    }
+
+    #[test]
+    fn fs_attrs_mode_limit() {
+        assert!(FsAttrs::new(0o7777, 0).is_ok());
+        assert_eq!(FsAttrs::new(0o10000, 0), Err(FormatError::Schema));
+    }
+
+    #[test]
+    fn fs_attrs_nested_map_rules() {
+        use crypthix_types::cbor::{Document, Limits};
+        // A reader checks the nested map the way every map is checked.
+        let decode_with = |inner: &dyn Fn(&mut Encoder) -> Result<(), FormatError>| {
+            let mut e = Encoder::new();
+            e.map(|map| map.entry(1, |e| inner(e))).expect("encodes");
+            let bytes = e.finish(&Limits::FORMAT_0).expect("encodes");
+            FsAttrs::read(
+                Document::parse(&bytes, &Limits::FORMAT_0)
+                    .expect("doc")
+                    .root()
+                    .map()
+                    .expect("map")
+                    .required(1)
+                    .expect("k"),
+            )
+        };
+        let ok = decode_with(&|e| {
+            e.map(|m| {
+                m.entry(-1, |e| {
+                    e.uint(0o600);
+                    Ok(())
+                })?;
+                m.entry(-2, |e| {
+                    e.uint(1);
+                    Ok(())
+                })
+            })
+        });
+        assert_eq!(ok, Ok(attrs(0o600, 1)));
+        let high = decode_with(&|e| {
+            e.map(|m| {
+                m.entry(-1, |e| {
+                    e.uint(0o10000);
+                    Ok(())
+                })?;
+                m.entry(-2, |e| {
+                    e.uint(1);
+                    Ok(())
+                })
+            })
+        });
+        assert_eq!(high, Err(FormatError::Schema));
+        let missing = decode_with(&|e| {
+            e.map(|m| {
+                m.entry(-1, |e| {
+                    e.uint(0o600);
+                    Ok(())
+                })
+            })
+        });
+        assert_eq!(missing, Err(FormatError::Schema));
+        let critical = decode_with(&|e| {
+            e.map(|m| {
+                m.entry(-1, |e| {
+                    e.uint(0o600);
+                    Ok(())
+                })?;
+                m.entry(-2, |e| {
+                    e.uint(1);
+                    Ok(())
+                })?;
+                m.entry(-3, |e| {
+                    e.uint(1);
+                    Ok(())
+                })
+            })
+        });
+        assert_eq!(critical, Err(FormatError::UnknownCritical));
+        let optional = decode_with(&|e| {
+            e.map(|m| {
+                m.entry(7, |e| {
+                    e.uint(1);
+                    Ok(())
+                })?;
+                m.entry(-1, |e| {
+                    e.uint(0o600);
+                    Ok(())
+                })?;
+                m.entry(-2, |e| {
+                    e.uint(1);
+                    Ok(())
+                })
+            })
+        });
+        assert_eq!(optional, Ok(attrs(0o600, 1)));
+        let wrong_type = decode_with(&|e| {
+            e.map(|m| {
+                m.entry(-1, |e| {
+                    e.bytes(b"x");
+                    Ok(())
+                })?;
+                m.entry(-2, |e| {
+                    e.uint(1);
+                    Ok(())
+                })
+            })
+        });
+        assert_eq!(wrong_type, Err(FormatError::Schema));
     }
 
     #[test]

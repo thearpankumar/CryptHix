@@ -169,6 +169,7 @@ impl HeldVault {
         let changes: Vec<Change<'static>> = jobs
             .into_iter()
             .map(|job| Change::PutFile {
+                fs_attrs: None,
                 path: job.path,
                 class: job.class,
                 source: Box::new(job.source),

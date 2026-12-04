@@ -12,8 +12,8 @@ mod common;
 use crypthix_core::blob::{BlobContext, ObjectClass};
 use crypthix_core::error::{ReadError, WriteError};
 use crypthix_core::manifest::{
-    ChunkLeaf, Manifest, ManifestChunk, ManifestKeys, ManifestSigner, check_chain, merkle_root,
-    open_manifest, seal_manifest,
+    ChunkLeaf, FsAttrs, Manifest, ManifestChunk, ManifestKeys, ManifestSigner, check_chain,
+    merkle_root, open_manifest, seal_manifest,
 };
 use crypthix_crypto::aad::Aad;
 use crypthix_crypto::cx_aead;
@@ -35,7 +35,7 @@ const FILE: &str = "crypthix/v0/tv-13-manifest.json";
 /// The groups of TV-13 and their sizes.
 const GROUPS: [(&str, usize); 6] = [
     ("MerkleRoot", 14),
-    ("ManifestBody", 62),
+    ("ManifestBody", 79),
     ("ChainCheck", 10),
     ("ManifestSeal", 3),
     ("ManifestOpen", 42),
@@ -157,6 +157,15 @@ fn check_body(test: &Value) {
                 manifest.chunks.len() as u64,
                 common::output_int(test, "chunkCount")
             );
+            // The attributes the case names, and none for a case that names none.
+            let wanted = test.get("fsMode").is_some().then(|| {
+                FsAttrs::new(
+                    u16::try_from(common::output_int(test, "fsMode")).expect("a mode"),
+                    common::output_int(test, "fsMtimeNs"),
+                )
+                .expect("valid attributes")
+            });
+            assert_eq!(manifest.fs_attrs, wanted, "{}: fs_attrs", comment(test));
             let again = manifest.encode().expect("a decoded manifest encodes");
             // A body a writer would produce re-encodes to itself; one with keys a Phase 1 reader
             // does not know is read and not rewritten.
@@ -336,6 +345,7 @@ fn check_limit(test: &Value) {
             .collect(),
         author_device_id: device_id,
         created_at: common::int(test, "createdAt"),
+        fs_attrs: None,
     };
     match seal_manifest(&keys, &device, device_id, &manifest) {
         Ok(sealed) => {

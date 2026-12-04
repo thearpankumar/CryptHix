@@ -191,6 +191,7 @@
 //! };
 //! let writer = Writer::new(&backend, &ring, &gear, WriterLimits::DEFAULT);
 //! let change = Change::PutFile {
+//!     fs_attrs: None,
 //!     path: IndexPath::try_new(b"docs/notes.txt")?,
 //!     class: ObjectClass::Ordinary,
 //!     source: Box::new(Cursor::new(file.clone())),

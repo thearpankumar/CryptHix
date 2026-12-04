@@ -221,6 +221,7 @@ fn changes() -> Vec<Change<'static>> {
     FILES
         .iter()
         .map(|(name, secret, len, seed)| Change::PutFile {
+            fs_attrs: None,
             path: IndexPath::try_new(name.as_bytes()).expect("path"),
             class: if *secret {
                 ObjectClass::Secret

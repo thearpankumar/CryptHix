@@ -190,6 +190,7 @@ fn an_entry_put_below_a_path_in_the_same_commit_refuses_a_file_put_there_before_
         vec![
             put_owned("d/x", ObjectClass::Ordinary, vec![1; 40]),
             Change::PutFile {
+                fs_attrs: None,
                 path: vault::path("d"),
                 class: ObjectClass::Ordinary,
                 source: Box::new(Counting(Arc::clone(&reads))),
@@ -706,6 +707,7 @@ mod pack_table_limit {
                 &backend,
                 Base::After(&first),
                 vec![crypthix_core::write::Change::PutFile {
+                    fs_attrs: None,
                     path: crate::vault::path("b"),
                     class: ObjectClass::Ordinary,
                     source: Box::new(Counting(Arc::clone(&reads))),

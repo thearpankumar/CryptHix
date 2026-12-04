@@ -221,6 +221,7 @@ fn fill(
             .map(|i| {
                 let n = round * batch + i;
                 Change::PutFile {
+                    fs_attrs: None,
                     path: IndexPath::try_new(format!("d{:03}/f{n:06}", n % 500).as_bytes())
                         .expect("path"),
                     class: ObjectClass::Ordinary,

@@ -87,6 +87,7 @@ fn open(
 
 fn put(name: &str, bytes: Vec<u8>) -> Change<'static> {
     Change::PutFile {
+        fs_attrs: None,
         path: IndexPath::try_new(name.as_bytes()).expect("path"),
         class: ObjectClass::Ordinary,
         source: Box::new(Cursor::new(bytes)),

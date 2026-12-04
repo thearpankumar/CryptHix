@@ -83,6 +83,7 @@ fn vault_of(files: usize) -> (TestVault, MemoryBackend, Vec<u8>) {
         })
         .map(|change| match change {
             Change::PutFile { path, class, .. } => Change::PutFile {
+                fs_attrs: None,
                 path,
                 class,
                 source: Box::new(std::io::Cursor::new(b"xy".to_vec())),

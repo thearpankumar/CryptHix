@@ -18,7 +18,7 @@ use crate::error::{ReadError, WriteError};
 use crate::index::{
     BuildCheck, EntryKind, FileEntry, IndexEntry, IndexPath, IndexRoot, MAX_PATH_LEN, SymlinkTarget,
 };
-use crate::manifest::ManifestSigner;
+use crate::manifest::{FsAttrs, ManifestSigner};
 use crate::pack::LocKey;
 use crate::read::{IndexChangeset, MANIFEST_LOC_KIND, TreeRoots, VaultReader, Written};
 use crate::root::{
@@ -79,6 +79,9 @@ pub enum Change<'a> {
         class: ObjectClass,
         /// The bytes of the file.
         source: Box<dyn Read + 'a>,
+        /// The mode and modification time to write as `fs_attrs` (format spec 11); `None`
+        /// writes none, as the command line does.
+        fs_attrs: Option<FsAttrs>,
     },
     /// A directory entry, for an empty directory or one that is made explicitly.
     MakeDirectory(IndexPath),
@@ -926,6 +929,7 @@ fn apply(
             path,
             class,
             mut source,
+            fs_attrs,
         } => {
             overlay.ensure_parents(base, path.as_bytes())?;
             check_nothing_below(overlay, base, path.as_bytes())?;
@@ -955,8 +959,14 @@ fn apply(
             if predecessor.is_some_and(|file| file.class != class) {
                 return Err(FormatError::Path.into());
             }
-            let (file, key_entry) =
-                put_object(ctx, state, predecessor.as_ref(), class, &mut source)?;
+            let (file, key_entry) = put_object(
+                ctx,
+                state,
+                predecessor.as_ref(),
+                class,
+                fs_attrs,
+                &mut source,
+            )?;
             if let Some(entry) = key_entry {
                 state.key_entries.insert(
                     KeyEntry::key_of(&entry.object_id, &entry.dek_id),

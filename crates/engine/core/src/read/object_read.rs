@@ -215,6 +215,35 @@ impl<'a> ObjectRead<'a> {
         }
     }
 
+    /// Chunk number `index`, authentic as [`next_chunk`](Self::next_chunk) makes it, without
+    /// reading the chunks before it. It is not a step of the sequential read: the whole-object
+    /// check ([`finish`](Self::finish)) is not fed by it, so a caller that reads by range has
+    /// each chunk's checks (its seal, its keyed blob ID and its place in the signed chunk list,
+    /// FS-56, FS-67) and no check of the whole object.
+    ///
+    /// # Errors
+    ///
+    /// `ChunkList` for an `index` past the last chunk, else the first failed check of the chunk.
+    pub fn chunk_at(&mut self, index: usize) -> Result<ChunkPlaintext, ReadError> {
+        if self.failed {
+            return Err(FormatError::ChunkList.into());
+        }
+        let chunk = self
+            .manifest
+            .chunks
+            .get(index)
+            .copied()
+            .ok_or(FormatError::ChunkList)?;
+        let resume = self.next;
+        self.next = index;
+        let read = self.read_chunk(&chunk);
+        self.next = resume;
+        read.map(ChunkPlaintext).inspect_err(|_| {
+            self.failed = true;
+            self.decompressor.wipe();
+        })
+    }
+
     fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<OpenedChunk, ReadError> {
         let sealed = self.fetch_sealed(self.next, chunk)?;
         let count = self.manifest.chunks.len() as u64;

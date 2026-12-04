@@ -419,6 +419,7 @@ fn manifest_open_on_inputs_that_open() {
         chunks: vec![chunk(10), chunk(20)],
         author_device_id: DeviceId::try_from_bytes([5; 16]).expect("non-zero"),
         created_at: 1,
+        fs_attrs: None,
     };
     let body = manifest.encode().expect("encodes");
     base_and_flips("manifest", &body, 0..body.len() * 8, manifest_open_accepts);

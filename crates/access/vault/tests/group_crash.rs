@@ -36,6 +36,7 @@ fn body(n: usize) -> Vec<u8> {
 fn group() -> Vec<Change<'static>> {
     (0..4)
         .map(|n| Change::PutFile {
+            fs_attrs: None,
             path: IndexPath::try_new(format!("g/{n}.bin").as_bytes()).expect("path"),
             class: if n == 3 {
                 ObjectClass::Secret
