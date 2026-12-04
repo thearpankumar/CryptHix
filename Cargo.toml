@@ -33,6 +33,8 @@ unreachable_pub = "warn"
 # may opt in with a module-level `#![expect(unsafe_code, reason = "...")]` and SAFETY comments.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+# `fuzzing` is set by `cargo fuzz` (see crypthix-crypto's zstd block allocator).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

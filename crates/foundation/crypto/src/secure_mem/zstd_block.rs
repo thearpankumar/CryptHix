@@ -14,6 +14,13 @@ use crate::secure_mem::secret_vec::SecretVec;
 #[cfg(any(test, feature = "vectors"))]
 use crate::secure_mem::zstd_probe;
 
+#[cfg(fuzzing)]
+unsafe extern "C" {
+    /// The address sanitizer runtime's, linked by `cargo fuzz`; declared only under `cfg(fuzzing)`,
+    /// which `cargo fuzz` sets, so no other build refers to it.
+    fn __asan_unpoison_memory_region(addr: *const c_void, size: usize);
+}
+
 /// What precedes every block, in the block's own mapping: the owning vector, which wipes the
 /// whole mapping and unmaps it when it is dropped. Aligned to 64 bytes, the alignment libzstd's
 /// workspace asks of its own pieces, and so a multiple of 64 bytes long.
@@ -107,6 +114,16 @@ pub(super) unsafe fn release(block: *mut u8) {
     let at = unsafe { block.sub(HEADER) }.cast::<Header>();
     // SAFETY: as above.
     let header = unsafe { at.read() };
+    // libzstd, built with the address sanitizer under cargo-fuzz, poisons redzones inside its
+    // workspace (the block) and never unpoisons it before freeing: it expects `free` to, as the
+    // sanitizer's own `free` does. This allocator is not that `free`, and the wipe below writes
+    // every byte, so it would trip use-after-poison. Normal builds have no such call.
+    #[cfg(fuzzing)]
+    {
+        let mapping = header.mapping.as_slice();
+        // SAFETY: the range is the vector's own live mapping; unpoisoning only edits shadow memory.
+        unsafe { __asan_unpoison_memory_region(mapping.as_ptr().cast(), mapping.len()) };
+    }
     // Wipes the whole mapping, header and block, then unmaps it.
     drop(header);
     #[cfg(test)]

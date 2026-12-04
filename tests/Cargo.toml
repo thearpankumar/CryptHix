@@ -46,3 +46,8 @@ module_name_repetitions = "allow"
 opt-level = 2
 debug-assertions = true
 overflow-checks = true
+
+# `cargo fuzz` builds with this profile: line tables, so an address-sanitizer report names the
+# functions and lines of its stack. No effect on code generation.
+[profile.release]
+debug = "line-tables-only"
