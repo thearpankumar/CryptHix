@@ -1089,6 +1089,60 @@ mod tests {
     }
 
     #[test]
+    fn a_mounted_vault_is_not_locked_and_not_mounted_twice() {
+        let shared = shared_with(Box::new(Everyone));
+        mounts(&shared).insert(
+            1000,
+            Mounted {
+                path: "/home/u/vault".into(),
+                server: None,
+            },
+        );
+        let reply = ask_holder(&shared, Request::Lock);
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+        assert!(
+            reply.message.contains("unmount it first"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(
+            &shared,
+            Request::Mount {
+                path: "/home/u/other".into(),
+            },
+        );
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+        assert!(
+            reply.message.contains("already mounted"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(&shared, Request::MountStatus);
+        let field = |name: &str| {
+            reply
+                .fields
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(field("mounted"), Some(Field::Bool(true)));
+        assert_eq!(field("path"), Some(Field::Str("/home/u/vault".into())));
+        // Another path of another user's is not this mount's.
+        let reply = handle(
+            &shared,
+            HolderRequest {
+                uid: 1001,
+                gid: 100,
+                request: Request::Unmount {
+                    path: "/home/u/vault".into(),
+                },
+            },
+            Vec::new(),
+        );
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+    }
+
+    #[test]
     fn a_mount_path_that_the_helper_would_refuse_is_refused_here_first() {
         let shared = shared_with(Box::new(Everyone));
         for path in ["relative", "/a/../b", "/a//b", "/", ""] {

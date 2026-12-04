@@ -148,7 +148,8 @@ fn startup_sets_hardening_before_secret_memory_and_secret_memory_before_the_firs
     assert!(harden < init);
     assert!(begin.contains("with_minimum(MINIMUM)"));
     let holder = include_str!("../src/holder.rs");
-    let run = holder.split("pub fn run").nth(1).expect("run");
+    // `run` only names the wiring of production; the start-up order is in `run_with`.
+    let run = holder.split("pub fn run_with").nth(1).expect("run_with");
     assert!(
         run.find("drop_all_capabilities").expect("drops")
             < run.find("startup::begin").expect("starts")

@@ -61,7 +61,7 @@ impl Wiring for NotWired {
 pub struct Mounted {
     /// The mount point the caller named.
     pub path: String,
-    server: Option<JoinHandle<()>>,
+    pub(crate) server: Option<JoinHandle<()>>,
 }
 
 fn fail(code: ErrorCode, message: &str) -> HolderReply {

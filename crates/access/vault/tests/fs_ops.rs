@@ -228,6 +228,34 @@ fn a_held_vault_serves_the_mount() {
             .as_slice(),
         &big[..]
     );
+    // A retag keeps the class: a secret file is still secret afterwards.
+    let seq = vault
+        .fs_commit(
+            vec![FsChange::Retag {
+                path: b"keys/.env".to_vec(),
+                mode: 0o400,
+                mtime_ns: 77,
+            }],
+            NOW + 1,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(seq, 4);
+    let stat = vault.fs_stat(b"keys/.env").unwrap().unwrap();
+    assert_eq!(
+        (stat.secret, stat.mode, stat.mtime_ns),
+        (true, Some(0o400), Some(77))
+    );
+    // A file put again with other content is read back with the new content, not from what the
+    // reads kept of the old version.
+    assert_eq!(read_all(&vault, "docs/small.txt", 100), b"hello");
+    let seq = vault
+        .fs_commit(
+            vec![put("docs/small.txt", false, 0o644, 11, b"goodbye".to_vec())],
+            NOW + 1,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(seq, 5);
+    assert_eq!(read_all(&vault, "docs/small.txt", 100), b"goodbye");
     // Rename and removal are one root each; a file put again is the next version.
     let seq = vault
         .fs_commit(
@@ -247,7 +275,7 @@ fn a_held_vault_serves_the_mount() {
             NOW + 2,
         )
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(seq, 4);
+    assert_eq!(seq, 6);
     assert!(vault.fs_stat(b"docs").unwrap().is_none());
     assert_eq!(read_all(&vault, "papers/small.txt", 100), b"HELLO WORLD");
     let seq = vault
@@ -256,7 +284,7 @@ fn a_held_vault_serves_the_mount() {
             NOW + 3,
         )
         .unwrap();
-    assert_eq!(seq, 5);
+    assert_eq!(seq, 7);
     assert!(vault.fs_stat(b"papers/small.txt").unwrap().is_none());
     // A change the vault refuses fails whole and changes nothing.
     assert!(
@@ -282,7 +310,7 @@ fn a_held_vault_serves_the_mount() {
             )
             .is_err()
     );
-    assert_eq!(vault.summary().root_seq, 5);
+    assert_eq!(vault.summary().root_seq, 7);
     assert!(!vault.is_behind());
     // The vault verifies end to end.
     vault.verify().unwrap_or_else(|e| panic!("{e}"));
