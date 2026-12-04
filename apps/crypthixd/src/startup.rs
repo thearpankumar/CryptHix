@@ -79,6 +79,40 @@ pub fn begin() -> Result<Status, StartError> {
 mod tests {
     use super::*;
 
+    /// The only test of this binary that sets up protected memory: the pool is per process.
+    #[test]
+    fn begin_requires_the_secret_level_and_a_later_init_fails() {
+        match begin() {
+            Ok(status) => {
+                assert_eq!(status.minimum, Level::Secret);
+                assert_eq!(status.key_level, Some(Level::Secret));
+                let later = secure_mem::init(secure_mem::Config::default());
+                assert!(
+                    matches!(later, Err(MemError::AlreadyInitialised)),
+                    "{later:?}"
+                );
+                let dump = crypthix_hardening::process::dump_state().expect("reads");
+                assert!(!dump.dumpable && dump.core_limit == Some(0));
+            }
+            Err(error)
+                if std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_some_and(|v| v == "1") =>
+            {
+                panic!("this system must have secret memory: {}", error.0)
+            }
+            Err(error) => {
+                // Said on standard error, never silently (style guide, Testing).
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!(
+                        "skipped: this system cannot give secret memory: {}\n",
+                        error.0
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_minimum_is_the_secret_level() {
         assert_eq!(MINIMUM, Level::Secret);

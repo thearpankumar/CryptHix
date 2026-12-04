@@ -405,6 +405,7 @@ dependencies = [
 name = "crypthix-cli"
 version = "0.0.0"
 dependencies = [
+ "crypthix-api",
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-hardening",
@@ -560,6 +561,7 @@ dependencies = [
  "crypthix-crypto",
  "crypthix-keys",
  "crypthix-store",
+ "crypthix-testkit",
  "crypthix-types",
 ]
 

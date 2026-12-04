@@ -151,7 +151,8 @@ pub fn rotate(
         now,
     )
     .map_err(|error| VaultError::failed("new epoch", &error))?;
-    let next = CheckedEpoch::from_new(made.epoch, made.file_hash, made.kek);
+    let created_at = made.created_at;
+    let next = CheckedEpoch::from_new(made);
     let mut ring = epoch_keyring(&ctx.unlocked, &opened.root)?;
     ring.insert(
         EpochKeys::derive(next.kek(), ctx.vault_id, next.epoch())
@@ -184,7 +185,7 @@ pub fn rotate(
         .collect();
     let params = RotateParams {
         commit: &commit,
-        replaced_at: &[(ctx.epoch.epoch(), made.created_at)],
+        replaced_at: &[(ctx.epoch.epoch(), created_at)],
         needed: &needed,
         policy: RotationPolicy::default(),
     };

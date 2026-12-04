@@ -49,7 +49,17 @@ pub(crate) struct Env {
 
 /// A store root with a vault for user `uid` and a folder for the socket.
 pub(crate) fn make_store(name: &str, uid: u32) -> Env {
-    let base = folder(name);
+    make_store_in(&folder(name), uid)
+}
+
+/// As [`make_store`], in the folder `base` (made if missing).
+pub(crate) fn make_store_in(base: &Path, uid: u32) -> Env {
+    let base = base.to_path_buf();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .expect("base");
     let root = base.join("store");
     let run = base.join("run");
     for dir in [&root, &run] {

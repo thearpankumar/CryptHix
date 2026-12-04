@@ -101,9 +101,12 @@ fn a_user_without_a_vault_folder_is_refused_at_accept() {
     let mut client = connect(&daemon);
     // The refusal is sent at accept, before any request.
     let result = client.call(&Request::Status, &[]);
-    if let Ok(answer) = result {
-        panic!("served a user with no folder: {answer:?}");
-    }
+    // The refusal sent at accept reaches the caller as the answer to its first request.
+    let answer = result.expect("the refusal");
+    assert!(
+        !answer.ok && answer.code == "refused",
+        "served a user with no folder: {answer:?}"
+    );
     let raw = std::os::unix::net::UnixStream::connect(&daemon.socket).expect("connects");
     raw.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");

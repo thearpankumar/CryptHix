@@ -46,7 +46,7 @@ fn shard_count(vault: &Path) -> usize {
 }
 
 #[test]
-#[ignore = "slow: a measurement, run on its own with --release"]
+#[ignore = "slow: run at phase end"]
 fn the_daemon_answers_within_300_ms_of_its_start() {
     let mut best = Duration::MAX;
     let mut all = Vec::new();
@@ -69,7 +69,7 @@ fn the_daemon_answers_within_300_ms_of_its_start() {
 }
 
 #[test]
-#[ignore = "slow: a measurement, run on its own with --release"]
+#[ignore = "slow: run at phase end"]
 fn a_status_round_trip_is_fast() {
     let env = make_store("status-rt", me());
     let daemon = common::spawn(&env);
@@ -93,7 +93,7 @@ fn a_status_round_trip_is_fast() {
 }
 
 #[test]
-#[ignore = "slow: a measurement, run on its own with --release"]
+#[ignore = "slow: run at phase end"]
 fn a_hundred_puts_in_one_window_write_a_tenth_of_the_packs_of_separate_commits() {
     let work_of = |name: &str| {
         let env = make_store(name, me());
@@ -169,7 +169,7 @@ fn a_hundred_puts_in_one_window_write_a_tenth_of_the_packs_of_separate_commits()
 }
 
 #[test]
-#[ignore = "slow: a measurement, run on its own with --release"]
+#[ignore = "slow: run at phase end"]
 fn a_thousand_malformed_messages_neither_stop_nor_grow_the_daemon() {
     use std::os::unix::net::UnixStream;
     let env = make_store("malformed", me());
@@ -235,7 +235,7 @@ fn a_thousand_malformed_messages_neither_stop_nor_grow_the_daemon() {
 }
 
 #[test]
-#[ignore = "slow: builds a vault of 100,000 files through the daemon (minutes)"]
+#[ignore = "slow: run at phase end"]
 fn the_daemon_idles_small_with_a_vault_of_100000_files_open_and_does_not_grow() {
     const FILES: usize = 100_000;
     let env = make_store("big", me());
@@ -243,37 +243,59 @@ fn the_daemon_idles_small_with_a_vault_of_100000_files_open_and_does_not_grow() 
     fs::create_dir_all(&work).expect("work");
     let source = work.join("source");
     fs::write(&source, b"x").expect("source");
+    // The vault is built straight through the engine, by the same held vault the daemon's key
+    // holder uses (the opening order, the checked epoch and the commit order of
+    // `crypthix-vault`), in a few large commits; only the daemon's own idle state is measured.
     {
-        let daemon = common::spawn(&env);
-        let mut client = connect(&daemon);
-        assert!(unlock(&mut client, PASSPHRASE).ok);
+        use crypthix_core::blob::ObjectClass;
+        use crypthix_core::index::IndexPath;
+        use crypthix_keys::Credential;
+        use crypthix_vault::held::{HeldVault, PutJob};
+        // 5,000 sources are open at once in one commit.
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let wanted = 20_000.min(limit.maximum.unwrap_or(20_000));
+        rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(wanted),
+                maximum: limit.maximum,
+            },
+        )
+        .expect("raises the descriptor limit");
+        let id_text = env
+            .vault
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("name");
+        let id = crypthix_types::id::VaultId::try_from_bytes(
+            crypthix_vault::session::parse_hex16(id_text).expect("hex"),
+        )
+        .expect("id");
+        let passphrase = crypthix_crypto::key::Passphrase::new_normalized(PASSPHRASE.to_owned())
+            .expect("passphrase");
+        let mut vault = HeldVault::open(
+            &env.vault,
+            &id,
+            &Credential::Passphrase(&passphrase),
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let started = Instant::now();
-        let threads = 64;
-        std::thread::scope(|scope| {
-            for t in 0..threads {
-                let socket = daemon.socket.clone();
-                let source = &source;
-                scope.spawn(move || {
-                    let mut c = crypthix_api::client::Client::connect(&socket).expect("connects");
-                    for n in (t..FILES).step_by(threads) {
-                        let file = fs::File::open(source).expect("open");
-                        let answer = c
-                            .call(
-                                &Request::Put {
-                                    path: format!("d{}/f{n}", n / 1000),
-                                    secret: false,
-                                },
-                                &[std::os::fd::AsFd::as_fd(&file)],
-                            )
-                            .expect("answers");
-                        assert!(answer.ok, "{}", answer.message);
-                    }
-                });
-            }
-        });
+        for first in (0..FILES).step_by(5_000) {
+            let jobs: Vec<PutJob> = (first..first + 5_000)
+                .map(|n| PutJob {
+                    path: IndexPath::try_new(format!("d{}/f{n}", n / 1000).as_bytes())
+                        .expect("path"),
+                    class: ObjectClass::Ordinary,
+                    source: fs::File::open(&source).expect("open"),
+                })
+                .collect();
+            vault
+                .commit_group(jobs, 1_700_000_100)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
         println!("built {FILES} files in {:?}", started.elapsed());
-        let status = client.call(&Request::Status, &[]).expect("answers");
-        println!("entries: {:?}", status.fields.get("entries"));
+        println!("entries: {}", vault.summary().entries);
     }
     // A fresh daemon on the finished vault, unlocked, idle.
     let daemon = common::spawn(&env);

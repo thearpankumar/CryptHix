@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| Status | Format 0, draft v0.44 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, the storage tables, references and their trees of section 10.5 in `crypthix-core`, and generated vectors for TV-10, TV-11, TV-12 (k = 1), TV-13 and TV-21 (the path rules, the leaf entries, the index nodes and trees and the entry against its manifest), with the path index tree, its entries, lookups, listings and walks in `crypthix-core`, and the signed vault root (verified, opened and written in the order of FS-79) in `crypthix-core` with its fuzz target, and the whole write and read path over a backend with the read-after-write check of FS-88 and the writer's rules of FS-96, and the keyed split rule of FS-95 that keeps a change local, with the nodes of a commit sharing packs (the short located ref of FS-58). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
+| Status | Format 0, draft v0.45 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, the storage tables, references and their trees of section 10.5 in `crypthix-core`, and generated vectors for TV-10, TV-11, TV-12 (k = 1), TV-13 and TV-21 (the path rules, the leaf entries, the index nodes and trees and the entry against its manifest), with the path index tree, its entries, lookups, listings and walks in `crypthix-core`, and the signed vault root (verified, opened and written in the order of FS-79) in `crypthix-core` with its fuzz target, and the whole write and read path over a backend with the read-after-write check of FS-88 and the writer's rules of FS-96, and the keyed split rule of FS-95 that keeps a change local, with the nodes of a commit sharing packs (the short located ref of FS-58). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
 | Owner | Arpan ([@thearpankumar](https://github.com/thearpankumar)) |
 | Date | 2026-10-29 |
 | Format / suite | Format version `0x0000`, suite `0x0001` |
@@ -1298,35 +1298,36 @@ Further rules:
 
 ```text
 /var/lib/crypthix/                         crypthix:crypthix 0700
-  <vault-id hex>/
-    store/                                 everything a backend stores
-      configs/<config_seq>.chx
-      roots/<root_seq, 20 digits>.chx
-      keys/
-        slot-<slot_id hex>.chx
-        keyring-<gen>.chx
-        epoch-<epoch>.chx
-        vault-sign.chx
-        log-key.chx                        (P3)
-      devices/
-        <device_id hex>.chx
-        set-<device_set_seq>.chx
-      shards/<2 hex>/<64 hex>.chx
-      log/                                 (P3)
-      snapshots/                           (P3)
-    device/                                never uploaded
-      tmp/                                 temporary files of a put, on the same file system as store/ (v0.35)
-      state.chx
-      device-key.chx
-      lock
-      queue/<sender_id hex>-<seq>.chx    queued; .taken handed out, .done the newest acknowledged of a sender (its replay mark), .tmp being written (FS-86); the queue's lock is an flock on this folder
-      cache/                               plaintext-free caches only
-    config/
-      policy.toml  guard.toml  backends.toml
-/run/crypthix/                             API socket (P2)
+  <uid>/                                   crypthix:crypthix 0700, one for each human (the user ID in decimal)
+    <vault-id hex>/
+      store/                                 everything a backend stores
+        configs/<config_seq>.chx
+        roots/<root_seq, 20 digits>.chx
+        keys/
+          slot-<slot_id hex>.chx
+          keyring-<gen>.chx
+          epoch-<epoch>.chx
+          vault-sign.chx
+          log-key.chx                        (P3)
+        devices/
+          <device_id hex>.chx
+          set-<device_set_seq>.chx
+        shards/<2 hex>/<64 hex>.chx
+        log/                                 (P3)
+        snapshots/                           (P3)
+      device/                                never uploaded
+        tmp/                                 temporary files of a put, on the same file system as store/ (v0.35)
+        state.chx
+        device-key.chx
+        lock
+        queue/<sender_id hex>-<seq>.chx    queued; .taken handed out, .done the newest acknowledged of a sender (its replay mark), .tmp being written (FS-86); the queue's lock is an flock on this folder
+        cache/                               plaintext-free caches only
+      config/
+        policy.toml  guard.toml  backends.toml
+/run/crypthix/                             API socket, api.sock (P2)
 ```
 
-Whether there is one daemon user per human or one shared user is OQ-7; the answer may add a per-user level above `<vault-id hex>`.
+**One shared user and a folder for each human (v0.45, OQ-7, decided 2026-12-04).** One system user, `crypthix`, owns everything below `/var/lib/crypthix/`, and each human's vaults live in `<uid>/<vault-id hex>/`, where `<uid>` is the human's numeric user ID in decimal without leading zeros. The daemon serves a caller only from the folder named for the caller's own user ID, which the kernel reports (`SO_PEERCRED`) and a pidfd of the caller confirms, so one human's vault is never opened for another. A folder is used only if it is a real directory (not a link) owned by the daemon's user with mode exactly `0700`, at the store root, the `<uid>` level and the vault level; anything else is refused with its reason (`crypthixd` of the daemon item: `layout`). The vault folder and everything in it are as above. The command line's direct mode names one such `<uid>` folder (or any folder of the user's own) as its `--store`.
 
 ---
 
@@ -1688,6 +1689,7 @@ All three are tracked in [threat-model section 14](threat-model.md#14-open-quest
 
 | Version | Date | Change |
 | --- | --- | --- |
+| v0.45 | 2026-12-04 | From the daemon item: **no byte of any structure changed and no vector changed** (normative text added to FS-92). One shared system user and a folder named for each human's user ID above the vault folder (OQ-7, decided 2026-12-04): `/var/lib/crypthix/<uid>/<vault-id hex>/`, every level owned by the daemon's user with mode exactly `0700`, links and other owners and modes refused; a caller is served only from the folder of its own user ID. FS-87 and FS-88 are unchanged and apply to a commit of several files at once (the daemon's group commit, FS-59): the files share the commit's packs, the commit is read back and checked whole, and a crash at any step leaves a root that names only whole shards. |
 | v0.44 | 2026-12-03 | From the second Phase 1 findings pass: **no byte of any structure changed and no vector changed** (normative text added and changed; the format is as before). FS-87: what a reader holds of the pack table is stated again. A table that was read keeps an index of 24 bytes a pack and a bounded cache of records, not the records, and reads a record it does not hold from the table's tree through the reader that asks, with every check of FS-58 and FS-62 to FS-64 (the limits on records, bytes and inline bytes and every cross-check are applied as the table is read, as before; the inline records are kept as digests); a rotation (FS-90) rewraps each record as it reads it and writes the new table as it goes, so no copy of the table is held, and finds a pack-key wrap that does not open when it writes the table, after the other trees' shards are stored and unreferenced, as every failure of the final check is (the keys of the epochs the wraps name are checked before anything is stored). FS-88 is unchanged: the final check's readers still start with caches that are empty, and a scrub (`verify_trees`) empties the cache of records first. The bound at 2^20 records is 128 MiB for a reader beside its cache of packs and for a rotation (measured 103.6 and 105.0 MiB at 1,000,112 records). |
 | v0.43 | 2026-12-03 | From the Phase 1 findings pass: **no byte of any structure changed and no existing vector changed** (TV-20 gains the group `VaultFile`, one case, last in the file, so no earlier case changes its number; written by the generator from the spec: a vault of one file `a.txt` of two chunks of 1,000 and 400 bytes with a data pack, a meta pack holding the manifest and the index, key-table and location nodes, and the pack of the pack table's node, read end to end through the local backend, with a changed byte in any file stopping the read). Normative text: a node that finds the reader's share of locked memory full is kept at its second miss only (FS-58 says a reader MAY keep a verified node; it never said when), and a read of a file may look up all the chunks of the file in key order before it opens any (a lookup only says which pack to read; the checks and their order per chunk are those of FS-56 and FS-93). |
 | v0.42 | 2026-12-03 | From the Phase 1 findings pass: **no byte of any structure changed** (normative text added to FS-88: the final check reads the new files in groups, looks up in key order and opens in pack order; no vector changed). Also no format rule changed in a reader that reads a file with several threads: the checks and their order per chunk are those of FS-56 and FS-93. |

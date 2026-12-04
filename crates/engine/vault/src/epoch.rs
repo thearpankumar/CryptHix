@@ -7,7 +7,7 @@
 use crypthix_core::root::ActiveEpoch;
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::key::KdfKey;
-use crypthix_keys::Unlocked;
+use crypthix_keys::{NewEpoch, Unlocked};
 use crypthix_types::id::Epoch;
 
 use crate::error::VaultError;
@@ -42,13 +42,14 @@ impl CheckedEpoch {
         })
     }
 
-    /// An epoch just made by `crypthix_keys::new_epoch`, whose file was sealed there.
+    /// An epoch just made by `crypthix_keys::new_epoch`, whose key file was sealed there: the
+    /// parts come from that one result and from nowhere else.
     #[must_use]
-    pub const fn from_new(epoch: Epoch, file_hash: Hash32, kek: KdfKey) -> Self {
+    pub fn from_new(made: NewEpoch) -> Self {
         Self {
-            epoch,
-            file_hash,
-            kek,
+            epoch: made.epoch,
+            file_hash: made.file_hash,
+            kek: made.kek,
         }
     }
 
