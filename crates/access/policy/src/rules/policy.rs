@@ -53,6 +53,7 @@ pub struct Policy {
     pub(super) builtin_class_index: PatternIndex,
     pub(super) steering: Vec<Pattern>,
     pub(super) steering_index: PatternIndex,
+    pub(super) steering_exceptions: Vec<Pattern>,
 }
 
 /// The `policy.toml` text before it is checked.
@@ -162,6 +163,10 @@ impl Policy {
             .filter_map(|text| Pattern::parse(text).ok())
             .collect();
         let steering_index = PatternIndex::new(&steering);
+        let steering_exceptions = defaults::STEERING_EXCEPTIONS
+            .iter()
+            .filter_map(|text| Pattern::parse(text).ok())
+            .collect();
         Self {
             rules,
             rule_index,
@@ -169,6 +174,7 @@ impl Policy {
             builtin_class_index,
             steering,
             steering_index,
+            steering_exceptions,
         }
     }
 

@@ -44,9 +44,10 @@ pub enum Verdict {
     Ask,
 }
 
-/// Why, as a fixed code that carries no path.
+/// Why, as a fixed code that carries no path. The order is only a fixed tie-break between
+/// rules of one rank and one verdict.
 #[non_exhaustive]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Reason {
     /// A rule names the program and allows it.
     RuleAllow,

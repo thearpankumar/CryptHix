@@ -9,8 +9,9 @@ use crate::rules::{
 
 impl Policy {
     /// The class of `path`: the greater of the built-in class and the class of the most
-    /// specific rule of the policy that has one. A rule can raise a path (`secret` for
-    /// `private/**`) and cannot lower what a built-in pattern says.
+    /// specific rule of the policy that has one, the greater class among rules of one rank. A
+    /// rule can raise a path (`secret` for `private/**`) and cannot lower what a built-in
+    /// pattern says.
     #[must_use]
     pub fn class_of(&self, path: &NormalPath) -> PathClass {
         let mut builtin = PathClass::Ordinary;
@@ -28,7 +29,7 @@ impl Policy {
                 return;
             };
             let Some(class) = rule.class else { return };
-            if best.is_none_or(|(rank, _)| rule.rank > rank) && rule.pattern.matches(path) {
+            if best.is_none_or(|held| (rule.rank, class) > held) && rule.pattern.matches(path) {
                 best = Some((rule.rank, class));
             }
         });
@@ -45,7 +46,27 @@ impl Policy {
                 .get(number as usize)
                 .is_some_and(|pattern| pattern.matches(path));
         });
-        found
+        found && !self.is_steering_exception(path)
+    }
+
+    /// Whether a write to `path` can put a steering file in place: `path` is one, or a rename
+    /// to it or a new folder there can bring what it holds under a steering pattern that did
+    /// not match where it was written (`.git`, `.vscode`, `.config/git`). Every pattern is
+    /// tried, since the index files them by components `path` need not have.
+    #[must_use]
+    pub fn steers_on_write(&self, path: &NormalPath) -> bool {
+        self.is_steering(path)
+            || (!self.is_steering_exception(path)
+                && self
+                    .steering
+                    .iter()
+                    .any(|pattern| pattern.matches_below(path)))
+    }
+
+    fn is_steering_exception(&self, path: &NormalPath) -> bool {
+        self.steering_exceptions
+            .iter()
+            .any(|pattern| pattern.matches(path))
     }
 
     /// Decides whether `caller` may do `operation` on `path`.
@@ -71,7 +92,7 @@ impl Policy {
         };
         let trusted = caller.placement == Placement::Host && !launch_is_untrusted(caller);
 
-        if operation == Operation::Write && self.is_steering(path) {
+        if operation == Operation::Write && self.steers_on_write(path) {
             let mut approved = false;
             self.rule_index.candidates(path, |number| {
                 let Some(rule) = self.rules.get(number as usize) else {
@@ -92,9 +113,15 @@ impl Policy {
         }
 
         // The best rule so far: its rank, then how strict its verdict is (a deny 2, an ask 1, an
-        // allow 0), so equal ranks resolve the same way in any order.
-        let mut best: Option<(u64, u8, Verdict, Reason)> = None;
-        let mut withdrawn: Option<Reason> = None;
+        // allow 0), then its reason, so equal ranks resolve the same way in any order. A grant
+        // that does not hold is the default verdict at its rule's rank, so no less specific
+        // rule overrides it.
+        let withheld = if class == PathClass::Secret {
+            (2, Verdict::Deny)
+        } else {
+            (1, Verdict::Ask)
+        };
+        let mut best: Option<(u64, u8, Reason, Verdict)> = None;
         self.rule_index.candidates(path, |number| {
             let Some(rule) = self.rules.get(number as usize) else {
                 return;
@@ -115,10 +142,7 @@ impl Policy {
             {
                 match Self::grant_applies(rule, grant, caller, path, class) {
                     Ok(()) => Some((0, Verdict::Allow, Reason::RuleAllow)),
-                    Err(reason) => {
-                        withdrawn.get_or_insert(reason);
-                        None
-                    }
+                    Err(reason) => Some((withheld.0, withheld.1, reason)),
                 }
             } else if trusted
                 && rule
@@ -131,32 +155,25 @@ impl Policy {
                 None
             };
             if let Some((strictness, verdict, reason)) = outcome {
-                let better =
-                    best.is_none_or(|(rank, held, ..)| (rule.rank, strictness) > (rank, held));
-                if better {
-                    best = Some((rule.rank, strictness, verdict, reason));
+                let candidate = (rule.rank, strictness, reason, verdict);
+                if best.is_none_or(|held| {
+                    (candidate.0, candidate.1, candidate.2) > (held.0, held.1, held.2)
+                }) {
+                    best = Some(candidate);
                 }
             }
         });
-        if let Some((_, _, verdict, reason)) = best {
+        if let Some((_, _, reason, verdict)) = best {
             return decision(verdict, reason);
         }
-        let reason = withdrawn.unwrap_or(if caller.placement == Placement::Foreign {
+        let reason = if caller.placement == Placement::Foreign {
             Reason::ForeignNamespace
+        } else if class == PathClass::Secret {
+            Reason::DefaultSecret
         } else {
             Reason::UnknownProgram
-        });
-        match class {
-            PathClass::Secret => decision(
-                Verdict::Deny,
-                if reason == Reason::UnknownProgram {
-                    Reason::DefaultSecret
-                } else {
-                    reason
-                },
-            ),
-            _ => decision(Verdict::Ask, reason),
-        }
+        };
+        decision(withheld.1, reason)
     }
 
     /// Whether an allow of `grant` in `rule` holds for this caller and path: a caller that is
@@ -219,6 +236,8 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use std::fmt::Write;
+
+    use proptest::prelude::*;
 
     use super::*;
     use crate::identity::{LaunchFlag, LaunchFlags, Placement};
@@ -840,6 +859,169 @@ mod tests {
             PathClass::Uncompressed
         );
         assert_eq!(raised.class_of(&path("src/a.rs")), PathClass::Ordinary);
+    }
+
+    #[test]
+    fn a_folder_that_would_bring_steering_files_into_place_is_steering() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/python3\", \"/usr/bin/git\"]\n\
+             [[rule]]\npath = \"**/.git/**\"\nsteering_write = [\"/usr/bin/git\"]\n",
+        );
+        let (python, git) = (identity("/usr/bin/python3", 1), identity("/usr/bin/git", 2));
+        // A rename or a new folder at one of these names puts what it holds under a steering
+        // pattern that did not match where it was written.
+        for folder in [
+            ".git",
+            "p/.git",
+            "p/.git/hooks",
+            "p/.git/modules",
+            ".vscode",
+            ".claude",
+            "x/.cursor",
+            ".cargo",
+            ".devcontainer",
+            ".config",
+            ".config/git",
+            ".config/fish",
+            ".ssh",
+            "p/.husky",
+        ] {
+            assert_eq!(
+                decide(&policy, &python, folder, Operation::Write),
+                (Verdict::Deny, Reason::SteeringFile),
+                "{folder}"
+            );
+        }
+        assert_eq!(
+            decide(&policy, &git, "p/.git", Operation::Write),
+            (Verdict::Allow, Reason::SteeringApproved)
+        );
+        for plain in ["src", "p/docs", "p/hooks", "git", "p/.github"] {
+            assert_eq!(
+                decide(&policy, &python, plain, Operation::Write),
+                (Verdict::Allow, Reason::RuleAllow),
+                "a folder whose name no steering pattern needs: {plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_grant_is_not_overridden_by_a_less_specific_allow() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/code\"]\neditor_secrets = true\n\
+             [[rule]]\npath = \"keys/**\"\nallow = [\"/usr/bin/code\"]\nclass = \"secret\"\n\
+             [[rule]]\npath = \"notes/**\"\nallow = [\"/usr/bin/runner\"]\n\
+             [[rule]]\npath = \"notes/private/**\"\nallow = [\"/usr/bin/runner\"]\n",
+        );
+        assert_eq!(
+            read(&policy, &identity("/usr/bin/code", 1), "keys/a"),
+            (Verdict::Deny, Reason::EditorSecret)
+        );
+        let mut replaceable = identity("/usr/bin/runner", 2);
+        replaceable.exe_protected = false;
+        assert_eq!(
+            read(&policy, &replaceable, "notes/private/a"),
+            (Verdict::Ask, Reason::UnprotectedProgram)
+        );
+    }
+
+    #[test]
+    fn rules_of_one_rank_give_the_stricter_class_in_any_order() {
+        for classes in [["ordinary", "secret"], ["secret", "ordinary"]] {
+            let text = format!(
+                "version = 1\n[[rule]]\npath = \"notes/**\"\nclass = \"{}\"\n[[rule]]\npath = \"notes/**\"\nclass = \"{}\"\n",
+                classes[0], classes[1]
+            );
+            assert_eq!(
+                policy(&text).class_of(&path("notes/a")),
+                PathClass::Secret,
+                "{text}"
+            );
+        }
+    }
+
+    const ORDER_PATTERNS: [&str; 8] = [
+        "**", "a/**", "a/*", "**/b", "a/b", "**/.env*", "a/**/b", ".git/**",
+    ];
+    const ORDER_PROGRAMS: [&str; 3] = ["/usr/bin/python3", "/usr/bin/code", "/usr/bin/git"];
+    const ORDER_PATHS: [&str; 8] = [
+        "a",
+        "a/b",
+        "a/c",
+        "a/x/b",
+        ".env",
+        "a/.env",
+        ".git/config",
+        "b",
+    ];
+
+    fn order_rule(pattern: usize, list: usize, program: usize, extra: usize) -> String {
+        let list = ["allow", "deny", "ask", "steering_write"][list];
+        let extra = [
+            "",
+            "class = \"secret\"\n",
+            "class = \"uncompressed\"\n",
+            "class = \"ordinary\"\n",
+            "editor_secrets = true\n",
+            "project = \"a\"\n",
+        ][extra];
+        format!(
+            "[[rule]]\npath = \"{}\"\n{list} = [\"{}\"]\n{extra}",
+            ORDER_PATTERNS[pattern], ORDER_PROGRAMS[program]
+        )
+    }
+
+    fn order_callers() -> Vec<ProcessIdentity> {
+        let mut callers: Vec<ProcessIdentity> = ORDER_PROGRAMS
+            .iter()
+            .zip(1u8..)
+            .map(|(program, hash)| identity(program, hash))
+            .collect();
+        let mut replaceable = identity(ORDER_PROGRAMS[0], 1);
+        replaceable.exe_protected = false;
+        callers.push(replaceable);
+        callers.push(flagged(
+            identity(ORDER_PROGRAMS[2], 3),
+            LaunchFlag::ToolOverride,
+        ));
+        let mut foreign = identity(ORDER_PROGRAMS[1], 2);
+        foreign.placement = Placement::Foreign;
+        callers.push(foreign);
+        let mut no_tty = identity(ORDER_PROGRAMS[0], 1);
+        no_tty.has_tty = false;
+        callers.push(no_tty);
+        callers
+    }
+
+    proptest! {
+        #[test]
+        fn the_order_of_the_rules_never_changes_a_decision(
+            rules in proptest::collection::vec((0..ORDER_PATTERNS.len(), 0..4usize, 0..ORDER_PROGRAMS.len(), 0..6usize), 1..10)
+                .prop_flat_map(|rules| (Just(rules.clone()), Just(rules).prop_shuffle())),
+        ) {
+            let text = |list: &[(usize, usize, usize, usize)]| {
+                let mut text = String::from("version = 1\n");
+                for &(pattern, kind, program, extra) in list {
+                    text.push_str(&order_rule(pattern, kind, program, extra));
+                }
+                text
+            };
+            let (first, second) = (text(&rules.0), text(&rules.1));
+            let (one, two) = (policy(&first), policy(&second));
+            for caller in order_callers() {
+                for path_text in ORDER_PATHS {
+                    let path = path(path_text);
+                    prop_assert_eq!(one.class_of(&path), two.class_of(&path), "{} {}", first, second);
+                    for op in [Operation::Read, Operation::Write, Operation::Lookup] {
+                        prop_assert_eq!(
+                            one.decide(&caller, &path, op),
+                            two.decide(&caller, &path, op),
+                            "{} {:?}\n{}\n{}", path_text, op, first, second
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

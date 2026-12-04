@@ -129,6 +129,59 @@ impl Pattern {
             .is_some_and(|rest| rest.iter().all(|s| *s == Segment::AnyDepth))
     }
 
+    /// Whether a path at or below `path` can match in a way that depends on the names of
+    /// `path`: what a rename to `path`, or a new folder there, could bring under the pattern.
+    /// A match in which leading `**` components take all of `path` does not count, since it
+    /// holds as well wherever the folder was before (`**/package.json` makes no folder
+    /// special, `**/.git/hooks/**` makes `.git` special).
+    #[must_use]
+    pub fn matches_below(&self, path: &NormalPath) -> bool {
+        let lead = self
+            .segments
+            .iter()
+            .take_while(|segment| **segment == Segment::AnyDepth)
+            .count();
+        let rest = self.segments.get(lead..).unwrap_or_default();
+        // The places in `rest` reached after the components so far, as bits: at most
+        // MAX_PATTERN_SEGMENTS + 1 of them.
+        let mut states = 0u64;
+        for at in 0..path.segment_count() {
+            if at == 0 || lead > 0 {
+                states |= 1;
+            }
+            states = Self::step(rest, Self::close(rest, states), path.segment(at));
+        }
+        states != 0
+    }
+
+    /// `states` with every place that a `**` can be skipped from.
+    fn close(rest: &[Segment], mut states: u64) -> u64 {
+        for (place, segment) in rest.iter().enumerate() {
+            if *segment == Segment::AnyDepth && states & (1 << place) != 0 {
+                states |= 1 << (place + 1);
+            }
+        }
+        states
+    }
+
+    /// The places reached from `states` by one component.
+    fn step(rest: &[Segment], states: u64, component: &[u8]) -> u64 {
+        let mut next = 0u64;
+        for (place, segment) in rest.iter().enumerate() {
+            if states & (1 << place) == 0 {
+                continue;
+            }
+            match segment {
+                Segment::AnyDepth => next |= 1 << place,
+                Segment::Text(text) if component_matches(text, component) => {
+                    next |= 1 << (place + 1);
+                }
+                Segment::Text(_) => {}
+            }
+        }
+        next
+    }
+
     /// How many bytes of the pattern are not wildcards: more of them is more specific.
     #[must_use]
     pub const fn literal_bytes(&self) -> usize {
@@ -369,7 +422,49 @@ mod tests {
         }
     }
 
+    /// The slow reference for `matches_below`: a prefix of the pattern, after any leading
+    /// `**` has taken some components but not all, matches the rest of the path.
+    fn reference_below(pattern: &[&str], path: &[&str]) -> bool {
+        let lead = pattern
+            .iter()
+            .take_while(|segment| **segment == "**")
+            .count();
+        let rest = &pattern[lead..];
+        let starts = if lead > 0 { path.len() } else { 1 };
+        (0..starts).any(|skip| (0..=rest.len()).any(|end| reference(&rest[..end], &path[skip..])))
+    }
+
+    #[test]
+    fn a_folder_is_below_a_pattern_when_the_match_needs_its_name() {
+        let below = |pattern: &str, path: &str| {
+            Pattern::parse(pattern)
+                .expect("valid")
+                .matches_below(&NormalPath::parse(path.as_bytes()).expect("valid"))
+        };
+        assert!(below("**/.git/hooks/**", "p/.git"));
+        assert!(below("**/.git/hooks/**", ".git/hooks"));
+        assert!(below("**/.vscode/tasks.json", ".vscode"));
+        assert!(below("**/.config/git/**", "home/.config"));
+        assert!(below("a/**/b", "a/x"), "a/x/b");
+        assert!(!below("**/package.json", "src"), "true wherever src was");
+        assert!(!below("**/.git/hooks/**", "p/hooks"));
+        assert!(!below("**", "a/b"));
+        assert!(!below("a/b", "c"));
+    }
+
     proptest! {
+        #[test]
+        fn below_agrees_with_the_slow_reference(
+            pattern in proptest::collection::vec(proptest::sample::select(vec!["a", "b", "*", "?", "**", "a*", ".e*"]), 1..6),
+            path in proptest::collection::vec(proptest::sample::select(vec!["a", "b", "ab", ".env", "A"]), 1..5),
+        ) {
+            let compiled = Pattern::parse(&pattern.join("/")).expect("valid");
+            let normal = NormalPath::parse(path.join("/").as_bytes()).expect("valid");
+            let folded: Vec<String> = path.iter().map(|part| part.to_ascii_lowercase()).collect();
+            let folded: Vec<&str> = folded.iter().map(String::as_str).collect();
+            prop_assert_eq!(compiled.matches_below(&normal), reference_below(&pattern, &folded), "{} vs {}", pattern.join("/"), path.join("/"));
+        }
+
         #[test]
         fn it_agrees_with_the_slow_reference(
             pattern in proptest::collection::vec(proptest::sample::select(vec!["a", "b", "A", "*", "?", "**", "a*", "*b", "?a", ".e*"]), 1..6),

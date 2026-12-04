@@ -71,10 +71,11 @@ pub(super) const MIXED_TRUST_PATTERNS: [&str; 24] = [
 ];
 
 /// Files that steer allowed programs and agents (A-9, M-6): what they hold is run later by a
-/// program with access, so a write to one is a way to borrow that access.
-pub(super) const STEERING_PATTERNS: [&str; 47] = [
-    "**/.git/config",
-    "**/.git/hooks/**",
+/// program with access, so a write to one is a way to borrow that access. A git folder is
+/// steering as a whole (config, hooks, refs, `modules`, `worktrees`) but for the object store,
+/// which [`STEERING_EXCEPTIONS`] takes out.
+pub(super) const STEERING_PATTERNS: [&str; 59] = [
+    "**/.git/**",
     "**/.gitmodules",
     "**/.ssh/config",
     "**/package.json",
@@ -105,14 +106,27 @@ pub(super) const STEERING_PATTERNS: [&str; 47] = [
     "**/.zshrc",
     "**/.zshenv",
     "**/.zprofile",
-    "**/.config/fish/config.fish",
+    "**/.config/fish/**",
     "**/.bash_logout",
     "**/.zlogin",
     "**/.zlogout",
     "**/.ssh/rc",
+    "**/.ssh/authorized_keys*",
+    "**/.ssh/environment",
     "**/.gitconfig",
-    "**/.config/git/config",
-    "**/.git",
+    "**/.gitattributes",
+    "**/.config/git/**",
+    "**/.pam_environment",
+    "**/.xprofile",
+    "**/.xinitrc",
+    "**/.xsession",
+    "**/.xsessionrc",
+    "**/.config/autostart/**",
+    "**/.config/environment.d/**",
+    "**/.config/systemd/user/**",
+    "**/.vimrc",
+    "**/.config/nvim/init.lua",
+    "**/.config/nvim/init.vim",
     "**/.husky/**",
     "**/.yarnrc*",
     "**/.pnpmfile.cjs",
@@ -121,6 +135,11 @@ pub(super) const STEERING_PATTERNS: [&str; 47] = [
     "**/setup.py",
     "**/pyproject.toml",
 ];
+
+/// Folders under a steering pattern that are not steering: git's object store, whose files are
+/// content addressed and run nothing. Each ends in `/**`, so a path an exception matches has
+/// nothing below it that is steering.
+pub(super) const STEERING_EXCEPTIONS: [&str; 1] = ["**/.git/objects/**"];
 
 /// The built-in class patterns with their classes.
 pub(super) fn class_patterns() -> impl Iterator<Item = (&'static str, PathClass)> {
@@ -178,5 +197,45 @@ mod tests {
         }
         let plain = NormalPath::parse(b"p/src/main.rs").expect("path");
         assert!(!policy.is_steering(&plain));
+    }
+
+    #[test]
+    fn all_of_a_git_folder_but_its_objects_and_the_user_level_configs_are_steering() {
+        let policy = Policy::default();
+        let steering =
+            |text: &str| policy.is_steering(&NormalPath::parse(text.as_bytes()).expect("path"));
+        for path in [
+            "p/.git/HEAD",
+            "p/.git/index",
+            "p/.git/info/attributes",
+            "p/.git/refs/heads/main",
+            "p/.git/modules/sub/config",
+            "p/.git/modules/sub/hooks/post-checkout",
+            "p/.git/modules/objects/config",
+            "p/.git/worktrees/w/config.worktree",
+            "home/.config/git/attributes",
+            "home/.config/git/ignore",
+            "home/.config/fish/conf.d/a.fish",
+            "home/.ssh/authorized_keys",
+            "home/.ssh/authorized_keys2",
+            "home/.ssh/environment",
+            "home/.gitattributes",
+            "p/.gitattributes",
+        ] {
+            assert!(steering(path), "{path}");
+        }
+        for path in [
+            "p/.git/objects/ab/cdef",
+            "p/.git/objects/pack/pack-1.pack",
+            "p/.git/objects",
+        ] {
+            assert!(!steering(path), "object storage: {path}");
+        }
+        for exception in STEERING_EXCEPTIONS {
+            assert!(
+                exception.ends_with("/**"),
+                "{exception} covers a whole folder"
+            );
+        }
     }
 }
