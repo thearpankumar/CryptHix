@@ -23,5 +23,21 @@ crypthix-keys.workspace = true
 crypthix-store.workspace = true
 crypthix-types.workspace = true
 
+[[bench]]
+name = "getattr"
+harness = false
+
+[[bench]]
+name = "listing"
+harness = false
+
+[[bench]]
+name = "idle_memory"
+harness = false
+
+[[bench]]
+name = "mount_io"
+harness = false
+
 [lints]
 workspace = true

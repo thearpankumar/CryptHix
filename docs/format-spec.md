@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| Status | Format 0, draft v0.47 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, the storage tables, references and their trees of section 10.5 in `crypthix-core`, and generated vectors for TV-10, TV-11, TV-12 (k = 1), TV-13 and TV-21 (the path rules, the leaf entries, the index nodes and trees and the entry against its manifest), with the path index tree, its entries, lookups, listings and walks in `crypthix-core`, and the signed vault root (verified, opened and written in the order of FS-79) in `crypthix-core` with its fuzz target, and the whole write and read path over a backend with the read-after-write check of FS-88 and the writer's rules of FS-96, and the keyed split rule of FS-95 that keeps a change local, with the nodes of a commit sharing packs (the short located ref of FS-58). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
+| Status | Format 0, draft v0.48 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, the storage tables, references and their trees of section 10.5 in `crypthix-core`, and generated vectors for TV-10, TV-11, TV-12 (k = 1), TV-13 and TV-21 (the path rules, the leaf entries, the index nodes and trees and the entry against its manifest), with the path index tree, its entries, lookups, listings and walks in `crypthix-core`, and the signed vault root (verified, opened and written in the order of FS-79) in `crypthix-core` with its fuzz target, and the whole write and read path over a backend with the read-after-write check of FS-88 and the writer's rules of FS-96, and the keyed split rule of FS-95 that keeps a change local, with the nodes of a commit sharing packs (the short located ref of FS-58). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
 | Owner | Arpan ([@thearpankumar](https://github.com/thearpankumar)) |
 | Date | 2026-10-29 |
 | Format / suite | Format version `0x0000`, suite `0x0001` |
@@ -955,7 +955,7 @@ aad = u8 len ‖ "crypthix/v0/aad/manifest" ‖ fmt ‖ suite ‖ vault_id ‖ o
 | -11 | `merkle_root` | bstr | 32 | P1 | Over the chunk list |
 | -12 | `author_device_id` | bstr | 16 | P1 | Equals the envelope signer's device |
 | -13 | `created_at` | uint | 8 | P1 | Unix seconds |
-| 1 | `fs_attrs` | map | var | *Reserved P2* | Mode, mtime in ns, xattrs |
+| 1 | `fs_attrs` | map | var | P2 | `{-1 mode, -2 mtime_ns}`: written by the mount (A1) with the file's mode and modification time, left out by the command line; extended attributes are not stored (OQ-14) |
 | 4096 | `merge_parents` | array | var | *Reserved P4* | Concurrent edits (OQ-11); dropped by writers that do not know it |
 
 ```cddl
@@ -973,8 +973,13 @@ manifest = {
   -11 => bstr .size 32,
   -12 => bstr .size 16,
   -13 => uint,
-  ? 1 => { * int => any },
+  ? 1 => fs-attrs,
   ? 4096 => [* bstr .size 32],
+  * uint => any,
+}
+fs-attrs = {
+  -1 => 0..4095,               ; mode: permission bits and the set-user-ID, set-group-ID and sticky bits
+  -2 => uint .size 8,          ; modification time, nanoseconds since the Unix epoch
   * uint => any,
 }
 chunk-ref = [
@@ -996,6 +1001,10 @@ A reader MUST also check the two lengths of every chunk-ref against the format's
 **FS-68.** For one `object_id`, `object_version` MUST increase by exactly 1 per version and `prev_manifest_hash` MUST be the previous manifest's `blob_hash`; a gap, repeat or broken chain is `Rollback`. Re-encryption under a new DEK (E8) writes a new version.
 
 **FS-69.** `plaintext_mac` is checked after every full read and is part of the read-after-write check ([FS-88](#17-commit-rotation-and-garbage-collection); M-45, T-91).
+
+**`fs_attrs` (v0.48).** The mount writes the file's mode and modification time as the map at key 1 of the manifest body, `{-1: mode, -2: mtime_ns}`, so a new version of a file made by a write, a truncation, a `chmod` or a `touch` carries them and they are signed with the rest of the manifest (FS-65). Both keys are required; a mode over `0o7777` or a value of another type is `Schema`, a key that is not in order or a number that is not in its shortest form is `NonCanonical`, an unknown critical (negative) key is `UnknownCritical` (the place where extended attributes would go: none are stored, threat model OQ-14), and an unknown non-critical key is ignored (FS-20). The mount writes the permission bits only (`0o777`): the set-user-ID, set-group-ID and sticky bits are not stored. A file the command line stored has no `fs_attrs`, and the mount shows it with mode `0o644` and the time of the vault's clock when it was looked up; directories and links have none, and the mount shows `0o755` and `0o777`. The same content with other attributes is a new version of the same object whose chunks the writer reuses (FS-55), so a `chmod` of a large file writes a manifest and the tree nodes and no data. A writer that rewrites a manifest it does not understand copies the keys of 0 to 4,095 it does not know (FS-20); the mount never rewrites a manifest, it writes the next version from the file's content, so keys of an earlier version's body that it does not know are not carried over.
+
+**Ranged reads (v0.48).** Format 0 has no ranged read of a file in the sense of a tree or an index over the plaintext, and v0.16 said none is provided. The mount reads by range anyway, from the chunk list: the chunks of a version are consecutive and the manifest gives each one's `plain_len`, so a read at an offset opens only the chunks it covers (`ObjectRead::chunk_at`), each through every check of FS-56 and at the place the signed chunk list gives it (FS-67). What a ranged read does not check is `plaintext_mac`, which is a MAC of the whole plaintext in order (FS-69): it is checked by every full read (`get`, `verify`, a retag's copy of the content), not by the chunks a mount serves one at a time. No chunk is released before its own checks pass; what the reader cannot detect by ranged reads alone is a whole-file property that the manifest's signature and Merkle root (FS-66) already bind chunk by chunk.
 
 ---
 
@@ -1488,7 +1497,7 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | TV-10 | Storage tables and references, the short located ref, the split rule of their trees, the GC-candidate entry and tree (v0.25), a tree after an edit | FS-58, FS-95 | P1 |
 | TV-11 | Packs and pack headers | FS-59, FS-60 | P1 |
 | TV-12 | Shards and Reed-Solomon | FS-61–FS-64 | P1 (k = 1), P4 |
-| TV-13 | Manifests and the Merkle tree | FS-65–FS-68 | P1 |
+| TV-13 | Manifests, the Merkle tree and `fs_attrs` (v0.48) | FS-65–FS-68 | P1 |
 | TV-14 | Signed envelopes, config, certificates, device set, Ed25519 strictness | FS-02, FS-13, FS-14, FS-74–FS-77 | P1 |
 | TV-15 | Root sequences: accept, rollback, fork, mix-and-match, state lost, old state restored, the caps of the sealed part | FS-78–FS-82, FS-90 | P1 |
 | TV-16 | Shares, recovery text and the vault ID text | FS-42–FS-45 | P1 (t = 1), P4 |
@@ -1587,6 +1596,7 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | Job replayed; expired; for another vault | TV-18 | `Replay`, `Expired`, `Audience` | FS-86, M-12, T-24 |
 | Log entry gap, broken chain, head behind | TV-19 | `Rollback` | FS-85 |
 | Wrong vault's recovery sheet | TV-16 | `Checksum` | FS-45 |
+| `fs_attrs`: a mode over `0o7777` or that does not fit 16 bits, a missing key, a value of another type, key 1 that is not a map, an unknown critical key inside, the two keys out of order, a mode not in its shortest form | TV-13 (`FsAttrs`) | `Schema`, `UnknownCritical`, `NonCanonical` | FS-65, FS-20, FS-09, T-83 |
 | Crash between every pair of commit steps | TV-20 | previous root valid (`Ok`) | FS-87, M-44, T-90 |
 | Name with uppercase hex or a leading zero; name value differs from content | TV-20 | `NameMismatch` | FS-92 |
 | Index entry removed; path pointed at another object; bad path | TV-21 | `Merkle`, `Binding`, `Path` | FS-71–FS-73, M-40, T-86 |
@@ -1689,6 +1699,7 @@ All three are tracked in [threat-model section 14](threat-model.md#14-open-quest
 
 | Version | Date | Change |
 | --- | --- | --- |
+| v0.48 | 2026-12-05 | From the transparent folder item (A1): **format change in the manifest only** (format 0 is a draft, FS-24): key 1, `fs_attrs`, is now written and read: the map `{-1: mode (0 to 4095), -2: mtime_ns (uint, 8 bytes)}`, both keys required, an unknown critical key inside is `UnknownCritical`, an unknown non-critical key is ignored (FS-20), and a manifest without key 1 is as before; a manifest that carried the reserved key 1 with any other content, such as the empty map the committed vector used to hold, is `Schema` now. Extended attributes are not stored (OQ-14). Normative text added after FS-69 for the attributes and for ranged reads (a read by range opens only the chunks it covers and does not check `plaintext_mac`, which every full read still does). **Committed vectors changed:** TV-13 (`ManifestBody` 62 to 79 cases: the case that said the reserved keys 1 and 4096 are not read is now one for 4096 alone, and 17 cases of the new flag `FsAttrs`: four that read back with their mode and time, one with an ignored non-critical key inside, twelve refusals, each with its error), written by the generator from this text; no other vector changed. |
 | v0.47 | 2026-12-05 | From the daemon item: **no byte of any structure changed, no reader changed and no vector changed.** FS-59 is restated as decided by the maintainer: commits share packs when their writes arrive together, and there is no timed window, so no "window" setting exists. |
 | v0.46 | 2026-12-05 | From the per-program policy item (A2): **no byte of any structure changed, no reader changed and no vector changed** (normative text added to FS-53). The writer's rule for the per-path recourse of T-40 and T-85 is stated: an ordinary object whose path a policy marks as stored uncompressed has every chunk written with `comp = 0`, cut, keyed and padded as before. `crypthix-core` gains `ObjectSealer::without_compression` for it; an exact test checks that the blob is the Padmé length of the whole chunk, that the same text compresses to a tenth of that under the default sealer and that `ObjectOpener` opens it. Readers already accept it: FS-53 requires `payload_len = plain_len` for `comp = 0` and only forbids a compressed chunk that saves less than 1/16, and the committed TV-07 case "a raw chunk of a two-chunk object" (2,000 bytes of text that compress, stored with `comp = 0`, expected `Ok`) pins it from the independent generator. The writer's option that lets a commit pick the mode is not part of this row. |
 | v0.45 | 2026-12-04 | From the daemon item: **no byte of any structure changed and no vector changed** (normative text added to FS-92). One shared system user and a folder named for each human's user ID above the vault folder (OQ-7, decided 2026-12-04): `/var/lib/crypthix/<uid>/<vault-id hex>/`, every level owned by the daemon's user with mode exactly `0700`, links and other owners and modes refused; a caller is served only from the folder of its own user ID. FS-87 and FS-88 are unchanged and apply to a commit of several files at once (the daemon's group commit, FS-59): the files share the commit's packs, the commit is read back and checked whole, and a crash at any step leaves a root that names only whole shards. FS-59's window is read as stated in FS-59 (no wait is built; no byte or vector is affected). |
