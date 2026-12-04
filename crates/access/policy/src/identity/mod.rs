@@ -15,9 +15,7 @@ mod resolver;
 pub use cgroup::{MAX_CGROUP_LEN, parse_cgroup};
 pub use error::IdentityError;
 pub use hash_cache::{ExeStat, HashCache, MAX_CACHE_ENTRIES, RACY_NANOS};
-pub use launch_flags::{
-    HOOK_VARIABLES, LaunchFlag, LaunchFlags, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, OVERRIDE_VARIABLES,
-};
+pub use launch_flags::{LaunchFlag, LaunchFlags, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, passwd_home};
 pub use namespaces::{NamespaceIds, Placement};
 pub use proc_stat::{MAX_STAT_LEN, ProcStat};
 pub use proc_status::{MAX_STATUS_LEN, ProcStatus};

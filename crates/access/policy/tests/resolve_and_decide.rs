@@ -22,7 +22,9 @@ fn sleeper(configure: impl FnOnce(&mut Command)) -> Reaped {
     let mut command = Command::new("sleep");
     command
         .arg("30")
-        .env_remove("LD_LIBRARY_PATH")
+        // A known environment, so the runner's own variables do not flag the launch.
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

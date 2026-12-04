@@ -25,5 +25,5 @@ pub use policy_error::PolicyError;
 #[cfg(target_os = "linux")]
 pub use policy_file::load_policy_file;
 pub use program_ref::{
-    MAX_PROGRAM_PATH, ProgramKind, ProgramRef, UnknownKind, launch_is_untrusted,
+    MAX_PROGRAM_PATH, ProgramKind, ProgramRef, SYSTEM_PREFIXES, UnknownKind, launch_is_untrusted,
 };

@@ -155,34 +155,33 @@ impl ProgramKind {
 /// A program as a rule names it: a path in a place only root writes, or a hash of the content.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ProgramRef {
-    /// An absolute path. It matches a caller whose executable is at that path and is owned by
-    /// root and writable by no one else, which is checked on the file the caller runs. It never
-    /// matches a binary that a user can replace (T-04).
+    /// An absolute path under one of the [`SYSTEM_PREFIXES`]. It matches a caller whose
+    /// executable is at that path, is owned by root and writable by no one else, and whose
+    /// every parent directory is owned by root and writable by no one else, which is checked
+    /// when the rule is matched. It never matches a binary that a user can replace (T-04).
     Path(Vec<u8>),
     /// The hash of the executable's content, whatever its path: the way to name a program that
-    /// lives where a user can write (`hash:` and 64 lower-case hex digits).
+    /// lives anywhere else (`hash:` and 64 lower-case hex digits).
     Hash(ExeHash),
 }
 
 /// The longest program path.
 pub const MAX_PROGRAM_PATH: usize = 4096;
 
-/// Places a rule may not name a program in, since a user can write there: a rule on such a path
-/// needs a pinned hash instead (M-3).
-const WRITABLE_PREFIXES: [&str; 8] = [
-    "/home/",
-    "/tmp/",
-    "/var/tmp/",
-    "/dev/shm/",
-    "/run/user/",
-    "/mnt/",
-    "/media/",
-    "/var/lib/",
+/// The only places a rule may name a program by path: the system's own directories. A program
+/// anywhere else (`/opt`, `/usr/local`, `/srv`, a home, another mount) needs a pinned hash (M-3).
+pub const SYSTEM_PREFIXES: [&str; 6] = [
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/lib/",
+    "/usr/libexec/",
+    "/bin/",
+    "/sbin/",
 ];
 
 impl ProgramRef {
-    /// Reads a reference. `None` when it is not a canonical absolute path outside the places a
-    /// user can write, or not `hash:` and 64 lower-case hex digits.
+    /// Reads a reference. `None` when it is not a canonical absolute path under one of the
+    /// [`SYSTEM_PREFIXES`], or not `hash:` and 64 lower-case hex digits.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         if let Some(digits) = text.strip_prefix("hash:") {
@@ -196,21 +195,24 @@ impl ProgramRef {
                 rest.split(|byte| *byte == b'/')
                     .all(|part| !part.is_empty() && part != b"." && part != b"..")
             });
-        let writable = WRITABLE_PREFIXES
+        let system = SYSTEM_PREFIXES
             .iter()
             .any(|prefix| text.starts_with(prefix));
-        (canonical && !writable).then(|| ProgramRef::Path(bytes.to_vec()))
+        (canonical && system).then(|| ProgramRef::Path(bytes.to_vec()))
     }
 
     /// Whether the caller is this program and may be trusted as it: in the daemon's namespaces,
-    /// not launched in a way that makes it untrusted (M-17), and, for a path, protected.
+    /// not launched in a way that makes it untrusted (M-17), and, for a path, protected, its
+    /// parent directories included.
     #[must_use]
     pub fn matches_trusted(&self, caller: &ProcessIdentity) -> bool {
         if caller.placement != Placement::Host || launch_is_untrusted(caller) {
             return false;
         }
         match self {
-            ProgramRef::Path(path) => caller.exe_protected && caller.exe_path == *path,
+            ProgramRef::Path(path) => {
+                caller.exe_protected && caller.exe_path == *path && parents_protected(path)
+            }
             ProgramRef::Hash(hash) => caller.program.hash == *hash,
         }
     }
@@ -226,21 +228,48 @@ impl ProgramRef {
     }
 }
 
-/// Whether the launch of `caller` makes it untrusted for any rule (M-17): the flags that mean
-/// what runs is not what the hash says.
+/// Whether every directory above `path` (up to `/`) is a directory, not a link, owned by root
+/// and writable by no one else, so no user can put another file at `path`.
+fn parents_protected(path: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let mut end = path.len();
+    while let Some(slash) = path
+        .get(..end)
+        .and_then(|head| head.iter().rposition(|byte| *byte == b'/'))
+    {
+        let dir = if slash == 0 {
+            &b"/"[..]
+        } else {
+            path.get(..slash).unwrap_or_default()
+        };
+        let protected = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(dir))
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0);
+        if !protected {
+            return false;
+        }
+        if slash == 0 {
+            return true;
+        }
+        end = slash;
+    }
+    false
+}
+
+/// The launch flags that do not make a caller untrusted by themselves: they only withdraw a
+/// secret grant (a lifecycle script, a variable that steers another kind of program) or an
+/// interpreter grant (a tool's own options) (M-25).
+const HARMLESS_FLAGS: [LaunchFlag; 3] = [
+    LaunchFlag::LifecycleScript,
+    LaunchFlag::ForeignHook,
+    LaunchFlag::UnparsedOptions,
+];
+
+/// Whether the launch of `caller` makes it untrusted for any rule (M-17): every flag but the
+/// [`HARMLESS_FLAGS`], so a flag added later is untrusted until it is judged harmless.
 #[must_use]
 pub fn launch_is_untrusted(caller: &ProcessIdentity) -> bool {
-    [
-        LaunchFlag::LoaderEnvironment,
-        LaunchFlag::GconvPath,
-        LaunchFlag::Traced,
-        LaunchFlag::Loader,
-        LaunchFlag::MemfdExe,
-        LaunchFlag::DeletedExe,
-        LaunchFlag::EnvironmentUnreadable,
-    ]
-    .into_iter()
-    .any(|flag| caller.launch.contains(flag))
+    caller.launch.any_except(&HARMLESS_FLAGS)
 }
 
 #[cfg(test)]
@@ -366,7 +395,7 @@ mod tests {
 
     #[test]
     fn the_longest_program_path_is_exact() {
-        let path = |len: usize| format!("/{}", "a".repeat(len - 1));
+        let path = |len: usize| format!("/usr/bin/{}", "a".repeat(len - "/usr/bin/".len()));
         assert!(ProgramRef::parse(&path(MAX_PROGRAM_PATH)).is_some());
         assert_eq!(ProgramRef::parse(&path(MAX_PROGRAM_PATH + 1)), None);
     }
@@ -381,7 +410,24 @@ mod tests {
             ProgramRef::parse(&format!("hash:{}", "ab".repeat(32))),
             Some(ProgramRef::Hash(hash(0xab)))
         );
+        for good in [
+            "/usr/sbin/sshd",
+            "/usr/lib/git-core/git-remote-http",
+            "/usr/libexec/x",
+            "/bin/sh",
+            "/sbin/x",
+        ] {
+            assert!(ProgramRef::parse(good).is_some(), "{good}");
+        }
         for bad in [
+            // Only the system's own directories: anywhere else needs a hash.
+            "/opt/tool/bin/tool",
+            "/usr/local/bin/tool",
+            "/srv/tool",
+            "/var/lib/x",
+            "/usr/lib64/x",
+            "/usr/binx/tool",
+            "/nix/store/x/bin/tool",
             "",
             "ssh",
             "usr/bin/ssh",
@@ -452,6 +498,9 @@ mod tests {
             LaunchFlag::MemfdExe,
             LaunchFlag::DeletedExe,
             LaunchFlag::EnvironmentUnreadable,
+            LaunchFlag::InlineCode,
+            LaunchFlag::InterpreterHook,
+            LaunchFlag::ToolOverride,
         ] {
             let mut caller = identity("/usr/bin/ssh", 1);
             let mut flags = LaunchFlags::none();
@@ -460,6 +509,35 @@ mod tests {
             assert!(launch_is_untrusted(&caller), "{flag:?}");
             assert!(!rule.matches_trusted(&caller), "{flag:?}");
         }
+        // The harmless ones only withdraw secret or interpreter grants, which the policy does.
+        for flag in HARMLESS_FLAGS {
+            let mut caller = identity("/usr/bin/ssh", 1);
+            caller.launch.insert(flag);
+            assert!(!launch_is_untrusted(&caller), "{flag:?}");
+            caller.launch.insert(LaunchFlag::Traced);
+            assert!(launch_is_untrusted(&caller), "{flag:?} with another");
+        }
         assert!(!launch_is_untrusted(&identity("/usr/bin/ssh", 1)));
+    }
+
+    #[test]
+    fn a_path_is_trusted_only_below_directories_root_keeps() {
+        assert!(parents_protected(b"/usr/bin/ssh"));
+        assert!(parents_protected(b"/usr/bin/a-name-that-need-not-exist"));
+        assert!(
+            !parents_protected(b"/usr/bin/no-such-dir/tool"),
+            "a missing directory"
+        );
+        // The crate's own directory belongs to the user who builds it, not root.
+        let own = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert!(!parents_protected(own.as_bytes()));
+        assert!(!parents_protected(b"relative/tool"));
+        let rule = ProgramRef::Path(own.as_bytes().to_vec());
+        let caller = identity(own, 1);
+        assert!(
+            !rule.matches_trusted(&caller),
+            "a protected file in a user's directory"
+        );
+        assert!(rule.matches_named(&caller));
     }
 }

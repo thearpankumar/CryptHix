@@ -183,7 +183,8 @@ impl Policy {
         let launch = caller.launch;
         let hooked = launch.contains(LaunchFlag::InterpreterHook)
             || launch.contains(LaunchFlag::ToolOverride)
-            || launch.contains(LaunchFlag::LifecycleScript);
+            || launch.contains(LaunchFlag::LifecycleScript)
+            || launch.contains(LaunchFlag::ForeignHook);
         match grant.kind {
             ProgramKind::Editor | ProgramKind::Browser if !rule.editor_secrets => {
                 Err(Reason::EditorSecret)
@@ -198,6 +199,7 @@ impl Policy {
                     && caller.has_tty
                     && !hooked
                     && !launch.contains(LaunchFlag::InlineCode)
+                    && !launch.contains(LaunchFlag::UnparsedOptions)
                 {
                     Ok(())
                 } else {
@@ -365,11 +367,9 @@ mod tests {
         let policy = policy(
             "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\"]\n",
         );
-        for flag in [
-            LaunchFlag::ToolOverride,
-            LaunchFlag::InterpreterHook,
-            LaunchFlag::LifecycleScript,
-        ] {
+        // A lifecycle script, or a variable that steers another kind of program, withdraws a
+        // secret grant only.
+        for flag in [LaunchFlag::LifecycleScript, LaunchFlag::ForeignHook] {
             let caller = flagged(identity("/usr/bin/ssh", 1), flag);
             assert_eq!(
                 read(&policy, &caller, ".ssh/id_rsa"),
@@ -382,9 +382,28 @@ mod tests {
                 "{flag:?}"
             );
         }
-        // `ssh -p 22` looks like inline code to the launch check and is a plain ssh.
-        let with_port = flagged(identity("/usr/bin/ssh", 1), LaunchFlag::InlineCode);
-        assert_eq!(read(&policy, &with_port, ".ssh/id_rsa").0, Verdict::Allow);
+        // A hook or an override of this program, or inline code, makes it untrusted for every
+        // rule (M-17).
+        for flag in [
+            LaunchFlag::ToolOverride,
+            LaunchFlag::InterpreterHook,
+            LaunchFlag::InlineCode,
+        ] {
+            let caller = flagged(identity("/usr/bin/ssh", 1), flag);
+            assert_eq!(
+                read(&policy, &caller, ".ssh/id_rsa"),
+                (Verdict::Deny, Reason::UntrustedLaunch),
+                "{flag:?}"
+            );
+            assert_eq!(
+                read(&policy, &caller, "src/a.rs"),
+                (Verdict::Ask, Reason::UntrustedLaunch),
+                "{flag:?}"
+            );
+        }
+        // A tool's own options refuse only an interpreter grant.
+        let with_option = flagged(identity("/usr/bin/ssh", 1), LaunchFlag::UnparsedOptions);
+        assert_eq!(read(&policy, &with_option, ".ssh/id_rsa").0, Verdict::Allow);
     }
 
     #[test]
@@ -443,7 +462,7 @@ mod tests {
             caller.launch.add_cmdline(exe.as_bytes(), cmdline);
             assert_eq!(
                 read(&policy, &caller, "p/.env"),
-                (Verdict::Deny, Reason::InterpreterGrant),
+                (Verdict::Deny, Reason::UntrustedLaunch),
                 "{cmdline:?}"
             );
         }
@@ -460,22 +479,22 @@ mod tests {
     #[test]
     fn a_program_of_an_unknown_name_outside_the_system_tools_must_declare_its_kind() {
         let undeclared =
-            "version = 1\n[[rule]]\npath = \"**/.env*\"\nallow = [\"/opt/tool/bin/tool\"]\n";
+            "version = 1\n[[rule]]\npath = \"**/.env*\"\nallow = [\"/usr/lib/tool\"]\n";
         assert_eq!(
             Policy::parse(undeclared.as_bytes()).map(|_| ()),
             Err(crate::rules::PolicyError::Undeclared { rule: 0 })
         );
         let declared = format!(
-            "version = 1\n[[program]]\nref = \"/opt/tool/bin/tool\"\nkind = \"editor\"\n{}",
+            "version = 1\n[[program]]\nref = \"/usr/lib/tool\"\nkind = \"editor\"\n{}",
             &undeclared["version = 1\n".len()..]
         );
         let policy = policy(&declared);
-        let caller = identity("/opt/tool/bin/tool", 1);
+        let caller = identity("/usr/lib/tool", 1);
         assert_eq!(read(&policy, &caller, "a/.env").1, Reason::EditorSecret);
         // A name the table knows needs no entry.
-        let known = policy_of("/opt/slack/slack");
+        let known = policy_of("/usr/lib/slack");
         assert_eq!(
-            read(&known, &identity("/opt/slack/slack", 1), "a/.env").1,
+            read(&known, &identity("/usr/lib/slack", 1), "a/.env").1,
             Reason::EditorSecret
         );
     }
@@ -646,16 +665,18 @@ mod tests {
             (Verdict::Deny, Reason::InterpreterGrant),
             "not interactive"
         );
-        for flag in [
-            LaunchFlag::LifecycleScript,
-            LaunchFlag::InlineCode,
-            LaunchFlag::InterpreterHook,
-            LaunchFlag::ToolOverride,
+        for (flag, reason) in [
+            (LaunchFlag::LifecycleScript, Reason::InterpreterGrant),
+            (LaunchFlag::ForeignHook, Reason::InterpreterGrant),
+            (LaunchFlag::UnparsedOptions, Reason::InterpreterGrant),
+            (LaunchFlag::InlineCode, Reason::UntrustedLaunch),
+            (LaunchFlag::InterpreterHook, Reason::UntrustedLaunch),
+            (LaunchFlag::ToolOverride, Reason::UntrustedLaunch),
         ] {
             let caller = flagged(identity("/usr/bin/python3", 1), flag);
             assert_eq!(
                 read(&policy, &caller, "projects/web/.env"),
-                (Verdict::Deny, Reason::InterpreterGrant),
+                (Verdict::Deny, reason),
                 "{flag:?}"
             );
         }

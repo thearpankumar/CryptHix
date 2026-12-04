@@ -41,7 +41,7 @@ pub fn proc_text(data: &[u8]) {
         }
         3 => {
             let mut flags = LaunchFlags::none();
-            flags.add_environ(body);
+            flags.add_environ(b"/usr/bin/git", body, || None);
             assert!(
                 !over(MAX_ENVIRON_LEN) || flags.contains(LaunchFlag::EnvironmentUnreadable),
                 "an environment past its bound must not be trusted"
@@ -55,12 +55,11 @@ pub fn proc_text(data: &[u8]) {
                 "a command line past its bound must not be trusted"
             );
             if over(MAX_CMDLINE_LEN) {
-                // What lies past the bound is not read, so it cannot set a flag by itself.
-                let mut head = LaunchFlags::none();
-                head.add_cmdline(b"/usr/bin/git", &body[..MAX_CMDLINE_LEN]);
-                for flag in [LaunchFlag::InlineCode, LaunchFlag::ToolOverride] {
-                    assert_eq!(flags.contains(flag), head.contains(flag), "{flag:?}");
-                }
+                // What lies past the bound is not read: the text is untrusted as a whole.
+                assert!(
+                    !flags.any_except(&[LaunchFlag::EnvironmentUnreadable]),
+                    "{flags:?}"
+                );
             }
         }
         _ => {

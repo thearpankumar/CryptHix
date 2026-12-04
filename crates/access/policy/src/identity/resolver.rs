@@ -404,7 +404,9 @@ impl Resolver {
         launch.add_exe_path(&exe_path);
         launch.add_tracer(status.tracer_pid);
         match target.read("environ", MAX_ENVIRON_LEN) {
-            Ok(environ) => launch.add_environ(&environ),
+            Ok(environ) => launch.add_environ(&exe_path, &environ, || {
+                crate::identity::passwd_home(status.uids[0])
+            }),
             Err(_) => launch.insert(crate::identity::LaunchFlag::EnvironmentUnreadable),
         }
         match target.read("cmdline", MAX_CMDLINE_LEN) {
@@ -559,8 +561,10 @@ mod tests {
     fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
         // Null streams, so a grandchild that outlives its parent cannot hold the test harness's pipes.
+        // A known environment, so the runner's own variables do not flag the launch.
         command
-            .env_remove("LD_LIBRARY_PATH")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
