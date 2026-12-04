@@ -130,6 +130,93 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     Ok((id, request))
 }
 
+/// Renders a request as a caller sends it.
+#[must_use]
+pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
+    let mut out = format!("{{\"id\":{id},\"method\":");
+    let (method, extra): (&str, Vec<(&str, Field)>) = match request {
+        Request::Status => ("status", vec![]),
+        Request::Lock => ("lock", vec![]),
+        Request::Verify => ("verify", vec![]),
+        Request::Rotate => ("rotate", vec![]),
+        Request::Unlock { recovery } => ("unlock", vec![("recovery", Field::Bool(*recovery))]),
+        Request::Put { path, secret } => (
+            "put",
+            vec![
+                ("path", Field::Str(path.clone())),
+                ("secret", Field::Bool(*secret)),
+            ],
+        ),
+        Request::Get { path } => ("get", vec![("path", Field::Str(path.clone()))]),
+    };
+    quote(&mut out, method);
+    for (key, field) in extra {
+        out.push(',');
+        quote(&mut out, key);
+        out.push(':');
+        match field {
+            Field::Str(s) => quote(&mut out, &s),
+            Field::Int(i) => out.push_str(&i.to_string()),
+            Field::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        }
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+/// A parsed answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The request's id.
+    pub id: u64,
+    /// Whether it succeeded.
+    pub ok: bool,
+    /// The failure's code (empty on success).
+    pub code: String,
+    /// The failure's text (empty on success).
+    pub message: String,
+    /// The fields of a success.
+    pub fields: std::collections::BTreeMap<String, Value>,
+}
+
+/// Reads an answer.
+///
+/// # Errors
+///
+/// [`RequestError`] for anything that is not exactly an answer the daemon renders.
+pub fn parse_answer(bytes: &[u8]) -> Result<Answer, RequestError> {
+    let value = json::parse(bytes, &JsonLimits::API).map_err(RequestError::Json)?;
+    let Value::Object(members) = &value else {
+        return Err(RequestError::Schema);
+    };
+    let id = match members.get("id") {
+        Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
+        _ => return Err(RequestError::Schema),
+    };
+    match members.get("ok") {
+        Some(Value::Bool(true)) => {
+            let Some(Value::Object(fields)) = members.get("result") else {
+                return Err(RequestError::Schema);
+            };
+            Ok(Answer {
+                id,
+                ok: true,
+                code: String::new(),
+                message: String::new(),
+                fields: fields.clone(),
+            })
+        }
+        Some(Value::Bool(false)) => Ok(Answer {
+            id,
+            ok: false,
+            code: text(members.get("error").ok_or(RequestError::Schema)?, "code")?.to_owned(),
+            message: text(members.get("error").ok_or(RequestError::Schema)?, "message")?.to_owned(),
+            fields: std::collections::BTreeMap::new(),
+        }),
+        _ => Err(RequestError::Schema),
+    }
+}
+
 /// One field of an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Field {
@@ -337,6 +424,49 @@ mod tests {
         assert_eq!(r["mode"], Value::Str("degraded".into()));
         assert_eq!(r["n"], Value::Int(3));
         assert_eq!(r["up"], Value::Bool(true));
+    }
+
+    #[test]
+    fn a_rendered_request_parses_back_to_itself() {
+        for request in [
+            Request::Status,
+            Request::Lock,
+            Request::Verify,
+            Request::Rotate,
+            Request::Unlock { recovery: true },
+            Request::Unlock { recovery: false },
+            Request::Put {
+                path: "a \"q\" \\ é".into(),
+                secret: true,
+            },
+            Request::Get { path: "x/y".into() },
+        ] {
+            let bytes = render_request(77, &request);
+            assert_eq!(parse_request(&bytes), Ok((77, request)));
+        }
+    }
+
+    #[test]
+    fn an_answer_is_read_back_whole() {
+        let ok = ok_response(
+            5,
+            &[
+                ("s", Field::Str("v".into())),
+                ("n", Field::Int(2)),
+                ("b", Field::Bool(false)),
+            ],
+        );
+        let a = parse_answer(&ok).expect("answer");
+        assert_eq!((a.id, a.ok), (5, true));
+        assert_eq!(a.fields["s"], Value::Str("v".into()));
+        assert_eq!(a.fields["n"], Value::Int(2));
+        let e = parse_answer(&error_response(6, "failed", "why \"x\"")).expect("answer");
+        assert_eq!(
+            (e.id, e.ok, e.code.as_str(), e.message.as_str()),
+            (6, false, "failed", "why \"x\"")
+        );
+        assert_eq!(parse_answer(b"{}"), Err(RequestError::Schema));
+        assert!(parse_answer(b"[").is_err());
     }
 
     #[test]
