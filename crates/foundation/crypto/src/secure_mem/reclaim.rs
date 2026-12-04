@@ -228,6 +228,15 @@ mod tests {
             ptr::eq(registry_in(&published), current),
             "the one of this generation stays"
         );
+        // The process's registries are never freed; these two are the test's own, so it frees
+        // them (and with them the weak references they hold), which Miri's leak check needs.
+        let current = published.swap(ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: both are live allocations of `Box::into_raw` (above and in `registry_in`) that
+        // nothing else can reach: `published` is this test's own and now empty.
+        unsafe {
+            drop(Box::from_raw(current));
+            drop(Box::from_raw(stale));
+        }
     }
 
     /// A thread of the parent holds the registry lock at the fork. The child registers a cache
