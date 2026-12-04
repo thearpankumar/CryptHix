@@ -320,7 +320,7 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
             .with_data_pack_class(18),
     );
     let backend = MemoryBackend::new();
-    let mut root: Option<OpenedRoot> = None;
+    let mut roots: Vec<OpenedRoot> = Vec::new();
     for batch in 0..4u64 {
         let changes = (0..150u64)
             .map(|n| {
@@ -332,19 +332,19 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
                 )
             })
             .collect();
-        root = Some(commit(&vault, &backend, root.as_ref(), changes));
+        let next = commit(&vault, &backend, roots.last(), changes);
+        roots.push(next);
     }
-    let root = root.expect("committed");
-    let records = vault.pack_records(&backend, &root);
+    let (root, older) = roots.split_last().expect("committed");
+    let records = vault.pack_records(&backend, root);
     let meta = records
         .iter()
         .filter(|record| record.pack_kind == PackKind::Meta)
         .count();
     assert!(meta >= 6, "the nodes of the trees span packs: {meta}");
-    let newest = walk(&vault, &backend, &root);
+    let newest = walk(&vault, &backend, root);
     let stored = all_shards(&backend);
-    let live: BTreeSet<ShardId> = newest.clone();
-    assert!(live.is_subset(&stored));
+    assert!(newest.is_subset(&stored));
     // Everything the newest root references is read; what it leaves out is only what the older
     // roots' superseded nodes took.
     let data: BTreeSet<ShardId> = records
@@ -353,12 +353,20 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
         .flat_map(|record| record.shard_ids.clone())
         .collect();
     assert!(data.is_subset(&newest), "every data pack of kept files");
-    let listed: BTreeSet<ShardId> = records
-        .iter()
-        .flat_map(|record| record.shard_ids.clone())
-        .collect();
-    let unreferenced: Vec<_> = listed.difference(&newest).collect();
+    let unreferenced: BTreeSet<ShardId> = stored.difference(&newest).copied().collect();
+    // Each commit writes the pack table's nodes again (it lists the commit's new packs), so the
+    // packs of the older tables are left behind whatever else a commit keeps. Which shared meta
+    // pack a later commit leaves wholly behind depends on how the random object IDs spread the
+    // key table and the location tree, so the check is over every stored shard.
     assert!(!unreferenced.is_empty(), "older nodes were superseded");
+    let used_before: BTreeSet<ShardId> = older
+        .iter()
+        .flat_map(|old| walk(&vault, &backend, old))
+        .collect();
+    assert!(
+        unreferenced.is_subset(&used_before),
+        "a shard no root references was left out"
+    );
     // The most recent commit's own packs are all referenced.
     let latest_meta = records
         .iter()
