@@ -71,14 +71,16 @@ pub struct Rotated {
 /// An open vault with its writer lock.
 pub struct HeldVault {
     // Field order is drop order: the lock goes last, after everything that reads or writes.
-    opened: Opened,
-    backend: LocalBackend<RealFs>,
-    fs: RealFs,
+    pub(crate) opened: Opened,
+    pub(crate) backend: LocalBackend<RealFs>,
+    pub(crate) fs: RealFs,
     dir: VaultDir,
-    lock: WriterLock,
+    pub(crate) lock: WriterLock,
     // Set when a write landed in the store but this vault could not follow it: what it holds is
     // behind the store, so it answers nothing more (FS-81, FS-87: fail closed).
     behind: bool,
+    /// What the mount's reads keep between requests.
+    pub(crate) fs_cache: crate::fs::FsCache,
 }
 
 impl HeldVault {
@@ -111,6 +113,7 @@ impl HeldVault {
             dir,
             lock,
             behind: false,
+            fs_cache: crate::fs::FsCache::new(),
         })
     }
 
@@ -121,7 +124,7 @@ impl HeldVault {
         self.behind
     }
 
-    fn check_current(&self) -> Result<(), VaultError> {
+    pub(crate) fn check_current(&self) -> Result<(), VaultError> {
         if self.behind {
             return Err(VaultError::Behind(
                 "an earlier write landed but this vault could not follow it; lock and unlock it \
@@ -132,7 +135,7 @@ impl HeldVault {
         Ok(())
     }
 
-    fn note(&mut self, error: &VaultError) {
+    pub(crate) fn note(&mut self, error: &VaultError) {
         if matches!(error, VaultError::Behind(_)) {
             self.behind = true;
         }

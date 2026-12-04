@@ -306,6 +306,41 @@ impl<'a> VaultReader<'a> {
         ObjectRead::open(self, file, signers)
     }
 
+    /// Up to `max` direct children of the directory `dir` (`""` for the root), in name order,
+    /// whose names come after `after`. One path of nodes is read for each jump over a child's
+    /// own subtree, and the memory is that of one listing page.
+    ///
+    /// # Errors
+    ///
+    /// The first failed check.
+    pub fn children(
+        &self,
+        dir: &[u8],
+        after: Option<&[u8]>,
+        max: usize,
+    ) -> Result<Vec<crate::index::ListedChild>, ReadError> {
+        let mut locations = self.location_tree()?;
+        let source =
+            IndirectSource::new(self.packs(), MetaKind::Index, &mut locations, &self.table);
+        let mut tree =
+            TreeReader::<IndexEntry, _, _>::new(self.roots.index.into(), self.ring, source)?
+                .with_nodes(self.node_cache());
+        let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
+        let mut out = Vec::new();
+        for child in tree.children(dir)? {
+            let child = child?;
+            let name = child.path().as_bytes().get(skip..).unwrap_or_default();
+            if after.is_some_and(|after| name <= after) {
+                continue;
+            }
+            if out.len() == max {
+                break;
+            }
+            out.push(child);
+        }
+        Ok(out)
+    }
+
     /// Every entry below the directory `dir` (`""` for the whole index), in path order.
     ///
     /// # Errors

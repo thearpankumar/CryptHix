@@ -1,5 +1,7 @@
 //! `fs_attrs` through the write path (format spec 11) and reading one chunk by its number.
 
+#![allow(clippy::assert_is_empty, reason = "tests")]
+
 mod vault;
 
 use std::io::Cursor;
@@ -116,4 +118,69 @@ fn a_chunk_is_read_by_its_number_and_the_numbers_cover_the_file() {
         assert_eq!(chunk.as_slice(), &content[start..end], "chunk {index}");
     }
     assert!(read.chunk_at(count).is_err(), "past the last chunk");
+}
+
+#[test]
+fn the_children_of_a_directory_come_in_name_order_by_page() {
+    use crypthix_core::index::ListedChild;
+    let vault = TestVault::new();
+    let backend = MemoryBackend::new();
+    let mut puts = vec![
+        put("a", ObjectClass::Ordinary, b"1"),
+        put("a-x", ObjectClass::Ordinary, b"2"),
+        put("a.b", ObjectClass::Ordinary, b"3"),
+        put("dir/x", ObjectClass::Ordinary, b"4"),
+        put("dir/y", ObjectClass::Ordinary, b"5"),
+        put("dir/sub/z", ObjectClass::Ordinary, b"6"),
+    ];
+    for n in 0..20 {
+        puts.push(put(&format!("many/f{n:02}"), ObjectClass::Ordinary, b"x"));
+    }
+    let root = committed(
+        vault
+            .commit_to(&backend, Base::Empty, puts)
+            .expect("commits"),
+    );
+    let root = vault.open_root(&root, &LastAccepted::Nothing);
+    let reader = VaultReader::open(
+        &backend,
+        &vault.ring,
+        TreeRoots::from(&root),
+        ReadMode::Cached,
+        None,
+    )
+    .expect("opens");
+    let names = |children: Vec<ListedChild>| -> Vec<String> {
+        children
+            .iter()
+            .map(|c| String::from_utf8_lossy(c.path().as_bytes()).into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(reader.children(b"", None, 100).expect("lists")),
+        ["a", "a-x", "a.b", "dir", "many"]
+    );
+    assert_eq!(
+        names(reader.children(b"dir", None, 100).expect("lists")),
+        ["dir/sub", "dir/x", "dir/y"]
+    );
+    // Pages: after a name, at most `max`.
+    let page = reader.children(b"many", None, 7).expect("lists");
+    assert_eq!(page.len(), 7);
+    let last = page.last().expect("one").path().as_bytes().to_vec();
+    let rest = reader
+        .children(b"many", Some(&last[b"many/".len()..]), 100)
+        .expect("lists");
+    assert_eq!(rest.len(), 13);
+    assert_eq!(rest[0].path().as_bytes(), b"many/f07");
+    assert!(
+        reader
+            .children(b"nothing", None, 10)
+            .expect("lists")
+            .is_empty()
+    );
+    assert!(
+        reader.children(b"a", None, 10).expect("lists").is_empty(),
+        "a file has no children"
+    );
 }

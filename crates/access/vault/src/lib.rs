@@ -13,6 +13,7 @@
 pub mod epoch;
 pub mod error;
 pub mod flow;
+pub mod fs;
 pub mod held;
 pub mod init;
 pub mod read;
