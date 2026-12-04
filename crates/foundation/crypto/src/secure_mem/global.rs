@@ -8,9 +8,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::secure_mem::key_pool::KeyPool;
-use crate::secure_mem::{
-    Config, KeySlot, MemError, Status, buffer_level, fork_generation, lock_budget,
-};
+use crate::secure_mem::{Config, KeySlot, MemError, Status, buffer_level, fork_generation};
 
 /// The one pool every key of the process lives in. A single pool means one place enforces the
 /// minimum level and no caller can hand a key a weaker one.
@@ -112,7 +110,8 @@ pub fn status() -> Status {
     // the pool up); off Linux and under Miri nothing is ever locked.
     #[cfg(all(target_os = "linux", not(miri)))]
     if status.initialised {
-        (status.cache_share, status.cache_locked, status.pool_idle) = lock_budget::cache_report();
+        (status.cache_share, status.cache_locked, status.pool_idle) =
+            crate::secure_mem::lock_budget::cache_report();
     }
     status
 }

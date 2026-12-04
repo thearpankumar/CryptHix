@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::num::NonZeroUsize;
 
-use crate::secure_mem::lock_budget::{self, Budget};
+use crate::secure_mem::lock_budget::Budget;
 use crate::secure_mem::region::{Refusal, Region};
 use crate::secure_mem::{Fallback, Level, MemError};
 use crate::secure_mem::{buffer_level, global};
@@ -76,7 +76,7 @@ impl<T: Copy + Default> SecretVec<T> {
             return Err(MemError::TooLarge);
         }
         #[cfg(all(target_os = "linux", not(miri)))]
-        if !lock_budget::cache_has_room(pages.get() * Region::page_size()) {
+        if !crate::secure_mem::lock_budget::cache_has_room(pages.get() * Region::page_size()) {
             return Ok(None);
         }
         match Region::new(Level::Locked, pages, Budget::Cache) {
@@ -173,7 +173,7 @@ impl<T: Copy + Default> SecretVec<T> {
     }
 
     /// Makes the vector look inherited across `fork`, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) fn pretend_inherited(&mut self) {
         if let Some(region) = &mut self.region {
             region.pretend_inherited();

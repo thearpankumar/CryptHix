@@ -114,7 +114,7 @@ impl BufferPool {
     }
 
     /// Buffers idle now.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) fn idle_count(&self) -> usize {
         self.lock().iter().map(Vec::len).sum()
     }
