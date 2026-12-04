@@ -119,7 +119,9 @@ jobs:
     name: Deep property tests (release)
     if: github.event.schedule != '47 3 * * 1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # 4096 cases of every property test of the engine core (Phase 1 added the tree, index,
+    # history and folder models) ran past 40 minutes; the cases are not cut to fit.
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -281,7 +283,9 @@ jobs:
     name: Coverage
     if: github.event.schedule != '47 3 * * 1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The whole workspace's tests under instrumentation: the plain test job takes about 11
+    # minutes since Phase 1, and coverage ran past 30.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
