@@ -4,6 +4,8 @@
 //! that come from an untrusted caller. Limits are checked before anything is allocated for what
 //! they bound.
 
+pub mod fds;
 pub mod frame;
 pub mod json;
+pub mod peer;
 pub mod request;

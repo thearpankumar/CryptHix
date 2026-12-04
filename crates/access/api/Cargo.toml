@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-hardening.workspace = true
+rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "fs", "process", "pipe"] }
 
 [lints]
 workspace = true

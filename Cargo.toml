@@ -22,6 +22,8 @@ crypthix-core = { path = "crates/engine/core" }
 crypthix-keys = { path = "crates/engine/keys" }
 crypthix-store = { path = "crates/engine/store" }
 crypthix-vault = { path = "crates/engine/vault" }
+crypthix-hardening = { path = "crates/security/hardening" }
+crypthix-api = { path = "crates/access/api" }
 
 # External crates.
 cargo_metadata = "0.23"
