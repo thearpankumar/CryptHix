@@ -1,4 +1,5 @@
 //! `init` and the opening of what it made, on the simulated disk of the store tests.
+#![cfg(target_os = "linux")]
 
 #[path = "../../../crates/engine/store/tests/common/sim_fs.rs"]
 mod sim_fs;

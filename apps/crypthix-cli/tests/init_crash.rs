@@ -1,6 +1,7 @@
 //! `init` crashed after every step of the file model, in the three disk images (M-44, FS-81,
 //! FS-87): the enrolment (the device key file) lands last, so a device that is enrolled always
 //! opens its vault, and a vault that opens at all is whole, with its root and its state.
+#![cfg(target_os = "linux")]
 
 #[path = "../../../crates/engine/store/tests/common/sim_fs.rs"]
 mod sim_fs;

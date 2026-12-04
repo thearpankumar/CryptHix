@@ -1,4 +1,5 @@
 //! The single-writer lock and the folder layout (FS-89, FS-92, FS-87 probe).
+#![cfg(target_os = "linux")]
 
 mod common;
 

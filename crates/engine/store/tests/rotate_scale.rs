@@ -16,6 +16,7 @@
 //!
 //! The vault is the synthetic one of `Writer::synthetic_first_root`: real wraps and nodes, no
 //! files, since a rotation reads neither manifests nor data packs.
+#![cfg(target_os = "linux")]
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
 #![allow(
     clippy::cast_precision_loss,

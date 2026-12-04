@@ -2,6 +2,7 @@
 //! `cargo test --release -p crypthix-cli --test perf -- --ignored --nocapture --test-threads=1`
 //! with `CRYPTHIX_PERF_DIR` naming the folder on the disk to measure. Argon2id is left out of
 //! the times by unlocking with the recovery text, which runs no key derivation.
+#![cfg(target_os = "linux")]
 #![allow(clippy::print_stderr, reason = "a measurement prints its table")]
 
 mod common;

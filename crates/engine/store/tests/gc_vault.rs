@@ -1,5 +1,6 @@
 //! Garbage collection of a real vault on disk: the marking commit and the sweep through the
 //! complete verified walk of `crypthix-core` (FS-91, FS-92, M-44).
+#![cfg(target_os = "linux")]
 
 mod common;
 #[path = "../../core/tests/vault/mod.rs"]

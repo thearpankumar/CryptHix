@@ -102,8 +102,15 @@ fn map_error(error: io::Error) -> BackendError {
 }
 
 /// `EPERM` from a link is what a file system without hard links answers (link(2)).
+#[cfg(unix)]
 pub(crate) fn is_no_links(error: &io::Error) -> bool {
     error.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error())
+}
+
+/// Windows has no `errno`, and its error for a missing link is not `EPERM`.
+#[cfg(not(unix))]
+pub(crate) fn is_no_links(_error: &io::Error) -> bool {
+    false
 }
 
 fn link_error(error: io::Error) -> BackendError {

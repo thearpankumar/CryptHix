@@ -1,5 +1,6 @@
 //! The local backend on the real file system: the Backend contract, file modes, names (FS-87,
 //! FS-92).
+#![cfg(target_os = "linux")]
 
 mod common;
 

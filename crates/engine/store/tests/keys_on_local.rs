@@ -1,6 +1,7 @@
 //! Key-file I/O through `crypthix-keys` on the local backend (FS-87, FS-92, FS-39): a vault
 //! made and unlocked on real files, and a vault made on a file system that crashes at every
 //! step. Each Argon2id run costs its 256 MiB floor, so these run with `--ignored`.
+#![cfg(target_os = "linux")]
 
 mod common;
 

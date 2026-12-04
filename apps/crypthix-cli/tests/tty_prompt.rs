@@ -1,5 +1,6 @@
 //! The passphrase prompt on a real terminal (a pseudo-terminal): echo, line editing and signals
 //! are off while it reads, and every way out puts them back, Ctrl-C included.
+#![cfg(target_os = "linux")]
 
 mod common;
 

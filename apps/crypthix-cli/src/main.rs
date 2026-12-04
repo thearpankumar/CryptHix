@@ -3,13 +3,20 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
 use crypthix_cli::args;
+#[cfg(target_os = "linux")]
 use crypthix_cli::commands;
+#[cfg(target_os = "linux")]
 use crypthix_cli::error::CliError;
+#[cfg(target_os = "linux")]
 use crypthix_cli::hardening;
+#[cfg(target_os = "linux")]
 use crypthix_cli::raw_out::RawStdout;
+#[cfg(target_os = "linux")]
 use crypthix_crypto::secure_mem;
 
+#[cfg(target_os = "linux")]
 fn start() -> Result<(), CliError> {
     // Before any key, passphrase or plaintext exists: no core dump, no ptrace attach, and the
     // secret-memory pool set up with its default minimum.
@@ -23,6 +30,16 @@ fn start() -> Result<(), CliError> {
     commands::run(&global, &command, &mut out, &mut err)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn main() -> ExitCode {
+    let _ = writeln!(
+        std::io::stderr(),
+        "crypthix: this platform is not supported yet (Linux only)"
+    );
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,

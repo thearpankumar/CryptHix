@@ -1,6 +1,7 @@
 //! The `crypthix` program run as a process against a store folder under the cargo target
 //! folder: exit codes, output and files. Every command unlocks with Argon2id at the calibrated
 //! cost, so the commands run one at a time.
+#![cfg(target_os = "linux")]
 
 mod common;
 

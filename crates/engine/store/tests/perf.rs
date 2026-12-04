@@ -2,6 +2,7 @@
 //! `cargo test --release -p crypthix-store --test perf -- --ignored --nocapture --test-threads=1`,
 //! with `CRYPTHIX_PERF_DIR` on the disk to measure). Each prints what it measured and asserts the
 //! target of the backlog item.
+#![cfg(target_os = "linux")]
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
 #![allow(
     clippy::cast_precision_loss,

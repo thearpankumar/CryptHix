@@ -281,6 +281,12 @@ fn the_errors_of_the_state_say_what_failed_and_chain_their_cause() {
     let io = StateError::Io(std::io::Error::other("secret/path/state.chx"));
     assert!(io.source().is_some());
     assert!(!io.to_string().contains("secret"), "no path in the text");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_errors_of_the_lock_say_what_failed_and_chain_their_cause() {
+    use std::error::Error;
     let held = crypthix_store::LockError::Held;
     assert!(held.source().is_none());
     let io = crypthix_store::LockError::Io(std::io::Error::other("secret/path"));

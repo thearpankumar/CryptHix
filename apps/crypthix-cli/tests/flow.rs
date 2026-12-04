@@ -1,6 +1,7 @@
 //! The order lock, commit, root, device state, and what a restart finds after a crash at every
 //! step of the file model (M-44, FS-81, FS-87), plus the refusal of a rolled-back or forked root
 //! (TV-15, T-41, T-44).
+#![cfg(target_os = "linux")]
 
 #[path = "../../../crates/engine/store/tests/common/sim_fs.rs"]
 mod sim_fs;

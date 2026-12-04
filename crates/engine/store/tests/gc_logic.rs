@@ -1,6 +1,7 @@
 //! The rules of garbage collection that decide what is deleted (FS-91, FS-92): retention, what a
 //! marking commit lists, and a sweep that deletes only after a walk of every root that could
 //! need the shard finished without an error.
+#![cfg(target_os = "linux")]
 
 mod common;
 

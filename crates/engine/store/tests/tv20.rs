@@ -1,5 +1,6 @@
 //! Runs TV-20: store names, root retention and the sweep (FS-91, FS-92). The vector file is
 //! written by the generator from the format spec alone.
+#![cfg(target_os = "linux")]
 
 mod common;
 
