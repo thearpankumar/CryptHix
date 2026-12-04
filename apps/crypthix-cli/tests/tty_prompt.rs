@@ -38,24 +38,42 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Kills and reaps a child that a failed check would leave at its prompt: a left-over `crypthix`
+/// holds secret memory, which kernels count per user, so it would fail the lock-limit tests that
+/// run after this one.
+struct Reaper(Option<std::process::Child>);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Starts `status` on a terminal and waits until its prompt has switched the echo off.
 fn start(name: &str) -> (std::process::Child, OwnedFd, OwnedFd) {
     let store = vault(name);
     let (master, slave) = pty();
-    let child = Command::new(BIN)
-        .arg("--store")
-        .arg(&store)
-        .arg("status")
-        .stdin(Stdio::from(slave.try_clone().expect("dup")))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("starts");
     let all = LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
+    // Looked at before the program starts: once it runs, its prompt may switch the modes off
+    // before this thread reads them.
     assert!(
         tcgetattr(&slave).expect("modes").local_modes.contains(all),
         "a new terminal echoes, edits lines and signals"
     );
+    let mut child = Reaper(Some(
+        Command::new(BIN)
+            .arg("--store")
+            .arg(&store)
+            .arg("status")
+            .stdin(Stdio::from(slave.try_clone().expect("dup")))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("starts"),
+    ));
     wait_until("the prompt", || {
         !tcgetattr(&slave)
             .expect("modes")
@@ -67,7 +85,7 @@ fn start(name: &str) -> (std::process::Child, OwnedFd, OwnedFd) {
         !during.intersects(all),
         "echo, line editing and signals are off while the passphrase is read: {during:?}"
     );
-    (child, master, slave)
+    (child.0.take().expect("the child"), master, slave)
 }
 
 #[test]

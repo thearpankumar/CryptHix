@@ -207,12 +207,17 @@ fn the_recovery_share_is_never_written_to_a_file_and_a_weak_passphrase_is_refuse
         .stderr(Stdio::piped())
         .spawn()
         .expect("starts");
-    child
+    // The program refuses before it reads a line, so on a fast machine its end of the pipe is
+    // already closed: a broken pipe is what refusing early looks like, and the exit code and the
+    // text below say whether it refused for the right reason.
+    let written = child
         .stdin
         .take()
         .expect("stdin")
-        .write_all(format!("{PASSPHRASE}\n{PASSPHRASE}\n").as_bytes())
-        .expect("writes");
+        .write_all(format!("{PASSPHRASE}\n{PASSPHRASE}\n").as_bytes());
+    if let Err(error) = written {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
     let status = child.wait_with_output().expect("waits");
     assert!(String::from_utf8_lossy(&status.stderr).contains("standard output is a file"));
     assert_eq!(status.status.code(), Some(1));
