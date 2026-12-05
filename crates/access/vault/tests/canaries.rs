@@ -216,7 +216,10 @@ fn another_root_gives_other_places_and_names() {
     let theirs = second
         .place_canaries(NOW + 10)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(first.count, theirs.count);
+    // The number depends on the seed too, within the planner's bounds.
+    for n in [first.count, theirs.count] {
+        assert!((4..=24).contains(&n), "{n}");
+    }
     let a = held(&path, &id).latest_canaries().expect("a").expect("set");
     let b = second.latest_canaries().expect("b").expect("set");
     assert_ne!(a.hashes, b.hashes, "another root, other places and names");
