@@ -76,6 +76,7 @@ impl Fixture {
                     device_id: device(),
                     cert_hash: hash(9),
                     status: DeviceStatus::Active,
+                    revoked_at: None,
                 }],
             },
             epoch: Epoch::try_new(2).expect("non-zero"),

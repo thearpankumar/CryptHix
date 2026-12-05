@@ -433,6 +433,7 @@ fn entry(device: u8, status: DeviceStatus) -> DeviceSetEntry {
         device_id: DeviceId::try_from_bytes([device; 16]).expect("id"),
         cert_hash: file_hash(&[device]),
         status,
+        revoked_at: None,
     }
 }
 
@@ -474,6 +475,13 @@ fn a_device_set_is_sorted_signed_and_this_vaults() {
         [(2, DeviceStatus::Active), (9, DeviceStatus::Revoked)],
         "sorted"
     );
+    // The revocation's root is kept, for the log's per-entry check (FS-77).
+    let revoked: Vec<(u8, Option<RootSeq>)> = facts
+        .devices
+        .iter()
+        .map(|d| (d.device_id.as_bytes()[0], d.revoked_at))
+        .collect();
+    assert_eq!(revoked, [(2, None), (9, revoked_at)]);
     let other = SigningKey::from_seed(&[2; 32])
         .expect("seed")
         .verifying_key();
@@ -534,6 +542,7 @@ fn a_root_is_written_and_read_through_checked_files_only() {
                 device_id: device_id(),
                 cert_hash: file_hash(&cert_file),
                 status: DeviceStatus::Active,
+                revoked_at: None,
             },
             None,
         )]),
@@ -594,6 +603,7 @@ fn set_naming(certs: &[(u8, &[u8])]) -> VerifiedDeviceSet {
                     device_id: DeviceId::try_from_bytes([*device; 16]).expect("id"),
                     cert_hash: file_hash(file),
                     status: DeviceStatus::Active,
+                    revoked_at: None,
                 },
                 None,
             )

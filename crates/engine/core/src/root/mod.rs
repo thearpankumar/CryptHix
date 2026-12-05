@@ -32,8 +32,8 @@ pub use epoch_policy::{
 };
 pub use inputs::{
     ActiveEpoch, CAPABILITY_ADMIN, CAPABILITY_SIGN_LOG, CAPABILITY_SIGN_MANIFEST,
-    CAPABILITY_SIGN_ROOT, ConfigFacts, DeviceSetEntry, DeviceSetFacts, DeviceStatus, LogSigner,
-    RootInputs, VerifiedCertificate, VerifiedConfig, VerifiedDeviceSet,
+    CAPABILITY_SIGN_ROOT, ConfigFacts, DeviceSetEntry, DeviceSetFacts, DeviceStatus, RootInputs,
+    VerifiedCertificate, VerifiedConfig, VerifiedDeviceSet,
 };
 pub use last_accepted::{AcceptedRoot, Chain, LastAccepted};
 pub use opened_root::OpenedRoot;

@@ -300,6 +300,7 @@ impl TestVault {
                     device_id,
                     cert_hash: hash(9),
                     status: DeviceStatus::Active,
+                    revoked_at: None,
                 }],
             },
             gear: GearTable::derive(&KdfKey::from_bytes([7; 32]).expect("non-zero"), &vault_id)

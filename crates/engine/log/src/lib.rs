@@ -20,11 +20,9 @@ mod used;
 
 pub use append::{Appended, Log, Stamp, Tail, open_segment};
 pub use chain::ChainReport;
+pub use crypthix_crypto::sign::CertifiedSigner;
 pub use details::{commit_details, describe, put_details, rotate_details};
-pub use entry::{
-    CertifiedSigner, Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_LEN,
-    SignerLookup,
-};
+pub use entry::{Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_LEN, SignerLookup};
 pub use error::{Cause, LogError};
 pub use kind::{Class, KIND_APPROVAL, KIND_COMMIT, KIND_POLICY_CHANGE, KIND_PUT, KIND_ROTATE};
 pub use kind::{class_of, is_grease, name};

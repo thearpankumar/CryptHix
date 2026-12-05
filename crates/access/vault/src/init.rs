@@ -137,6 +137,7 @@ pub fn init_into(
                     device_id,
                     cert_hash,
                     status: DeviceStatus::Active,
+                    revoked_at: None,
                 },
                 None,
             )],

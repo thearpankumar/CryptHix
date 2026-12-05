@@ -1,15 +1,15 @@
-//! A log of many entries over a memory backend, built straight through the production append in
-//! a few large segments (setup, never measured).
+//! A log of many entries built straight through the production append in a few large segments
+//! (setup, never measured), with keys that are the same in every process so that a second
+//! process can verify what the first wrote.
 
 use crypthix_crypto::key::SealKey;
-use crypthix_crypto::sign::{SigningKey, VerifyingKey};
+use crypthix_crypto::sign::{CertifiedSigner, SigningKey, VerifyingKey};
 use crypthix_log::{
-    CertifiedSigner, Draft, EntrySigner, KIND_PUT, Log, LogKeys, SignerLookup, Stamp, Tail,
-    put_details,
+    Draft, EntrySigner, KIND_PUT, Log, LogKeys, SignerLookup, Stamp, Tail, put_details,
 };
-use crypthix_testkit::MemoryBackend;
+use crypthix_types::backend::Backend;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, KeyId, LogEntryId, LogHead, ObjectId, RootSeq, VaultId};
+use crypthix_types::id::{DeviceId, KeyId, LogHead, ObjectId, RootSeq, VaultId};
 
 /// Entries of the log the targets name.
 pub(crate) const ENTRIES: u64 = 100_000;
@@ -33,74 +33,74 @@ impl SignerLookup for OneDevice {
     }
 }
 
-pub(crate) struct Built {
-    pub(crate) backend: MemoryBackend,
-    pub(crate) key: SealKey,
-    pub(crate) vault: VaultId,
-    pub(crate) lookup: OneDevice,
-    pub(crate) head: LogHead,
+/// The keys, device and vault of the bench log: fixed values, so any process has them.
+pub(crate) struct Material {
+    key: SealKey,
+    signer: SigningKey,
+    device: DeviceId,
+    vault: VaultId,
 }
 
-impl Built {
-    pub(crate) fn log(&self) -> Log<'_> {
+impl Material {
+    pub(crate) fn new() -> Self {
+        Self {
+            key: SealKey::from_bytes([5; 32]).expect("key"),
+            signer: SigningKey::from_seed(&[3; 32]).expect("seed"),
+            device: DeviceId::try_from_bytes([4; 16]).expect("id"),
+            vault: VaultId::try_from_bytes([9; 16]).expect("id"),
+        }
+    }
+
+    pub(crate) fn lookup(&self) -> OneDevice {
+        OneDevice {
+            key: self.signer.verifying_key(),
+            device: self.device,
+        }
+    }
+
+    pub(crate) fn log<'a>(&'a self, backend: &'a dyn Backend, lookup: &'a OneDevice) -> Log<'a> {
         Log::new(
-            &self.backend,
+            backend,
             LogKeys {
                 vault_id: self.vault,
                 key: &self.key,
             },
-            &self.lookup,
+            lookup,
         )
     }
-}
 
-pub(crate) fn build() -> Built {
-    let backend = MemoryBackend::new();
-    let key = SealKey::random().expect("key");
-    let signer = SigningKey::random().expect("key");
-    let device = DeviceId::try_from_bytes([4; 16]).expect("id");
-    let vault = VaultId::try_from_bytes([9; 16]).expect("id");
-    let lookup = OneDevice {
-        key: signer.verifying_key(),
-        device,
-    };
-    let mut built = Built {
-        backend,
-        key,
-        vault,
-        lookup,
-        head: LogHead {
-            seq: crypthix_types::id::LogSeq::try_new(1).expect("seq"),
-            hash: LogEntryId::try_from_bytes([1; 32]).expect("hash"),
-        },
-    };
-    let object = ObjectId::try_from_bytes([7; 16]).expect("id");
-    let entry_signer = EntrySigner {
-        key: &signer,
-        device_id: device,
-    };
-    let mut tail = Tail::empty();
-    let mut done = 0_u64;
-    let mut root = 1_u64;
-    while done < ENTRIES {
-        let drafts: Vec<Draft> = (0..PER_SEGMENT)
-            .map(|n| Draft {
-                kind: KIND_PUT,
-                details: put_details(&object, done + n as u64 + 1).expect("details"),
-            })
-            .collect();
-        let stamp = Stamp {
-            time: 1_700_000_000 + root,
-            root_seq: RootSeq::try_new(root).expect("seq"),
+    /// Appends [`ENTRIES`] entries to `backend`, each segment through the production append,
+    /// and returns the head.
+    pub(crate) fn build(&self, backend: &dyn Backend) -> LogHead {
+        let lookup = self.lookup();
+        let log = self.log(backend, &lookup);
+        let object = ObjectId::try_from_bytes([7; 16]).expect("id");
+        let entry_signer = EntrySigner {
+            key: &self.signer,
+            device_id: self.device,
         };
-        let appended = built
-            .log()
-            .append(&entry_signer, &tail, stamp, &drafts)
-            .expect("append");
-        tail = appended.tail;
-        built.head = appended.head;
-        done += PER_SEGMENT as u64;
-        root += 1;
+        let mut tail = Tail::empty();
+        let (mut done, mut root) = (0_u64, 1_u64);
+        let mut head = None;
+        while done < ENTRIES {
+            let drafts: Vec<Draft> = (0..PER_SEGMENT)
+                .map(|n| Draft {
+                    kind: KIND_PUT,
+                    details: put_details(&object, done + n as u64 + 1).expect("details"),
+                })
+                .collect();
+            let stamp = Stamp {
+                time: 1_700_000_000 + root,
+                root_seq: RootSeq::try_new(root).expect("seq"),
+            };
+            let appended = log
+                .append(&entry_signer, &tail, stamp, &drafts)
+                .expect("append");
+            tail = appended.tail;
+            head = Some(appended.head);
+            done += PER_SEGMENT as u64;
+            root += 1;
+        }
+        head.expect("a head")
     }
-    built
 }

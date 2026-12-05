@@ -618,6 +618,45 @@ fn log_verify_names_the_first_bad_entry_with_exit_code_3() {
 }
 
 #[test]
+fn log_all_prints_each_line_as_it_walks_and_a_damaged_chain_shows_the_newer_entries_first() {
+    let store = vault("log-all");
+    let src = store.join("in.bin");
+    std::fs::write(&src, b"one").expect("writes");
+    for name in ["a", "b", "c"] {
+        assert_eq!(
+            run(&store, &["put", src.to_str().expect("utf8"), name], &pass()).code,
+            0
+        );
+    }
+    let all = run(&store, &["log", "--all"], &pass());
+    assert_eq!(all.code, 0, "{}", all.err);
+    let shown = text(&all);
+    assert_eq!(
+        shown.lines().count(),
+        5,
+        "four entries and the summary: {shown}"
+    );
+    // Newest first, and the default list holds the same lines (there are fewer than 20).
+    assert!(shown.starts_with("4 root 4 "), "{shown}");
+    assert_eq!(text(&run(&store, &["log"], &pass())), shown);
+    // Entry 2 damaged: the walk has printed entries 4 and 3 when it reaches it, and ends with
+    // exit code 3 naming the entry; the plain list prints nothing, since it prints after the check.
+    let middle = segments(&store)[1].clone();
+    let mut bytes = std::fs::read(&middle).expect("reads");
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    std::fs::write(&middle, bytes).expect("damages");
+    let r = run(&store, &["log", "--all"], &pass());
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert!(r.err.contains("entry 2"), "{}", r.err);
+    let shown = text(&r);
+    assert_eq!(shown.lines().count(), 2, "{shown}");
+    assert!(shown.starts_with("4 root 4 "), "{shown}");
+    let plain = run(&store, &["log"], &pass());
+    assert_eq!((plain.code, text(&plain).as_str()), (3, ""));
+}
+
+#[test]
 fn a_log_with_its_newest_segment_removed_is_a_rollback_with_exit_code_3() {
     let store = vault("log-cut");
     let src = store.join("in.bin");

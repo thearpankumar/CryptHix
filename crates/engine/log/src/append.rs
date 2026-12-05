@@ -116,15 +116,42 @@ impl<'a> Log<'a> {
         })
     }
 
-    /// Appends `drafts`, in order, as one segment: sealed, signed, written once, read back
-    /// uncached and checked as a reader would. Nothing is written if a draft is refused.
+    /// Appends `drafts`, in order: sealed, signed, written once, read back uncached and checked
+    /// as a reader would. A segment holds at most [`MAX_SEGMENT_ENTRIES`] entries, so more drafts
+    /// go into several segments, each written and checked before the next is sealed on top of
+    /// it, in the order of the chain; a root that commits to the last one commits to all. A
+    /// crash between segments leaves segments no root names, which are harmless (FS-87).
+    /// [`Appended::key`] is the last segment and [`Appended::entries`] counts all the entries.
+    /// Nothing is written if a draft is refused in the first segment.
     ///
     /// # Errors
     ///
-    /// `Schema` for no draft, `Limit` for more than the segment holds, a quota that is full or a
-    /// sequence number that would overflow, a failed write or read-back (`Binding` for bytes that
-    /// are not the ones written), and the errors of the checks.
+    /// `Schema` for no draft, `Limit` for a quota that is full or a sequence number that would
+    /// overflow, a failed write or read-back (`Binding` for bytes that are not the ones written),
+    /// and the errors of the checks.
     pub fn append(
+        &self,
+        signer: &EntrySigner<'_>,
+        tail: &Tail,
+        stamp: Stamp,
+        drafts: &[Draft],
+    ) -> Result<Appended, LogError> {
+        let mut done: Option<Appended> = None;
+        let mut total: u64 = 0;
+        for chunk in drafts.chunks(MAX_SEGMENT_ENTRIES) {
+            let from = done.as_ref().map_or(tail, |appended| &appended.tail);
+            let appended = self.append_segment(signer, from, stamp, chunk)?;
+            total = total.saturating_add(appended.entries);
+            done = Some(appended);
+        }
+        let mut appended =
+            done.ok_or_else(|| LogError::new(None, Cause::Format(FormatError::Schema)))?;
+        appended.entries = total;
+        Ok(appended)
+    }
+
+    /// One segment of at most [`MAX_SEGMENT_ENTRIES`] drafts.
+    fn append_segment(
         &self,
         signer: &EntrySigner<'_>,
         tail: &Tail,
@@ -149,7 +176,7 @@ impl<'a> Log<'a> {
         let mut used = tail.used;
         let mut envelopes: Vec<Vec<u8>> = Vec::with_capacity(drafts.len());
         let mut last = None;
-        for draft in drafts {
+        for (index, draft) in drafts.iter().enumerate() {
             let link = Link {
                 seq,
                 prev_hash,
@@ -168,8 +195,10 @@ impl<'a> Log<'a> {
             envelopes.push(envelope);
             last = Some(LogHead { seq, hash });
             prev_hash = Some(hash);
-            if drafts.len() > 1 {
-                seq = seq.checked_next().unwrap_or(seq);
+            if index + 1 < drafts.len() {
+                seq = seq
+                    .checked_next()
+                    .ok_or_else(|| fail(Some(seq), Cause::Format(FormatError::Limit)))?;
             }
         }
         let head = last.ok_or_else(|| fail(None, Cause::Format(FormatError::Schema)))?;
@@ -376,17 +405,12 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_for_no_draft_too_many_drafts_or_a_refused_draft() {
+    fn nothing_is_written_for_no_draft_or_a_refused_draft() {
         let f = Fixture::new();
         let err = |result: Result<Appended, LogError>| result.expect_err("refused").format();
         assert_eq!(
             err(append(&f, &Tail::empty(), 1, &[])),
             Some(FormatError::Schema)
-        );
-        let many: Vec<Draft> = (0..=MAX_SEGMENT_ENTRIES).map(|_| put(1)).collect();
-        assert_eq!(
-            err(append(&f, &Tail::empty(), 1, &many)),
-            Some(FormatError::Limit)
         );
         let exact: Vec<Draft> = (0..MAX_SEGMENT_ENTRIES).map(|_| put(1)).collect();
         assert_eq!(segments(&f.backend), Vec::<StoreKey>::new());
@@ -404,6 +428,36 @@ mod tests {
         );
         let done = append(&f, &Tail::empty(), 1, &exact).expect("exactly the limit");
         assert_eq!(done.entries, MAX_SEGMENT_ENTRIES as u64);
+    }
+
+    #[test]
+    fn more_drafts_than_a_segment_holds_go_into_chained_segments() {
+        // A commit may make more objects than one segment holds (4,097 puts): the entries go
+        // into two segments that chain, and read_tail of the last head checks the last one.
+        let f = Fixture::new();
+        let many: Vec<Draft> = (0..=MAX_SEGMENT_ENTRIES).map(|_| put(1)).collect();
+        let done = append(&f, &Tail::empty(), 1, &many).expect("two segments");
+        assert_eq!(done.entries, MAX_SEGMENT_ENTRIES as u64 + 1);
+        assert_eq!(done.head.seq.get(), MAX_SEGMENT_ENTRIES as u64 + 1);
+        let keys = segments(&f.backend);
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&done.key));
+        let lookup = f.lookup();
+        let tail = f.log(&lookup).read_tail(done.head).expect("reads");
+        assert_eq!(tail, done.tail);
+    }
+
+    #[test]
+    fn a_sequence_number_that_would_overflow_is_a_limit_and_nothing_is_written() {
+        let f = Fixture::new();
+        let head = LogHead {
+            seq: LogSeq::try_new(u64::MAX - 1).expect("a sequence number"),
+            hash: LogEntryId::try_from_bytes([7; 32]).expect("hash"),
+        };
+        let tail = Tail::for_test(Some(head), Used::default());
+        let refused = append(&f, &tail, 1, &[put(1), put(2)]).expect_err("overflow");
+        assert_eq!(refused.format(), Some(FormatError::Limit));
+        assert_eq!(segments(&f.backend).len(), 0);
     }
 
     #[test]

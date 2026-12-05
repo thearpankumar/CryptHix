@@ -120,13 +120,11 @@ impl VerifiedDeviceSet {
                 2 => DeviceStatus::Revoked,
                 _ => return Err(FormatError::Schema.into()),
             };
-            match (entry.optional(-4)?, status) {
-                (None, _) => {}
-                (Some(at), DeviceStatus::Revoked) => {
-                    RootSeq::try_new(at.uint()?)?;
-                }
+            let revoked_at = match (entry.optional(-4)?, status) {
+                (None, _) => None,
+                (Some(at), DeviceStatus::Revoked) => Some(RootSeq::try_new(at.uint()?)?),
                 (Some(_), _) => return Err(FormatError::Schema.into()),
-            }
+            };
             entry.finish()?;
             if devices
                 .last()
@@ -138,6 +136,7 @@ impl VerifiedDeviceSet {
                 device_id,
                 cert_hash,
                 status,
+                revoked_at,
             });
         }
         map.finish()?;

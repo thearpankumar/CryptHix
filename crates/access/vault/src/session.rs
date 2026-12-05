@@ -425,9 +425,18 @@ fn open_log(
         },
         &lookup,
     );
-    log.read_tail(head)
-        .map(Some)
-        .map_err(|error| VaultError::Damage(format!("genome log: {error}")))
+    let tail = log
+        .read_tail(head)
+        .map_err(|error| VaultError::Damage(format!("genome log: {error}")))?;
+    // A head that moved on must descend from the one this device saw: another history that
+    // reaches a higher sequence number is a fork too (FS-85).
+    if let Some(seen) = state.and_then(|state| state.last_log)
+        && seen.seq < head.seq
+    {
+        log.check_seen(head, seen)
+            .map_err(|error| VaultError::Damage(format!("genome log: {error}")))?;
+    }
+    Ok(Some(tail))
 }
 
 /// Opens `vault_id` in `backend` and `fs` to its newest root, verified against the stored

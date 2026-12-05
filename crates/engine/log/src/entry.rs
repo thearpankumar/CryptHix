@@ -5,7 +5,7 @@ use crypthix_crypto::cx_aead::{self, NonceKind, OpenError, SealError};
 use crypthix_crypto::hash;
 use crypthix_crypto::key::SealKey;
 use crypthix_crypto::label::{AadLabel, HashLabel, SigLabel};
-use crypthix_crypto::sign::{Signature, SigningKey, VerifyError, VerifyingKey};
+use crypthix_crypto::sign::{CertifiedSigner, Signature, SigningKey, VerifyError};
 use crypthix_types::cbor::{Decoder, Document, Encoder, Limits, RawItem};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceId, KeyId, LogEntryId, LogSeq, RootSeq, VaultId};
@@ -47,18 +47,17 @@ pub trait SignerLookup {
     ///
     /// # Errors
     ///
-    /// `CertChain` for a key no valid certificate holds with `sign-log` or that is stale,
-    /// `Revoked` for a revoked device.
+    /// `CertChain` for a key no valid certificate holds with `sign-log` or that is stale.
     fn signer(&self, signer: &KeyId) -> Result<CertifiedSigner, FormatError>;
-}
 
-/// A key that a verified certificate holds with `sign-log`.
-#[derive(Clone, Copy, Debug)]
-pub struct CertifiedSigner {
-    /// The certificate's `sig_pk`.
-    pub key: VerifyingKey,
-    /// The certificate's `device_id`, which an entry's `device_id` must equal.
-    pub device_id: DeviceId,
+    /// The first root a revoked device may no longer sign entries for: an entry of that device
+    /// whose `root_seq` is at or above it is `Revoked`, and the entries it signed for earlier
+    /// roots stay part of the history (a revocation does not poison what was true before it).
+    /// `None` for a device that is active. The default says every device is active.
+    fn revoked_at(&self, device: &DeviceId) -> Option<RootSeq> {
+        let _ = device;
+        None
+    }
 }
 
 /// What a caller asks to be logged.
@@ -294,13 +293,14 @@ pub(crate) fn open_entry(
             VerifyError::Memory(_) => (None, Cause::Resource("protected memory")),
             _ => unseen(FormatError::Signature),
         })?;
-    open_body(keys, &certified, body, envelope)
+    open_body(keys, lookup, &certified, body, envelope)
 }
 
 /// The rest of [`open_entry`], after the signature holds: the body is decoded (under the limits
 /// of FS-11 again, FS-08), then bound, opened and checked.
 fn open_body(
     keys: &LogKeys<'_>,
+    lookup: &dyn SignerLookup,
     certified: &CertifiedSigner,
     body: &[u8],
     envelope: &[u8],
@@ -342,6 +342,14 @@ fn open_body(
     // authenticity here (FS-15).
     if vault != keys.vault_id || device != certified.device_id {
         return Err(at(FormatError::Binding));
+    }
+    // FS-77: a device that a set revoked signs nothing for the root that revoked it or any later
+    // one; what it signed before stays valid.
+    if lookup
+        .revoked_at(&certified.device_id)
+        .is_some_and(|revoked| root_seq >= revoked)
+    {
+        return Err(at(FormatError::Revoked));
     }
     if sealed.len() > MAX_SEALED_LEN {
         return Err(at(FormatError::Limit));
@@ -749,6 +757,49 @@ mod tests {
         let bytes = assemble(&f.signer, &fields(&f, 1, None), &huge).expect("assembles");
         assert_eq!(
             err(open(&f, &f.lookup(), &bytes)),
+            Cause::Format(FormatError::Limit)
+        );
+    }
+
+    #[test]
+    fn the_caps_are_tested_at_their_value_and_one_above() {
+        let f = Fixture::new();
+        // The sealed body: MAX_SEALED_LEN bytes get as far as the seal (and fail it), one more
+        // is `Limit` before it is opened.
+        let at_cap = vec![0xaa; MAX_SEALED_LEN];
+        let bytes = assemble(&f.signer, &fields(&f, 1, None), &at_cap).expect("assembles");
+        assert_eq!(
+            err(open(&f, &f.lookup(), &bytes)),
+            Cause::Format(FormatError::Decrypt)
+        );
+        let over = vec![0xaa; MAX_SEALED_LEN + 1];
+        let bytes = assemble(&f.signer, &fields(&f, 1, None), &over).expect("assembles");
+        assert_eq!(
+            err(open(&f, &f.lookup(), &bytes)),
+            Cause::Format(FormatError::Limit)
+        );
+        // The envelope: a body of any bytes, sized so the envelope is exactly MAX_ENTRY_LEN
+        // bytes, is refused for its signature and not its size; one byte more is `Limit`.
+        let envelope = |body_len: usize| {
+            let mut e = Encoder::new();
+            e.array(|e| {
+                e.bytes(&vec![0; body_len]);
+                e.bytes(f.signer.verifying_key().key_id().as_bytes());
+                e.bytes(&[0; 64]);
+                Ok(())
+            })
+            .expect("encodes");
+            e.finish(&Limits::FORMAT_0).expect("bytes")
+        };
+        let body_len = 8000 + (MAX_ENTRY_LEN - envelope(8000).len());
+        assert_eq!(envelope(body_len).len(), MAX_ENTRY_LEN);
+        assert_eq!(
+            err(open(&f, &f.lookup(), &envelope(body_len))),
+            Cause::Format(FormatError::Signature)
+        );
+        assert_eq!(envelope(body_len + 1).len(), MAX_ENTRY_LEN + 1);
+        assert_eq!(
+            err(open(&f, &f.lookup(), &envelope(body_len + 1))),
             Cause::Format(FormatError::Limit)
         );
     }

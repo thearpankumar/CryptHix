@@ -297,6 +297,21 @@ fn a_device_that_saw_another_log_head_refuses_the_vault() {
     retrust_state(&fs, &good.ctx.state_key, &state.with_last_log(Some(ahead))).expect("writes");
     let text = opened(&path, &id).err().expect("refused").to_string();
     assert!(text.contains("Rollback"), "{text}");
+    // A head that moved on along another history: the device saw entry 1 with another hash, and
+    // the root's head is entry 2, which does not descend from it (FS-85).
+    let earlier = LogHead {
+        seq: LogSeq::try_new(1).expect("seq"),
+        hash: LogEntryId::try_from_bytes([0xdd; 32]).expect("hash"),
+    };
+    let state = good.state.clone().expect("state");
+    retrust_state(
+        &fs,
+        &good.ctx.state_key,
+        &state.with_last_log(Some(earlier)),
+    )
+    .expect("writes");
+    let text = opened(&path, &id).err().expect("refused").to_string();
+    assert!(text.contains("Fork"), "{text}");
 }
 
 #[test]
@@ -308,4 +323,50 @@ fn a_vault_without_a_log_says_so() {
     let error = verify_log(&backend, &opened, &mut |_| {}).expect_err("no log");
     assert!(error.to_string().contains("no genome log"), "{error}");
     let _ = Duration::from_secs(1);
+}
+
+#[test]
+fn a_commit_of_more_puts_than_a_segment_holds_is_logged_in_chained_segments() {
+    // 4,097 puts in one commit (a segment holds 4,096 entries): the entries chain over two
+    // segments, the root commits to the last, and the whole chain verifies.
+    const FILES: usize = 4_097;
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let wanted = 20_000.min(limit.maximum.unwrap_or(20_000));
+    rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: Some(wanted),
+            maximum: limit.maximum,
+        },
+    )
+    .expect("raises the descriptor limit");
+    let (path, id) = make("many");
+    let source = path.join("one-source");
+    fs::write(&source, b"x").expect("source");
+    let mut vault = held(&path, &id);
+    let jobs: Vec<PutJob> = (0..FILES)
+        .map(|n| PutJob {
+            path: IndexPath::try_new(format!("d{}/f{n}", n / 100).as_bytes()).expect("path"),
+            class: ObjectClass::Ordinary,
+            source: File::open(&source).expect("open"),
+        })
+        .collect();
+    vault
+        .commit_group(jobs, NOW)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (_, report) = vault.log(0).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(report.entries, FILES as u64 + 1);
+    assert_eq!(report.head_seq, FILES as u64 + 1);
+    assert_eq!(
+        report.segments, 3,
+        "the first entry, then two segments of the commit"
+    );
+    assert_eq!(segment_files(&path).len(), 3);
+    drop(vault);
+    // A reopened vault reads the head segment and continues.
+    let mut vault = held(&path, &id);
+    vault
+        .commit_group(vec![job(&path, "after.txt", b"y")], NOW + 1)
+        .expect("continues");
+    assert_eq!(report_of(&vault).1.entries, FILES as u64 + 2);
 }

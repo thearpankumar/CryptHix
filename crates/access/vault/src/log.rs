@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::fmt::Write;
 
-use crypthix_core::root::{DeviceStatus, VerifiedCertificate, VerifiedDeviceSet};
+use crypthix_core::root::{DeviceSetEntry, DeviceStatus, VerifiedCertificate, VerifiedDeviceSet};
 use crypthix_core::write::{CommitFacts, CommitLog};
 use crypthix_crypto::hash::Hash32;
 use crypthix_log::{
@@ -13,13 +13,14 @@ use crypthix_log::{
 };
 use crypthix_types::backend::Backend;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{KeyId, LogHead, VaultId};
+use crypthix_types::id::{DeviceId, KeyId, LogHead, RootSeq, VaultId};
 
 use crate::error::VaultError;
 use crate::session::{Ctx, Opened, hex};
 
 /// Who may sign entries: the certificates of the devices of the verified set, each newest and
-/// with `sign-log` (FS-76), and a device that the set lists as active.
+/// with `sign-log` (FS-76). A device the set lists as revoked signs nothing from the root that
+/// revoked it on, and what it signed before still verifies.
 pub struct CertLookup<'a> {
     vault_id: VaultId,
     certificates: &'a [VerifiedCertificate],
@@ -48,6 +49,16 @@ impl<'a> CertLookup<'a> {
     }
 }
 
+impl CertLookup<'_> {
+    fn entry_of(&self, device: &DeviceId) -> Option<&DeviceSetEntry> {
+        self.set
+            .facts()
+            .devices
+            .iter()
+            .find(|entry| entry.device_id == *device)
+    }
+}
+
 impl SignerLookup for CertLookup<'_> {
     fn signer(&self, signer: &KeyId) -> Result<CertifiedSigner, FormatError> {
         // Key IDs are compared in constant time (FS-15).
@@ -62,20 +73,20 @@ impl SignerLookup for CertLookup<'_> {
             })
             .ok_or(FormatError::CertChain)?;
         let certified = certificate.log_signer(&self.vault_id)?;
-        match self
-            .set
-            .facts()
-            .devices
-            .iter()
-            .find(|entry| entry.device_id == certified.device_id)
-            .map(|entry| entry.status)
-        {
-            Some(DeviceStatus::Active) => Ok(CertifiedSigner {
-                key: certified.key,
-                device_id: certified.device_id,
-            }),
-            Some(_) => Err(FormatError::Revoked),
-            None => Err(FormatError::CertChain),
+        // A revoked device is still a signer of what it signed before its revocation
+        // (`revoked_at`); a device the set does not list is no signer at all.
+        self.entry_of(&certified.device_id)
+            .map(|_| certified)
+            .ok_or(FormatError::CertChain)
+    }
+
+    fn revoked_at(&self, device: &DeviceId) -> Option<RootSeq> {
+        let entry = self.entry_of(device)?;
+        match entry.status {
+            DeviceStatus::Active => None,
+            // A revocation that names no root (the format does not require one) refuses every
+            // entry, the safer reading.
+            _ => Some(entry.revoked_at.unwrap_or(RootSeq::FIRST)),
         }
     }
 }
@@ -189,14 +200,17 @@ pub fn commit_failure(
     }
 }
 
-/// The entries of a commit: a Put for each version it made, else the Rotate of a rotation, else
-/// a Commit that says how many changes it made (FS-84: objects, never paths).
+/// The entries of a commit: a Put for each version it made, and, when it gave more changes than
+/// it made versions (removals, renames and folders), a Commit that counts the others; else the
+/// Rotate of a rotation, else a Commit that counts the changes (FS-84: objects, never paths).
+/// No Delete is written: a removal of a folder covers an unbounded number of objects, which a
+/// commit does not list, so only their count is logged (R-43).
 fn drafts_of(facts: &CommitFacts<'_>) -> Result<Vec<Draft>, FormatError> {
     use crypthix_log::{
         KIND_COMMIT, KIND_PUT, KIND_ROTATE, commit_details, put_details, rotate_details,
     };
     if !facts.objects.is_empty() {
-        return facts
+        let mut drafts = facts
             .objects
             .iter()
             .map(|object| {
@@ -205,7 +219,16 @@ fn drafts_of(facts: &CommitFacts<'_>) -> Result<Vec<Draft>, FormatError> {
                     details: put_details(&object.object_id, object.object_version)?,
                 })
             })
-            .collect();
+            .collect::<Result<Vec<Draft>, FormatError>>()?;
+        let made = u64::try_from(facts.objects.len()).unwrap_or(u64::MAX);
+        let others = facts.changes.saturating_sub(made);
+        if others > 0 {
+            drafts.push(Draft {
+                kind: KIND_COMMIT,
+                details: commit_details(others)?,
+            });
+        }
+        return Ok(drafts);
     }
     let draft = match facts.rotation {
         Some(rotation) => Draft {
@@ -345,4 +368,62 @@ pub fn verify_log(
         ordinary_bytes: report.used.ordinary,
         protected_bytes: report.used.protected,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crypthix_core::write::{CommitFacts, MadeObject, Rotation};
+    use crypthix_log::{KIND_COMMIT, KIND_PUT, KIND_ROTATE};
+    use crypthix_types::id::{Epoch, ObjectId, RootSeq};
+
+    use super::drafts_of;
+
+    fn made(n: u8) -> MadeObject {
+        MadeObject {
+            object_id: ObjectId::try_from_bytes([n; 16]).expect("id"),
+            object_version: 1,
+        }
+    }
+
+    fn facts(objects: &[MadeObject], changes: u64, rotation: Option<Rotation>) -> CommitFacts<'_> {
+        CommitFacts {
+            root_seq: RootSeq::FIRST,
+            objects,
+            changes,
+            rotation,
+        }
+    }
+
+    #[test]
+    fn puts_are_logged_one_each_and_the_other_changes_of_the_commit_are_counted() {
+        let objects = [made(1), made(2)];
+        let kinds = |drafts: Vec<crypthix_log::Draft>| -> Vec<u64> {
+            drafts.iter().map(|draft| draft.kind).collect()
+        };
+        // Only puts: one Put each, nothing else.
+        assert_eq!(
+            kinds(drafts_of(&facts(&objects, 2, None)).expect("drafts")),
+            vec![KIND_PUT, KIND_PUT]
+        );
+        // Two puts and three removals or renames: the removals are not lost from the timeline.
+        let mixed = drafts_of(&facts(&objects, 5, None)).expect("drafts");
+        assert_eq!(kinds(mixed.clone()), vec![KIND_PUT, KIND_PUT, KIND_COMMIT]);
+        assert_eq!(
+            crypthix_log::describe(KIND_COMMIT, &mixed[2].details),
+            "Commit of 3 changes"
+        );
+        // No object at all: one Commit with the count, or the Rotate of a rotation.
+        assert_eq!(
+            kinds(drafts_of(&facts(&[], 4, None)).expect("drafts")),
+            vec![KIND_COMMIT]
+        );
+        let rotation = Rotation {
+            from: Epoch::try_new(1).expect("epoch"),
+            to: Epoch::try_new(2).expect("epoch"),
+        };
+        assert_eq!(
+            kinds(drafts_of(&facts(&[], 0, Some(rotation))).expect("drafts")),
+            vec![KIND_ROTATE]
+        );
+    }
 }

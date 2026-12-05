@@ -6,8 +6,8 @@ use crypthix_testkit::MemoryBackend;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceId, KeyId, VaultId};
 
-use crate::entry::CertifiedSigner;
 use crate::{Draft, EntrySigner, Log, LogKeys, SignerLookup, Stamp, details};
+use crypthix_crypto::sign::CertifiedSigner;
 
 pub(crate) struct Fixture {
     pub(crate) backend: MemoryBackend,
@@ -22,6 +22,7 @@ pub(crate) struct OneDevice {
     pub(crate) key: VerifyingKey,
     pub(crate) device: DeviceId,
     pub(crate) allowed: bool,
+    pub(crate) revoked_at: Option<crypthix_types::id::RootSeq>,
 }
 
 impl SignerLookup for OneDevice {
@@ -33,6 +34,10 @@ impl SignerLookup for OneDevice {
             key: self.key,
             device_id: self.device,
         })
+    }
+
+    fn revoked_at(&self, device: &DeviceId) -> Option<crypthix_types::id::RootSeq> {
+        self.revoked_at.filter(|_| *device == self.device)
     }
 }
 
@@ -52,6 +57,7 @@ impl Fixture {
             key: self.signer.verifying_key(),
             device: self.device,
             allowed: true,
+            revoked_at: None,
         }
     }
 

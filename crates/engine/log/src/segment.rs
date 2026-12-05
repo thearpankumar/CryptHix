@@ -212,4 +212,22 @@ mod tests {
         assert!(big.len() > MAX_ENTRY_LEN);
         assert_eq!(frame_segment(&[big]), Err(FormatError::Limit));
     }
+
+    #[test]
+    fn an_entry_of_exactly_the_cap_is_framed_and_parsed_and_one_more_byte_is_limit() {
+        let item = |len: usize| {
+            // A byte string holds `len - 3` bytes behind a 3-byte head.
+            let mut e = Encoder::new();
+            e.bytes(&vec![0; len - 3]);
+            e.finish(&Limits::FORMAT_0).expect("bytes")
+        };
+        let exact = item(MAX_ENTRY_LEN);
+        assert_eq!(exact.len(), MAX_ENTRY_LEN);
+        let file = frame_segment(&[exact]).expect("exactly the cap frames");
+        assert_eq!(parse_segment(&file).map(|items| items.len()), Ok(1));
+        assert_eq!(
+            frame_segment(&[item(MAX_ENTRY_LEN + 1)]),
+            Err(FormatError::Limit)
+        );
+    }
 }

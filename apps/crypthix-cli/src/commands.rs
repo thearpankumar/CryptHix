@@ -667,21 +667,29 @@ fn verify(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
 pub(crate) const LOG_LISTED: usize = 20;
 
 /// The whole chain of the genome log is checked (the signatures, the links, the bytes used, the
-/// root's head and the head this device saw), then the newest entries are listed, newest first;
-/// damage names the newest entry that fails and ends with exit code 3.
+/// root's head and the head this device saw) and the newest entries are listed, newest first;
+/// damage names the newest entry that fails and ends with exit code 3. The 20 newest entries
+/// are held and printed when the check has passed; `--all` prints each line as the walk reaches
+/// it, so memory does not grow with the log, and a damaged chain then shows the entries above
+/// the bad one before the error.
 fn log(global: &Global, verify: bool, all: bool, out: &mut dyn Write) -> Result<(), CliError> {
     let session = open_session(global, Access::Read)?;
-    let limit = if verify || all {
-        usize::MAX
-    } else {
-        LOG_LISTED
-    };
     let mut listed = Vec::new();
+    let mut written: Result<(), CliError> = Ok(());
     let report = crypthix_vault::log::verify_log(&session.backend, &session.opened, &mut |line| {
-        if !verify && listed.len() < limit {
+        if verify {
+            return;
+        }
+        if all {
+            if written.is_ok() {
+                written = say(out, &format!("{line}\n"));
+            }
+        } else if listed.len() < LOG_LISTED {
             listed.push(line.to_string());
         }
-    })?;
+    });
+    written?;
+    let report = report?;
     for line in listed {
         say(out, &format!("{line}\n"))?;
     }

@@ -199,6 +199,7 @@ fn trust() -> Trust {
                 device_id,
                 cert_hash: hash_of(9),
                 status: DeviceStatus::Active,
+                revoked_at: None,
             }],
         }),
         certificates: [VerifiedCertificate::from_verified(

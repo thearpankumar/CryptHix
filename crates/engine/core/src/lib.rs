@@ -156,7 +156,7 @@
 //!     vault_id,
 //!     seq: DeviceSetSeq::try_new(6)?,
 //!     hash: hash(7)?,
-//!     devices: vec![DeviceSetEntry { device_id, cert_hash: hash(9)?, status: DeviceStatus::Active }],
+//!     devices: vec![DeviceSetEntry { device_id, cert_hash: hash(9)?, status: DeviceStatus::Active, revoked_at: None }],
 //! });
 //! let certificates = [VerifiedCertificate::from_verified(
 //!     signer.verifying_key(), vault_id, device_id, hash(9)?, 0b11,

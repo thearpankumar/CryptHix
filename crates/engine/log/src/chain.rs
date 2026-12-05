@@ -24,6 +24,55 @@ pub struct ChainReport {
 }
 
 impl Log<'_> {
+    /// Checks that the head `seen` (the `last_log` of the device state) is an entry of the chain
+    /// that ends at `head`, with the same hash: walks back from `head` one segment at a time,
+    /// checking each in full, and stops at the segment that holds `seen`, so a device whose head
+    /// is one root behind reads one or two segments and no more than the entries since it last
+    /// saw the log. A head that moved on along another history is a fork the equal-sequence
+    /// check alone does not see (FS-85).
+    ///
+    /// # Errors
+    ///
+    /// `Rollback` for a `seen` beyond `head` or a chain with no entry at its sequence number,
+    /// `Fork` for another hash there, and the errors of the segments walked.
+    pub fn check_seen(&self, head: LogHead, seen: LogHead) -> Result<(), LogError> {
+        let rollback = |seq| LogError::new(Some(seq), Cause::Format(FormatError::Rollback));
+        if seen.seq > head.seq {
+            return Err(rollback(head.seq));
+        }
+        let mut expect = head;
+        loop {
+            let key = StoreKey::LogSegment(expect.seq, expect.hash);
+            let file = self.fetch(&key, expect.seq)?;
+            let entries = self.check_segment(&file, Some(expect))?;
+            if let Some(found) = entries.iter().find(|entry| entry.seq == seen.seq) {
+                return if same(&found.hash, &seen.hash) {
+                    Ok(())
+                } else {
+                    Err(LogError::new(
+                        Some(found.seq),
+                        Cause::Format(FormatError::Fork),
+                    ))
+                };
+            }
+            let first = entries.first().ok_or_else(|| {
+                LogError::new(Some(expect.seq), Cause::Format(FormatError::Schema))
+            })?;
+            // The sequence numbers are contiguous, so a segment that starts at or below `seen`
+            // holds it; a chain that begins above it has no such entry.
+            let (Some(prev_hash), Some(below)) = (
+                first.prev_hash,
+                LogSeq::try_new(first.seq.get().saturating_sub(1)).ok(),
+            ) else {
+                return Err(rollback(first.seq));
+            };
+            expect = LogHead {
+                seq: below,
+                hash: prev_hash,
+            };
+        }
+    }
+
     /// Checks the whole chain from `head` down to entry 1, one segment at a time (memory does not
     /// grow with the log), and calls `visit` with each entry, newest first.
     ///
@@ -130,10 +179,9 @@ impl Log<'_> {
 mod tests {
     use std::ops::ControlFlow;
 
-    use crypthix_testkit::MemoryBackend;
     use crypthix_types::backend::{Backend, ListEntry};
     use crypthix_types::format_error::FormatError;
-    use crypthix_types::id::{LogEntryId, LogSeq};
+    use crypthix_types::id::{LogEntryId, LogSeq, RootSeq};
     use crypthix_types::store_key::{StoreKey, StorePrefix};
 
     use super::*;
@@ -252,11 +300,6 @@ mod tests {
             Cause::Format(FormatError::Rollback)
         );
         // Another entry at a sequence number the device saw is a fork.
-        let other = Fixture {
-            backend: MemoryBackend::new(),
-            ..Fixture::new()
-        };
-        let _ = other;
         let forged = LogHead {
             seq: done[1].head.seq,
             hash: LogEntryId::try_from_bytes([7; 32]).expect("hash"),
@@ -428,5 +471,82 @@ mod tests {
             })
             .expect("lists");
         assert_eq!(listed, 2);
+    }
+
+    #[test]
+    fn a_head_that_moved_on_must_descend_from_the_one_the_device_saw() {
+        let f = Fixture::new();
+        let a = three(&f);
+        let lookup = f.lookup();
+        let log = f.log(&lookup);
+        let signer = f.entry_signer();
+        // Another history that branches after entry 1 and gets further than the first.
+        let b2 = log
+            .append(&signer, &a[0].tail, stamp(2), &[put(9)])
+            .expect("appends");
+        let b3 = log
+            .append(&signer, &b2.tail, stamp(3), &[put(8)])
+            .expect("appends");
+        let b4 = log
+            .append(&signer, &b3.tail, stamp(4), &[put(7)])
+            .expect("appends");
+        let at = |head: LogHead, seen: LogHead| {
+            log.check_seen(head, seen)
+                .map_err(|e| (e.seq.map(LogSeq::get), e.cause))
+        };
+        // The same chain: the seen entry is the head, one back, or the first.
+        assert_eq!(at(a[2].head, a[2].head), Ok(()));
+        assert_eq!(at(a[2].head, a[1].head), Ok(()));
+        assert_eq!(at(a[2].head, a[0].head), Ok(()));
+        assert_eq!(at(b4.head, a[0].head), Ok(()));
+        assert_eq!(at(b4.head, b2.head), Ok(()));
+        // A head above the seen one that descends from another entry at its number is a fork.
+        assert_eq!(
+            at(b4.head, a[1].head),
+            Err((Some(2), Cause::Format(FormatError::Fork)))
+        );
+        assert_eq!(
+            at(b4.head, a[2].head),
+            Err((Some(3), Cause::Format(FormatError::Fork)))
+        );
+        // A head below the seen one is a rollback.
+        assert_eq!(
+            at(a[0].head, a[2].head),
+            Err((Some(1), Cause::Format(FormatError::Rollback)))
+        );
+    }
+
+    #[test]
+    fn a_revoked_device_keeps_what_it_signed_before_its_revocation() {
+        // FS-77: a revocation poisons nothing that was true before it. The device is revoked at
+        // root 3: its entries of roots 1 and 2 verify, one of root 3 or later is `Revoked`.
+        let f = Fixture::new();
+        let done = three(&f);
+        let mut lookup = f.lookup();
+        lookup.revoked_at = Some(RootSeq::try_new(3).expect("seq"));
+        let log = f.log(&lookup);
+        let verified = log.verify_chain(done[1].head, None, &mut |_| {});
+        assert_eq!(verified.expect("history before the revocation").entries, 2);
+        let refused = log
+            .verify_chain(done[2].head, None, &mut |_| {})
+            .expect_err("signed at the revoking root");
+        assert_eq!(
+            (refused.seq.map(LogSeq::get), refused.cause),
+            (Some(3), Cause::Format(FormatError::Revoked))
+        );
+        // A revoked device appends nothing new, whatever its key.
+        let refused = log
+            .append(&f.entry_signer(), &done[2].tail, stamp(4), &[put(4)])
+            .expect_err("revoked");
+        assert_eq!(refused.format(), Some(FormatError::Revoked));
+        // The same, revoked from root 1, refuses the whole history.
+        lookup.revoked_at = Some(RootSeq::FIRST);
+        assert_eq!(
+            f.log(&lookup)
+                .verify_chain(done[0].head, None, &mut |_| {})
+                .expect_err("revoked from the start")
+                .format(),
+            Some(FormatError::Revoked)
+        );
     }
 }
