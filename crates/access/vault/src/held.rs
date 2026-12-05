@@ -194,6 +194,42 @@ impl HeldVault {
         Ok(seq)
     }
 
+    /// Appends `entries` to the genome log in one commit that changes nothing else (approvals,
+    /// policy changes and denial summaries). They land with the root or not at all. Returns the
+    /// new root's sequence number.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]; the root this holds stays the old one when it fails, and a vault with no
+    /// log refuses.
+    pub fn append_log(
+        &mut self,
+        entries: Vec<crypthix_log::Draft>,
+        now: u64,
+    ) -> Result<u64, VaultError> {
+        self.check_current()?;
+        if self.opened.log_tail.is_none() {
+            return Err(VaultError::Failed(
+                "this vault has no genome log".to_owned(),
+            ));
+        }
+        let landed = flow::commit_with_entries(
+            &self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            Vec::<Change<'static>>::new(),
+            now,
+            entries,
+        )
+        .inspect_err(|error| self.note(error))?;
+        let seq = landed.root.root_seq().get();
+        self.opened.root = landed.root;
+        self.opened.state = Some(landed.state);
+        self.opened.log_tail = landed.log_tail;
+        Ok(seq)
+    }
+
     /// Writes the plaintext of `path` to `sink`, every chunk after its checks and the plaintext
     /// MAC last. Returns the length. The sink holds unverified bytes until this returns `Ok`.
     ///

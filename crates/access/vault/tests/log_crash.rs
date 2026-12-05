@@ -162,3 +162,71 @@ fn a_crash_at_every_step_of_a_rotation_leaves_the_log_whole_with_its_root() {
     })
     .unwrap_or_else(|message| panic!("{message}"));
 }
+
+#[test]
+fn a_crash_at_every_step_of_appended_entries_leaves_them_whole_with_their_root() {
+    let backend = LocalBackend::new(SimFs::with_layout());
+    let secret = secret();
+    let made = init_into(&backend, backend.fs(), &params(&secret)).expect("init");
+    let sheet = String::from_utf8(made.sheet.as_slice().to_vec()).expect("words");
+    let dir_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("lca-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_path);
+    std::fs::create_dir_all(&dir_path).expect("scratch");
+    let dir = VaultDir::create(&dir_path.join("v")).expect("dir");
+    let lock = dir.lock_writer().expect("lock");
+    let base = backend.fs().image(Image::Lost);
+    let run = |fs: SimFs, crash: Option<u64>| {
+        let backend = LocalBackend::new(fs);
+        let opened = open(&backend, &made.vault_id, &sheet).unwrap_or_else(|e| panic!("{e}"));
+        let before = backend.fs().ops();
+        if let Some(c) = crash {
+            backend.fs().crash_after(c);
+        }
+        let extra = vec![crypthix_log::Draft {
+            kind: crypthix_log::KIND_APPROVAL,
+            details: vec![0xa0],
+        }];
+        let result = flow::commit_with_entries(
+            &opened,
+            &lock,
+            &backend,
+            backend.fs(),
+            Vec::<crypthix_core::write::Change<'static>>::new(),
+            NOW + 1,
+            extra,
+        );
+        (backend, result.is_ok(), before)
+    };
+    let (dry, ok, before) = run(base.image(Image::Lost), None);
+    assert!(ok, "the dry run");
+    let total = dry.fs().ops() - before;
+    let after = open(&dry, &made.vault_id, &sheet).expect("opens");
+    let done = verify_log(&dry, &after, &mut |_| {}).expect("verifies");
+    assert!(done.entries > 1, "the entry is in the log: {done:?}");
+    for_each_case(total + 3, |crash| {
+        let (crashed, finished, _) = run(base.image(Image::Lost), Some(crash));
+        for image in IMAGES {
+            let restarted = LocalBackend::new(crashed.fs().image(image));
+            let opened = open(&restarted, &made.vault_id, &sheet)
+                .map_err(|e| format!("crash {crash}/{total} {image:?}: does not open: {e}"))?;
+            let root = opened.root.root_seq().get();
+            let report = verify_log(&restarted, &opened, &mut |_| {})
+                .map_err(|e| format!("crash {crash}/{total} {image:?}: log: {e}"))?;
+            // The appended entries and its root land together or not at all.
+            let want = if root == 2 { done.entries } else { 1 };
+            if !(1..=2).contains(&root)
+                || (finished && root != 2)
+                || report.entries != want
+                || report.head_seq != want
+                || report.root_seq != root
+            {
+                return Err(format!(
+                    "crash {crash}/{total} {image:?}: root {root}, log {report:?}, want {want}"
+                ));
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .unwrap_or_else(|message| panic!("{message}"));
+}

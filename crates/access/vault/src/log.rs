@@ -101,6 +101,7 @@ pub struct VaultLog<'a> {
     time: u64,
     appended: Cell<Option<Appended>>,
     refusal: Cell<Option<LogError>>,
+    extra: Vec<Draft>,
 }
 
 impl<'a> VaultLog<'a> {
@@ -150,7 +151,16 @@ impl<'a> VaultLog<'a> {
             time,
             appended: Cell::new(None),
             refusal: Cell::new(None),
+            extra: Vec::new(),
         }
+    }
+
+    /// Entries this commit appends after its own: approvals, policy changes and denial
+    /// summaries (A3, A4, A14). A commit that changes nothing else writes only these.
+    #[must_use]
+    pub fn with_extra(mut self, extra: Vec<Draft>) -> Self {
+        self.extra = extra;
+        self
     }
 
     /// What the commit appended, if it got as far.
@@ -173,7 +183,16 @@ impl CommitLog for VaultLog<'_> {
             self.refusal.set(Some(error));
             WriteError::Log
         };
-        let drafts = drafts_of(facts).map_err(|error| refuse(LogError::from_format(error)))?;
+        let mut drafts = if self.extra.is_empty()
+            || !facts.objects.is_empty()
+            || facts.changes > 0
+            || facts.rotation.is_some()
+        {
+            drafts_of(facts).map_err(|error| refuse(LogError::from_format(error)))?
+        } else {
+            Vec::new()
+        };
+        drafts.extend(self.extra.iter().cloned());
         let stamp = Stamp {
             time: self.time,
             root_seq: facts.root_seq,

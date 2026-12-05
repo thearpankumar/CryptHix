@@ -133,12 +133,33 @@ pub fn commit<'c>(
     changes: impl IntoIterator<Item = Change<'c>>,
     now: u64,
 ) -> Result<Landed, VaultError> {
+    commit_with_entries(opened, lock, backend, fs, changes, now, Vec::new())
+}
+
+/// As [`commit`], with `extra` log entries appended in the same commit: they land with the root
+/// that commits to them or not at all. With no `changes` and some `extra`, the commit writes
+/// only those entries.
+///
+/// # Errors
+///
+/// As [`commit`].
+pub fn commit_with_entries<'c>(
+    opened: &Opened,
+    lock: &WriterLock,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    changes: impl IntoIterator<Item = Change<'c>>,
+    now: u64,
+    extra: Vec<crypthix_log::Draft>,
+) -> Result<Landed, VaultError> {
     let ctx = &opened.ctx;
     let active = ctx.epoch.active();
     let lookup = CertLookup::of(ctx);
     let log = opened
         .log_tail
-        .map(|tail| VaultLog::new(backend, ctx, &lookup, tail, now))
+        .map(|tail| {
+            VaultLog::new(backend, ctx, &lookup, tail, now).map(|log| log.with_extra(extra))
+        })
         .transpose()?;
     let params = CommitParams {
         inputs: RootInputs {

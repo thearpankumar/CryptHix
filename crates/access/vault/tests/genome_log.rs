@@ -370,3 +370,55 @@ fn a_commit_of_more_puts_than_a_segment_holds_is_logged_in_chained_segments() {
         .expect("continues");
     assert_eq!(report_of(&vault).1.entries, FILES as u64 + 2);
 }
+
+#[test]
+fn entries_appended_alone_land_with_their_own_root_and_are_listed_with_what_they_say() {
+    use crypthix_log::{
+        AdminRecord, Answer, Draft, KIND_APPROVAL, KIND_POLICY_CHANGE, Presence, ProtectedAction,
+    };
+    let (path, id) = make("append");
+    let mut vault = held(&path, &id);
+    let record = AdminRecord {
+        action: ProtectedAction::AlwaysApproval,
+        answer: Some(Answer::Always),
+        presence: Presence::Passphrase,
+        approver_uid: 1000,
+        approver_program: [1; 32],
+        subject_program: Some([2; 32]),
+        subject_path: Some([3; 32]),
+        operation: Some(1),
+        policy: Some([4; 32]),
+        previous_policy: None,
+    };
+    let seq = vault
+        .append_log(
+            vec![
+                Draft {
+                    kind: KIND_APPROVAL,
+                    details: record.encode().expect("encodes"),
+                },
+                Draft {
+                    kind: KIND_POLICY_CHANGE,
+                    details: record.encode().expect("encodes"),
+                },
+            ],
+            NOW + 1,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(seq, 2);
+    let (lines, report) = report(&vault);
+    // Only the two entries and the first Commit: no empty Commit of the appending root.
+    assert_eq!(
+        (report.entries, report.head_seq, report.root_seq),
+        (3, 3, 2)
+    );
+    assert!(
+        lines[1]
+            .text
+            .starts_with("Approval always-approval by uid 1000")
+    );
+    // A reopen finds the same chain.
+    drop(vault);
+    let vault = held(&path, &id);
+    assert_eq!(self::report(&vault).1.entries, 3);
+}
