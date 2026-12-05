@@ -328,7 +328,7 @@ pub(crate) fn same(a: &LogEntryId, b: &LogEntryId) -> bool {
 mod tests {
     use std::ops::ControlFlow;
 
-    use crypthix_testkit::MemoryBackend;
+    use crypthix_testkit::{Fault, FaultBackend, MemoryBackend};
     use crypthix_types::backend::{
         BackendError, ByteRange, Capabilities, DeleteOutcome, ListEntry,
     };
@@ -497,6 +497,48 @@ mod tests {
             Some(FormatError::Limit)
         );
         assert!(append(&f, &full_protected, 2, &[put(2)]).is_ok());
+    }
+
+    /// Appends one entry through a [`FaultBackend`] that injects `fault`, and returns the result,
+    /// the backend and whether the fault took effect.
+    fn faulted(fault: Fault) -> (Result<Appended, LogError>, FaultBackend<MemoryBackend>) {
+        let f = Fixture::new();
+        let backend = FaultBackend::new(MemoryBackend::new(), fault);
+        let lookup = f.lookup();
+        let log = Log::new(&backend, f.keys(), &lookup);
+        let result = log.append(&f.entry_signer(), &Tail::empty(), stamp(1), &[put(1)]);
+        (result, backend)
+    }
+
+    #[test]
+    fn a_lost_put_reply_is_a_backend_error_though_the_segment_is_stored() {
+        // The put is operation 0. The store holds the segment, but the writer cannot know it, so
+        // the append fails and no head is returned for the root to name.
+        let (result, backend) = faulted(Fault::LostReplyAt(0));
+        assert!(backend.applied(), "the fault was reached");
+        let error = result.expect_err("the reply was lost");
+        assert!(matches!(
+            error.cause,
+            Cause::Backend(BackendError::Unavailable)
+        ));
+        assert_eq!(segments(backend.inner()).len(), 1);
+    }
+
+    #[test]
+    fn a_put_that_fails_leaves_no_segment() {
+        let (result, backend) = faulted(Fault::ErrorAt(0, BackendError::Unavailable));
+        assert!(backend.applied());
+        assert!(result.is_err());
+        assert_eq!(segments(backend.inner()).len(), 0);
+    }
+
+    #[test]
+    fn a_read_back_that_flips_a_bit_is_binding_and_gives_no_head() {
+        // The uncached read-back (operation 1) is not what was written (FS-88, M-45).
+        let (result, backend) = faulted(Fault::CorruptUncachedReadAt(1));
+        assert!(backend.applied(), "the fault was reached");
+        let error = result.expect_err("the read-back differs");
+        assert_eq!(error.format(), Some(FormatError::Binding));
     }
 
     /// A store that answers every read with the file, one byte changed.
