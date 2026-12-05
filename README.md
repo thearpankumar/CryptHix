@@ -115,9 +115,9 @@ deny = ["**/.env*", "**/*.pem", "~/vault/.ssh/**"]
 allow = ["~/vault/projects/**"]
 ```
 
-Built-in presets make `.env*`, `.ssh/**`, key files and cloud credentials secret class, readable only by the programs they name and never by a package-manager lifecycle script or a build backend. A rule may add a program to a preset and never lowers it. `[[mcp]]` profiles give one program named secrets, never a glob.
+Built-in patterns make `.env*`, `.ssh/**`, key files, cloud credentials and package-manager tokens secret class. Five presets (SSH, GnuPG, Kubernetes, Docker and PostgreSQL's `.pgpass`) name the programs that read their files and no others, never under a package-manager lifecycle script or a build backend; the other secrets have no built-in reader, so a rule names the program. A rule may add a program to a preset and never lowers it. `[[mcp]]` profiles give one program named secrets, never a glob.
 
-`crypthix secrets import [--root=DIR] <file>...` moves existing secret files into the vault: each is read once, stored as a secret-class object, read back and checked, and only then overwritten and removed. An overwrite cannot reach an SSD's old blocks, a copy-on-write file system, a backup or git history, and the command says so; change a secret that sat in any of them.
+`crypthix secrets import [--root=DIR] <file>...` moves existing secret files into the vault: each is read once, stored as a secret-class object, read back and checked, and only then overwritten and removed (a file that changed meanwhile is left alone). It works on a vault you own, not on one the daemon user owns. An overwrite cannot reach an SSD's old blocks, a copy-on-write file system, a backup or git history, and the command says so; change a secret that sat in any of them.
 
 ## Planned features
 
