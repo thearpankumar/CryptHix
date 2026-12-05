@@ -479,9 +479,11 @@ pub fn feed_reply(reply: &AdminReply, names: bool) -> HolderReply {
     let AdminReply::Summaries(list) = reply else {
         return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not a list");
     };
-    let mut text = String::new();
-    let mut shown = 0_u64;
-    for item in list {
+    // The newest lines that fit: what a user watching an agent wants is its latest accesses, so
+    // it is the oldest that a full text drops.
+    let mut lines: Vec<String> = Vec::new();
+    let mut size = 0_usize;
+    for item in list.iter().rev() {
         let line = if names {
             plain(item)
         } else {
@@ -501,12 +503,17 @@ pub fn feed_reply(reply: &AdminReply, names: bool) -> HolderReply {
                 plain(path)
             )
         };
-        if text.len() + line.len() + 1 > MAX_LIST_TEXT {
+        if size + line.len() + 1 > MAX_LIST_TEXT {
             break;
         }
-        text.push_str(&line);
+        size += line.len() + 1;
+        lines.push(line);
+    }
+    let shown = lines.len() as u64;
+    let mut text = String::new();
+    for line in lines.iter().rev() {
+        text.push_str(line);
         text.push('\n');
-        shown += 1;
     }
     HolderReply {
         ok: true,
@@ -1055,5 +1062,37 @@ mod tests {
         );
         drop(theirs);
         assert!(link.call(&AdminAsk::List { uid: 1 }).is_err());
+    }
+
+    #[test]
+    fn a_full_feed_text_drops_the_oldest_accesses_and_keeps_the_newest() {
+        let line = |at: u64, allowed: u8, path: &str| {
+            let mut item = at.to_be_bytes().to_vec();
+            item.push(5);
+            item.push(allowed);
+            item.extend_from_slice(path.as_bytes());
+            item
+        };
+        let long = "p/".repeat(100);
+        let list: Vec<Vec<u8>> = (0..128_u64)
+            .map(|n| line(n, 1, &format!("{long}{n}")))
+            .chain(std::iter::once(line(999, 0, "app/.env")))
+            .collect();
+        let reply = feed_reply(&AdminReply::Summaries(list.clone()), false);
+        let Some((_, Field::Str(text))) = reply.fields.iter().find(|(k, _)| k == "lines") else {
+            panic!("no lines");
+        };
+        let Some((_, Field::Int(shown))) = reply.fields.iter().find(|(k, _)| k == "shown") else {
+            panic!("no count");
+        };
+        assert!(*shown < list.len() as u64, "the text is full");
+        assert!(text.len() <= MAX_LIST_TEXT);
+        let newest = text.lines().last().expect("a line");
+        assert!(newest.ends_with("denied app/.env"), "{newest}");
+        assert!(
+            !text.contains(&format!("{long}0\n")),
+            "the oldest is the one dropped"
+        );
+        assert!(text.contains(&format!("{long}127")));
     }
 }

@@ -9,6 +9,8 @@ use crate::rules::Pattern;
 pub const MAX_AGENT_PROFILES: usize = 64;
 /// The most entries in one `match_*` list of a profile.
 pub const MAX_AGENT_MATCHES: usize = 16;
+/// The longest agent name, in bytes.
+pub const MAX_AGENT_NAME: usize = 64;
 /// The longest entry of a `match_*` list, in bytes.
 const MAX_MATCH_LEN: usize = 256;
 
@@ -44,6 +46,20 @@ pub struct AgentProfile {
     pub(crate) markers: Vec<&'static str>,
     pub(crate) deny: Vec<Pattern>,
     pub(crate) allow: Vec<Pattern>,
+}
+
+/// Whether `name` is a name an agent profile may have, and so one `crypthix agent run` may start:
+/// lower-case letters, digits, `_` and `-`, at most [`MAX_AGENT_NAME`] bytes, not starting with
+/// `-`. The launcher puts the name in a control group's name and the matcher reads it back from
+/// there, so both use this one rule.
+#[must_use]
+pub fn is_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_AGENT_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && !name.starts_with('-')
 }
 
 /// A run of path components, lower case, from `a/b/c`: no empty, `.` or `..` component and no
@@ -102,13 +118,7 @@ impl AgentProfile {
     ///
     /// `()` for the first entry that is not valid; the caller names the table.
     pub(crate) fn compile(raw: &RawAgent) -> Result<Self, ()> {
-        let name_ok = !raw.name.is_empty()
-            && raw.name.len() <= 64
-            && raw
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-            && !raw.name.starts_with('-');
+        let name_ok = is_agent_name(&raw.name);
         let lists = [
             &raw.match_ancestor,
             &raw.match_script,

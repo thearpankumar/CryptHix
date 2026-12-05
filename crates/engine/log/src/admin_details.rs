@@ -33,6 +33,10 @@ pub const OP_SIGNAL_LOCKFILE: u8 = 7;
 /// The operation code of a summary that counts an agent tree's writes to a dependency manifest
 /// (M-6).
 pub const OP_SIGNAL_MANIFEST: u8 = 8;
+/// The operation code of a summary that counts an agent tree's refused writes to a steering file
+/// (an agent configuration, a hook, a script that runs on a build): a guard signal that the agent
+/// tried to widen itself (M-6, T-138).
+pub const OP_SIGNAL_STEERING: u8 = 9;
 
 /// An action that weakens protection or opens a way past a check (A14).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -527,6 +531,7 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                 let what = match d.operation {
                     OP_SIGNAL_LOCKFILE => "lockfile writes by agent program",
                     OP_SIGNAL_MANIFEST => "manifest writes by agent program",
+                    OP_SIGNAL_STEERING => "refused steering file writes by agent program",
                     _ => "denials of program",
                 };
                 return Some(format!(
@@ -881,6 +886,11 @@ mod tests {
         let line = describe_admin(KIND_GUARD_ALERT, &make(OP_SIGNAL_MANIFEST)).expect("described");
         assert!(
             line.starts_with("2 manifest writes by agent program"),
+            "{line}"
+        );
+        let line = describe_admin(KIND_GUARD_ALERT, &make(OP_SIGNAL_STEERING)).expect("described");
+        assert!(
+            line.starts_with("2 refused steering file writes by agent program"),
             "{line}"
         );
         let line = describe_admin(KIND_GUARD_ALERT, &make(5)).expect("described");

@@ -19,6 +19,9 @@ struct AgentState {
     taint: TaintBook,
     // The set the log does not hold yet; the key holder takes it and writes it.
     unsaved: Option<TaintSet>,
+    // Counts every write of an agent tree that was allowed, so that a review can tell that the
+    // tree wrote while the review waited for presence.
+    writes: u64,
 }
 
 /// The decider's prompts and denials.
@@ -75,6 +78,7 @@ impl PromptState {
                 feed: Feed::new(),
                 taint: TaintBook::new(DEFAULT_PROJECT_DEPTH),
                 unsaved: None,
+                writes: 0,
             }),
             clock,
             wall,
@@ -90,10 +94,11 @@ impl PromptState {
     pub fn agent_access(&self, name: &str, entry: FeedEntry, written: Option<&NormalPath>) {
         let mut state = self.agent();
         state.feed.record(name, entry);
-        if let Some(path) = written
-            && state.taint.mark(path) == Marked::NewProject
-        {
-            state.unsaved = Some(state.taint.set());
+        if let Some(path) = written {
+            state.writes += 1;
+            if state.taint.mark(path) == Marked::NewProject {
+                state.unsaved = Some(state.taint.set());
+            }
         }
     }
 
@@ -126,18 +131,40 @@ impl PromptState {
         self.agent().unsaved.take()
     }
 
-    /// Puts back the tainted projects the log holds (after a restart): they are not news.
+    /// Takes in the tainted projects the log holds (after a restart or a new unlock). What this
+    /// state holds and the log does not (a write that was not logged yet, when the vault was
+    /// locked meanwhile) stays tainted and goes to the log with the next flush: a restore only
+    /// ever adds taint (M-24).
     pub fn restore_taint(&self, set: &TaintSet) {
         let mut state = self.agent();
-        state.taint = TaintBook::from_set(DEFAULT_PROJECT_DEPTH, set);
-        state.unsaved = None;
+        state.taint.merge(set);
+        state.unsaved = if state.taint.is_held_by(set) {
+            None
+        } else {
+            Some(state.taint.set())
+        };
     }
 
-    /// Forgets every taint: the user reviewed the agent's changes with presence.
-    pub fn clear_taint(&self) {
+    /// How many writes of an agent tree were allowed so far: a review notes it when it checks
+    /// who asks and clears the taint only if it has not moved.
+    #[must_use]
+    pub fn agent_writes(&self) -> u64 {
+        self.agent().writes
+    }
+
+    /// Forgets every taint: the user reviewed the agent's changes with presence. A tree that
+    /// wrote after `writes` (the count the review saw when it began) changed what the user did
+    /// not see, so nothing is cleared and the set is queued for the log again, which now holds
+    /// the review's empty set; returns whether the taint was cleared.
+    pub fn clear_taint_seen(&self, writes: u64) -> bool {
         let mut state = self.agent();
+        if state.writes != writes {
+            state.unsaved = Some(state.taint.set());
+            return false;
+        }
         state.taint.clear();
         state.unsaved = None;
+        true
     }
 
     /// The queue's clock: milliseconds since this state was made.

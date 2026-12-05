@@ -16,6 +16,7 @@ use crypthix_crypto::key::Passphrase;
 use crypthix_fs::decision::{Caller, Decision, Operation, Verdict};
 use crypthix_fs::vault_backend::SharedVault;
 use crypthix_keys::Credential;
+use crypthix_policy::identity::{ExeHash, FileId, ProcessIdentity, ProgramId};
 use crypthix_policy::rules::Policy;
 use crypthix_store::{RealFs, VaultDir};
 use crypthix_types::id::VaultId;
@@ -39,9 +40,11 @@ struct Cli;
 impl Approvers for Cli {
     fn check(&self, pid: u32, _: u32) -> Result<Approver, String> {
         if pid == 4242 {
+            let program = ProgramId::new(FileId::new(1, 7), ExeHash::from_bytes([7; 32]));
             Ok(Approver {
                 program: [7; 32],
                 family: Vec::new(),
+                identity: ProcessIdentity::new(program, b"/usr/bin/crypthix".to_vec()),
             })
         } else {
             Err("the answer did not come from the installed crypthix command line".to_owned())

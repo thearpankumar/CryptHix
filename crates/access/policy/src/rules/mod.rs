@@ -36,7 +36,7 @@ pub use policy_error::PolicyError;
 pub use policy_file::{load_approved_policy, load_policy_file, policy_hash, read_policy_file};
 pub use program_ref::{
     MAX_PROGRAM_PATH, ProgramKind, ProgramRef, SYSTEM_PREFIXES, UnknownKind, launch_is_untrusted,
-    launch_is_untrusted_for_secrets,
+    launch_is_untrusted_for_secrets, launch_is_untrusted_for_steering,
 };
 pub(crate) use program_ref::{program_stem, search_dir_is_protected};
 pub use signal::{Signal, dependency_file};

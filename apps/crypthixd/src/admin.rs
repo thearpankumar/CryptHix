@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, Prepared, PromptRecord};
 use crypthix_api::presence::PolkitCheck;
 use crypthix_policy::denylog::tagged_hash;
-use crypthix_policy::identity::{ExeHash, Resolver};
+use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
 use crypthix_policy::rules::{
     ChangeKind, Policy, ProgramKind, add_always_rule, classify_change, launch_is_untrusted,
@@ -65,7 +65,15 @@ pub struct Approver {
     /// Itself and its parents: a program that started the answer is not the one who answers
     /// it (R-51).
     pub family: Vec<Member>,
+    /// What the resolver read of it, so that the policy can tell whether it runs in an agent's
+    /// tree.
+    pub identity: ProcessIdentity,
 }
+
+/// Why a review cleared nothing: the agent wrote after the check, so the user did not see all of
+/// what it changed.
+pub const CHANGED_DURING_REVIEW: &str = "the agent changed files while the review waited, so nothing was cleared; \
+     look at the new list and run the review again";
 
 /// The one reason that is given for every refusal of an approver: it does not tell a script from
 /// an editor from an unknown process.
@@ -145,6 +153,7 @@ impl Approvers for ProcApprovers {
         Ok(Approver {
             program: *identity.program.hash.as_bytes(),
             family,
+            identity,
         })
     }
 
@@ -344,7 +353,8 @@ impl Admin {
                 uid,
                 approver_pid,
                 commit,
-            } => self.review(uid, approver_pid, commit),
+                writes,
+            } => self.review(uid, approver_pid, commit, writes),
             AdminAsk::Feed { uid, ref agent } => AdminReply::Summaries(self.feed(uid, agent)),
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
@@ -398,15 +408,36 @@ impl Admin {
         }
     }
 
-    /// Checks who asks for a review, and with `commit` forgets every taint (M-24).
-    fn review(&self, uid: u32, approver_pid: u32, commit: bool) -> AdminReply {
-        if let Err(why) = self.approvers.check(approver_pid, uid) {
-            return AdminReply::Refused(why);
+    /// Checks who asks for a review and answers with the count of the agent's writes; with
+    /// `commit` it forgets every taint, unless the tree wrote since `writes` (M-24). The asker
+    /// is an approver as for a prompt and is not in an agent's tree, since the agent must not
+    /// clear what it caused (T-121); a tree is told by the user's own policy, profiles included.
+    fn review(&self, uid: u32, approver_pid: u32, commit: bool, writes: u64) -> AdminReply {
+        let approver = match self.approvers.check(approver_pid, uid) {
+            Ok(approver) => approver,
+            Err(why) => return AdminReply::Refused(why),
+        };
+        let user = self.user(uid);
+        let in_agent_tree = user
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .as_ref()
+            .map_or_else(
+                || Policy::default().in_agent_tree(&approver.identity),
+                |d| d.in_agent_tree(&approver.identity),
+            );
+        if in_agent_tree {
+            return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
         }
-        if commit {
-            self.user(uid).prompts.clear_taint();
+        if !commit {
+            return AdminReply::Summaries(vec![user.prompts.agent_writes().to_be_bytes().to_vec()]);
         }
-        AdminReply::Done
+        if user.prompts.clear_taint_seen(writes) {
+            AdminReply::Done
+        } else {
+            AdminReply::Refused(CHANGED_DURING_REVIEW.to_owned())
+        }
     }
 
     /// The names of the agents with accesses, or the last accesses of one: eight bytes of Unix
@@ -704,9 +735,9 @@ mod tests {
             panic!("a list");
         };
         let other = rig("taint-restore-2", Ok([1; 32]));
-        // A write that is not in the log yet is not what a restore brings: the restore replaces
-        // the set and leaves nothing to write.
-        taint_for(&other, 1);
+        // A write that is not in the log yet is not lost to a restore: the restore adds to the
+        // set and the unwritten project goes to the log with the next flush (M-24).
+        taint_for(&other, 2);
         let restored = other.admin.handle(&AdminAsk::Restore {
             uid: other.uid,
             set: list[0].clone(),
@@ -715,7 +746,24 @@ mod tests {
         let prompts = &other.admin.user(other.uid).prompts;
         let path = NormalPath::parse(b"p/a/.env").expect("path");
         assert!(prompts.tainted_changes(&path).is_some());
-        assert!(prompts.take_unsaved_taint().is_none());
+        assert!(
+            prompts
+                .tainted_changes(&NormalPath::parse(b"p/b/.env").expect("path"))
+                .is_some()
+        );
+        let unsaved = prompts
+            .take_unsaved_taint()
+            .expect("the unwritten project is queued");
+        assert_eq!(unsaved.projects.len(), 2);
+        // A restore that brings nothing new leaves nothing to write.
+        let third = rig("taint-restore-3", Ok([1; 32]));
+        let _ = third.admin.handle(&AdminAsk::Restore {
+            uid: third.uid,
+            set: list[0].clone(),
+        });
+        let held = &third.admin.user(third.uid).prompts;
+        assert!(held.tainted_changes(&path).is_some());
+        assert!(held.take_unsaved_taint().is_none());
         // Bytes that are no record, and a record of another action, are refused.
         for set in [vec![1, 2, 3], {
             let mut record = crypthix_log::AdminRecord::decode(&list[0]).expect("record");
@@ -739,23 +787,112 @@ mod tests {
         taint_for(&rig, 1);
         let prompts = &rig.admin.user(rig.uid).prompts;
         let path = NormalPath::parse(b"p/a/.env").expect("path");
-        let review = |pid, commit| {
+        let review = |pid, commit, writes| {
             rig.admin.handle(&AdminAsk::Review {
                 uid: rig.uid,
                 approver_pid: pid,
                 commit,
+                writes,
             })
         };
+        let counted = |reply: AdminReply| {
+            let AdminReply::Summaries(list) = reply else {
+                panic!("a count");
+            };
+            u64::from_be_bytes(list[0][..8].try_into().expect("eight bytes"))
+        };
         // The process that is no approver is refused, and the taint stays.
-        assert!(matches!(review(0, true), AdminReply::Refused(_)));
+        assert!(matches!(review(0, true, 0), AdminReply::Refused(_)));
         assert!(prompts.tainted_changes(&path).is_some());
-        assert_eq!(review(4242, false), AdminReply::Done);
+        let seen = counted(review(4242, false, 0));
+        assert_eq!(seen, 1, "one write so far");
         assert!(
             prompts.tainted_changes(&path).is_some(),
             "a check clears nothing"
         );
-        assert_eq!(review(4242, true), AdminReply::Done);
+        assert_eq!(review(4242, true, seen), AdminReply::Done);
         assert!(prompts.tainted_changes(&path).is_none());
+    }
+
+    #[test]
+    fn a_review_does_not_clear_what_the_agent_wrote_while_it_waited() {
+        let rig = rig("taint-race", Ok([1; 32]));
+        taint_for(&rig, 1);
+        let prompts = &rig.admin.user(rig.uid).prompts;
+        let ask = |commit, writes| {
+            rig.admin.handle(&AdminAsk::Review {
+                uid: rig.uid,
+                approver_pid: 4242,
+                commit,
+                writes,
+            })
+        };
+        let AdminReply::Summaries(list) = ask(false, 0) else {
+            panic!("a count");
+        };
+        let seen = u64::from_be_bytes(list[0][..8].try_into().expect("eight bytes"));
+        // The presence dialog is open and the agent writes in a project of its own choosing.
+        prompts.agent_access(
+            "claude-code",
+            crypthix_policy::agent::FeedEntry {
+                at: 8,
+                operation: 6,
+                allowed: true,
+                path: b"n".to_vec(),
+            },
+            Some(&NormalPath::parse(b"new/proj/f").expect("path")),
+        );
+        let _ = prompts.take_unsaved_taint();
+        assert_eq!(
+            ask(true, seen),
+            AdminReply::Refused(CHANGED_DURING_REVIEW.to_owned())
+        );
+        let still = |p: &str| {
+            prompts
+                .tainted_changes(&NormalPath::parse(p.as_bytes()).expect("path"))
+                .is_some()
+        };
+        assert!(
+            still("p/a/.env") && still("new/proj/.env"),
+            "nothing was cleared"
+        );
+        let queued = prompts.take_unsaved_taint().expect("the log must catch up");
+        assert_eq!(queued.projects.len(), 2, "after the review's empty set");
+        // Looked at again, the review clears it all.
+        let AdminReply::Summaries(list) = ask(false, 0) else {
+            panic!("a count");
+        };
+        let seen = u64::from_be_bytes(list[0][..8].try_into().expect("eight bytes"));
+        assert_eq!(ask(true, seen), AdminReply::Done);
+        assert!(!still("p/a/.env") && !still("new/proj/.env"));
+    }
+
+    #[test]
+    fn a_process_in_an_agents_tree_cannot_review() {
+        let rig = rig("taint-agent-review", Ok([1; 32]));
+        taint_for(&rig, 1);
+        let reply = rig.admin.handle(&AdminAsk::Review {
+            uid: rig.uid,
+            approver_pid: IN_AGENT_TREE,
+            commit: false,
+            writes: 0,
+        });
+        assert_eq!(reply, AdminReply::Refused(NOT_AN_APPROVER.to_owned()));
+        let reply = rig.admin.handle(&AdminAsk::Review {
+            uid: rig.uid,
+            approver_pid: IN_AGENT_TREE,
+            commit: true,
+            writes: 1,
+        });
+        assert_eq!(reply, AdminReply::Refused(NOT_AN_APPROVER.to_owned()));
+        let path = NormalPath::parse(b"p/a/.env").expect("path");
+        assert!(
+            rig.admin
+                .user(rig.uid)
+                .prompts
+                .tainted_changes(&path)
+                .is_some()
+        );
     }
 
     #[test]
@@ -780,6 +917,9 @@ mod tests {
         assert_eq!(ask("codex").len(), 0);
     }
 
+    /// A process that the launcher's control group puts in an agent's tree.
+    const IN_AGENT_TREE: u32 = 777;
+
     /// An answer for every process but 0, with the given parents; the processes with the IDs of
     /// the third field are long-lived shared parents.
     struct Fixed(Result<[u8; 32], String>, Vec<Member>, Vec<u32>);
@@ -789,9 +929,24 @@ mod tests {
             if pid == 0 {
                 return Err(NOT_AN_APPROVER.to_owned());
             }
-            self.0.clone().map(|program| Approver {
-                program,
-                family: self.1.clone(),
+            self.0.clone().map(|program| {
+                let mut identity = ProcessIdentity::new(
+                    crypthix_policy::identity::ProgramId::new(
+                        crypthix_policy::identity::FileId::new(1, 1),
+                        ExeHash::from_bytes(program),
+                    ),
+                    b"/usr/bin/crypthix".to_vec(),
+                );
+                identity.pid = pid;
+                if pid == IN_AGENT_TREE {
+                    identity.evidence.cgroup =
+                        Some("/app.slice/crypthix-agent-claude-code-1a2b.scope".to_owned());
+                }
+                Approver {
+                    program,
+                    family: self.1.clone(),
+                    identity,
+                }
             })
         }
 

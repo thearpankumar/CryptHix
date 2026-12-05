@@ -51,6 +51,30 @@ fn policy_texts_at_their_limits() {
         }
         text
     };
+    // [[agent]] profiles: a count, a name and a `match_*` list at each limit and one over.
+    let agents = |count: usize| {
+        let mut text = String::from("version = 1\n");
+        for n in 0..count {
+            let _ = writeln!(
+                text,
+                "[[agent]]\nname = \"a{n}\"\nmatch_ancestor = [\"a{n}\"]"
+            );
+        }
+        text
+    };
+    let agent_name = |len: usize| {
+        format!(
+            "version = 1\n[[agent]]\nname = \"{}\"\nmatch_script = [\"x\"]\n",
+            "a".repeat(len)
+        )
+    };
+    let agent_list = |count: usize| {
+        let items: Vec<String> = (0..count).map(|n| format!("\"m{n}\"")).collect();
+        format!(
+            "version = 1\n[[agent]]\nname = \"a\"\nmatch_ancestor = [{}]\n",
+            items.join(", ")
+        )
+    };
     let secrets = |count: usize| {
         let items: Vec<String> = (0..count).map(|n| format!("\"s/{n}\"")).collect();
         format!(
@@ -62,6 +86,17 @@ fn policy_texts_at_their_limits() {
         Vec::new(),
         profiles(256).into_bytes(),
         profiles(257).into_bytes(),
+        agents(64).into_bytes(),
+        agents(65).into_bytes(),
+        agent_name(64).into_bytes(),
+        agent_name(65).into_bytes(),
+        agent_list(16).into_bytes(),
+        agent_list(17).into_bytes(),
+        b"version = 1\n[[agent]]\nname = \"a\"\nmatch_env = [\"CLAUDECODE\"]\n".to_vec(),
+        b"version = 1\n[[agent]]\nname = \"a\"\nmatch_env = [\"HOME\"]\n".to_vec(),
+        b"version = 1\n[[agent]]\nname = \"a\"\n".to_vec(),
+        b"version = 1\n[[agent]]\nname = \"X y\"\nmatch_script = [\"x\"]\n".to_vec(),
+        b"version = 1\n[[rule]]\npath = \"a/**\"\ndeny_under_agents = true\n".to_vec(),
         secrets(64).into_bytes(),
         secrets(65).into_bytes(),
         b"version = 1\n[[mcp]]\nname = \"m\"\nprogram = \"/usr/bin/m\"\nsecrets = [\"p/.env*\"]\n"

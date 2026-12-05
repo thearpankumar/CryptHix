@@ -32,6 +32,7 @@ use crypthix_crypto::key::Passphrase;
 use crypthix_crypto::secure_mem;
 use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::Credential;
+use crypthix_log::TaintSet;
 use crypthix_types::id::VaultId;
 use crypthix_vault::error::VaultError;
 use crypthix_vault::held::{HeldVault, PutJob, Rotated, Summary};
@@ -290,8 +291,10 @@ fn owner_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             // Every session and the map let go of this vault: the lock goes with `vault`.
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // What is still counted gets one last try.
+                // What is still counted gets one last try, and so do the projects an agent
+                // wrote in since the last flush.
                 flush_denials(duty, &vault, summary, &mut flushes.denials);
+                flush_taint(duty, &vault, summary, &mut flushes.taint);
                 set_summary(summary, None);
                 return;
             }
@@ -352,6 +355,7 @@ fn owner_thread(
                 let _ = reply.send(Arc::clone(&vault));
             }
             Cmd::Lock(reply) => {
+                flush_taint(duty, &vault, summary, &mut flushes.taint);
                 give_up(summary, &vault);
                 let _ = reply.send(success(Vec::new()));
                 return;
@@ -470,10 +474,27 @@ impl Flushes {
 /// agent's unreviewed changes, which survive a restart in the log (M-24).
 fn tell_decider(duty: &Duty, vault: &SharedVault) {
     holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
-    let taint = with_vault(vault, |v| v.latest_taint())
-        .and_then(Result::ok)
-        .flatten();
-    holder_admin::push_taint(&duty.shared.admin, duty.uid, taint.as_ref());
+    let read = with_vault(vault, |v| v.latest_taint());
+    // A call that fails here means the channel to the decider is down, and then no mount can be
+    // decided at all (R-36 (1)): there is nothing to restore into.
+    holder_admin::push_taint(
+        &duty.shared.admin,
+        duty.uid,
+        taint_to_restore(read).as_ref(),
+    );
+}
+
+/// The set to restore from what reading the log said. A log that cannot be read, or a vault that
+/// is gone, says nothing about which projects an agent wrote in, so the whole vault is tainted
+/// (M-24 fails closed): the next secret read is asked about until the user reviews.
+fn taint_to_restore(read: Option<Result<Option<TaintSet>, VaultError>>) -> Option<TaintSet> {
+    match read {
+        Some(Ok(set)) => set,
+        Some(Err(_)) | None => Some(TaintSet {
+            all: true,
+            projects: Vec::new(),
+        }),
+    }
 }
 
 /// The tainted projects an agent's writes made, written to the log (M-24).
@@ -1574,6 +1595,26 @@ mod tests {
     use crypthix_api::internal::MAX_FIELDS;
 
     use super::*;
+
+    #[test]
+    fn a_log_that_cannot_be_read_taints_the_whole_vault_at_unlock() {
+        let all = Some(TaintSet {
+            all: true,
+            projects: Vec::new(),
+        });
+        let failed = Some(Err(VaultError::Damage(
+            "the log does not verify".to_owned(),
+        )));
+        assert_eq!(taint_to_restore(failed), all);
+        assert_eq!(taint_to_restore(None), all, "a vault that is gone");
+        // A readable log is restored as it is, and one that never held a taint restores none.
+        let set = TaintSet {
+            all: false,
+            projects: vec![vec![[7; 32]]],
+        };
+        assert_eq!(taint_to_restore(Some(Ok(Some(set.clone())))), Some(set));
+        assert_eq!(taint_to_restore(Some(Ok(None))), None);
+    }
 
     /// A pipe that holds `bytes`, with its write end closed.
     fn filled(bytes: &[u8]) -> OwnedFd {

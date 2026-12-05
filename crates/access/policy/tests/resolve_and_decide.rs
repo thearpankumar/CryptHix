@@ -6,7 +6,7 @@
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
-use crypthix_policy::identity::{AgentEvidence, LaunchFlag, ProcessIdentity, Resolver};
+use crypthix_policy::identity::{AgentEvidence, Ancestry, LaunchFlag, ProcessIdentity, Resolver};
 use crypthix_policy::rules::{NormalPath, Operation, Policy, Reason, Verdict};
 
 struct Reaped(Child);
@@ -49,6 +49,8 @@ fn sleeper(configure: impl FnOnce(&mut Command)) -> Reaped {
 fn not_an_agent(mut identity: ProcessIdentity) -> ProcessIdentity {
     identity.evidence = AgentEvidence::default();
     identity.ancestors.clear();
+    // A chain that was cut at the resolver's depth is doubt, which closes secrets too.
+    identity.ancestry = Ancestry::Complete;
     identity
 }
 

@@ -20,6 +20,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crypthix_policy::agent::{MAX_AGENT_NAME, is_agent_name};
+
 /// What to run and in which scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Plan {
@@ -33,32 +35,25 @@ pub struct Plan {
     pub notes: Vec<String>,
 }
 
-/// The longest agent name.
-const MAX_NAME: usize = 32;
-
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_NAME
-        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
+/// The longest launch id.
+const MAX_ID: usize = 32;
 
 /// The program and options of the built-in agents; any other valid name runs the program of that
 /// name with no extra option.
 ///
 /// # Errors
 ///
-/// A text for a name that is not a profile name (lower-case letters, digits and `-`, at most 32)
-/// and for an id that is not 1 to 32 hex digits.
+/// A text for a name that is not a profile name (lower-case letters, digits, `_` and `-`, at most
+/// 64, the rule of `crypthix_policy::agent::is_agent_name`) and for an id that is not 1 to 32 hex
+/// digits.
 pub fn plan(agent: &str, user_args: &[OsString], id: &str) -> Result<Plan, String> {
-    if !valid_name(agent) {
+    if !is_agent_name(agent) {
         return Err(format!(
-            "{agent:?} is not an agent name: lower-case letters, digits and - only, at most {MAX_NAME}"
+            "{agent:?} is not an agent name: lower-case letters, digits, _ and - only, not \
+             starting with -, at most {MAX_AGENT_NAME}"
         ));
     }
-    if id.is_empty() || id.len() > MAX_NAME || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+    if id.is_empty() || id.len() > MAX_ID || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("the launch id is hex".to_owned());
     }
     let (program, options, note): (&str, &[&str], &str) = match agent {
@@ -82,7 +77,7 @@ pub fn plan(agent: &str, user_args: &[OsString], id: &str) -> Result<Plan, Strin
             "cursor-agent",
             &[],
             "cursor: the agent has no option that keeps its history from holding what it read; \
-             crypthix scans for these stores instead",
+             a scan for these stores is a later part of crypthix (leak-path control)",
         ),
         other => (
             other,
@@ -284,13 +279,17 @@ mod tests {
             "a b",
             "../x",
             "a/b",
-            &"a".repeat(33),
+            &"a".repeat(MAX_AGENT_NAME + 1),
             "-x",
-            "x_y",
+            "X_y",
         ] {
             assert!(plan(bad, &[], "1").is_err(), "{bad:?}");
         }
-        assert!(plan(&"a".repeat(32), &[], "1").is_ok());
+        // The launcher takes every name a profile may have, at its limit and with `_`.
+        for good in ["my_bot", "_x", "a-b-c", &"a".repeat(MAX_AGENT_NAME)] {
+            assert!(plan(good, &[], "1").is_ok(), "{good:?}");
+            assert!(is_agent_name(good), "{good:?}");
+        }
         assert!(plan("a", &[], "bad id").is_err(), "the id is hex");
     }
 

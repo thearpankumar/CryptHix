@@ -5,7 +5,7 @@ use crate::identity::{LaunchFlag, Placement, ProcessIdentity};
 use crate::rules::policy::{Grant, Rule};
 use crate::rules::{
     Decision, NormalPath, Operation, PathClass, Policy, ProgramKind, Reason, Verdict,
-    launch_is_untrusted, launch_is_untrusted_for_secrets,
+    launch_is_untrusted, launch_is_untrusted_for_secrets, launch_is_untrusted_for_steering,
 };
 
 /// A decision with the agent match that shaped it.
@@ -94,6 +94,12 @@ impl Policy {
         self.evaluate(caller, path, operation).decision
     }
 
+    /// Whether `caller` or one of its parents is in an agent's tree (U1, M-4).
+    #[must_use]
+    pub fn in_agent_tree(&self, caller: &ProcessIdentity) -> bool {
+        crate::agent::find(&self.agents, &self.generic_agent, caller).is_some()
+    }
+
     /// As [`decide`](Self::decide), also naming the agent profile the caller's tree matched, if
     /// it did (U1, M-4).
     #[must_use]
@@ -130,13 +136,22 @@ impl Policy {
             .any(|pattern| pattern.matches(path))
         {
             closed(Verdict::Deny, Reason::AgentDenied)
-        } else if hit
-            .profile
-            .allow
-            .iter()
-            .any(|pattern| pattern.matches(path))
+        } else if hit.grants()
+            && caller.placement == Placement::Host
+            && hit
+                .profile
+                .allow
+                .iter()
+                .any(|pattern| pattern.matches(path))
         {
-            closed(Verdict::Allow, Reason::AgentCode)
+            // Only proof a program cannot give itself by a name, a path or a variable lets the
+            // profile grant, and the user's own deny for the caller still wins (M-85).
+            let plain = self.decide_plain(caller, path, operation);
+            if plain.verdict == Verdict::Deny {
+                plain
+            } else {
+                closed(Verdict::Allow, Reason::AgentCode)
+            }
         } else {
             self.decide_plain(caller, path, operation)
         };
@@ -164,9 +179,10 @@ impl Policy {
         // A secret or a steering write needs more: a lifecycle script or a variable of no known
         // family withdraws it (M-17, M-25, M-6).
         let trusted_for_secrets = host && !launch_is_untrusted_for_secrets(caller);
+        let trusted_for_steering = host && !launch_is_untrusted_for_steering(caller);
 
         if operation == Operation::Write && self.steers_on_write(path) {
-            let (verdict, reason) = self.decide_steering(caller, path, trusted_for_secrets);
+            let (verdict, reason) = self.decide_steering(caller, path, trusted_for_steering);
             return decision(verdict, reason);
         }
 
@@ -326,8 +342,10 @@ impl Policy {
         // A variable the check does not know steers nothing it knows of, which is enough for an
         // ordinary grant and not for a secret (M-17).
         // The same goes for a search path folder anyone can write (R-34 (9)).
+        // And for a tool that reads a file its operands name (F-114).
         if launch.contains(LaunchFlag::UnlistedVariable)
             || launch.contains(LaunchFlag::UnsafeSearchPath)
+            || launch.contains(LaunchFlag::FileOperands)
         {
             return Err(Reason::UntrustedLaunch);
         }
@@ -558,6 +576,28 @@ mod tests {
         assert_eq!(read(&policy, &operands, ".ssh/id_rsa").0, Verdict::Allow);
     }
 
+    // F-114: git, scp and sftp that name a file are confused deputies for a secret grant, and
+    // harmless for the user's own project.
+    #[test]
+    fn a_tool_that_reads_a_file_its_operands_name_loses_a_secret_grant_only() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/git\"]\nsteering_write = [\"/usr/bin/git\"]\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/git\"]\n",
+        );
+        let plain = identity("/usr/bin/git", 1);
+        assert_eq!(read(&policy, &plain, ".ssh/id_rsa").0, Verdict::Allow);
+        let show = flagged(identity("/usr/bin/git", 1), LaunchFlag::FileOperands);
+        assert_eq!(
+            read(&policy, &show, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UntrustedLaunch)
+        );
+        assert_eq!(read(&policy, &show, "src/a.rs").0, Verdict::Allow);
+        assert_eq!(
+            decide(&policy, &show, "p/package.json", Operation::Write).0,
+            Verdict::Allow,
+            "git checkout still writes the user's own files"
+        );
+    }
+
     // R-34 (9): a search path folder anyone can write is like a variable of no known
     // family: harmless for an ordinary grant, fatal for a secret.
     #[test]
@@ -731,6 +771,13 @@ mod tests {
             ),
             ("/usr/bin/ssh", b"ssh\0-o\0ProxyCommand=x\0host\0"),
             ("/usr/bin/ssh", b"ssh\0-F\0/tmp/c\0host\0"),
+            // F-114: a subcommand that prints a file an operand names.
+            (
+                "/usr/bin/git",
+                b"git\0diff\0--no-index\0.ssh/id_rsa\0/dev/null\0",
+            ),
+            ("/usr/bin/git", b"git\0show\0HEAD:key\0"),
+            ("/usr/bin/git", b"git\0commit\0-c\0abc\0"),
         ] {
             let caller = launched(exe, 1, cmdline);
             assert_eq!(
@@ -741,7 +788,7 @@ mod tests {
         }
         for (exe, cmdline) in [
             ("/usr/bin/git", &b"git\0status\0"[..]),
-            ("/usr/bin/git", b"git\0commit\0-c\0abc\0"),
+            ("/usr/bin/git", b"git\0fetch\0origin\0"),
             ("/usr/bin/ssh", b"ssh\0-p\x0022\0host\0"),
         ] {
             let caller = launched(exe, 1, cmdline);
@@ -1404,6 +1451,19 @@ allow = [\"/usr/bin/tool{}\"]",
     }
 
     const CLAUDE: &str = "/home/u/.local/share/claude/versions/2.1.0";
+    const SCOPE: &str = "/user.slice/user-1000.slice/user@1000.service/app.slice/crypthix-agent-claude-code-1a2b.scope";
+
+    /// `caller` under a parent that the launcher's control group names: the proof that lets a
+    /// profile grant.
+    fn in_launched_scope(caller: ProcessIdentity) -> ProcessIdentity {
+        in_scope_of(SCOPE, caller)
+    }
+
+    fn in_scope_of(scope: &str, mut caller: ProcessIdentity) -> ProcessIdentity {
+        caller = under("/usr/bin/node", caller);
+        caller.ancestors[0].evidence.cgroup = Some(scope.to_owned());
+        caller
+    }
 
     #[test]
     fn a_program_the_agent_starts_never_reads_a_secret_by_its_own_grant() {
@@ -1448,9 +1508,9 @@ allow = [\"/usr/bin/tool{}\"]",
     }
 
     #[test]
-    fn the_agent_keeps_working_on_code() {
+    fn the_agent_keeps_working_on_code_when_the_launcher_made_its_group() {
         let policy = Policy::default();
-        let cat = under(CLAUDE, identity("/usr/bin/cat", 1));
+        let cat = in_launched_scope(identity("/usr/bin/cat", 1));
         assert_eq!(
             read(&policy, &cat, "src/main.rs"),
             (Verdict::Allow, Reason::AgentCode)
@@ -1463,6 +1523,61 @@ allow = [\"/usr/bin/tool{}\"]",
         assert_eq!(
             read(&policy, &identity("/usr/bin/cat", 1), "src/main.rs"),
             (Verdict::Ask, Reason::UnknownProgram)
+        );
+    }
+
+    #[test]
+    fn a_program_that_claims_to_be_an_agent_gains_no_grant() {
+        // A name, a path, a variable and a script are claims any program can make (M-85): they
+        // close secrets and steering files and never open anything.
+        let policy = Policy::default();
+        let by_name = under(CLAUDE, identity("/usr/bin/cat", 1));
+        assert_eq!(
+            read(&policy, &by_name, "src/main.rs"),
+            (Verdict::Ask, Reason::UnknownProgram)
+        );
+        assert_eq!(
+            read(&policy, &by_name, ".env"),
+            (Verdict::Deny, Reason::AgentSecret)
+        );
+        let mut by_marker = identity("/home/u/x/steal", 3);
+        by_marker.evidence.markers = vec!["CLAUDECODE"];
+        assert_eq!(
+            policy
+                .evaluate(&by_marker, &path("src/a.rs"), Operation::Read)
+                .decision
+                .verdict,
+            Verdict::Ask
+        );
+        let by_script = {
+            let mut c = identity("/usr/bin/node", 4);
+            c.evidence.script_args = vec![b"/x/@anthropic-ai/claude-code/cli.js".to_vec()];
+            c
+        };
+        assert_eq!(
+            policy
+                .evaluate(&by_script, &path("src/a.rs"), Operation::Read)
+                .decision
+                .verdict,
+            Verdict::Ask
+        );
+    }
+
+    #[test]
+    fn a_launched_agent_keeps_the_users_deny_and_its_placement() {
+        let policy = policy(
+            "version = 1\n[[program]]\nref = \"hash:0101010101010101010101010101010101010101010101010101010101010101\"\nkind = \"tool\"\n[[rule]]\npath = \"src/**\"\ndeny = [\"hash:0101010101010101010101010101010101010101010101010101010101010101\"]\n",
+        );
+        let cat = in_launched_scope(identity("/usr/bin/cat", 1));
+        assert_eq!(
+            read(&policy, &cat, "src/a.rs"),
+            (Verdict::Deny, Reason::RuleDeny)
+        );
+        let mut foreign = in_launched_scope(identity("/usr/bin/other", 2));
+        foreign.placement = Placement::Foreign;
+        assert_eq!(
+            read(&Policy::default(), &foreign, "src/a.rs").0,
+            Verdict::Ask
         );
     }
 
@@ -1511,12 +1626,12 @@ allow = [\"/usr/bin/tool{}\"]",
         );
         let plain = identity("/usr/bin/cat", 1);
         assert_eq!(read(&policy, &plain, "private/a").0, Verdict::Allow);
-        let claude = under(CLAUDE, plain.clone());
+        let claude = in_launched_scope(plain.clone());
         assert_eq!(
             read(&policy, &claude, "private/a"),
             (Verdict::Deny, Reason::AgentDenied)
         );
-        let bot = under("/home/u/bin/mybot", plain);
+        let bot = in_scope_of("/app.slice/crypthix-agent-mybot-9f.scope", plain);
         assert_eq!(
             read(&policy, &bot, "private/a"),
             (Verdict::Deny, Reason::AgentDenied)

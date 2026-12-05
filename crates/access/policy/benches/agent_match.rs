@@ -1,12 +1,12 @@
-//! Target: agent matching adds a median of at most 10 µs to a decision at an ancestor depth of
-//! 32.
+//! Target: agent matching adds a median of at most 10 µs to a decision at the ancestor depth the
+//! resolver reads, 16.
 //!
-//! The caller has the longest chain the resolver reads, 32 ancestors, none of which is an agent
+//! The caller has the longest chain the resolver reads, 16 ancestors, none of which is an agent
 //! (the walk visits every one against every profile), and the same chain with the agent's own
 //! executable as its last member (the match is found at the end of the walk). The difference
 //! between a decision with agent profiles and one with none is what matching adds. Run it with
-//! `cargo bench -p crypthix-policy --bench agent_match`; it exits non-zero when the target is
-//! missed. It is measured at the end of a phase, not by the fast suite.
+//! `cargo bench -p crypthix-policy --bench agent_match --features test-support`; it exits
+//! non-zero when the target is missed. It is measured at the end of a phase, not by the fast suite.
 
 #![allow(clippy::print_stderr, reason = "the measurements are the output")]
 #![allow(
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crypthix_policy::identity::{Ancestor, ExeHash, FileId, ProcessIdentity, ProgramId};
 use crypthix_policy::rules::{NormalPath, Operation, Policy};
 
-const DEPTH: usize = 32;
+const DEPTH: usize = crypthix_policy::identity::MAX_ANCESTORS;
 const DECISIONS: usize = 200_000;
 const MEDIAN_LIMIT: Duration = Duration::from_micros(10);
 

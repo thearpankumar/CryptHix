@@ -83,6 +83,14 @@ pub enum LaunchFlag {
     /// `DBUS_SESSION_BUS_ADDRESS`) is not the user's own, so a program reads its configuration
     /// or reaches its bus elsewhere.
     ForeignLocation,
+    /// The command line of git, scp or sftp names a file the tool would read or ship for its
+    /// caller: a git subcommand that is not one of the few that only talk to a remote
+    /// (`git diff --no-index`, `show`, `cat-file`, `hash-object`, `archive`), an scp operand that
+    /// is a local file or `-f`/`-t`, any sftp (its commands come from standard input, and `put`
+    /// ships a local file). Such a tool is a confused deputy for a secret grant: harmless for an
+    /// ordinary grant and for a steering write, it withdraws a secret grant and a secret ask
+    /// (T-06, T-71, F-114).
+    FileOperands,
     /// A folder of the search path (`PATH`) is not a plain, absolute folder that only root can
     /// write, so another program can sit behind the plain name a trusted program starts (R-34 (9)).
     /// Harmless for an ordinary grant: it withdraws a secret grant, a secret ask and a
@@ -440,7 +448,16 @@ impl Launcher {
                     Some(at) => operand(at),
                 }
             }
-            Launcher::Git => tool(options(args, &GIT, |_, _| true)),
+            Launcher::Git => match options(args, &GIT, |_, _| true) {
+                None => Judged::Flag(LaunchFlag::ToolOverride),
+                // A bare `git` and the subcommands that only talk to a remote read no file the
+                // caller names; every other one may print or ship what an operand names.
+                Some(at) => match args.get(at) {
+                    None => Judged::Clean,
+                    Some(sub) if GIT_REMOTE_ONLY.contains(sub) => Judged::Clean,
+                    Some(_) => Judged::Flag(LaunchFlag::FileOperands),
+                },
+            },
             Launcher::Ssh => {
                 // ssh reads options again after the host; the command starts at the next operand.
                 tool(options(args, &SSH, ssh_value).and_then(|host| {
@@ -448,8 +465,31 @@ impl Launcher {
                     options(rest, &SSH, ssh_value)
                 }))
             }
-            Launcher::Scp => tool(options(args, &SCP, ssh_value)),
-            Launcher::Sftp => tool(options(args, &SFTP, ssh_value)),
+            Launcher::Scp => match options(args, &SCP, ssh_value) {
+                None => Judged::Flag(LaunchFlag::ToolOverride),
+                Some(at) => {
+                    let server = args.get(..at).unwrap_or_default().iter().any(|arg| {
+                        arg.starts_with(b"-")
+                            && !arg.starts_with(b"--")
+                            && arg.iter().any(|byte| matches!(byte, b'f' | b't'))
+                    });
+                    let local = args
+                        .get(at..)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|arg| !remote(arg));
+                    if server || local {
+                        Judged::Flag(LaunchFlag::FileOperands)
+                    } else {
+                        Judged::Clean
+                    }
+                }
+            },
+            // sftp's commands come from standard input or a batch file: `put` ships any file.
+            Launcher::Sftp => match options(args, &SFTP, ssh_value) {
+                None => Judged::Flag(LaunchFlag::ToolOverride),
+                Some(_) => Judged::Flag(LaunchFlag::FileOperands),
+            },
             Launcher::Interpreter | Launcher::Other if args.is_empty() => Judged::Stdin,
             Launcher::Interpreter => inline,
             Launcher::Other => {
@@ -674,6 +714,29 @@ const SSH: Syntax = Syntax {
     long_values: &[],
     plus: false,
 };
+
+/// The git subcommands that talk to a remote and read no file that an operand names.
+const GIT_REMOTE_ONLY: [&[u8]; 9] = [
+    b"fetch",
+    b"pull",
+    b"push",
+    b"clone",
+    b"ls-remote",
+    b"remote",
+    b"status",
+    b"rev-parse",
+    b"branch",
+];
+
+/// Whether an scp operand names a file on another host (`host:path`, `user@host:path`,
+/// `scp://host/path`): a colon before any slash. Anything else is a local file.
+fn remote(operand: &[u8]) -> bool {
+    operand.starts_with(b"scp://")
+        || operand
+            .iter()
+            .position(|byte| matches!(byte, b':' | b'/'))
+            .is_some_and(|at| operand.get(at) == Some(&b':'))
+}
 
 const SCP: Syntax = Syntax {
     flags: b"346BCOTdfpqRrstv",
@@ -1504,14 +1567,14 @@ mod tests {
         }
         for (exe, args) in [
             (&b"/usr/bin/git"[..], &b"git\0status\0"[..]),
-            // `-c` after the subcommand is the subcommand's (`commit -c <commit>`).
-            (b"/usr/bin/git", b"git\0commit\0-c\0abc\0"),
+            // `-c` after the subcommand is the subcommand's (`fetch -c` is no override).
             (b"/usr/bin/git", b"git\0-C\0-c\0status\0"),
             (
                 b"/usr/bin/git",
-                b"git\0--no-pager\0--git-dir=/p/.git\0log\0",
+                b"git\0--no-pager\0--git-dir=/p/.git\0fetch\0",
             ),
             (b"/usr/bin/git", b"git\0--exec-path\0"),
+            (b"/usr/bin/git", b"git\0push\0origin\0main\0"),
             (b"/usr/bin/ssh", b"ssh\0-p\x0022\0host\0"),
             (b"/usr/bin/ssh", b"ssh\0-vp22\0host\0"),
             (
@@ -1526,12 +1589,58 @@ mod tests {
             (b"/usr/bin/ssh", b"ssh\0-i\0key\0host\0"),
             // The remote command is the remote's.
             (b"/usr/bin/ssh", b"ssh\0host\0ls\0-F\0"),
-            (b"/usr/bin/scp", b"scp\0-rp\0-P\x002222\0a\0h:b\0"),
-            (b"/usr/bin/sftp", b"sftp\0-P\x002222\0h\0"),
-            (b"/usr/bin/sftp", b"sftp\0-R\x0064\0-P\x002222\0h\0"),
+            (b"/usr/bin/scp", b"scp\0-rp\0-P\x002222\0a:x\0h:b\0"),
+            (b"/usr/bin/scp", b"scp\0u@a:x\0scp://h/b\0"),
         ] {
             let flags = cmdline(exe, args);
             assert!(!flags.any(), "{exe:?} {args:?} {flags:?}");
+        }
+    }
+
+    // F-114: a tool that reads a file its operands name is a confused deputy for a secret grant.
+    #[test]
+    fn git_scp_and_sftp_that_name_a_file_withdraw_a_secret_grant() {
+        for (exe, args) in [
+            (
+                &b"/usr/bin/git"[..],
+                &b"git\0diff\0--no-index\0/s/key\0/dev/null\0"[..],
+            ),
+            (b"/usr/bin/git", b"git\0show\0HEAD:key\0"),
+            (b"/usr/bin/git", b"git\0cat-file\0-p\0abc\0"),
+            (b"/usr/bin/git", b"git\0hash-object\0/s/key\0"),
+            (b"/usr/bin/git", b"git\0archive\0HEAD\0"),
+            (b"/usr/bin/git", b"git\0commit\0-c\0abc\0"),
+            (b"/usr/bin/git", b"git\0--no-pager\0log\0-p\0"),
+            (b"/usr/bin/git", b"git\0Fetch\0"),
+            (b"/usr/bin/scp", b"scp\0/s/key\0host:x\0"),
+            (b"/usr/bin/scp", b"scp\0host:x\0key\0"),
+            (b"/usr/bin/scp", b"scp\0./a:b\0host:x\0"),
+            (b"/usr/bin/scp", b"scp\0-f\0/s/key\0"),
+            (b"/usr/bin/scp", b"scp\0-t\0/s\0"),
+            (b"/usr/bin/scp", b"scp\0-rp\0-P\x002222\0a\0h:b\0"),
+            (b"/usr/bin/sftp", b"sftp\0-P\x002222\0h\0"),
+            (b"/usr/bin/sftp", b"sftp\0-R\x0064\0-P\x002222\0h\0"),
+            (b"/usr/bin/sftp", b"sftp\0h\0"),
+        ] {
+            let flags = cmdline(exe, args);
+            assert!(flags.contains(LaunchFlag::FileOperands), "{exe:?} {args:?}");
+            assert!(
+                !flags.any_except(&[LaunchFlag::FileOperands]),
+                "{exe:?} {args:?}"
+            );
+        }
+        // Network-only subcommands keep the grant.
+        for sub in [
+            "fetch",
+            "pull",
+            "push",
+            "clone",
+            "ls-remote",
+            "remote",
+            "status",
+        ] {
+            let line = format!("git\0{sub}\0x\0");
+            assert!(!cmdline(b"/usr/bin/git", line.as_bytes()).any(), "{sub}");
         }
     }
 

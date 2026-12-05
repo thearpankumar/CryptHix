@@ -341,7 +341,7 @@ fn agent_feed(
     }
     say(out, text(&a, "lines"))?;
     if shown < count {
-        say(out, &format!("{} more are not shown\n", count - shown))?;
+        say(out, &format!("{} older are not shown\n", count - shown))?;
     }
     Ok(())
 }

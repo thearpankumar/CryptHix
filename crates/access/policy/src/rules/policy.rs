@@ -417,8 +417,9 @@ impl Policy {
     }
 
     /// The policy with no agent profile at all, so a test that runs inside an agent's process
-    /// tree (a developer's own coding agent) sees the plain rules. Never use it outside a test.
-    #[doc(hidden)]
+    /// tree (a developer's own coding agent) sees the plain rules. Behind the `test-support`
+    /// feature, which no release build may enable.
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn without_agents_for_tests(mut self) -> Self {
         self.agents.clear();

@@ -351,11 +351,12 @@ pub(crate) fn search_dir_is_protected(dir: &[u8]) -> bool {
 /// only withdraw a secret grant, a secret ask and a steering write (M-25, M-17, M-6; see
 /// `launch_is_untrusted_for_secrets`), and the operands of a program the check has no parser
 /// for refuse a hash match and an interpreter grant only.
-const HARMLESS_FLAGS: [LaunchFlag; 4] = [
+const HARMLESS_FLAGS: [LaunchFlag; 5] = [
     LaunchFlag::LifecycleScript,
     LaunchFlag::UnlistedVariable,
     LaunchFlag::UnsafeSearchPath,
     LaunchFlag::UnparsedArguments,
+    LaunchFlag::FileOperands,
 ];
 
 /// Whether the launch of `caller` makes it untrusted for any rule (M-17): every flag but the
@@ -371,6 +372,17 @@ pub fn launch_is_untrusted(caller: &ProcessIdentity) -> bool {
 #[must_use]
 pub fn launch_is_untrusted_for_secrets(caller: &ProcessIdentity) -> bool {
     caller.launch.any_except(&[LaunchFlag::UnparsedArguments])
+}
+
+/// Whether the launch of `caller` makes it untrusted for a steering write (M-6, M-17): as for a
+/// secret, but a command line that names a file for git, scp or sftp to read
+/// ([`LaunchFlag::FileOperands`]) does not matter, since a write is not a read: `git checkout`
+/// writes the files of the user's own project.
+#[must_use]
+pub fn launch_is_untrusted_for_steering(caller: &ProcessIdentity) -> bool {
+    caller
+        .launch
+        .any_except(&[LaunchFlag::UnparsedArguments, LaunchFlag::FileOperands])
 }
 
 #[cfg(test)]

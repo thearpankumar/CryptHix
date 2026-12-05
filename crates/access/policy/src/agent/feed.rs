@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 
 /// The most agents the feed keeps; a new name beyond it drops the one idle longest.
 pub const MAX_FEED_AGENTS: usize = 32;
-/// The most entries kept for one agent; the oldest is dropped first.
+/// The most entries kept for one agent; the oldest allowed one is dropped first, so that a run of
+/// harmless accesses cannot push out a refused one.
 pub const MAX_FEED_ENTRIES: usize = 128;
 /// The longest path kept in an entry, in bytes; a longer one is cut.
 pub const MAX_FEED_PATH: usize = 256;
@@ -54,7 +55,10 @@ impl Feed {
         let (seen, entries) = self.agents.entry(agent.to_owned()).or_default();
         *seen = self.tick;
         if entries.len() == MAX_FEED_ENTRIES {
-            entries.pop_front();
+            match entries.iter().position(|kept| kept.allowed) {
+                Some(oldest_allowed) => entries.remove(oldest_allowed),
+                None => entries.pop_front(),
+            };
         }
         entries.push_back(entry);
     }
@@ -96,7 +100,11 @@ mod tests {
     fn an_agent_keeps_its_newest_entries_in_order() {
         let mut feed = Feed::new();
         for n in 0..(MAX_FEED_ENTRIES as u64 + 10) {
-            feed.record("claude-code", entry(n, b"a"));
+            let refused = FeedEntry {
+                allowed: false,
+                ..entry(n, b"a")
+            };
+            feed.record("claude-code", refused);
         }
         let all = feed.entries("claude-code", usize::MAX);
         assert_eq!(all.len(), MAX_FEED_ENTRIES);
@@ -108,6 +116,49 @@ mod tests {
         );
         assert_eq!(feed.entries("codex", 5).len(), 0);
         assert_eq!(feed.names(), ["claude-code"]);
+    }
+
+    #[test]
+    fn harmless_accesses_do_not_push_out_a_refused_one() {
+        let mut feed = Feed::new();
+        let refused = FeedEntry {
+            at: 1,
+            operation: 5,
+            allowed: false,
+            path: b"app/.env".to_vec(),
+        };
+        feed.record("claude-code", refused.clone());
+        for n in 0..(3 * MAX_FEED_ENTRIES as u64) {
+            feed.record(
+                "claude-code",
+                FeedEntry {
+                    at: 10 + n,
+                    operation: 3,
+                    allowed: true,
+                    path: b"src/x.rs".to_vec(),
+                },
+            );
+        }
+        let all = feed.entries("claude-code", usize::MAX);
+        assert_eq!(all.len(), MAX_FEED_ENTRIES);
+        assert_eq!(all[0], refused, "still there, in its place");
+        assert_eq!(
+            all[MAX_FEED_ENTRIES - 1].at,
+            10 + 3 * MAX_FEED_ENTRIES as u64 - 1
+        );
+        // A feed that is all refusals still drops the oldest.
+        let mut refusals = Feed::new();
+        for n in 0..(MAX_FEED_ENTRIES as u64 + 2) {
+            refusals.record(
+                "a",
+                FeedEntry {
+                    at: n,
+                    allowed: false,
+                    ..refused.clone()
+                },
+            );
+        }
+        assert_eq!(refusals.entries("a", usize::MAX)[0].at, 2);
     }
 
     #[test]

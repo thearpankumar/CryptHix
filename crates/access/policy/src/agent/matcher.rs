@@ -2,7 +2,6 @@
 
 use crate::agent::AgentProfile;
 use crate::identity::{AgentEvidence, Ancestry, ProcessIdentity};
-use crate::rules::ProgramKind;
 
 /// What made a process an agent.
 #[non_exhaustive]
@@ -18,7 +17,8 @@ pub enum Proof {
     Script,
     /// An environment marker.
     Marker,
-    /// An interpreter whose script could not be read, with part of the tree unknown.
+    /// Part of the tree could not be read, or the chain was cut at the resolver's depth, so an
+    /// agent above it cannot be ruled out.
     Unreadable,
 }
 
@@ -31,6 +31,16 @@ pub struct AgentHit<'a> {
     pub proof: Proof,
     /// 0 when the caller itself matched, n when its n-th parent did.
     pub depth: usize,
+}
+
+impl AgentHit<'_> {
+    /// Whether the proof may let the profile's `allow` list grant: a launcher cgroup or a pinned
+    /// hash. A name, a path, a variable or a script among the arguments is something any program
+    /// can claim for itself, so those only close paths (M-85).
+    #[must_use]
+    pub fn grants(&self) -> bool {
+        matches!(self.proof, Proof::Cgroup | Proof::Hash)
+    }
 }
 
 /// The scope or folder prefix of a cgroup `crypthix agent run` makes.
@@ -112,6 +122,11 @@ pub(crate) fn find<'a>(
     generic: &'a AgentProfile,
     caller: &ProcessIdentity,
 ) -> Option<AgentHit<'a>> {
+    // A policy always holds the built-in profiles; none is a policy made for a test that runs
+    // inside a coding agent (`test-support`), which sees plain rules.
+    if profiles.is_empty() {
+        return None;
+    }
     let mut seen: Vec<Seen<'_>> = vec![Seen {
         exe_path: &caller.exe_path,
         hash: &caller.program.hash,
@@ -144,22 +159,17 @@ pub(crate) fn find<'a>(
             });
         }
     }
-    // Part of the tree is unknown and an interpreter in view runs a script nobody could read:
-    // it may be `node claude`.
-    let unknown_above =
+    // Part of the tree is unknown: the chain was cut at the resolver's depth, a parent could not
+    // be read, or a control group could not. The agent may be above the cut or hidden in what
+    // could not be read, so doubt closes: the caller is a generic agent, which denies secrets
+    // and steering writes and grants nothing (R4, M-85).
+    let unknown =
         caller.ancestry != Ancestry::Complete || seen.iter().any(|p| p.evidence.cgroup_unreadable);
-    let hidden = seen.iter().position(|process| {
-        process.evidence.cmdline_unreadable
-            && ProgramKind::of_path(process.exe_path) == ProgramKind::Interpreter
-    });
-    match hidden {
-        Some(depth) if unknown_above => Some(AgentHit {
-            profile: generic,
-            proof: Proof::Unreadable,
-            depth,
-        }),
-        _ => None,
-    }
+    unknown.then_some(AgentHit {
+        profile: generic,
+        proof: Proof::Unreadable,
+        depth: seen.len().saturating_sub(1),
+    })
 }
 
 #[cfg(test)]
@@ -189,6 +199,23 @@ mod tests {
         let generic = AgentProfile::empty("agent");
         find(&profiles, &generic, caller)
             .map(|hit| (hit.profile.name().to_owned(), hit.proof, hit.depth))
+    }
+
+    #[test]
+    fn every_name_a_profile_may_have_is_read_back_from_the_launchers_scope() {
+        use crate::agent::{MAX_AGENT_NAME, is_agent_name};
+        for name in [
+            "claude-code",
+            "my_bot",
+            "bot-1a2b",
+            &"z".repeat(MAX_AGENT_NAME),
+        ] {
+            assert!(is_agent_name(name), "{name}");
+            let scope = format!("crypthix-agent-{name}-9f.scope");
+            assert_eq!(launcher_name(&scope), Some(name), "{scope}");
+        }
+        assert!(!is_agent_name(&"z".repeat(MAX_AGENT_NAME + 1)));
+        assert!(!is_agent_name("-x") && !is_agent_name("") && !is_agent_name("A"));
     }
 
     #[test]
@@ -308,28 +335,36 @@ mod tests {
     }
 
     #[test]
-    fn an_interpreter_with_a_hidden_script_under_an_unknown_tree_is_suspect() {
+    fn a_tree_that_cannot_be_read_to_its_top_is_a_generic_agent_that_grants_nothing() {
+        // A chain cut at the resolver's depth hides what is above it (R-65).
+        let mut deep = identity("/usr/bin/cat", 1);
+        deep.ancestry = Ancestry::TooDeep;
+        assert_eq!(found(&deep), Some(("agent".into(), Proof::Unreadable, 0)));
+        // So does a parent that could not be inspected, and a control group that could not be read.
+        let mut cut = identity("/usr/bin/cat", 1);
+        cut.ancestors = vec![parent("/usr/bin/sh", 2)];
+        cut.ancestry = Ancestry::Unreadable;
+        assert_eq!(found(&cut), Some(("agent".into(), Proof::Unreadable, 1)));
+        let mut no_group = identity("/usr/bin/cat", 1);
+        no_group.evidence.cgroup_unreadable = true;
+        assert_eq!(found(&no_group).map(|hit| hit.1), Some(Proof::Unreadable));
+        let mut up = parent("/usr/bin/sh", 2);
+        up.evidence.cgroup_unreadable = true;
+        let mut child = identity("/usr/bin/cat", 1);
+        child.ancestors = vec![up];
+        assert_eq!(found(&child).map(|hit| hit.1), Some(Proof::Unreadable));
+        // A tree read to its top, with an interpreter whose script is hidden, is not doubt.
         let mut node = identity("/usr/bin/node", 1);
         node.evidence.cmdline_unreadable = true;
-        node.ancestry = Ancestry::Unreadable;
-        assert_eq!(found(&node), Some(("agent".into(), Proof::Unreadable, 0)));
-        node.ancestry = Ancestry::TooDeep;
-        assert_eq!(found(&node).map(|hit| hit.1), Some(Proof::Unreadable));
-        // The same interpreter in a tree that was read to its top is not.
-        node.ancestry = Ancestry::Complete;
         assert_eq!(found(&node), None);
-        // An unknown tree alone is not evidence.
-        let mut cat = identity("/usr/bin/cat", 1);
-        cat.ancestry = Ancestry::Unreadable;
-        cat.evidence.cgroup_unreadable = true;
-        assert_eq!(found(&cat), None);
-        // A parent interpreter with a hidden script counts as well.
-        let mut child = identity("/usr/bin/cat", 1);
-        let mut up = parent("/usr/bin/python3.13", 2);
-        up.evidence.cmdline_unreadable = true;
-        child.ancestors = vec![up];
-        child.ancestry = Ancestry::Unreadable;
-        assert_eq!(found(&child).map(|hit| hit.1), Some(Proof::Unreadable));
+        // Positive evidence wins over doubt, and doubt never grants.
+        let generic = AgentProfile::empty("agent");
+        let hit = AgentHit {
+            profile: &generic,
+            proof: Proof::Unreadable,
+            depth: 0,
+        };
+        assert!(!hit.grants());
     }
 
     #[test]

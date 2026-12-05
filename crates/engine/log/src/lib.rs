@@ -21,7 +21,8 @@ mod used;
 
 pub use admin_details::{
     AdminRecord, Answer, DenySummary, MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS, MAX_TREE,
-    OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, Presence, ProtectedAction, TaintSet, describe_admin,
+    OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, OP_SIGNAL_STEERING, Presence, ProtectedAction,
+    TaintSet, describe_admin,
 };
 pub use append::{Appended, Log, Stamp, Tail, open_segment};
 pub use chain::ChainReport;

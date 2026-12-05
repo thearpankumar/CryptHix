@@ -8,6 +8,8 @@
 //! errs towards asking (a write in `app/src` taints a secret read in `app`, and a file written at
 //! the top of the vault taints everything).
 
+use std::mem;
+
 use crypthix_log::{MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS, TaintSet};
 
 use crate::denylog::tagged_hash;
@@ -174,13 +176,49 @@ impl TaintBook {
             keep(&mut self.all_files, &mut self.all_more, file);
             return Marked::Already;
         }
-        let key = ProjectKey::of(path, self.depth);
+        self.insert(&ProjectKey::of(path, self.depth), Some(file), false)
+    }
+
+    /// Adds what a record of the log holds to the book, without dropping anything the book
+    /// holds that the log does not (an unwritten mark must survive a restore, M-24). The
+    /// projects of the record have no file lists.
+    pub fn merge(&mut self, set: &TaintSet) {
+        if set.all && !self.all {
+            let held = mem::take(&mut self.projects);
+            self.collapse(held);
+        }
+        if self.all {
+            return;
+        }
+        for chain in &set.projects {
+            let key = ProjectKey::from_tags(chain.clone());
+            if self.insert(&key, None, true) == Marked::NewProject && self.all {
+                return;
+            }
+        }
+    }
+
+    /// Whether the book names every project and the whole vault of `set` and no more: what the
+    /// log holds is all there is.
+    #[must_use]
+    pub fn is_held_by(&self, set: &TaintSet) -> bool {
+        let mut mine = self.set();
+        let mut theirs = set.clone();
+        mine.projects.sort_unstable();
+        theirs.projects.sort_unstable();
+        mine == theirs
+    }
+
+    fn insert(&mut self, key: &ProjectKey, file: Option<&[u8]>, unlisted: bool) -> Marked {
         let covering = self
             .projects
             .iter_mut()
-            .find(|p| p.key.tags().len() <= key.tags().len() && p.key.related(&key));
+            .find(|p| p.key.tags().len() <= key.tags().len() && p.key.related(key));
         if let Some(project) = covering {
-            keep(&mut project.files, &mut project.more, file);
+            if let Some(file) = file {
+                keep(&mut project.files, &mut project.more, file);
+            }
+            project.unlisted |= unlisted;
             return Marked::Already;
         }
         // The new project is broader than the ones it covers: they join it.
@@ -188,7 +226,7 @@ impl TaintBook {
             key: key.clone(),
             files: Vec::new(),
             more: 0,
-            unlisted: false,
+            unlisted,
         };
         let mut kept = Vec::with_capacity(self.projects.len());
         for project in self.projects.drain(..) {
@@ -202,21 +240,28 @@ impl TaintBook {
                 kept.push(project);
             }
         }
-        keep(&mut merged.files, &mut merged.more, file);
+        if let Some(file) = file {
+            keep(&mut merged.files, &mut merged.more, file);
+        }
         kept.push(merged);
         if kept.len() > MAX_TAINT_PROJECTS {
             // More places than a record can name: the whole vault is tainted.
-            self.all = true;
-            for project in kept {
-                self.all_more = self.all_more.saturating_add(project.more);
-                for old in project.files {
-                    keep(&mut self.all_files, &mut self.all_more, &old);
-                }
-            }
-            return Marked::NewProject;
+            self.collapse(kept);
+        } else {
+            self.projects = kept;
         }
-        self.projects = kept;
         Marked::NewProject
+    }
+
+    /// The whole vault is tainted; the files of `projects` stay in its list.
+    fn collapse(&mut self, projects: Vec<Tainted>) {
+        self.all = true;
+        for project in projects {
+            self.all_more = self.all_more.saturating_add(project.more);
+            for old in project.files {
+                keep(&mut self.all_files, &mut self.all_more, &old);
+            }
+        }
     }
 
     /// Whether a secret read at `path` meets unreviewed agent changes.
@@ -404,5 +449,43 @@ mod tests {
             Marked::NewProject,
             "a later write taints again"
         );
+    }
+
+    #[test]
+    fn merging_a_record_keeps_what_the_book_holds_and_the_record_does_not() {
+        let mut logged = book();
+        let _ = logged.mark(&path("a/x/f.rs"));
+        let record = logged.set();
+        // The book wrote in `b/y` since the record was made.
+        let mut live = book();
+        let _ = live.mark(&path("a/x/f.rs"));
+        let _ = live.mark(&path("b/y/g.rs"));
+        let before = live.changed(&path("b/y/.env"));
+        live.merge(&record);
+        assert!(
+            live.is_tainted(&path("b/y/.env")),
+            "the unwritten mark stays"
+        );
+        assert!(live.is_tainted(&path("a/x/.env")));
+        assert_eq!(live.changed(&path("b/y/.env")), before, "its list stays");
+        assert!(!live.is_held_by(&record), "the log lacks the new project");
+        // A book that holds nothing takes the record whole, with no list.
+        let mut fresh = book();
+        fresh.merge(&record);
+        assert!(fresh.is_held_by(&record));
+        assert!(fresh.changed(&path("a/x/.env")).unlisted);
+        // The same record twice changes nothing.
+        let again = fresh.set();
+        fresh.merge(&record);
+        assert_eq!(fresh.set(), again);
+        // A record of the whole vault makes the book the whole vault.
+        let mut small = book();
+        let _ = small.mark(&path("q/r/f"));
+        small.merge(&TaintSet {
+            all: true,
+            projects: Vec::new(),
+        });
+        assert!(small.is_tainted(&path("z/z/.env")));
+        assert!(small.set().all);
     }
 }

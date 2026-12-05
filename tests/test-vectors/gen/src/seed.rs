@@ -191,7 +191,7 @@ const CLI_ARGS: [(&str, &str); 15] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 27] = [
+const API_MESSAGES: [(&str, &str); 34] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -234,6 +234,31 @@ const API_MESSAGES: [(&str, &str); 27] = [
     (
         "approve-names-its-origin",
         r#"{"id":30,"method":"approve","prompt":3,"answer":"once","from":"extension"}"#,
+    ),
+    (
+        "agent-feed",
+        r#"{"id":31,"method":"agent_feed","agent":"claude-code"}"#,
+    ),
+    (
+        "agent-feed-without-agent",
+        r#"{"id":32,"method":"agent_feed"}"#,
+    ),
+    (
+        "agent-feed-wrong-type",
+        r#"{"id":33,"method":"agent_feed","agent":3}"#,
+    ),
+    ("review", r#"{"id":34,"method":"review"}"#),
+    (
+        "review-polkit",
+        r#"{"id":35,"method":"review","polkit":true}"#,
+    ),
+    (
+        "review-wrong-type",
+        r#"{"id":36,"method":"review","polkit":1}"#,
+    ),
+    (
+        "review-wrong-key",
+        r#"{"id":37,"method":"review","agent":"x"}"#,
     ),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
@@ -733,7 +758,8 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         }
         b
     };
-    // The same maps with one pair more: -11 (critical) at the end, or 11 (ordinary) at the front.
+    // The same maps with one pair more: -13 (critical) at the end, or 11 (ordinary) at the front.
+    // (-11 and -12 are the tainted projects of an agent taint or review.)
     let with = |bytes: &[u8], front: bool| {
         let mut b = vec![bytes[0] + 1];
         if front {
@@ -741,7 +767,28 @@ fn admin_seeds(out: &mut Vec<Seed>) {
             b.extend_from_slice(&bytes[1..]);
         } else {
             b.extend_from_slice(&bytes[1..]);
-            b.extend_from_slice(&[0x2a, 1]);
+            b.extend_from_slice(&[0x2c, 1]);
+        }
+        b
+    };
+    // {-1 action 10 or 11, -2 presence, -3 uid 1000, -4 program, -11 [chains of `hashes` hashes,
+    // one per entry of `chains`], [-12 1]}: an agent taint or review (M-24).
+    let taint = |action: u8, presence: u8, chains: &[usize], whole: bool| {
+        let mut b = vec![0xa0 | (5 + u8::from(whole)), 0x20, action, 0x21, presence];
+        b.extend_from_slice(&[0x22, 0x19, 0x03, 0xe8]);
+        hash(&mut b, 0x23, 1);
+        b.push(0x2a);
+        // Heads of 0 to 23 items are one byte; 24 and up would need two, which no limit here does.
+        b.push(0x80 | u8::try_from(chains.len()).expect("a short array"));
+        for (n, hashes) in chains.iter().enumerate() {
+            b.push(0x80 | u8::try_from(*hashes).expect("a short array"));
+            for _ in 0..*hashes {
+                b.extend_from_slice(&[0x58, 0x20]);
+                b.extend_from_slice(&[8 + u8::try_from(n).expect("a short list"); 32]);
+            }
+        }
+        if whole {
+            b.extend_from_slice(&[0x2b, 1]);
         }
         b
     };
@@ -750,7 +797,20 @@ fn admin_seeds(out: &mut Vec<Seed>) {
     for (name, bytes) in [
         ("approval", full.clone()),
         ("once-no-presence", record(9, 0, false)),
-        ("unknown-action", record(10, 1, false)),
+        ("unknown-action", record(12, 1, false)),
+        ("taint-set", taint(10, 0, &[1, 2], false)),
+        ("taint-review-empty", taint(11, 1, &[], false)),
+        ("taint-whole-vault", taint(10, 0, &[], true)),
+        ("taint-16-projects", taint(10, 0, &[1; 16], false)),
+        ("taint-17-projects", taint(10, 0, &[1; 17], false)),
+        ("taint-4-hashes", taint(10, 0, &[4], false)),
+        ("taint-5-hashes", taint(10, 0, &[5], false)),
+        ("taint-on-an-approval", {
+            let mut b = taint(10, 0, &[1], false);
+            b[2] = 3;
+            b
+        }),
+        ("taint-action-without-a-set", record(10, 0, false)),
         ("unknown-presence", record(3, 3, false)),
         ("record-unknown-critical", with(&full, false)),
         ("record-unknown-ordinary", with(&full, true)),
@@ -778,6 +838,40 @@ fn api_seeds(out: &mut Vec<Seed>) {
             name: format!("api-{name}"),
             bytes: text.as_bytes().to_vec(),
         });
+    }
+    // The messages of the admin channel between the daemon's two processes are binary: the four
+    // that carry an agent's taint, a review and the feed, each valid and cut or padded by a byte.
+    let be32 = |n: u32| n.to_be_bytes().to_vec();
+    let mut feed = vec![11];
+    feed.extend(be32(1000));
+    feed.extend_from_slice(&[0, 11]);
+    feed.extend_from_slice(b"claude-code");
+    let mut review = vec![10];
+    review.extend(be32(1000));
+    review.extend(be32(4242));
+    review.push(1);
+    review.extend_from_slice(&7u64.to_be_bytes());
+    let mut restore = vec![9];
+    restore.extend(be32(1000));
+    restore.extend_from_slice(&[0, 4, 1, 2, 3, 4]);
+    let mut taint = vec![8];
+    taint.extend(be32(1000));
+    for (name, bytes) in [
+        ("feed", feed),
+        ("review", review),
+        ("restore", restore),
+        ("taint", taint),
+    ] {
+        let mut long = bytes.clone();
+        long.push(0);
+        let cut = bytes[..bytes.len() - 1].to_vec();
+        for (kind, bytes) in [("", bytes), ("-long", long), ("-cut", cut)] {
+            out.push(Seed {
+                target: SeedTarget::ApiMessage,
+                name: format!("api-admin-{name}{kind}"),
+                bytes,
+            });
+        }
     }
     // Each limit of the API reader at its value and one above (depth 4 and 5, 16 and 17 members,
     // strings of 4,096 and 4,097 bytes): random fuzzing rarely lands on an exact length.

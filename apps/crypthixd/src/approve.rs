@@ -358,13 +358,21 @@ pub fn review(
     who: &Who,
     offer: &Offer<'_>,
 ) -> Result<(), Failure> {
-    let ask = |commit| AdminAsk::Review {
+    let ask = |commit, writes| AdminAsk::Review {
         uid: who.uid,
         approver_pid: who.pid,
         commit,
+        writes,
     };
-    match decider.call(&ask(false)).map_err(unanswered)? {
-        AdminReply::Done => {}
+    // The check says how many writes of the agent it has seen; the commit clears the taint only
+    // if there were no more by then, since a presence dialog can stay open for a minute.
+    let writes = match decider.call(&ask(false, 0)).map_err(unanswered)? {
+        AdminReply::Summaries(list) => list
+            .first()
+            .and_then(|count| count.get(..8))
+            .and_then(|count| <[u8; 8]>::try_from(count).ok())
+            .map(u64::from_be_bytes)
+            .ok_or_else(protocol)?,
         AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
             let refusals = gate
                 .lock()
@@ -375,7 +383,7 @@ pub fn review(
         }
         AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
         _ => return Err(protocol()),
-    }
+    };
     let action = tagged_hash("review", b"agent changes");
     let presence = show_presence(ledger, gate, polkit, who, offer, &action)?;
     let details = crate::holder_admin::taint_details(
@@ -396,7 +404,7 @@ pub fn review(
                 format!("the review could not be logged, so nothing was cleared: {why}"),
             )
         })?;
-    match decider.call(&ask(true)).map_err(|why| {
+    match decider.call(&ask(true, writes)).map_err(|why| {
         fail(
             ErrorCode::Failed,
             format!("{why}. The review is logged, but the decider kept the taint."),
@@ -428,7 +436,13 @@ mod tests {
                 AdminAsk::Prepare { .. } => ("prepare", self.prepare.clone()),
                 AdminAsk::Expect { .. } => ("expect", AdminReply::Done),
                 AdminAsk::Commit { .. } => ("commit", self.commit.clone()),
-                AdminAsk::Review { commit: false, .. } => ("check", self.commit.clone()),
+                AdminAsk::Review { commit: false, .. } => (
+                    "check",
+                    match &self.commit {
+                        AdminReply::Done => AdminReply::Summaries(vec![vec![0; 8]]),
+                        other => other.clone(),
+                    },
+                ),
                 AdminAsk::Review { commit: true, .. } => ("clear", self.commit.clone()),
                 _ => ("other", AdminReply::Done),
             };

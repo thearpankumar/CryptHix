@@ -90,8 +90,11 @@ pub enum AdminAsk {
         set: Vec<u8>,
     },
     /// The review of the agent's changes (M-24). The decider checks that the process
-    /// `approver_pid` may answer for the user, as it does for a prompt; with `commit` it also
-    /// forgets every taint, after the key holder saw presence and logged the review.
+    /// `approver_pid` may answer for the user, as it does for a prompt, and that it is not in an
+    /// agent's tree, and answers with the count of the agent's writes so far (one entry of
+    /// eight bytes); with `commit` it also forgets every taint, after the key holder saw
+    /// presence and logged the review, and only if the tree has not written since the count
+    /// `writes`.
     Review {
         /// The user.
         uid: u32,
@@ -99,6 +102,8 @@ pub enum AdminAsk {
         approver_pid: u32,
         /// Whether to forget the taint, not only to check.
         commit: bool,
+        /// The count of the agent's writes the check answered, for a commit.
+        writes: u64,
     },
     /// The last accesses of the agent `agent` as lines of text, oldest first, or the names of the
     /// agents with accesses if `agent` is empty.
@@ -279,11 +284,13 @@ impl AdminAsk {
                 uid,
                 approver_pid,
                 commit,
+                writes,
             } => {
                 out.push(10);
                 out.extend_from_slice(&uid.to_be_bytes());
                 out.extend_from_slice(&approver_pid.to_be_bytes());
                 out.push(u8::from(*commit));
+                out.extend_from_slice(&writes.to_be_bytes());
             }
             AdminAsk::Feed { uid, agent } => {
                 out.push(11);
@@ -344,6 +351,7 @@ impl AdminAsk {
                 uid: r.u32()?,
                 approver_pid: r.u32()?,
                 commit: r.flag()?,
+                writes: r.u64()?,
             },
             11 => AdminAsk::Feed {
                 uid: r.u32()?,
@@ -585,6 +593,7 @@ mod tests {
                 uid: 3,
                 approver_pid: 31,
                 commit: true,
+                writes: 77,
             },
             AdminAsk::Feed {
                 uid: 3,

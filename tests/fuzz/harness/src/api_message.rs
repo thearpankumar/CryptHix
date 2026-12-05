@@ -57,23 +57,7 @@ pub fn check(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     };
-    // The keys each method may carry besides `id` and `method`, and the ones it needs.
-    let (allowed, required): (&[&str], &[&str]) = match request {
-        Request::Status
-        | Request::Lock
-        | Request::Verify
-        | Request::Log
-        | Request::Rotate
-        | Request::Prompts
-        | Request::MountStatus => (&[], &[]),
-        Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
-        Request::Unlock { .. } => (&["recovery"], &[]),
-        Request::Put { .. } => (&["path", "secret"], &["path"]),
-        Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {
-            (&["path"], &["path"])
-        }
-        _ => panic!("a request the harness does not know"),
-    };
+    let (allowed, required) = keys_of(request);
     for key in object.keys() {
         assert!(
             ["id", "method"].contains(&key.as_str()) || allowed.contains(&key.as_str()),
@@ -120,6 +104,36 @@ pub fn check(
             assert_eq!(Some(p.clone()), path("path"));
         }
         Request::MountStatus => assert_eq!(method, "mount_status"),
+        Request::AgentFeed { agent } => {
+            assert_eq!(method, "agent_feed");
+            assert_eq!(agent.clone(), path("agent").unwrap_or_default());
+        }
+        Request::Review { polkit } => {
+            assert_eq!(method, "review");
+            assert_eq!(*polkit, flag("polkit"));
+        }
+        _ => panic!("a request the harness does not know"),
+    }
+}
+
+/// The keys each method may carry besides `id` and `method`, and the ones it needs.
+fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static str]) {
+    match request {
+        Request::Status
+        | Request::Lock
+        | Request::Verify
+        | Request::Log
+        | Request::Rotate
+        | Request::Prompts
+        | Request::MountStatus => (&[], &[]),
+        Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
+        Request::AgentFeed { .. } => (&["agent"], &[]),
+        Request::Review { .. } => (&["polkit"], &[]),
+        Request::Unlock { .. } => (&["recovery"], &[]),
+        Request::Put { .. } => (&["path", "secret"], &["path"]),
+        Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {
+            (&["path"], &["path"])
+        }
         _ => panic!("a request the harness does not know"),
     }
 }

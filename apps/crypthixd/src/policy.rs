@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crypthix_api::admin_channel::MAX_CHANGED;
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
-use crypthix_log::{OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST};
+use crypthix_log::{OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, OP_SIGNAL_STEERING};
 use crypthix_policy::agent::FeedEntry;
 use crypthix_policy::denylog::{Denial, tagged_hash};
 use crypthix_policy::identity::{ProcessIdentity, Resolver};
@@ -39,10 +39,6 @@ pub struct PolicyDecision {
     // file was not used, if it was not.
     text: Mutex<(Vec<u8>, [u8; 32])>,
     notice: Mutex<String>,
-    // Tests run inside the developer's own coding agent, whose process tree would make every
-    // caller an agent: unless a test asks for agents, the rules are plain.
-    #[cfg(test)]
-    agents: std::sync::atomic::AtomicBool,
 }
 
 impl PolicyDecision {
@@ -63,16 +59,12 @@ impl PolicyDecision {
     pub fn with_prompts(policy: Policy, prompts: Arc<PromptState>) -> Result<Self, String> {
         let resolver =
             Resolver::new().map_err(|e| format!("the caller's identity cannot be read: {e}"))?;
-        #[cfg(test)]
-        let policy = policy.without_agents_for_tests();
         Ok(Self {
             policy: RwLock::new(policy),
             resolver: Mutex::new(resolver),
             prompts,
             text: Mutex::new((Vec::new(), [0; 32])),
             notice: Mutex::new(String::new()),
-            #[cfg(test)]
-            agents: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -111,6 +103,19 @@ impl PolicyDecision {
             }
         }
         Ok(decision)
+    }
+
+    /// Whether `who` or one of its parents is in an agent's tree by the policy in force.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the policy, which is a bug.
+    #[must_use]
+    pub fn in_agent_tree(&self, who: &ProcessIdentity) -> bool {
+        self.policy
+            .read()
+            .expect("the policy is not poisoned")
+            .in_agent_tree(who)
     }
 
     /// The text in force and its hash: empty and all zero for the built-in defaults.
@@ -159,12 +164,6 @@ impl PolicyDecision {
     ///
     /// If a thread panicked while it held the policy, which is a bug.
     pub fn replace_policy(&self, policy: Policy) {
-        #[cfg(test)]
-        let policy = if self.agents.load(std::sync::atomic::Ordering::SeqCst) {
-            policy
-        } else {
-            policy.without_agents_for_tests()
-        };
         *self.policy.write().expect("the policy is not poisoned") = policy;
     }
 }
@@ -277,18 +276,19 @@ impl PolicyDecision {
         op: rules::Operation,
         register: bool,
     ) -> Verdict {
-        let (mut verdict, agent, secret) = {
+        let (mut verdict, agent, secret, steering) = {
             let policy = self.policy.read().expect("the policy is not poisoned");
             let evaluation = policy.evaluate(identity, normal, op);
             (
                 evaluation.decision.verdict,
                 evaluation.agent.map(|hit| hit.profile.name().to_owned()),
                 policy.class_of(normal) == rules::PathClass::Secret,
+                evaluation.decision.reason == rules::Reason::AgentSteering,
             )
         };
         let mut changed = Vec::new();
         if let Some(name) = &agent {
-            self.note_agent(name, identity, path, normal, op, verdict);
+            self.note_agent(name, identity, path, normal, op, (verdict, steering));
         } else if secret
             && op == rules::Operation::Read
             && matches!(verdict, RuleVerdict::Allow | RuleVerdict::Ask)
@@ -319,7 +319,7 @@ impl PolicyDecision {
         path: &[u8],
         normal: &NormalPath,
         op: rules::Operation,
-        verdict: RuleVerdict,
+        (verdict, steering): (RuleVerdict, bool),
     ) {
         let allowed = verdict == RuleVerdict::Allow;
         let write = allowed && op == rules::Operation::Write;
@@ -333,6 +333,11 @@ impl PolicyDecision {
             },
             write.then_some(normal),
         );
+        if steering {
+            // The agent tried to write its own configuration, a hook or a build script: a signal
+            // of its own besides the denial (M-6, T-138).
+            self.signal(identity, path, OP_SIGNAL_STEERING);
+        }
         if !write {
             return;
         }
@@ -341,6 +346,11 @@ impl PolicyDecision {
             Some(Signal::Manifest) => OP_SIGNAL_MANIFEST,
             _ => return,
         };
+        self.signal(identity, path, kind);
+    }
+
+    /// Counts a guard signal of an agent tree's program, by hashes only.
+    fn signal(&self, identity: &ProcessIdentity, path: &[u8], kind: u8) {
         self.prompts.deny(&Denial {
             program: *identity.program.hash.as_bytes(),
             path: tagged_hash("path", path),
@@ -513,8 +523,9 @@ mod tests {
         assert_eq!(decision.class_of(b"a//b"), PathClass::Secret);
     }
 
-    /// A caller the policy takes for an agent tree (the marker of Claude Code), and one that is
-    /// no agent: made by hand, since the test itself may run inside a coding agent.
+    /// A caller the policy takes for an agent tree that the launcher made (its control group,
+    /// the proof that lets a profile grant), and one that is no agent: made by hand, since the
+    /// test itself may run inside a coding agent.
     fn identity(path: &str, byte: u8, agent: bool) -> ProcessIdentity {
         let program = ProgramId::new(
             FileId::new(1, u64::from(byte)),
@@ -524,7 +535,7 @@ mod tests {
         who.exe_protected = true;
         who.pid = 4000 + u32::from(byte);
         if agent {
-            who.evidence.markers.push("CLAUDECODE");
+            who.evidence.cgroup = Some("/app.slice/crypthix-agent-claude-code-1a2b.scope".into());
         }
         who
     }
@@ -533,9 +544,6 @@ mod tests {
         let decision =
             PolicyDecision::with_prompts(Policy::default(), Arc::new(PromptState::new()))
                 .expect("resolver");
-        decision
-            .agents
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         decision.replace_policy(Policy::parse(text.as_bytes()).expect("policy"));
         decision
     }
@@ -594,15 +602,35 @@ mod tests {
             judge(&d, &child, b"app/.env", Operation::Read),
             Verdict::Deny
         );
+        // The executable's name is a claim any program can make: it closes, and grants nothing.
         assert_eq!(
             judge(&d, &child, b"app/src/a.rs", Operation::Read),
-            Verdict::Allow
+            Verdict::Ask
         );
         assert_eq!(d.prompts.agent_names(), ["claude-code"]);
         // The same program with another parent is no agent: the plain rules ask.
         let other = identity("/usr/bin/cat", 5, false);
         assert_eq!(
             judge(&d, &other, b"app/src/a.rs", Operation::Read),
+            Verdict::Ask
+        );
+    }
+
+    #[test]
+    fn a_program_that_sets_the_agents_marker_is_closed_out_of_secrets_and_gains_no_code() {
+        let d = agents_on(CAT_SECRET);
+        let mut claim = identity("/usr/bin/cat", 7, false);
+        claim.evidence.markers.push("CLAUDECODE");
+        assert_eq!(
+            judge(&d, &claim, b"app/.env", Operation::Read),
+            Verdict::Deny
+        );
+        // The rule that names `cat` still decides ordinary paths: the claim adds nothing.
+        let unknown = identity("/home/u/x/steal", 8, false);
+        let mut spoof = unknown;
+        spoof.evidence.markers.push("CLAUDECODE");
+        assert_eq!(
+            judge(&d, &spoof, b"app/src/a.rs", Operation::Read),
             Verdict::Ask
         );
     }
@@ -644,7 +672,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].subject.changed, b"app/src/a.rs");
         // A review forgets the changes; a later write taints again.
-        d.prompts.clear_taint();
+        assert!(d.prompts.clear_taint_seen(d.prompts.agent_writes()));
         assert_eq!(
             judge(&d, &cat, b"app/.env", Operation::Read),
             Verdict::Allow
@@ -689,6 +717,37 @@ mod tests {
         assert!(
             again.prompts.take_unsaved_taint().is_none(),
             "restoring is not news"
+        );
+    }
+
+    #[test]
+    fn a_refused_steering_write_of_an_agent_tree_is_a_signal_besides_the_denial() {
+        let d = agents_on("version = 1\n");
+        let agent = identity("/usr/bin/cat", 1, true);
+        for path in [&b"app/CLAUDE.md"[..], b"app/.claude/settings.json"] {
+            assert_eq!(judge(&d, &agent, path, Operation::Write), Verdict::Deny);
+        }
+        // A read of it is no signal; a plain program's refused write is no agent's signal.
+        let _ = judge(&d, &agent, b"app/CLAUDE.md", Operation::Read);
+        let plain = identity("/usr/bin/cat", 2, false);
+        let _ = judge(&d, &plain, b"app/CLAUDE.md", Operation::Write);
+        let mut ops: Vec<(u8, u64)> = d
+            .prompts
+            .take_summaries_at(u64::MAX / 2)
+            .iter()
+            .map(|s| (s.operation, s.count))
+            .collect();
+        ops.sort_unstable();
+        // One summary for each path: two agent denials, one plain denial, two signals.
+        assert_eq!(
+            ops,
+            [
+                (6, 1),
+                (6, 1),
+                (6, 1),
+                (OP_SIGNAL_STEERING, 1),
+                (OP_SIGNAL_STEERING, 1)
+            ]
         );
     }
 
