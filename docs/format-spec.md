@@ -266,10 +266,10 @@ Every file starts with a 20-byte preamble in clear. Its first 16 bytes are part 
 | 0x08 | Shard | [10.7](#107-shard-file) | 2^24 + 168 | P1 |
 | 0x09 | Vault root | [14.1](#141-root-fields) | 1 MiB | P1 |
 | 0x0A | Device state (device-local) | [14.2](#142-device-state) | 64 KiB | P1 |
-| 0x0B | Log segment | [15](#15-genome-log-entry) | 16 MiB | *Reserved P3* |
+| 0x0B | Log segment | [15](#15-genome-log-entry) | 16 MiB | P3 |
 | 0x0C | Snapshot root | — | 1 MiB | *Reserved P3* |
 | 0x0D | Queue job (device-local) | [16](#16-queue-job-envelope) | 1 MiB | P1 |
-| 0x0E | Log key | [15](#15-genome-log-entry) | 4 KiB | *Reserved P3* |
+| 0x0E | Log key | [15](#15-genome-log-entry) | 4 KiB | P3 |
 | 0x0F | Token wrapper | — | 64 KiB | *Reserved P4* (E14) |
 | 0x10 | Device set | [13.3](#133-device-set-and-revocation) | 1 MiB | P1 |
 | 0x11–0x1F | Unassigned | — | — | — |
@@ -376,7 +376,7 @@ The keys of 0 to 4,095 that a structure keeps on rewrite take at most 1,024 byte
 
 | Bit | Class | Meaning | Phase |
 | --- | --- | --- | --- |
-| 0 | `ro_compat` | Genome log present (`log_head`) | *Reserved P3* |
+| 0 | `ro_compat` | Genome log present (`log_head`) | P3 |
 | 1 | `ro_compat` | Snapshots present (`snapshot_set`) | *Reserved P3* |
 | 2 | `ro_compat` | Erasure coding with m > 0 | *Reserved P4* |
 | 3 | `incompat` | Several devices may write | *Reserved P4* |
@@ -504,7 +504,7 @@ flowchart TB
 | `K_queue` | `RK` | — | `kdf/queue-mac` | `vault_id ‖ device_id` |
 | `K_cfg` | `RK` | — | `kdf/config-seal` | `vault_id` |
 | `K_canary` | `RK` | — | `kdf/canary-seed` | `vault_id` |
-| `K_logkey` | `RK` | — | `kdf/log-key-wrap` | `vault_id` (*P3*) |
+| `K_logkey` | `RK` | — | `kdf/log-key-wrap` | `vault_id` (P3) |
 | `K_gear` | `chunker_seed` | — | `kdf/gear` | `vault_id` |
 | `K_dekwrap_e` | `KEK_e` | — | `kdf/dek-wrap` | `vault_id ‖ u32be(e)` |
 | `K_pkwrap_e` | `KEK_e` | — | `kdf/pack-key-wrap` | `vault_id ‖ u32be(e)` |
@@ -1084,7 +1084,7 @@ Whether a parent directory must have an entry, whether a file may have entries b
 | --- | --- | --- |
 | 0 | `sign-root` | P1 |
 | 1 | `sign-manifest` | P1 |
-| 2 | `sign-log` | *Reserved P3* |
+| 2 | `sign-log` | P3 |
 | 3 | `admin` (enrol and revoke devices, wrap KEKs) | P1 |
 | 4 | `receive-kek` | *Reserved P4* |
 | 42, 58, 63 | GREASE ([FS-22](#6-versioning-and-no-downgrade)) | — |
@@ -1144,7 +1144,7 @@ Sealed fields, `Seal(K_root_s, aad/root-seal ‖ fmt ‖ suite ‖ vault_id ‖ 
 | -6 | `keyring_gen` | P1 | |
 | -7 | `gc_candidates` `{ref, level, count}`: a tree of `[shard_id, marked_at_seq, marked_at_time]` entries in meta blobs of kind 0x08 | P1 | [FS-91](#17-commit-rotation-and-garbage-collection); its nodes follow [FS-95](#202-file-schema) | **Finding the list (v0.25):** the field is absent when no shard is marked, and a tree with a count of 0 means the same and is not read. Otherwise it is a `ref` to the root node, its `level` and its `count`; the root node and every node below it are found like the nodes of the index and the key table: the location tree gives the pack of `0x08 ‖ blob_id`, the pack table the record, and `blob_hash` is checked before the node is decrypted (it is sealed under `K_loc_e`, the key of the location tree: 10.4, and its AAD carries the kind byte 0x08, FS-57). A reader checks the kind, key, epoch, level, first keys, counts, key order and depth as for every tree, and an entry is used only after its node verified. The entries are `[shard_id, marked_at_seq, marked_at_time]` (10.5), ordered by `shard_id` as bytes, strictly, with the split rule of FS-95 under the key of kind 0x08; a node is in the candidate tree and nowhere else (a child of another tree that names a candidate node fails the kind check of its own tree). The count and the exact errors: a count above the reader's bound is `Limit` before anything is read, a count that is not the entries' is `Merkle`, an entry whose shard ID is all zero or whose sequence is 0 is `ZeroValue`, any other wrong field or number of fields is `Schema`.
 | 1 | `device_names` `[{device_id, name}]`, sorted by `device_id` | P1 | Shown to the user; at most 256 entries, more is `Limit` on read and on write (v0.31) |
-| 2 | `log_head` `{seq, hash}` | *Reserved P3* | Present only with feature bit 0 |
+| 2 | `log_head` `{seq, hash}` | P3 | Present exactly with feature bit 0 (`Schema` otherwise, on read and on write): the newest entry of the genome log, [FS-85](#15-genome-log-entry) (v0.49) |
 | 3 | `snapshot_set` `{ref, count}` | *Reserved P3* | Present only with feature bit 1 |
 | 4 | `counter_anchors` `{tpm_nv_index, published_head}` | *Reserved P4* | E18 mechanism (OQ-1) |
 | 5 | `superseded_share_sets` `[{share_set_id, superseded_at}]` | P1 | [FS-45](#92-share-plaintext-and-recovery-text); at most 64 entries, more is `Limit` on read and on write; a writer drops the oldest beyond the 64th (v0.31) |
@@ -1174,7 +1174,7 @@ Nothing in the sealed part is trusted before step 5.
 | -3 | `[last_config_seq, last_device_set_seq]` | P1 |
 | -5 | `features_seen` (the union of every root's feature bits) | P1 |
 | -6 | `slot_params` `[{slot_id, m_cost, t_cost, p}]` (FS-41) | P1 |
-| -4 | `last_log` `{seq, hash}` | *Reserved P3* |
+| -4 | `last_log` `{seq, hash}` | P3 (the head of the newest root accepted; left out, never `null`, for a vault with no log; never moves back or to another hash, [FS-85](#15-genome-log-entry), v0.49) |
 | 1 | `tpm_nv_index` | *Reserved P4* |
 | 2 | `max_head_age` per backend | *Reserved P4* |
 
@@ -1190,7 +1190,7 @@ Nothing in the sealed part is trusted before step 5.
 
 ## 15. Genome log entry
 
-*Reserved P3* (E12, feature bit 0). The structure is fixed now so roots can reserve `log_head`. Entries sit in log segments (file type `0x0B`); the log key (file type `0x0E`) is a random 32-byte key wrapped under `K_logkey`.
+*P3* (E12, feature bit 0; written and checked from v0.49). Entries sit in log segments (file type `0x0B`); the log key (file type `0x0E`) is a random 32-byte key wrapped under `K_logkey`.
 
 | Key | Field | Size | Enc | Notes |
 | --- | --- | --- | --- | --- |
@@ -1200,7 +1200,7 @@ Nothing in the sealed part is trusted before step 5.
 | -4 | `device_id` | 16 | C | Signer |
 | -5 | `time` | 8 | C | Unix seconds |
 | -6 | `root_seq` | 8 | C | Root the entry belongs to |
-| -7 | `body` | var | E | `Seal(K_log, aad/log-details ‖ fmt ‖ suite ‖ vault_id ‖ u64be(seq), CBOR {kind, details})` |
+| -7 | `body` | var | E | `Seal(K_log, aad/log-details ‖ fmt ‖ suite ‖ vault_id ‖ u64be(seq), CBOR {-1 kind, -2 details, -3 used})`; `used` is `[ordinary, protected]`, the bytes of entries before this one by class (v0.49) |
 
 Each entry is a signed envelope (nested type `0x21`). The `kind` sits inside the sealed body, so a backend cannot tell rotations from guard alerts.
 
@@ -1221,6 +1221,8 @@ Each entry is a signed envelope (nested type `0x21`). The `kind` sits inside the
 **FS-84.** Entries are hash-chained, signed by the writing device (capability `sign-log`) and never contain plaintext paths or file contents; they name objects by `object_id` (T-59).
 
 **FS-85.** The `log_head` in each root MUST match the last entry. A gap in `seq`, a broken chain or a head that goes backwards is `Rollback`.
+
+**What E12 decided (v0.49).** Each reading takes the safer side; the bytes of the entry table above are as before except the sealed body's `used`. *Segments.* A segment is a file of type `0x0B` named `log/<seq of its last entry, 20 digits>-<hash of its last entry, 64 hex>.chx`, a CBOR array of 1 to 4,096 entry envelopes with consecutive sequence numbers, written once with `IfAbsent` and never replaced (FS-87). The name carries the last entry, so a reader goes from the head that a root commits to back to entry 1 by names, one segment at a time, and a segment that no head leads to (a commit that crashed after its segment, or lost the race) is never read; the file against its name is `NameMismatch` (FS-92). The hash of an entry is `H(hash/log-chain, its whole envelope)`. *Quotas (M-31).* The sealed body carries `used`, the bytes of entry envelopes before the entry, by class: approvals (kind 18) and policy changes (kind 15) count as protected, every other kind, known or not, as ordinary. An entry whose class would pass its quota (256 MiB ordinary, 16 MiB protected) is `Limit`, and a count that is not the sum of the entries before is `Binding`, so a flood of ordinary entries cannot take the room of the protected ones. *Bounds (FS-11).* An entry envelope is at most 8,192 bytes, its sealed body at most 4,256 and its details at most 4,096 bytes of deterministic CBOR, each `Limit` before the next step, and a segment's count is decided from its array head, before an entry is read. *Order of an entry (FS-93).* Its length, the envelope's three items (`Schema`), the signer asked by key ID from the certificates (`CertChain`, `Revoked`), the signature on the raw body with `sig/log-entry` and the synthetic preamble `0x21` (`Signature`), and only then the body's CBOR and keys in key order (`NonCanonical`, `Schema`, `ZeroValue`, `UnknownCritical`), the previous hash that is null exactly at 1 (`Schema`), the vault and the certified device (`Binding`), the sealed body (`Limit`, `Decrypt`, then its keys and the quota). *Chain.* A walk starts at a head and checks, for each entry, its hash against the name or the hash its successor names, its sequence number and its `used`: a segment that is missing, a gap, a hash that is not the one named and a head below the head a device saw (`last_log`) are `Rollback`, another entry at a sequence number the device saw is `Fork`; the error names the newest entry that fails, since nothing below it can be trusted, and the walk holds one segment at a time. *Roots.* A root sets bit 0 and names a head together, and each commit appends at least one entry, so the head of a root is beyond the head of the root before it (a writer refuses one that is not, a reader compares with `last_log` after the sealed part opens: `Rollback` for a head behind it or none, `Fork` for another hash at its sequence number, `OpenedRoot::check_log_head`); the device state moves `last_log` forward with the root and refuses the other directions (`write_state`). *Order of a commit (FS-87, FS-88).* After the final check of the new trees and before the root, the writer puts the segment, reads it back uncached, compares it with the bytes it wrote and checks it as a reader would; an append that fails stores no root, and a root that is then lost leaves a segment that nothing names. *What is logged.* A Put (`{-1 object_id, -2 object_version}`) for each version a commit makes, a Rotate (`{-1 from_epoch, -2 to_epoch}`) for a KEK rotation, and a Commit (`{-1 changes}`) for a commit that makes no object (`init` writes entry 1, a Commit of 0 changes); the other kinds are defined, checked and kept, and nothing writes them yet. *Key and capability.* `keys/log-key.chx` is `{-1: wrap[104]}`, a seal key under `K_logkey` with `aad/log-key ‖ fmt ‖ suite ‖ vault_id` (the key wrap of this label holds a seal key, the CX-AEAD key of the bodies, FS-25), made by `init` and by a root rotation; the device certificate that `init` writes holds `sign-log` (bit 2), and a signer must be an active device of the set whose newest certificate holds it (FS-76). *Which vaults.* `init` sets bit 0 in the config and the first root and writes entry 1 with it; a vault made before has no bit and no log, and a later commit cannot add them (format 0 is a draft, FS-24). A writer and the garbage-collection walk know bit 0 (`Features::KNOWN`): a log segment names no shard, so the sweep needs no list of them.
 
 ---
 
@@ -1317,12 +1319,12 @@ Further rules:
           keyring-<gen>.chx
           epoch-<epoch>.chx
           vault-sign.chx
-          log-key.chx                        (P3)
+          log-key.chx                        (P3, FS-85)
         devices/
           <device_id hex>.chx
           set-<device_set_seq>.chx
         shards/<2 hex>/<64 hex>.chx
-        log/                                 (P3)
+        log/<last seq, 20 digits>-<last entry hash, 64 hex>.chx   (P3, FS-85)
         snapshots/                           (P3)
       device/                                never uploaded
         tmp/                                 temporary files of a put, on the same file system as store/ (v0.35)
@@ -1383,7 +1385,7 @@ The names below are the `expect` values of the test vectors. All but `Commitment
 | `ShardHash` | FS-63, FS-64 | Shard or pack hash mismatch |
 | `Path` | FS-71 | Path breaks the normalisation rules |
 | `Rollback` | FS-68, FS-74, FS-77, FS-80, FS-85 | A counter or chain went backwards |
-| `Fork` | FS-80 | Two roots with the same sequence number |
+| `Fork` | FS-80, FS-85 | Two roots, or two log entries, with the same sequence number |
 | `StateLost` | FS-81 | Device state missing or invalid |
 | `Retired` | FS-47 | Key file of a retired epoch |
 | `ShareInvalid` | FS-43 | Bad share index or scalar |
@@ -1503,7 +1505,7 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | TV-16 | Shares, recovery text and the vault ID text | FS-42–FS-45 | P1 (t = 1), P4 |
 | TV-17 | Versions, criticality, feature bits and GREASE | FS-16–FS-22 | P1 |
 | TV-18 | Queue envelope: opening a job file (the preamble, the CBOR document, the MAC over its exact input, the fields, unknown keys), what a receiver accepts (audience, expiry window, replay window and their order) and the name against the content (v0.37) | FS-86, FS-92 | P1 |
-| TV-19 | Log chain | FS-84, FS-85 | P3 |
+| TV-19 | Log chain: a walk of whole stores of segments (the chain, the head a device saw, the signature, the signer, the fields, the sealed body, the quotas, the segment file and its name) | FS-84, FS-85 | P3 |
 | TV-20 | Golden tiny vault: a whole `store/` directory with no files, read end to end (v0.35), and the same with one file of two chunks, whose plaintext a read gives after every check (v0.43); a crash at every file step of the put of the next root; store names, the value in a name against the file's, root retention and the sweep (v0.34, v0.35) | FS-69, FS-87–FS-92 | P1 |
 | TV-21 | Path index, the split rule of its tree | FS-70–FS-73, FS-95 | P1 |
 | TV-22 | Reading storage tables and trees through packs and sealed nodes (the groups TV-10 held until v0.25), the sealed nodes of the candidate tree | FS-57, FS-58, FS-72, FS-91, FS-95 | P1 |
@@ -1594,7 +1596,19 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | All-zero key, ID or counter | TV-04, TV-06 | `ZeroValue` | FS-03, FS-04 |
 | Share x = 0, duplicate x, scalar not canonical; mixed sets; wrong root; bad checksum | TV-16 | `ShareInvalid`, `ShareMix`, `RootCommit`, `Checksum` | FS-43, FS-45, M-18, T-33 |
 | Job replayed; expired; for another vault | TV-18 | `Replay`, `Expired`, `Audience` | FS-86, M-12, T-24 |
-| Log entry gap, broken chain, head behind | TV-19 | `Rollback` | FS-85 |
+| Log entry gap, broken chain, head behind | TV-19 | `Rollback` | FS-85, M-60, T-41 |
+| A log with its head, a middle or its first segment missing; an entry that names a previous entry the store does not hold | TV-19 | `Rollback` | FS-85, M-60, T-110 |
+| Another entry at the sequence number a device saw; two histories that branch after entry 1 | TV-19 | `Fork` | FS-85, M-60, T-44, T-111 |
+| One bit of the signature; a signature made under the manifest label or the manifest or root context; another key's signature under the certified key's ID | TV-19 | `Signature` | FS-13, FS-14, M-60, T-112 |
+| A key that no certificate with `sign-log` holds, or no signer at all | TV-19 | `CertChain` | FS-76, FS-84, T-112 |
+| An entry that names another device or another vault than the certified one | TV-19 | `Binding` | FS-84, M-8 |
+| Sequence number 0; a previous hash of zeros; a previous hash on entry 1 or none after it | TV-19 | `ZeroValue`, `Schema` | FS-03, FS-04, FS-84 |
+| A body sealed for another sequence number or under another log key | TV-19 | `Decrypt` | FS-27, M-61, T-112 |
+| An unknown critical key in the signed map or the sealed body; a non-critical or GREASE key is `Ok`; a GREASE or unknown kind is `Ok` | TV-19 | `UnknownCritical`, `Ok` | FS-20, FS-22 |
+| A sealed body without `used`, with a kind as text or with three counts; details at 4,096 bytes `Ok`, at 4,097 `Limit`, not deterministic CBOR | TV-19 | `Schema`, `Ok`, `Limit`, `NonCanonical` | FS-11, FS-84, M-62 |
+| An ordinary entry when the ordinary quota is used, an approval when the protected one is; a count of bytes that is not the sum | TV-19 | `Limit`, `Binding` | M-31, M-60, T-113 |
+| An envelope of two or four items, or over 8,192 bytes; a segment of 4,097 entries or an array head declaring 2^20 + 1 | TV-19 | `Schema`, `Limit` | FS-11, M-62, T-39 |
+| A segment of the type of a shard, with flags, another format or struct version, a byte after it, cut short, or with an empty array; the file of another entry under a name | TV-19 | `NameMismatch`, `Flags`, `UnsupportedFormat`, `UnsupportedStruct`, `TrailingBytes`, `Truncated`, `Schema` | FS-07, FS-92 |
 | Wrong vault's recovery sheet | TV-16 | `Checksum` | FS-45 |
 | `fs_attrs`: a mode over `0o7777` or that does not fit 16 bits, a missing key, a value of another type, key 1 that is not a map, an unknown critical key inside, the two keys out of order, a mode not in its shortest form | TV-13 (`FsAttrs`) | `Schema`, `UnknownCritical`, `NonCanonical` | FS-65, FS-20, FS-09, T-83 |
 | Crash between every pair of commit steps | TV-20 | previous root valid (`Ok`) | FS-87, M-44, T-90 |
@@ -1626,6 +1640,11 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | M-40 Signed vault root | FS-58, FS-72, FS-73, FS-78–FS-80, FS-88, FS-91, FS-95, FS-96 | TV-10, TV-15, TV-21, TV-22 |
 | M-41 Retention and retirement together | FS-39, FS-47, FS-48 | TV-09 |
 | M-44 Crash-consistent commits | FS-63, FS-87, FS-89, FS-91 | TV-10, TV-20 |
+| M-60 Signed, hash-chained log with a head in the root | FS-13, FS-14, FS-76, FS-84, FS-85, FS-92 | TV-19 |
+| M-61 Sealed kinds, objects and not paths | FS-27, FS-84, FS-85 | TV-19 |
+| M-62 Bounded log parser | FS-11, FS-85 | TV-19 |
+| M-63 Log appended in the order of a commit | FS-87, FS-88, FS-85 | TV-19 |
+| M-64 Whole-log verification | FS-85 | TV-19 |
 | M-50 Bounded tree nodes | FS-11, FS-20, FS-25, FS-38, FS-58, FS-72, FS-91, FS-95 | TV-04, TV-10, TV-21, TV-22 |
 | M-51 Atomic, checked KEK rotation | FS-47, FS-87–FS-90 | TV-15 |
 | E12 log (P3) | FS-84, FS-85 | TV-19 |
@@ -1667,6 +1686,11 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | T-87 Retention outlives retirement | FS-47, FS-48 |
 | T-90 Concurrent writers and crashes | FS-87, FS-89 |
 | T-91 Corruption before encryption | FS-69, FS-88 |
+| T-110 Cutting the log | FS-85 |
+| T-111 Forking the log | FS-85 |
+| T-112 Forged or moved log entries | FS-13, FS-14, FS-76, FS-84 |
+| T-113 Flooding the log | FS-85 |
+| T-114 A log that says more than the root does | FS-85, FS-87 |
 | T-98 Oversized or lopsided tree node | FS-11, FS-20, FS-25, FS-38, FS-58, FS-91, FS-95 |
 | T-99 A KEK rotation that loses or mixes keys | FS-47, FS-88, FS-89, FS-90 |
 
@@ -1700,6 +1724,7 @@ All three are tracked in [threat-model section 14](threat-model.md#14-open-quest
 | Version | Date | Change |
 | --- | --- | --- |
 | v0.50 | 2026-12-05 | From the secrets-never-on-disk item (U2), review fix: **no byte of any structure changed, no reader changed and no vector changed** (normative text of the `fs_attrs` key and paragraph). `crypthix secrets import` now writes `fs_attrs` (the file's permission bits and modification time) for each file it moves into the vault, so the mount shows a key with the mode `ssh` accepts; before, the text said the command line never writes it. A mode or time the vault cannot hold refuses that file; `put` still leaves `fs_attrs` out. The committed TV-13 `FsAttrs` cases already cover the bytes. |
+| v0.49 | 2026-12-05 | From the genome log item (E12): **format change** (format 0 is a draft, FS-24; drafts before v0.49 do not write a log and a vault made by them has none) and **one new vector set, TV-19; no committed vector changed**. Written now: log segments (`log/<last seq>-<last hash>.chx`, type `0x0B`), the log key file (`keys/log-key.chx`, type `0x0E`), `log_head` (sealed key 2, exactly with feature bit 0), `last_log` (device state key -4), feature bit 0 (known by this build: `Features::KNOWN`), the `sign-log` capability (bit 2) in the certificate that `init` writes. The text of section 15 is completed (see "What E12 decided"): the segment and its name, the hash of an entry, the check order, the bounds, the walk and its errors, the order of a commit and what is logged. **Changes to the reserved text:** the sealed body is `{-1 kind, -2 details, -3 used}`, `used` the bytes of entries before the entry by class (the quota of M-31); the key wrap of `aad/log-key` holds a seal key and not a KDF key (the log key is the CX-AEAD key of the bodies, FS-25); `log_head` is required with bit 0 and refused without it; `Fork` is also raised by FS-85. **TV-19** (`tv-19-log-chain.json`, written by `gen/src/tv19.rs` with the generator's own CBOR, BLAKE3, HKDF, CX-AEAD and `ed25519-dalek`, never the code of `crypthix-log`) holds the group `ChainWalk`: a store of segments, the head a root commits to and the head a device saw, and the answer of a walk with the number of the entry it names. The vector sets that mention feature bit 0 are unchanged: TV-17 pins bit 0 as unknown to a reader that knows no bits (its header says `Features::EMPTY`), which stays true of such a reader. New fuzz target `log_segment`, seeded from TV-19. |
 | v0.48 | 2026-12-05 | From the transparent folder item (A1): **format change in the manifest only** (format 0 is a draft, FS-24): key 1, `fs_attrs`, is now written and read: the map `{-1: mode (0 to 4095), -2: mtime_ns (uint, 8 bytes)}`, both keys required, an unknown critical key inside is `UnknownCritical`, an unknown non-critical key is ignored (FS-20), and a manifest without key 1 is as before; a manifest that carried the reserved key 1 with any other content, such as the empty map the committed vector used to hold, is `Schema` now. Extended attributes are not stored (OQ-14). Normative text added after FS-69 for the attributes and for ranged reads (a read by range opens only the chunks it covers and does not check `plaintext_mac`, which every full read still does). **Committed vectors changed:** TV-13 (`ManifestBody` 62 to 79 cases: the case that said the reserved keys 1 and 4096 are not read is now one for 4096 alone, and 17 cases of the new flag `FsAttrs`: four that read back with their mode and time, one with an ignored non-critical key inside, twelve refusals, each with its error), written by the generator from this text; no other vector changed. |
 | v0.47 | 2026-12-05 | From the daemon item: **no byte of any structure changed, no reader changed and no vector changed.** FS-59 is restated as decided by the maintainer: commits share packs when their writes arrive together, and there is no timed window, so no "window" setting exists. |
 | v0.46 | 2026-12-05 | From the per-program policy item (A2): **no byte of any structure changed, no reader changed and no vector changed** (normative text added to FS-53). The writer's rule for the per-path recourse of T-40 and T-85 is stated: an ordinary object whose path a policy marks as stored uncompressed has every chunk written with `comp = 0`, cut, keyed and padded as before. `crypthix-core` gains `ObjectSealer::without_compression` for it; an exact test checks that the blob is the Padmé length of the whole chunk, that the same text compresses to a tenth of that under the default sealer and that `ObjectOpener` opens it. Readers already accept it: FS-53 requires `payload_len = plain_len` for `comp = 0` and only forbids a compressed chunk that saves less than 1/16, and the committed TV-07 case "a raw chunk of a two-chunk object" (2,000 bytes of text that compress, stored with `comp = 0`, expected `Ok`) pins it from the independent generator. The writer's option that lets a commit pick the mode is not part of this row. |
