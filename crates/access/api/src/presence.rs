@@ -121,6 +121,115 @@ impl PolkitCheck for Pkcheck {
     }
 }
 
+/// How presence was shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Method {
+    /// The vault passphrase, checked against the unlock path.
+    Passphrase,
+    /// An operating-system authentication through polkit.
+    Polkit,
+}
+
+/// Proof that the user showed presence, made only by [`PresenceGate::verify`]: a protected
+/// action takes one, so no path to it skips the check (A14).
+#[derive(Debug)]
+pub struct PresenceProof {
+    method: Method,
+}
+
+impl PresenceProof {
+    /// How presence was shown.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        self.method
+    }
+}
+
+impl crypthix_bus::PresenceWitness for PresenceProof {
+    fn shown(&self) -> bool {
+        true
+    }
+}
+
+/// What a caller offers as presence.
+pub enum Attempt<'a> {
+    /// A passphrase: the closure runs the unlock path's check and says whether it opened.
+    Passphrase(&'a dyn Fn() -> bool),
+    /// The calling process, for polkit.
+    Polkit(PolkitSubject),
+}
+
+/// Why presence was not shown. A wrong passphrase, a refused or unavailable polkit and a user
+/// who is not known all give [`NotShown`](Self::NotShown) with the same text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// Too many failures in a row: try again after this long.
+    Wait(Duration),
+    /// Presence was not shown.
+    NotShown,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Wait(wait) => write!(f, "too many attempts; wait {} s", wait.as_secs() + 1),
+            Refused::NotShown => f.write_str(NOT_PRESENT),
+        }
+    }
+}
+
+/// The check of presence: the limiter and the polkit check, behind one function.
+pub struct PresenceGate<P: PolkitCheck> {
+    limiter: PresenceLimiter,
+    polkit: P,
+}
+
+impl<P: PolkitCheck> PresenceGate<P> {
+    /// A gate that asks `polkit` for [`Attempt::Polkit`].
+    pub fn new(polkit: P) -> Self {
+        Self {
+            limiter: PresenceLimiter::new(),
+            polkit,
+        }
+    }
+
+    /// Checks one attempt of `uid` at `now` (milliseconds). A failure is counted and slows the
+    /// next attempt; a success clears the count.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::Wait`] before anything is checked when the user must wait, and
+    /// [`Refused::NotShown`] for a failed check.
+    pub fn verify(
+        &mut self,
+        now: u64,
+        uid: u32,
+        attempt: &Attempt<'_>,
+    ) -> Result<PresenceProof, Refused> {
+        self.limiter.allow(uid, now).map_err(Refused::Wait)?;
+        let method = match attempt {
+            Attempt::Passphrase(check) => check().then_some(Method::Passphrase),
+            Attempt::Polkit(subject) => (self.polkit.check(subject) == PolkitAnswer::Authorized
+                && subject.uid == uid)
+                .then_some(Method::Polkit),
+        };
+        if let Some(method) = method {
+            self.limiter.succeeded(uid);
+            Ok(PresenceProof { method })
+        } else {
+            self.limiter.failed(uid, now);
+            Err(Refused::NotShown)
+        }
+    }
+
+    /// Counts a failure that was not a failed check (an answer from what is not the command
+    /// line) against `uid`, and returns the failures in a row.
+    pub fn count_failure(&mut self, now: u64, uid: u32) -> u32 {
+        self.limiter.failed(uid, now)
+    }
+}
+
 /// What failed attempts cost a user: after [`FREE_FAILURES`] in a row each wait doubles up to
 /// [`MAX_WAIT`]; a success clears them. Only a number is kept, never a passphrase.
 #[derive(Default)]
@@ -258,6 +367,84 @@ mod tests {
         assert_eq!(run("/usr/bin/true"), PolkitAnswer::Authorized);
         assert_eq!(run("/usr/bin/false"), PolkitAnswer::Refused);
         assert_eq!(run("/nonexistent/pkcheck"), PolkitAnswer::Unavailable);
+    }
+
+    struct Mock(PolkitAnswer);
+
+    impl PolkitCheck for Mock {
+        fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+            self.0
+        }
+    }
+
+    #[test]
+    fn presence_is_shown_by_a_right_passphrase_or_polkit_and_by_nothing_else() {
+        use crypthix_bus::PresenceWitness;
+        let mut gate = PresenceGate::new(Mock(PolkitAnswer::Authorized));
+        let proof = gate
+            .verify(0, 1000, &Attempt::Passphrase(&|| true))
+            .expect("shown");
+        assert_eq!(proof.method(), Method::Passphrase);
+        assert!(proof.shown());
+        let proof = gate.verify(0, 1000, &Attempt::Polkit(WHO)).expect("shown");
+        assert_eq!(proof.method(), Method::Polkit);
+        // Polkit about another user's process is no presence for this one.
+        assert_eq!(
+            gate.verify(0, 1001, &Attempt::Polkit(WHO)).map(|_| ()),
+            Err(Refused::NotShown)
+        );
+        for answer in [PolkitAnswer::Refused, PolkitAnswer::Unavailable] {
+            let mut gate = PresenceGate::new(Mock(answer));
+            assert_eq!(
+                gate.verify(0, 1000, &Attempt::Polkit(WHO)).map(|_| ()),
+                Err(Refused::NotShown),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failures_slow_the_next_attempt_even_a_right_one_and_a_success_clears_them() {
+        let mut gate = PresenceGate::new(Mock(PolkitAnswer::Refused));
+        for _ in 0..FREE_FAILURES {
+            assert_eq!(
+                gate.verify(0, 7, &Attempt::Passphrase(&|| false))
+                    .map(|_| ()),
+                Err(Refused::NotShown)
+            );
+        }
+        // The next failure costs a wait, and until it is over nothing is checked at all: the
+        // closure is not even run, so guessing costs no derivation.
+        assert_eq!(
+            gate.verify(0, 7, &Attempt::Passphrase(&|| false))
+                .map(|_| ()),
+            Err(Refused::NotShown)
+        );
+        let ran = std::cell::Cell::new(false);
+        let waited = gate.verify(
+            10,
+            7,
+            &Attempt::Passphrase(&|| {
+                ran.set(true);
+                true
+            }),
+        );
+        assert_eq!(
+            waited.map(|_| ()),
+            Err(Refused::Wait(Duration::from_millis(990)))
+        );
+        assert!(!ran.get());
+        // Once it is over, the right passphrase passes and clears the count.
+        assert!(
+            gate.verify(1_000, 7, &Attempt::Passphrase(&|| true))
+                .is_ok()
+        );
+        assert!(
+            gate.verify(1_000, 7, &Attempt::Passphrase(&|| true))
+                .is_ok()
+        );
+        // The text never says what was wrong.
+        assert_eq!(Refused::NotShown.to_string(), NOT_PRESENT);
     }
 
     #[test]

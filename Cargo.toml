@@ -17,6 +17,7 @@ publish = false
 # cargo warns about unused ones (see docs/backlog.md#architecture-rules for the layers).
 crypthix-types = { path = "crates/foundation/types" }
 crypthix-crypto = { path = "crates/foundation/crypto" }
+crypthix-bus = { path = "crates/foundation/bus" }
 crypthix-testkit = { path = "crates/foundation/testkit" }
 crypthix-core = { path = "crates/engine/core" }
 crypthix-keys = { path = "crates/engine/keys" }

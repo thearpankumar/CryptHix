@@ -31,11 +31,13 @@ pub enum ProtectedAction {
     AddDevice,
     /// Disabling the guard (defined; nothing produces it yet).
     DisableGuard,
+    /// An "once" answer to a prompt: one access, no rule, no presence.
+    OnceApproval,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -44,6 +46,7 @@ impl ProtectedAction {
         Self::DeleteSnapshot,
         Self::AddDevice,
         Self::DisableGuard,
+        Self::OnceApproval,
     ];
 
     /// The code in a log entry and on the API.
@@ -58,6 +61,7 @@ impl ProtectedAction {
             Self::DeleteSnapshot => 6,
             Self::AddDevice => 7,
             Self::DisableGuard => 8,
+            Self::OnceApproval => 9,
         }
     }
 
@@ -67,10 +71,11 @@ impl ProtectedAction {
         Self::ALL.into_iter().find(|a| a.code() == code)
     }
 
-    /// Whether the action needs user presence: every action but a tightening.
+    /// Whether the action needs user presence: every action but a tightening and an answer of
+    /// "once", which loosens nothing that lasts.
     #[must_use]
     pub const fn requires_presence(self) -> bool {
-        !matches!(self, Self::PolicyTighten)
+        !matches!(self, Self::PolicyTighten | Self::OnceApproval)
     }
 
     /// The name used in the log and on the command line.
@@ -85,6 +90,7 @@ impl ProtectedAction {
             Self::DeleteSnapshot => "delete-snapshot",
             Self::AddDevice => "add-device",
             Self::DisableGuard => "disable-guard",
+            Self::OnceApproval => "once-approval",
         }
     }
 }
@@ -421,6 +427,15 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
             Some(line)
         }
         KIND_GUARD_ALERT => {
+            if let Ok(r) = AdminRecord::decode(details) {
+                // A refused attempt at a protected action: no presence was shown.
+                return Some(format!(
+                    "Refused {} by uid {} program {}",
+                    r.action.name(),
+                    r.approver_uid,
+                    short(&r.approver_program)
+                ));
+            }
             let d = DenySummary::decode(details).ok()?;
             Some(format!(
                 "{} denials of program {} on path {} from {} to {}",
@@ -473,29 +488,62 @@ mod tests {
         let mut bad = record();
         bad.approver_uid = 1;
         let mut bytes = bad.encode().expect("encodes");
-        // Key -1 holds the action code at bytes[2]; 0x09 is no action.
+        // Key -1 holds the action code at bytes[2]; 0x0a is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 9;
+        bytes[2] = 10;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
     }
 
     #[test]
-    fn only_a_tightening_needs_no_presence() {
+    fn only_a_tightening_and_a_once_answer_need_no_presence() {
         for action in ProtectedAction::ALL {
             assert_eq!(
                 action.requires_presence(),
-                action != ProtectedAction::PolicyTighten
+                !matches!(
+                    action,
+                    ProtectedAction::PolicyTighten | ProtectedAction::OnceApproval
+                )
             );
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(9), None);
+        assert_eq!(ProtectedAction::from_code(10), None);
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 8);
+        assert_eq!(codes.len(), 9);
+    }
+
+    #[test]
+    fn a_refused_attempt_is_an_admin_record_in_a_guard_alert_and_a_summary_is_not_confused_with_it()
+    {
+        let mut attempt = record();
+        attempt.presence = Presence::None;
+        attempt.answer = None;
+        let bytes = attempt.encode().expect("encodes");
+        let line = describe_admin(KIND_GUARD_ALERT, &bytes).expect("described");
+        assert!(
+            line.starts_with("Refused always-approval by uid 1000"),
+            "{line}"
+        );
+        let summary = DenySummary {
+            program: [5; 32],
+            path: [6; 32],
+            operation: 3,
+            count: 4,
+            since: 1,
+            until: 2,
+            tree: Vec::new(),
+        }
+        .encode()
+        .expect("encodes");
+        assert!(
+            describe_admin(KIND_GUARD_ALERT, &summary)
+                .expect("described")
+                .starts_with("4 denials")
+        );
     }
 
     #[test]
