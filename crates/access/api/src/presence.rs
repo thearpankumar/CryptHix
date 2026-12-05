@@ -121,9 +121,8 @@ impl PolkitCheck for Pkcheck {
     }
 }
 
-/// How presence was shown.
+/// How presence was shown. A new method is a new variant that every user must name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[non_exhaustive]
 pub enum Method {
     /// The vault passphrase, checked against the unlock path.
     Passphrase,
@@ -223,6 +222,12 @@ impl<P: PolkitCheck> PresenceGate<P> {
         }
     }
 
+    /// The failures in a row of `uid`.
+    #[must_use]
+    pub fn failures(&self, uid: u32) -> u32 {
+        self.limiter.failures(uid)
+    }
+
     /// Counts a failure that was not a failed check (an answer from what is not the command
     /// line) against `uid`, and returns the failures in a row.
     pub fn count_failure(&mut self, now: u64, uid: u32) -> u32 {
@@ -278,6 +283,12 @@ impl PresenceLimiter {
         };
         entry.1 = now.saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
         entry.0
+    }
+
+    /// The failures in a row of `uid`.
+    #[must_use]
+    pub fn failures(&self, uid: u32) -> u32 {
+        self.users.get(&uid).map_or(0, |(count, _)| *count)
     }
 
     /// A success clears the user's failures.

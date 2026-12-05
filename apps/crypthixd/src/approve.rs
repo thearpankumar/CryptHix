@@ -1,0 +1,622 @@
+//! Answering a prompt as a protected action (A3, A14, M-26, M-31): who answered, whether the
+//! user was present, what the log says, and only then what changes.
+//!
+//! The order is the point. The decider is asked to check the answer's sender and to prepare the
+//! change; presence is checked for an "always" answer; the log gets the signed entries (an
+//! approval, and for "always" a policy change that names the new policy's hash); the decider is
+//! told which hash to expect; and only then does it write the file and close the prompt. A
+//! change that is not in the log is never made, and a failure at any step leaves the policy as
+//! it was, or, after the log, a file the next load will not accept (the defaults apply).
+
+use std::sync::Mutex;
+
+use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, Prepared};
+use crypthix_api::presence::{Attempt, Method, PolkitCheck, PresenceGate, Refused};
+use crypthix_api::request::ErrorCode;
+use crypthix_log::{
+    AdminRecord, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, Presence,
+    ProtectedAction,
+};
+
+use crate::admin::NOT_AN_APPROVER;
+
+/// The decider, as the key holder asks it.
+pub trait Decider {
+    /// Asks one question.
+    ///
+    /// # Errors
+    ///
+    /// A text when the decider did not answer.
+    fn call(&self, ask: &AdminAsk) -> Result<AdminReply, String>;
+}
+
+/// The log, as an answer writes it.
+pub trait Ledger {
+    /// Appends `drafts` in one commit of their own, or none.
+    ///
+    /// # Errors
+    ///
+    /// A text when they did not land.
+    fn append(&mut self, drafts: Vec<Draft>) -> Result<(), String>;
+}
+
+/// What the caller offers as presence.
+pub enum Offer<'a> {
+    /// Nothing: enough for "once" and "deny".
+    Nothing,
+    /// A passphrase check, run only when the user may try.
+    Passphrase(&'a dyn Fn() -> bool),
+    /// The calling process, for polkit.
+    Polkit(crypthix_api::presence::PolkitSubject),
+}
+
+/// Who answers what.
+#[derive(Clone, Copy, Debug)]
+pub struct Who {
+    /// The user.
+    pub uid: u32,
+    /// The process the front took from the kernel's record.
+    pub pid: u32,
+    /// The prompt.
+    pub id: u64,
+    /// The answer.
+    pub answer: Answer,
+    /// Milliseconds on the holder's clock, for the limiter.
+    pub now_ms: u64,
+}
+
+/// Why an answer was not taken.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Failure {
+    /// The code on the API.
+    pub code: ErrorCode,
+    /// The text for the user.
+    pub message: String,
+}
+
+fn fail(code: ErrorCode, message: impl Into<String>) -> Failure {
+    Failure {
+        code,
+        message: message.into(),
+    }
+}
+
+fn presence_of(method: Method) -> Presence {
+    match method {
+        Method::Passphrase => Presence::Passphrase,
+        Method::Polkit => Presence::Polkit,
+    }
+}
+
+fn action_of(answer: Answer) -> ProtectedAction {
+    if answer == Answer::Always {
+        ProtectedAction::AlwaysApproval
+    } else {
+        ProtectedAction::OnceApproval
+    }
+}
+
+fn nonzero(hash: [u8; 32]) -> Option<[u8; 32]> {
+    (hash != [0; 32]).then_some(hash)
+}
+
+fn record(
+    who: &Who,
+    prepared: &Prepared,
+    presence: Presence,
+    action: ProtectedAction,
+) -> AdminRecord {
+    AdminRecord {
+        action,
+        answer: Some(match who.answer {
+            Answer::Once => crypthix_log::Answer::Once,
+            Answer::Always => crypthix_log::Answer::Always,
+            Answer::Deny => crypthix_log::Answer::Deny,
+        }),
+        presence,
+        approver_uid: who.uid,
+        approver_program: prepared.approver_program,
+        subject_program: Some(prepared.subject_program),
+        subject_path: Some(prepared.subject_path),
+        operation: Some(prepared.operation),
+        policy: nonzero(prepared.new_policy),
+        previous_policy: nonzero(prepared.old_policy),
+    }
+}
+
+/// An attempt that was refused, as an entry of the ordinary quota: no presence, no subject.
+fn attempt(who: &Who) -> Option<Draft> {
+    let record = AdminRecord {
+        action: action_of(who.answer),
+        answer: None,
+        presence: Presence::None,
+        approver_uid: who.uid,
+        approver_program: [0; 32],
+        subject_program: None,
+        subject_path: None,
+        operation: None,
+        policy: None,
+        previous_policy: None,
+    };
+    record.encode().ok().map(|details| Draft {
+        kind: KIND_GUARD_ALERT,
+        details,
+    })
+}
+
+/// Logs a refused attempt the first time and then each time the failures in a row double, so a
+/// guesser fills the log with a logarithm of its tries and not with each of them.
+fn log_attempt(ledger: &mut dyn Ledger, who: &Who, failures: u32) {
+    if failures.is_power_of_two()
+        && let Some(draft) = attempt(who)
+    {
+        let _ = ledger.append(vec![draft]);
+    }
+}
+
+fn draft(kind: u64, record: &AdminRecord) -> Result<Draft, Failure> {
+    record
+        .encode()
+        .map(|details| Draft { kind, details })
+        .map_err(|_| fail(ErrorCode::Failed, "the approval could not be written"))
+}
+
+fn unanswered(why: String) -> Failure {
+    fail(ErrorCode::Failed, why)
+}
+
+fn protocol() -> Failure {
+    fail(
+        ErrorCode::Internal,
+        "the decider's answer is not one of the protocol",
+    )
+}
+
+/// Has the decider check who answered and prepare the change.
+fn prepare<P: PolkitCheck>(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate<P>>,
+    who: &Who,
+) -> Result<Prepared, Failure> {
+    let asked = decider
+        .call(&AdminAsk::Prepare {
+            uid: who.uid,
+            id: who.id,
+            answer: who.answer,
+            approver_pid: who.pid,
+        })
+        .map_err(unanswered)?;
+    match asked {
+        AdminReply::Prepared(prepared) => Ok(prepared),
+        AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
+            let failures = gate
+                .lock()
+                .expect("the presence gate is not poisoned")
+                .count_failure(who.now_ms, who.uid);
+            log_attempt(ledger, who, failures);
+            Err(fail(ErrorCode::Refused, why))
+        }
+        AdminReply::Refused(why) => Err(fail(ErrorCode::Usage, why)),
+        _ => Err(protocol()),
+    }
+}
+
+/// Checks presence for an "always" answer and says how it was shown.
+fn show_presence<P: PolkitCheck>(
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate<P>>,
+    who: &Who,
+    offer: &Offer<'_>,
+) -> Result<Presence, Failure> {
+    let attempt = match offer {
+        Offer::Nothing => {
+            return Err(fail(
+                ErrorCode::Usage,
+                "an always answer needs presence: the passphrase or polkit",
+            ));
+        }
+        Offer::Passphrase(check) => Attempt::Passphrase(*check),
+        Offer::Polkit(subject) => Attempt::Polkit(*subject),
+    };
+    let mut gate = gate.lock().expect("the presence gate is not poisoned");
+    match gate.verify(who.now_ms, who.uid, &attempt) {
+        Ok(proof) => Ok(presence_of(proof.method())),
+        Err(Refused::Wait(wait)) => Err(fail(ErrorCode::Refused, Refused::Wait(wait).to_string())),
+        Err(Refused::NotShown) => {
+            let failures = gate.failures(who.uid);
+            drop(gate);
+            log_attempt(ledger, who, failures);
+            Err(fail(ErrorCode::Refused, Refused::NotShown.to_string()))
+        }
+    }
+}
+
+/// Writes the approval, and for "always" the policy change, in one commit of the log.
+fn log_approval(
+    ledger: &mut dyn Ledger,
+    who: &Who,
+    prepared: &Prepared,
+    presence: Presence,
+) -> Result<(), Failure> {
+    let mut drafts = vec![draft(
+        KIND_APPROVAL,
+        &record(who, prepared, presence, action_of(who.answer)),
+    )?];
+    if who.answer == Answer::Always {
+        drafts.push(draft(
+            KIND_POLICY_CHANGE,
+            &record(who, prepared, presence, ProtectedAction::PolicyLoosen),
+        )?);
+    }
+    ledger.append(drafts).map_err(|why| {
+        fail(
+            ErrorCode::Failed,
+            format!("the approval could not be logged, so nothing was changed: {why}"),
+        )
+    })
+}
+
+/// Takes one answer to a prompt.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the policy is as it was before unless the text says the
+/// approval is logged.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+pub fn approve<P: PolkitCheck>(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate<P>>,
+    who: &Who,
+    offer: &Offer<'_>,
+) -> Result<(), Failure> {
+    let prepared = prepare(decider, ledger, gate, who)?;
+    let always = who.answer == Answer::Always;
+    let presence = if always {
+        show_presence(ledger, gate, who, offer)?
+    } else {
+        Presence::None
+    };
+    if who.answer != Answer::Deny {
+        log_approval(ledger, who, &prepared, presence)?;
+    }
+    if always {
+        let told = decider
+            .call(&AdminAsk::Expect {
+                uid: who.uid,
+                policy: nonzero(prepared.new_policy),
+            })
+            .map_err(unanswered)?;
+        if told != AdminReply::Done {
+            return Err(fail(
+                ErrorCode::Internal,
+                "the decider did not take the policy hash",
+            ));
+        }
+    }
+    let logged = if always {
+        " The approval is logged, but the policy file was not changed, so the built-in defaults \
+         apply until it is approved again."
+    } else {
+        ""
+    };
+    let committed = decider
+        .call(&AdminAsk::Commit {
+            uid: who.uid,
+            id: who.id,
+            answer: who.answer,
+        })
+        .map_err(|why| fail(ErrorCode::Failed, format!("{why}.{logged}")))?;
+    match committed {
+        AdminReply::Done => Ok(()),
+        AdminReply::Refused(why) => Err(fail(ErrorCode::Failed, format!("{why}.{logged}"))),
+        _ => Err(protocol()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use crypthix_api::presence::{PolkitAnswer, PolkitSubject};
+
+    use super::*;
+
+    struct FakeDecider<'a> {
+        log: &'a RefCell<Vec<String>>,
+        prepare: AdminReply,
+        commit: AdminReply,
+    }
+
+    impl Decider for FakeDecider<'_> {
+        fn call(&self, ask: &AdminAsk) -> Result<AdminReply, String> {
+            let (name, reply) = match ask {
+                AdminAsk::Prepare { .. } => ("prepare", self.prepare.clone()),
+                AdminAsk::Expect { .. } => ("expect", AdminReply::Done),
+                AdminAsk::Commit { .. } => ("commit", self.commit.clone()),
+                _ => ("other", AdminReply::Done),
+            };
+            self.log.borrow_mut().push(name.to_owned());
+            Ok(reply)
+        }
+    }
+
+    struct FakeLedger<'a> {
+        log: &'a RefCell<Vec<String>>,
+        kinds: Vec<u64>,
+        fails: bool,
+    }
+
+    impl Ledger for FakeLedger<'_> {
+        fn append(&mut self, drafts: Vec<Draft>) -> Result<(), String> {
+            if self.fails {
+                return Err("disk full".to_owned());
+            }
+            self.log.borrow_mut().push("append".to_owned());
+            self.kinds.extend(drafts.iter().map(|d| d.kind));
+            Ok(())
+        }
+    }
+
+    struct Mock(PolkitAnswer);
+
+    impl PolkitCheck for Mock {
+        fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+            self.0
+        }
+    }
+
+    fn prepared() -> Prepared {
+        Prepared {
+            approver_program: [1; 32],
+            subject_program: [2; 32],
+            subject_path: [3; 32],
+            operation: 5,
+            old_policy: [0; 32],
+            new_policy: [9; 32],
+        }
+    }
+
+    fn who(answer: Answer) -> Who {
+        Who {
+            uid: 1000,
+            pid: 31,
+            id: 4,
+            answer,
+            now_ms: 0,
+        }
+    }
+
+    fn gate() -> Mutex<PresenceGate<Mock>> {
+        Mutex::new(PresenceGate::new(Mock(PolkitAnswer::Refused)))
+    }
+
+    struct Run {
+        result: Result<(), Failure>,
+        calls: Vec<String>,
+        kinds: Vec<u64>,
+    }
+
+    fn run(
+        who: &Who,
+        offer: &Offer<'_>,
+        prepare: AdminReply,
+        commit: AdminReply,
+        gate: &Mutex<PresenceGate<Mock>>,
+        ledger_fails: bool,
+    ) -> Run {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare,
+            commit,
+        };
+        let mut ledger = FakeLedger {
+            log: &log,
+            kinds: Vec::new(),
+            fails: ledger_fails,
+        };
+        let result = approve(&decider, &mut ledger, gate, who, offer);
+        let kinds = ledger.kinds;
+        Run {
+            result,
+            calls: log.into_inner(),
+            kinds,
+        }
+    }
+
+    fn good() -> AdminReply {
+        AdminReply::Prepared(prepared())
+    }
+
+    #[test]
+    fn once_is_logged_without_presence_and_then_committed() {
+        let r = run(
+            &who(Answer::Once),
+            &Offer::Nothing,
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.calls, ["prepare", "append", "commit"]);
+        assert_eq!(r.kinds, [KIND_APPROVAL]);
+    }
+
+    #[test]
+    fn deny_is_committed_and_logs_nothing() {
+        let r = run(
+            &who(Answer::Deny),
+            &Offer::Nothing,
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.calls, ["prepare", "commit"]);
+        assert_eq!(r.kinds.len(), 0);
+    }
+
+    #[test]
+    fn always_with_presence_logs_an_approval_and_a_policy_change_before_anything_changes() {
+        let r = run(
+            &who(Answer::Always),
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.calls, ["prepare", "append", "expect", "commit"]);
+        assert_eq!(r.kinds, [KIND_APPROVAL, KIND_POLICY_CHANGE]);
+    }
+
+    #[test]
+    fn always_without_presence_changes_nothing_and_a_wrong_passphrase_and_a_refused_polkit_read_alike()
+     {
+        let wrong = run(
+            &who(Answer::Always),
+            &Offer::Passphrase(&|| false),
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        let polkit = run(
+            &who(Answer::Always),
+            &Offer::Polkit(PolkitSubject {
+                pid: 31,
+                start_ticks: 5,
+                uid: 1000,
+            }),
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        assert_eq!(wrong.result, polkit.result);
+        let failure = wrong.result.expect_err("refused");
+        assert_eq!(failure.message, crypthix_api::presence::NOT_PRESENT);
+        // Nothing was written or committed; the first failure is logged as an attempt.
+        assert_eq!(wrong.calls, ["prepare", "append"]);
+        assert_eq!(wrong.kinds, [KIND_GUARD_ALERT]);
+        let none = run(
+            &who(Answer::Always),
+            &Offer::Nothing,
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        assert_eq!(none.result.expect_err("refused").code, ErrorCode::Usage);
+        assert_eq!(none.calls, ["prepare"]);
+    }
+
+    #[test]
+    fn failed_presence_is_slowed_and_the_log_gets_a_logarithm_of_the_attempts() {
+        let shared = gate();
+        let mut logged = 0;
+        for n in 1..=16 {
+            let mut at = who(Answer::Always);
+            at.now_ms = 1_000_000 * n;
+            let r = run(
+                &at,
+                &Offer::Passphrase(&|| false),
+                good(),
+                AdminReply::Done,
+                &shared,
+                false,
+            );
+            assert!(r.result.is_err());
+            logged += r.kinds.len();
+        }
+        // Failures 1, 2, 4, 8 and 16 are entries.
+        assert_eq!(logged, 5);
+        // Right after a streak, even the right passphrase waits.
+        let mut at = who(Answer::Always);
+        at.now_ms = 16_000_000;
+        let ran = std::cell::Cell::new(false);
+        let r = run(
+            &at,
+            &Offer::Passphrase(&|| {
+                ran.set(true);
+                true
+            }),
+            good(),
+            AdminReply::Done,
+            &shared,
+            false,
+        );
+        assert!(
+            r.result
+                .expect_err("waits")
+                .message
+                .starts_with("too many attempts")
+        );
+        assert!(!ran.get(), "no derivation while the user waits");
+        assert_eq!(r.calls, ["prepare"]);
+    }
+
+    #[test]
+    fn what_is_not_an_approver_is_refused_counted_and_logged_once() {
+        let shared = gate();
+        let refuse = AdminReply::Refused(NOT_AN_APPROVER.to_owned());
+        let r = run(
+            &who(Answer::Once),
+            &Offer::Nothing,
+            refuse.clone(),
+            AdminReply::Done,
+            &shared,
+            false,
+        );
+        assert_eq!(r.result.expect_err("refused").message, NOT_AN_APPROVER);
+        assert_eq!(r.calls, ["prepare", "append"]);
+        assert_eq!(r.kinds, [KIND_GUARD_ALERT]);
+        assert_eq!(shared.lock().expect("lock").failures(1000), 1);
+        // A prompt that is gone is not an attack and costs the user nothing.
+        let gone = run(
+            &who(Answer::Once),
+            &Offer::Nothing,
+            AdminReply::Refused("no such prompt".to_owned()),
+            AdminReply::Done,
+            &shared,
+            false,
+        );
+        assert!(gone.result.is_err());
+        assert_eq!(gone.kinds.len(), 0);
+        assert_eq!(shared.lock().expect("lock").failures(1000), 1);
+    }
+
+    #[test]
+    fn a_log_that_fails_stops_the_change_and_a_late_failure_says_the_defaults_apply() {
+        let r = run(
+            &who(Answer::Always),
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            &gate(),
+            true,
+        );
+        let failure = r.result.expect_err("fails");
+        assert!(failure.message.contains("nothing was changed"));
+        assert_eq!(r.calls, ["prepare"], "no expect, no commit");
+        let late = run(
+            &who(Answer::Always),
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Refused("the policy folder: PermissionDenied".to_owned()),
+            &gate(),
+            false,
+        );
+        let message = late.result.expect_err("fails").message;
+        assert!(message.contains("defaults apply"), "{message}");
+        assert_eq!(late.kinds, [KIND_APPROVAL, KIND_POLICY_CHANGE]);
+    }
+}
