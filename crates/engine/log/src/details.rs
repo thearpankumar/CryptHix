@@ -70,6 +70,9 @@ pub fn describe(kind: u64, details: &[u8]) -> String {
     if is_grease(kind) {
         return format!("GREASE kind {kind:#x} (skipped)");
     }
+    if let Some(line) = crate::admin_details::describe_admin(kind, details) {
+        return line;
+    }
     let label = name(kind);
     if label == "unknown" {
         return format!("unknown kind {kind}");

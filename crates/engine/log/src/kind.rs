@@ -4,6 +4,8 @@
 pub const KIND_PUT: u64 = 1;
 /// Rotate, kind 3.
 pub const KIND_ROTATE: u64 = 3;
+/// `GuardAlert`, kind 8: the deny summaries of A4 are written as this kind (ordinary quota).
+pub const KIND_GUARD_ALERT: u64 = 8;
 /// `PolicyChange`, kind 15 (a protected entry: M-31).
 pub const KIND_POLICY_CHANGE: u64 = 15;
 /// Approval, kind 18 (a protected entry: M-31).

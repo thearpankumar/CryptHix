@@ -9,6 +9,7 @@
 //! the key types of `crypthix-crypto`: who may sign is asked through [`SignerLookup`], which the
 //! access layer answers from the verified certificates (FS-76).
 
+mod admin_details;
 mod append;
 mod chain;
 mod details;
@@ -18,13 +19,18 @@ mod kind;
 mod segment;
 mod used;
 
+pub use admin_details::{
+    AdminRecord, Answer, DenySummary, MAX_TREE, Presence, ProtectedAction, describe_admin,
+};
 pub use append::{Appended, Log, Stamp, Tail, open_segment};
 pub use chain::ChainReport;
 pub use crypthix_crypto::sign::CertifiedSigner;
 pub use details::{commit_details, describe, put_details, rotate_details};
 pub use entry::{Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_LEN, SignerLookup};
 pub use error::{Cause, LogError};
-pub use kind::{Class, KIND_APPROVAL, KIND_COMMIT, KIND_POLICY_CHANGE, KIND_PUT, KIND_ROTATE};
+pub use kind::{
+    Class, KIND_APPROVAL, KIND_COMMIT, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, KIND_PUT, KIND_ROTATE,
+};
 pub use kind::{class_of, is_grease, name};
 pub use segment::MAX_SEGMENT_ENTRIES;
 pub use used::{ORDINARY_QUOTA, PROTECTED_QUOTA, Used};
