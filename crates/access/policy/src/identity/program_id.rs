@@ -33,6 +33,12 @@ impl ExeHash {
         Self(*hash.as_bytes())
     }
 
+    /// Wraps the raw bytes of a hash.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Reads the 64 lower-case hex characters of a pinned hash.
     #[must_use]
     pub fn from_hex(text: &str) -> Option<Self> {

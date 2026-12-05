@@ -28,6 +28,10 @@ pub struct PolicyDecision {
     policy: RwLock<Policy>,
     resolver: Mutex<Resolver>,
     prompts: Arc<PromptState>,
+    // The text in force and its hash (empty and all zero for the built-in defaults), and why a
+    // file was not used, if it was not.
+    text: Mutex<(Vec<u8>, [u8; 32])>,
+    notice: Mutex<String>,
 }
 
 impl PolicyDecision {
@@ -52,7 +56,89 @@ impl PolicyDecision {
             policy: RwLock::new(policy),
             resolver: Mutex::new(resolver),
             prompts,
+            text: Mutex::new((Vec::new(), [0; 32])),
+            notice: Mutex::new(String::new()),
         })
+    }
+
+    /// Decides by the policy file at `file`, owned by `owner`, only if its hash is `approved`,
+    /// the newest policy hash the log holds (M-7, F-103); a file that is there and does not match
+    /// is not used, and the built-in defaults apply with a [`notice`](Self::notice) that says
+    /// why. No file at all is the defaults without a notice.
+    ///
+    /// # Errors
+    ///
+    /// A text when the file is there and refused for another reason (another owner, group or
+    /// other permission bits, a link, a second name, a size over the limit, a syntax error).
+    pub fn load_approved(
+        file: &Path,
+        owner: u32,
+        approved: Option<[u8; 32]>,
+        prompts: Arc<PromptState>,
+    ) -> Result<Self, String> {
+        let decision = Self::with_prompts(Policy::default(), prompts)?;
+        if matches!(std::fs::symlink_metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(decision);
+        }
+        match rules::read_policy_file(file, owner) {
+            Ok(text) => {
+                let hash = rules::policy_hash(&text);
+                if approved != Some(hash) {
+                    decision.set_notice(&PolicyError::NotApproved.to_string());
+                    return Ok(decision);
+                }
+                let policy = Policy::parse(&text)
+                    .map_err(|e| format!("the approved policy is refused: {e}"))?;
+                decision.replace_policy(policy);
+                decision.set_text(text, hash);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "the policy file is refused, so nothing is mounted: {e}"
+                ));
+            }
+        }
+        Ok(decision)
+    }
+
+    /// The text in force and its hash: empty and all zero for the built-in defaults.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the text, which is a bug.
+    #[must_use]
+    pub fn text(&self) -> (Vec<u8>, [u8; 32]) {
+        self.text
+            .lock()
+            .expect("the policy text is not poisoned")
+            .clone()
+    }
+
+    /// Records the text now in force.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the text, which is a bug.
+    pub fn set_text(&self, text: Vec<u8>, hash: [u8; 32]) {
+        *self.text.lock().expect("the policy text is not poisoned") = (text, hash);
+    }
+
+    /// Why the policy file is not in force, or an empty text.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the notice, which is a bug.
+    #[must_use]
+    pub fn notice(&self) -> String {
+        self.notice
+            .lock()
+            .expect("the notice is not poisoned")
+            .clone()
+    }
+
+    fn set_notice(&self, why: &str) {
+        why.clone_into(&mut self.notice.lock().expect("the notice is not poisoned"));
     }
 
     /// Decides by `policy` from now on: the text an "always" answer wrote, or the defaults after
@@ -424,6 +510,54 @@ mod tests {
             crypthix_policy::denylog::tagged_hash("path", b".env"),
             "a hash, never the path"
         );
+    }
+
+    #[test]
+    fn a_file_the_log_does_not_name_gives_the_defaults_and_a_notice_and_one_it_names_is_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/policy-approved-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let owner = rustix::process::geteuid().as_raw();
+        let file = dir.join("policy.toml");
+        let text = "version = 1\n[[rule]]\npath = \"src/**\"\nallow = [\"/usr/bin/cat\"]\n";
+        std::fs::write(&file, text).expect("write");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let prompts = || Arc::new(PromptState::new());
+        // No file: the defaults, no notice.
+        let missing = PolicyDecision::load_approved(&dir.join("none.toml"), owner, None, prompts())
+            .expect("defaults");
+        assert_eq!(missing.notice(), "");
+        // A file the log says nothing about, or another hash: the defaults and the reason.
+        for approved in [None, Some([9; 32])] {
+            let refused = PolicyDecision::load_approved(&file, owner, approved, prompts())
+                .expect("falls back");
+            assert!(refused.notice().contains("not the policy the log records"));
+            assert_eq!(refused.text(), (Vec::new(), [0; 32]));
+            assert_eq!(
+                refused.decide(&me(), b"src/a.rs", Operation::Read),
+                Verdict::Ask,
+                "the defaults ask"
+            );
+        }
+        // The file the log names is used.
+        let hash = rules::policy_hash(text.as_bytes());
+        let used =
+            PolicyDecision::load_approved(&file, owner, Some(hash), prompts()).expect("loads");
+        assert_eq!(used.notice(), "");
+        assert_eq!(used.text(), (text.as_bytes().to_vec(), hash));
+        // A file anyone could write is refused outright, as before.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        assert!(PolicyDecision::load_approved(&file, owner, Some(hash), prompts()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

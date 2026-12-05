@@ -142,8 +142,14 @@ pub struct Prepared {
 /// The decider's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminReply {
-    /// The open prompts.
-    Prompts(Vec<PromptRecord>),
+    /// The open prompts, and a notice to show with them (empty when there is none): the
+    /// reason the policy file was refused, for one.
+    Prompts {
+        /// The notice.
+        notice: String,
+        /// The open prompts.
+        list: Vec<PromptRecord>,
+    },
     /// What the answer changes.
     Prepared(Prepared),
     /// Done.
@@ -258,11 +264,12 @@ impl AdminReply {
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
         let mut out = Vec::new();
         match self {
-            AdminReply::Prompts(list) => {
+            AdminReply::Prompts { notice, list } => {
                 if list.len() > MAX_LIST {
                     return Err(InternalError);
                 }
                 out.push(1);
+                put_bytes(&mut out, notice.as_bytes(), MAX_WHY)?;
                 out.push(u8::try_from(list.len()).map_err(|_| InternalError)?);
                 for p in list {
                     if p.tree.len() > MAX_ANCESTORS {
@@ -322,6 +329,7 @@ impl AdminReply {
         let mut r = Reader(bytes);
         let reply = match r.u8()? {
             1 => {
+                let notice = String::from_utf8(r.bytes(MAX_WHY)?).map_err(|_| InternalError)?;
                 let count = usize::from(r.u8()?);
                 if count > MAX_LIST {
                     return Err(InternalError);
@@ -354,7 +362,7 @@ impl AdminReply {
                         operation: r.u8()?,
                     });
                 }
-                AdminReply::Prompts(list)
+                AdminReply::Prompts { notice, list }
             }
             2 => AdminReply::Prepared(Prepared {
                 approver_program: array(&mut r)?,
@@ -432,8 +440,14 @@ mod tests {
 
     fn replies() -> Vec<AdminReply> {
         vec![
-            AdminReply::Prompts(vec![record(1), record(2)]),
-            AdminReply::Prompts(Vec::new()),
+            AdminReply::Prompts {
+                notice: "the policy file was refused".to_owned(),
+                list: vec![record(1), record(2)],
+            },
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: Vec::new(),
+            },
             AdminReply::Prepared(Prepared {
                 approver_program: [1; 32],
                 subject_program: [2; 32],
@@ -499,20 +513,40 @@ mod tests {
         full.path = vec![b'b'; MAX_NAME];
         full.tree = vec![[0; 32]; MAX_ANCESTORS];
         let list = vec![full.clone(); MAX_LIST];
-        let bytes = AdminReply::Prompts(list).encode().expect("fits");
+        let bytes = AdminReply::Prompts {
+            notice: String::new(),
+            list,
+        }
+        .encode()
+        .expect("fits");
         assert!(bytes.len() <= MAX_ADMIN, "{}", bytes.len());
         assert_eq!(
-            AdminReply::Prompts(vec![full.clone(); MAX_LIST + 1]).encode(),
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: vec![full.clone(); MAX_LIST + 1]
+            }
+            .encode(),
             Err(InternalError)
         );
         full.path.push(b'x');
         assert_eq!(
-            AdminReply::Prompts(vec![full.clone()]).encode(),
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: vec![full.clone()]
+            }
+            .encode(),
             Err(InternalError)
         );
         full.path.pop();
         full.tree.push([0; 32]);
-        assert_eq!(AdminReply::Prompts(vec![full]).encode(), Err(InternalError));
+        assert_eq!(
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: vec![full]
+            }
+            .encode(),
+            Err(InternalError)
+        );
         assert_eq!(
             AdminReply::Refused("x".repeat(MAX_WHY + 1)).encode(),
             Err(InternalError)

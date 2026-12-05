@@ -7,6 +7,8 @@
 //! together (backlog rule 6).
 
 #[cfg(target_os = "linux")]
+pub mod admin;
+#[cfg(target_os = "linux")]
 pub mod decider;
 #[cfg(target_os = "linux")]
 pub mod front;
