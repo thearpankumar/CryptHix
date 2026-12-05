@@ -7,7 +7,7 @@ use crate::format_error::FormatError;
 use crate::id::hex;
 use crate::id::{
     ConfigSeq, DeviceId, DeviceSetSeq, Epoch, KeyringGen, LogEntryId, LogSeq, RootSeq, ShardId,
-    SlotId,
+    SlotId, SnapshotSeq,
 };
 use crate::preamble::Preamble;
 use crate::registry::FileType;
@@ -54,6 +54,8 @@ pub enum StoreKey {
     Shard(ShardId),
     /// `log/<last seq, 20 digits>-<last entry hash, 64 hex>.chx`.
     LogSegment(LogSeq, LogEntryId),
+    /// `snapshots/<snapshot_seq, 20 digits>.chx`, file type `0x0C`.
+    Snapshot(SnapshotSeq),
 }
 
 const EXTENSION: &str = ".chx";
@@ -79,6 +81,7 @@ impl StoreKey {
             ["keys", file] => stem(file).map(key_file).transpose()?.flatten(),
             ["devices", file] => stem(file).map(device_file).transpose()?.flatten(),
             ["log", file] => stem(file).map(log_segment).transpose()?.flatten(),
+            ["snapshots", file] => stem(file).map(snapshot_root).transpose()?.flatten(),
             ["shards", fanout, file] => stem(file)
                 .map(|stem| shard(fanout, stem))
                 .transpose()?
@@ -103,6 +106,7 @@ impl StoreKey {
             StoreKey::DeviceSet(_) => FileType::DeviceSet,
             StoreKey::Shard(_) => FileType::Shard,
             StoreKey::LogSegment(..) => FileType::LogSegment,
+            StoreKey::Snapshot(_) => FileType::SnapshotRoot,
         }
     }
 
@@ -141,6 +145,7 @@ impl fmt::Display for StoreKey {
             StoreKey::LogSegment(seq, hash) => {
                 write!(f, "log/{:020}-{hash}{EXTENSION}", seq.get())
             }
+            StoreKey::Snapshot(seq) => write!(f, "snapshots/{:020}{EXTENSION}", seq.get()),
             StoreKey::Shard(id) => {
                 f.write_str("shards/")?;
                 hex::write_lower(&id.as_bytes()[..1], f)?;
@@ -167,6 +172,20 @@ fn root(stem: &str) -> Result<Option<StoreKey>, FormatError> {
     let value = crate::id::parse_decimal(digits).map_err(|_| FormatError::NameMismatch)?;
     let seq = RootSeq::try_new(value).map_err(|_| FormatError::NameMismatch)?;
     Ok(Some(StoreKey::Root(seq)))
+}
+
+/// `<20 digits>`: the snapshot's number.
+fn snapshot_root(stem: &str) -> Result<Option<StoreKey>, FormatError> {
+    if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(None);
+    }
+    if stem.len() != 20 {
+        return Err(FormatError::NameMismatch);
+    }
+    let value = crate::id::parse_decimal(stem.trim_start_matches('0'))
+        .map_err(|_| FormatError::NameMismatch)?;
+    let seq = SnapshotSeq::try_new(value).map_err(|_| FormatError::NameMismatch)?;
+    Ok(Some(StoreKey::Snapshot(seq)))
 }
 
 fn key_file(stem: &str) -> Result<Option<StoreKey>, FormatError> {
@@ -273,6 +292,7 @@ mod tests {
             StoreKey::DeviceCertificate(DeviceId::try_from_bytes([0x01; 16]).expect("non-zero")),
             StoreKey::DeviceSet(DeviceSetSeq::try_new(3).expect("non-zero")),
             StoreKey::Shard(shard_id()),
+            StoreKey::Snapshot(SnapshotSeq::FIRST),
         ];
         for key in keys {
             let name = key.to_string();
@@ -307,6 +327,37 @@ mod tests {
             "log/notes.chx",
             "log/x/y.chx",
             "log/00000000000000000007.tmp",
+        ] {
+            assert_eq!(StoreKey::parse(ignored), Ok(None), "{ignored}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_root_is_named_by_its_sequence_number() {
+        // FS-92 (v0.53): `snapshots/<20 digits>.chx`, a file of type 0x0C.
+        let key = StoreKey::Snapshot(SnapshotSeq::try_new(7).expect("non-zero"));
+        assert_eq!(key.to_string(), "snapshots/00000000000000000007.chx");
+        assert_eq!(
+            StoreKey::parse("snapshots/00000000000000000007.chx"),
+            Ok(Some(key))
+        );
+        assert_eq!(key.file_type(), FileType::SnapshotRoot);
+        assert_eq!(key.max_file_len(), 20 + 1024 * 1024);
+        for bad in [
+            "snapshots/7.chx",
+            "snapshots/00000000000000000000.chx",
+            "snapshots/0000000000000000000007.chx",
+        ] {
+            assert_eq!(
+                StoreKey::parse(bad),
+                Err(FormatError::NameMismatch),
+                "{bad}"
+            );
+        }
+        for ignored in [
+            "snapshots/notes.chx",
+            "snapshots/00000000000000000007.tmp",
+            "snapshots/a/b.chx",
         ] {
             assert_eq!(StoreKey::parse(ignored), Ok(None), "{ignored}");
         }

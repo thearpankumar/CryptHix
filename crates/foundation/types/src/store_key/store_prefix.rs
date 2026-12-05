@@ -18,6 +18,8 @@ pub enum StorePrefix {
     Devices,
     /// `log/`.
     Log,
+    /// `snapshots/`.
+    Snapshots,
     /// `shards/`, every fan-out directory.
     Shards,
     /// `shards/<2 hex>/`, one fan-out directory.
@@ -32,6 +34,7 @@ impl StorePrefix {
             (StorePrefix::Configs, StoreKey::Config(_))
             | (StorePrefix::Roots, StoreKey::Root(_))
             | (StorePrefix::Log, StoreKey::LogSegment(..))
+            | (StorePrefix::Snapshots, StoreKey::Snapshot(_))
             | (StorePrefix::Shards, StoreKey::Shard(_)) => true,
             (StorePrefix::Keys, key) => matches!(
                 key,
@@ -58,6 +61,7 @@ impl fmt::Display for StorePrefix {
             StorePrefix::Keys => f.write_str("keys/"),
             StorePrefix::Devices => f.write_str("devices/"),
             StorePrefix::Log => f.write_str("log/"),
+            StorePrefix::Snapshots => f.write_str("snapshots/"),
             StorePrefix::Shards => f.write_str("shards/"),
             StorePrefix::ShardFanout(fanout) => write!(f, "shards/{fanout:02x}/"),
         }
@@ -121,5 +125,12 @@ mod tests {
             "the log key is in keys/"
         );
         assert_eq!(StorePrefix::Log.to_string(), "log/");
+        let snapshot = StoreKey::Snapshot(crate::id::SnapshotSeq::FIRST);
+        assert!(
+            StorePrefix::Snapshots.contains(&snapshot),
+            "snapshots/ holds snapshot roots"
+        );
+        assert!(!StorePrefix::Log.contains(&snapshot));
+        assert_eq!(StorePrefix::Snapshots.to_string(), "snapshots/");
     }
 }
