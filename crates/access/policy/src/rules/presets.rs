@@ -582,6 +582,13 @@ mod tests {
             read(&finer, &ssh, sample),
             (Verdict::Deny, Reason::RuleDeny)
         );
+        // A rule written without the leading wildcard has the preset's rank, so its stricter
+        // verdict decides at the tie.
+        let plain = with("path = \".ssh/**\"\nask = [\"/usr/bin/ssh\"]");
+        assert_eq!(
+            read(&plain, &ssh, ".ssh/id_ed25519"),
+            (Verdict::Ask, Reason::RuleAsk)
+        );
         let blanket = with("path = \"**\"\ndeny = [\"/usr/bin/ssh\"]");
         assert_eq!(
             read(&blanket, &ssh, sample),
