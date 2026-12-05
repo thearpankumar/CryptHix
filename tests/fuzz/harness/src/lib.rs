@@ -51,6 +51,7 @@ mod tree_read;
 mod trust_open;
 mod vault_read;
 mod verifying_key;
+mod verity_text;
 
 pub use admin_details::admin_details;
 pub use api_message::{api_message, check as api_message_check};
@@ -96,3 +97,4 @@ pub use tree_read::tree_read;
 pub use trust_open::trust_open;
 pub use vault_read::vault_read;
 pub use verifying_key::verifying_key;
+pub use verity_text::verity_text;

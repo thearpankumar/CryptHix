@@ -285,6 +285,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "verity_text"
+path = "fuzz_targets/verity_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proc_text"
 path = "fuzz_targets/proc_text.rs"
 test = false
