@@ -71,7 +71,7 @@ impl Policy {
 
 /// The most pinned snapshots retention keeps: the newest ones. Older pins are pruned, so pins
 /// (which age never prunes) cannot fill the set of 4,096 and stop the hourly snapshot (T-49).
-pub const MAX_PINNED: u64 = 256;
+pub const MAX_PINNED: u64 = 64;
 
 /// A snapshot as retention sees it.
 type Item = (SnapshotSeq, u64, bool);

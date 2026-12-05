@@ -928,7 +928,7 @@ These have no feature ID. They attach to existing backlog items and are checked 
 | T-129 | H | SP-B1 | Mitigate, accept rest (R-56 (5), W32: IMA's state is usually unknown to a user) | M-79 (verity read through the pinned descriptor and only on a file system the kernel keeps; IMA counts only as a signature with an enforcing kernel) | Access policy | P2 |
 | T-130 | H | SP-C2 | Mitigate, accept the rest (R-60) | M-80 (signature on the raw body, label and context, certified signer, vault and device bound, hash in the tree) | Snapshots | P3 |
 | T-131 | M | SP-C2 | Mitigate | M-81 (a tree the signed root commits to, count bound, bit 1 is a ratchet) | Snapshots | P3 |
-| T-132 | H | SP-C6 | Mitigate, accept the rest (R-61, R-64; W33 until E17) | M-82 (bounded set, newest 256 pins, future dates never win, prune not a request) | Snapshots | P3 |
+| T-132 | H | SP-C6 | Mitigate, accept the rest (R-61, R-64; W33 until E17) | M-82 (bounded set, newest 64 pins, future dates never win, prune not a request) | Snapshots | P3 |
 | T-133 | H | SP-C2 | Mitigate, accept the rest (R-62) | M-83 (every snapshot root is walked in full, fail closed, writer lock) | Snapshots | P3 |
 | T-134 | M | SP-C2 | Mitigate, accept the rest (R-62, W35) | M-84 (a new commit, scoped, logged, the whole vault only from the command line's own process) | Snapshots | P3 |
 | T-135 | H | SP-B2 | Mitigate | M-85 | Access policy | P2 |
