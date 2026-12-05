@@ -19,6 +19,8 @@ use crypthix_fs::handlers::{FsConfig, FsCore, OpenFlags};
 use crypthix_fs::remote::{RemoteBackend, serve};
 use crypthix_policy::identity::Resolver;
 use crypthix_policy::rules::Policy;
+use crypthixd::decider::{AskedDecision, answer};
+use crypthixd::mount::LIMITS;
 use crypthixd::policy::PolicyDecision;
 
 const ROOT: u64 = 1;
@@ -167,10 +169,14 @@ fn a_program_the_policy_names_is_served_and_another_is_refused_in_the_answer() {
         reads: Arc::clone(&reads),
     };
     let (mount_end, holder_end) = UnixStream::pair().expect("pair");
-    let holder = std::thread::spawn(move || serve(&holder_end, &backend, &crypthixd::mount::LIMITS));
+    let holder = std::thread::spawn(move || serve(&holder_end, &backend, &LIMITS));
+    // The policy decides in the decider, over the mount's channel to it, as in the daemon.
+    let decision = PolicyDecision::new(policy).expect("decision");
+    let (asked, decider_end) = UnixStream::pair().expect("pair");
+    std::thread::spawn(move || answer(&decider_end, &decision));
     let fs = FsCore::new(
         RemoteBackend::new(mount_end),
-        PolicyDecision::new(policy).expect("decision"),
+        AskedDecision::over(asked),
         FsConfig {
             owner_uid: me(0).uid,
             owner_gid: me(0).gid,

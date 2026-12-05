@@ -1,10 +1,13 @@
 //! The CryptHix daemon: a front process that answers callers on a socket, a key-holder process
-//! that holds every key, and a mount process that serves the kernel's file-system protocol and
-//! holds none (M-29, M-56, T-74).
+//! that holds every key, a mount process that serves the kernel's file-system protocol and
+//! holds none, and a decider that reads callers' identities for the mount's policy and sees
+//! neither keys nor the kernel's protocol (M-29, M-56, T-74).
 //!
 //! Linux only, like the store. This is an app, so it is where the concrete crates are wired
 //! together (backlog rule 6).
 
+#[cfg(target_os = "linux")]
+pub mod decider;
 #[cfg(target_os = "linux")]
 pub mod front;
 #[cfg(target_os = "linux")]

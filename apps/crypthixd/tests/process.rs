@@ -40,8 +40,8 @@ fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
     let started = children(front);
     assert_eq!(
         started.len(),
-        2,
-        "the front has two children, the key holder and the mount process: {started:?}"
+        3,
+        "the front has three children, the key holder, the mount process and the decider: {started:?}"
     );
     // SAFETY-free kill: the shell's kill, since the crates forbid `unsafe` here.
     assert!(
@@ -99,11 +99,24 @@ fn a_killed_mount_process_stops_the_daemon_and_removes_its_socket() {
     if !common::can_run("a_killed_mount_process_stops_the_daemon_and_removes_its_socket") {
         return;
     }
-    let env = make_store("mountkill", me());
+    killed_child_stops_the_daemon("mountkill", "mount-server");
+}
+
+/// Nor without the decider, which decides each request of a mount.
+#[test]
+fn a_killed_decider_stops_the_daemon_and_removes_its_socket() {
+    if !common::can_run("a_killed_decider_stops_the_daemon_and_removes_its_socket") {
+        return;
+    }
+    killed_child_stops_the_daemon("deciderkill", "decider");
+}
+
+fn killed_child_stops_the_daemon(name: &str, role: &str) {
+    let env = make_store(name, me());
     let mut daemon = spawn(&env);
     let mut client = connect(&daemon);
     assert!(unlock(&mut client, PASSPHRASE).ok);
-    let mount_process = child_as(daemon.child.id(), "mount-server");
+    let mount_process = child_as(daemon.child.id(), role);
     assert!(
         Command::new("kill")
             .args(["-9", &mount_process.to_string()])
@@ -148,12 +161,15 @@ fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
 
 /// M-29: the key holder never forks, so no key reaches a child without `exec`. Seen from
 /// outside, not from its source text: after an unlock, a put and a get the key holder has no
-/// child process and the front started exactly two (the holder itself and the mount process,
-/// which has none either).
+/// child process and the front started exactly three (the holder itself, the mount process and
+/// the decider, which have none either). The mount process and the decider run under the
+/// seccomp filter that takes away `ptrace` and `process_vm_readv`, and the mount process holds
+/// no capability.
 #[test]
-fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_two() {
-    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_two")
-    {
+fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() {
+    if !common::can_run(
+        "the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three",
+    ) {
         return;
     }
     let env = make_store("nochild", me());
@@ -167,17 +183,36 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_two() {
     let started = children(daemon.child.id());
     assert_eq!(
         started.len(),
-        2,
-        "the front started two processes: {started:?}"
+        3,
+        "the front started three processes: {started:?}"
     );
     assert!(
         children(child_as(daemon.child.id(), "key-holder")).is_empty(),
         "the key holder has a child process"
     );
-    assert!(
-        children(child_as(daemon.child.id(), "mount-server")).is_empty(),
-        "the mount process has a child process"
-    );
+    for role in ["mount-server", "decider"] {
+        let pid = child_as(daemon.child.id(), role);
+        assert!(children(pid).is_empty(), "the {role} has a child process");
+        assert_eq!(status_field(pid, "Seccomp"), "2", "the {role}'s filter");
+        assert_eq!(status_field(pid, "NoNewPrivs"), "1", "the {role}");
+    }
+    let mount_process = child_as(daemon.child.id(), "mount-server");
+    for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(
+            status_field(mount_process, set),
+            "0000000000000000",
+            "the mount process holds a capability ({set})"
+        );
+    }
+}
+
+/// A field of `/proc/<pid>/status`.
+fn status_field(pid: u32, name: &str) -> String {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .expect("status")
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}:")))
+        .map_or_else(String::new, |v| v.trim().to_owned())
 }
 
 #[test]
@@ -404,16 +439,36 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
             assert!(!source.contains(module), "{name} reaches {module}");
         }
     }
+    let main = code(include_str!("../src/main.rs"));
     let mount_process = code(include_str!("../src/mountproc.rs"));
     assert!(mount_process.contains("crypthix_fs::fuse::{FuseFs, session}"));
     assert!(!mount_process.contains("vault_backend") && !mount_process.contains("crypthix_keys"));
-    let main = code(include_str!("../src/main.rs"));
+    // Nor does the decider, which holds `CAP_SYS_PTRACE`: it reaches only the decision's types
+    // of `crypthix_fs`, and no key.
+    let decider = code(include_str!("../src/decider.rs"));
+    for word in parser.iter().chain(&[
+        "vault_backend",
+        "crypthix_keys",
+        "crypthix_vault",
+        "remote::",
+    ]) {
+        assert!(!decider.contains(word), "decider.rs names {word}");
+    }
+    for (at, _) in decider.match_indices("crypthix_fs::") {
+        assert!(
+            decider[at..].starts_with("crypthix_fs::decision::"),
+            "decider.rs uses {}",
+            &decider[at..at + 30]
+        );
+    }
+    assert!(main.contains("Some(\"decider\") => Some(decider::run)"));
     assert!(main.contains("Some(\"key-holder\") => Some(holder::run)"));
     assert!(main.contains("Some(\"mount-server\") => Some(mountproc::run)"));
 }
 
-/// The mount process holds no key, is non-dumpable, and refuses a mount it cannot decide: run
-/// alone, as the front starts it, with its channel in a test's hand.
+/// The mount process holds no key and no capability, is non-dumpable, and refuses a mount it
+/// cannot decide: run with the decider, as the front starts them, with its channel in a test's
+/// hand.
 #[test]
 fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_load() {
     use std::os::fd::{AsFd, OwnedFd};
@@ -425,6 +480,22 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     use crypthix_api::request::{ErrorCode, Field};
 
     let base = common::folder("mountproc");
+    // The decider first, with its channel to the mount process, as the front starts it.
+    let (to_decider, decider_end) = UnixStream::pair().expect("pair");
+    let mut decider = Command::new(BIN)
+        .args(["decider", "--store-root"])
+        .arg(base.join("missing-store"))
+        .env_clear()
+        .stdin(Stdio::from(OwnedFd::from(decider_end)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("starts");
+    to_decider
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    let (ready, _) = recv_frame(&to_decider, MAX_FRAME, 0).expect("ready");
+    assert!(HolderReply::decode(&ready).expect("decodes").ok);
     let (ours, theirs) = UnixStream::pair().expect("pair");
     let mut child = Command::new(BIN)
         .args(["mount-server", "--store-root"])
@@ -444,6 +515,8 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     };
     let (ready, _) = recv_frame(&ours, MAX_FRAME, 0).expect("ready");
     assert!(HolderReply::decode(&ready).expect("decodes").ok);
+    send_frame(&ours, b"d", &[to_decider.as_fd()]).expect("the decider's channel");
+    drop(to_decider);
     let status = call(
         &HolderRequest {
             uid: me(),
@@ -461,6 +534,7 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     };
     assert_eq!(field("mount_key_slots"), Some(Field::Int(0)));
     assert_eq!(field("mount_core_dumps"), Some(Field::Bool(false)));
+    assert_eq!(field("mount_capabilities"), Some(Field::Bool(false)));
     // A mount for a user whose vault folder (and so policy) cannot be read is refused, and the
     // descriptors it came with are let go.
     let device = fs::File::open("/dev/null").expect("open");
@@ -485,8 +559,10 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
         0,
         "the mount process kept the channel of a mount it refused"
     );
-    // Its channel closed, it leaves.
+    // Its channel closed, it leaves, and the decider with it.
     drop(ours);
     let status = child.wait().expect("exits");
+    assert!(status.success(), "{status:?}");
+    let status = decider.wait().expect("exits");
     assert!(status.success(), "{status:?}");
 }

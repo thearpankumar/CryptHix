@@ -298,7 +298,7 @@ fn field(pid: u32, name: &str) -> String {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn vm_the_unit_grants_cap_sys_ptrace_the_mount_process_keeps_it_the_front_drops_it_and_the_key_holder_holds_nothing()
+fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_mount_process_and_the_key_holder_hold_nothing()
  {
     let guest = store("caps", ALICE);
     // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and nothing else.
@@ -331,6 +331,7 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_mount_process_keeps_it_the_front_drops_
     let front = child.id();
     let holder = common::child_as(front, "key-holder");
     let mount_process = common::child_as(front, "mount-server");
+    let decider = common::child_as(front, "decider");
     let (front_eff, front_bnd) = (field(front, "CapEff"), field(front, "CapBnd"));
     let (holder_eff, holder_prm, holder_inh, holder_amb) = (
         field(holder, "CapEff"),
@@ -342,9 +343,10 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_mount_process_keeps_it_the_front_drops_
         "front: eff {front_eff} bnd {front_bnd}; holder: eff {holder_eff} prm {holder_prm} inh {holder_inh} amb {holder_amb}"
     );
     let ptrace = format!("{:016x}", 1_u64 << 19);
-    // The unit grants it (the bounding set shows the grant); the mount process, which reads its
-    // callers' identity from /proc, keeps it, and the front drops it at start once the mount
-    // process is started.
+    // The unit grants it (the bounding set shows the grant); the decider, which reads callers'
+    // identity from /proc and parses nothing of the kernel's protocol, keeps it, and the front
+    // drops it at start once the decider is started, so the mount process, which parses the
+    // kernel's protocol, starts without it.
     assert_eq!(front_bnd, ptrace, "the unit's bounding set");
     assert_eq!(
         front_eff, "0000000000000000",
@@ -352,12 +354,19 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_mount_process_keeps_it_the_front_drops_
     );
     assert_eq!(field(front, "CapPrm"), "0000000000000000");
     assert_eq!(field(front, "CapAmb"), "0000000000000000");
-    assert_eq!(
-        field(mount_process, "CapEff"),
-        ptrace,
-        "the mount process's grant"
-    );
-    assert_eq!(field(mount_process, "CapPrm"), ptrace);
+    assert_eq!(field(decider, "CapEff"), ptrace, "the decider's grant");
+    assert_eq!(field(decider, "CapPrm"), ptrace);
+    assert_eq!(field(decider, "CapAmb"), "0000000000000000");
+    for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(
+            field(mount_process, set),
+            "0000000000000000",
+            "the mount process holds a capability ({set})"
+        );
+    }
+    // Both run under the filter that takes away ptrace and process_vm_readv.
+    assert_eq!(field(mount_process, "Seccomp"), "2");
+    assert_eq!(field(decider, "Seccomp"), "2");
     for held in [&holder_eff, &holder_prm, &holder_inh, &holder_amb] {
         assert_eq!(
             held, "0000000000000000",

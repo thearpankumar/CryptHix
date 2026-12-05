@@ -48,7 +48,7 @@ const ACCEPT_REST: Duration = Duration::from_millis(100);
 const IDLE: Duration = Duration::from_secs(60);
 /// How long the key holder has to report that it started.
 const START_WAIT: Duration = Duration::from_secs(30);
-/// The exit code of a daemon that lost its key holder or its mount process.
+/// The exit code of a daemon that lost its key holder, its mount process or its decider.
 pub const EXIT_HOLDER_LOST: i32 = 70;
 
 /// What the front is started with.
@@ -144,13 +144,13 @@ struct Front {
 }
 
 impl Front {
-    /// The daemon cannot serve without its key holder or its mount process: leave, and the
-    /// socket with it.
+    /// The daemon cannot serve without its key holder, its mount process or its decider: leave,
+    /// and the socket with it.
     fn lost_holder(&self, why: &str) -> ! {
         let _ = std::fs::remove_file(&self.socket);
         std::process::exit({
             eprintln_note(&format!(
-                "crypthixd: the key holder or the mount process is gone ({why}); stopping"
+                "crypthixd: the key holder, the mount process or the decider is gone ({why}); stopping"
             ));
             EXIT_HOLDER_LOST
         })
@@ -200,13 +200,13 @@ fn bind(socket: &Path, daemon_uid: u32) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// Starts the key holder (`role` `key-holder`) or the mount process (`mount-server`), each with
-/// `exec`, and waits for it to report that it is ready.
+/// Starts the key holder (`role` `key-holder`), the mount process (`mount-server`) or the
+/// decider (`decider`), each with `exec`, and waits for it to report that it is ready.
 fn start_child(role: &str, root: &Path) -> Result<(std::process::Child, UnixStream), String> {
-    let name = if role == "key-holder" {
-        "the key holder"
-    } else {
-        "the mount process"
+    let name = match role {
+        "key-holder" => "the key holder",
+        "decider" => "the decider",
+        _ => "the mount process",
     };
     let (mine, theirs) = UnixStream::pair().map_err(|e| format!("socket pair: {}", e.kind()))?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {}", e.kind()))?;
@@ -491,7 +491,7 @@ fn stop_all(children: &mut [&mut std::process::Child]) {
     }
 }
 
-/// Runs the daemon until the key holder or the mount process is lost.
+/// Runs the daemon until the key holder, the mount process or the decider is lost.
 ///
 /// # Errors
 ///
@@ -504,32 +504,49 @@ pub fn run(config: &Config) -> Result<(), String> {
         format!("the store folder is not usable ({e:?}): it must be a real folder owned by the daemon's user with mode 0700")
     })?;
     // The unit grants `CAP_SYS_PTRACE` for reading a caller's identity from /proc (OQ-7), which
-    // the mount process does to decide each request of the kernel. It is started first, with
-    // `exec` and before any key exists, and keeps the grant; the process that parses callers'
-    // bytes then drops it before it starts a thread or another process (capabilities are per
-    // thread), and the key holder holds none.
-    let (mut mounter, mount_channel) = start_child("mount-server", &config.store_root)?;
+    // the decider alone does. It is started first, with `exec` and before any key exists, and
+    // keeps the grant; the front then drops it before it starts a thread or another process
+    // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
+    // and the key holder are started without it.
+    let (mut decider, decider_channel) = start_child("decider", &config.store_root)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
-        stop_all(&mut [&mut mounter]);
+        stop_all(&mut [&mut decider]);
         return Err(reason);
     }
+    let (mut mounter, mount_channel) = match start_child("mount-server", &config.store_root) {
+        Ok(started) => started,
+        Err(reason) => {
+            stop_all(&mut [&mut decider]);
+            return Err(reason);
+        }
+    };
+    // The mount process's channel to the decider; the front keeps no end of it.
+    if let Err(e) = send_frame(
+        &mount_channel,
+        crate::mountproc::DECIDER_MARKER,
+        &[decider_channel.as_fd()],
+    ) {
+        stop_all(&mut [&mut decider, &mut mounter]);
+        return Err(format!("passing on the decider: {}", e.kind()));
+    }
+    drop(decider_channel);
     let (mut child, control) = match start_child("key-holder", &config.store_root) {
         Ok(started) => started,
         Err(reason) => {
-            stop_all(&mut [&mut mounter]);
+            stop_all(&mut [&mut decider, &mut mounter]);
             return Err(reason);
         }
     };
     // The key holder's channel to the mount process; the front keeps no end of it.
     if let Err(e) = send_frame(&control, MOUNT_MARKER, &[mount_channel.as_fd()]) {
-        stop_all(&mut [&mut mounter, &mut child]);
+        stop_all(&mut [&mut decider, &mut mounter, &mut child]);
         return Err(format!("passing on the mount process: {}", e.kind()));
     }
     drop(mount_channel);
     let listener = match bind(&config.socket, daemon_uid) {
         Ok(listener) => listener,
         Err(reason) => {
-            stop_all(&mut [&mut mounter, &mut child]);
+            stop_all(&mut [&mut decider, &mut mounter, &mut child]);
             return Err(reason);
         }
     };
@@ -539,8 +556,12 @@ pub fn run(config: &Config) -> Result<(), String> {
         control: Mutex::new(control),
         slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
     });
-    // Either process lost stops the daemon: a mount cannot be served without both.
-    for (name, mut process) in [("holder-watch", child), ("mount-watch", mounter)] {
+    // Any of them lost stops the daemon: a mount cannot be served without all three.
+    for (name, mut process) in [
+        ("holder-watch", child),
+        ("mount-watch", mounter),
+        ("decider-watch", decider),
+    ] {
         let watcher = Arc::clone(&front);
         std::thread::Builder::new()
             .name(name.to_owned())

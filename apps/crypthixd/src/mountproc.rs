@@ -1,21 +1,28 @@
 //! The mount process (A1, M-29, M-56, TB-13): it serves the kernel's file-system protocol and
-//! holds no key.
+//! holds no key and no capability.
 //!
-//! The front starts it with `exec` (`crypthixd mount-server --store-root DIR`) before it starts
-//! the key holder, so no key exists anywhere when it is made. Its one channel is its standard
-//! input, whose other end the key holder holds: the key holder sends it, as the fixed binary
-//! messages of [`crypthix_api::internal`], the `/dev/fuse` descriptor of a mount the root helper
-//! made together with a socket pair end for that mount, or a status question. For each mount it
-//! loads the user's policy, parses every request of the kernel through `crypthix_fs`, decides it
-//! with the policy, and asks the key holder over the mount's own channel
+//! The front starts it with `exec` (`crypthixd mount-server --store-root DIR`) after the decider
+//! and before the key holder, so no key exists anywhere when it is made, and after the front
+//! dropped `CAP_SYS_PTRACE`, so it starts with none; it drops every capability again itself,
+//! makes itself non-dumpable and sets a seccomp filter that takes away `ptrace`,
+//! `process_vm_readv`, `process_vm_writev` and `pidfd_getfd`, before it reads a byte. The key
+//! holder runs as the same user, is non-dumpable and holds no capability either, so a bug that
+//! runs code here cannot reach into it.
+//!
+//! Its channel is its standard input. The first message on it is the front's, carrying the
+//! channel to the decider ([`crate::decider`]); then the front hands the channel's other end to
+//! the key holder, which sends, as the fixed binary messages of [`crypthix_api::internal`], the
+//! `/dev/fuse` descriptor of a mount the root helper made together with a socket pair end for
+//! that mount, or a status question. For each mount it opens a channel to the decider, which
+//! loads the user's policy and decides each request (the decider reads the caller's identity
+//! from `/proc`; this process never does), parses every request of the kernel through
+//! `crypthix_fs`, and asks the key holder over the mount's own channel
 //! ([`crypthix_fs::remote`]) for each `stat`, listing, ranged read, link and commit. The bytes of
 //! a read arrive in protected memory and are wiped when they are dropped; what a program writes
 //! is staged in protected memory too, and the key holder pulls it at the commit.
 //!
 //! It never makes a key and never asks for one: its key pool is never set up for a key (status
-//! shows its key slots at 0). It keeps `CAP_SYS_PTRACE` if the service grants it, which reading
-//! a caller's identity from `/proc` needs in Degraded mode (M-20, R-36 (1)), and exits when its
-//! channel closes.
+//! shows its key slots at 0 and that it holds no capability). It exits when its channel closes.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -29,13 +36,11 @@ use crypthix_fs::fuse::{FuseFs, session};
 use crypthix_fs::handlers::{FsConfig, FsCore};
 use crypthix_fs::remote::RemoteBackend;
 
-use crate::layout::StoreRoot;
-use crate::policy::PolicyDecision;
+use crate::decider::AskedDecision;
+use crate::mount::{MAX_FILE, STAGING_BYTES};
 
-/// The most bytes of changes one mount holds staged, over all its files.
-pub const STAGING_BYTES: u64 = 2 << 30;
-/// The largest file written through a mount.
-pub const MAX_FILE: u64 = 2 << 30;
+/// The first message of the front: it carries the channel to the decider.
+pub const DECIDER_MARKER: &[u8] = b"d";
 
 fn fail(code: ErrorCode, message: &str) -> HolderReply {
     HolderReply::failure(code, message)
@@ -64,13 +69,18 @@ fn unix_nanos() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// What this process holds: no key, its pool for plaintext buffers only, and no core dump.
+/// What this process holds: no key, its pool for plaintext buffers only, no capability and no
+/// core dump.
 fn status() -> HolderReply {
     let memory = crypthix_crypto::secure_mem::status();
     success(vec![
         (
             "mount_key_slots".to_owned(),
             Field::Int(memory.key_slots_used as u64),
+        ),
+        (
+            "mount_capabilities".to_owned(),
+            Field::Bool(crypthix_hardening::process::holds_any_capability().unwrap_or(true)),
         ),
         (
             "mount_core_dumps".to_owned(),
@@ -82,18 +92,15 @@ fn status() -> HolderReply {
     ])
 }
 
-/// The policy of `uid`'s vault: `config/policy.toml` in the vault folder.
-fn decision_for(root: &StoreRoot, uid: u32) -> Result<PolicyDecision, String> {
-    let layout = |e| format!("the store folder is not usable: {e:?}");
-    let user_dir = root.user_dir(uid).map_err(layout)?;
-    let (_, vault) = root.the_vault(&user_dir).map_err(layout)?;
-    let owner = rustix::process::geteuid().as_raw();
-    PolicyDecision::load(&vault.join("config").join("policy.toml"), owner)
-}
-
 /// Starts serving a mount: `device` is the kernel's end, `channel` the way to the vault.
-fn serve(root: &StoreRoot, uid: u32, gid: u32, device: OwnedFd, channel: OwnedFd) -> HolderReply {
-    let decision = match decision_for(root, uid) {
+fn serve(
+    decider: &UnixStream,
+    uid: u32,
+    gid: u32,
+    device: OwnedFd,
+    channel: OwnedFd,
+) -> HolderReply {
+    let decision = match AskedDecision::open(decider, uid) {
         Ok(decision) => decision,
         Err(why) => return fail(ErrorCode::Refused, &why),
     };
@@ -134,21 +141,30 @@ fn serve(root: &StoreRoot, uid: u32, gid: u32, device: OwnedFd, channel: OwnedFd
 ///
 /// The reason it could not start, also sent on the channel, or a message that is not an order
 /// of the key holder's.
-pub fn run(store_root: PathBuf) -> Result<(), String> {
+pub fn run(_store_root: PathBuf) -> Result<(), String> {
     let control = UnixStream::from(
         std::io::stdin()
             .as_fd()
             .try_clone_to_owned()
             .map_err(|e| format!("no channel: {}", e.kind()))?,
     );
-    let started = crypthix_hardening::process::harden();
+    // Before any thread: capabilities and the filter are per thread, and inherited by the
+    // threads started after.
+    let started = crypthix_hardening::process::drop_all_capabilities()
+        .and_then(|()| crypthix_hardening::process::harden())
+        .and_then(|()| crypthix_hardening::seccomp::deny_process_access());
     let ready = match &started {
         Ok(()) => success(Vec::new()),
         Err(reason) => fail(ErrorCode::Startup, reason),
     };
     send_reply(&control, &ready).map_err(|e| format!("channel: {}", e.kind()))?;
     started?;
-    let root = StoreRoot::new(store_root, rustix::process::geteuid().as_raw());
+    let decider = match recv_frame(&control, MAX_FRAME, 1) {
+        Ok((body, mut fds)) if body == DECIDER_MARKER && fds.len() == 1 => {
+            UnixStream::from(fds.pop().ok_or("no decider channel")?)
+        }
+        _ => return Err("the front sent no decider channel".to_owned()),
+    };
     loop {
         let Ok((body, mut fds)) = recv_frame(&control, MAX_FRAME, 2) else {
             // The key holder is gone: leave, and every mount with this process.
@@ -167,7 +183,7 @@ pub fn run(store_root: PathBuf) -> Result<(), String> {
                 let (Some(channel), Some(device)) = (fds.pop(), fds.pop()) else {
                     return Err("a mount order without its descriptors".to_owned());
                 };
-                serve(&root, uid, gid, device, channel)
+                serve(&decider, uid, gid, device, channel)
             }
             _ => return Err("the key holder sent a message that is not an order".to_owned()),
         };
