@@ -471,7 +471,7 @@ impl PolicyDecision {
         self.judge_cached(&identity, caller, path, &normal, op, register)
     }
 
-    /// As [`judge`](Self::judge), answered from the cache when the same program asked the same
+    /// As [`judge_replay`](Self::judge_replay), answered from the cache when the same program asked the same
     /// before and nothing the answer depends on changed since. A hit does again what the
     /// request did the first time, besides the policy's evaluation: the agent feed and notes,
     /// the signals and the deny count.
@@ -528,23 +528,8 @@ impl PolicyDecision {
     }
 
     /// The decision for a caller that is resolved: the policy's, with the agent tree's accesses
-    /// fed and its writes noted (U1, M-24, M-6).
-    #[cfg(test)]
-    fn judge(
-        &self,
-        identity: &ProcessIdentity,
-        caller: &Caller,
-        path: &[u8],
-        normal: &NormalPath,
-        op: rules::Operation,
-        register: bool,
-    ) -> Verdict {
-        self.judge_replay(identity, caller, path, normal, op, register)
-            .0
-    }
-
-    /// As [`judge`](Self::judge), with what a repeat of the request would have to do again when
-    /// the answer is one that may be kept (the policy's own `Allow` or `Deny`).
+    /// fed and its writes noted (U1, M-24, M-6), and with what a repeat of the request would have
+    /// to do again when the answer is one that may be kept (the policy's own `Allow` or `Deny`).
     fn judge_replay(
         &self,
         identity: &ProcessIdentity,
@@ -865,7 +850,7 @@ mod tests {
 
     fn judge(d: &PolicyDecision, who: &ProcessIdentity, path: &[u8], op: Operation) -> Verdict {
         let normal = NormalPath::parse(path).expect("path");
-        d.judge(
+        d.judge_replay(
             who,
             &me(),
             path,
@@ -873,6 +858,7 @@ mod tests {
             operation(op).expect("known"),
             false,
         )
+        .0
     }
 
     const CAT_SECRET: &str = "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/cat\"]\n[[rule]]\npath = \"app/.env\"\nallow = [\"/usr/bin/cat\"]\n";
@@ -1306,7 +1292,7 @@ mod tests {
         );
         // The prompt of a waiting read names the changed file.
         let normal = NormalPath::parse(b"app/.env").expect("path");
-        let _ = d.judge(
+        let _ = d.judge_replay(
             &cat,
             &me(),
             b"app/.env",

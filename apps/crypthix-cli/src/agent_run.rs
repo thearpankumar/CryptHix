@@ -493,7 +493,9 @@ mod tests {
         };
         assert_eq!(run("exit 3"), 3);
         assert_eq!(run("kill -TERM $$"), 128 + 15);
-        assert_eq!(run("kill -HUP $$"), 128 + 1);
+        // Not SIGHUP: a test run under `nohup` or from a script that ignores it passes that
+        // disposition on to `sh`, which cannot take it back, and the shell then exits 0.
+        assert_eq!(run("kill -USR1 $$"), 128 + 10);
     }
 
     #[test]

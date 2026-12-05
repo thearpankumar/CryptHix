@@ -1800,6 +1800,42 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_revoke_and_a_committed_always_answer_each_drop_the_cached_answers() {
+        // M-107: what the cache kept was worked out under the policy that is gone.
+        let (rig, digest) = with_two_rules("revoke-cache", Ok([5; 32]));
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let AdminReply::Prepared(_) = revoke(&rig, 4242, 0, digest) else {
+            panic!("prepared");
+        };
+        assert_eq!(
+            rig.decision.cache_stats().entries,
+            1,
+            "a prepare changes nothing"
+        );
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Done
+        );
+        assert_eq!(rig.decision.cache_stats().entries, 0, "the revoke");
+        // The answer after it is the new policy's, worked out afresh.
+        let misses = rig.decision.cache_stats().misses;
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(rig.decision.cache_stats().misses, misses + 1);
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let id = rig.ask_for(b"always.txt");
+        let (_, committed) = rig.answer(id, Answer::Always);
+        assert_eq!(committed, AdminReply::Done);
+        assert_eq!(rig.decision.cache_stats().entries, 0, "the always answer");
+    }
+
+    #[test]
     fn a_revoke_from_a_non_approver_for_a_missing_rule_or_before_a_policy_is_refused_and_changes_nothing()
      {
         let (rig, digest) = with_two_rules("revoke-refused", Ok([5; 32]));
