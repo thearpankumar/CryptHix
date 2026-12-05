@@ -74,6 +74,16 @@ pub enum Reason {
     EditorSecret,
     /// An interpreter is given a secret only in its project, from an interactive launch (M-25).
     InterpreterGrant,
+    /// The caller is in an agent's tree and the path is secret: no grant of its own applies
+    /// (M-4).
+    AgentSecret,
+    /// The caller is in an agent's tree and the write could put a steering file in place (M-6).
+    AgentSteering,
+    /// A rule or an agent profile names the path as closed to agent trees (`deny_under_agents`,
+    /// a profile's `deny`).
+    AgentDenied,
+    /// An agent profile gives its tree the path (code the agent works on).
+    AgentCode,
 }
 
 /// A decision: the verdict, the reason and the class of the path, which the filesystem needs to

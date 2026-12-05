@@ -8,6 +8,7 @@ use serde::de::{Deserializer, SeqAccess, Visitor};
 
 use crypthix_types::config::{ConfigErrorKind, parse_toml};
 
+use crate::agent::{AgentProfile, MAX_AGENT_PROFILES, RawAgent, builtin_profiles};
 use crate::rules::{
     NormalPath, PathClass, Pattern, PatternIndex, PolicyError, ProgramKind, ProgramRef,
 };
@@ -65,6 +66,13 @@ pub struct Policy {
     pub(super) steering_index: PatternIndex,
     /// Each exception with the number of the steering pattern it takes paths out of.
     pub(super) steering_exceptions: Vec<(usize, Pattern)>,
+    /// The user's agent profiles, then the built-in ones (U1).
+    pub(super) agents: Vec<AgentProfile>,
+    /// The profile of an agent tree that no profile names (a cgroup of the launcher, an
+    /// unreadable tree): it gives nothing and denies the secret class.
+    pub(super) generic_agent: AgentProfile,
+    /// The paths of rules with `deny_under_agents`: closed to every agent tree.
+    pub(super) agent_deny: Vec<Pattern>,
 }
 
 /// The `policy.toml` text before it is checked.
@@ -78,6 +86,8 @@ pub(super) struct RawPolicy {
     pub(super) rule: Vec<RawRule>,
     #[serde(default, deserialize_with = "mcp_profiles")]
     pub(super) mcp: Vec<RawMcp>,
+    #[serde(default, deserialize_with = "agent_profiles")]
+    pub(super) agent: Vec<RawAgent>,
 }
 
 /// An MCP server profile before it is checked (T-72).
@@ -122,6 +132,8 @@ pub(super) struct RawRule {
     pub(super) editor_secrets: bool,
     #[serde(default)]
     pub(super) read_only: bool,
+    #[serde(default)]
+    pub(super) deny_under_agents: bool,
 }
 
 /// Reads a sequence and stops, before it keeps more, at `max` items.
@@ -167,6 +179,10 @@ fn mcp_profiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RawMcp
     bounded(deserializer, MAX_MCP_PROFILES)
 }
 
+fn agent_profiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RawAgent>, D::Error> {
+    bounded(deserializer, MAX_AGENT_PROFILES)
+}
+
 fn lists<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     bounded(deserializer, MAX_PROGRAMS_PER_LIST)
 }
@@ -175,7 +191,7 @@ impl Default for Policy {
     /// The policy with no rules of its own: the built-in classes and steering files, secrets
     /// denied and every program asked about.
     fn default() -> Self {
-        Self::from_rules(Vec::new(), 0)
+        Self::from_rules(Vec::new(), 0, Vec::new(), Vec::new())
     }
 }
 
@@ -223,7 +239,13 @@ pub(super) fn parse_raw(text: &[u8]) -> Result<RawPolicy, PolicyError> {
 }
 
 impl Policy {
-    fn from_rules(rules: Vec<Rule>, user_rules: usize) -> Self {
+    fn from_rules(
+        rules: Vec<Rule>,
+        user_rules: usize,
+        mut agents: Vec<AgentProfile>,
+        agent_deny: Vec<Pattern>,
+    ) -> Self {
+        agents.extend(builtin_profiles());
         let rule_index = PatternIndex::new(rules.iter().map(|rule| &rule.pattern));
         let preset_rules = presets::rules();
         let preset_index = PatternIndex::new(preset_rules.iter().map(|rule| &rule.pattern));
@@ -256,6 +278,9 @@ impl Policy {
             steering,
             steering_index,
             steering_exceptions,
+            agents,
+            generic_agent: AgentProfile::empty("agent"),
+            agent_deny,
         }
     }
 
@@ -309,7 +334,27 @@ impl Policy {
         if rules.len() > MAX_RULES {
             return Err(PolicyError::TooMany);
         }
-        Ok(Self::from_rules(rules, user_rules))
+        let mut agents: Vec<AgentProfile> = Vec::new();
+        for (number, raw_agent) in raw.agent.iter().enumerate() {
+            let at = u32::try_from(number).unwrap_or(u32::MAX);
+            let profile =
+                AgentProfile::compile(raw_agent).map_err(|()| PolicyError::Agent { rule: at })?;
+            let taken = agents
+                .iter()
+                .chain(&builtin_profiles())
+                .any(|p| p.name() == profile.name());
+            if taken {
+                return Err(PolicyError::Agent { rule: at });
+            }
+            agents.push(profile);
+        }
+        let agent_deny = raw
+            .rule
+            .iter()
+            .filter(|rule| rule.deny_under_agents)
+            .filter_map(|rule| Pattern::parse(&rule.path).ok())
+            .collect();
+        Ok(Self::from_rules(rules, user_rules, agents, agent_deny))
     }
 
     fn compile_rule(
@@ -369,6 +414,12 @@ impl Policy {
             project,
             editor_secrets: raw.editor_secrets,
         })
+    }
+
+    /// The names of the agent profiles in force: the user's, then the built-in ones.
+    #[must_use]
+    pub fn agent_names(&self) -> Vec<&str> {
+        self.agents.iter().map(AgentProfile::name).collect()
     }
 
     /// How many `[[rule]]` entries the policy has (the grants of `[[mcp]]` profiles and the
@@ -433,13 +484,66 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_tables_of_the_sketch_are_not_part_of_this_policy() {
-        let text =
-            "version = 1\n[[agent]]\nname = \"claude-code\"\nmatch_ancestor = [\"claude\"]\n";
-        assert_eq!(error(text), PolicyError::Schema);
+    fn agent_tables_and_deny_under_agents_are_part_of_the_policy() {
+        let text = "version = 1\n[[agent]]\nname = \"mybot\"\nmatch_ancestor = [\"mybot\"]\nmatch_script = [\"@me/bot\"]\nmatch_env = [\"CLAUDECODE\"]\ndeny = [\"docs/**\"]\nallow = [\"src/**\"]\n[[rule]]\npath = \"private/**\"\ndeny_under_agents = true\n";
+        let policy = parse(text).expect("valid");
+        assert_eq!(policy.rule_count(), 1);
         assert_eq!(
-            error("version = 1\n[[rule]]\npath = \"a\"\ndeny_under_agents = true\n"),
+            policy.agent_names(),
+            vec!["mybot", "claude-code", "cursor", "codex"]
+        );
+    }
+
+    #[test]
+    fn bad_agent_profiles_are_refused_by_number() {
+        let agent = |body: &str| {
+            format!(
+                "version = 1\n[[agent]]\nname = \"ok\"\nmatch_ancestor = [\"ok\"]\n[[agent]]\n{body}\n"
+            )
+        };
+        let bad = PolicyError::Agent { rule: 1 };
+        for body in [
+            "name = \"claude-code\"\nmatch_ancestor = [\"x\"]",
+            "name = \"ok\"\nmatch_ancestor = [\"x\"]",
+            "name = \"Big\"\nmatch_ancestor = [\"x\"]",
+            "name = \"\"\nmatch_ancestor = [\"x\"]",
+            "name = \"nothing\"",
+            "name = \"b\"\nmatch_ancestor = [\"/abs/x\"]",
+            "name = \"b\"\nmatch_ancestor = [\"a/../b\"]",
+            "name = \"b\"\nmatch_ancestor = [\"hash:abcd\"]",
+            "name = \"b\"\nmatch_script = [\"\"]",
+            "name = \"b\"\nmatch_env = [\"HOME\"]",
+            "name = \"b\"\nmatch_ancestor = [\"x\"]\ndeny = [\"../x\"]",
+        ] {
+            assert_eq!(error(&agent(body)), bad, "{body}");
+        }
+        assert_eq!(
+            error("version = 1\n[[agent]]\nname = \"b\"\nmatch_ancestor = [\"x\"]\ntypo = 1\n"),
             PolicyError::Schema
+        );
+        let many = |count: usize| {
+            let mut text = String::from("version = 1\n");
+            for n in 0..count {
+                let _ = writeln!(
+                    text,
+                    "[[agent]]\nname = \"a{n}\"\nmatch_ancestor = [\"a{n}\"]"
+                );
+            }
+            text
+        };
+        assert!(parse(&many(MAX_AGENT_PROFILES)).is_ok());
+        assert_eq!(error(&many(MAX_AGENT_PROFILES + 1)), PolicyError::TooMany);
+        let list = |count: usize| {
+            let items: Vec<String> = (0..count).map(|n| format!("\"p{n}\"")).collect();
+            format!(
+                "version = 1\n[[agent]]\nname = \"b\"\nmatch_ancestor = [{}]\n",
+                items.join(",")
+            )
+        };
+        assert!(parse(&list(crate::agent::MAX_AGENT_MATCHES)).is_ok());
+        assert_eq!(
+            error(&list(crate::agent::MAX_AGENT_MATCHES + 1)),
+            PolicyError::Agent { rule: 0 }
         );
     }
 

@@ -1,11 +1,21 @@
 //! Deciding what a caller may do with a path (A2, M-3, M-6, M-23, M-25, M-26).
 
+use crate::agent::AgentHit;
 use crate::identity::{LaunchFlag, Placement, ProcessIdentity};
 use crate::rules::policy::{Grant, Rule};
 use crate::rules::{
     Decision, NormalPath, Operation, PathClass, Policy, ProgramKind, Reason, Verdict,
     launch_is_untrusted, launch_is_untrusted_for_secrets,
 };
+
+/// A decision with the agent match that shaped it.
+#[derive(Clone, Copy, Debug)]
+pub struct Evaluation<'a> {
+    /// What to do.
+    pub decision: Decision,
+    /// The agent tree the caller is in, if any.
+    pub agent: Option<AgentHit<'a>>,
+}
 
 impl Policy {
     /// The class of `path`: the greater of the built-in class and the class of the most
@@ -76,6 +86,67 @@ impl Policy {
     /// matches no allow or ask (a deny still names it).
     #[must_use]
     pub fn decide(
+        &self,
+        caller: &ProcessIdentity,
+        path: &NormalPath,
+        operation: Operation,
+    ) -> Decision {
+        self.evaluate(caller, path, operation).decision
+    }
+
+    /// As [`decide`](Self::decide), also naming the agent profile the caller's tree matched, if
+    /// it did (U1, M-4).
+    #[must_use]
+    pub fn evaluate<'a>(
+        &'a self,
+        caller: &ProcessIdentity,
+        path: &NormalPath,
+        operation: Operation,
+    ) -> Evaluation<'a> {
+        let Some(hit) = crate::agent::find(&self.agents, &self.generic_agent, caller) else {
+            return Evaluation {
+                decision: self.decide_plain(caller, path, operation),
+                agent: None,
+            };
+        };
+        // An agent's tree is judged as one: a program it starts (`cat`, `python`, `git`) is never
+        // judged by its own grant, which would hand the agent whatever that program may read
+        // (M-4). The checks run in the order of what they protect.
+        let class = self.class_of(path);
+        let closed = |verdict, reason| Decision {
+            verdict,
+            reason,
+            class,
+            operation,
+        };
+        let decision = if operation == Operation::Write && self.steers_on_write(path) {
+            closed(Verdict::Deny, Reason::AgentSteering)
+        } else if class == PathClass::Secret {
+            closed(Verdict::Deny, Reason::AgentSecret)
+        } else if self
+            .agent_deny
+            .iter()
+            .chain(&hit.profile.deny)
+            .any(|pattern| pattern.matches(path))
+        {
+            closed(Verdict::Deny, Reason::AgentDenied)
+        } else if hit
+            .profile
+            .allow
+            .iter()
+            .any(|pattern| pattern.matches(path))
+        {
+            closed(Verdict::Allow, Reason::AgentCode)
+        } else {
+            self.decide_plain(caller, path, operation)
+        };
+        Evaluation {
+            decision,
+            agent: Some(hit),
+        }
+    }
+
+    fn decide_plain(
         &self,
         caller: &ProcessIdentity,
         path: &NormalPath,
@@ -886,9 +957,16 @@ mod tests {
             let text = format!("version = 1\n[[rule]]\npath = \"**\"\nallow = [\"{program}\"]\n");
             let policy = policy(&text);
             let caller = identity(program, 1);
+            // Cursor's editor is also the host of its agent: the tree it starts is an agent
+            // tree (U1), which refuses the secret before the editor rule is asked.
+            let reason = if program.ends_with("cursor") {
+                Reason::AgentSecret
+            } else {
+                Reason::EditorSecret
+            };
             assert_eq!(
                 read(&policy, &caller, ".env"),
-                (Verdict::Deny, Reason::EditorSecret),
+                (Verdict::Deny, reason),
                 "{program}"
             );
             assert_eq!(
@@ -899,11 +977,12 @@ mod tests {
             let opt_in = self::policy(&format!(
                 "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"{program}\"]\neditor_secrets = true\n"
             ));
-            assert_eq!(
-                read(&opt_in, &caller, ".env").0,
-                Verdict::Allow,
-                "{program}"
-            );
+            let wanted = if program.ends_with("cursor") {
+                Verdict::Deny
+            } else {
+                Verdict::Allow
+            };
+            assert_eq!(read(&opt_in, &caller, ".env").0, wanted, "{program}");
         }
         // A kind declared for a program that does not look like an editor.
         let declared = policy(
@@ -1306,5 +1385,189 @@ allow = [\"/usr/bin/tool{}\"]",
             "p999 is tool4"
         );
         assert_eq!(read(&policy, &tool, "projects/p997/a").0, Verdict::Allow);
+    }
+
+    // ---- agent trees (U1, M-4, M-6) ----
+
+    fn under(agent: &str, mut caller: ProcessIdentity) -> ProcessIdentity {
+        let parent = identity(agent, 99);
+        caller.ancestors = vec![crate::identity::Ancestor {
+            pid: 99,
+            start_ticks: 1,
+            program: parent.program,
+            exe_path: parent.exe_path,
+            launch: LaunchFlags::none(),
+            placement: Placement::Host,
+            evidence: crate::identity::AgentEvidence::default(),
+        }];
+        caller
+    }
+
+    const CLAUDE: &str = "/home/u/.local/share/claude/versions/2.1.0";
+
+    #[test]
+    fn a_program_the_agent_starts_never_reads_a_secret_by_its_own_grant() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \".env*\"\nallow = [\"/usr/bin/cat\", \"/usr/bin/python3\"]\n",
+        );
+        let cat = identity("/usr/bin/cat", 1);
+        // Outside an agent's tree the grant works.
+        assert_eq!(
+            read(&policy, &cat, ".env"),
+            (Verdict::Allow, Reason::RuleAllow)
+        );
+        let agent_cat = under(CLAUDE, cat);
+        assert_eq!(
+            read(&policy, &agent_cat, ".env"),
+            (Verdict::Deny, Reason::AgentSecret)
+        );
+        let agent_ssh = under(CLAUDE, identity("/usr/bin/ssh", 2));
+        assert_eq!(
+            read(&policy, &agent_ssh, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::AgentSecret)
+        );
+        for op in [
+            Operation::Lookup,
+            Operation::ListDir,
+            Operation::GetAttr,
+            Operation::GetXattr,
+            Operation::Write,
+        ] {
+            let d = policy.decide(&agent_cat, &path(".env"), op);
+            assert_eq!(
+                (d.verdict, d.reason),
+                (Verdict::Deny, Reason::AgentSecret),
+                "{op:?}"
+            );
+        }
+        assert!(
+            policy
+                .decide(&agent_cat, &path(".env"), Operation::Lookup)
+                .hides_existence()
+        );
+    }
+
+    #[test]
+    fn the_agent_keeps_working_on_code() {
+        let policy = Policy::default();
+        let cat = under(CLAUDE, identity("/usr/bin/cat", 1));
+        assert_eq!(
+            read(&policy, &cat, "src/main.rs"),
+            (Verdict::Allow, Reason::AgentCode)
+        );
+        assert_eq!(
+            decide(&policy, &cat, "src/main.rs", Operation::Write),
+            (Verdict::Allow, Reason::AgentCode)
+        );
+        // The same program outside the tree is still asked about.
+        assert_eq!(
+            read(&policy, &identity("/usr/bin/cat", 1), "src/main.rs"),
+            (Verdict::Ask, Reason::UnknownProgram)
+        );
+    }
+
+    #[test]
+    fn an_agent_tree_never_writes_a_steering_file_whatever_a_rule_says() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nsteering_write = [\"/usr/bin/cat\"]\nallow = [\"/usr/bin/cat\"]\n",
+        );
+        let plain = identity("/usr/bin/cat", 1);
+        assert_eq!(
+            decide(&policy, &plain, "p/CLAUDE.md", Operation::Write).0,
+            Verdict::Allow,
+            "an approved program writes it"
+        );
+        let agent = under(CLAUDE, plain);
+        for steering in [
+            "p/CLAUDE.md",
+            "p/AGENTS.md",
+            "p/.claude/settings.json",
+            "p/.claude/commands/x.md",
+            "p/.cursor/rules/a.mdc",
+            "p/.codex/config.toml",
+            "p/.mcp.json",
+            "p/.vscode/settings.json",
+            "p/.git/hooks/pre-commit",
+            "p/.git/config",
+            "p/package.json",
+            "p/.cursorrules",
+            "p/.envrc",
+            "p/.devcontainer/devcontainer.json",
+        ] {
+            assert_eq!(
+                decide(&policy, &agent, steering, Operation::Write),
+                (Verdict::Deny, Reason::AgentSteering),
+                "{steering}"
+            );
+        }
+        // Reading them is fine.
+        assert_eq!(read(&policy, &agent, "p/CLAUDE.md").0, Verdict::Allow);
+    }
+
+    #[test]
+    fn deny_under_agents_and_profile_lists_close_ordinary_paths() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"private/**\"\ndeny_under_agents = true\nallow = [\"/usr/bin/cat\"]\n[[agent]]\nname = \"mybot\"\nmatch_ancestor = [\"mybot\"]\ndeny = [\"docs/**\"]\nallow = [\"src/**\"]\n",
+        );
+        let plain = identity("/usr/bin/cat", 1);
+        assert_eq!(read(&policy, &plain, "private/a").0, Verdict::Allow);
+        let claude = under(CLAUDE, plain.clone());
+        assert_eq!(
+            read(&policy, &claude, "private/a"),
+            (Verdict::Deny, Reason::AgentDenied)
+        );
+        let bot = under("/home/u/bin/mybot", plain);
+        assert_eq!(
+            read(&policy, &bot, "private/a"),
+            (Verdict::Deny, Reason::AgentDenied)
+        );
+        assert_eq!(
+            read(&policy, &bot, "docs/a"),
+            (Verdict::Deny, Reason::AgentDenied)
+        );
+        assert_eq!(
+            read(&policy, &bot, "src/a"),
+            (Verdict::Allow, Reason::AgentCode)
+        );
+        // The profile gives nothing outside its lists: the plain rules decide.
+        assert_eq!(
+            read(&policy, &bot, "other/a"),
+            (Verdict::Ask, Reason::UnknownProgram)
+        );
+        // Another agent does not get this profile's docs rule.
+        assert_eq!(
+            read(&policy, &claude, "docs/a"),
+            (Verdict::Allow, Reason::AgentCode)
+        );
+    }
+
+    #[test]
+    fn the_evaluation_names_the_profile() {
+        let policy = Policy::default();
+        let cat = under(CLAUDE, identity("/usr/bin/cat", 1));
+        let evaluation = policy.evaluate(&cat, &path("src/a"), Operation::Read);
+        let hit = evaluation.agent.expect("an agent tree");
+        assert_eq!((hit.profile.name(), hit.depth), ("claude-code", 1));
+        assert!(
+            policy
+                .evaluate(&identity("/usr/bin/cat", 1), &path("a"), Operation::Read)
+                .agent
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_grant_for_an_mcp_or_a_preset_does_not_reach_an_agent_tree() {
+        let text = format!(
+            "version = 1\n[[program]]\nref = \"hash:{h}\"\nkind = \"tool\"\n[[mcp]]\nname = \"gh\"\nprogram = \"hash:{h}\"\nsecrets = [\"tokens/gh.txt\"]\n",
+            h = "07".repeat(32)
+        );
+        let policy = policy(&text);
+        let server = identity("/home/u/bin/mcp-gh", 7);
+        assert_eq!(read(&policy, &server, "tokens/gh.txt").0, Verdict::Allow);
+        assert_eq!(
+            read(&policy, &under(CLAUDE, server), "tokens/gh.txt"),
+            (Verdict::Deny, Reason::AgentSecret)
+        );
     }
 }

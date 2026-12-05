@@ -685,6 +685,7 @@ impl Resolver {
                 pid: ppid,
                 start_ticks: link.held.stat.start_ticks,
                 program: link.program,
+                exe_path: link.exe_path,
                 launch: link.launch,
                 placement: link.placement,
                 evidence: link.evidence,

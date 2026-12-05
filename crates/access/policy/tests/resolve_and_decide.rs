@@ -6,7 +6,7 @@
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
-use crypthix_policy::identity::{LaunchFlag, Resolver};
+use crypthix_policy::identity::{AgentEvidence, LaunchFlag, ProcessIdentity, Resolver};
 use crypthix_policy::rules::{NormalPath, Operation, Policy, Reason, Verdict};
 
 struct Reaped(Child);
@@ -43,6 +43,15 @@ fn sleeper(configure: impl FnOnce(&mut Command)) -> Reaped {
     Reaped(child)
 }
 
+/// Takes the agent evidence out of a resolved identity: these tests are about the program and
+/// the launch, and may themselves run inside an agent's tree (Claude Code exports `CLAUDECODE`
+/// to everything it starts), which the agent rules would rightly decide differently (an ancestor can be the agent itself).
+fn not_an_agent(mut identity: ProcessIdentity) -> ProcessIdentity {
+    identity.evidence = AgentEvidence::default();
+    identity.ancestors.clear();
+    identity
+}
+
 fn path(text: &str) -> NormalPath {
     NormalPath::parse(text.as_bytes()).expect("valid path")
 }
@@ -52,7 +61,7 @@ fn path(text: &str) -> NormalPath {
 fn a_resolved_caller_is_decided_by_its_program_and_its_launch() {
     let mut resolver = Resolver::new().expect("resolver");
     let honest = sleeper(|_| {});
-    let identity = resolver.resolve(honest.0.id()).expect("resolves");
+    let identity = not_an_agent(resolver.resolve(honest.0.id()).expect("resolves"));
     let exe = String::from_utf8(identity.exe_path.clone()).expect("utf-8 path");
     let policy_for = |program: &str| {
         Policy::parse(
@@ -88,7 +97,7 @@ fn a_resolved_caller_is_decided_by_its_program_and_its_launch() {
     let liar = sleeper(|command| {
         command.arg0("sshd");
     });
-    let forged = resolver.resolve(liar.0.id()).expect("resolves");
+    let forged = not_an_agent(resolver.resolve(liar.0.id()).expect("resolves"));
     assert_eq!(forged.program, identity.program);
     assert_eq!(read(&forged, ".env").0, Verdict::Allow);
 
@@ -96,7 +105,7 @@ fn a_resolved_caller_is_decided_by_its_program_and_its_launch() {
     let preloaded = sleeper(|command| {
         command.env("LD_PRELOAD", "/nonexistent.so");
     });
-    let tainted = resolver.resolve(preloaded.0.id()).expect("resolves");
+    let tainted = not_an_agent(resolver.resolve(preloaded.0.id()).expect("resolves"));
     assert!(tainted.launch.contains(LaunchFlag::LoaderEnvironment));
     assert_eq!(
         read(&tainted, ".env"),

@@ -16,11 +16,12 @@ mod policy_error;
 #[cfg(target_os = "linux")]
 mod policy_file;
 mod presets;
-mod program_ref;
+pub(crate) mod program_ref;
 
 pub use always_rule::{AlwaysError, add_always_rule};
 pub use change::{ChangeKind, classify_change};
 pub use class::PathClass;
+pub use decide::Evaluation;
 pub use decision::{Decision, Operation, Reason, Verdict};
 pub use normal_path::{MAX_SEGMENTS, NormalPath};
 pub use path_error::PathError;

@@ -75,7 +75,7 @@ pub(super) const MIXED_TRUST_PATTERNS: [&str; 24] = [
 /// executable on the user's `PATH`. A git folder is steering as a whole (config, hooks, refs,
 /// `modules`, `worktrees`, `objects/info`) but for its object files, which
 /// [`STEERING_EXCEPTIONS`] takes out.
-pub(super) const STEERING_PATTERNS: [&str; 64] = [
+pub(super) const STEERING_PATTERNS: [&str; 74] = [
     "**/.git/**",
     "**/.gitmodules",
     "**/.ssh/config",
@@ -140,6 +140,16 @@ pub(super) const STEERING_PATTERNS: [&str; 64] = [
     "**/justfile",
     "**/setup.py",
     "**/pyproject.toml",
+    "**/.claude/**",
+    "**/.cursor/**",
+    "**/.codex/**",
+    "**/.gemini/**",
+    "**/.windsurf/**",
+    "**/.continue/**",
+    "**/.roo/**",
+    "**/gemini.md",
+    "**/.clinerules",
+    "**/.aider.conf.yml",
 ];
 
 /// Paths that one steering pattern, the first of each pair, does not cover: git's loose and

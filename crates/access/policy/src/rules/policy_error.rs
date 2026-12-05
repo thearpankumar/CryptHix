@@ -51,6 +51,12 @@ pub enum PolicyError {
         /// The profile.
         rule: u32,
     },
+    /// An `[[agent]]` profile has no usable name, matches nothing, takes a built-in name or has
+    /// an entry that is not valid (U1).
+    Agent {
+        /// The profile.
+        rule: u32,
+    },
     /// The file is not owned by the daemon, is writable by others, is a link, or is in a
     /// directory others can write (M-7).
     Untrusted,
@@ -77,6 +83,7 @@ impl fmt::Display for PolicyError {
             PolicyError::McpGlob { rule } => {
                 write!(f, "wildcard in a secret of MCP profile {rule}")
             }
+            PolicyError::Agent { rule } => write!(f, "invalid agent profile {rule}"),
             PolicyError::Untrusted => f.write_str("policy file is not owned by the daemon"),
             PolicyError::Unreadable => f.write_str("policy file cannot be read"),
             PolicyError::NotApproved => f.write_str(

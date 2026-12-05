@@ -29,6 +29,9 @@ pub struct Ancestor {
     pub start_ticks: u64,
     /// Its program.
     pub program: ProgramId,
+    /// Its executable's path as the kernel gives it (agent matching reads it, M-4; never an
+    /// identity alone).
+    pub exe_path: Vec<u8>,
     /// Its launch-environment check (M-17).
     pub launch: LaunchFlags,
     /// Whether it lives in the daemon's namespaces.

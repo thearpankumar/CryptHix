@@ -5,6 +5,7 @@
 //! and the withdrawal of secret grants under lifecycle scripts and an unsafe `PATH` belong to
 //! [`rules`] (U2, M-65 to M-67).
 
+pub mod agent;
 pub mod denylog;
 pub mod identity;
 pub mod prompts;

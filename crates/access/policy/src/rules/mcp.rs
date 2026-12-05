@@ -388,8 +388,14 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_tables_stay_refused() {
+    fn an_agent_table_is_accepted_only_with_something_to_match() {
+        // U1 added the table; a profile that matches nothing is refused by number.
         let text = "version = 1\n[[agent]]\nname = \"a\"\nmatch_ancestor = [\"claude\"]\n";
-        assert_eq!(parse(text).expect_err("refused"), PolicyError::Schema);
+        assert!(parse(text).is_ok());
+        let empty = "version = 1\n[[agent]]\nname = \"a\"\n";
+        assert_eq!(
+            parse(empty).expect_err("refused"),
+            PolicyError::Agent { rule: 0 }
+        );
     }
 }
