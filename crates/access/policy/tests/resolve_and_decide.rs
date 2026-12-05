@@ -24,7 +24,7 @@ fn sleeper(configure: impl FnOnce(&mut Command)) -> Reaped {
         .arg("30")
         // A known environment, so the runner's own variables do not flag the launch.
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", "/usr/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

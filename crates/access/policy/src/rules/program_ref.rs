@@ -259,14 +259,35 @@ fn parents_protected(path: &[u8]) -> bool {
     false
 }
 
-/// The launch flags that do not make a caller untrusted by themselves: a lifecycle script and a
-/// variable of no family known to steer a program only withdraw a secret grant, a secret ask
+/// Whether `dir`, a folder of a search path, can hold only what root put there: every folder
+/// above it is a root-owned folder, not a link, that only root can write, and the folder it
+/// names (through a link that lies in such a folder, as `/bin` does) is root-owned and closed to
+/// group and others too (F-112, the same rule as for an executable).
+pub(crate) fn search_dir_is_protected(dir: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let named = std::ffi::OsStr::from_bytes(dir);
+    if !parents_protected(dir) {
+        return false;
+    }
+    let Ok(real) = std::fs::canonicalize(named) else {
+        return false;
+    };
+    let real_bytes = real.as_os_str().as_bytes();
+    std::fs::metadata(&real)
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0)
+        && parents_protected(real_bytes)
+}
+
+/// The launch flags that do not make a caller untrusted by themselves: a lifecycle script, a
+/// search path folder anyone can write and a variable of no family known to steer a program only withdraw a secret grant, a secret ask
 /// and a steering write (M-25, M-17, M-6; see `launch_is_untrusted_for_secrets`),
 /// and the operands of a program the check has no parser for refuse a hash match and an
 /// interpreter grant only.
-const HARMLESS_FLAGS: [LaunchFlag; 3] = [
+const HARMLESS_FLAGS: [LaunchFlag; 4] = [
     LaunchFlag::LifecycleScript,
     LaunchFlag::UnlistedVariable,
+    LaunchFlag::UnsafeSearchPath,
     LaunchFlag::UnparsedArguments,
 ];
 

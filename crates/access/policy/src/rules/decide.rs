@@ -244,7 +244,10 @@ impl Policy {
         }
         // A variable the check does not know steers nothing it knows of, which is enough for an
         // ordinary grant and not for a secret (M-17).
-        if launch.contains(LaunchFlag::UnlistedVariable) {
+        // The same goes for a search path folder anyone can write (F-112).
+        if launch.contains(LaunchFlag::UnlistedVariable)
+            || launch.contains(LaunchFlag::UnsafeSearchPath)
+        {
             return Err(Reason::UntrustedLaunch);
         }
         let hooked = launch.contains(LaunchFlag::InterpreterHook)
@@ -472,6 +475,21 @@ mod tests {
         // Operands the check cannot read refuse only a hash match and an interpreter grant.
         let operands = flagged(identity("/usr/bin/ssh", 1), LaunchFlag::UnparsedArguments);
         assert_eq!(read(&policy, &operands, ".ssh/id_rsa").0, Verdict::Allow);
+    }
+
+    // F-112, R-34 (9): a search path folder anyone can write is like a variable of no known
+    // family: harmless for an ordinary grant, fatal for a secret.
+    #[test]
+    fn an_unsafe_search_path_withdraws_a_secret_grant_but_not_an_ordinary_one() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\"]\n",
+        );
+        let caller = flagged(identity("/usr/bin/ssh", 1), LaunchFlag::UnsafeSearchPath);
+        assert_eq!(
+            read(&policy, &caller, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UntrustedLaunch)
+        );
+        assert_eq!(read(&policy, &caller, "src/a.rs").0, Verdict::Allow);
     }
 
     #[test]

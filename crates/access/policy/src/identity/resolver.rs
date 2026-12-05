@@ -57,6 +57,7 @@ pub struct ResolverStats {
 pub struct Resolver {
     cache: HashCache,
     homes: HomeCache,
+    search: SearchCache,
     stats: ResolverStats,
     own: NamespaceIds,
     /// What one resolution may hash, and what is left of it in the one that runs.
@@ -96,6 +97,36 @@ impl HomeCache {
             .entry(uid)
             .or_insert_with(|| crate::identity::passwd_home(uid))
             .clone()
+    }
+}
+
+/// What was found about the folders of search paths, kept for two seconds: the folders that
+/// matter are root's, which only root changes, and a user-writable folder stays one until root
+/// acts, so a stale answer can only be too strict for a moment (F-112). One resolution would
+/// otherwise cost a dozen `stat` calls for each folder and its parents.
+#[derive(Debug, Default)]
+struct SearchCache {
+    seen: std::collections::HashMap<Vec<u8>, (std::time::Instant, bool)>,
+}
+
+impl SearchCache {
+    /// The most folders kept before the cache starts again.
+    const MAX_DIRS: usize = 256;
+    const LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn protected(&mut self, dir: &[u8]) -> bool {
+        let now = std::time::Instant::now();
+        if let Some((at, answer)) = self.seen.get(dir)
+            && now.duration_since(*at) < Self::LIFETIME
+        {
+            return *answer;
+        }
+        if self.seen.len() >= Self::MAX_DIRS {
+            self.seen.clear();
+        }
+        let answer = crate::rules::search_dir_is_protected(dir);
+        self.seen.insert(dir.to_vec(), (now, answer));
+        answer
     }
 }
 
@@ -407,6 +438,7 @@ impl Resolver {
         Ok(Self {
             cache: HashCache::new(),
             homes: HomeCache::default(),
+            search: SearchCache::default(),
             stats: ResolverStats::default(),
             own,
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
@@ -540,7 +572,10 @@ impl Resolver {
         let uid = status.uids[0];
         let environ = target.read("environ", MAX_ENVIRON_LEN).ok();
         match &environ {
-            Some(environ) => launch.add_environ(environ, uid, || self.homes.home(uid)),
+            Some(environ) => {
+                launch.add_environ(environ, uid, || self.homes.home(uid));
+                launch.add_search_path(environ, |dir| self.search.protected(dir));
+            }
             None => launch.insert(LaunchFlag::EnvironmentUnreadable),
         }
         let cmdline = target.read("cmdline", MAX_CMDLINE_LEN).ok();
@@ -688,7 +723,7 @@ mod tests {
         // A known environment, so the runner's own variables do not flag the launch.
         command
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", "/usr/bin")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -933,6 +968,31 @@ mod tests {
         super::hook::clear();
         drop(pipe);
         assert_eq!(result, Err(IdentityError::Changed));
+    }
+
+    // F-112: the resolver asks the file system about every folder of the child's `PATH`.
+    #[test]
+    fn a_search_path_folder_that_users_can_write_is_flagged() {
+        for (path, unsafe_path) in [
+            ("/usr/bin", false),
+            ("/usr/bin:/bin", false),
+            // `/tmp` is a folder everyone may write in, on every system.
+            ("/usr/bin:/tmp", true),
+            ("/tmp:/usr/bin", true),
+            ("/usr/bin:", true),
+            ("/usr/bin:relative", true),
+            // A folder that is not there can be made by whoever may write above it.
+            ("/usr/bin:/nonexistent-crypthix-folder", true),
+        ] {
+            let child = start(command("sleep").arg("30").env("PATH", path));
+            let mut resolver = Resolver::new().expect("resolver");
+            let identity = resolver.resolve(child.0.id()).expect("resolves");
+            assert_eq!(
+                identity.launch.contains(LaunchFlag::UnsafeSearchPath),
+                unsafe_path,
+                "{path}"
+            );
+        }
     }
 
     #[test]

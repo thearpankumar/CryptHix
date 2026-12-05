@@ -83,11 +83,16 @@ pub enum LaunchFlag {
     /// `DBUS_SESSION_BUS_ADDRESS`) is not the user's own, so a program reads its configuration
     /// or reaches its bus elsewhere.
     ForeignLocation,
+    /// A folder of the search path (`PATH`) is not a plain, absolute folder that only root can
+    /// write, so another program can sit behind the plain name a trusted program starts (F-112,
+    /// R-34 (9)). Harmless for an ordinary grant: it withdraws a secret grant, a secret ask and a
+    /// steering write.
+    UnsafeSearchPath,
 }
 
 /// The set of [`LaunchFlag`]s of one launch.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub struct LaunchFlags(u16);
+pub struct LaunchFlags(u32);
 
 impl LaunchFlags {
     /// The empty set.
@@ -98,13 +103,13 @@ impl LaunchFlags {
 
     /// Adds a flag.
     pub fn insert(&mut self, flag: LaunchFlag) {
-        self.0 |= 1 << (flag as u16);
+        self.0 |= 1 << (flag as u32);
     }
 
     /// Whether the flag is set.
     #[must_use]
     pub const fn contains(self, flag: LaunchFlag) -> bool {
-        self.0 & (1 << (flag as u16)) != 0
+        self.0 & (1 << (flag as u32)) != 0
     }
 
     /// Whether any flag is set.
@@ -118,7 +123,7 @@ impl LaunchFlags {
     pub fn any_except(self, harmless: &[LaunchFlag]) -> bool {
         let mask = harmless
             .iter()
-            .fold(0u16, |mask, flag| mask | 1 << (*flag as u16));
+            .fold(0u32, |mask, flag| mask | 1 << (*flag as u32));
         self.0 & !mask != 0
     }
 
@@ -171,9 +176,10 @@ impl LaunchFlags {
             // Whether the variable is harmless, and the flag it sets if not when that is not
             // the one its name gives.
             let (harmless, flag) = match name {
-                b"npm_lifecycle_event"
-                | b"PIP_BUILD_TRACKER"
-                | b"UV_INTERNAL__PARENT_INTERPRETER" => {
+                name if LIFECYCLE_VARIABLES.contains(&name)
+                    || name.starts_with(b"CARGO_CFG_")
+                    || name.starts_with(b"CARGO_FEATURE_") =>
+                {
                     self.insert(LaunchFlag::LifecycleScript);
                     (true, None)
                 }
@@ -247,6 +253,34 @@ impl LaunchFlags {
                 self.insert(LaunchFlag::UnparsedArguments);
             }
             Judged::Stdin => self.insert(LaunchFlag::InlineCode),
+        }
+    }
+
+    /// Adds [`LaunchFlag::UnsafeSearchPath`] when the `PATH` of `environ` is not safe.
+    ///
+    /// `protected` says whether an absolute folder is a plain folder that only root can write,
+    /// with every folder above it too. A search path that is empty (the working directory), has
+    /// an empty or relative element or a `.` or `..` component, or has more than
+    /// `MAX_SEARCH_DIRS` folders is unsafe without being asked about.
+    pub fn add_search_path(&mut self, environ: &[u8], mut protected: impl FnMut(&[u8]) -> bool) {
+        let Some(value) = environ
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(b"PATH="))
+        else {
+            return;
+        };
+        let mut count = 0_usize;
+        let safe = value.split(|byte| *byte == b':').all(|dir| {
+            count += 1;
+            count <= MAX_SEARCH_DIRS
+                && dir.first() == Some(&b'/')
+                && dir[1..]
+                    .split(|byte| *byte == b'/')
+                    .all(|part| part != b".." && part != b".")
+                && protected(dir)
+        });
+        if !safe {
+            self.insert(LaunchFlag::UnsafeSearchPath);
         }
     }
 
@@ -846,6 +880,30 @@ fn steering(name: &[u8]) -> LaunchFlag {
         .unwrap_or(LaunchFlag::UnlistedVariable)
 }
 
+/// The variables a package manager, a build backend or a build script sets for what it runs
+/// (M-25, T-68): npm, pnpm and yarn (`npm_lifecycle_event`, `npm_package_json` and the like),
+/// pip and every tool built on `pyproject-hooks` (its names are those of its source), uv, and
+/// cargo's build-script inputs. A launch with one of them withdraws secret grants.
+const LIFECYCLE_VARIABLES: [&[u8]; 15] = [
+    b"npm_lifecycle_event",
+    b"npm_lifecycle_script",
+    b"npm_package_json",
+    b"npm_command",
+    b"INIT_CWD",
+    b"PNPM_SCRIPT_SRC_DIR",
+    b"PIP_BUILD_TRACKER",
+    b"_PYPROJECT_HOOKS_BUILD_BACKEND",
+    b"_PYPROJECT_HOOKS_BACKEND_PATH_JSON",
+    b"PEP517_BUILD_BACKEND",
+    b"PEP517_BACKEND_PATH",
+    b"UV_INTERNAL__PARENT_INTERPRETER",
+    b"CARGO_MAKEFLAGS",
+    b"CARGO_MANIFEST_LINKS",
+    b"CARGO_ENCODED_RUSTFLAGS",
+];
+
+/// The most folders of a search path the check asks about; a longer one is unsafe.
+pub(super) const MAX_SEARCH_DIRS: usize = 64;
 /// The longest `environ` read, in bytes.
 pub const MAX_ENVIRON_LEN: usize = 256 * 1024;
 /// The longest `cmdline` read, in bytes.
@@ -1580,5 +1638,126 @@ mod tests {
         assert!(!flags.any());
         flags.add_tracer(5);
         assert!(flags.contains(LaunchFlag::Traced));
+    }
+
+    // M-25, T-68: the package managers, build backends and build scripts mark the processes they
+    // start. Each set below is what the tool really exports (npm and cargo from their manuals,
+    // pip's from its own source), and each must set the lifecycle flag.
+    #[test]
+    fn every_package_manager_and_build_backend_marks_its_children() {
+        let cases: [(&str, &[&str]); 12] = [
+            ("npm", &["npm_lifecycle_event=postinstall"]),
+            ("npm run", &["npm_package_json=/p/package.json"]),
+            ("npm script", &["npm_lifecycle_script=node x.js"]),
+            ("npm exec", &["npm_command=exec"]),
+            ("pnpm", &["PNPM_SCRIPT_SRC_DIR=/p"]),
+            ("yarn", &["INIT_CWD=/p"]),
+            ("pip", &["PIP_BUILD_TRACKER=/tmp/t"]),
+            (
+                "pip backend",
+                &["_PYPROJECT_HOOKS_BUILD_BACKEND=setuptools.build_meta"],
+            ),
+            ("poetry backend", &["_PYPROJECT_HOOKS_BACKEND_PATH_JSON=[]"]),
+            (
+                "older backend runner",
+                &["PEP517_BUILD_BACKEND=flit_core.buildapi"],
+            ),
+            ("uv", &["UV_INTERNAL__PARENT_INTERPRETER=/usr/bin/python3"]),
+            ("cargo build script", &["CARGO_CFG_TARGET_OS=linux"]),
+        ];
+        for (tool, entries) in cases {
+            for other in ["", "PATH=/usr/bin", "LANG=C"] {
+                let mut all = entries.to_vec();
+                all.push(other);
+                assert!(
+                    environ(&all).contains(LaunchFlag::LifecycleScript),
+                    "{tool}: {entries:?}"
+                );
+            }
+        }
+        // A make recipe run by one of them inherits its variables, so it is marked too; a
+        // make of the user's own has no marker, and its own variables are not on the harmless
+        // list, so a secret is still withheld from it.
+        assert!(
+            environ(&["MAKELEVEL=1", "npm_lifecycle_event=install"])
+                .contains(LaunchFlag::LifecycleScript)
+        );
+        assert!(!environ(&["MAKELEVEL=1"]).contains(LaunchFlag::LifecycleScript));
+        assert!(environ(&["MAKELEVEL=1"]).any());
+        assert!(environ(&["CARGO_MAKEFLAGS=--jobserver"]).contains(LaunchFlag::LifecycleScript));
+        // `cargo run` and `cargo test` set these two and `CARGO_PKG_*`, no marker alone.
+        assert!(
+            !environ(&["CARGO_MANIFEST_DIR=/p", "CARGO_PKG_NAME=a"])
+                .contains(LaunchFlag::LifecycleScript)
+        );
+    }
+
+    /// The `PATH` directories of a test, protected when their name says so.
+    fn searched(path: &str) -> LaunchFlags {
+        let text = format!("LANG=C\0PATH={path}\0");
+        let mut flags = LaunchFlags::none();
+        flags.add_search_path(text.as_bytes(), |dir| dir.starts_with(b"/usr/"));
+        flags
+    }
+
+    // F-112, CWE-427: a search path folder anyone but root can write puts another program
+    // behind a plain name a trusted program starts.
+    #[test]
+    fn a_search_path_folder_that_is_not_root_s_withdraws_secret_grants() {
+        assert!(!searched("/usr/bin:/usr/local/bin").any());
+        for path in [
+            "/usr/bin:/home/a/.local/bin",
+            "/tmp/x:/usr/bin",
+            // An empty element is the working directory, a relative one is below it.
+            "/usr/bin:",
+            ":/usr/bin",
+            "/usr/bin::/usr/sbin",
+            "/usr/bin:bin",
+            "/usr/bin:./bin",
+            "/usr/bin:../x",
+            "/usr/../home/a",
+        ] {
+            assert!(
+                searched(path).contains(LaunchFlag::UnsafeSearchPath),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_path_check_reads_the_first_variable_only_when_there_is_one() {
+        let mut flags = LaunchFlags::none();
+        flags.add_search_path(b"LANG=C\0", |_| false);
+        assert!(!flags.any(), "no PATH, nothing searched");
+        // A name that only ends in PATH is another variable.
+        let mut flags = LaunchFlags::none();
+        flags.add_search_path(b"MYPATH=/tmp\0XPATH=/tmp\0", |_| false);
+        assert!(!flags.any());
+        // A PATH set to nothing is an empty search path: the working directory.
+        let mut flags = LaunchFlags::none();
+        flags.add_search_path(b"PATH=\0", |_| true);
+        assert!(flags.contains(LaunchFlag::UnsafeSearchPath));
+        // The check asks about every folder, so one that is protected cannot vouch for another.
+        let mut asked = Vec::new();
+        let mut flags = LaunchFlags::none();
+        flags.add_search_path(b"PATH=/a:/b:/c\0", |dir| {
+            asked.push(dir.to_vec());
+            true
+        });
+        assert!(!flags.any());
+        assert_eq!(asked, [b"/a".to_vec(), b"/b".to_vec(), b"/c".to_vec()]);
+    }
+
+    #[test]
+    fn a_very_long_search_path_is_refused_without_asking_about_each_folder() {
+        let long = "/usr/bin:".repeat(MAX_SEARCH_DIRS + 1);
+        let mut asked = 0_usize;
+        let mut flags = LaunchFlags::none();
+        flags.add_search_path(format!("PATH={long}\0").as_bytes(), |_| {
+            asked += 1;
+            true
+        });
+        assert!(flags.contains(LaunchFlag::UnsafeSearchPath));
+        assert!(asked <= MAX_SEARCH_DIRS, "asked {asked}");
     }
 }
