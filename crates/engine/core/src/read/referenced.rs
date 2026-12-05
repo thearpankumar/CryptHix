@@ -312,11 +312,12 @@ mod tests {
     }
 
     #[test]
-    fn the_walk_refuses_a_root_with_the_snapshot_bit_or_an_unknown_incompatible_bit() {
-        // The walk does not yet keep the packs a snapshot needs: refusing is the only safe
-        // answer, since the sweep would otherwise delete what a snapshot needs.
+    fn the_walk_accepts_the_snapshot_bit_and_refuses_the_erasure_bit_and_an_unknown_incompatible_bit()
+     {
+        // The walk reaches the snapshot tree, and the sweep keeps the roots the snapshots name
+        // (`RootSource::pinned`), so the bit no longer makes it refuse.
         let snapshots = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
-        assert_eq!(check_features(snapshots), Err(FormatError::Feature));
+        assert_eq!(check_features(snapshots), Ok(()));
         let erasure = Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0);
         assert_eq!(check_features(erasure), Err(FormatError::Feature));
         let multi = Features::new(0, 0, 1 << Features::INCOMPAT_MULTI_WRITER);
