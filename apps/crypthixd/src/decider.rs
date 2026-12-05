@@ -292,7 +292,13 @@ pub struct AskedDecision {
     channel: Mutex<Option<UnixStream>>,
     wait: Duration,
     poll: Duration,
+    // Opens that wait now; see `MAX_WAITING`.
+    waiting: AtomicUsize,
 }
+
+/// The opens one mount lets wait for an answer at once: one fewer than the threads that read
+/// its requests, so a thread is always free for the others (A3).
+pub const MAX_WAITING: usize = crypthix_fs::fuse::SESSION_THREADS - 1;
 
 /// How often a held-open request asks again while its prompt is open.
 const POLL: Duration = Duration::from_millis(250);
@@ -331,6 +337,7 @@ impl AskedDecision {
             channel: Mutex::new(Some(channel)),
             wait: PROMPT_WAIT,
             poll: POLL,
+            waiting: AtomicUsize::new(0),
         }
     }
 
@@ -367,6 +374,20 @@ impl Decision for AskedDecision {
     /// user has answered or [`PROMPT_WAIT`] is over; the last `Ask` is then a refusal for the
     /// mount (EACCES) and the prompt stays open for the user (A3).
     fn decide_waiting(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        // The place this wait takes is given back when it ends, whatever way it ends.
+        struct Place<'a>(&'a AtomicUsize);
+        impl Drop for Place<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let place = Place(&self.waiting);
+        if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+            // No thread to spare: this open is answered as a request that cannot wait, with the
+            // answers that exist, and opens no prompt.
+            drop(place);
+            return self.ask_decider(caller, path, operation, false);
+        }
         let started = std::time::Instant::now();
         loop {
             let verdict = self.ask_decider(caller, path, operation, true);
@@ -589,6 +610,50 @@ mod tests {
         assert!(took < Duration::from_secs(5), "{took:?}");
         drop(asked);
         server.join().expect("joins").expect("served");
+    }
+
+    /// The mount reads requests on a few threads: a waiting open holds one, so at most one fewer
+    /// than the threads may wait, and the next open is refused at once, never held and never
+    /// opening a prompt, so a thread is always free for the rest of the mount's requests (A3).
+    #[test]
+    fn at_most_one_thread_fewer_than_the_session_has_waits_and_the_next_open_is_refused_at_once() {
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let decider = slow(usize::MAX / 2);
+        let shared = Arc::clone(&decider);
+        let server = std::thread::spawn(move || answer(&theirs, &*shared));
+        let asked = Arc::new(
+            AskedDecision::over(ours).with_wait(Duration::from_secs(2), Duration::from_millis(5)),
+        );
+        let who = Caller {
+            pid: 1,
+            uid: 2,
+            gid: 3,
+        };
+        let waiters: Vec<_> = (0..MAX_WAITING)
+            .map(|_| {
+                let asked = Arc::clone(&asked);
+                std::thread::spawn(move || asked.decide_waiting(&who, b"a", Operation::Read))
+            })
+            .collect();
+        while asked.waiting.load(Ordering::SeqCst) < MAX_WAITING {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = std::time::Instant::now();
+        assert_eq!(
+            asked.decide_waiting(&who, b"a", Operation::Read),
+            Verdict::Ask
+        );
+        assert!(before.elapsed() < Duration::from_secs(1), "refused at once");
+        for waiter in waiters {
+            assert_eq!(waiter.join().expect("joins"), Verdict::Ask);
+        }
+        assert_eq!(
+            asked.waiting.load(Ordering::SeqCst),
+            0,
+            "every wait is counted out"
+        );
+        drop(asked);
+        let _ = server.join();
     }
 
     #[test]
