@@ -12,8 +12,9 @@ use crypthix_core::table::SnapshotEntry;
 use crypthix_core::write::Change;
 pub use crypthix_log::Presence;
 use crypthix_log::{
-    AdminRecord, Draft, KIND_APPROVAL, KIND_SNAPSHOT, ProtectedAction, snapshot_apply_details,
-    snapshot_cancel_details, snapshot_retention_details, snapshot_tick_details,
+    AdminRecord, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_SNAPSHOT, ProtectedAction,
+    snapshot_apply_details, snapshot_cancel_details, snapshot_retention_details,
+    snapshot_tick_details,
 };
 use crypthix_snapshot::{DEFAULT_DELAY_SECS, Expiry, expiry};
 pub use crypthix_snapshot::{
@@ -579,7 +580,56 @@ pub fn timer_step(
     })
 }
 
+/// Guard signal S8 (M-42): a change of a backend's own retention or lifecycle settings, as an
+/// entry of kind 8 (`GuardAlert`) with the action 12 and no presence. `backend` is the hash of
+/// the backend's name, never the name; `uid` the user who made or saw the change. It is an
+/// entry of the ordinary quota, so a flood of signals cannot take the room of an approval.
+///
+/// # Errors
+///
+/// [`VaultError`] if the details do not encode.
+pub fn backend_retention_draft(uid: u32, backend: [u8; 32]) -> Result<Draft, VaultError> {
+    let record = AdminRecord {
+        action: ProtectedAction::BackendRetention,
+        answer: None,
+        presence: Presence::None,
+        approver_uid: uid,
+        approver_program: [0; 32],
+        subject_program: None,
+        subject_path: Some(backend),
+        operation: None,
+        policy: None,
+        previous_policy: None,
+        taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
+    };
+    Ok(Draft {
+        kind: KIND_GUARD_ALERT,
+        details: record
+            .encode()
+            .map_err(|e| VaultError::failed("log details", &e))?,
+    })
+}
+
 impl crate::held::HeldVault {
+    /// Logs guard signal S8, see [`backend_retention_draft`], in one commit that changes
+    /// nothing else. The backends item (E19) calls it when a backend's settings change; nothing
+    /// in the daemon does yet, since there is no remote backend. Returns the new root's number.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldVault::append_log`](crate::held::HeldVault::append_log).
+    pub fn log_backend_retention_change(
+        &mut self,
+        now: u64,
+        uid: u32,
+        backend: [u8; 32],
+    ) -> Result<u64, VaultError> {
+        self.append_log(vec![backend_retention_draft(uid, backend)?], now)
+    }
+
     /// The pending changes and where each stands at `now`.
     ///
     /// # Errors

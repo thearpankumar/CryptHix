@@ -524,6 +524,32 @@ fn the_newest_taint_record_is_the_set_of_tainted_projects_and_a_review_empties_i
 }
 
 #[test]
+fn a_change_of_a_backends_retention_is_logged_as_guard_signal_s8_in_the_ordinary_quota() {
+    // M-42, M-99: the signal is an entry of kind 8 (GuardAlert) with the action 14 and no
+    // presence; it is not an approval and does not use the protected quota.
+    let (path, id) = make("s8");
+    let mut vault = held(&path, &id);
+    let seq = vault
+        .log_backend_retention_change(NOW + 1, 1000, [9; 32])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(seq, 2);
+    let (lines, report) = report(&vault);
+    assert_eq!(report.entries, 2, "the first Commit and the signal");
+    assert!(
+        lines[0]
+            .text
+            .starts_with("GuardAlert backend-retention by uid 1000"),
+        "{}",
+        lines[0].text
+    );
+    assert!(lines[0].text.contains("presence none"), "{}", lines[0].text);
+    // It survives a reopen and verifies as part of the chain.
+    drop(vault);
+    let vault = held(&path, &id);
+    assert_eq!(self::report(&vault).1.entries, 2);
+}
+
+#[test]
 fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confirmed() {
     use crypthix_log::{AdminRecord, Draft, KIND_POLICY_CHANGE, Presence, ProtectedAction};
     let (path, id) = make("policy");

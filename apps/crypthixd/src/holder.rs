@@ -33,6 +33,7 @@ use crypthix_crypto::secure_mem;
 use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::Credential;
 use crypthix_log::TaintSet;
+use crypthix_policy::denylog::tagged_hash;
 use crypthix_types::id::VaultId;
 use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::error::VaultError;
@@ -143,11 +144,26 @@ struct ProtectedCmd {
     reply: Sender<HolderReply>,
 }
 
-/// The polkit action of each protected change of the snapshot lock: a name only, since the
-/// process and its start time are what polkit judges.
-const DELETE_ACTION: [u8; 32] = *b"crypthix/snapshot/delete\0\0\0\0\0\0\0\0";
-const UNPIN_ACTION: [u8; 32] = *b"crypthix/snapshot/unpin\0\0\0\0\0\0\0\0\0";
-const RETENTION_ACTION: [u8; 32] = *b"crypthix/snapshot/retention\0\0\0\0\0";
+/// The action hash of a protected change of the snapshot lock: the kind and the target (the
+/// snapshot number or the three windows), so a verdict of polkit holds for that one change and
+/// not for another of its kind (M-74, M-5: the approval names what it approves).
+fn lock_action(change: LockChange) -> [u8; 32] {
+    match change {
+        LockChange::Delete(seq) => tagged_hash("lock-delete", &seq.to_be_bytes()),
+        LockChange::Unpin(seq) => tagged_hash("lock-unpin", &seq.to_be_bytes()),
+        LockChange::Retention {
+            hourly,
+            daily,
+            weekly,
+        } => {
+            let mut windows = Vec::with_capacity(24);
+            for window in [hourly, daily, weekly] {
+                windows.extend_from_slice(&window.to_be_bytes());
+            }
+            tagged_hash("lock-retention", &windows)
+        }
+    }
+}
 
 /// The key holder's clocks for the snapshot lock (M-32): one tick for each of its own monotonic
 /// hours, from when it started (a restart gives no tick at once, and the wall clock never
@@ -976,15 +992,15 @@ fn serve_protected(
         credential,
         reply,
     } = given;
-    let (needs, action) = match change {
-        LockChange::Delete(_) => (true, &DELETE_ACTION),
-        LockChange::Unpin(_) => (true, &UNPIN_ACTION),
+    let action = lock_action(change);
+    let needs = match change {
+        LockChange::Delete(_) | LockChange::Unpin(_) => true,
         LockChange::Retention {
             hourly,
             daily,
             weekly,
         } => match retention_needs_presence(vault, [hourly, daily, weekly]) {
-            Ok(needs) => (needs, &RETENTION_ACTION),
+            Ok(needs) => needs,
             Err(Some(answer)) => {
                 let _ = reply.send(answer);
                 return true;
@@ -1016,7 +1032,7 @@ fn serve_protected(
             now_ms,
             polkit,
             credential.as_ref(),
-            action,
+            &action,
         ) {
             Ok(presence) => Some(crypthix_vault::lock::Approver {
                 presence,
@@ -2555,6 +2571,35 @@ mod tests {
         };
         assert_eq!(taint_to_restore(Some(Ok(Some(set.clone())))), Some(set));
         assert_eq!(taint_to_restore(Some(Ok(None))), None);
+    }
+
+    #[test]
+    fn the_action_of_a_lock_change_names_its_kind_and_target() {
+        let retention = |hourly, daily, weekly| {
+            lock_action(LockChange::Retention {
+                hourly,
+                daily,
+                weekly,
+            })
+        };
+        let all = [
+            lock_action(LockChange::Delete(3)),
+            lock_action(LockChange::Delete(9)),
+            lock_action(LockChange::Unpin(3)),
+            retention(24, 7, 2),
+            retention(24, 7, 3),
+            retention(7, 24, 2),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b, "one verdict must not hold for two changes");
+            }
+        }
+        assert_eq!(
+            lock_action(LockChange::Delete(3)),
+            all[0],
+            "and it is stable"
+        );
     }
 
     /// A pipe that holds `bytes`, with its write end closed.

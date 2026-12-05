@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use common::{PASSPHRASE, connect, get, make_store, me, put, spawn, unlock};
@@ -550,4 +551,90 @@ fn a_delete_and_a_shortened_retention_wait_with_presence_and_a_cancel_removes_th
         .call(&Request::SnapshotCancel { id: 1 }, &[])
         .expect("answers");
     assert!(!again.ok, "{again:?}");
+    let work = env.root.parent().expect("base").join("work");
+    fs::create_dir_all(&work).expect("work");
+    unpin_waits_and_takes_only_a_pin(&mut client, &work, snapshot);
+}
+
+/// A whole-vault restore keeps the current tree as a pinned snapshot; removing that pin is a
+/// protected request that waits, and a snapshot that is no pin is refused.
+fn unpin_waits_and_takes_only_a_pin(
+    client: &mut crypthix_api::client::Client,
+    work: &Path,
+    snapshot: u64,
+) {
+    use crypthix_api::json::Value;
+    use rustix::fd::AsFd;
+
+    let text = |a: &crypthix_api::request::Answer, key: &str| match &a.fields[key] {
+        Value::Str(s) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    // A file the first snapshot lacks, so that the restore has something to remove.
+    assert!(put(client, work, "b.txt", b"after").ok);
+    let right = common::credential(PASSPHRASE);
+    let all = client
+        .call(
+            &Request::SnapshotRestoreAll {
+                at: crypthix_api::request::SnapshotAt::Seq(snapshot),
+                polkit: false,
+            },
+            &[right.as_fd()],
+        )
+        .expect("answers");
+    assert!(all.ok, "{all:?}");
+    let listed = client.call(&Request::SnapshotList, &[]).expect("answers");
+    let lines = text(&listed, "lines");
+    let pin: u64 = lines
+        .lines()
+        .find(|line| line.ends_with("pinned"))
+        .and_then(|line| line.strip_prefix("snapshot "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("a pinned snapshot: {lines}"));
+    // The first snapshot is the timer's, not a pin: refused, nothing pending for it.
+    let right = common::credential(PASSPHRASE);
+    let not_a_pin = client
+        .call(
+            &Request::SnapshotUnpin {
+                seq: snapshot,
+                polkit: false,
+            },
+            &[right.as_fd()],
+        )
+        .expect("answers");
+    assert!(!not_a_pin.ok, "{not_a_pin:?}");
+    // With a wrong passphrase the pin stays; with the right one, the removal waits.
+    let wrong = common::credential("not the passphrase");
+    let wrong = client
+        .call(
+            &Request::SnapshotUnpin {
+                seq: pin,
+                polkit: false,
+            },
+            &[wrong.as_fd()],
+        )
+        .expect("answers");
+    assert!(!wrong.ok && wrong.code == "refused", "{wrong:?}");
+    let right = common::credential(PASSPHRASE);
+    let asked = client
+        .call(
+            &Request::SnapshotUnpin {
+                seq: pin,
+                polkit: false,
+            },
+            &[right.as_fd()],
+        )
+        .expect("answers");
+    assert!(asked.ok, "{asked:?}");
+    let pending = client
+        .call(&Request::SnapshotPending, &[])
+        .expect("answers");
+    let lines = text(&pending, "lines");
+    assert!(lines.contains(&format!("unpin snapshot {pin}")), "{lines}");
+    let listed = client.call(&Request::SnapshotList, &[]).expect("answers");
+    assert!(
+        text(&listed, "lines").contains(&format!("snapshot {pin} ")),
+        "the pin is still listed while its removal waits"
+    );
 }
