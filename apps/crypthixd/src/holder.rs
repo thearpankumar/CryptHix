@@ -28,12 +28,13 @@ use crypthix_api::presence::{Attempt, PolkitSubject, PresenceGate, run_attempt};
 use crypthix_api::request::{ErrorCode, Field, Request, SnapshotAt};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
+use crypthix_crypto::hash;
 use crypthix_crypto::key::Passphrase;
+use crypthix_crypto::label::HashLabel;
 use crypthix_crypto::secure_mem;
 use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::Credential;
 use crypthix_log::TaintSet;
-use crypthix_policy::denylog::tagged_hash;
 use crypthix_types::id::VaultId;
 use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::error::VaultError;
@@ -148,6 +149,15 @@ struct ProtectedCmd {
 /// snapshot number or the three windows), so a verdict of polkit holds for that one change and
 /// not for another of its kind (M-74, M-5: the approval names what it approves).
 fn lock_action(change: LockChange) -> [u8; 32] {
+    // The key holder reaches no policy code, so the tagged hash is made here, with the same shape
+    // as the others (the tag, a zero byte, the bytes).
+    let tagged_hash = |tag: &str, bytes: &[u8]| -> [u8; 32] {
+        let mut input = Vec::with_capacity(tag.len() + 1 + bytes.len());
+        input.extend_from_slice(tag.as_bytes());
+        input.push(0);
+        input.extend_from_slice(bytes);
+        *hash::hash(HashLabel::File, &input).as_bytes()
+    };
     match change {
         LockChange::Delete(seq) => tagged_hash("lock-delete", &seq.to_be_bytes()),
         LockChange::Unpin(seq) => tagged_hash("lock-unpin", &seq.to_be_bytes()),
