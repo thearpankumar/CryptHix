@@ -24,13 +24,18 @@ fn repo() -> PathBuf {
 }
 
 /// What the demo must print, as a line each, for the result to count.
-const RESULTS: [&str; 6] = [
+const RESULTS: [&str; 11] = [
     "CHECK 0 ok: cat, the program the user chose, reads .env",
+    "CHECK 0 ok: python3, outside any guard, reads .env",
+    "CHECK 0 ok: node, outside npm, reads .env",
     "CHECK 1 ok: the npm postinstall (node) could not read .env",
-    "CHECK 2 ok: the agent started with `crypthix agent run claude-code` could not read .env",
+    "CHECK 2 ok: the agent started with `crypthix agent run claude-code` read the code but could not read .env",
     "CHECK 3 ok: python read the code in the vault",
     "CHECK 3 ok: git status and git commit work in the project",
+    "CHECK 3 ok: git status does not list .env to git",
     "CHECK 4 ok: the agent's denied read of .env is in the feed",
+    "CHECK 4 ok: the denials of node (under npm) and the agent on the one .env path are in the log",
+    "demo ok: every check passed",
 ];
 
 #[test]
@@ -43,9 +48,10 @@ fn vm_the_demo_shows_a_denied_postinstall_and_agent_and_working_python_and_git()
         .env("CRYPTHIX_VM_TIMEOUT", "900")
         .env(
             "CRYPTHIX_VM_OUT",
+            // Outside the repository: the guest can write only here.
             std::env::var("CRYPTHIX_VM_OUT").unwrap_or_else(|_| {
-                root.join("target/tmp")
-                    .join(format!("demo-out-{}", std::process::id()))
+                std::env::temp_dir()
+                    .join(format!("crypthix-demo-out-{}", std::process::id()))
                     .to_string_lossy()
                     .into_owned()
             }),
@@ -67,16 +73,12 @@ fn vm_the_demo_shows_a_denied_postinstall_and_agent_and_working_python_and_git()
         );
     }
     assert!(
-        log.lines().any(|l| l == "demo ok: every check passed"),
-        "the guest did not say the demo passed"
-    );
-    assert!(
         !log.contains("CHECK") || !log.contains("FAILED"),
         "a check failed in the guest"
     );
-    assert!(
-        !log.contains("demo-secret-value-1234")
-            || log.matches("demo-secret-value-1234").count() <= 1,
-        "the secret appeared in the log beyond the chosen program's own read"
+    assert_eq!(
+        log.matches("demo-secret-value-1234").count(),
+        0,
+        "the secret appeared in the guest's log: no run prints it"
     );
 }
