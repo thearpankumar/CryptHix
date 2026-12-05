@@ -29,5 +29,9 @@ harness = false
 name = "restore_file"
 harness = false
 
+[[bench]]
+name = "pending_check"
+harness = false
+
 [lints]
 workspace = true

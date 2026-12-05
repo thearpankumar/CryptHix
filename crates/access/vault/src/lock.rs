@@ -699,3 +699,7 @@ impl crate::held::HeldVault {
 #[cfg(test)]
 #[path = "lock_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lock_crash_tests.rs"]
+mod crash_tests;
