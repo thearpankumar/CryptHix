@@ -316,16 +316,9 @@ fn owner_thread(
                 });
             }
             Cmd::Log(reply) => {
-                let _ = reply.send(match vault.log(LOG_LINES) {
-                    Ok((lines, report)) => {
-                        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
-                        success(vec![
-                            field("summary", Field::Str(report.summary())),
-                            field("lines", Field::Str(text.join("\n"))),
-                        ])
-                    }
-                    Err(error) => from_vault_error(&error),
-                });
+                if !serve_log(&vault, &reply) {
+                    return give_up(summary, &vault);
+                }
             }
             Cmd::Rotate(reply) => {
                 let Some((result, summed, behind)) = with_vault(&vault, |v| {
@@ -359,6 +352,37 @@ fn owner_thread(
 fn with_vault<T>(vault: &SharedVault, f: impl FnOnce(&mut HeldVault) -> T) -> Option<T> {
     let mut guard = vault.lock().ok()?;
     guard.as_mut().map(f)
+}
+
+/// Answers a `log` request; false if the vault is gone.
+fn serve_log(vault: &SharedVault, reply: &Sender<HolderReply>) -> bool {
+    let Some(result) = with_vault(vault, |v| v.log(LOG_LINES)) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    let _ = reply.send(log_reply(result));
+    true
+}
+
+fn log_reply(
+    result: Result<
+        (
+            Vec<crypthix_vault::log::LogLine>,
+            crypthix_vault::log::LogReport,
+        ),
+        VaultError,
+    >,
+) -> HolderReply {
+    match result {
+        Ok((lines, report)) => {
+            let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+            success(vec![
+                field("summary", Field::Str(report.summary())),
+                field("lines", Field::Str(text.join("\n"))),
+            ])
+        }
+        Err(error) => from_vault_error(&error),
+    }
 }
 
 fn rotate_reply(result: &Result<Rotated, VaultError>) -> HolderReply {

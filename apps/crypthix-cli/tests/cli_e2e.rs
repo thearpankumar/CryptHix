@@ -585,7 +585,10 @@ fn log_lists_the_entries_and_verify_checks_the_whole_chain() {
     assert_eq!(listed.code, 0, "{}", listed.err);
     let shown = text(&listed);
     assert!(shown.contains("Put"), "{shown}");
-    assert!(!shown.contains("plans") && !shown.contains("private"), "{shown}");
+    assert!(
+        !shown.contains("plans") && !shown.contains("private"),
+        "{shown}"
+    );
     let verified = run(&store, &["log", "--verify"], &pass());
     assert_eq!(verified.code, 0, "{}", verified.err);
     assert!(text(&verified).contains("entries"), "{}", text(&verified));

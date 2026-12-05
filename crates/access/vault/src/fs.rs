@@ -546,6 +546,7 @@ impl HeldVault {
         let seq = landed.root.root_seq().get();
         self.opened.root = landed.root;
         self.opened.state = Some(landed.state);
+        self.opened.log_tail = landed.log_tail;
         Ok(seq)
     }
 }

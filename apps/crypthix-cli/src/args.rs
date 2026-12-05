@@ -159,15 +159,7 @@ fn check_flags<'a>(command: &str, flags: &[&'a String]) -> Result<Option<&'a str
             root = Some(dir);
             continue;
         }
-        let known: &[&str] = match command {
-            "init" => &["--generate-passphrase"],
-            "put" => &["--secret"],
-            "get" => &["--force"],
-            "rotate" => &["--root"],
-            "log" => &["--verify", "--all"],
-            _ => &[],
-        };
-        if !known.contains(&flag.as_str()) {
+        if !known_flags(command).contains(&flag.as_str()) {
             return Err(usage(&format!("unknown option {flag} for {command}")));
         }
     }
@@ -298,6 +290,18 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         (other, _) => return Err(usage(&format!("unknown command {other}"))),
     };
     Ok((global, command))
+}
+
+/// The options a command takes.
+fn known_flags(command: &str) -> &'static [&'static str] {
+    match command {
+        "init" => &["--generate-passphrase"],
+        "put" => &["--secret"],
+        "get" => &["--force"],
+        "rotate" => &["--root"],
+        "log" => &["--verify", "--all"],
+        _ => &[],
+    }
 }
 
 #[cfg(test)]
