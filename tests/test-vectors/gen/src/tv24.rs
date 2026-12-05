@@ -267,6 +267,28 @@ fn lock_tests() -> Vec<TestCase> {
         case("64 holds", "Ok", many_holds(64).cbor(), Some((0, 64))),
         case("65 holds", "Limit", many_holds(65).cbor(), None),
         case(
+            "65 pending changes, the first with a presence of 0: the count first",
+            "Limit",
+            {
+                let mut all: Vec<Pending> = (1..=65).map(|id| Pending::delete(id, id)).collect();
+                all[0].presence = 0;
+                Lock::new(66).with(&all).cbor()
+            },
+            None,
+        ),
+        case(
+            "65 holds, the first with a reference of zeros: the count first",
+            "Limit",
+            {
+                let mut all: Vec<Vec<u8>> = (1..=65).map(|s| hold(s, &REF)).collect();
+                all[0] = hold(1, &[0; 32]);
+                let mut lock = Lock::new(1);
+                lock.holds = all;
+                lock.cbor()
+            },
+            None,
+        ),
+        case(
             "pending numbers that do not increase",
             "Merkle",
             Lock::new(5)

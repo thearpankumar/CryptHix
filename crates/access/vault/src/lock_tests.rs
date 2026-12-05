@@ -314,16 +314,18 @@ fn a_held_snapshot_cannot_be_deleted_pruned_or_applied() {
     let (rig, mut opened) = rig("held");
     let old = snap(&rig, &mut opened, NOW + 10);
     let other = snap(&rig, &mut opened, NOW + 20);
+    let third = snap(&rig, &mut opened, NOW + 30);
     // A request made before the hold: its delay ends while the hold is on, so it stays.
     let asked = ask_delete(&rig, &mut opened, NOW + 100, other.seq).unwrap();
     let mut set = lock_of(&opened);
     set.holds.push(hold(other.seq));
+    set.holds.push(hold(third.seq));
     set_lock(&rig, &mut opened, &set);
-    let refused = ask_delete(&rig, &mut opened, NOW + 110, other.seq);
-    assert!(
-        matches!(refused, Err(VaultError::Refused(_))),
-        "{refused:?}"
-    );
+    // A request for a snapshot that is held and has no change pending is refused for the hold.
+    let Err(VaultError::Refused(why)) = ask_delete(&rig, &mut opened, NOW + 110, third.seq) else {
+        panic!("a held snapshot must be refused");
+    };
+    assert!(why.contains("held by an open incident"), "{why}");
     let mut now = NOW + 100;
     let mut held_status = None;
     for _ in 0..=NEEDED {

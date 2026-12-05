@@ -313,6 +313,30 @@ mod tests {
     }
 
     #[test]
+    fn the_wall_clock_rule_is_carried_by_the_set_back_check_and_ready_needs_both_counts() {
+        // A counter that counted the whole delay and a wall clock more than the skew short of it
+        // is a clock set back, never ready: so the early-wall-clock reason cannot be reached
+        // while a tick is an hour and the delay a whole number of ticks, and `Ready` always has
+        // the wall clock within the skew of the delay.
+        let change = change(D);
+        for ticks in 10..10 + 400 {
+            for wall in (0..=2 * D).step_by(1800) {
+                let now = change.requested_at + wall;
+                match expiry(&change, now, ticks) {
+                    Expiry::Ready => {
+                        assert!(ticks - 10 >= D / TICK_SECS);
+                        assert!(wall + SKEW_SECS >= D);
+                    }
+                    Expiry::Pending(Reason::WallClockEarly { .. }) => {
+                        panic!("{ticks} ticks and {wall} s")
+                    }
+                    Expiry::Pending(_) => {}
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_reason_says_what_to_do_in_one_spaced_sentence() {
         for reason in [
             Reason::CounterBehind { ticks_missing: 3 },

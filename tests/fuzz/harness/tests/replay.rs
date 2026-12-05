@@ -83,7 +83,7 @@ const MIN_SEEDS: [(&str, usize); 43] = [
     ("log_segment", 115),
     ("snapshot_open", 98),
     // TV-24: every lock of the set, each rule of the pending changes and holds broken once.
-    ("snapshot_lock", 39),
+    ("snapshot_lock", 41),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
     ("api_message", 101),
