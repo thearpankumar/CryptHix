@@ -327,21 +327,13 @@ impl LogReport {
     }
 }
 
-/// Checks the whole chain of the opened vault's log (every entry's signature against a certified
-/// signer, its sealed body, its link to the entry before and its bytes used), that the root
-/// commits to the head, and that the head this device saw (`last_log`) is on the chain, and
-/// calls `visit` with each entry, newest first. Memory does not grow with the log: one segment
-/// is held at a time.
-///
-/// # Errors
-///
-/// [`VaultError::Damage`] naming the newest entry that fails, or `Failed` for a vault with no
-/// log.
-pub fn verify_log(
+/// Walks the whole chain as [`verify_log`] checks it and calls `visit` with each entry, newest
+/// first.
+fn walk_chain(
     backend: &dyn Backend,
     opened: &Opened,
-    visit: &mut dyn FnMut(&LogLine),
-) -> Result<LogReport, VaultError> {
+    visit: &mut dyn FnMut(&crypthix_log::Entry),
+) -> Result<(crypthix_log::ChainReport, LogHead), VaultError> {
     if opened.log_tail.is_none() {
         return Err(VaultError::Failed(
             "this vault has no genome log: it was made before the log existed (config feature \
@@ -368,16 +360,35 @@ pub fn verify_log(
     );
     let seen = opened.state.as_ref().and_then(|state| state.last_log);
     let report = log
-        .verify_chain(head, seen, &mut |entry| {
-            visit(&LogLine {
-                seq: entry.seq.get(),
-                time: entry.time,
-                root_seq: entry.root_seq.get(),
-                device: hex(&entry.device_id.as_bytes()[..8]),
-                text: crypthix_log::describe(entry.kind, &entry.details),
-            });
-        })
+        .verify_chain(head, seen, visit)
         .map_err(|error| VaultError::Damage(format!("genome log: {error}")))?;
+    Ok((report, head))
+}
+
+/// Checks the whole chain of the opened vault's log (every entry's signature against a certified
+/// signer, its sealed body, its link to the entry before and its bytes used), that the root
+/// commits to the head, and that the head this device saw (`last_log`) is on the chain, and
+/// calls `visit` with each entry, newest first. Memory does not grow with the log: one segment
+/// is held at a time.
+///
+/// # Errors
+///
+/// [`VaultError::Damage`] naming the newest entry that fails, or `Failed` for a vault with no
+/// log.
+pub fn verify_log(
+    backend: &dyn Backend,
+    opened: &Opened,
+    visit: &mut dyn FnMut(&LogLine),
+) -> Result<LogReport, VaultError> {
+    let (report, head) = walk_chain(backend, opened, &mut |entry| {
+        visit(&LogLine {
+            seq: entry.seq.get(),
+            time: entry.time,
+            root_seq: entry.root_seq.get(),
+            device: hex(&entry.device_id.as_bytes()[..8]),
+            text: crypthix_log::describe(entry.kind, &entry.details),
+        });
+    })?;
     Ok(LogReport {
         entries: report.entries,
         segments: report.segments,
@@ -387,6 +398,27 @@ pub fn verify_log(
         ordinary_bytes: report.used.ordinary,
         protected_bytes: report.used.protected,
     })
+}
+
+/// The hash of the policy text the log names as current: the newest policy change in the chain,
+/// which the whole walk has checked. `None` when the log holds no policy change (M-7).
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_policy(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<[u8; 32]>, VaultError> {
+    let mut found = None;
+    walk_chain(backend, opened, &mut |entry| {
+        if found.is_none() && entry.kind == crypthix_log::KIND_POLICY_CHANGE {
+            found = crypthix_log::AdminRecord::decode(&entry.details)
+                .ok()
+                .and_then(|record| record.policy);
+        }
+    })?;
+    Ok(found)
 }
 
 #[cfg(test)]

@@ -422,3 +422,47 @@ fn entries_appended_alone_land_with_their_own_root_and_are_listed_with_what_they
     let vault = held(&path, &id);
     assert_eq!(self::report(&vault).1.entries, 3);
 }
+
+#[test]
+fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confirmed() {
+    use crypthix_log::{AdminRecord, Draft, KIND_POLICY_CHANGE, Presence, ProtectedAction};
+    let (path, id) = make("policy");
+    let mut vault = held(&path, &id);
+    assert_eq!(
+        vault.latest_policy().unwrap_or_else(|e| panic!("{e}")),
+        None
+    );
+    let change = |hash: u8| {
+        let record = AdminRecord {
+            action: ProtectedAction::PolicyLoosen,
+            answer: None,
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: Some([hash; 32]),
+            previous_policy: None,
+        };
+        Draft {
+            kind: KIND_POLICY_CHANGE,
+            details: record.encode().expect("encodes"),
+        }
+    };
+    vault
+        .append_log(vec![change(1)], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    vault
+        .append_log(vec![change(2)], NOW + 2)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault.latest_policy().unwrap_or_else(|e| panic!("{e}")),
+        Some([2; 32]),
+        "the newest wins"
+    );
+    assert!(vault.confirm(&Credential::Passphrase(&pass())).is_ok());
+    let wrong = Passphrase::new_normalized("coral ladder pepper violet mosaic".to_owned())
+        .expect("passphrase");
+    assert!(vault.confirm(&Credential::Passphrase(&wrong)).is_err());
+}

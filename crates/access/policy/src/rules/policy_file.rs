@@ -7,6 +7,7 @@ use std::path::Path;
 use rustix::fs::{self, CWD, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
+use crate::denylog::tagged_hash;
 use crate::rules::{MAX_POLICY_BYTES, Policy, PolicyError};
 
 /// Loads and checks `policy.toml` from `path`, a file that only the daemon's user may have
@@ -33,6 +34,44 @@ use crate::rules::{MAX_POLICY_BYTES, Policy, PolicyError};
 /// [`PolicyError::Unreadable`] for a file that does not exist or cannot be read, and what
 /// [`Policy::parse`] gives for the text.
 pub fn load_policy_file(path: &Path, owner: u32) -> Result<Policy, PolicyError> {
+    Policy::parse(&read_policy_file(path, owner)?)
+}
+
+/// The hash a policy text has in the log: what the log's policy changes name and what a file is
+/// held to (M-7).
+#[must_use]
+pub fn policy_hash(text: &[u8]) -> [u8; 32] {
+    tagged_hash("policy", text)
+}
+
+/// As [`load_policy_file`], and the text must be the one the log names as approved: a file that
+/// anyone with the daemon's user could have written is not policy unless a protected action put
+/// its hash in the log (M-7, F-103). `approved` is the newest hash the log holds, `None` when
+/// it holds none. Returns the policy and its hash.
+///
+/// # Errors
+///
+/// [`PolicyError::NotApproved`] when the hash is not `approved`, and those of
+/// [`load_policy_file`].
+pub fn load_approved_policy(
+    path: &Path,
+    owner: u32,
+    approved: Option<&[u8; 32]>,
+) -> Result<(Policy, [u8; 32]), PolicyError> {
+    let text = read_policy_file(path, owner)?;
+    let hash = policy_hash(&text);
+    if approved != Some(&hash) {
+        return Err(PolicyError::NotApproved);
+    }
+    Ok((Policy::parse(&text)?, hash))
+}
+
+/// The checks of [`load_policy_file`] and the bytes of the file, which are not parsed here.
+///
+/// # Errors
+///
+/// As [`load_policy_file`], except for the text's own errors.
+pub fn read_policy_file(path: &Path, owner: u32) -> Result<Vec<u8>, PolicyError> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -73,7 +112,7 @@ pub fn load_policy_file(path: &Path, owner: u32) -> Result<Policy, PolicyError> 
         .take(MAX_POLICY_BYTES as u64 + 1)
         .read_to_end(&mut text)
         .map_err(|_| PolicyError::Unreadable)?;
-    Policy::parse(&text)
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -107,6 +146,36 @@ mod tests {
     }
 
     const TEXT: &str = "version = 1\n[[rule]]\npath = \"a/**\"\nallow = [\"/usr/bin/ssh\"]\n";
+
+    #[test]
+    fn a_file_is_policy_only_if_the_log_names_its_hash() {
+        let (dir, file) = setup("approved", 0o700, 0o600, TEXT);
+        let hash = policy_hash(TEXT.as_bytes());
+        let (policy, got) = load_approved_policy(&file, me(), Some(&hash)).expect("approved");
+        assert_eq!((policy.rule_count(), got), (1, hash));
+        // Nothing in the log, or another hash: not policy, whatever the file says.
+        assert_eq!(
+            load_approved_policy(&file, me(), None).map(|_| ()),
+            Err(PolicyError::NotApproved)
+        );
+        assert_eq!(
+            load_approved_policy(&file, me(), Some(&[0; 32])).map(|_| ()),
+            Err(PolicyError::NotApproved)
+        );
+        // One byte of difference is another hash.
+        fs::write(&file, format!("{TEXT}\n")).expect("edit");
+        assert_eq!(
+            load_approved_policy(&file, me(), Some(&hash)).map(|_| ()),
+            Err(PolicyError::NotApproved)
+        );
+        // The file's own checks come first: a file anyone could write is refused as untrusted.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).expect("mode");
+        assert_eq!(
+            load_approved_policy(&file, me(), Some(&hash)).map(|_| ()),
+            Err(PolicyError::Untrusted)
+        );
+        cleanup(&dir);
+    }
 
     #[test]
     fn a_file_the_daemon_owns_is_loaded() {

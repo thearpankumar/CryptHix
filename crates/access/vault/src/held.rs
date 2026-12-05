@@ -305,6 +305,35 @@ impl HeldVault {
         Ok((lines, report))
     }
 
+    /// The hash of the policy text the log names as current (M-7), after a check of the whole
+    /// chain.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]: damage naming the entry, or a vault with no log.
+    pub fn latest_policy(&self) -> Result<Option<[u8; 32]>, VaultError> {
+        self.check_current()?;
+        crate::log::latest_policy(&self.backend, &self.opened)
+    }
+
+    /// Whether `credential` opens this vault: the same derivation as an unlock, with nothing
+    /// kept. It is how a protected action checks the passphrase (A14).
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] for a wrong credential or a failed open.
+    pub fn confirm(&self, credential: &Credential<'_>) -> Result<(), VaultError> {
+        self.check_current()?;
+        open_vault(
+            &self.backend,
+            &self.fs,
+            &self.opened.ctx.vault_id,
+            credential,
+            &Trust::Strict,
+        )
+        .map(|_| ())
+    }
+
     /// The folder of the vault.
     #[must_use]
     pub const fn dir(&self) -> &VaultDir {

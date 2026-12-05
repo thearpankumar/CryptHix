@@ -56,6 +56,8 @@ pub enum PolicyError {
     Untrusted,
     /// The file could not be read.
     Unreadable,
+    /// The file's hash is not the one the log names as approved (M-7).
+    NotApproved,
 }
 
 impl fmt::Display for PolicyError {
@@ -77,6 +79,10 @@ impl fmt::Display for PolicyError {
             }
             PolicyError::Untrusted => f.write_str("policy file is not owned by the daemon"),
             PolicyError::Unreadable => f.write_str("policy file cannot be read"),
+            PolicyError::NotApproved => f.write_str(
+                "policy file is not the policy the log records as approved: it was changed outside \
+                 the API, so the built-in defaults apply",
+            ),
         }
     }
 }
