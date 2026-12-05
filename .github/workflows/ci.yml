@@ -316,6 +316,24 @@ jobs:
       contents: read
     uses: ./.github/workflows/kernel-test.yml
 
+  vscode:
+    name: VS Code extension
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: extensions/vscode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's own Node: no action is needed, and no install script runs (--ignore-scripts).
+      - run: npm ci --ignore-scripts
+      - run: npx tsc --noEmit -p .
+      - run: npm test
+
   ci-ok:
     name: CI OK
     if: always()
@@ -331,6 +349,7 @@ jobs:
       - windows-clippy
       - windows-test
       - kernel-test
+      - vscode
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
