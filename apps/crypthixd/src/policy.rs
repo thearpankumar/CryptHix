@@ -14,15 +14,18 @@
 //! With no usable file the built-in defaults apply: secret paths are denied and every other path
 //! is asked about, so with no rule nothing is served until the user answers.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use crypthix_api::admin_channel::MAX_CHANGED;
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
 use crypthix_log::{OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, OP_SIGNAL_STEERING};
 use crypthix_policy::agent::FeedEntry;
 use crypthix_policy::denylog::{Denial, tagged_hash};
-use crypthix_policy::identity::{ProcessIdentity, Resolver};
+use crypthix_policy::identity::{ProcessIdentity, ProgramId, Resolver};
 use crypthix_policy::prompts::{MAX_TREE, Request as PromptRequest, Subject, TreeMember};
 use crypthix_policy::rules::{
     self, NormalPath, Policy, PolicyError, Signal, Verdict as RuleVerdict, dependency_file,
@@ -39,6 +42,18 @@ pub struct PolicyDecision {
     // file was not used, if it was not.
     text: Mutex<(Vec<u8>, [u8; 32])>,
     notice: Mutex<String>,
+    cache: DeciderCache,
+}
+
+/// What the cache of answers did, for tests and for `status`.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct CacheStats {
+    /// Answers taken from the cache.
+    pub hits: u64,
+    /// Answers the policy had to work out.
+    pub misses: u64,
+    /// Answers that were kept.
+    pub entries: usize,
 }
 
 /// The file name of the program at `path`: what follows its last `/`.
@@ -73,6 +88,7 @@ impl PolicyDecision {
             prompts,
             text: Mutex::new((Vec::new(), [0; 32])),
             notice: Mutex::new(String::new()),
+            cache: DeciderCache::default(),
         })
     }
 
@@ -146,6 +162,7 @@ impl PolicyDecision {
     /// If a thread panicked while it held the text, which is a bug.
     pub fn set_text(&self, text: Vec<u8>, hash: [u8; 32]) {
         *self.text.lock().expect("the policy text is not poisoned") = (text, hash);
+        self.drop_answers();
     }
 
     /// Why the policy file is not in force, or an empty text.
@@ -173,6 +190,187 @@ impl PolicyDecision {
     /// If a thread panicked while it held the policy, which is a bug.
     pub fn replace_policy(&self, policy: Policy) {
         *self.policy.write().expect("the policy is not poisoned") = policy;
+        self.drop_answers();
+    }
+
+    /// Bounds the cache of answers: how many it keeps and how long one is trusted.
+    #[must_use]
+    pub fn with_cache_limits(mut self, max_entries: usize, max_age: Duration) -> Self {
+        self.cache.max_entries = max_entries;
+        self.cache.max_age = max_age;
+        self
+    }
+
+    /// What the cache of answers did.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the cache, which is a bug.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.cache.hits.load(Ordering::SeqCst),
+            misses: self.cache.misses.load(Ordering::SeqCst),
+            entries: self
+                .cache
+                .map
+                .lock()
+                .expect("the cache is not poisoned")
+                .len(),
+        }
+    }
+
+    /// Forgets every answer and every resolved caller: an approval, a revoke, an agent's scope,
+    /// or the vault's lock state changed.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the cache or the resolver, which is a bug.
+    pub fn invalidate(&self) {
+        self.drop_answers();
+        if let Ok(mut resolver) = self.resolver.lock() {
+            resolver.invalidate();
+        }
+    }
+
+    /// Drops every answer: the policy or what an answer depends on changed. An answer that was
+    /// being worked out meanwhile is not kept ([`generation`](Self::generation)).
+    fn drop_answers(&self) {
+        self.cache.epoch.fetch_add(1, Ordering::SeqCst);
+        self.cache
+            .map
+            .lock()
+            .expect("the cache is not poisoned")
+            .clear();
+    }
+
+    /// What every answer depends on besides the caller and the path: the policy and its text,
+    /// and the agent scopes the launcher registered.
+    fn generation(&self) -> (u64, u64) {
+        (
+            self.cache.epoch.load(Ordering::SeqCst),
+            self.prompts.scopes.generation(),
+        )
+    }
+
+    #[cfg(test)]
+    fn set_test_hook(&self, hook: Box<dyn Fn(&Self) + Send + Sync>) {
+        *self.cache.hook.lock().expect("hook") = Some(hook);
+    }
+}
+
+/// What a request is answered for: the process by user, PID, start time and program, the
+/// operation and the path. The answer is used only for an identity equal in every fact (its
+/// executable by device, inode and hash, its launch, its agent evidence and its parents).
+#[derive(PartialEq, Eq, Hash)]
+struct Key {
+    uid: u32,
+    pid: u32,
+    start_ticks: u64,
+    program: ProgramId,
+    op: u8,
+    path: Vec<u8>,
+}
+
+/// What a hit does again, so that the feed, the notes, the signals and the deny counts are
+/// those of a request that was worked out.
+#[derive(Clone)]
+struct Replay {
+    agent: Option<String>,
+    steering: bool,
+    rule: RuleVerdict,
+}
+
+struct Entry {
+    identity: Arc<ProcessIdentity>,
+    replay: Replay,
+    generation: (u64, u64),
+    made: Instant,
+}
+
+/// The cache of answers: only `Allow` and `Deny` of the policy itself, never an `Ask` and never
+/// a secret read a taint could turn into one.
+struct DeciderCache {
+    map: Mutex<HashMap<Key, Entry>>,
+    /// Moves when the policy or its text changes or the cache is invalidated.
+    epoch: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    max_entries: usize,
+    max_age: Duration,
+    #[cfg(test)]
+    hook: Mutex<Option<Hook>>,
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&PolicyDecision) + Send + Sync>;
+
+/// The most answers kept.
+pub const CACHE_ENTRIES: usize = 4096;
+/// The longest an answer is used.
+pub const CACHE_AGE: Duration = Duration::from_secs(10);
+
+impl Default for DeciderCache {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            max_entries: CACHE_ENTRIES,
+            max_age: CACHE_AGE,
+            #[cfg(test)]
+            hook: Mutex::new(None),
+        }
+    }
+}
+
+impl DeciderCache {
+    fn lookup(
+        &self,
+        key: &Key,
+        identity: &Arc<ProcessIdentity>,
+        generation: (u64, u64),
+    ) -> Option<Replay> {
+        let mut map = self.map.lock().expect("the cache is not poisoned");
+        let entry = map.get(key)?;
+        let good = entry.generation == generation
+            && entry.made.elapsed() < self.max_age
+            && (Arc::ptr_eq(&entry.identity, identity) || *entry.identity == **identity);
+        if good {
+            return Some(entry.replay.clone());
+        }
+        map.remove(key);
+        None
+    }
+
+    fn insert(
+        &self,
+        key: Key,
+        identity: &Arc<ProcessIdentity>,
+        replay: Replay,
+        generation: (u64, u64),
+    ) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut map = self.map.lock().expect("the cache is not poisoned");
+        if map.len() >= self.max_entries {
+            let age = self.max_age;
+            map.retain(|_, e| e.generation == generation && e.made.elapsed() < age);
+            if map.len() >= self.max_entries {
+                map.clear();
+            }
+        }
+        map.insert(
+            key,
+            Entry {
+                identity: Arc::clone(identity),
+                replay,
+                generation,
+                made: Instant::now(),
+            },
+        );
     }
 }
 
@@ -243,7 +441,7 @@ impl PolicyDecision {
             return Verdict::Deny;
         };
         let identity = match self.resolver.lock() {
-            Ok(mut resolver) => resolver.resolve(caller.pid),
+            Ok(mut resolver) => resolver.resolve_shared(caller.pid),
             Err(_) => return Verdict::Deny,
         };
         // The process must still be the user the kernel named in the request (its file-system
@@ -270,11 +468,68 @@ impl PolicyDecision {
             self.denied(&identity, path, op);
             return Verdict::Deny;
         };
-        self.judge(&identity, caller, path, &normal, op, register)
+        self.judge_cached(&identity, caller, path, &normal, op, register)
+    }
+
+    /// As [`judge`](Self::judge), answered from the cache when the same program asked the same
+    /// before and nothing the answer depends on changed since. A hit does again what the
+    /// request did the first time, besides the policy's evaluation: the agent feed and notes,
+    /// the signals and the deny count.
+    fn judge_cached(
+        &self,
+        identity: &Arc<ProcessIdentity>,
+        caller: &Caller,
+        path: &[u8],
+        normal: &NormalPath,
+        op: rules::Operation,
+        register: bool,
+    ) -> Verdict {
+        let generation = self.generation();
+        let key = Key {
+            uid: caller.uid,
+            pid: identity.pid,
+            start_ticks: identity.start_ticks,
+            program: identity.program,
+            op: operation_code(op),
+            path: path.to_vec(),
+        };
+        if let Some(replay) = self.cache.lookup(&key, identity, generation) {
+            self.cache.hits.fetch_add(1, Ordering::SeqCst);
+            if let Some(name) = &replay.agent {
+                self.note_agent(
+                    name,
+                    identity,
+                    path,
+                    normal,
+                    op,
+                    (replay.rule, replay.steering),
+                );
+            }
+            return if replay.rule == RuleVerdict::Allow {
+                Verdict::Allow
+            } else {
+                self.denied(identity, path, op);
+                Verdict::Deny
+            };
+        }
+        self.cache.misses.fetch_add(1, Ordering::SeqCst);
+        let (verdict, replay) = self.judge_replay(identity, caller, path, normal, op, register);
+        #[cfg(test)]
+        if let Some(hook) = &*self.cache.hook.lock().expect("hook") {
+            hook(self);
+        }
+        // An answer worked out while the policy or a scope changed is dropped, not kept.
+        if let Some(replay) = replay
+            && self.generation() == generation
+        {
+            self.cache.insert(key, identity, replay, generation);
+        }
+        verdict
     }
 
     /// The decision for a caller that is resolved: the policy's, with the agent tree's accesses
     /// fed and its writes noted (U1, M-24, M-6).
+    #[cfg(test)]
     fn judge(
         &self,
         identity: &ProcessIdentity,
@@ -284,6 +539,21 @@ impl PolicyDecision {
         op: rules::Operation,
         register: bool,
     ) -> Verdict {
+        self.judge_replay(identity, caller, path, normal, op, register)
+            .0
+    }
+
+    /// As [`judge`](Self::judge), with what a repeat of the request would have to do again when
+    /// the answer is one that may be kept (the policy's own `Allow` or `Deny`).
+    fn judge_replay(
+        &self,
+        identity: &ProcessIdentity,
+        caller: &Caller,
+        path: &[u8],
+        normal: &NormalPath,
+        op: rules::Operation,
+        register: bool,
+    ) -> (Verdict, Option<Replay>) {
         // Only a launcher scope the installed command line registered lets a profile grant.
         let vouched;
         let identity = if identity.evidence.scopes.is_empty()
@@ -310,6 +580,7 @@ impl PolicyDecision {
             )
         };
         let mut changed = Vec::new();
+        let mut keep = true;
         if let Some(name) = &agent {
             self.note_agent(name, identity, path, normal, op, (verdict, steering));
         } else if secret
@@ -318,19 +589,28 @@ impl PolicyDecision {
         {
             // A secret read in a project that holds an agent's unreviewed changes is asked
             // about, whatever the rules say (M-24).
+            // The answer depends on the taint, which an agent's writes change: not kept.
+            keep = false;
             if let Some(list) = self.prompts.tainted_changes(normal) {
                 verdict = RuleVerdict::Ask;
                 changed = changed_line(&list);
             }
         }
-        match verdict {
+        let replay =
+            (keep && matches!(verdict, RuleVerdict::Allow | RuleVerdict::Deny)).then(|| Replay {
+                agent: agent.clone(),
+                steering,
+                rule: verdict,
+            });
+        let answer = match verdict {
             RuleVerdict::Allow => Verdict::Allow,
             RuleVerdict::Ask => self.asked(identity, caller, path, op, register, changed),
             _ => {
                 self.denied(identity, path, op);
                 Verdict::Deny
             }
-        }
+        };
+        (answer, replay)
     }
 
     /// Feeds an access of an agent tree, notes a write it made as an unreviewed change and counts
@@ -596,6 +876,225 @@ mod tests {
     }
 
     const CAT_SECRET: &str = "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/cat\"]\n[[rule]]\npath = \"app/.env\"\nallow = [\"/usr/bin/cat\"]\n";
+
+    fn wrapped(who: ProcessIdentity) -> Arc<ProcessIdentity> {
+        Arc::new(who)
+    }
+
+    fn cached(
+        d: &PolicyDecision,
+        who: &Arc<ProcessIdentity>,
+        path: &[u8],
+        op: Operation,
+    ) -> Verdict {
+        let normal = NormalPath::parse(path).expect("path");
+        d.judge_cached(
+            who,
+            &me(),
+            path,
+            &normal,
+            operation(op).expect("known"),
+            false,
+        )
+    }
+
+    #[test]
+    fn the_same_program_asking_the_same_twice_is_answered_from_the_cache() {
+        let d = agents_on("version = 1\n");
+        let agent = wrapped(identity("/usr/bin/cat", 1, true));
+        assert_eq!(
+            cached(&d, &agent, b"app/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
+        assert_eq!(d.cache_stats().hits, 0);
+        assert_eq!(
+            cached(&d, &agent, b"app/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
+        let stats = d.cache_stats();
+        assert_eq!((stats.hits, stats.misses, stats.entries), (1, 1, 1));
+        // Another path, another operation or another program is a miss.
+        let _ = cached(&d, &agent, b"app/src/b.rs", Operation::Read);
+        let _ = cached(&d, &agent, b"app/src/a.rs", Operation::Write);
+        let other = wrapped(identity("/usr/bin/cat", 2, true));
+        let _ = cached(&d, &other, b"app/src/a.rs", Operation::Read);
+        assert_eq!(d.cache_stats().hits, 1);
+    }
+
+    #[test]
+    fn a_hit_feeds_and_counts_as_a_miss_does() {
+        let d = agents_on("version = 1\n");
+        let agent = wrapped(identity("/usr/bin/cat", 1, true));
+        for _ in 0..3 {
+            assert_eq!(
+                cached(&d, &agent, b"app/src/a.rs", Operation::Read),
+                Verdict::Allow
+            );
+            assert_eq!(
+                cached(&d, &agent, b"app/.env", Operation::Read),
+                Verdict::Deny
+            );
+        }
+        assert_eq!(d.cache_stats().hits, 4);
+        // Every access is in the feed, hit or not, with its answer.
+        let feed = d.prompts.agent_feed("claude-code", 10);
+        assert_eq!(feed.len(), 6);
+        assert_eq!(feed.iter().filter(|e| e.allowed).count(), 3);
+        // Every denial is counted for the log, hit or not.
+        let denied: u64 = d
+            .prompts
+            .take_summaries_at(u64::MAX / 2)
+            .iter()
+            .map(|s| s.count)
+            .sum();
+        assert_eq!(denied, 3);
+    }
+
+    #[test]
+    fn an_ask_is_never_cached() {
+        let d = PolicyDecision::new(Policy::default()).expect("resolver");
+        let plain = wrapped(identity("/usr/bin/cat", 2, false));
+        for _ in 0..3 {
+            assert_eq!(
+                cached(&d, &plain, b"src/main.rs", Operation::Read),
+                Verdict::Ask
+            );
+        }
+        let stats = d.cache_stats();
+        assert_eq!((stats.hits, stats.entries), (0, 0));
+    }
+
+    #[test]
+    fn a_secret_read_that_a_taint_could_turn_into_an_ask_is_never_cached() {
+        let d = agents_on(CAT_SECRET);
+        let plain = wrapped(identity("/usr/bin/cat", 2, false));
+        assert_eq!(
+            cached(&d, &plain, b"app/.env", Operation::Read),
+            Verdict::Allow
+        );
+        assert_eq!(
+            cached(&d, &plain, b"app/.env", Operation::Read),
+            Verdict::Allow
+        );
+        assert_eq!(d.cache_stats().hits, 0);
+    }
+
+    #[test]
+    fn a_new_policy_a_new_text_and_an_invalidation_each_drop_the_answers() {
+        let d = agents_on("version = 1\n");
+        let plain = wrapped(identity("/usr/bin/cat", 2, false));
+        let ask = |d: &PolicyDecision| cached(d, &plain, b"app/src/a.rs", Operation::Read);
+        let allow_cat = "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/cat\"]\n";
+        d.replace_policy(Policy::parse(allow_cat.as_bytes()).expect("policy"));
+        assert_eq!(ask(&d), Verdict::Allow);
+        assert_eq!(ask(&d), Verdict::Allow);
+        assert_eq!(d.cache_stats().hits, 1);
+        // The user takes the rule back: the next answer is the new policy's, at once.
+        d.replace_policy(Policy::parse(b"version = 1\n").expect("policy"));
+        assert_eq!(ask(&d), Verdict::Ask, "a stale Allow was served");
+        d.replace_policy(Policy::parse(allow_cat.as_bytes()).expect("policy"));
+        assert_eq!(ask(&d), Verdict::Allow);
+        let before = d.cache_stats().misses;
+        d.set_text(b"x".to_vec(), [1; 32]);
+        assert_eq!(ask(&d), Verdict::Allow);
+        assert_eq!(d.cache_stats().misses, before + 1, "set_text drops them");
+        let _ = ask(&d);
+        let before = d.cache_stats().misses;
+        d.invalidate();
+        assert_eq!(d.cache_stats().entries, 0);
+        let _ = ask(&d);
+        assert_eq!(d.cache_stats().misses, before + 1);
+    }
+
+    #[test]
+    fn a_change_of_an_agents_scope_drops_the_answers() {
+        let d = agents_on("version = 1\n");
+        let agent = wrapped(identity("/usr/bin/cat", 1, true));
+        assert_eq!(
+            cached(&d, &agent, b"app/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
+        // The scope is forgotten: the same caller is no longer vouched for, so its profile
+        // grant is gone.
+        d.prompts.scopes.prune(|_, _| false);
+        assert_eq!(
+            cached(&d, &agent, b"app/src/a.rs", Operation::Read),
+            Verdict::Ask,
+            "a stale Allow was served after the scope went"
+        );
+    }
+
+    #[test]
+    fn an_identity_that_differs_in_any_fact_is_not_answered_from_the_entry() {
+        let d = agents_on("version = 1\n");
+        let agent = identity("/usr/bin/cat", 1, true);
+        let first = wrapped(agent.clone());
+        assert_eq!(
+            cached(&d, &first, b"app/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
+        // The same process and program, now with a launch fact it did not have.
+        let mut changed = agent;
+        changed
+            .launch
+            .insert(crypthix_policy::identity::LaunchFlag::UnparsedArguments);
+        let changed = wrapped(changed);
+        let _ = cached(&d, &changed, b"app/src/a.rs", Operation::Read);
+        assert_eq!(d.cache_stats().hits, 0);
+        // The same process with another start time is another process (PID reuse).
+        let mut reused = (*first).clone();
+        reused.start_ticks += 1;
+        let _ = cached(&d, &wrapped(reused), b"app/src/a.rs", Operation::Read);
+        assert_eq!(d.cache_stats().hits, 0);
+    }
+
+    #[test]
+    fn the_cache_is_bounded_in_size_and_in_age() {
+        let d = agents_on("version = 1\n").with_cache_limits(4, std::time::Duration::from_secs(60));
+        let agent = wrapped(identity("/usr/bin/cat", 1, true));
+        for n in 0..20 {
+            let path = format!("app/src/{n}.rs");
+            let _ = cached(&d, &agent, path.as_bytes(), Operation::Read);
+            assert!(d.cache_stats().entries <= 4, "{}", d.cache_stats().entries);
+        }
+        let d = agents_on("version = 1\n").with_cache_limits(4, std::time::Duration::ZERO);
+        let _ = cached(&d, &agent, b"app/src/a.rs", Operation::Read);
+        let _ = cached(&d, &agent, b"app/src/a.rs", Operation::Read);
+        assert_eq!(d.cache_stats().hits, 0, "an entry past its age is not used");
+    }
+
+    #[test]
+    fn an_answer_worked_out_under_an_older_policy_is_not_kept() {
+        let d = agents_on("version = 1\n");
+        let plain = wrapped(identity("/usr/bin/cat", 2, false));
+        let allow_cat = "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/cat\"]\n";
+        // A change lands while an answer is being worked out: the hook runs between the
+        // generation read at the start and the insert at the end.
+        let once = std::sync::atomic::AtomicBool::new(true);
+        d.set_test_hook(Box::new(move |d| {
+            if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                d.replace_policy(Policy::parse(allow_cat.as_bytes()).expect("policy"));
+            }
+        }));
+        assert_eq!(
+            cached(&d, &plain, b"app/src/a.rs", Operation::Read),
+            Verdict::Ask
+        );
+        assert_eq!(d.cache_stats().entries, 0, "the late answer was kept");
+        assert_eq!(
+            cached(&d, &plain, b"app/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn the_same_process_asking_through_the_resolver_is_answered_from_the_cache() {
+        let d = PolicyDecision::new(Policy::default()).expect("resolver");
+        for _ in 0..5 {
+            assert_eq!(d.decide(&me(), b".env", Operation::Read), Verdict::Deny);
+        }
+        assert!(d.cache_stats().hits >= 3, "{:?}", d.cache_stats());
+    }
 
     #[test]
     fn the_name_of_a_program_is_what_follows_the_last_slash() {

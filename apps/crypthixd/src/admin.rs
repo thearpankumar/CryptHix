@@ -250,7 +250,15 @@ impl UserState {
     ///
     /// If a thread panicked while it held them, which is a bug.
     pub fn register(&self, decision: Arc<PolicyDecision>, file: PathBuf) {
-        *self.decision.lock().expect("decision is not poisoned") = Some(decision);
+        let old = self
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .replace(decision);
+        // A mount that is replaced (the vault was locked and unlocked) leaves nothing behind.
+        if let Some(old) = old {
+            old.invalidate();
+        }
         *self.file.lock().expect("file is not poisoned") = Some(file);
     }
 }
@@ -858,6 +866,16 @@ impl Admin {
         };
         match user.prompts.queue.resolve(id, uid, how, now) {
             Ok(subject) => {
+                // An approval or a refusal changes what the program may do next: no answer
+                // worked out before it is used after it.
+                if let Some(decision) = user
+                    .decision
+                    .lock()
+                    .expect("decision is not poisoned")
+                    .as_ref()
+                {
+                    decision.invalidate();
+                }
                 if answer == Answer::Always {
                     user.prompts
                         .queue

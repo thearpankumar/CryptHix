@@ -38,6 +38,7 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct ScopeRegistry {
     entries: Mutex<Vec<Entry>>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 /// Each launcher-named segment of `cgroup` with the identity `stat` gives for the path up to it.
@@ -120,6 +121,8 @@ impl ScopeRegistry {
         }
         let mut entries = self.entries();
         entries.retain(|e| e.path != path);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if entries.len() >= MAX_SCOPES {
             return Err(ScopeError::Full);
         }
@@ -162,7 +165,20 @@ impl ScopeRegistry {
 
     /// Forgets every scope that `alive` says is gone or has another inode now.
     pub fn prune(&self, alive: impl Fn(&str, u64) -> bool) {
-        self.entries().retain(|e| alive(&e.path, e.id));
+        let mut entries = self.entries();
+        let before = entries.len();
+        entries.retain(|e| alive(&e.path, e.id));
+        if entries.len() != before {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A number that changes whenever the set of scopes does (a scope registered or forgotten),
+    /// so a decision made from the scopes can be told from one made before the change.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many scopes are registered.
@@ -180,6 +196,20 @@ impl ScopeRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_generation_moves_when_a_scope_is_registered_or_forgotten() {
+        let scopes = ScopeRegistry::new();
+        let start = scopes.generation();
+        let path = "/app.slice/crypthix-agent-claude-code-1a2b.scope";
+        scopes.register(path, 5, (1, 1)).expect("registers");
+        let registered = scopes.generation();
+        assert_ne!(registered, start);
+        scopes.prune(|_, _| true);
+        assert_eq!(scopes.generation(), registered, "nothing was forgotten");
+        scopes.prune(|_, _| false);
+        assert_ne!(scopes.generation(), registered);
+    }
+
     use super::*;
 
     const LAUNCHER: Launcher = (100, 5000);
