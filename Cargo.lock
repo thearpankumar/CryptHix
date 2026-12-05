@@ -551,8 +551,12 @@ dependencies = [
 name = "crypthix-snapshot"
 version = "0.0.0"
 dependencies = [
+ "crypthix-core",
  "crypthix-crypto",
+ "crypthix-keys",
+ "crypthix-store",
  "crypthix-types",
+ "crypthix-vault",
  "serde",
  "serde_json",
 ]
