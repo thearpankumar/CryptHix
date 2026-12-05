@@ -8,7 +8,9 @@ Type=simple
 # Each process sets its own sandbox (no_new_privs, Landlock, a seccomp allowlist). Where the
 # kernel lacks Landlock the daemon runs in Degraded mode and `crypthix status` says so; add
 # --require-landlock to refuse to start there, and --require-binary-integrity to refuse to
-# start unless every daemon executable is root-owned, not writable by others and has fs-verity.
+# start unless every daemon executable is root-owned, not writable by others and has fs-verity
+# or an IMA signature the kernel enforces. The helper is looked for at /usr/bin/crypthix-helper;
+# --helper-exe PATH names another.
 ExecStart=/usr/bin/crypthixd --store-root /var/lib/crypthix --socket /run/crypthix/api.sock
 Restart=on-failure
 # A start that says the system cannot give secret memory (exit 1) is not retried at once.
