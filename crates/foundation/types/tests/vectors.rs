@@ -276,3 +276,30 @@ fn tv_17_versions() {
         },
     );
 }
+
+/// TV-24: the snapshot lock state of a signed root (format spec 14.1, v0.56).
+#[test]
+fn tv24_snapshot_lock() {
+    use crypthix_types::snapshot_lock::SnapshotLock;
+    run_set("tv-24-snapshot-lock.json", "TV-24", |group, inputs| {
+        assert_eq!(group, "SnapshotLock");
+        let lock = SnapshotLock::parse(&hex(&inputs["cbor"]))?;
+        // A lock that reads writes back to a map that reads to the same lock.
+        assert_eq!(
+            SnapshotLock::parse(&lock.to_bytes()?)?,
+            lock,
+            "a lock survives a write"
+        );
+        Ok(())
+    });
+    // The counts the file names for a lock that reads.
+    let file = vector_file("tv-24-snapshot-lock.json");
+    for test in file["testGroups"][0]["tests"].as_array().expect("tests") {
+        if test["expect"] != "Ok" {
+            continue;
+        }
+        let lock = SnapshotLock::parse(&hex(&test["inputs"]["cbor"])).expect("reads");
+        assert_eq!(test["pending"], lock.pending.len(), "{}", test["comment"]);
+        assert_eq!(test["holds"], lock.holds.len(), "{}", test["comment"]);
+    }
+}

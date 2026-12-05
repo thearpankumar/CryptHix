@@ -4,7 +4,7 @@
 //! delay is signed state and never a file of its own. This module only reads and writes the
 //! bytes and checks their bounds; what the numbers mean is `crypthix-snapshot`'s.
 
-use crate::cbor::{Decoder, Encoder};
+use crate::cbor::{Decoder, Document, Encoder, Limits};
 use crate::format_error::FormatError;
 use crate::id::SnapshotSeq;
 
@@ -196,6 +196,28 @@ impl SnapshotLock {
         };
         lock.validate()?;
         Ok(lock)
+    }
+
+    /// Reads the lock from the bytes of its map alone, within the limits of format 0: the
+    /// bounded parser the vectors and the fuzz target run.
+    ///
+    /// # Errors
+    ///
+    /// As [`SnapshotLock::read`], and the errors of the document limits.
+    pub fn parse(bytes: &[u8]) -> Result<Self, FormatError> {
+        let document = Document::parse(bytes, &Limits::FORMAT_0)?;
+        Self::read(document.root())
+    }
+
+    /// The bytes of the lock's map, written the way [`SnapshotLock::parse`] reads them.
+    ///
+    /// # Errors
+    ///
+    /// As [`SnapshotLock::write`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        let mut encoder = Encoder::new();
+        self.write(&mut encoder)?;
+        encoder.finish(&Limits::FORMAT_0)
     }
 
     /// The rules of the content, shared by reader and writer.

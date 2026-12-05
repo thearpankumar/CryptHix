@@ -78,6 +78,7 @@ jobs:
           - job_open
           - log_segment
           - snapshot_open
+          - snapshot_lock
           - vault_read
           - api_message
           - policy_toml

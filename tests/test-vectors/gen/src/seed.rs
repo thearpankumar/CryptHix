@@ -96,6 +96,8 @@ pub enum SeedTarget {
     /// signed body of a record (mode 1), which the target signs itself, or the CBOR of one entry
     /// of the snapshot tree (mode 2).
     SnapshotOpen,
+    /// The snapshot lock state of a root (TV-24).
+    SnapshotLock,
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
     /// key, a vault ID and a certificate or a device set.
     TrustFile,
@@ -143,6 +145,7 @@ impl SeedTarget {
             SeedTarget::TrustFile => &["trust_open"],
             SeedTarget::LogSegment => &["log_segment"],
             SeedTarget::SnapshotOpen => &["snapshot_open"],
+            SeedTarget::SnapshotLock => &["snapshot_lock"],
         }
     }
 }
@@ -1251,6 +1254,7 @@ pub fn seeds() -> Vec<Seed> {
     out.extend(fixed_seeds());
     out.extend(crate::root_seeds::seeds());
     out.extend(crate::tv23::seeds());
+    out.extend(crate::tv24::seeds());
     out.extend(vault_read_seeds());
     out
 }

@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 42] = [
+const MIN_SEEDS: [(&str, usize); 43] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -82,6 +82,8 @@ const MIN_SEEDS: [(&str, usize); 42] = [
     // TV-19: every segment file of the set, each rule of an entry and of a segment broken once.
     ("log_segment", 115),
     ("snapshot_open", 98),
+    // TV-24: every lock of the set, each rule of the pending changes and holds broken once.
+    ("snapshot_lock", 39),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
     ("api_message", 101),
@@ -709,6 +711,32 @@ fn index_entry_on_inputs_that_open() {
     let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
     // Every bit of an entry: most flips break a rule, some give another valid entry.
     base_and_flips("index entry", &bytes, 0..bytes.len() * 8, accepts_entry);
+}
+
+#[test]
+fn snapshot_lock_on_inputs_that_open() {
+    use crypthix_types::snapshot_lock::SnapshotLock;
+
+    let seeds = seeds();
+    // The locks of the set that read, among them 64 pending changes and 64 holds.
+    for number in [1, 2, 3, 4, 5, 6, 7, 8, 10] {
+        let name = format!("tv-24-{number:04}");
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        assert!(
+            SnapshotLock::parse(&seed.bytes).is_ok(),
+            "{name} should read"
+        );
+        crypthix_fuzz_harness::snapshot_lock(&seed.bytes);
+    }
+    // And one the rules refuse, which reads as an error and is not a panic.
+    let refused = seeds
+        .iter()
+        .find(|seed| seed.name == "tv-24-0009")
+        .expect("65 pending");
+    assert!(SnapshotLock::parse(&refused.bytes).is_err());
 }
 
 #[test]

@@ -257,6 +257,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "snapshot_lock"
+path = "fuzz_targets/snapshot_lock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "snapshot_open"
 path = "fuzz_targets/snapshot_open.rs"
 test = false

@@ -1,6 +1,5 @@
 //! The list of fuzz targets.
 
-use crate::snapshot_open;
 use crate::{
     admin_details, api_message, candidate_read, cli_args, fuse_request, helper_request,
     policy_path, policy_toml, proc_text, verity_text,
@@ -13,12 +12,13 @@ use crate::{
     shard_open, store_key, table_load, table_structure, tree_node, tree_read, vault_read,
     verifying_key,
 };
+use crate::{snapshot_lock, snapshot_open};
 
 /// A fuzz target body: panics when a property fails on the input.
 pub type Target = fn(&[u8]);
 
 /// Every target, by the name its fuzz binary and regression directory use.
-pub const TARGETS: [(&str, Target); 43] = [
+pub const TARGETS: [(&str, Target); 44] = [
     ("preamble", preamble),
     ("cbor_document", cbor_document),
     ("cbor_differential", cbor_differential),
@@ -54,6 +54,7 @@ pub const TARGETS: [(&str, Target); 43] = [
     ("job_open", job_open),
     ("log_segment", log_segment),
     ("snapshot_open", snapshot_open),
+    ("snapshot_lock", snapshot_lock),
     ("api_message", api_message),
     ("policy_toml", policy_toml),
     ("policy_path", policy_path),
