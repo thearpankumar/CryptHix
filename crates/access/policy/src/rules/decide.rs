@@ -253,7 +253,7 @@ impl Policy {
         }
         // A variable the check does not know steers nothing it knows of, which is enough for an
         // ordinary grant and not for a secret (M-17).
-        // The same goes for a search path folder anyone can write (F-112).
+        // The same goes for a search path folder anyone can write (R-34 (9)).
         if launch.contains(LaunchFlag::UnlistedVariable)
             || launch.contains(LaunchFlag::UnsafeSearchPath)
         {
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(read(&policy, &operands, ".ssh/id_rsa").0, Verdict::Allow);
     }
 
-    // F-112, R-34 (9): a search path folder anyone can write is like a variable of no known
+    // R-34 (9): a search path folder anyone can write is like a variable of no known
     // family: harmless for an ordinary grant, fatal for a secret.
     #[test]
     fn an_unsafe_search_path_withdraws_a_secret_grant_but_not_an_ordinary_one() {

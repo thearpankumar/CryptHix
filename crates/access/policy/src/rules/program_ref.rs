@@ -262,7 +262,7 @@ fn parents_protected(path: &[u8]) -> bool {
 /// Whether `dir`, a folder of a search path, can hold only what root put there: every folder
 /// above it is a root-owned folder, not a link, that only root can write, and the folder it
 /// names (through a link that lies in such a folder, as `/bin` does) is root-owned and closed to
-/// group and others too (F-112, the same rule as for an executable).
+/// group and others too (the same rule as for an executable).
 pub(crate) fn search_dir_is_protected(dir: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;

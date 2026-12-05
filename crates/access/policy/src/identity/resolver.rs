@@ -102,7 +102,7 @@ impl HomeCache {
 
 /// What was found about the folders of search paths, kept for two seconds: the folders that
 /// matter are root's, which only root changes, and a user-writable folder stays one until root
-/// acts, so a stale answer can only be too strict for a moment (F-112). One resolution would
+/// acts, so a stale answer can only be too strict for a moment. One resolution would
 /// otherwise cost a dozen `stat` calls for each folder and its parents.
 #[derive(Debug, Default)]
 struct SearchCache {
@@ -970,7 +970,7 @@ mod tests {
         assert_eq!(result, Err(IdentityError::Changed));
     }
 
-    // F-112: the resolver asks the file system about every folder of the child's `PATH`.
+    // The resolver asks the file system about every folder of the child's `PATH`.
     #[test]
     fn a_search_path_folder_that_users_can_write_is_flagged() {
         for (path, unsafe_path) in [

@@ -84,8 +84,8 @@ pub enum LaunchFlag {
     /// or reaches its bus elsewhere.
     ForeignLocation,
     /// A folder of the search path (`PATH`) is not a plain, absolute folder that only root can
-    /// write, so another program can sit behind the plain name a trusted program starts (F-112,
-    /// R-34 (9)). Harmless for an ordinary grant: it withdraws a secret grant, a secret ask and a
+    /// write, so another program can sit behind the plain name a trusted program starts (R-34 (9)).
+    /// Harmless for an ordinary grant: it withdraws a secret grant, a secret ask and a
     /// steering write.
     UnsafeSearchPath,
 }
@@ -1700,7 +1700,7 @@ mod tests {
         flags
     }
 
-    // F-112, CWE-427: a search path folder anyone but root can write puts another program
+    // R-34 (9), CWE-427: a search path folder anyone but root can write puts another program
     // behind a plain name a trusted program starts.
     #[test]
     fn a_search_path_folder_that_is_not_root_s_withdraws_secret_grants() {
