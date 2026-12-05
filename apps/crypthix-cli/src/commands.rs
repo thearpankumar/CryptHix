@@ -47,14 +47,19 @@ pub fn run(
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
     // A daemon that answers is used for everything but `init` and the usage text.
-    if !matches!(command, Command::Help | Command::Init { .. })
-        && let Some(mut client) = crate::daemon::connect(global)?
+    if !matches!(
+        command,
+        Command::Help | Command::Init { .. } | Command::SecretsImport { .. }
+    ) && let Some(mut client) = crate::daemon::connect(global)?
     {
         return crate::daemon::run(&mut client, global, command, out);
     }
     match command {
         Command::Help => write_all(out, crate::args::USAGE.as_bytes()),
         Command::Init { generate } => init(global, /* generated */ *generate, out, err),
+        Command::SecretsImport { root, files } => {
+            secrets_import(global, root.as_deref(), files, out, err)
+        }
         Command::Put {
             source,
             path,
@@ -501,6 +506,40 @@ fn put(
         out,
         &format!("committed root {}\n", landed.root.root_seq().get()),
     )
+}
+
+fn secrets_import(
+    global: &Global,
+    root: Option<&Path>,
+    files: &[PathBuf],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    use crate::secrets_import::{Target, import};
+
+    let root = match root {
+        Some(root) => root.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| io_failed("the working folder", &e))?,
+    };
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let mut target = Target {
+        backend: &session.backend,
+        fs: &session.fs,
+        opened: &mut session.opened,
+        lock,
+    };
+    let outcome = import(&mut target, &root, files, now(), &mut |_| Ok(()), out, err)?;
+    if outcome.refused > 0 {
+        return Err(CliError::Failed(format!(
+            "{} file(s) refused and left where they are",
+            outcome.refused
+        )));
+    }
+    Ok(())
 }
 
 fn get(

@@ -29,4 +29,6 @@ pub mod raw_out;
 #[cfg(target_os = "linux")]
 pub mod secret_input;
 #[cfg(target_os = "linux")]
+pub mod secrets_import;
+#[cfg(target_os = "linux")]
 pub use crypthix_vault::session;

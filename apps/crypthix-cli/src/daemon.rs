@@ -163,9 +163,9 @@ pub fn run(
                 ),
             )
         }
-        Command::Init { .. } | Command::Help => Err(CliError::Failed(
-            "this command does not go through the daemon".to_owned(),
-        )),
+        Command::Init { .. } | Command::SecretsImport { .. } | Command::Help => Err(
+            CliError::Failed("this command does not go through the daemon".to_owned()),
+        ),
     }
 }
 

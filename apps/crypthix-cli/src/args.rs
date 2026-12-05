@@ -73,6 +73,13 @@ pub enum Command {
         /// The mount point.
         path: PathBuf,
     },
+    /// Move secret files into the vault and remove them from the disk (direct mode only).
+    SecretsImport {
+        /// The folder the vault paths are taken below; none means the working directory.
+        root: Option<PathBuf>,
+        /// The files, as absolute paths.
+        files: Vec<PathBuf>,
+    },
     /// The usage text.
     Help,
 }
@@ -91,9 +98,11 @@ commands:\n\
   lock                               make the daemon drop the vault's keys\n\
   mount <dir>                        mount the vault at a directory of yours (daemon, root helper)\n\
   unmount <dir>                      take the mount down\n\
+  secrets import [--root=DIR] <file>...  move secret files into the vault, then overwrite and\n\
+                                     remove them (this process only, never the daemon)\n\
 \n\
 When the daemon's socket (--socket, CRYPTHIX_SOCKET or /run/crypthix/api.sock) answers, every\n\
-command but init goes through it; --direct opens the vault in this process instead.\n\
+command but init and secrets import goes through it; --direct opens the vault in this process instead.\n\
 \n\
 A root rotation (a copy into a new vault with every blob sealed again) needs E8 and is not\n\
 offered yet. The passphrase is read without echo from the terminal, or one line from standard\n\
@@ -128,6 +137,44 @@ fn mount_command(which: &str, dir: &str) -> Result<Command, CliError> {
         Command::Mount { path }
     } else {
         Command::Unmount { path }
+    })
+}
+
+/// Refuses a flag the command does not take; returns the folder of `secrets --root=`.
+fn check_flags<'a>(command: &str, flags: &[&'a String]) -> Result<Option<&'a str>, CliError> {
+    let mut root = None;
+    for flag in flags {
+        if command == "secrets"
+            && let Some(dir) = flag.strip_prefix("--root=")
+        {
+            root = Some(dir);
+            continue;
+        }
+        let known: &[&str] = match command {
+            "init" => &["--generate-passphrase"],
+            "put" => &["--secret"],
+            "get" => &["--force"],
+            "rotate" => &["--root"],
+            _ => &[],
+        };
+        if !known.contains(&flag.as_str()) {
+            return Err(usage(&format!("unknown option {flag} for {command}")));
+        }
+    }
+    Ok(root)
+}
+
+fn import_command(root: Option<&str>, files: &[&String]) -> Result<Command, CliError> {
+    let absolute = |text: &str| {
+        std::path::absolute(text)
+            .map_err(|e| usage(&format!("a path cannot be made absolute: {e}")))
+    };
+    Ok(Command::SecretsImport {
+        root: root.map(absolute).transpose()?,
+        files: files
+            .iter()
+            .map(|f| absolute(f))
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -201,18 +248,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         }
     }
     let has = |name: &str| flags.iter().any(|f| f.as_str() == name);
-    for flag in &flags {
-        let known: &[&str] = match command.as_str() {
-            "init" => &["--generate-passphrase"],
-            "put" => &["--secret"],
-            "get" => &["--force"],
-            "rotate" => &["--root"],
-            _ => &[],
-        };
-        if !known.contains(&flag.as_str()) {
-            return Err(usage(&format!("unknown option {flag} for {command}")));
-        }
-    }
+    let root = check_flags(&command, &flags)?;
     let command = match (command.as_str(), positional.as_slice()) {
         ("init", []) => Command::Init {
             generate: has("--generate-passphrase"),
@@ -235,9 +271,12 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("unlock", []) => Command::Unlock,
         ("lock", []) => Command::Lock,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
+        ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
+            import_command(root, files)?
+        }
         (
             name @ ("init" | "put" | "get" | "verify" | "rotate" | "status" | "unlock" | "lock"
-            | "mount" | "unmount"),
+            | "mount" | "unmount" | "secrets"),
             _,
         ) => {
             return Err(usage(&format!("wrong arguments for {name}")));
@@ -416,6 +455,28 @@ mod tests {
         ] {
             let error = parsed(bad).expect_err("refused");
             assert_eq!(error.exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn secrets_import_takes_files_and_a_root() {
+        let (_, c) =
+            parsed(&["secrets", "import", "--root=/h", "/h/.env", "/h/k.pem"]).expect("parses");
+        assert_eq!(
+            c,
+            Command::SecretsImport {
+                root: Some(PathBuf::from("/h")),
+                files: vec![PathBuf::from("/h/.env"), PathBuf::from("/h/k.pem")],
+            }
+        );
+        for bad in [
+            &["secrets"][..],
+            &["secrets", "import"],
+            &["secrets", "export", "a"],
+            &["secrets", "import", "--force", "a"],
+            &["import", "--root=/h", "a"],
+        ] {
+            assert_eq!(parsed(bad).expect_err("usage").exit_code(), 2, "{bad:?}");
         }
     }
 }
