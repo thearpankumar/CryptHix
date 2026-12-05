@@ -1,7 +1,8 @@
 //! What each daemon process may reach: its disk paths and system calls (O2, M-13, M-29, M-56).
 //!
-//! Every process calls [`apply`] with its own profile after the setup that needs more (the key
-//! holder's secret memory, the front's socket and children) and before it reads a byte of
+//! Every process calls [`crypthix_hardening::sandbox::apply`] with its own profile after the
+//! setup that needs more (the key holder's secret memory, the front's socket and children) and
+//! before it reads a byte of
 //! untrusted input or starts a thread, since Landlock and seccomp hold for the calling thread and
 //! what it starts afterwards. No profile lets a process start another: `execve`, `fork` and
 //! `vfork` are refused by the allowlist, so a compromised process cannot run a program.
