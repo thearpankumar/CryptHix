@@ -1,3 +1,63 @@
-# VS Code extension
+# CryptHix for VS Code
 
-TypeScript extension that talks to `crypthix-api` over the local socket. Planned for Phase 2 (A5).
+A TypeScript extension for the CryptHix daemon (backlog A5). It talks to the daemon's local API
+(JSON on the user socket, each message behind a 4-byte big-endian length, `/run/crypthix/api.sock`
+by default) and shows:
+
+- the lock state and the hardening mode (M-13), in the status bar and the status view;
+- the pending prompts, with Approve once, Approve always and Deny or revoke;
+- the blocked-access feed: what each agent was denied (polled every few seconds) and the denial
+  summaries of the log (polled once a minute, since the log walks the whole chain);
+- an editor for agent profiles;
+- "Rotate now".
+
+## What it never does (M-26)
+
+The extension never sends an answer to a prompt and never holds or asks for the passphrase.
+Approve and Revoke open a terminal and type `crypthix approve <id> once|always|deny` without
+pressing Enter: the user checks the line and runs it, and the daemon accepts the answer only from
+the installed `crypthix` on a terminal of the user (`crypthixd::admin::is_approver`). The profile
+editor writes a proposed `[[agent]]` table to a file only the user can read and types
+`crypthix agent add '<file>'`; that command shows the table, asks for presence and puts it in the
+policy, the log and the policy hash. The API client names only `status`, `log`, `prompts`,
+`agent_feed`, `mount_status` and `rotate`; every other method cannot be sent from this code. `rotate`
+is sent after a confirmation, as any process of the same user can send it.
+
+What the extension cannot stop: every extension in the editor shares one process and one user. Another
+extension can call the same API socket and can type into a terminal. Answers still need what the
+docs require (presence for an always answer, a terminal and the installed command for any answer).
+See R-70 in the threat model.
+
+## Safety of what it reads
+
+- Each answer is cut off by its length header at 64 KiB before any of it is parsed, and the whole
+  exchange has a deadline, so a daemon that is silent or trickles bytes cannot hold it.
+- Daemon text (paths, program names) is untrusted: control and direction characters become `?`
+  and long text is cut before it is shown. There is no webview, so no HTML is built from it.
+- Nothing is evaluated. There is no network code and no telemetry.
+- Setting `crypthix.socketPath` is read from machine settings only, so a workspace cannot point
+  the extension at another socket.
+
+## Build and test
+
+```
+npm ci --ignore-scripts
+npx tsc --noEmit -p .
+npm test
+npm run bench        # the status view refreshes in under 50 ms against a fake daemon
+```
+
+The tests use Node's built-in runner on the pure modules (protocol client against a fake socket
+server, view models, command text). There is no extension host test, no bundler and no packaging
+tool; npm runs only here and always with `--ignore-scripts`.
+
+## Development dependencies
+
+No runtime dependency: the extension uses Node and the editor's own API. All three are development
+dependencies, pinned to an exact version, with the lockfile (and its integrity hashes) committed.
+
+- `typescript` compiles the code to JavaScript and checks the types (`tsc`). Apache-2.0.
+- `@types/vscode` holds the types of the editor API, so the code is checked against the version
+  the extension supports (`engines.vscode`). MIT.
+- `@types/node` holds the types of Node's built-in modules (`node:net`, `node:test`, ...).
+  MIT; its only dependency is `undici-types`.
