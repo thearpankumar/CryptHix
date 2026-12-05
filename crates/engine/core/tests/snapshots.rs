@@ -211,3 +211,43 @@ fn the_walk_of_a_root_with_snapshots_reaches_the_tree_nodes() {
     let with = list(300);
     assert!(counts(Some(&with)) > counts(None));
 }
+
+#[test]
+fn a_set_whose_count_is_not_its_entries_is_refused_on_read() {
+    // The count the root names is bound to the tree it names: one too many or too few, zero or
+    // over the bound, is refused before or after the walk and never read as the list it claims.
+    for size in [1_u64, 300] {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let root = first(&vault, &backend, &list(size));
+        let tree = root.snapshot_set().expect("tree").clone();
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Uncached,
+            None,
+        )
+        .expect("opens");
+        let with = |count: u64| {
+            let mut changed = tree.clone();
+            changed.count = count;
+            reader.snapshot_entries(Some(&changed))
+        };
+        assert_eq!(with(size).expect("the real count reads").len() as u64, size);
+        for wrong in [size + 1, size - 1] {
+            if wrong != 0 {
+                assert!(with(wrong).is_err(), "size {size} read as {wrong}");
+            }
+        }
+        assert!(
+            matches!(with(0), Err(e) if e.to_string().contains("zero") || format!("{e:?}").contains("ZeroValue")),
+            "a zero count"
+        );
+        let over = u64::try_from(MAX_SNAPSHOTS).expect("fits") + 1;
+        assert!(
+            matches!(with(over), Err(e) if format!("{e:?}").contains("Limit")),
+            "over the bound"
+        );
+    }
+}
