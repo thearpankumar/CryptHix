@@ -237,6 +237,16 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Registers the control group that `crypthix agent run` made for an agent, by its path and
+    /// the inode of its directory, so that the daemon lets the profile's code access grant to
+    /// the tree in it. Only the installed command line on a terminal, outside every
+    /// agent tree, may send it.
+    AgentScope {
+        /// The cgroup path of the scope, as `/proc/<pid>/cgroup` shows it.
+        cgroup: String,
+        /// The inode of the scope's directory, at most [`MAX_ID`].
+        id: u64,
+    },
     /// The standing approvals of the user's policy: the rules that only grant, which
     /// [`Request::Revoke`] takes back (A5, A14).
     Rules,
@@ -302,6 +312,7 @@ impl Request {
             | Request::Rules
             | Request::Revoke { .. }
             | Request::AgentFeed { .. }
+            | Request::AgentScope { .. }
             | Request::Review { polkit: true }
             | Request::AgentAdd { polkit: true, .. }
             | Request::Approve { .. } => 0,
@@ -363,6 +374,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "revoke" => &["rule", "policy"],
         "approve" => &["prompt", "answer", "polkit"],
         "agent_feed" => &["agent"],
+        "agent_scope" => &["cgroup", "scope_id"],
         "review" => &["polkit"],
         "agent_add" => &["section", "polkit"],
         "unlock" => &["recovery"],
@@ -422,6 +434,13 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "review" => Request::Review {
             polkit: flag("polkit")?,
         },
+        "agent_scope" => Request::AgentScope {
+            cgroup: text(&value, "cgroup")?.to_owned(),
+            id: match members.get("scope_id") {
+                Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
+                _ => return Err(RequestError::Schema),
+            },
+        },
         "agent_add" => Request::AgentAdd {
             section: text(&value, "section")?.to_owned(),
             polkit: flag("polkit")?,
@@ -475,6 +494,13 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         ),
         Request::AgentFeed { agent } => ("agent_feed", vec![("agent", Field::Str(agent.clone()))]),
         Request::Review { polkit } => ("review", vec![("polkit", Field::Bool(*polkit))]),
+        Request::AgentScope { cgroup, id } => (
+            "agent_scope",
+            vec![
+                ("cgroup", Field::Str(cgroup.clone())),
+                ("scope_id", Field::Int((*id).min(MAX_ID))),
+            ],
+        ),
         Request::AgentAdd { section, polkit } => (
             "agent_add",
             vec![
@@ -1101,10 +1127,55 @@ mod tests {
             },
             Request::Review { polkit: true },
             Request::Review { polkit: false },
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: 9,
+            },
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: MAX_ID,
+            },
         ] {
             let bytes = render_request(77, &request);
             assert_eq!(parse_request(&bytes), Ok((77, request)));
         }
+    }
+
+    #[test]
+    fn a_scope_registration_takes_its_two_keys_and_no_descriptor() {
+        let good = r#"{"id":1,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":5}"#;
+        assert_eq!(
+            parse_request(good.as_bytes()),
+            Ok((
+                1,
+                Request::AgentScope {
+                    cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                    id: 5
+                }
+            ))
+        );
+        for bad in [
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a"}"#,
+            r#"{"id":1,"method":"agent_scope","scope_id":5}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":-1}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":"5"}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":1,"scope_id":5}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":5,"x":1}"#,
+        ] {
+            assert_eq!(
+                parse_request(bad.as_bytes()),
+                Err(RequestError::Schema),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Request::AgentScope {
+                cgroup: "/a".into(),
+                id: 1
+            }
+            .descriptors(),
+            0
+        );
     }
 
     #[test]

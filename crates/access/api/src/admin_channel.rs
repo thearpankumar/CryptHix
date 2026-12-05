@@ -150,6 +150,20 @@ pub enum AdminAsk {
         /// The hash of the policy the number is for; another policy in force is refused.
         policy: [u8; 32],
     },
+    /// Check who asks and register the launcher scope at `cgroup` whose directory has the inode
+    /// `id`: only the installed command line on a terminal of the user, outside every
+    /// agent tree, may, and the decider checks the path and the inode against the control group
+    /// file system itself. The answer is [`AdminReply::Done`] or a refusal.
+    RegisterScope {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The scope's cgroup path.
+        cgroup: Vec<u8>,
+        /// The inode of the scope's directory.
+        id: u64,
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -274,6 +288,26 @@ fn array(r: &mut Reader<'_>) -> Result<[u8; 32], InternalError> {
     r.take(32)?.try_into().map_err(|_| InternalError)
 }
 
+/// The bytes of a message that holds only a user: its code and the user.
+fn put_user(out: &mut Vec<u8>, code: u8, uid: u32) {
+    out.push(code);
+    out.extend_from_slice(&uid.to_be_bytes());
+}
+
+/// The bytes of a [`AdminAsk::RegisterScope`].
+fn put_scope(
+    out: &mut Vec<u8>,
+    [uid, approver_pid]: [u32; 2],
+    id: u64,
+    cgroup: &[u8],
+) -> Result<(), InternalError> {
+    out.push(16);
+    out.extend_from_slice(&uid.to_be_bytes());
+    out.extend_from_slice(&approver_pid.to_be_bytes());
+    out.extend_from_slice(&id.to_be_bytes());
+    put_name(out, cgroup)
+}
+
 impl AdminAsk {
     /// The bytes.
     ///
@@ -283,10 +317,7 @@ impl AdminAsk {
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
         let mut out = Vec::new();
         match self {
-            AdminAsk::List { uid } => {
-                out.push(1);
-                out.extend_from_slice(&uid.to_be_bytes());
-            }
+            AdminAsk::List { uid } => put_user(&mut out, 1, *uid),
             AdminAsk::Prepare {
                 uid,
                 id,
@@ -313,14 +344,8 @@ impl AdminAsk {
                     out.extend_from_slice(hash);
                 }
             }
-            AdminAsk::Summaries { uid } => {
-                out.push(5);
-                out.extend_from_slice(&uid.to_be_bytes());
-            }
-            AdminAsk::Taint { uid } => {
-                out.push(8);
-                out.extend_from_slice(&uid.to_be_bytes());
-            }
+            AdminAsk::Summaries { uid } => put_user(&mut out, 5, *uid),
+            AdminAsk::Taint { uid } => put_user(&mut out, 8, *uid),
             AdminAsk::Restore { uid, set } => {
                 out.push(9);
                 out.extend_from_slice(&uid.to_be_bytes());
@@ -353,20 +378,20 @@ impl AdminAsk {
                 out.extend_from_slice(&approver_pid.to_be_bytes());
                 put_name(&mut out, section)?;
             }
-            AdminAsk::CommitPolicy { uid } => {
-                out.push(13);
-                out.extend_from_slice(&uid.to_be_bytes());
-            }
-            AdminAsk::Rules { uid } => {
-                out.push(14);
-                out.extend_from_slice(&uid.to_be_bytes());
-            }
+            AdminAsk::CommitPolicy { uid } => put_user(&mut out, 13, *uid),
+            AdminAsk::Rules { uid } => put_user(&mut out, 14, *uid),
             AdminAsk::PrepareRevoke {
                 uid,
                 approver_pid,
                 rule,
                 policy,
             } => put_revoke(&mut out, [*uid, *approver_pid, *rule], policy),
+            AdminAsk::RegisterScope {
+                uid,
+                approver_pid,
+                cgroup,
+                id,
+            } => put_scope(&mut out, [*uid, *approver_pid], *id, cgroup)?,
             AdminAsk::PolkitStart { subject, action } => {
                 out.push(6);
                 put_subject(&mut out, subject, action);
@@ -439,6 +464,12 @@ impl AdminAsk {
                 approver_pid: r.u32()?,
                 rule: r.u32()?,
                 policy: array(&mut r)?,
+            },
+            16 => AdminAsk::RegisterScope {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                id: r.u64()?,
+                cgroup: r.bytes(MAX_NAME)?,
             },
             6 => {
                 let (subject, action) = subject(&mut r)?;
@@ -694,6 +725,12 @@ mod tests {
                 approver_pid: 31,
                 rule: u32::MAX,
                 policy: [7; 32],
+            },
+            AdminAsk::RegisterScope {
+                uid: 3,
+                approver_pid: 31,
+                cgroup: b"/a/crypthix-agent-codex-1.scope".to_vec(),
+                id: u64::MAX >> 1,
             },
             AdminAsk::PolkitStart {
                 subject: PolkitSubject {

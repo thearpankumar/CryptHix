@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::sync::Mutex;
 
 use crypthix_log::{DenySummary, TaintSet};
-use crypthix_policy::agent::{Feed, FeedEntry};
+use crypthix_policy::agent::{Feed, FeedEntry, ScopeRegistry};
 use crypthix_policy::denylog::{Denial, DenyAggregator};
 use crypthix_policy::prompts::PromptQueue;
 use crypthix_policy::rules::NormalPath;
@@ -28,6 +28,8 @@ struct AgentState {
 pub struct PromptState {
     /// The pending prompts and the answers they got.
     pub queue: PromptQueue,
+    /// The launcher scopes the installed command line registered.
+    pub scopes: ScopeRegistry,
     denials: DenyAggregator,
     agent: Mutex<AgentState>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -73,6 +75,7 @@ impl PromptState {
     ) -> Self {
         Self {
             queue: PromptQueue::new(),
+            scopes: ScopeRegistry::new(),
             denials: DenyAggregator::new(),
             agent: Mutex::new(AgentState {
                 feed: Feed::new(),

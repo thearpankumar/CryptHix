@@ -222,3 +222,38 @@ fn the_daemon_refuses_every_answer_and_change_from_a_caller_that_is_not_the_inst
         .any(|entry| entry.path().join("config").join("policy.toml").exists());
     assert!(!policy, "a policy file was written");
 }
+
+#[test]
+fn a_scope_is_not_registered_for_a_caller_that_is_not_the_installed_command_line() {
+    if !common::can_run(
+        "a_scope_is_not_registered_for_a_caller_that_is_not_the_installed_command_line",
+    ) {
+        return;
+    }
+    let env = make_store("scope-refused", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    // This test program is not `crypthix` at a place only root can change, so the decider
+    // refuses, whatever the path and inode say.
+    for (cgroup, id) in [
+        ("/user.slice/crypthix-agent-codex-1.scope", 1),
+        ("/", 1),
+        ("/a/../crypthix-agent-codex-1.scope", 1),
+    ] {
+        let answer = client
+            .call(
+                &Request::AgentScope {
+                    cgroup: cgroup.to_owned(),
+                    id,
+                },
+                &[],
+            )
+            .expect("answers");
+        assert!(!answer.ok, "{cgroup}");
+        assert!(
+            answer.message.contains("installed crypthix command line"),
+            "{}",
+            answer.message
+        );
+    }
+}

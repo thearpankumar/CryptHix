@@ -1462,7 +1462,34 @@ allow = [\"/usr/bin/tool{}\"]",
     fn in_scope_of(scope: &str, mut caller: ProcessIdentity) -> ProcessIdentity {
         caller = under("/usr/bin/node", caller);
         caller.ancestors[0].evidence.cgroup = Some(scope.to_owned());
+        caller.ancestors[0].evidence.registered = true;
         caller
+    }
+
+    #[test]
+    fn a_scope_made_by_same_user_code_gets_the_prompt_an_unknown_program_gets() {
+        let policy = Policy::default();
+        let mut forged = in_launched_scope(identity("/usr/bin/cat", 1));
+        forged.ancestors[0].evidence.registered = false;
+        // Code: asked about, as for any unknown program; secrets and steering stay closed.
+        assert_eq!(
+            read(&policy, &forged, "src/main.rs"),
+            (Verdict::Ask, Reason::UnknownProgram)
+        );
+        assert_eq!(
+            read(&policy, &forged, ".env"),
+            (Verdict::Deny, Reason::AgentSecret)
+        );
+        assert_eq!(
+            decide(&policy, &forged, ".claude/settings.json", Operation::Write),
+            (Verdict::Deny, Reason::AgentSteering)
+        );
+        // The same tree with its scope registered keeps working on code.
+        let launched = in_launched_scope(identity("/usr/bin/cat", 1));
+        assert_eq!(
+            read(&policy, &launched, "src/main.rs"),
+            (Verdict::Allow, Reason::AgentCode)
+        );
     }
 
     #[test]

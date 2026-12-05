@@ -75,6 +75,10 @@ pub struct Approver {
 pub const CHANGED_DURING_REVIEW: &str = "the agent changed files while the review waited, so nothing was cleared; \
      look at the new list and run the review again";
 
+/// Why a scope is not registered: it is not a launcher scope of the user's, as the control group
+/// file system shows it.
+pub const NOT_A_SCOPE: &str = "that is not a control group of yours that crypthix agent run made";
+
 /// The one reason that is given for every refusal of an approver: it does not tell a script from
 /// an editor from an unknown process.
 pub const NOT_AN_APPROVER: &str =
@@ -255,6 +259,18 @@ pub struct Admin {
     polkit: PolkitJobs,
     /// Whether the kind a program's name gives is one a policy may declare for it.
     kind_known: fn(&[u8]) -> bool,
+    /// The inode and owner of a control group's directory.
+    scope_dir: fn(&str) -> Option<(u64, u32)>,
+}
+
+/// The inode and owner of the control group at `path`, from the control group file system.
+fn real_scope_dir(path: &str) -> Option<(u64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let id = crypthix_policy::agent::cgroup_dir_id(path)?;
+    let meta =
+        std::fs::symlink_metadata(format!("{}{path}", crypthix_policy::agent::CGROUP_ROOT)).ok()?;
+    Some((id, meta.uid()))
 }
 
 fn kind_is_known(exe_path: &[u8]) -> bool {
@@ -283,6 +299,7 @@ impl Admin {
             approvers,
             polkit: PolkitJobs::new(polkit),
             kind_known: kind_is_known,
+            scope_dir: real_scope_dir,
         }
     }
 
@@ -292,6 +309,18 @@ impl Admin {
     fn with_kind_check(approvers: Box<dyn Approvers>, kind_known: fn(&[u8]) -> bool) -> Self {
         Self {
             kind_known,
+            ..Self::new(approvers)
+        }
+    }
+
+    /// An admin that reads control group directories through `scope_dir`, for tests.
+    #[cfg(test)]
+    fn with_scope_dir(
+        approvers: Box<dyn Approvers>,
+        scope_dir: fn(&str) -> Option<(u64, u32)>,
+    ) -> Self {
+        Self {
+            scope_dir,
             ..Self::new(approvers)
         }
     }
@@ -372,6 +401,12 @@ impl Admin {
                 commit,
                 writes,
             } => self.review(uid, approver_pid, commit, writes),
+            AdminAsk::RegisterScope {
+                uid,
+                approver_pid,
+                ref cgroup,
+                id,
+            } => self.register_scope(uid, approver_pid, cgroup, id),
             AdminAsk::Feed { uid, ref agent } => AdminReply::Summaries(self.feed(uid, agent)),
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
@@ -454,6 +489,46 @@ impl Admin {
             AdminReply::Done
         } else {
             AdminReply::Refused(CHANGED_DURING_REVIEW.to_owned())
+        }
+    }
+
+    /// Registers the launcher scope the installed command line made. The asker is an
+    /// approver as for a review and is outside every agent tree, since an agent must not make a
+    /// scope that grants it code. The path and inode are checked against the control group file
+    /// system here, and the directory must be the user's own, so the registry holds only a scope
+    /// that exists and that the user made.
+    fn register_scope(&self, uid: u32, approver_pid: u32, cgroup: &[u8], id: u64) -> AdminReply {
+        let approver = match self.approvers.check(approver_pid, uid) {
+            Ok(approver) => approver,
+            Err(why) => return AdminReply::Refused(why),
+        };
+        let user = self.user(uid);
+        let in_agent_tree = user
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .as_ref()
+            .map_or_else(
+                || Policy::default().in_agent_tree(&approver.identity),
+                |d| d.in_agent_tree(&approver.identity),
+            );
+        if in_agent_tree {
+            return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
+        }
+        let Ok(path) = std::str::from_utf8(cgroup) else {
+            return AdminReply::Refused(NOT_A_SCOPE.to_owned());
+        };
+        match (self.scope_dir)(path) {
+            Some((found, owner)) if found == id && owner == uid => {}
+            _ => return AdminReply::Refused(NOT_A_SCOPE.to_owned()),
+        }
+        // Scopes that ended, or whose inode is another cgroup's now, are forgotten first.
+        user.prompts
+            .scopes
+            .prune(|p, i| (self.scope_dir)(p).is_some_and(|(found, _)| found == i));
+        match user.prompts.scopes.register(path, id) {
+            Ok(()) => AdminReply::Done,
+            Err(_) => AdminReply::Refused(NOT_A_SCOPE.to_owned()),
         }
     }
 
@@ -1108,6 +1183,133 @@ mod tests {
 
     /// A process that the launcher's control group puts in an agent's tree.
     const IN_AGENT_TREE: u32 = 777;
+
+    /// A control group file system of three directories: `-1` is the user's with inode 7, `-2`
+    /// is another user's with inode 7, `-3` is the user's with inode 8 (a reused name), the rest
+    /// do not exist.
+    fn fake_dir(path: &str) -> Option<(u64, u32)> {
+        let mine = rustix::process::geteuid().as_raw();
+        if path.ends_with("-1.scope") {
+            Some((7, mine))
+        } else if path.ends_with("-2.scope") {
+            Some((7, mine.wrapping_add(1)))
+        } else if path.ends_with("-3.scope") {
+            Some((8, mine))
+        } else {
+            None
+        }
+    }
+
+    fn scope_ask(rig: &Rig, pid: u32, cgroup: &str, id: u64) -> AdminReply {
+        rig.admin.handle(&AdminAsk::RegisterScope {
+            uid: rig.uid,
+            approver_pid: pid,
+            cgroup: cgroup.as_bytes().to_vec(),
+            id,
+        })
+    }
+
+    fn registered(rig: &Rig, cgroup: &str, id: u64) -> bool {
+        let mut evidence = crypthix_policy::identity::AgentEvidence {
+            cgroup: Some(cgroup.to_owned()),
+            scopes: vec![crypthix_policy::identity::LauncherScope {
+                path: cgroup.to_owned(),
+                id: Some(id),
+            }],
+            ..Default::default()
+        };
+        rig.admin.user(rig.uid).prompts.scopes.vouch(&mut evidence);
+        evidence.registered
+    }
+
+    const GOOD: &str = "/app.slice/crypthix-agent-codex-1.scope";
+
+    #[test]
+    fn a_scope_is_registered_only_from_the_installed_command_line_outside_every_agent_tree() {
+        let mut rig = rig("scope-sender", Ok([1; 32]));
+        rig.admin = Admin::with_scope_dir(
+            Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())),
+            fake_dir,
+        );
+        let user = rig.admin.user(rig.uid);
+        user.register(Arc::clone(&rig.decision), rig.file.clone());
+        // A process that is no approver (pid 0 in the fixture): refused, nothing registered.
+        assert_eq!(
+            scope_ask(&rig, 0, GOOD, 7),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert!(!registered(&rig, GOOD, 7));
+        // An approver inside an agent's tree (it would grant itself code): refused.
+        assert_eq!(
+            scope_ask(&rig, IN_AGENT_TREE, GOOD, 7),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert!(!registered(&rig, GOOD, 7));
+        // The installed command line: registered.
+        assert_eq!(scope_ask(&rig, 4242, GOOD, 7), AdminReply::Done);
+        assert!(registered(&rig, GOOD, 7));
+    }
+
+    #[test]
+    fn a_scope_that_is_not_the_users_or_not_as_claimed_is_refused() {
+        let mut rig = rig("scope-claim", Ok([1; 32]));
+        rig.admin = Admin::with_scope_dir(
+            Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())),
+            fake_dir,
+        );
+        let refused =
+            |reply: AdminReply| assert_eq!(reply, AdminReply::Refused(NOT_A_SCOPE.to_owned()));
+        // Another inode than the directory has, another user's directory, no such directory.
+        refused(scope_ask(&rig, 4242, GOOD, 9));
+        refused(scope_ask(
+            &rig,
+            4242,
+            "/app.slice/crypthix-agent-codex-2.scope",
+            7,
+        ));
+        refused(scope_ask(
+            &rig,
+            4242,
+            "/app.slice/crypthix-agent-codex-9.scope",
+            7,
+        ));
+        // A path that is no launcher scope, a link out of the tree, and bytes that are not text.
+        refused(scope_ask(&rig, 4242, "/app.slice/other-1.scope", 7));
+        refused(scope_ask(
+            &rig,
+            4242,
+            "/app.slice/../crypthix-agent-codex-1.scope",
+            7,
+        ));
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::RegisterScope {
+                uid: rig.uid,
+                approver_pid: 4242,
+                cgroup: vec![0xff, 0xfe],
+                id: 7
+            }),
+            AdminReply::Refused(NOT_A_SCOPE.to_owned())
+        );
+        assert!(!registered(&rig, GOOD, 7));
+    }
+
+    #[test]
+    fn an_inode_reused_by_another_scope_is_not_trusted() {
+        let mut rig = rig("scope-reuse", Ok([1; 32]));
+        rig.admin = Admin::with_scope_dir(
+            Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())),
+            fake_dir,
+        );
+        assert_eq!(scope_ask(&rig, 4242, GOOD, 7), AdminReply::Done);
+        assert!(registered(&rig, GOOD, 7));
+        // The scope ends; the next registration (of another scope) forgets it, and a scope that
+        // appears later under the same name with another inode is not the registered one.
+        let other = "/app.slice/crypthix-agent-codex-3.scope";
+        assert_eq!(scope_ask(&rig, 4242, other, 8), AdminReply::Done);
+        assert!(registered(&rig, other, 8));
+        assert!(!registered(&rig, other, 7), "same name, another inode");
+        assert!(registered(&rig, GOOD, 7), "a live scope stays");
+    }
 
     /// An answer for every process but 0, with the given parents; the processes with the IDs of
     /// the third field are long-lived shared parents.

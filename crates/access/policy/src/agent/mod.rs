@@ -5,6 +5,7 @@ mod builtin;
 mod feed;
 mod matcher;
 mod profile;
+mod scopes;
 
 pub(crate) use builtin::builtin_profiles;
 pub use feed::{
@@ -14,4 +15,7 @@ pub(crate) use matcher::find;
 pub use matcher::{AgentHit, Proof};
 pub use profile::{
     AgentProfile, MAX_AGENT_MATCHES, MAX_AGENT_NAME, MAX_AGENT_PROFILES, RawAgent, is_agent_name,
+};
+pub use scopes::{
+    CGROUP_ROOT, MAX_SCOPES, ScopeError, ScopeRegistry, cgroup_dir_id, launcher_scopes,
 };

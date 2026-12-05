@@ -603,6 +603,9 @@ impl Resolver {
             Ok(cgroup) => (cgroup, false),
             Err(_) => (None, true),
         };
+        let cgroup_scopes = cgroup.as_deref().map_or_else(Vec::new, |path| {
+            crate::agent::launcher_scopes(path, crate::agent::cgroup_dir_id)
+        });
         let evidence = AgentEvidence {
             cgroup,
             cgroup_unreadable,
@@ -611,6 +614,8 @@ impl Resolver {
                 .map_or_else(Vec::new, |line| script_args(&exe_path, line)),
             cmdline_unreadable: cmdline.is_none(),
             markers: environ.as_deref().map_or_else(Vec::new, env_markers),
+            scopes: cgroup_scopes,
+            registered: false,
         };
         let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
         let mode_bits = exe_meta.mode();

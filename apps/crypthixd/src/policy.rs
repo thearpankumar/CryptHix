@@ -284,6 +284,10 @@ impl PolicyDecision {
         op: rules::Operation,
         register: bool,
     ) -> Verdict {
+        // Only a launcher scope the installed command line registered lets a profile grant.
+        let mut vouched = identity.clone();
+        self.prompts.scopes.vouch_identity(&mut vouched);
+        let identity = &vouched;
         let (mut verdict, agent, secret, steering) = {
             let policy = self.policy.read().expect("the policy is not poisoned");
             let evaluation = policy.evaluate(identity, normal, op);
@@ -544,15 +548,26 @@ mod tests {
         who.exe_protected = true;
         who.pid = 4000 + u32::from(byte);
         if agent {
-            who.evidence.cgroup = Some("/app.slice/crypthix-agent-claude-code-1a2b.scope".into());
+            who.evidence.cgroup = Some(SCOPE.into());
+            who.evidence.scopes = vec![crypthix_policy::identity::LauncherScope {
+                path: SCOPE.into(),
+                id: Some(5),
+            }];
         }
         who
     }
+
+    const SCOPE: &str = "/app.slice/crypthix-agent-claude-code-1a2b.scope";
 
     fn agents_on(text: &str) -> PolicyDecision {
         let decision =
             PolicyDecision::with_prompts(Policy::default(), Arc::new(PromptState::new()))
                 .expect("resolver");
+        decision
+            .prompts
+            .scopes
+            .register(SCOPE, 5)
+            .expect("registers");
         decision.replace_policy(Policy::parse(text.as_bytes()).expect("policy"));
         decision
     }
@@ -606,6 +621,28 @@ mod tests {
         let plain = identity("/usr/bin/cat", 2, false);
         let _ = judge(&d, &plain, b"app/src/a.rs", Operation::Read);
         assert_eq!(d.prompts.agent_feed("claude-code", 10).len(), 3);
+    }
+
+    #[test]
+    fn a_scope_the_command_line_did_not_register_gets_no_code_grant_through_the_decider() {
+        let d = agents_on("version = 1\n");
+        let mut forged = identity("/usr/bin/cat", 1, true);
+        forged.evidence.scopes[0].id = Some(6);
+        assert_eq!(
+            judge(&d, &forged, b"app/src/a.rs", Operation::Read),
+            Verdict::Ask,
+            "code is asked about, as for an unknown program"
+        );
+        assert_eq!(
+            judge(&d, &forged, b"app/.env", Operation::Read),
+            Verdict::Deny,
+            "secrets stay closed to it"
+        );
+        let launched = identity("/usr/bin/cat", 1, true);
+        assert_eq!(
+            judge(&d, &launched, b"app/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
     }
 
     #[test]

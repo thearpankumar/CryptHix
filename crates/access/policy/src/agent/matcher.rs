@@ -7,8 +7,11 @@ use crate::identity::{AgentEvidence, Ancestry, ProcessIdentity};
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Proof {
-    /// A cgroup that `crypthix agent run` made (or one named like it).
+    /// A cgroup that `crypthix agent run` made and the daemon registered.
     Cgroup,
+    /// A cgroup named like one `crypthix agent run` makes that nobody registered: anyone can make
+    /// one, so it only closes paths.
+    Scope,
     /// The executable's name or path.
     Exe,
     /// The executable's content hash.
@@ -48,7 +51,7 @@ const CGROUP_PREFIX: &str = "crypthix-agent-";
 
 /// The name a launcher cgroup segment carries (`crypthix-agent-<name>-<id>.scope` or the same
 /// without `.scope`), or `Some("")` when it has none, or `None` when the segment is not ours.
-fn launcher_name(segment: &str) -> Option<&str> {
+pub(crate) fn launcher_name(segment: &str) -> Option<&str> {
     let rest = segment.strip_prefix(CGROUP_PREFIX)?;
     let rest = rest.strip_suffix(".scope").unwrap_or(rest);
     Some(rest.rsplit_once('-').map_or("", |(name, _id)| name))
@@ -142,9 +145,15 @@ pub(crate) fn find<'a>(
             && let Some(name) = cgroup.split('/').find_map(launcher_name)
         {
             let profile = profiles.iter().find(|p| p.name == name).unwrap_or(generic);
+            // Only a scope the daemon registered grants; one anybody can make only closes.
+            let proof = if process.evidence.registered {
+                Proof::Cgroup
+            } else {
+                Proof::Scope
+            };
             return Some(AgentHit {
                 profile,
-                proof: Proof::Cgroup,
+                proof,
                 depth,
             });
         }
@@ -270,14 +279,41 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_nobody_registered_is_an_agent_that_grants_nothing() {
+        let mut cat = identity("/usr/bin/cat", 1);
+        cat.evidence.cgroup = Some(SCOPE.to_owned());
+        assert_eq!(found(&cat), Some(("claude-code".into(), Proof::Scope, 0)));
+        let profiles = builtin_profiles();
+        let generic = AgentProfile::empty("agent");
+        let hit = find(&profiles, &generic, &cat).expect("matches");
+        assert!(!hit.grants(), "a forged scope grants nothing");
+        cat.evidence.registered = true;
+        let hit = find(&profiles, &generic, &cat).expect("matches");
+        assert!(hit.grants());
+        // The registration of a parent's scope belongs to that parent's evidence only.
+        let mut child = identity("/usr/bin/cat", 1);
+        let mut up = parent("/usr/bin/bash", 2);
+        up.evidence.cgroup = Some(SCOPE.to_owned());
+        child.ancestors = vec![up];
+        assert_eq!(found(&child), Some(("claude-code".into(), Proof::Scope, 1)));
+        child.ancestors[0].evidence.registered = true;
+        assert_eq!(
+            found(&child),
+            Some(("claude-code".into(), Proof::Cgroup, 1))
+        );
+    }
+
+    #[test]
     fn the_cgroup_of_the_launcher_marks_the_caller_and_names_the_profile() {
         let mut cat = identity("/usr/bin/cat", 1);
+        cat.evidence.registered = true;
         cat.evidence.cgroup = Some(SCOPE.to_owned());
         assert_eq!(found(&cat), Some(("claude-code".into(), Proof::Cgroup, 0)));
         // The cgroup of a parent counts as well.
         let mut deep = identity("/usr/bin/cat", 1);
         let mut up = parent("/usr/bin/bash", 2);
         up.evidence.cgroup = Some("/a/crypthix-agent-codex-77.scope/x".to_owned());
+        up.evidence.registered = true;
         deep.ancestors = vec![up];
         assert_eq!(found(&deep), Some(("codex".into(), Proof::Cgroup, 1)));
         // An unknown name is an agent without a profile of its own.

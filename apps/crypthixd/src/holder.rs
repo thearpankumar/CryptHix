@@ -1425,6 +1425,7 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             polkit,
         } => approve_request(shared, &request, id, decision, polkit, fds.pop()),
         Request::AgentFeed { agent } => agent_feed(shared, uid, agent),
+        Request::AgentScope { ref cgroup, id } => agent_scope(shared, &request, cgroup, id),
         Request::Review { polkit } => review_request(shared, &request, polkit, fds.pop()),
         Request::AgentAdd {
             ref section,
@@ -1440,6 +1441,27 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
 fn rules_request(shared: &Arc<Shared>, uid: u32) -> HolderReply {
     match shared.admin.call(&AdminAsk::Rules { uid }) {
         Ok(reply) => holder_admin::rules_reply(&reply),
+        Err(why) => fail(ErrorCode::Failed, why),
+    }
+}
+
+/// Registers the launcher scope of an agent for the caller's user: the decider checks that the
+/// caller is the installed command line and that the control group is the user's own.
+fn agent_scope(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    cgroup: &str,
+    id: u64,
+) -> HolderReply {
+    match shared.admin.call(&AdminAsk::RegisterScope {
+        uid: request.uid,
+        approver_pid: request.pid,
+        cgroup: cgroup.as_bytes().to_vec(),
+        id,
+    }) {
+        Ok(crypthix_api::admin_channel::AdminReply::Done) => success(Vec::new()),
+        Ok(crypthix_api::admin_channel::AdminReply::Refused(why)) => fail(ErrorCode::Refused, why),
+        Ok(_) => fail(ErrorCode::Failed, "the decider gave an unexpected answer"),
         Err(why) => fail(ErrorCode::Failed, why),
     }
 }
