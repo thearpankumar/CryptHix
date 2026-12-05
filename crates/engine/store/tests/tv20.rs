@@ -20,7 +20,7 @@ const FILE: &str = "crypthix/v0/tv-20-store-and-collection.json";
 const DAY: u64 = 86_400;
 const NOW: u64 = 100 * DAY;
 
-fn counts() -> [(&'static str, usize); 7] {
+fn counts() -> [(&'static str, usize); 8] {
     [
         ("Names", 24),
         ("NameValue", 7),
@@ -29,6 +29,7 @@ fn counts() -> [(&'static str, usize); 7] {
         ("Retention", 9),
         ("Sweep", 10),
         ("VaultFile", 1),
+        ("LogNames", 14),
     ]
 }
 
@@ -43,6 +44,8 @@ fn kind_of(key: &StoreKey) -> &'static str {
         StoreKey::DeviceSet(_) => "device-set",
         StoreKey::DeviceCertificate(_) => "certificate",
         StoreKey::Shard(_) => "shard",
+        StoreKey::LogSegment(..) => "log-segment",
+        StoreKey::LogKey => "log-key",
         _ => "other",
     }
 }
@@ -52,7 +55,8 @@ fn names() {
     let set = VectorSet::load_exact(FILE, &counts());
     let dir = VaultDir::create(&scratch("tv20").join("v")).expect("creates");
     let backend = dir.backend();
-    for test in set.group("Names") {
+    let tests = set.group("Names").iter().chain(set.group("LogNames"));
+    for test in tests {
         let name = common::input_text(test, "name");
         let parsed = StoreKey::parse(name);
         match parsed {
@@ -80,6 +84,7 @@ fn names() {
             Some("configs") => StorePrefix::Configs,
             Some("keys") => StorePrefix::Keys,
             Some("devices") => StorePrefix::Devices,
+            Some("log") => StorePrefix::Log,
             _ => StorePrefix::Shards,
         };
         let (mut files, mut odd) = (0, 0);

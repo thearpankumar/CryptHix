@@ -385,6 +385,149 @@ fn vault_sign_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     ]
 }
 
+fn log_key_aad(vault: &[u8; 16]) -> Vec<u8> {
+    cx::aad(full("aad", "log-key"), &[vault])
+}
+
+fn log_key_file(wrap: &[u8], extra: bool) -> Vec<u8> {
+    let mut entries = vec![bstr(-1, wrap)];
+    if extra {
+        entries.push((7, cbor::bstr(&[0xaa])));
+    }
+    file(0x0E, &cbor::map(&entries))
+}
+
+/// The log key file (type 0x0E, format spec 15 and FS-38): `{-1: wrap}` under
+/// `K_logkey = KDF(RK, -, kdf/log-key-wrap, vault_id)` with `aad/log-key ‖ fmt ‖ suite ‖ vault_id`.
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn log_key_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+    let mut f = Fixture::new(seed, "log key");
+    let key = cx::kdf(&f.root_key, None, full("kdf", "log-key-wrap"), &f.vault);
+    let wrap = seal(&key, &log_key_aad(&f.vault), &f.secret, &mut f.stream);
+    let good = log_key_file(&wrap, false);
+    let other_vault: [u8; 16] = f.stream.bytes();
+    let other_root: [u8; 32] = f.stream.bytes();
+    // The same key under the wrap key of the vault signing key (a key never has two purposes,
+    // FS-25), and under the AAD label of a DEK wrap and of the keyring.
+    let sign_key = cx::kdf(&f.root_key, None, full("kdf", "vault-sign-wrap"), &f.vault);
+    let wrong_key = log_key_file(
+        &seal(&sign_key, &log_key_aad(&f.vault), &f.secret, &mut f.stream),
+        false,
+    );
+    let wrong_label = log_key_file(
+        &seal(
+            &key,
+            &cx::aad(full("aad", "keyring"), &[&f.vault, &u32be(1)]),
+            &f.secret,
+            &mut f.stream,
+        ),
+        false,
+    );
+    let zero = log_key_file(
+        &seal(&key, &log_key_aad(&f.vault), &[0; 32], &mut f.stream),
+        false,
+    );
+    let mut flipped = good.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 1;
+    let case = |comment,
+                flags: &[&'static str],
+                expect,
+                root: &[u8; 32],
+                vault: &[u8; 16],
+                file: &[u8]| {
+        let test = TestCase::new(
+            comment,
+            flags,
+            expect,
+            vec![
+                ("rootKey", Input::bytes(root)),
+                ("vaultId", Input::bytes(vault)),
+                ("file", Input::bytes(file)),
+            ],
+        );
+        if expect == "Ok" {
+            test.with_outputs(vec![("key", Input::bytes(&f.secret))])
+        } else {
+            test
+        }
+    };
+    vec![
+        case(
+            "a log key file",
+            &["KeyWrap"],
+            "Ok",
+            &f.root_key,
+            &f.vault,
+            &good,
+        ),
+        case(
+            "opened for another vault",
+            &["WrapMoved"],
+            "Decrypt",
+            &f.root_key,
+            &other_vault,
+            &good,
+        ),
+        case(
+            "opened under another root key",
+            &["WrapMoved"],
+            "Decrypt",
+            &other_root,
+            &f.vault,
+            &good,
+        ),
+        case(
+            "one bit of the wrap changed",
+            &["WrapMoved"],
+            "Decrypt",
+            &f.root_key,
+            &f.vault,
+            &flipped,
+        ),
+        case(
+            "wrapped under the key of the vault signing key",
+            &["WrongLabel"],
+            "Decrypt",
+            &f.root_key,
+            &f.vault,
+            &wrong_key,
+        ),
+        case(
+            "wrapped under the AAD label of the keyring",
+            &["WrongLabel"],
+            "Decrypt",
+            &f.root_key,
+            &f.vault,
+            &wrong_label,
+        ),
+        case(
+            "a wrapped key of zeros",
+            &["ZeroKey"],
+            "ZeroValue",
+            &f.root_key,
+            &f.vault,
+            &zero,
+        ),
+        case(
+            "an unknown entry the AAD does not cover",
+            &["UncoveredKey"],
+            "Schema",
+            &f.root_key,
+            &f.vault,
+            &log_key_file(&wrap, true),
+        ),
+        case(
+            "a keyring file's type",
+            &["WrongLabel"],
+            "NameMismatch",
+            &f.root_key,
+            &f.vault,
+            &file(0x03, &cbor::map(&[bstr(-1, &wrap)])),
+        ),
+    ]
+}
+
 fn device_aad(vault: &[u8; 16], device: &[u8; 16], kind: u8) -> Vec<u8> {
     cx::aad(full("aad", "device-key"), &[vault, device, &[kind]])
 }
@@ -827,6 +970,7 @@ pub(crate) fn set() -> VectorSet {
             ("DeviceKeyFile", device_key_tests(&seed)),
             ("DekWrap", dek_tests(&seed)),
             ("PackKeyWrap", pack_tests(&seed)),
+            ("LogKeyFile", log_key_tests(&seed)),
         ],
     }
 }

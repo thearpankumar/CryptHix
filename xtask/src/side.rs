@@ -228,7 +228,8 @@ const FUZZ_TARGETS: [FuzzTarget; 40] = [
     FuzzTarget {
         name: "log_segment",
         dictionary: None,
-        max_len: DEFAULT_MAX_LEN,
+        // An entry may be 8,192 bytes, and the seeds of its cap are a little more than that.
+        max_len: 16 * 1024,
     },
     FuzzTarget {
         name: "policy_toml",

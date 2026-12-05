@@ -74,6 +74,60 @@ fn body_file(entries: &Entries) -> Vec<u8> {
     file_of(&cbor::map(entries))
 }
 
+/// The inputs every root case has: the file, what the device last accepted and the world.
+fn root_inputs(file: &[u8], last: Last, world: World) -> Vec<(&'static str, Input)> {
+    vec![
+        ("file", Input::bytes(file)),
+        (
+            "lastSeq",
+            Input::Int(i64::try_from(last.seq).expect("small")),
+        ),
+        ("lastHash", Input::bytes(&last.hash)),
+        ("lastMinFormat", Input::Int(last.min_format.cast_signed())),
+        (
+            "lastDeviceSetSeq",
+            Input::Int(last.device_set_seq.cast_signed()),
+        ),
+        (
+            "lastFeaturesCompat",
+            Input::Int(last.features.0.cast_signed()),
+        ),
+        (
+            "lastFeaturesRoCompat",
+            Input::Int(last.features.1.cast_signed()),
+        ),
+        (
+            "lastFeaturesIncompat",
+            Input::Int(last.features.2.cast_signed()),
+        ),
+        (
+            "deviceStatus",
+            Input::text(if world.revoked { "revoked" } else { "active" }),
+        ),
+        (
+            "minDeviceSetSeq",
+            Input::Int(world.min_set_seq.cast_signed()),
+        ),
+        ("minDeviceSetHash", Input::bytes(&world.min_set_hash)),
+        (
+            "configMinFormat",
+            Input::Int(world.config_min_format.cast_signed()),
+        ),
+        (
+            "configFeaturesCompat",
+            Input::Int(world.config_features.0.cast_signed()),
+        ),
+        (
+            "configFeaturesRoCompat",
+            Input::Int(world.config_features.1.cast_signed()),
+        ),
+        (
+            "configFeaturesIncompat",
+            Input::Int(world.config_features.2.cast_signed()),
+        ),
+    ]
+}
+
 fn root_case(
     comment: &'static str,
     flags: &[&'static str],
@@ -83,61 +137,7 @@ fn root_case(
     last: Last,
     world: World,
 ) -> TestCase {
-    let test = TestCase::new(
-        comment,
-        flags,
-        expect,
-        vec![
-            ("file", Input::bytes(file)),
-            (
-                "lastSeq",
-                Input::Int(i64::try_from(last.seq).expect("small")),
-            ),
-            ("lastHash", Input::bytes(&last.hash)),
-            ("lastMinFormat", Input::Int(last.min_format.cast_signed())),
-            (
-                "lastDeviceSetSeq",
-                Input::Int(last.device_set_seq.cast_signed()),
-            ),
-            (
-                "lastFeaturesCompat",
-                Input::Int(last.features.0.cast_signed()),
-            ),
-            (
-                "lastFeaturesRoCompat",
-                Input::Int(last.features.1.cast_signed()),
-            ),
-            (
-                "lastFeaturesIncompat",
-                Input::Int(last.features.2.cast_signed()),
-            ),
-            (
-                "deviceStatus",
-                Input::text(if world.revoked { "revoked" } else { "active" }),
-            ),
-            (
-                "minDeviceSetSeq",
-                Input::Int(world.min_set_seq.cast_signed()),
-            ),
-            ("minDeviceSetHash", Input::bytes(&world.min_set_hash)),
-            (
-                "configMinFormat",
-                Input::Int(world.config_min_format.cast_signed()),
-            ),
-            (
-                "configFeaturesCompat",
-                Input::Int(world.config_features.0.cast_signed()),
-            ),
-            (
-                "configFeaturesRoCompat",
-                Input::Int(world.config_features.1.cast_signed()),
-            ),
-            (
-                "configFeaturesIncompat",
-                Input::Int(world.config_features.2.cast_signed()),
-            ),
-        ],
-    );
+    let test = TestCase::new(comment, flags, expect, root_inputs(file, last, world));
     match chain {
         Some(chain) => test.with_extra_output("chain", Input::text(chain)),
         None => test,
@@ -817,6 +817,327 @@ pub(crate) fn state_maps() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// `{-1 seq, -2 hash}`, the `log_head` of the sealed part and the `last_log` of the state.
+fn head_map(seq: u64, hash: &[u8]) -> Vec<u8> {
+    cbor::map(&[(-1, cbor::uint(seq)), (-2, cbor::bstr(hash))])
+}
+
+/// A root 1 with `ro_compat` bits `bits` in its clear fields and the sealed key 2 `head` (or none).
+fn log_root(bits: u64, head: Option<Vec<u8>>) -> Vec<u8> {
+    let sealed = match head {
+        Some(head) => with(&content(), 2, head),
+        None => content(),
+    };
+    let padded = padded(&cbor::map(&sealed));
+    body_file(&with(
+        &clear(1, None, &seal(1, &padded)),
+        -7,
+        crate::root_seeds::features(0, bits, 0),
+    ))
+}
+
+/// A root case with the head the device saw in its state (`seen_seq` 0: none).
+fn log_case(
+    comment: &'static str,
+    expect: &'static str,
+    file: &[u8],
+    last: Last,
+    seen: (u64, [u8; 32]),
+) -> TestCase {
+    let mut inputs = root_inputs(file, last, WORLD);
+    inputs.push((
+        "seenLogSeq",
+        Input::Int(i64::try_from(seen.0).expect("small")),
+    ));
+    inputs.push(("seenLogHash", Input::bytes(&seen.1)));
+    TestCase::new(comment, &["LogHead"], expect, inputs)
+}
+
+/// Root key 2, `log_head`, and the feature bit it goes with (14.1, FS-85): present exactly with
+/// `ro_compat` bit 0, and never behind or beside the head a device saw.
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn log_head_tests() -> Vec<TestCase> {
+    let none = (0, [0; 32]);
+    let head = |seq, byte: u8| head_map(seq, &[byte; 32]);
+    let good = log_root(1, Some(head(7, 0x71)));
+    let mut tests = vec![
+        log_case("bit 0 and a head", "Ok", &good, NOTHING, none),
+        log_case(
+            "the head a device saw is the head",
+            "Ok",
+            &good,
+            NOTHING,
+            (7, [0x71; 32]),
+        ),
+        log_case(
+            "the head moved on from the one a device saw",
+            "Ok",
+            &good,
+            NOTHING,
+            (5, [0x55; 32]),
+        ),
+        log_case(
+            "the root's head is behind the head a device saw",
+            "Rollback",
+            &good,
+            NOTHING,
+            (8, [0x71; 32]),
+        ),
+        log_case(
+            "another head at the sequence a device saw",
+            "Fork",
+            &good,
+            NOTHING,
+            (7, [0x72; 32]),
+        ),
+        log_case(
+            "a root with no log after a device saw a head",
+            "Rollback",
+            &log_root(0, None),
+            NOTHING,
+            (3, [0x33; 32]),
+        ),
+        log_case(
+            "bit 0 and no head",
+            "Schema",
+            &log_root(1, None),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head and no bit 0",
+            "Schema",
+            &log_root(0, Some(head(7, 0x71))),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head and the bit of erasure coding, not bit 0",
+            "Schema",
+            &log_root(4, Some(head(7, 0x71))),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "head sequence 0",
+            "ZeroValue",
+            &log_root(1, Some(head_map(0, &[0x71; 32]))),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head hash of zeros",
+            "ZeroValue",
+            &log_root(1, Some(head_map(7, &[0; 32]))),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head hash of 31 bytes",
+            "Schema",
+            &log_root(1, Some(head_map(7, &[0x71; 31]))),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head that is an array",
+            "Schema",
+            &log_root(1, Some(cbor::array(&[cbor::uint(7)]))),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head with no hash",
+            "Schema",
+            &log_root(1, Some(cbor::map(&[(-1, cbor::uint(7))]))),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head with an unknown critical key",
+            "UnknownCritical",
+            &log_root(
+                1,
+                Some(cbor::map(&[
+                    (-1, cbor::uint(7)),
+                    (-2, cbor::bstr(&[0x71; 32])),
+                    (-3, cbor::uint(1)),
+                ])),
+            ),
+            NOTHING,
+            none,
+        ),
+        log_case(
+            "a head with an unknown non-critical key",
+            "Ok",
+            &log_root(
+                1,
+                Some(cbor::map(&[
+                    (-1, cbor::uint(7)),
+                    (-2, cbor::bstr(&[0x71; 32])),
+                    (1, cbor::uint(1)),
+                ])),
+            ),
+            NOTHING,
+            none,
+        ),
+    ];
+    tests.push(log_case(
+        "a root that drops bit 0 a device has seen",
+        "Downgrade",
+        &body_file(&with(
+            &clear(2, Some(0x21), &seal(2, &padded(&cbor::map(&content())))),
+            -7,
+            crate::root_seeds::features(0, 0, 0),
+        )),
+        Last {
+            features: (0, 1, 0),
+            ..after(1, 0x21)
+        },
+        none,
+    ));
+    tests
+}
+
+fn log_state(seq: u64, hash: u8) -> Vec<u8> {
+    let mut state = good_state();
+    state.push((-4, head_map(seq, &[hash; 32])));
+    state_file(&state_map(&state))
+}
+
+fn last_log_case(
+    comment: &'static str,
+    expect: &'static str,
+    file: &[u8],
+    seq: Option<u64>,
+) -> TestCase {
+    let test = state_case(comment, &["LastLog"], expect, &STATE_KEY, file, None);
+    match seq {
+        Some(seq) => test.with_extra_output("lastLogSeq", Input::text(&seq.to_string())),
+        None => test,
+    }
+}
+
+/// The state's key -4, `last_log {seq, hash}` (14.2).
+fn last_log_tests() -> Vec<TestCase> {
+    let with_head = |head: Vec<u8>| {
+        let mut state = good_state();
+        state.push((-4, head));
+        state_file(&state_map(&state))
+    };
+    vec![
+        last_log_case(
+            "a state with a last log head",
+            "Ok",
+            &log_state(9, 0x91),
+            Some(9),
+        ),
+        last_log_case(
+            "the largest sequence, 2^64 - 1",
+            "Ok",
+            &with_head(head_map(u64::MAX, &[0x91; 32])),
+            Some(u64::MAX),
+        ),
+        last_log_case(
+            "head sequence 0",
+            "ZeroValue",
+            &with_head(head_map(0, &[0x91; 32])),
+            None,
+        ),
+        last_log_case(
+            "a head hash of zeros",
+            "ZeroValue",
+            &with_head(head_map(9, &[0; 32])),
+            None,
+        ),
+        last_log_case(
+            "a head hash of 33 bytes",
+            "Schema",
+            &with_head(head_map(9, &[0x91; 33])),
+            None,
+        ),
+        last_log_case(
+            "a head that is a number",
+            "Schema",
+            &with_head(cbor::uint(9)),
+            None,
+        ),
+        last_log_case(
+            "a head with an unknown critical key",
+            "UnknownCritical",
+            &with_head(cbor::map(&[
+                (-1, cbor::uint(9)),
+                (-2, cbor::bstr(&[0x91; 32])),
+                (-3, cbor::uint(1)),
+            ])),
+            None,
+        ),
+        last_log_case(
+            "one bit of the head changed under the MAC",
+            "StateLost",
+            &flip(&log_state(9, 0x91), 60),
+            None,
+        ),
+    ]
+}
+
+fn update_case(
+    comment: &'static str,
+    expect: &'static str,
+    old: Option<&[u8]>,
+    new: &[u8],
+) -> TestCase {
+    let mut inputs = vec![("key", Input::bytes(&STATE_KEY))];
+    if let Some(old) = old {
+        inputs.push(("oldFile", Input::bytes(old)));
+    }
+    inputs.push(("newFile", Input::bytes(new)));
+    TestCase::new(comment, &["LastLogUpdate"], expect, inputs)
+}
+
+/// Replacing a state by a later one never moves `last_log` back, drops it or changes the entry at
+/// its sequence number (14.2, FS-85); the two states have the same last root.
+fn last_log_update_tests() -> Vec<TestCase> {
+    let plain = state_file(&state_map(&good_state()));
+    vec![
+        update_case("the first head", "Ok", Some(&plain), &log_state(1, 0x11)),
+        update_case(
+            "a head that moved on",
+            "Ok",
+            Some(&log_state(3, 0x13)),
+            &log_state(4, 0x14),
+        ),
+        update_case(
+            "the same head",
+            "Ok",
+            Some(&log_state(3, 0x13)),
+            &log_state(3, 0x13),
+        ),
+        update_case(
+            "a lower sequence",
+            "Rollback",
+            Some(&log_state(3, 0x13)),
+            &log_state(2, 0x13),
+        ),
+        update_case(
+            "the head dropped",
+            "Rollback",
+            Some(&log_state(3, 0x13)),
+            &plain,
+        ),
+        update_case(
+            "another hash at the same sequence",
+            "Fork",
+            Some(&log_state(3, 0x13)),
+            &log_state(3, 0x14),
+        ),
+    ]
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the sets and their notes in one table"
+)]
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-15-root-sequences.json",
@@ -913,7 +1234,28 @@ pub(crate) fn set() -> VectorSet {
                 &["FS-09", "FS-20", "T-39"],
                 "Wrong or missing fields, unordered or too many slot records, an unknown critical key.",
             ),
+            (
+                "LogHead",
+                &["FS-85", "FS-21", "M-40", "M-60", "T-110", "T-111"],
+                "Root key 2, log_head: present exactly with ro_compat bit 0, never behind or beside the head a device saw.",
+            ),
+            (
+                "LastLog",
+                &["FS-81", "FS-85", "M-60", "T-110"],
+                "Device state key -4, last_log {seq, hash}: the sequence and the hash are non-zero.",
+            ),
+            (
+                "LastLogUpdate",
+                &["FS-80", "FS-81", "FS-85", "M-60", "T-110", "T-111"],
+                "A later state never moves last_log back, drops it or changes the entry at its sequence number.",
+            ),
         ],
-        groups: vec![("RootSequence", root_tests()), ("StateFile", state_tests())],
+        groups: vec![
+            ("RootSequence", root_tests()),
+            ("StateFile", state_tests()),
+            ("LogHead", log_head_tests()),
+            ("LastLog", last_log_tests()),
+            ("LastLogUpdate", last_log_update_tests()),
+        ],
     }
 }

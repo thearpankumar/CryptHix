@@ -76,6 +76,8 @@ struct Spec {
     seal: Seal,
     body_extra: Option<(i64, Vec<u8>)>,
     plain: Option<Vec<u8>>,
+    /// Bytes in the place of the sealed body, whatever they are.
+    raw_sealed: Option<Vec<u8>>,
     envelope_items: usize,
 }
 
@@ -93,6 +95,7 @@ impl Spec {
             seal: Seal::Good,
             body_extra: None,
             plain: None,
+            raw_sealed: None,
             envelope_items: 3,
         }
     }
@@ -118,6 +121,8 @@ fn plain_of(kind: u64, details: &[u8], used: [u64; 2]) -> Vec<u8> {
 #[derive(Clone)]
 struct Built {
     seq: u64,
+    /// The signed body, the map of keys -1 to -7.
+    body: Vec<u8>,
     envelope: Vec<u8>,
     hash: [u8; 32],
     kind: u64,
@@ -174,7 +179,10 @@ fn build(spec: &Spec, stream: &mut Stream) -> Built {
     );
     let rand: [u8; 32] = stream.bytes();
     let nonce = cx::hedged_nonce(&key, &aad, &plain, &rand);
-    let sealed = cx::seal(&key, &aad, &plain, &nonce);
+    let sealed = spec
+        .raw_sealed
+        .clone()
+        .unwrap_or_else(|| cx::seal(&key, &aad, &plain, &nonce));
     let prev = match spec.prev {
         Prev::Null => null(),
         Prev::Hash(hash) => bstr(&hash),
@@ -219,6 +227,7 @@ fn build(spec: &Spec, stream: &mut Stream) -> Built {
     let hash = cx::h(full("hash", "log-chain"), &envelope);
     Built {
         seq: spec.seq,
+        body,
         envelope,
         hash,
         kind: spec.kind,
@@ -514,6 +523,107 @@ fn entry_tests(stream: &mut Stream) -> Vec<TestCase> {
     tests
 }
 
+/// Inputs for the `log_segment` target's modes 1 (the signed body of entry 1) and 2 (the plaintext
+/// of its sealed body): the target signs and seals them itself, so these start the fuzzer on
+/// bodies that reach the decode and the sealed fields. `(name, mode, data)`.
+pub(crate) fn fuzz_inputs() -> Vec<(&'static str, u8, Vec<u8>)> {
+    let mut stream = Stream::new(&SEED, "fuzz inputs");
+    let spec = |edit: &dyn Fn(&mut Spec)| {
+        let mut s = Spec::new(1, Prev::Null, [0, 0]);
+        edit(&mut s);
+        s
+    };
+    let body = |s: &Spec, stream: &mut Stream| build(s, stream).body;
+    let plain = |kind: u64, details: &[u8], used: [u64; 2]| plain_of(kind, details, used);
+    vec![
+        ("body-good", 1, body(&spec(&|_| {}), &mut stream)),
+        (
+            "body-critical-key",
+            1,
+            body(&spec(&|s| s.body_extra = Some((-8, uint(1)))), &mut stream),
+        ),
+        (
+            "body-non-critical-key",
+            1,
+            body(&spec(&|s| s.body_extra = Some((9, uint(1)))), &mut stream),
+        ),
+        (
+            "body-prev-on-one",
+            1,
+            body(&spec(&|s| s.prev = Prev::Hash([3; 32])), &mut stream),
+        ),
+        (
+            "body-other-vault",
+            1,
+            body(&spec(&|s| s.vault = [0x98; 16]), &mut stream),
+        ),
+        (
+            "body-other-device",
+            1,
+            body(&spec(&|s| s.device = [0x45; 16]), &mut stream),
+        ),
+        (
+            "body-sealed-at-cap",
+            1,
+            body(
+                &spec(&|s| s.raw_sealed = Some(vec![0xaa; 4096 + 160])),
+                &mut stream,
+            ),
+        ),
+        (
+            "body-sealed-over-cap",
+            1,
+            body(
+                &spec(&|s| s.raw_sealed = Some(vec![0xaa; 4096 + 161])),
+                &mut stream,
+            ),
+        ),
+        ("plain-good", 2, plain(1, &put_details(1), [0, 0])),
+        (
+            "plain-details-at-cap",
+            2,
+            plain(1, &bstr(&[0; 4093]), [0, 0]),
+        ),
+        (
+            "plain-details-over-cap",
+            2,
+            plain(1, &bstr(&[0; 4094]), [0, 0]),
+        ),
+        (
+            "plain-details-not-canonical",
+            2,
+            plain(1, &[0x18, 0x01], [0, 0]),
+        ),
+        ("plain-grease-kind", 2, plain(0x1A1A, &map(&[]), [0, 0])),
+        ("plain-approval", 2, plain(18, &map(&[]), [0, 0])),
+        (
+            "plain-quota-full",
+            2,
+            plain(1, &put_details(1), [ORDINARY_QUOTA, 0]),
+        ),
+        (
+            "plain-critical-key",
+            2,
+            map(&[
+                (-1, uint(1)),
+                (-2, map(&[])),
+                (-3, array(&[uint(0), uint(0)])),
+                (-4, uint(1)),
+            ]),
+        ),
+        ("plain-no-used", 2, map(&[(-1, uint(1)), (-2, map(&[]))])),
+        (
+            "plain-kind-text",
+            2,
+            map(&[
+                (-1, vec![0x61, b'1']),
+                (-2, map(&[])),
+                (-3, array(&[uint(0), uint(0)])),
+            ]),
+        ),
+    ]
+}
+
 #[rustfmt::skip]
 fn segment_tests(stream: &mut Stream) -> Vec<TestCase> {
     let three = chain(3, stream);
@@ -556,12 +666,59 @@ fn segment_tests(stream: &mut Stream) -> Vec<TestCase> {
     tests
 }
 
+/// The length of the envelope of the entry `spec` builds.
+fn envelope_len(spec: &Spec) -> usize {
+    build(spec, &mut Stream::new(&SEED, "probe")).envelope.len()
+}
+
+/// The exact value of each cap, and one above (FS-11, M-31, M-62): the sealed body, the whole
+/// envelope, the count of entries in a segment and the quota of each class. A segment of 4,096
+/// valid entries is too large for a vector file (about 1.4 MB), so its count is pinned by items
+/// that fail on their own shape: the count passes and the first item is refused.
+#[rustfmt::skip]
+fn cap_tests(stream: &mut Stream) -> Vec<TestCase> {
+    let spec1 = |edit: &dyn Fn(&mut Spec)| { let mut s = Spec::new(1, Prev::Null, [0, 0]); edit(&mut s); s };
+    let mut tests = Vec::new();
+    // The sealed body: 4,256 bytes reach the seal and fail it, 4,257 are `Limit` before it opens.
+    let sealed_at = 4096 + 160;
+    tests.push(case("a sealed body of exactly 4,256 bytes reaches the seal", &["CapExact"], "Decrypt", alone(&spec1(&|s| s.raw_sealed = Some(vec![0xaa; sealed_at])), stream), 1));
+    tests.push(case("a sealed body of 4,257 bytes", &["CapExact"], "Limit", alone(&spec1(&|s| s.raw_sealed = Some(vec![0xaa; sealed_at + 1])), stream), 1));
+    // The envelope: a valid entry of exactly 8,192 bytes reads, one of 8,193 is `Limit`.
+    let padded = |extra: usize| spec1(&|s| s.body_extra = Some((7000, bstr(&vec![0; extra]))));
+    let extra = 1000 + (8192 - envelope_len(&padded(1000)));
+    assert_eq!(envelope_len(&padded(extra)), 8192, "the padding reaches the cap exactly");
+    assert_eq!(envelope_len(&padded(extra + 1)), 8193, "one byte more");
+    tests.push(case("a valid entry of exactly 8,192 bytes", &["CapExact"], "Ok", alone(&padded(extra), stream), 1));
+    tests.push(case("a valid entry of 8,193 bytes", &["CapExact"], "Limit", alone(&padded(extra + 1), stream), 1));
+    // The count of entries: 4,096 items pass the count (the first item is a number and not an
+    // envelope).
+    {
+        let one = chain(1, stream).remove(0);
+        let mut items = vec![0x99, 0x10, 0x00];
+        items.extend(std::iter::repeat_n(0x00, 4096));
+        let world = one_file(one.hash, framed(&items, 0x0B));
+        tests.push(case("a segment of exactly 4,096 items passes the count, its first item is not an envelope", &["CapExact", "SegmentBound"], "Schema", world, 1));
+    }
+    // The quotas: an entry whose bytes end exactly at the quota passes the quota check (the
+    // chain then refuses a count that is not 0 at entry 1: `Binding`), one byte more is `Limit`.
+    let ordinary = envelope_len(&spec1(&|s| s.used = [ORDINARY_QUOTA - 1000, 0]));
+    let ordinary_at = (ORDINARY_QUOTA - ordinary as u64, ordinary);
+    tests.push(case("an ordinary entry whose bytes end exactly at the ordinary quota", &["CapExact", "Quota"], "Binding", alone(&spec1(&|s| s.used = [ordinary_at.0, 0]), stream), 1));
+    tests.push(case("an ordinary entry that ends one byte past the ordinary quota", &["CapExact", "Quota"], "Limit", alone(&spec1(&|s| s.used = [ordinary_at.0 + 1, 0]), stream), 1));
+    let protected = |used: u64| spec1(&|s| { s.used = [0, used]; s.kind = 18; s.details = map(&[]); });
+    let protected_len = envelope_len(&protected(PROTECTED_QUOTA - 1000)) as u64;
+    tests.push(case("an approval whose bytes end exactly at the protected quota", &["CapExact", "Quota"], "Binding", alone(&protected(PROTECTED_QUOTA - protected_len), stream), 1));
+    tests.push(case("an approval that ends one byte past the protected quota", &["CapExact", "Quota"], "Limit", alone(&protected(PROTECTED_QUOTA - protected_len + 1), stream), 1));
+    tests
+}
+
 #[rustfmt::skip]
 pub(crate) fn set() -> VectorSet {
     let mut stream = Stream::new(&SEED, "log");
     let mut tests = chain_tests(&mut stream);
     tests.extend(entry_tests(&mut stream));
     tests.extend(segment_tests(&mut stream));
+    tests.extend(cap_tests(&mut stream));
     VectorSet {
         file: "tv-19-log-chain.json",
         set: "TV-19",
@@ -591,6 +748,7 @@ pub(crate) fn set() -> VectorSet {
             ("EntryShape", &["FS-13", "M-62", "T-39"], "The envelope is an array of a body, a key ID and a signature"),
             ("SegmentBound", &["FS-11", "M-62", "T-39"], "The count of entries is decided from the array head, before anything is read"),
             ("Name", &["FS-92", "M-60", "T-86"], "A segment is named by its last entry; the file must be that entry's"),
+            ("CapExact", &["FS-11", "M-31", "M-62", "T-39", "T-113"], "Each cap at exactly its value and one above: the sealed body, the entry, the count of a segment and the quota of each class"),
         ],
         groups: vec![("ChainWalk", tests)],
     }

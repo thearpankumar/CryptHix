@@ -31,7 +31,7 @@ const MIN_SEEDS: [(&str, usize); 39] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
-    ("store_key", 6),
+    ("store_key", 44),
     ("config_toml", 5),
     ("id_text", 30),
     ("cli_args", 15),
@@ -68,19 +68,19 @@ const MIN_SEEDS: [(&str, usize); 39] = [
     ("vault_read", 14),
     // The same edit scripts on a vault whose root names a candidate tree.
     ("candidate_read", 14),
-    // TV-06: the keyring, epoch, vault signing key and device key files with their keys and
+    // TV-06: the keyring, epoch, vault signing key, device key and log key files with their keys and
     // vault IDs, each rule broken once; TV-08: the slot files; TV-16: the recovery texts with
     // their vault IDs; TV-14: the configs, certificates and device sets with their pins.
-    ("key_file_open", 31),
+    ("key_file_open", 40),
     ("slot_parse", 27),
     ("recovery_decode", 22),
     ("trust_open", 60),
     // TV-15: the state files and the maps the target signs itself.
-    ("device_state", 28),
+    ("device_state", 36),
     // TV-18: every job file of the set, and seven covered maps the target gives a MAC itself.
     ("job_open", 89),
     // TV-19: every segment file of the set, each rule of an entry and of a segment broken once.
-    ("log_segment", 88),
+    ("log_segment", 115),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
     ("api_message", 35),
@@ -738,6 +738,34 @@ fn log_segment_on_inputs_that_open() {
         "tv-19-0040-segment1",
         "tv-19-0048-segment1",
         "tv-19-0056-segment1",
+    ] {
+        assert!(!accepted(name), "{name} should not open");
+    }
+    // The bodies and sealed plaintexts the target signs and seals itself (modes 1 and 2) reach
+    // the decode and the sealed fields: the good ones open, each rule broken once does not.
+    for name in [
+        "tv-19-fuzz-body-good",
+        "tv-19-fuzz-body-non-critical-key",
+        "tv-19-fuzz-plain-good",
+        "tv-19-fuzz-plain-details-at-cap",
+        "tv-19-fuzz-plain-grease-kind",
+        "tv-19-fuzz-plain-approval",
+    ] {
+        assert!(accepted(name), "{name} should open");
+    }
+    for name in [
+        "tv-19-fuzz-body-critical-key",
+        "tv-19-fuzz-body-prev-on-one",
+        "tv-19-fuzz-body-other-vault",
+        "tv-19-fuzz-body-other-device",
+        "tv-19-fuzz-body-sealed-at-cap",
+        "tv-19-fuzz-body-sealed-over-cap",
+        "tv-19-fuzz-plain-details-over-cap",
+        "tv-19-fuzz-plain-details-not-canonical",
+        "tv-19-fuzz-plain-quota-full",
+        "tv-19-fuzz-plain-critical-key",
+        "tv-19-fuzz-plain-no-used",
+        "tv-19-fuzz-plain-kind-text",
     ] {
         assert!(!accepted(name), "{name} should not open");
     }

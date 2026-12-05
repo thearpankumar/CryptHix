@@ -86,7 +86,9 @@ pub enum SeedTarget {
     QueueJob,
     /// The `recovery_decode` target's input: the 16-byte vault ID and the recovery text.
     RecoveryText,
-    /// The `log_segment` target's input: a segment file of the genome log.
+    /// The `log_segment` target's input: a mode byte, then a whole segment file (mode 0), the signed
+    /// body of an entry (mode 1) or the plaintext of its sealed body (mode 2), which the target signs
+    /// and seals itself.
     LogSegment,
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
     /// key, a vault ID and a certificate or a device set.
@@ -870,13 +872,17 @@ pub fn seeds() -> Vec<Seed> {
                         }
                     }
                     ("path", Input::Text(path)) => (SeedTarget::StoreKey, path.as_bytes().to_vec()),
+                    // TV-20's store names, the `log/` segment names among them.
+                    ("name", Input::Text(name)) if set.set == "TV-20" => {
+                        (SeedTarget::StoreKey, name.as_bytes().to_vec())
+                    }
                     ("sealed", Input::Bytes(bytes)) => (SeedTarget::Sealed, bytes.clone()),
                     ("inner", Input::Bytes(bytes)) => (SeedTarget::Inner, bytes.clone()),
                     ("chunk", Input::Bytes(bytes)) => (SeedTarget::Chunk, bytes.clone()),
                     (name, Input::Bytes(bytes))
                         if set.set == "TV-19" && name.starts_with("segment") =>
                     {
-                        (SeedTarget::LogSegment, bytes.clone())
+                        (SeedTarget::LogSegment, [&[0u8][..], bytes].concat())
                     }
                     ("frame", Input::Bytes(bytes)) => match int_input(test, "plainLen") {
                         Some(plain_len) => (SeedTarget::Frame, framed(plain_len, bytes)),
@@ -922,7 +928,7 @@ fn key_file_seeds() -> Vec<Seed> {
         Option<u8>,
         &'static [&'static str],
     );
-    const LAYOUTS: [Layout; 10] = [
+    const LAYOUTS: [Layout; 12] = [
         (
             "TV-06",
             "KeyringFile",
@@ -951,10 +957,25 @@ fn key_file_seeds() -> Vec<Seed> {
             Some(3),
             &["rootKey", "vaultId", "file"],
         ),
+        (
+            "TV-06",
+            "LogKeyFile",
+            SeedTarget::KeyFile,
+            Some(4),
+            &["rootKey", "vaultId", "file"],
+        ),
         ("TV-08", "SlotParse", SeedTarget::SlotParse, None, &["file"]),
         (
             "TV-15",
             "StateFile",
+            SeedTarget::DeviceState,
+            Some(0),
+            &["file"],
+        ),
+        // The states with a `last_log` head (key -4).
+        (
+            "TV-15",
+            "LastLog",
             SeedTarget::DeviceState,
             Some(0),
             &["file"],
@@ -1036,6 +1057,13 @@ fn key_file_seeds() -> Vec<Seed> {
             target: SeedTarget::QueueJob,
             name: format!("tv-18-covered-map-{name}"),
             bytes: [&[1u8][..], &map].concat(),
+        });
+    }
+    for (name, mode, data) in crate::tv19::fuzz_inputs() {
+        out.push(Seed {
+            target: SeedTarget::LogSegment,
+            name: format!("tv-19-fuzz-{name}"),
+            bytes: [&[mode][..], &data].concat(),
         });
     }
     for (name, map) in crate::tv15::state_maps() {

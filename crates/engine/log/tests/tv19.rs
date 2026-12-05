@@ -46,7 +46,7 @@ fn load() -> Set {
     set
 }
 
-const PINNED: usize = 59;
+const PINNED: usize = 68;
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())

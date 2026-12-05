@@ -765,7 +765,130 @@
           "expect": "ZeroValue"
         }
       ]
+    },
+    {
+      "type": "LogKeyFile",
+      "tests": [
+        {
+          "tcId": 47,
+          "comment": "a log key file",
+          "flags": [
+            "KeyWrap"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a000000010e0100000000006ca12058685bb483c86fa723518220f41537cef19238ee165254e89d9a1110ec85d49dec70e0c2cc8f09611391b48717915333d13080f9583f3a657aefcef729d0a4a45ce40e13fa0ac8f7154ac3e9f8a4c9a848974003ea5d62ae9404c78ea402f26f6f5eb7b31d5660c8cfb2"
+          },
+          "expect": "Ok",
+          "key": "43ebedc814cce85b93ec616d1441124ac15c214c2e5ffaaf595ce48380cd85f5"
+        },
+        {
+          "tcId": 48,
+          "comment": "opened for another vault",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "a9b36ade820fc8486c1b075db6c678c5",
+            "file": "894348580d0a1a0a000000010e0100000000006ca12058685bb483c86fa723518220f41537cef19238ee165254e89d9a1110ec85d49dec70e0c2cc8f09611391b48717915333d13080f9583f3a657aefcef729d0a4a45ce40e13fa0ac8f7154ac3e9f8a4c9a848974003ea5d62ae9404c78ea402f26f6f5eb7b31d5660c8cfb2"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 49,
+          "comment": "opened under another root key",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "109636416e72d65a8f28e7c32766b1892e691d0170fb0d11929810516af7e8ec",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a000000010e0100000000006ca12058685bb483c86fa723518220f41537cef19238ee165254e89d9a1110ec85d49dec70e0c2cc8f09611391b48717915333d13080f9583f3a657aefcef729d0a4a45ce40e13fa0ac8f7154ac3e9f8a4c9a848974003ea5d62ae9404c78ea402f26f6f5eb7b31d5660c8cfb2"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 50,
+          "comment": "one bit of the wrap changed",
+          "flags": [
+            "WrapMoved"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a000000010e0100000000006ca12058685bb483c86fa723518220f41537cef19238ee165254e89d9a1110ec85d49dec70e0c2cc8f09611391b48717915333d13080f9583f3a657aefcef729d0a4a45ce40e13fa0ac8f7154ac3e9f8a4c9a848974003ea5d62ae9404c78ea402f26f6f5eb7b31d5660c8cfb3"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 51,
+          "comment": "wrapped under the key of the vault signing key",
+          "flags": [
+            "WrongLabel"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a000000010e0100000000006ca12058684f20af926a97e0d10e3943ca440ff3a6c7e5f04563687236b8bbd67dc9f585d5eba2297c0ecb50e4d6a046b0ef4928b1be727c376d9024a3ed4d7fd05216654742c1234dafddf74f7c24a75616cd61c3c24aa7b92779f692b82a64aaa9ae97c41ebd1cbd3abc211a"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 52,
+          "comment": "wrapped under the AAD label of the keyring",
+          "flags": [
+            "WrongLabel"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a000000010e0100000000006ca1205868a571c193789fab544035abe738f1d604a95a3624d40bf7295965bb9155e11b6b5ee9f22ef76cb64080baec73e63d7de31661eeb3dfce1f04e7bc23c805522085e4b9ab7713d5c893192fe4c847082960abe13c7a9219310855df10cb13cf38016afb91fa82080393"
+          },
+          "expect": "Decrypt"
+        },
+        {
+          "tcId": 53,
+          "comment": "a wrapped key of zeros",
+          "flags": [
+            "ZeroKey"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a000000010e0100000000006ca1205868fdf5ffd181e3099e687b3dd47ac101d76516f6c9c6870274a277ed0acce552a366423da0838efb15588bdb1fe0136fcff13e31846aec90b5bd01dbe587b9aebe3bca3a7cbc122964f1494038bb6496e342e1bca2c5cd723f2a5cd1e6ac1b6427e5fd734a71cfbe73"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 54,
+          "comment": "an unknown entry the AAD does not cover",
+          "flags": [
+            "UncoveredKey"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a000000010e0100000000006fa20741aa2058685bb483c86fa723518220f41537cef19238ee165254e89d9a1110ec85d49dec70e0c2cc8f09611391b48717915333d13080f9583f3a657aefcef729d0a4a45ce40e13fa0ac8f7154ac3e9f8a4c9a848974003ea5d62ae9404c78ea402f26f6f5eb7b31d5660c8cfb2"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 55,
+          "comment": "a keyring file's type",
+          "flags": [
+            "WrongLabel"
+          ],
+          "inputs": {
+            "rootKey": "97bd32dc766cc3e4107b5c7dc6c899135384c311e65cb18590bc28c576c4af70",
+            "vaultId": "f16ca8661c0ca14ecde67bf4ca3130ad",
+            "file": "894348580d0a1a0a00000001030100000000006ca12058685bb483c86fa723518220f41537cef19238ee165254e89d9a1110ec85d49dec70e0c2cc8f09611391b48717915333d13080f9583f3a657aefcef729d0a4a45ce40e13fa0ac8f7154ac3e9f8a4c9a848974003ea5d62ae9404c78ea402f26f6f5eb7b31d5660c8cfb2"
+          },
+          "expect": "NameMismatch"
+        }
+      ]
     }
   ],
-  "numberOfTests": 46
+  "numberOfTests": 55
 }
