@@ -915,6 +915,12 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         ("summary-unknown-critical", with(&tree, false)),
         ("summary-unknown-ordinary", with(&tree, true)),
         ("empty-map", vec![0xa0]),
+        // The set of canaries, kind 8 subtype 2: none, two, 32 (the cap), 33, out of order.
+        ("canary-set-empty", vec![0xa2, 0x20, 2, 0x21, 0x80]),
+        ("canary-set-2", canary_set(&[1, 2])),
+        ("canary-set-32", canary_set(&(1..=32).collect::<Vec<u8>>())),
+        ("canary-set-33", canary_set(&(1..=33).collect::<Vec<u8>>())),
+        ("canary-set-unsorted", canary_set(&[2, 1])),
         // Actions 6, 12, 13 and 14 with the keys -13, -14 and -15 at their values.
         ("snapshot-delete", lock(6, 1, 2, &[0x2c, 3, 0x2d, 5])),
         ("snapshot-unpin", lock(12, 2, 2, &[0x2c, 3, 0x2d, 5])),
@@ -951,6 +957,22 @@ fn admin_seeds(out: &mut Vec<Seed>) {
             bytes,
         });
     }
+}
+
+/// The details of a set of canaries: `{-1 2, -2 [hashes]}`, one hash of 32 equal bytes for each
+/// fill byte.
+fn canary_set(fills: &[u8]) -> Vec<u8> {
+    let mut b = vec![0xa2, 0x20, 2, 0x21];
+    match u8::try_from(fills.len()) {
+        Ok(n) if n < 24 => b.push(0x80 | n),
+        Ok(n) => b.extend_from_slice(&[0x98, n]),
+        Err(_) => {}
+    }
+    for fill in fills {
+        b.extend_from_slice(&[0x58, 0x20]);
+        b.extend_from_slice(&[*fill; 32]);
+    }
+    b
 }
 
 /// The binary messages of the admin channel between the daemon's two processes, each valid and

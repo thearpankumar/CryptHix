@@ -38,6 +38,15 @@ pub const OP_SIGNAL_MANIFEST: u8 = 8;
 /// tried to widen itself (M-6, T-138).
 pub const OP_SIGNAL_STEERING: u8 = 9;
 
+/// The operation code of a summary that counts reads of a canary: a guard signal (A6, S1).
+pub const OP_SIGNAL_CANARY_READ: u8 = 10;
+/// The operation code of a summary that counts renames, overwrites and removals of a canary
+/// (A6, S1).
+pub const OP_SIGNAL_CANARY_CHANGED: u8 = 11;
+/// The operation code of a summary that counts the use of a honey key where it can be seen
+/// (A6, S1).
+pub const OP_SIGNAL_HONEY_KEY: u8 = 12;
+
 /// An action that weakens protection or opens a way past a check (A14).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -286,7 +295,7 @@ fn put_bytes(map: &mut MapWriter, key: i32, value: Option<[u8; 32]>) -> Result<(
     Ok(())
 }
 
-fn put_uint(map: &mut MapWriter, key: i32, value: u64) -> Result<(), FormatError> {
+pub(crate) fn put_uint(map: &mut MapWriter, key: i32, value: u64) -> Result<(), FormatError> {
     map.entry(key, |e| {
         e.uint(value);
         Ok(())
@@ -589,6 +598,11 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                     OP_SIGNAL_LOCKFILE => "lockfile writes by agent program",
                     OP_SIGNAL_MANIFEST => "manifest writes by agent program",
                     OP_SIGNAL_STEERING => "refused steering file writes by agent program",
+                    OP_SIGNAL_CANARY_READ => "reads of a trap file by program",
+                    OP_SIGNAL_CANARY_CHANGED => {
+                        "renames, overwrites or removals of a trap file by program"
+                    }
+                    OP_SIGNAL_HONEY_KEY => "uses of a trap key by program",
                     _ => "denials of program",
                 };
                 return Some(format!(
@@ -599,6 +613,11 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                     d.since,
                     d.until
                 ));
+            }
+            if kind == KIND_GUARD_ALERT
+                && let Ok(set) = crate::canary_set::CanarySet::decode(details)
+            {
+                return Some(format!("GuardAlert trap set of {}", set.hashes.len()));
             }
             let r = AdminRecord::decode(details).ok()?;
             let mut line = format!(
@@ -960,6 +979,40 @@ mod tests {
         );
         s.tree.push([8; 32]);
         assert_eq!(s.encode(), Err(FormatError::Limit));
+    }
+
+    #[test]
+    fn the_trap_signals_and_the_set_are_described_without_a_path() {
+        let make = |operation| {
+            DenySummary {
+                program: [5; 32],
+                path: [6; 32],
+                operation,
+                count: 1,
+                since: 1,
+                until: 2,
+                tree: Vec::new(),
+            }
+            .encode()
+            .expect("encodes")
+        };
+        for (op, text) in [
+            (OP_SIGNAL_CANARY_READ, "reads of a trap file"),
+            (
+                OP_SIGNAL_CANARY_CHANGED,
+                "renames, overwrites or removals of a trap file",
+            ),
+            (OP_SIGNAL_HONEY_KEY, "uses of a trap key"),
+        ] {
+            let line = describe_admin(KIND_GUARD_ALERT, &make(op)).expect("described");
+            assert!(line.contains(text), "{line}");
+        }
+        let set = crate::canary_set::CanarySet {
+            hashes: vec![[1; 32], [2; 32]],
+        };
+        let line =
+            describe_admin(KIND_GUARD_ALERT, &set.encode().expect("encodes")).expect("described");
+        assert_eq!(line, "GuardAlert trap set of 2");
     }
 
     #[test]

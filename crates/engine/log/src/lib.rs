@@ -11,6 +11,7 @@
 
 mod admin_details;
 mod append;
+mod canary_set;
 mod chain;
 mod details;
 mod entry;
@@ -21,10 +22,11 @@ mod used;
 
 pub use admin_details::{
     AdminRecord, Answer, DenySummary, MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS, MAX_TREE,
-    OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, OP_SIGNAL_STEERING, Presence, ProtectedAction,
-    TaintSet, describe_admin,
+    OP_SIGNAL_CANARY_CHANGED, OP_SIGNAL_CANARY_READ, OP_SIGNAL_HONEY_KEY, OP_SIGNAL_LOCKFILE,
+    OP_SIGNAL_MANIFEST, OP_SIGNAL_STEERING, Presence, ProtectedAction, TaintSet, describe_admin,
 };
 pub use append::{Appended, Log, Stamp, Tail, open_segment};
+pub use canary_set::{CanarySet, MAX_CANARIES};
 pub use chain::ChainReport;
 pub use crypthix_crypto::sign::CertifiedSigner;
 pub use details::{

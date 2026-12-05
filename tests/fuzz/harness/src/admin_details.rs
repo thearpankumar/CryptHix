@@ -2,8 +2,8 @@
 //! hostile bytes (FS-84, FS-09, FS-20, M-31).
 
 use crypthix_log::{
-    AdminRecord, DenySummary, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, MAX_TAINT_DEPTH,
-    MAX_TAINT_PROJECTS, MAX_TREE, ProtectedAction, describe_admin,
+    AdminRecord, CanarySet, DenySummary, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE,
+    MAX_CANARIES, MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS, MAX_TREE, ProtectedAction, describe_admin,
 };
 
 use crate::oracle::{OracleLimits, accepts};
@@ -20,10 +20,28 @@ use crate::oracle::{OracleLimits, accepts};
 pub fn admin_details(data: &[u8]) {
     let record = AdminRecord::decode(data);
     let summary = DenySummary::decode(data);
+    let set = CanarySet::decode(data);
     assert!(
-        record.is_err() || summary.is_err(),
-        "one map read as a record and as a summary"
+        [record.is_ok(), summary.is_ok(), set.is_ok()]
+            .into_iter()
+            .filter(|reads| *reads)
+            .count()
+            <= 1,
+        "one map read as two kinds of details"
     );
+    if let Ok(set) = &set {
+        assert!(
+            accepts(data, &OracleLimits::FS_11),
+            "a canary set read from a document the oracle refuses"
+        );
+        assert!(set.hashes.len() <= MAX_CANARIES, "too many canaries");
+        assert!(
+            set.hashes.windows(2).all(|pair| pair[0] < pair[1]),
+            "hashes out of order"
+        );
+        let written = set.encode().expect("a set that was read can be written");
+        assert_eq!(written, data, "a set is written as it was read");
+    }
     if let Ok(record) = &record {
         assert!(
             accepts(data, &OracleLimits::FS_11),
@@ -81,7 +99,7 @@ pub fn admin_details(data: &[u8]) {
         let line = describe_admin(kind, data);
         let reads = match kind {
             KIND_APPROVAL | KIND_POLICY_CHANGE => record.is_ok(),
-            KIND_GUARD_ALERT => record.is_ok() || summary.is_ok(),
+            KIND_GUARD_ALERT => record.is_ok() || summary.is_ok() || set.is_ok(),
             _ => false,
         };
         assert_eq!(line.is_some(), reads, "a line for details that do not read");
