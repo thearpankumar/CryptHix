@@ -172,6 +172,25 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
     let put = cli(&store, &daemon.socket, &["put", src, "docs/in.txt"], "");
     assert_eq!(put.code, 0, "{}", put.err);
     assert!(text(&put).contains("committed root 2"), "{}", text(&put));
+    // Nothing waits for an answer, and an answer to a prompt that is not there is refused.
+    let none = cli(&store, &daemon.socket, &["prompts"], "");
+    assert_eq!(none.code, 0, "{}", none.err);
+    assert!(
+        text(&none).contains("no program is waiting"),
+        "{}",
+        text(&none)
+    );
+    let gone = cli(&store, &daemon.socket, &["approve", "99", "once"], "");
+    assert_eq!(gone.code, 1, "{}", gone.err);
+    // An always answer without presence (a wrong passphrase) changes nothing and says so alike
+    // whatever the reason.
+    let absent = cli(
+        &store,
+        &daemon.socket,
+        &["approve", "99", "always"],
+        "wrong\n",
+    );
+    assert_eq!(absent.code, 1, "{}", absent.err);
     let out = work.join("out.txt");
     let out_path = out.to_str().expect("utf8");
     let got = cli(

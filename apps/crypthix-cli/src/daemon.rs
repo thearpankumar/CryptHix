@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crypthix_api::client::Client;
 use crypthix_api::json::Value;
-use crypthix_api::request::{Answer, ErrorCode, Request};
+use crypthix_api::request::{Answer, Decision, ErrorCode, Request};
 use crypthix_crypto::wipe::wipe_string;
 
 use crate::args::{Command, Global};
@@ -124,6 +124,12 @@ pub fn run(
             say(out, "locked: the daemon dropped the vault's keys\n")
         }
         Command::Mount { path } => mount(client, path, out),
+        Command::Prompts => prompts(client, out),
+        Command::Approve {
+            id,
+            decision,
+            polkit,
+        } => approve(client, *id, *decision, *polkit, out),
         Command::Unmount { path } => {
             call(
                 client,
@@ -274,22 +280,74 @@ fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
     )
 }
 
-fn unlock(client: &mut Client, global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
-    let prompt = if global.recovery {
-        "Recovery text: "
-    } else {
-        "Passphrase: "
-    };
+/// Reads a passphrase or recovery text and puts it in a pipe the daemon reads, wiping it here at
+/// once; the read end is what travels.
+fn credential_pipe(prompt: &str) -> Result<std::os::fd::OwnedFd, CliError> {
     let secret =
         secret_input::prompt(prompt).map_err(|e| CliError::Failed(format!("no input: {e:?}")))?;
-    // The text goes into a pipe the daemon reads, and is wiped here at once.
     let (read_end, write_end) =
         rustix::pipe::pipe().map_err(|e| CliError::Failed(format!("pipe: {e}")))?;
     let mut writer = File::from(write_end);
     let written = writer.write_all(secret.as_bytes());
     wipe_string(secret);
     written.map_err(|e| io_failed("the credential pipe", &e))?;
-    drop(writer);
+    Ok(read_end)
+}
+
+fn prompts(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::Prompts, &[])?;
+    let (count, shown) = (number(&a, "count"), number(&a, "shown"));
+    let notice = text(&a, "notice");
+    if !notice.is_empty() && notice != "?" {
+        say(out, &format!("notice: {notice}\n"))?;
+    }
+    if count == 0 {
+        return say(out, "no program is waiting for an answer\n");
+    }
+    say(out, text(&a, "lines"))?;
+    if shown < count {
+        say(out, &format!("{} more are not shown\n", count - shown))?;
+    }
+    Ok(())
+}
+
+fn approve(
+    client: &mut Client,
+    id: u64,
+    decision: Decision,
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let request = Request::Approve {
+        id,
+        decision,
+        polkit,
+    };
+    // Only an always answer without polkit brings the passphrase, as a pipe.
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    call(client, &request, &fds)?;
+    say(
+        out,
+        match decision {
+            Decision::Once => "allowed once\n",
+            Decision::Always => "allowed always: the rule is in the policy and the log\n",
+            _ => "denied\n",
+        },
+    )
+}
+
+fn unlock(client: &mut Client, global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let prompt = if global.recovery {
+        "Recovery text: "
+    } else {
+        "Passphrase: "
+    };
+    let read_end = credential_pipe(prompt)?;
     let answer = call(
         client,
         &Request::Unlock {

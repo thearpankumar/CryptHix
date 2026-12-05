@@ -82,12 +82,15 @@ pub fn run(
         Command::Log { verify, all } => log(global, *verify, *all, out),
         Command::Rotate { root } => rotate(global, /* root rotation */ *root, out),
         Command::Status => status(global, out),
-        Command::Unlock | Command::Lock | Command::Mount { .. } | Command::Unmount { .. } => {
-            Err(CliError::Failed(format!(
-                "no daemon answers on {}: unlock, lock and mount are for the daemon (start crypthixd, or give --socket)",
-                crate::daemon::socket_path(global).display()
-            )))
-        }
+        Command::Unlock
+        | Command::Lock
+        | Command::Mount { .. }
+        | Command::Unmount { .. }
+        | Command::Prompts
+        | Command::Approve { .. } => Err(CliError::Failed(format!(
+            "no daemon answers on {}: unlock, lock, mount, prompts and approve are for the daemon (start crypthixd, or give --socket)",
+            crate::daemon::socket_path(global).display()
+        ))),
     }
 }
 

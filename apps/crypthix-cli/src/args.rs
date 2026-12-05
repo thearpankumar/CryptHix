@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crypthix_api::request::Decision;
+
 use crate::error::CliError;
 
 /// The store folder when neither `--store` nor `CRYPTHIX_STORE` says otherwise (FS-92).
@@ -75,6 +77,17 @@ pub enum Command {
         /// The mount point.
         path: PathBuf,
     },
+    /// List the pending first-use prompts (A3).
+    Prompts,
+    /// Answer a pending prompt (A3); an `always` answer needs presence (A14).
+    Approve {
+        /// The prompt's ID, from `prompts`.
+        id: u64,
+        /// The answer.
+        decision: Decision,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Take the mount down.
     Unmount {
         /// The mount point.
@@ -107,6 +120,9 @@ commands:\n\
   lock                               make the daemon drop the vault's keys\n\
   mount <dir>                        mount the vault at a directory of yours (daemon, root helper)\n\
   unmount <dir>                      take the mount down\n\
+  prompts                            list what programs wait for your answer (daemon)\n\
+  approve [--polkit] <id> once|always|deny  answer a prompt; always asks for presence: the\n\
+                                     passphrase, or --polkit for the system's own check\n\
   secrets import [--root=DIR] <file>...  move secret files into the vault, then overwrite and\n\
                                      remove them (this process only, never the daemon)\n\
 \n\
@@ -138,6 +154,26 @@ fn mount_point(text: &str) -> Result<PathBuf, CliError> {
             "the mount point must be a plain path: no empty, . or .. component, no trailing slash",
         ))
     }
+}
+
+/// `approve <id> once|always|deny`: the answer is a word, never a number, so a slip does not
+/// turn into a different answer.
+fn approve_command(id: &str, answer: &str, polkit: bool) -> Result<Command, CliError> {
+    let id = id
+        .parse::<u64>()
+        .map_err(|_| usage("the prompt ID is a number: see `crypthix prompts`"))?;
+    let decision =
+        Decision::parse(answer).ok_or_else(|| usage("the answer is once, always or deny"))?;
+    if polkit && decision != Decision::Always {
+        return Err(usage(
+            "--polkit is for an always answer: the others need no presence",
+        ));
+    }
+    Ok(Command::Approve {
+        id,
+        decision,
+        polkit,
+    })
 }
 
 fn mount_command(which: &str, dir: &str) -> Result<Command, CliError> {
@@ -275,6 +311,8 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         },
         ("status", []) => Command::Status,
         ("unlock", []) => Command::Unlock,
+        ("prompts", []) => Command::Prompts,
+        ("approve", [id, answer]) => approve_command(id, answer, has("--polkit"))?,
         ("lock", []) => Command::Lock,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
@@ -282,7 +320,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         }
         (
             name @ ("init" | "put" | "get" | "verify" | "log" | "rotate" | "status" | "unlock"
-            | "lock" | "mount" | "unmount" | "secrets"),
+            | "lock" | "mount" | "unmount" | "secrets" | "prompts" | "approve"),
             _,
         ) => {
             return Err(usage(&format!("wrong arguments for {name}")));
@@ -300,6 +338,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "get" => &["--force"],
         "rotate" => &["--root"],
         "log" => &["--verify", "--all"],
+        "approve" => &["--polkit"],
         _ => &[],
     }
 }
@@ -314,6 +353,40 @@ mod tests {
 
     fn parsed(list: &[&str]) -> Result<(Global, Command), CliError> {
         parse(&args(list), PathBuf::from("/default"))
+    }
+
+    #[test]
+    fn prompts_and_approve_parse_and_a_slip_is_refused() {
+        assert_eq!(parsed(&["prompts"]).expect("p").1, Command::Prompts);
+        assert_eq!(
+            parsed(&["approve", "7", "once"]).expect("p").1,
+            Command::Approve {
+                id: 7,
+                decision: Decision::Once,
+                polkit: false
+            }
+        );
+        assert_eq!(
+            parsed(&["approve", "--polkit", "7", "always"])
+                .expect("p")
+                .1,
+            Command::Approve {
+                id: 7,
+                decision: Decision::Always,
+                polkit: true
+            }
+        );
+        for bad in [
+            &["approve", "7"][..],
+            &["approve", "x", "once"],
+            &["approve", "7", "yes"],
+            &["approve", "7", "1"],
+            &["approve", "--polkit", "7", "once"],
+            &["approve", "--force", "7", "once"],
+            &["prompts", "7"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
