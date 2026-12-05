@@ -19,7 +19,7 @@ Your editors, compilers and AI tools work on it unchanged. Thieves, malware and 
 
 ---
 
-> **Project status:** CryptHix is pre-alpha. The Phase 1 engine (encryption pipeline, key hierarchy, KEK rotation, local store) and the `crypthix` command line (`init`, `put`, `get`, `verify`, `rotate`, `status`) exist and are tested, but nothing has been audited, and nothing in this repository should be used to protect real data. The daemon (`crypthixd`, with a separate key-holder process and a local socket API) exists in Degraded mode only; the root helper and the filesystem mount (`crypthix mount`) are built, served by a mount process that holds no key and decides each request with the per-program policy engine (`crypthix-policy`), which resolves the calling program's identity. The guard, snapshots and remote backends are not built yet: the sections below that describe them describe the planned product. Unaudited cryptography is experimental until the external audit that gates 1.0.
+> **Project status:** CryptHix is pre-alpha. The Phase 1 engine (encryption pipeline, key hierarchy, KEK rotation, local store) and the `crypthix` command line (`init`, `put`, `get`, `verify`, `rotate`, `status`, `secrets import`) exist and are tested, but nothing has been audited, and nothing in this repository should be used to protect real data. The daemon (`crypthixd`, with a separate key-holder process and a local socket API) exists in Degraded mode only; the root helper and the filesystem mount (`crypthix mount`) are built, served by a mount process that holds no key and decides each request with the per-program policy engine (`crypthix-policy`), which resolves the calling program's identity. The guard, snapshots and remote backends are not built yet: the sections below that describe them describe the planned product. Unaudited cryptography is experimental until the external audit that gates 1.0.
 
 ## What it is
 
@@ -114,6 +114,10 @@ match_ancestor = ["claude"]
 deny = ["**/.env*", "**/*.pem", "~/vault/.ssh/**"]
 allow = ["~/vault/projects/**"]
 ```
+
+Built-in presets make `.env*`, `.ssh/**`, key files and cloud credentials secret class, readable only by the programs they name and never by a package-manager lifecycle script or a build backend. A rule may add a program to a preset and never lowers it. `[[mcp]]` profiles give one program named secrets, never a glob.
+
+`crypthix secrets import [--root=DIR] <file>...` moves existing secret files into the vault: each is read once, stored as a secret-class object, read back and checked, and only then overwritten and removed. An overwrite cannot reach an SSD's old blocks, a copy-on-write file system, a backup or git history, and the command says so; change a secret that sat in any of them.
 
 ## Planned features
 
