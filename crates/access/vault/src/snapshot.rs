@@ -311,7 +311,7 @@ fn write_record(
     let pins = entries.iter().filter(|e| e.origin.is_pinned()).count();
     if origin.is_pinned() && pins as u64 >= MAX_PINNED {
         return Err(VaultError::Refused(format!(
-            "the vault holds {MAX_PINNED} pinned snapshots, the most it keeps; retention never              removes a pin, and removing one is a protected action (E17)"
+            "the vault holds {MAX_PINNED} pinned snapshots, the most it keeps; retention never removes a pin, and removing one is a protected action (E17)"
         )));
     }
     let mut number = entries.iter().map(|e| e.seq.get()).max().unwrap_or(0);
