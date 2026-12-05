@@ -19,7 +19,7 @@ pub const MAX_HOLDS: usize = 64;
 pub enum PendingKind {
     /// Delete one snapshot.
     DeleteSnapshot,
-    /// Turn one pin into an ordinary snapshot of the timer's bucket rules.
+    /// Remove one pinned snapshot, which frees its place among the 64 pins.
     Unpin,
     /// Replace the retention windows with shorter ones.
     Retention,
