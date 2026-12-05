@@ -16,7 +16,9 @@ use crypthix_log::{
     snapshot_cancel_details, snapshot_retention_details, snapshot_tick_details,
 };
 use crypthix_snapshot::{DEFAULT_DELAY_SECS, Expiry, expiry};
-pub use crypthix_snapshot::{Policy, Reason, RetentionChange, classify_retention, tick_due};
+pub use crypthix_snapshot::{
+    Policy, Reason, RetentionChange, RetentionClock, classify_retention, tick_due,
+};
 use crypthix_store::{Fs, WriterLock};
 use crypthix_types::backend::Backend;
 use crypthix_types::id::SnapshotSeq;
@@ -388,6 +390,9 @@ pub fn set_retention(
     who: Option<&Approver>,
 ) -> Result<RetentionOutcome, VaultError> {
     need_snapshots(&opened.ctx)?;
+    // A policy built field by field is checked again: the windows have a most (T-49).
+    let policy = Policy::new(policy.hourly_hours, policy.daily_days, policy.weekly_weeks)
+        .map_err(|error| VaultError::Usage(error.to_string()))?;
     let windows = policy.to_windows();
     let mut new_lock = opened.root.snapshot_lock().clone();
     match classify_retention(effective_policy(opened), policy) {
@@ -400,10 +405,29 @@ pub fn set_retention(
                 windows.weekly_weeks,
             ])
             .map_err(|e| VaultError::failed("log details", &e))?;
-            let drafts = vec![Draft {
+            let mut drafts = vec![Draft {
                 kind: KIND_SNAPSHOT,
                 details,
             }];
+            // A shortening that waits was asked against the windows in force then. The owner
+            // now keeps more, so it must not take effect later and overwrite this: it is
+            // cancelled in the same commit, each with its own log entry.
+            let dropped: Vec<u64> = new_lock
+                .pending
+                .iter()
+                .filter(|change| change.kind == PendingKind::Retention)
+                .map(|change| change.id)
+                .collect();
+            new_lock
+                .pending
+                .retain(|change| change.kind != PendingKind::Retention);
+            for id in dropped {
+                drafts.push(Draft {
+                    kind: KIND_SNAPSHOT,
+                    details: snapshot_cancel_details(id)
+                        .map_err(|e| VaultError::failed("log details", &e))?,
+                });
+            }
             commit_lock(opened, lock, backend, fs, now, drafts, None, &new_lock)?;
             Ok(RetentionOutcome::Applied)
         }
@@ -474,7 +498,7 @@ pub fn cancel(
     commit_lock(opened, lock, backend, fs, now, drafts, None, &new_lock)
 }
 
-/// The timer's step: commits a tick when `tick` is set, then applies every pending change that
+/// The timer's step: commits a tick when `tick` is set and a change is pending, then applies every pending change that
 /// is ready, in one commit. Nothing is committed when there is no tick and nothing is ready.
 ///
 /// # Errors
@@ -492,6 +516,10 @@ pub fn timer_step(
         return Ok(Step::default());
     }
     let mut new_lock = opened.root.snapshot_lock().clone();
+    // A tick is counted only while a change is pending: the counter is read only against the
+    // `requested_ticks` of a pending change, so an idle vault spends no root and no log entry
+    // on it (the packs of a lone commit are the cost, R-5).
+    let tick = tick && !new_lock.pending.is_empty();
     if tick {
         new_lock.ticks = new_lock
             .ticks

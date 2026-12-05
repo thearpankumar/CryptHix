@@ -37,6 +37,7 @@ use crypthix_types::id::VaultId;
 use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::error::VaultError;
 use crypthix_vault::held::{HeldVault, PutJob, Rotated, Summary};
+use crypthix_vault::lock::RetentionClock;
 use crypthix_vault::session::parse_hex16;
 use crypthix_vault::snapshot::{At, RestoreScope, SnapshotInfo};
 
@@ -148,35 +149,60 @@ const DELETE_ACTION: [u8; 32] = *b"crypthix/snapshot/delete\0\0\0\0\0\0\0\0";
 const UNPIN_ACTION: [u8; 32] = *b"crypthix/snapshot/unpin\0\0\0\0\0\0\0\0\0";
 const RETENTION_ACTION: [u8; 32] = *b"crypthix/snapshot/retention\0\0\0\0\0";
 
-/// The key holder counts one tick of the snapshot lock for each of its own monotonic hours, from
-/// when it started: a restart gives no tick at once, and the wall clock never counts (M-32).
+/// The key holder's clocks for the snapshot lock (M-32): one tick for each of its own monotonic
+/// hours, from when it started (a restart gives no tick at once, and the wall clock never
+/// counts), and the retention clock that automatic pruning decides by.
 struct TickClock {
     started: Instant,
-    last: Option<u64>,
+    last: u64,
+    retention: Option<RetentionClock>,
 }
 
 impl TickClock {
     fn new() -> Self {
         Self {
             started: Instant::now(),
-            last: None,
+            last: 0,
+            retention: None,
         }
     }
 
-    /// Whether a tick is due now, and if so, counts it.
-    fn due(&mut self) -> bool {
+    /// Whether a tick is due now. It is counted only by [`TickClock::counted`], after the step
+    /// that commits it succeeded, so a refused or failed step is tried again at the next poll.
+    fn due(&self) -> bool {
         self.due_at(self.started.elapsed().as_secs())
     }
 
-    fn due_at(&mut self, now: u64) -> bool {
-        // Time since start counts as the first reading: no tick before a whole hour of uptime.
-        if crypthix_vault::lock::tick_due(Some(self.last.unwrap_or(0)), now) {
-            self.last = Some(now);
-            true
-        } else {
-            false
-        }
+    fn due_at(&self, now: u64) -> bool {
+        // Time since start counts from 0: no tick before a whole hour of uptime.
+        crypthix_vault::lock::tick_due(self.last, now)
     }
+
+    /// Records that the tick that was due has been taken.
+    fn counted(&mut self) {
+        self.counted_at(self.started.elapsed().as_secs());
+    }
+
+    fn counted_at(&mut self, now: u64) {
+        self.last = now;
+    }
+
+    /// The time retention prunes by: started from the earlier of the wall clock and the newest
+    /// time the root holds, then advanced by the boot clock alone.
+    fn retention_now(&mut self, wall: u64, newest_signed: u64) -> u64 {
+        let boot = boot_secs();
+        self.retention
+            .get_or_insert_with(|| RetentionClock::start(wall, newest_signed, boot))
+            .now(wall, boot)
+    }
+}
+
+/// Seconds of the boot clock (`CLOCK_BOOTTIME`: it counts a suspend and no one sets it).
+fn boot_secs() -> u64 {
+    rustix::time::clock_gettime(rustix::time::ClockId::Boottime)
+        .tv_sec
+        .try_into()
+        .unwrap_or(0)
 }
 
 /// A whole-vault restore with the presence that goes with it (A14): the passphrase from a pipe,
@@ -439,6 +465,7 @@ fn owner_thread(
     // its snapshot of that moment.
     let mut snapshot_at = Instant::now();
     let mut hand = HandLimit::default();
+    let mut tighten = HandLimit::default();
     let mut ticks = TickClock::new();
     loop {
         flushes.when_due(duty, &vault, summary);
@@ -523,7 +550,7 @@ fn owner_thread(
                 }
             }
             Cmd::Protected(given) => {
-                if !serve_protected(duty, &vault, summary, given) {
+                if !serve_protected(duty, &vault, summary, &mut tighten, given) {
                     return give_up(summary, &vault);
                 }
             }
@@ -647,7 +674,9 @@ fn serve_hourly(
 ) -> bool {
     let tick = ticks.due();
     let Some((result, stepped, summed, behind)) = with_vault(vault, |v| {
-        let result = v.snapshot_hourly(now());
+        let wall = now();
+        let retention_now = ticks.retention_now(wall, v.newest_signed_at());
+        let result = v.snapshot_hourly(wall, retention_now);
         // The tick and the pending changes whose delay is over, after the hourly work (E17).
         let stepped = if v.is_behind() {
             Ok(crypthix_vault::lock::Step::default())
@@ -658,6 +687,9 @@ fn serve_hourly(
     }) else {
         return false;
     };
+    if tick && stepped.is_ok() {
+        ticks.counted();
+    }
     set_summary(summary, Some(summed));
     if let Err(error) = result {
         eprintln_note(&format!("the hourly snapshot failed: {error}"));
@@ -867,8 +899,9 @@ fn retention_needs_presence(
     vault: &SharedVault,
     windows: [u64; 3],
 ) -> Result<bool, Option<HolderReply>> {
-    let Ok(wanted) = crypthix_vault::lock::Policy::new(windows[0], windows[1], windows[2]) else {
-        return Err(Some(fail(ErrorCode::Usage, "retention keeps nothing")));
+    let wanted = match crypthix_vault::lock::Policy::new(windows[0], windows[1], windows[2]) {
+        Ok(policy) => policy,
+        Err(error) => return Err(Some(fail(ErrorCode::Usage, error.to_string()))),
     };
     let current = with_vault(vault, |v| v.lock_policy())
         .ok_or(None)?
@@ -907,7 +940,7 @@ fn apply_lock_change(
             },
             who,
         ) => crypthix_vault::lock::Policy::new(hourly, daily, weekly)
-            .map_err(|_| VaultError::Usage("retention keeps nothing".to_owned()))
+            .map_err(|error| VaultError::Usage(error.to_string()))
             .and_then(|policy| v.lock_set_retention(now(), policy, who))
             .map(|outcome| match outcome {
                 RetentionOutcome::Unchanged => {
@@ -932,6 +965,7 @@ fn serve_protected(
     duty: &Duty,
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
+    tighten: &mut HandLimit,
     given: ProtectedCmd,
 ) -> bool {
     let ProtectedCmd {
@@ -961,6 +995,19 @@ fn serve_protected(
             }
         },
     };
+    // A change that keeps more needs no presence, so it is spaced like a snapshot by hand: each
+    // is a root and a log entry of the ordinary quota, which no caller may spend without limit.
+    let idle_tightening = !needs && matches!(change, LockChange::Retention { .. });
+    if idle_tightening && let Err(wait) = tighten.check(Instant::now()) {
+        drop(credential);
+        let _ = reply.send(fail(
+            ErrorCode::Refused,
+            format!(
+                "retention changes that keep more are limited to one a minute; try again in {wait} seconds"
+            ),
+        ));
+        return true;
+    }
     let who = if needs {
         match show_presence(
             duty,
@@ -994,6 +1041,9 @@ fn serve_protected(
         return false;
     };
     set_summary(summary, Some(summed));
+    if idle_tightening && answer.is_ok() {
+        tighten.made(Instant::now());
+    }
     let _ = reply.send(answer.unwrap_or_else(|error| from_vault_error(&error)));
     !behind
 }
@@ -3124,8 +3174,27 @@ mod tests {
         assert!(!clock.due_at(0), "a restart gives no tick at once");
         assert!(!clock.due_at(3539));
         assert!(clock.due_at(3540));
-        assert!(!clock.due_at(3540 + 3539));
-        assert!(clock.due_at(3540 + 3540));
+        // A tick that was not counted (the step failed or was skipped) is still due: it is
+        // tried again at the next poll.
+        assert!(clock.due_at(3541));
+        clock.counted_at(3541);
+        assert!(!clock.due_at(3541 + 3539));
+        assert!(clock.due_at(3541 + 3540));
+    }
+
+    #[test]
+    fn retention_starts_at_the_newest_signed_time_and_a_jumped_wall_clock_does_not_move_it() {
+        let mut clock = TickClock::new();
+        let signed = 1_800_000_000;
+        let jumped = signed + 400 * 86_400;
+        // The first call fixes the start: the earlier of the wall clock and the signed time,
+        // then only the boot clock (a second or two of this test) moves it.
+        let first = clock.retention_now(jumped, signed);
+        assert!((signed..signed + 5).contains(&first), "{first}");
+        let later = clock.retention_now(jumped + 400 * 86_400, signed + 999 * 86_400);
+        assert!((first..first + 5).contains(&later), "{later}");
+        // A wall clock behind it is the time.
+        assert_eq!(clock.retention_now(signed - 7, signed), signed - 7);
     }
 
     #[test]

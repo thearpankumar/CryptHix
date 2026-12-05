@@ -389,9 +389,165 @@ fn the_snapshot_lock_refuses_a_delete_without_presence_and_takes_a_tightening_at
         .call(&Request::SnapshotPending, &[])
         .expect("answers");
     assert_eq!(int(&pending, "hourly"), 72);
+    retention_limits_are_refused(&mut client);
     // A cancel of a number that is not pending is refused; none is pending.
     let cancel = client
         .call(&Request::SnapshotCancel { id: 99 }, &[])
         .expect("answers");
     assert!(!cancel.ok, "{cancel:?}");
+}
+
+/// A second change that keeps more within the minute, and a window past the most, are refused.
+fn retention_limits_are_refused(client: &mut crypthix_api::client::Client) {
+    use crypthix_api::request::Offer;
+    // A second change that keeps more, within the minute, is refused: each is a root and a log
+    // entry that needs no presence.
+    let again = client
+        .call(
+            &Request::RetentionSet {
+                hourly: 73,
+                daily: 30,
+                weekly: 12,
+                presence: Offer::None,
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(!again.ok && again.code == "refused", "{again:?}");
+    assert!(again.message.contains("one a minute"), "{}", again.message);
+    // A window past the most a policy takes is a usage error, whatever the presence.
+    let huge = client
+        .call(
+            &Request::RetentionSet {
+                hourly: 1_000_000,
+                daily: 30,
+                weekly: 12,
+                presence: Offer::None,
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(!huge.ok && huge.code == "usage", "{huge:?}");
+}
+
+/// The number of the snapshot the timer takes at unlock, once it is listed.
+fn first_snapshot(client: &mut crypthix_api::client::Client) -> u64 {
+    use crypthix_api::json::Value;
+    let mut waited = 0;
+    loop {
+        let listed = client.call(&Request::SnapshotList, &[]).expect("answers");
+        assert!(listed.ok, "{}", listed.message);
+        if matches!(listed.fields["count"], Value::Int(n) if n > 0) {
+            let Value::Str(lines) = &listed.fields["lines"] else {
+                panic!("lines");
+            };
+            return lines
+                .strip_prefix("snapshot ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("a snapshot line: {lines}"));
+        }
+        waited += 1;
+        assert!(waited < 100, "no hourly snapshot after ten seconds");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_delete_and_a_shortened_retention_wait_with_presence_and_a_cancel_removes_them() {
+    use crypthix_api::json::Value;
+    use crypthix_api::request::Offer;
+    use rustix::fd::AsFd;
+
+    if !common::can_run(
+        "a_delete_and_a_shortened_retention_wait_with_presence_and_a_cancel_removes_them",
+    ) {
+        return;
+    }
+    let env = make_store("snaplockwait", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let int = |a: &crypthix_api::request::Answer, key: &str| match a.fields[key] {
+        Value::Int(n) => u64::try_from(n).unwrap(),
+        ref other => panic!("{other:?}"),
+    };
+    let text = |a: &crypthix_api::request::Answer, key: &str| match &a.fields[key] {
+        Value::Str(s) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    let snapshot = first_snapshot(&mut client);
+    // A wrong passphrase is a refusal and nothing is pending.
+    let wrong = common::credential("not the passphrase");
+    let refused = client
+        .call(
+            &Request::SnapshotDelete {
+                seq: snapshot,
+                polkit: false,
+            },
+            &[wrong.as_fd()],
+        )
+        .expect("answers");
+    assert!(!refused.ok && refused.code == "refused", "{refused:?}");
+    // The right passphrase: the delete waits, it does not happen.
+    let right = common::credential(PASSPHRASE);
+    let delete = client
+        .call(
+            &Request::SnapshotDelete {
+                seq: snapshot,
+                polkit: false,
+            },
+            &[right.as_fd()],
+        )
+        .expect("answers");
+    assert!(delete.ok, "{delete:?}");
+    // A shortened retention waits too.
+    let right = common::credential(PASSPHRASE);
+    let shorter = client
+        .call(
+            &Request::RetentionSet {
+                hourly: 24,
+                daily: 7,
+                weekly: 2,
+                presence: Offer::Passphrase,
+            },
+            &[right.as_fd()],
+        )
+        .expect("answers");
+    assert!(shorter.ok, "{shorter:?}");
+    let pending = client
+        .call(&Request::SnapshotPending, &[])
+        .expect("answers");
+    assert!(pending.ok, "{}", pending.message);
+    assert_eq!(int(&pending, "count"), 2, "{}", text(&pending, "lines"));
+    let lines = text(&pending, "lines");
+    assert!(
+        lines.contains(&format!("delete snapshot {snapshot}")),
+        "{lines}"
+    );
+    assert!(lines.contains("keep 24 hours, 7 days, 2 weeks"), "{lines}");
+    // The retention in force has not changed, and the snapshot is still listed.
+    assert_eq!(int(&pending, "hourly"), 48);
+    let listed = client.call(&Request::SnapshotList, &[]).expect("answers");
+    assert!(
+        text(&listed, "lines").contains(&format!("snapshot {snapshot} ")),
+        "{}",
+        text(&listed, "lines")
+    );
+    // The number of the delete is the first pending number: cancel it, with no presence.
+    let cancel = client
+        .call(&Request::SnapshotCancel { id: 1 }, &[])
+        .expect("answers");
+    assert!(cancel.ok, "{cancel:?}");
+    assert_eq!(int(&cancel, "cancelled"), 1);
+    let pending = client
+        .call(&Request::SnapshotPending, &[])
+        .expect("answers");
+    assert_eq!(int(&pending, "count"), 1);
+    assert!(!text(&pending, "lines").contains("delete snapshot"));
+    // The same number again is refused.
+    let again = client
+        .call(&Request::SnapshotCancel { id: 1 }, &[])
+        .expect("answers");
+    assert!(!again.ok, "{again:?}");
 }

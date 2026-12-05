@@ -464,13 +464,13 @@ fn lock_request(method: &str, value: &Value) -> Result<Request, RequestError> {
     let Value::Object(members) = value else {
         return Err(RequestError::Schema);
     };
-    // A number of 0 to `MAX_ID` for `key`, 0 when it is missing.
+    // A number of 0 or more for `key`, 0 when it is missing (the JSON reader stops it at `MAX_ID`).
     let counted_or_zero = |key: &str| match members.get(key) {
         None => Ok(0),
         Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema),
         Some(_) => Err(RequestError::Schema),
     };
-    // A number of 1 to `MAX_ID` for `key`.
+    // A number of 1 or more for `key` (the JSON reader stops it at `MAX_ID`).
     let counted = |key: &str| match members.get(key) {
         Some(Value::Int(n)) => match u64::try_from(*n) {
             Ok(n) if n >= 1 => Ok(n),
@@ -675,7 +675,7 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::SnapshotPending => ("snapshot_pending", vec![]),
         Request::SnapshotCancel { id } => (
             "snapshot_cancel",
-            vec![("id", Field::Int((*id).min(MAX_ID)))],
+            vec![("pending", Field::Int((*id).min(MAX_ID)))],
         ),
         Request::SnapshotDelete { seq, polkit } | Request::SnapshotUnpin { seq, polkit } => (
             if matches!(request, Request::SnapshotDelete { .. }) {
@@ -1484,6 +1484,39 @@ mod tests {
         for request in [
             Request::SnapshotList,
             Request::SnapshotCreate,
+            Request::SnapshotPending,
+            Request::SnapshotCancel { id: 5 },
+            Request::SnapshotCancel { id: MAX_ID },
+            Request::SnapshotDelete {
+                seq: 3,
+                polkit: false,
+            },
+            Request::SnapshotDelete {
+                seq: MAX_ID,
+                polkit: true,
+            },
+            Request::SnapshotUnpin {
+                seq: 4,
+                polkit: true,
+            },
+            Request::RetentionSet {
+                hourly: 24,
+                daily: 7,
+                weekly: 2,
+                presence: Offer::Passphrase,
+            },
+            Request::RetentionSet {
+                hourly: 0,
+                daily: 0,
+                weekly: 1,
+                presence: Offer::Polkit,
+            },
+            Request::RetentionSet {
+                hourly: 48,
+                daily: 30,
+                weekly: 12,
+                presence: Offer::None,
+            },
             Request::SnapshotRestore {
                 path: "a \"q\" é".into(),
                 at: SnapshotAt::Seq(MAX_ID),

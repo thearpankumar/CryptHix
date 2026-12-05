@@ -343,6 +343,7 @@ fn a_held_snapshot_cannot_be_deleted_pruned_or_applied() {
         &rig.backend,
         rig.backend.fs(),
         NOW + 400 * 86_400,
+        NOW + 400 * 86_400,
     )
     .unwrap();
     let left = listed(&rig, &opened);
@@ -513,4 +514,79 @@ fn the_wall_clock_must_also_have_passed_the_delay() {
         step(&rig, &mut opened, t0 + D, false).applied,
         vec![asked.id]
     );
+}
+
+#[test]
+fn a_tick_is_committed_only_while_a_change_is_pending() {
+    let (rig, mut opened) = rig("tick-idle");
+    let first = snap(&rig, &mut opened, NOW + 10);
+    let root_before = opened.root.root_seq();
+    // Nothing is pending: the tick is not committed (the counter is read only for a pending
+    // change), so no root and no log entry is spent on it.
+    assert_eq!(step(&rig, &mut opened, NOW + 3_700, true), Step::default());
+    assert_eq!(opened.root.root_seq(), root_before);
+    assert_eq!(lock_of(&opened).ticks, 0);
+    // With a change pending, the tick counts.
+    ask_delete(&rig, &mut opened, NOW + 3_800, first.seq).unwrap();
+    assert!(step(&rig, &mut opened, NOW + 7_400, true).ticked);
+    assert_eq!(lock_of(&opened).ticks, 1);
+}
+
+#[test]
+fn a_tightening_cancels_the_pending_shortening_so_it_cannot_overwrite_it_later() {
+    let (rig, mut opened) = rig("tighten-cancels");
+    let act = |opened: &mut Opened, now, policy, who: Option<&Approver>| {
+        set_retention(
+            opened,
+            &rig.lock,
+            &rig.backend,
+            rig.backend.fs(),
+            now,
+            policy,
+            who,
+        )
+        .unwrap()
+    };
+    let shorter = Policy::new(24, 7, 2).unwrap();
+    assert!(matches!(
+        act(&mut opened, NOW + 10, shorter, Some(&WHO)),
+        RetentionOutcome::Pending(_)
+    ));
+    assert_eq!(lock_of(&opened).pending.len(), 1);
+    // The owner then keeps more than ever: the old request is no longer what they want.
+    let longer = Policy::new(100, 60, 20).unwrap();
+    assert_eq!(
+        act(&mut opened, NOW + 20, longer, None),
+        RetentionOutcome::Applied
+    );
+    assert_eq!(lock_of(&opened).pending, vec![], "the shortening is gone");
+    assert_eq!(effective_policy(&opened), longer);
+    // Its delay passing later changes nothing.
+    let mut now = NOW + 20;
+    for _ in 0..=NEEDED {
+        now += TICK_SECS;
+        let _ = step(&rig, &mut opened, now, true);
+    }
+    assert_eq!(effective_policy(&opened), longer);
+}
+
+#[test]
+fn a_retention_window_past_the_most_is_refused_even_when_built_field_by_field() {
+    let (rig, mut opened) = rig("retention-max");
+    let huge = Policy {
+        hourly_hours: u64::MAX,
+        daily_days: 30,
+        weekly_weeks: 12,
+    };
+    let refused = set_retention(
+        &mut opened,
+        &rig.lock,
+        &rig.backend,
+        rig.backend.fs(),
+        NOW + 10,
+        huge,
+        None,
+    );
+    assert!(matches!(refused, Err(VaultError::Usage(_))), "{refused:?}");
+    assert_eq!(effective_policy(&opened), Policy::DEFAULT);
 }

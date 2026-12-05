@@ -877,7 +877,7 @@ fn lock_retention(
     use crypthix_vault::lock::RetentionOutcome;
     refuse_polkit_direct(polkit)?;
     let policy = crypthix_vault::lock::Policy::new(windows[0], windows[1], windows[2])
-        .map_err(|_| CliError::Usage("retention must keep something".to_owned()))?;
+        .map_err(|error| CliError::Usage(error.to_string()))?;
     let mut session = open_session(global, Access::Write)?;
     let lock = session
         .lock

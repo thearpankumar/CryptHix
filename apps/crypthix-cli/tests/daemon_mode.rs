@@ -478,3 +478,61 @@ fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_needs_the_passphras
     assert_eq!(got.code, 0, "{}", got.err);
     assert_eq!(std::fs::read(&out).expect("read"), b"one");
 }
+
+#[test]
+fn a_delete_waits_through_the_daemon_with_the_passphrase_and_a_cancel_removes_it() {
+    if !can_run("a_delete_waits_through_the_daemon_with_the_passphrase_and_a_cancel_removes_it") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-lock");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-lock-unused-store");
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    // The key holder took snapshot 1 at the unlock. A wrong passphrase asks for nothing.
+    let denied = cli(
+        &store,
+        &daemon.socket,
+        &["snapshot", "delete", "1"],
+        "not the passphrase at all",
+    );
+    assert_eq!(denied.code, 1, "{}", denied.err);
+    let none = cli(&store, &daemon.socket, &["snapshot", "pending"], "");
+    assert_eq!(none.code, 0, "{}", none.err);
+    assert!(
+        text(&none).starts_with("no change is pending"),
+        "{}",
+        text(&none)
+    );
+    let asked = cli(
+        &store,
+        &daemon.socket,
+        &["snapshot", "delete", "1"],
+        &common::pass(),
+    );
+    assert_eq!(asked.code, 0, "{}", asked.err);
+    // The change waits, and the snapshot is still listed.
+    let pending = cli(&store, &daemon.socket, &["snapshot", "pending"], "");
+    assert_eq!(pending.code, 0, "{}", pending.err);
+    assert!(
+        text(&pending).starts_with("1: delete snapshot 1"),
+        "{}",
+        text(&pending)
+    );
+    assert!(text(&cli(&store, &daemon.socket, &["snapshot", "list"], "")).contains("snapshot 1 "));
+    // A cancel needs no passphrase, and a second one is refused.
+    let cancelled = cli(&store, &daemon.socket, &["snapshot", "cancel", "1"], "");
+    assert_eq!(cancelled.code, 0, "{}", cancelled.err);
+    assert_eq!(
+        cli(&store, &daemon.socket, &["snapshot", "cancel", "1"], "").code,
+        1
+    );
+    let pending = cli(&store, &daemon.socket, &["snapshot", "pending"], "");
+    assert!(
+        text(&pending).starts_with("no change is pending"),
+        "{}",
+        text(&pending)
+    );
+}

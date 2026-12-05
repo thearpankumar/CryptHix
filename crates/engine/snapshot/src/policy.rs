@@ -32,15 +32,39 @@ pub struct Policy {
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PolicyError;
+#[non_exhaustive]
+pub enum PolicyError {
+    /// All three windows are zero.
+    Empty,
+    /// A window is longer than the most a policy takes ([`MAX_HOURLY_HOURS`],
+    /// [`MAX_DAILY_DAYS`], [`MAX_WEEKLY_WEEKS`]).
+    TooLong,
+}
 
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a retention policy must keep something: all three windows are zero")
+        match self {
+            PolicyError::Empty => {
+                f.write_str("a retention policy must keep something: all three windows are zero")
+            }
+            PolicyError::TooLong => write!(
+                f,
+                "a retention window is too long: at most {MAX_HOURLY_HOURS} hours, {MAX_DAILY_DAYS} days and {MAX_WEEKLY_WEEKS} weeks"
+            ),
+        }
     }
 }
 
 impl std::error::Error for PolicyError {}
+
+/// The longest hourly window a policy takes: one year of hours. Windows that keep more are
+/// refused, since a window with no end stops pruning of timer snapshots and fills the set
+/// (T-49), and keeping more than a year takes a change of this limit.
+pub const MAX_HOURLY_HOURS: u64 = 24 * 365;
+/// The longest daily window: ten years of days.
+pub const MAX_DAILY_DAYS: u64 = 3_650;
+/// The longest weekly window: ten years of weeks.
+pub const MAX_WEEKLY_WEEKS: u64 = 520;
 
 impl Policy {
     /// The default: hourly for 48 hours, daily for 30 days, weekly for 12 weeks.
@@ -54,14 +78,20 @@ impl Policy {
     ///
     /// # Errors
     ///
-    /// [`PolicyError`] if all three are zero.
+    /// [`PolicyError`] if all three are zero or a window is past its maximum.
     pub const fn new(
         hourly_hours: u64,
         daily_days: u64,
         weekly_weeks: u64,
     ) -> Result<Self, PolicyError> {
         if hourly_hours == 0 && daily_days == 0 && weekly_weeks == 0 {
-            return Err(PolicyError);
+            return Err(PolicyError::Empty);
+        }
+        if hourly_hours > MAX_HOURLY_HOURS
+            || daily_days > MAX_DAILY_DAYS
+            || weekly_weeks > MAX_WEEKLY_WEEKS
+        {
+            return Err(PolicyError::TooLong);
         }
         Ok(Self {
             hourly_hours,
@@ -216,8 +246,18 @@ mod tests {
 
     #[test]
     fn an_empty_policy_is_refused_and_the_default_is_the_documented_one() {
-        assert_eq!(Policy::new(0, 0, 0), Err(PolicyError));
+        assert_eq!(Policy::new(0, 0, 0), Err(PolicyError::Empty));
         assert!(Policy::new(0, 0, 1).is_ok());
+        // Each window at its maximum is taken and one more is refused.
+        assert!(Policy::new(MAX_HOURLY_HOURS, MAX_DAILY_DAYS, MAX_WEEKLY_WEEKS).is_ok());
+        for (h, d, w) in [
+            (MAX_HOURLY_HOURS + 1, 0, 1),
+            (0, MAX_DAILY_DAYS + 1, 0),
+            (0, 0, MAX_WEEKLY_WEEKS + 1),
+            (u64::MAX, u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(Policy::new(h, d, w), Err(PolicyError::TooLong));
+        }
         assert_eq!(
             Policy::DEFAULT,
             Policy::new(48, 30, 12).expect("a policy"),

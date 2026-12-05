@@ -476,8 +476,10 @@ pub fn prune(
     Ok(numbers)
 }
 
-/// The key holder's hourly work: the prune of the default policy first, then one snapshot when
-/// no timer snapshot dated at or before `now` is less than an hour old. The prune comes first so
+/// The key holder's hourly work: the prune by the retention in force first, then one snapshot
+/// when no timer snapshot dated at or before `now` is less than an hour old. The prune decides
+/// by `retention_now`, never later than `now` (the key holder's `RetentionClock`): the wall clock
+/// alone would let a clock moved forward expire every snapshot at once, with no delay (M-32). The prune comes first so
 /// that a full set is freed before a create is refused for it, and the due check reads only the
 /// timer's own snapshots, so one made by hand never delays the timer. One snapshot per gap, so a
 /// suspend of days makes one, not one for each missed hour. `None` when nothing was due, and for
@@ -492,13 +494,14 @@ pub fn hourly(
     backend: &dyn Backend,
     fs: &dyn Fs,
     now: u64,
+    retention_now: u64,
 ) -> Result<Option<Hourly>, VaultError> {
     // A vault made before snapshots has none to take: nothing is due, and it is no error.
     if need_snapshots(&opened.ctx).is_err() {
         return Ok(None);
     }
     let policy = crate::lock::effective_policy(opened);
-    let pruned = prune(opened, lock, backend, fs, now, policy)?;
+    let pruned = prune(opened, lock, backend, fs, retention_now.min(now), policy)?;
     // The set's own entries decide (the signed root commits to them); no record is read.
     let newest = read_set(backend, opened)?
         .iter()
@@ -935,13 +938,31 @@ impl crate::held::HeldVault {
     /// # Errors
     ///
     /// As [`crate::held::HeldVault::snapshot_create`].
-    pub fn snapshot_hourly(&mut self, now: u64) -> Result<Option<Hourly>, VaultError> {
+    pub fn snapshot_hourly(
+        &mut self,
+        now: u64,
+        retention_now: u64,
+    ) -> Result<Option<Hourly>, VaultError> {
         self.check_current()?;
-        let result = hourly(&mut self.opened, &self.lock, &self.backend, &self.fs, now);
+        let result = hourly(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            retention_now,
+        );
         if let Err(error) = &result {
             self.note(error);
         }
         result
+    }
+
+    /// The newest time the signed root holds, Unix seconds: what the key holder's retention
+    /// clock starts from.
+    #[must_use]
+    pub fn newest_signed_at(&self) -> u64 {
+        self.opened.root.verified().issued_at()
     }
 
     /// Takes a pinned snapshot, which retention never prunes: the snapshot of a freeze (E17).

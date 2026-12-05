@@ -11,8 +11,11 @@ mod policy;
 mod record;
 
 pub use lock::{
-    DEFAULT_DELAY_SECS, Expiry, Reason, RetentionChange, SKEW_SECS, TICK_MONOTONIC_SECS, TICK_SECS,
-    classify_retention, expiry, tick_due,
+    DEFAULT_DELAY_SECS, Expiry, Reason, RetentionChange, RetentionClock, SKEW_SECS,
+    TICK_MONOTONIC_SECS, TICK_SECS, classify_retention, expiry, tick_due,
 };
-pub use policy::{MAX_HAND, MAX_PINNED, Policy, PolicyError, plan_prune, plan_prune_except};
+pub use policy::{
+    MAX_DAILY_DAYS, MAX_HAND, MAX_HOURLY_HOURS, MAX_PINNED, MAX_WEEKLY_WEEKS, Policy, PolicyError,
+    plan_prune, plan_prune_except,
+};
 pub use record::{CertifiedKey, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record};

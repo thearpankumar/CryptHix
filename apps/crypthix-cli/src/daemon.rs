@@ -338,7 +338,7 @@ fn retention_set(
     )
     .map_err(|_| CliError::Failed("the daemon sent no retention".to_owned()))?;
     let wanted = Policy::new(windows[0], windows[1], windows[2])
-        .map_err(|_| CliError::Usage("retention must keep something".to_owned()))?;
+        .map_err(|error| CliError::Usage(error.to_string()))?;
     let presence = if classify_retention(current, wanted) != RetentionChange::Loosening {
         Offer::None
     } else if polkit {

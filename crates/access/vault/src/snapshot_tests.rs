@@ -493,9 +493,16 @@ fn the_hourly_call_recovers_a_full_set_by_pruning_before_it_creates() {
     commit_set(&rig, &mut opened, &fake, NOW + 2);
     assert_eq!(read_set(&rig.backend, &opened).unwrap().len(), 4_096);
     let now = NOW + 4_096 + 2 * HOURLY_GAP;
-    let done = hourly(&mut opened, &rig.lock, &rig.backend, rig.backend.fs(), now)
-        .unwrap()
-        .expect("something was due");
+    let done = hourly(
+        &mut opened,
+        &rig.lock,
+        &rig.backend,
+        rig.backend.fs(),
+        now,
+        now,
+    )
+    .unwrap()
+    .expect("something was due");
     assert_eq!(
         done.pruned.len(),
         4_096 - 20,
@@ -511,7 +518,7 @@ fn the_hourly_snapshot_is_due_at_exactly_one_hour_and_a_hand_made_one_never_dela
     let (rig, mut opened) = rig("hourly-edge");
     commit(&rig, &mut opened, vec![put("a", 100)], NOW + 1);
     let run = |opened: &mut Opened, now| {
-        hourly(opened, &rig.lock, &rig.backend, rig.backend.fs(), now).unwrap()
+        hourly(opened, &rig.lock, &rig.backend, rig.backend.fs(), now, now).unwrap()
     };
     let first = run(&mut opened, NOW + 10).expect("due").created.unwrap();
     assert_eq!(first.created_at, NOW + 10);

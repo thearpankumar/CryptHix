@@ -944,7 +944,7 @@ fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the
     let mut vault = held(&path, &id);
     commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
     let first = vault
-        .snapshot_hourly(NOW + 5)
+        .snapshot_hourly(NOW + 5, NOW + 5)
         .unwrap()
         .expect("none yet: due");
     let created = first.created.expect("taken");
@@ -952,7 +952,10 @@ fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the
     assert_eq!(first.pruned, Vec::<u64>::new());
     let root = vault.summary().root_seq;
     assert!(
-        vault.snapshot_hourly(NOW + 5 + HOUR - 1).unwrap().is_none(),
+        vault
+            .snapshot_hourly(NOW + 5 + HOUR - 1, NOW + 5 + HOUR - 1)
+            .unwrap()
+            .is_none(),
         "not due"
     );
     assert_eq!(
@@ -962,9 +965,9 @@ fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the
     );
     // A suspend of three days: one snapshot, not seventy-two.
     let late = NOW + 5 + 3 * DAY;
-    let next = vault.snapshot_hourly(late).unwrap().expect("due");
+    let next = vault.snapshot_hourly(late, late).unwrap().expect("due");
     assert_eq!(next.created.expect("taken").seq, 2);
-    assert!(vault.snapshot_hourly(late + 1).unwrap().is_none());
+    assert!(vault.snapshot_hourly(late + 1, late + 1).unwrap().is_none());
     assert_eq!(
         vault.snapshot_list().unwrap().len(),
         2,
@@ -978,7 +981,7 @@ fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the
         .unwrap();
     assert!(
         vault
-            .snapshot_hourly(late + 2 * HOUR + 2)
+            .snapshot_hourly(late + 2 * HOUR + 2, late + 2 * HOUR + 2)
             .unwrap()
             .is_some(),
         "a pin and a hand-made snapshot are not the timer's"
@@ -987,15 +990,50 @@ fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the
         .snapshot_create(late + 100 * DAY, SnapshotOrigin::Timer)
         .unwrap();
     assert!(
-        vault.snapshot_hourly(late + 4 * HOUR).unwrap().is_some(),
+        vault
+            .snapshot_hourly(late + 4 * HOUR, late + 4 * HOUR)
+            .unwrap()
+            .is_some(),
         "the newest timer snapshot not dated after now decides, not a future-dated one"
     );
     // The timer's snapshot is the daily/weekly bucket winner and old ones are pruned by it.
     let far = late + 200 * DAY;
-    let made = vault.snapshot_hourly(far).unwrap().expect("due");
+    let made = vault.snapshot_hourly(far, far).unwrap().expect("due");
     assert!(
         !made.pruned.is_empty(),
         "snapshots past every window go in the same call"
     );
     vault.log(usize::MAX).unwrap();
+}
+
+#[test]
+fn a_wall_clock_moved_forward_does_not_prune_what_the_retention_clock_has_not_reached() {
+    // E17, M-32, T-77: the hourly prune by the wall clock alone would drop every timer snapshot
+    // outside the windows when the clock is moved forward, with no delay and no presence. The
+    // key holder passes the time of its retention clock, which a wall clock does not move.
+    let (path, id) = make("clock-forward-prune");
+    let mut vault = held(&path, &id);
+    commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
+    for hour in 0..6 {
+        let at = NOW + 5 + hour * HOUR;
+        vault.snapshot_hourly(at, at).unwrap().expect("due");
+    }
+    let before = vault.snapshot_list().unwrap().len();
+    assert_eq!(before, 6);
+    // The wall clock jumps 400 days; the retention clock has advanced only an hour.
+    let jumped = NOW + 400 * DAY;
+    let retention = NOW + 5 + 6 * HOUR;
+    let made = vault
+        .snapshot_hourly(jumped, retention)
+        .unwrap()
+        .expect("due");
+    assert_eq!(made.pruned, Vec::<u64>::new(), "no prune on a jumped clock");
+    assert_eq!(vault.snapshot_list().unwrap().len(), before + 1);
+    // The same call with the wall clock as the prune time is what an unguarded timer did.
+    let again = jumped + HOUR;
+    let unguarded = vault.snapshot_hourly(again, again).unwrap().expect("due");
+    assert!(
+        !unguarded.pruned.is_empty(),
+        "the unguarded prune drops them"
+    );
 }
