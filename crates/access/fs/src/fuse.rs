@@ -19,6 +19,7 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
@@ -115,16 +116,17 @@ fn error(errno: Errno) -> KernelErrno {
 }
 
 /// The mount, as the kernel's file-system protocol.
-pub struct FuseFs<B, D>(FsCore<B, D>);
+pub struct FuseFs<B, D>(Arc<FsCore<B, D>>);
 
 impl<B: FsBackend, D: Decision> FuseFs<B, D> {
     /// Serves `core`.
-    pub const fn new(core: FsCore<B, D>) -> Self {
-        Self(core)
+    pub fn new(core: FsCore<B, D>) -> Self {
+        Self(Arc::new(core))
     }
 
     /// The handlers.
-    pub const fn core(&self) -> &FsCore<B, D> {
+    #[must_use]
+    pub fn core(&self) -> &FsCore<B, D> {
         &self.0
     }
 }
@@ -158,7 +160,35 @@ pub fn session<B: FsBackend + 'static, D: Decision + 'static>(
     // waiting open does not hold.
     let mut config = Config::default();
     config.n_threads = Some(SESSION_THREADS);
+    start_timer(&fs)?;
     Session::from_fd(fs, device, SessionACL::All, config)
+}
+
+/// With grouped commits, a thread that commits the group when its oldest file has waited the
+/// window, so a file never waits longer than the window while the mount is quiet. It holds the
+/// handlers only weakly and ends soon after the mount does.
+fn start_timer<B: FsBackend + 'static, D: Decision + 'static>(
+    fs: &FuseFs<B, D>,
+) -> std::io::Result<()> {
+    let window = fs.0.config.group.window_ns;
+    if window == 0 {
+        return Ok(());
+    }
+    let weak = Arc::downgrade(&fs.0);
+    let step = Duration::from_nanos(window / 4).max(Duration::from_millis(5));
+    std::thread::Builder::new()
+        .name("fuse-group".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(step);
+                let Some(core) = weak.upgrade() else {
+                    return;
+                };
+                // A failed commit leaves the files staged; the next `fsync` reports it.
+                let _ = core.tick();
+            }
+        })
+        .map(|_| ())
 }
 
 /// Tells the kernel to drop what it holds of the inodes the policy's change touches: their
@@ -515,8 +545,37 @@ impl<B: FsBackend + 'static, D: Decision + 'static> Filesystem for FuseFs<B, D> 
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        // `fsync` and `fdatasync` alike commit before they return: a root holds the data and
+        // its length together, so there is no cheaper commit of data alone.
         let caller = caller_or_refuse!(req, reply);
-        match self.0.flush(&caller, fh.0) {
+        match self.0.fsync(&caller, fh.0) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(error(e)),
+        }
+    }
+
+    fn fsyncdir(
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        // The entry of a file that waits is made durable with its directory (fsync(2)).
+        let caller = caller_or_refuse!(req, reply);
+        match self.0.sync_all(&caller) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(error(e)),
+        }
+    }
+
+    fn syncfs(&self, req: &Request, _ino: INodeNo, reply: ReplyEmpty) {
+        // The kernel sends this only on `fuseblk` and virtiofs connections, so `syncfs(2)` of
+        // this mount normally never arrives (the window ends the wait then); where it does,
+        // it commits.
+        let caller = caller_or_refuse!(req, reply);
+        match self.0.sync_all(&caller) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(error(e)),
         }

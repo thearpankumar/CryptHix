@@ -521,6 +521,7 @@ pub(crate) fn config() -> FsConfig {
         staging_bytes: 64 * BLOCK as u64,
         max_file: 1 << 30,
         clock,
+        group: crypthix_fs::handlers::GroupCommit::OFF,
     }
 }
 

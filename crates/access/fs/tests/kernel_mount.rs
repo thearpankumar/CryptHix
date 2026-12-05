@@ -165,6 +165,7 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
             staging_bytes: 256 << 20,
             max_file: 1 << 30,
             clock: ns,
+            group: crypthix_fs::handlers::GroupCommit::OFF,
         },
     );
     let kernel_session = session(FuseFs::new(core), device).unwrap();

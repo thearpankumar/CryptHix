@@ -127,5 +127,6 @@ pub(crate) fn config() -> crypthix_fs::handlers::FsConfig {
         staging_bytes: 2 << 30,
         max_file: 2 << 30,
         clock,
+        group: crypthix_fs::handlers::GroupCommit::OFF,
     }
 }

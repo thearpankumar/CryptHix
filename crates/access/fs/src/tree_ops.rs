@@ -284,6 +284,18 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         if let Some((target_kind, _)) = target {
             self.check_target(&state, kind, target_kind, flags, &to)?;
         }
+        // A file that was made and is still waiting is in no root: moving it to a free name
+        // changes nothing the vault holds, so it costs no root (its commit uses its new path).
+        if target.is_none()
+            && self.config.group.window_ns > 0
+            && let Some(ino) = known
+            && state.inodes.get(&ino).is_some_and(|i| {
+                i.kind() == NodeKind::File && !i.orphan && i.staged.as_ref().is_some_and(|s| s.new)
+            })
+        {
+            Self::rekey(&mut state, &from, &to);
+            return Ok(());
+        }
         let dirty = Self::dirty_under(&state, &from);
         for ino in &dirty {
             self.materialize(&mut state, *ino)?;

@@ -71,6 +71,10 @@ pub(crate) struct State {
     pub(crate) dirs: HashMap<u64, DirHandle>,
     /// The bytes of staged blocks held, over all files.
     pub(crate) held: u64,
+    /// When the oldest file that waits for the group's commit started to wait (nanoseconds).
+    pub(crate) group_since: Option<u64>,
+    /// No commit of the group is tried before this time, after one failed.
+    pub(crate) group_retry: u64,
 }
 
 impl State {
@@ -104,6 +108,8 @@ impl State {
             files: HashMap::new(),
             dirs: HashMap::new(),
             held: 0,
+            group_since: None,
+            group_retry: 0,
         }
     }
 

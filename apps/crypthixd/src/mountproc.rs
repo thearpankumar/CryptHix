@@ -33,7 +33,7 @@ use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::request::{ErrorCode, Field, Request};
 use crypthix_fs::fuse::{FuseFs, session};
-use crypthix_fs::handlers::{FsConfig, FsCore};
+use crypthix_fs::handlers::{FsConfig, FsCore, GroupCommit};
 use crypthix_fs::remote::RemoteBackend;
 
 use crate::decider::AskedDecision;
@@ -41,6 +41,17 @@ use crate::mount::{MAX_FILE, STAGING_BYTES};
 
 /// The first message of the front: it carries the channel to the decider.
 pub const DECIDER_MARKER: &[u8] = b"d";
+
+/// How the mount groups the commits of the files that were written and closed (R-36 (6)): a
+/// file waits at most one second for its root, and the group is committed as soon as it holds
+/// 64 MiB of staged blocks, whichever comes first. `fsync`, `fsyncdir` and the unmount commit at
+/// once. One second is a tenth or less of the time a root costs (a root took 12 ms with the
+/// store on memory and about 100 ms on a disk), so grouping adds at most the cost of a root a
+/// second, and a crash loses at most the last second of files that were never `fsync`ed.
+pub const GROUP: GroupCommit = GroupCommit {
+    window_ns: 1_000_000_000,
+    held_bytes: 64 << 20,
+};
 
 fn fail(code: ErrorCode, message: &str) -> HolderReply {
     HolderReply::failure(code, message)
@@ -114,6 +125,7 @@ fn serve(
             staging_bytes: STAGING_BYTES,
             max_file: MAX_FILE,
             clock: unix_nanos,
+            group: GROUP,
         },
     );
     let Ok(kernel_session) = session(FuseFs::new(core), device) else {

@@ -35,6 +35,29 @@ pub struct FsConfig {
     pub max_file: u64,
     /// The time, in nanoseconds since the Unix epoch.
     pub clock: fn() -> u64,
+    /// How the commits of changed files are grouped.
+    pub group: GroupCommit,
+}
+
+/// How long and how much the mount gathers before it commits the files that were written and
+/// closed, as one root. A window of 0 turns grouping off: a flush or a release commits at once.
+///
+/// A file is durable only when `fsync`, `fsyncdir` or the unmount returns, as on any file system;
+/// before that a crash loses it whole, never torn (R-36 (6)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GroupCommit {
+    /// The longest time, in nanoseconds, a written file waits for its commit.
+    pub window_ns: u64,
+    /// The most bytes of staged blocks held before the group is committed.
+    pub held_bytes: u64,
+}
+
+impl GroupCommit {
+    /// No grouping: every flush and release commits.
+    pub const OFF: Self = Self {
+        window_ns: 0,
+        held_bytes: 0,
+    };
 }
 
 /// An entry the kernel looked up or was just given.
@@ -738,6 +761,7 @@ mod tests {
                 staging_bytes: 1 << 20,
                 max_file: 1 << 20,
                 clock: || 0,
+                group: GroupCommit::OFF,
             },
         )
     }

@@ -249,6 +249,7 @@ pub fn fuse_request(data: &[u8]) {
             staging_bytes: 16 * BLOCK as u64,
             max_file: 1 << 20,
             clock,
+            group: crypthix_fs::handlers::GroupCommit::OFF,
         },
     );
     let mut script = Script(data);

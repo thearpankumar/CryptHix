@@ -186,6 +186,7 @@ fn a_program_the_policy_names_is_served_and_another_is_refused_in_the_answer() {
             staging_bytes: 1 << 20,
             max_file: 1 << 20,
             clock: || 1,
+            group: crypthix_fs::handlers::GroupCommit::OFF,
         },
     );
 
