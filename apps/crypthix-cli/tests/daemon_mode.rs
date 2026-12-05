@@ -220,6 +220,16 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
     assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     let verify = cli(&store, &daemon.socket, &["verify"], "");
     assert_eq!(verify.code, 0, "{}", verify.err);
+    // The log is read through the same request path (no new privileged one): the whole chain is
+    // checked by the key holder, and the newest entries are listed without any path.
+    let log = cli(&store, &daemon.socket, &["log"], "");
+    assert_eq!(log.code, 0, "{}", log.err);
+    assert!(text(&log).contains("Put"), "{}", text(&log));
+    let log_verify = cli(&store, &daemon.socket, &["log", "--verify"], "");
+    assert_eq!(log_verify.code, 0, "{}", log_verify.err);
+    assert!(text(&log_verify).contains("entries"), "{}", text(&log_verify));
+    let all = cli(&store, &daemon.socket, &["log", "--all"], "");
+    assert_eq!(all.code, 2, "{}", all.err);
     let rotate = cli(&store, &daemon.socket, &["rotate"], "");
     assert_eq!(rotate.code, 0, "{}", rotate.err);
     assert!(

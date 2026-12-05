@@ -148,6 +148,23 @@ pub fn run(
             let answer = call(client, &Request::Verify, &[])?;
             say(out, &format!("{}\n", text(&answer, "summary")))
         }
+        Command::Log { verify, all } => {
+            if *all {
+                return Err(CliError::Usage(
+                    "--all lists every entry and only a command that opens the vault itself can: \
+                     give --direct"
+                        .to_owned(),
+                ));
+            }
+            let answer = call(client, &Request::Log, &[])?;
+            if !verify {
+                let lines = text(&answer, "lines");
+                if !lines.is_empty() {
+                    say(out, &format!("{lines}\n"))?;
+                }
+            }
+            say(out, &format!("{}\n", text(&answer, "summary")))
+        }
         Command::Rotate { root } => {
             if *root {
                 return Err(CliError::Usage(read::ROOT_ROTATION_REFUSAL.to_owned()));

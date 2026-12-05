@@ -63,8 +63,8 @@ fn a_vault_opens_with_its_passphrase_and_its_sheet_and_not_otherwise() {
     let (vault, pass) = made(&backend);
     assert_eq!(
         backend.files().len(),
-        4,
-        "signing key, slot, keyring, epoch"
+        5,
+        "signing key, log key, slot, keyring, epoch"
     );
     let by_pass = open(&backend, &vault, &Credential::Passphrase(&pass)).expect("passphrase");
     let text = sheet(&vault);
@@ -531,13 +531,14 @@ fn a_create_cut_short_at_any_step_leaves_no_vault_and_never_a_wrong_key() {
                 .keys()
                 .map(|key| match key {
                     StoreKey::VaultSigningKey => "sign",
+                    StoreKey::LogKey => "log",
                     StoreKey::Keyring(_) => "keyring",
                     StoreKey::Epoch(_) => "epoch",
                     StoreKey::Slot(_) => "slot",
                     _ => "other",
                 })
                 .collect();
-            let order = ["sign", "keyring", "epoch", "slot"];
+            let order = ["sign", "log", "keyring", "epoch", "slot"];
             let expected: Vec<&str> = order.iter().copied().take(files.len()).collect();
             let mut sorted = kinds.clone();
             sorted.sort_by_key(|kind| order.iter().position(|o| o == kind));
@@ -545,11 +546,11 @@ fn a_create_cut_short_at_any_step_leaves_no_vault_and_never_a_wrong_key() {
                 return Err(format!("files after the crash: {kinds:?}"));
             }
             let has_slot = files.keys().any(|key| matches!(key, StoreKey::Slot(_)));
-            if has_slot && files.len() != 4 {
+            if has_slot && files.len() != 5 {
                 return Err("a slot without every key file".to_owned());
             }
             // An unlock of what is left is a clear error, never keys: with no slot there is
-            // nothing to open with, and with all four files the unknown vault does not match.
+            // nothing to open with, and with all five files the unknown vault does not match.
             let any_id = VaultId::try_from_bytes([3; 16]).expect("id");
             let none = crypthix_crypto::hash::hash(HashLabel::File, b"no such config");
             match unlock_with(
@@ -566,13 +567,13 @@ fn a_create_cut_short_at_any_step_leaves_no_vault_and_never_a_wrong_key() {
         },
     )
     .expect("every crash point is clean");
-    assert_eq!(steps, 4, "four puts");
+    assert_eq!(steps, 5, "five puts");
 }
 
 #[test]
 fn a_failing_or_lost_put_is_the_backends_error_and_leaves_an_unusable_prefix() {
     let pass = passphrase("a passphrase for the fault test");
-    for at in 0..4 {
+    for at in 0..5 {
         let backend = FaultBackend::new(
             MemoryBackend::new(),
             Fault::ErrorAt(at, BackendError::Unavailable),
@@ -755,4 +756,70 @@ fn retired_epoch_files_do_not_count_against_the_epoch_file_limit() {
         unlocked_epochs(&backend, &vault, &[], Some(live)),
         Ok(vec![2_000])
     );
+}
+
+#[test]
+fn a_new_vault_holds_a_log_key_that_an_unlock_returns() {
+    // Format spec 15: the log key is random, wrapped under K_logkey in keys/log-key.chx.
+    let backend = MemoryBackend::new();
+    let (vault, pass) = made(&backend);
+    assert!(
+        backend.file(&StoreKey::LogKey).is_some(),
+        "the file is written"
+    );
+    let made_key = vault
+        .unlocked
+        .log_key
+        .as_ref()
+        .expect("the new vault has a log key");
+    let opened = open(&backend, &vault, &Credential::Passphrase(&pass)).expect("unlocks");
+    let opened_key = opened.log_key.as_ref().expect("unlock returns the log key");
+    let aad = crypthix_crypto::aad::Aad::new(crypthix_crypto::label::AadLabel::LogDetails);
+    let sealed = crypthix_crypto::cx_aead::seal(
+        made_key,
+        &aad,
+        b"entry",
+        crypthix_crypto::cx_aead::NonceKind::Hedged,
+    )
+    .expect("seals");
+    let plain = crypthix_crypto::cx_aead::open(opened_key, &aad, &sealed).expect("opens");
+    assert_eq!(plain.as_slice(), b"entry");
+    // The recovery sheet opens the same key.
+    let by_sheet = open(&backend, &vault, &Credential::Recovery(&sheet(&vault))).expect("unlocks");
+    assert!(by_sheet.log_key.is_some());
+}
+
+#[test]
+fn a_store_without_a_log_key_file_unlocks_with_none_and_a_damaged_one_does_not_unlock() {
+    let backend = MemoryBackend::new();
+    let (vault, pass) = made(&backend);
+    let file = backend.file(&StoreKey::LogKey).expect("written");
+    let _ = backend.delete(&StoreKey::LogKey).expect("deletes");
+    let opened = open(&backend, &vault, &Credential::Passphrase(&pass)).expect("unlocks");
+    assert!(opened.log_key.is_none(), "no stand-in key is made (FS-30)");
+    let mut bad = file;
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let _ = backend
+        .put(
+            &StoreKey::LogKey,
+            &bad,
+            crypthix_types::backend::PutMode::IfAbsent,
+        )
+        .expect("puts");
+    assert!(open(&backend, &vault, &Credential::Passphrase(&pass)).is_err());
+}
+
+#[test]
+fn a_root_rotation_makes_a_new_log_key() {
+    let backend = MemoryBackend::new();
+    let (vault, pass) = made(&backend);
+    let new_backend = MemoryBackend::new();
+    let rotated =
+        rotate_root(&new_backend, &vault.unlocked, &params(&pass, 1, 1)).expect("rotates");
+    assert_ne!(
+        backend.file(&StoreKey::LogKey),
+        new_backend.file(&StoreKey::LogKey)
+    );
+    assert!(rotated.unlocked.log_key.is_some());
 }

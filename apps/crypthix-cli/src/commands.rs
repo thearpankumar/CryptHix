@@ -79,6 +79,7 @@ pub fn run(
             force,
         } => get(global, path, target, /* replace */ *force, out),
         Command::Verify => verify(global, out),
+        Command::Log { verify, all } => log(global, *verify, *all, out),
         Command::Rotate { root } => rotate(global, /* root rotation */ *root, out),
         Command::Status => status(global, out),
         Command::Unlock | Command::Lock | Command::Mount { .. } | Command::Unmount { .. } => {
@@ -660,6 +661,31 @@ fn verify(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
     let session = open_session(global, Access::Read)?;
     let summary = read::verify_all(&session.backend, &session.opened)?;
     say(out, &format!("{summary}\n"))
+}
+
+/// How many entries `crypthix log` lists without `--all`.
+pub(crate) const LOG_LISTED: usize = 20;
+
+/// The whole chain of the genome log is checked (the signatures, the links, the bytes used, the
+/// root's head and the head this device saw), then the newest entries are listed, newest first;
+/// damage names the newest entry that fails and ends with exit code 3.
+fn log(global: &Global, verify: bool, all: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let session = open_session(global, Access::Read)?;
+    let limit = if verify || all {
+        usize::MAX
+    } else {
+        LOG_LISTED
+    };
+    let mut listed = Vec::new();
+    let report = crypthix_vault::log::verify_log(&session.backend, &session.opened, &mut |line| {
+        if !verify && listed.len() < limit {
+            listed.push(line.to_string());
+        }
+    })?;
+    for line in listed {
+        say(out, &format!("{line}\n"))?;
+    }
+    say(out, &format!("{}\n", report.summary()))
 }
 
 fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliError> {

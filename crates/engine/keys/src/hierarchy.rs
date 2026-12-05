@@ -39,8 +39,8 @@ use crate::slot_file::{
     NewSlot, ParamCheck, SHARE_COUNT, SlotInfo, open_slot_with, parse_slot_with, seal_slot,
 };
 use crate::{
-    KeysError, VaultKeys, open_keyring_file, open_vault_sign_file, read_epoch_file,
-    seal_epoch_file, seal_keyring_file, seal_vault_sign_file,
+    KeysError, VaultKeys, open_keyring_file, open_log_key_file, open_vault_sign_file,
+    read_epoch_file, seal_epoch_file, seal_keyring_file, seal_log_key_file, seal_vault_sign_file,
 };
 
 /// The most share slot files [`unlock`] tries: the format's most shares of a set (section 9.1).
@@ -104,6 +104,10 @@ pub struct Unlocked {
     /// The slot a passphrase opened and the parameters it asked for, for the device state to
     /// record (FS-41); `None` for the recovery sheet.
     pub opened_slot: Option<(SlotId, KdfParams)>,
+    /// The key that seals the bodies of the genome log (format spec 15): `None` for a store
+    /// that shows no `keys/log-key.chx`, which a caller that knows the vault has a log (feature
+    /// bit 0) refuses as `MissingKey`, since a backend can hide a file.
+    pub log_key: Option<SealKey>,
 }
 
 impl Unlocked {
@@ -233,6 +237,7 @@ pub fn create_vault(
     let kek = KdfKey::random()?;
     let share_set_id = ShareSetId::try_from_bytes(random::bytes::<16>()?)?;
 
+    let log_key = SealKey::random()?;
     let epoch_file = seal_epoch_file(
         &keyring_key,
         &vault_id,
@@ -254,6 +259,11 @@ pub fn create_vault(
         backend,
         &StoreKey::VaultSigningKey,
         &seal_vault_sign_file(&root_key, &vault_id, &master)?,
+    )?;
+    put_new(
+        backend,
+        &StoreKey::LogKey,
+        &seal_log_key_file(&root_key, &vault_id, &log_key)?,
     )?;
     put_new(
         backend,
@@ -286,6 +296,7 @@ pub fn create_vault(
                 hash::hash(HashLabel::File, &epoch_file),
             )]),
             opened_slot: None,
+            log_key: Some(log_key),
         },
         vault_nonce,
         root_commit,
@@ -301,6 +312,7 @@ struct KeyFiles {
     slots: Vec<SlotId>,
     keyrings: Vec<KeyringGen>,
     epochs: Vec<Epoch>,
+    log_key: bool,
 }
 
 /// Lists `keys/`, stopping with `Limit` as soon as a kind passes its bound, so a hostile listing
@@ -327,6 +339,10 @@ fn list_keys(backend: &dyn Backend, hints: &UnlockHints<'_>) -> Result<KeyFiles,
                         found.epochs.push(epoch);
                     }
                     found.epochs.len() > MAX_EPOCH_FILES
+                }
+                StoreKey::LogKey => {
+                    found.log_key = true;
+                    false
                 }
                 _ => false,
             };
@@ -423,6 +439,17 @@ pub(crate) fn unlock_with(
         &root_key,
         vault_id,
     )?;
+    // A store that shows no log key has no log, or hides the file: the caller that knows the
+    // vault has a log refuses that (a missing key is never replaced by another, FS-30).
+    let log_key = if files.log_key {
+        Some(open_log_key_file(
+            &read(backend, &StoreKey::LogKey)?,
+            &root_key,
+            vault_id,
+        )?)
+    } else {
+        None
+    };
     let mut keyrings = BTreeMap::new();
     for generation in &files.keyrings {
         let (found, keyring_key) = open_keyring_file(
@@ -474,6 +501,7 @@ pub(crate) fn unlock_with(
         keyring_gen,
         epoch_file_hashes,
         opened_slot,
+        log_key,
     })
 }
 

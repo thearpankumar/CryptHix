@@ -50,7 +50,7 @@ impl<'file> ParsedRoot<'file> {
         }
         // The root's own bits are in its signed body, which is not decoded before its
         // signature is checked (FS-13); they are checked right after the decode (FS-79 step 3).
-        facts.features.check_read(Features::EMPTY)?;
+        facts.features.check_read(Features::KNOWN)?;
         let document = Document::parse(body, &Limits::FORMAT_0)?;
         let mut items = document.root().array()?;
         let (Some(inner), Some(signer), Some(signature), None) =
@@ -165,7 +165,7 @@ fn check_format(fields: &RootFields, config: &ConfigFacts) -> Result<(), FormatE
     {
         return Err(FormatError::Downgrade);
     }
-    fields.features.check_read(Features::EMPTY)?;
+    fields.features.check_read(Features::KNOWN)?;
     if !fields.features.contains(config.features) {
         return Err(FormatError::Downgrade);
     }

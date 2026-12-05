@@ -133,6 +133,10 @@ pub enum Request {
     },
     /// The complete verified walk of the vault.
     Verify,
+    /// The genome log: its whole chain is checked (every signature, link and count, the link to
+    /// the root and the device state) and the newest entries are listed. Read only (format spec
+    /// 15, M-64).
+    Log,
     /// A KEK rotation (E7).
     Rotate,
     /// Mount the caller's vault at `path`, a directory of the caller's own (A1). The daemon
@@ -159,6 +163,7 @@ impl Request {
             Request::Status
             | Request::Lock
             | Request::Verify
+            | Request::Log
             | Request::Rotate
             | Request::Mount { .. }
             | Request::Unmount { .. }
@@ -215,7 +220,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     let method = text(&value, "method")?;
     // Each method names the keys it takes besides `id` and `method`; any other key is refused.
     let allowed: &[&str] = match method {
-        "status" | "lock" | "verify" | "rotate" | "mount_status" => &[],
+        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" => &[],
         "unlock" => &["recovery"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
@@ -238,6 +243,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "status" => Request::Status,
         "lock" => Request::Lock,
         "verify" => Request::Verify,
+        "log" => Request::Log,
         "rotate" => Request::Rotate,
         "mount_status" => Request::MountStatus,
         "mount" => Request::Mount { path: path()? },
@@ -264,6 +270,7 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Status => ("status", vec![]),
         Request::Lock => ("lock", vec![]),
         Request::Verify => ("verify", vec![]),
+        Request::Log => ("log", vec![]),
         Request::Rotate => ("rotate", vec![]),
         Request::Unlock { recovery } => ("unlock", vec![("recovery", Field::Bool(*recovery))]),
         Request::Put { path, secret } => (
@@ -423,6 +430,12 @@ mod tests {
         assert_eq!(
             parse(r#"{"id":1,"method":"verify"}"#),
             Ok((1, Request::Verify))
+        );
+        assert_eq!(parse(r#"{"id":1,"method":"log"}"#), Ok((1, Request::Log)));
+        assert_eq!(
+            parse(r#"{"id":1,"method":"log","all":true}"#),
+            Err(RequestError::Schema),
+            "the request takes no key"
         );
         assert_eq!(
             parse(r#"{"id":1,"method":"rotate"}"#),
@@ -643,6 +656,7 @@ mod tests {
             Request::Status,
             Request::Lock,
             Request::Verify,
+            Request::Log,
             Request::Rotate,
             Request::Unlock { recovery: true },
             Request::Unlock { recovery: false },

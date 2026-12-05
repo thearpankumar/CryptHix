@@ -190,6 +190,7 @@ impl HeldVault {
         let seq = landed.root.root_seq().get();
         self.opened.root = landed.root;
         self.opened.state = Some(landed.state);
+        self.opened.log_tail = landed.log_tail;
         Ok(seq)
     }
 
@@ -241,11 +242,31 @@ impl HeldVault {
         self.opened.ctx.epoch = landed.epoch;
         self.opened.root = landed.root;
         self.opened.state = Some(landed.state);
+        self.opened.log_tail = landed.log_tail;
         Ok(Rotated {
             epoch: epoch.get(),
             root_seq: seq,
             nodes: stats.nodes,
         })
+    }
+
+    /// The log of the vault, checked whole, newest entry first, at most `limit` lines.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]: damage naming the entry, or a vault with no log.
+    pub fn log(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<crate::log::LogLine>, crate::log::LogReport), VaultError> {
+        self.check_current()?;
+        let mut lines = Vec::new();
+        let report = crate::log::verify_log(&self.backend, &self.opened, &mut |line| {
+            if lines.len() < limit {
+                lines.push(line.clone());
+            }
+        })?;
+        Ok((lines, report))
     }
 
     /// The folder of the vault.

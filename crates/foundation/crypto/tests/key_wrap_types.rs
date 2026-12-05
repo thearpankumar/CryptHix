@@ -8,12 +8,7 @@ use crypthix_crypto::label::AadLabel;
 use crypthix_crypto::sign::SigningKey;
 use crypthix_types::format_error::FormatError;
 
-const KDF_LABELS: [AadLabel; 4] = [
-    AadLabel::Epoch,
-    AadLabel::DekWrap,
-    AadLabel::PackKeyWrap,
-    AadLabel::LogKey,
-];
+const KDF_LABELS: [AadLabel; 3] = [AadLabel::Epoch, AadLabel::DekWrap, AadLabel::PackKeyWrap];
 
 fn aad(label: AadLabel) -> Aad {
     Aad::new(label).field(&[7u8; 16])
@@ -100,4 +95,32 @@ fn the_keyring_key_is_a_seal_key_and_only_that() {
     )
     .expect("wraps");
     assert!(cx_aead::open_key::<SealKey>(&wrapping, &aad(AadLabel::Keyring), &kek_wrap).is_err());
+}
+
+#[test]
+fn the_log_key_is_a_seal_key_and_only_that() {
+    // The log key seals the bodies of genome log entries with CX-AEAD (format spec 15, FS-25).
+    let wrapping = SealKey::random().expect("key");
+    let label = AadLabel::LogKey;
+    let wrap = cx_aead::seal_key(&wrapping, &aad(label), &SealKey::random().expect("key"))
+        .expect("a seal key wraps under the log key label");
+    assert!(cx_aead::open_key::<SealKey>(&wrapping, &aad(label), &wrap).is_ok());
+    assert!(cx_aead::open_key::<KdfKey>(&wrapping, &aad(label), &wrap).is_err());
+    assert!(cx_aead::open_key::<MacKey>(&wrapping, &aad(label), &wrap).is_err());
+    assert_eq!(
+        cx_aead::seal_key(&wrapping, &aad(label), &KdfKey::random().expect("key")).err(),
+        Some(SealError::WrongLabel)
+    );
+    assert_eq!(
+        cx_aead::seal_key(&wrapping, &aad(label), &MacKey::random().expect("key")).err(),
+        Some(SealError::WrongLabel)
+    );
+    // A wrap of the keyring label (also a seal key) is not a log key.
+    let keyring = cx_aead::seal_key(
+        &wrapping,
+        &aad(AadLabel::Keyring),
+        &SealKey::random().expect("key"),
+    )
+    .expect("wraps");
+    assert!(cx_aead::open_key::<SealKey>(&wrapping, &aad(label), &keyring).is_err());
 }

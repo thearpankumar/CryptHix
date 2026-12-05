@@ -98,6 +98,7 @@ impl HolderRequest {
             Request::Mount { path } => (8, false, path.as_str()),
             Request::Unmount { path } => (9, false, path.as_str()),
             Request::MountStatus => (10, false, ""),
+            Request::Log => (11, false, ""),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -152,6 +153,7 @@ impl HolderRequest {
             (8, false, _) => Request::Mount { path },
             (9, false, _) => Request::Unmount { path },
             (10, false, true) => Request::MountStatus,
+            (11, false, true) => Request::Log,
             _ => return Err(InternalError),
         };
         Ok(Self { uid, gid, request })
@@ -310,6 +312,7 @@ mod tests {
             Request::Status,
             Request::Lock,
             Request::Verify,
+            Request::Log,
             Request::Rotate,
             Request::Mount {
                 path: "/home/u/vault".into(),

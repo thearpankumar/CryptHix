@@ -52,6 +52,13 @@ pub enum Command {
     },
     /// The complete verified walk.
     Verify,
+    /// The genome log: its whole chain is checked, and the newest entries are listed.
+    Log {
+        /// Print the result of the check only.
+        verify: bool,
+        /// List every entry, not the newest 20 (direct mode only).
+        all: bool,
+    },
     /// KEK rotation, or a refusal of the root rotation.
     Rotate {
         /// The user asked for a root rotation.
@@ -92,6 +99,8 @@ commands:\n\
   put [--secret] <file> <vault-path> store a file (read as a stream)\n\
   get [--force] <vault-path> <file>  write a file out, atomically\n\
   verify                             check every node, manifest and chunk reference\n\
+  log [--verify] [--all]             check the whole genome log (chain, signatures, root, device\n\
+                                     state) and list the newest entries; --verify lists none\n\
   rotate                             rotate the epoch key (KEK, E7)\n\
   status                             vault, device state, hardening and secure memory\n\
   unlock                             give the daemon the passphrase (or --recovery text)\n\
@@ -155,6 +164,7 @@ fn check_flags<'a>(command: &str, flags: &[&'a String]) -> Result<Option<&'a str
             "put" => &["--secret"],
             "get" => &["--force"],
             "rotate" => &["--root"],
+            "log" => &["--verify", "--all"],
             _ => &[],
         };
         if !known.contains(&flag.as_str()) {
@@ -264,6 +274,10 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             force: has("--force"),
         },
         ("verify", []) => Command::Verify,
+        ("log", []) => Command::Log {
+            verify: has("--verify"),
+            all: has("--all"),
+        },
         ("rotate", []) => Command::Rotate {
             root: has("--root"),
         },
@@ -275,8 +289,8 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             import_command(root, files)?
         }
         (
-            name @ ("init" | "put" | "get" | "verify" | "rotate" | "status" | "unlock" | "lock"
-            | "mount" | "unmount" | "secrets"),
+            name @ ("init" | "put" | "get" | "verify" | "log" | "rotate" | "status" | "unlock"
+            | "lock" | "mount" | "unmount" | "secrets"),
             _,
         ) => {
             return Err(usage(&format!("wrong arguments for {name}")));
@@ -319,6 +333,34 @@ mod tests {
             Command::Init { generate: true }
         );
         assert_eq!(parsed(&[]).expect("p").1, Command::Help);
+    }
+
+    #[test]
+    fn the_log_command_takes_its_two_flags_and_no_operand() {
+        assert_eq!(
+            parsed(&["log"]).expect("p").1,
+            Command::Log {
+                verify: false,
+                all: false
+            }
+        );
+        assert_eq!(
+            parsed(&["log", "--verify"]).expect("p").1,
+            Command::Log {
+                verify: true,
+                all: false
+            }
+        );
+        assert_eq!(
+            parsed(&["log", "--all", "--verify"]).expect("p").1,
+            Command::Log {
+                verify: true,
+                all: true
+            }
+        );
+        for bad in [&["log", "x"][..], &["log", "--force"]] {
+            assert_eq!(parsed(bad).expect_err("refused").exit_code(), 2, "{bad:?}");
+        }
     }
 
     #[test]

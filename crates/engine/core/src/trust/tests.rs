@@ -14,9 +14,9 @@ use super::*;
 use crate::error::{ReadError, WriteError};
 use crate::root::test_support::Fixture;
 use crate::root::{
-    ActiveEpoch, CAPABILITY_SIGN_MANIFEST, CAPABILITY_SIGN_ROOT, DeviceSetEntry, DeviceStatus,
-    LastAccepted, ParsedRoot, Predecessor, RootInputs, VerifiedCertificate, VerifiedDeviceSet,
-    seal_root,
+    ActiveEpoch, CAPABILITY_ADMIN, CAPABILITY_SIGN_LOG, CAPABILITY_SIGN_MANIFEST,
+    CAPABILITY_SIGN_ROOT, DeviceSetEntry, DeviceStatus, LastAccepted, ParsedRoot, Predecessor,
+    RootInputs, VerifiedCertificate, VerifiedDeviceSet, seal_root,
 };
 use crate::table::test_support::hash as test_hash;
 
@@ -270,6 +270,38 @@ fn a_certificate_round_trips_with_its_proof_of_possession() {
         root_only.manifest_signer(&vault()).map(|_| ()),
         Err(FormatError::CertChain)
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn the_sign_log_capability_is_bit_two_and_a_certificate_without_it_signs_no_entry() {
+    // Format spec 13.2: bit 2 is `sign-log`; FS-76: the capability for the action is checked.
+    assert_eq!(CAPABILITY_SIGN_LOG, 1 << 2);
+    let caps = CAPABILITY_SIGN_ROOT | CAPABILITY_SIGN_MANIFEST | CAPABILITY_SIGN_LOG;
+    let file = seal_certificate(&master(), &device_key(), &cert_params(caps, 1)).expect("seals");
+    let cert = open_cert(&file).expect("a certificate with the capability opens");
+    let signer = cert.log_signer(&vault()).expect("may sign log entries");
+    assert_eq!(signer.device_id, device_id());
+    assert_eq!(signer.key, device_key().verifying_key());
+    assert_eq!(
+        cert.log_signer(&VaultId::try_from_bytes([9; 16]).expect("id"))
+            .map(|_| ()),
+        Err(FormatError::CertChain)
+    );
+    for without in [
+        CAPABILITY_SIGN_ROOT | CAPABILITY_SIGN_MANIFEST | CAPABILITY_ADMIN,
+        CAPABILITY_SIGN_MANIFEST,
+        0,
+    ] {
+        let file =
+            seal_certificate(&master(), &device_key(), &cert_params(without, 1)).expect("seals");
+        let cert = open_cert(&file).expect("opens");
+        assert_eq!(
+            cert.log_signer(&vault()).map(|_| ()),
+            Err(FormatError::CertChain),
+            "{without:#b}"
+        );
+    }
 }
 
 #[test]

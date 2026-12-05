@@ -102,7 +102,7 @@ impl<'a> Log<'a> {
     pub fn read_tail(&self, head: LogHead) -> Result<Tail, LogError> {
         let key = StoreKey::LogSegment(head.seq, head.hash);
         let file = self.fetch(&key, head.seq)?;
-        let entries = self.check_segment(&file, head)?;
+        let entries = self.check_segment(&file, Some(head))?;
         let last = entries
             .last()
             .ok_or_else(|| LogError::new(Some(head.seq), Cause::Format(FormatError::Schema)))?;
@@ -187,7 +187,7 @@ impl<'a> Log<'a> {
         if stored != file {
             return Err(fail(Some(head.seq), Cause::Format(FormatError::Binding)));
         }
-        self.check_segment(&stored, head)?;
+        self.check_segment(&stored, Some(head))?;
         Ok(Appended {
             head,
             tail: Tail {
@@ -216,33 +216,45 @@ impl<'a> Log<'a> {
             })
     }
 
-    /// Opens every entry of a segment file and checks that they chain, and that the segment is
-    /// the one `expected` names (its last entry).
+    /// [`check_segment`] with this log's keys and lookup.
     pub(crate) fn check_segment(
         &self,
         file: &[u8],
-        expected: LogHead,
+        expected: Option<LogHead>,
     ) -> Result<Vec<Entry>, LogError> {
-        let items = parse_segment(file)
-            .map_err(|error| LogError::new(Some(expected.seq), Cause::Format(error)))?;
-        let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
-        for item in items {
-            let entry = open_entry(&self.keys, self.lookup, item)
-                .map_err(|(seq, cause)| LogError::new(seq.or(Some(expected.seq)), cause))?;
-            if let Some(before) = entries.last() {
-                let linked = before.seq.checked_next() == Some(entry.seq)
-                    && entry
-                        .prev_hash
-                        .is_some_and(|prev| same(&prev, &before.hash));
-                if !linked {
-                    return Err(LogError::new(
-                        Some(entry.seq),
-                        Cause::Format(FormatError::Rollback),
-                    ));
-                }
+        check_segment(&self.keys, self.lookup, file, expected)
+    }
+}
+
+/// Opens every entry of a segment file and checks that they chain, and, when `expected` is
+/// given, that the segment is the one it names (its last entry).
+pub(crate) fn check_segment(
+    keys: &LogKeys<'_>,
+    lookup: &dyn SignerLookup,
+    file: &[u8],
+    expected: Option<LogHead>,
+) -> Result<Vec<Entry>, LogError> {
+    let at = expected.map(|head| head.seq);
+    let items = parse_segment(file).map_err(|error| LogError::new(at, Cause::Format(error)))?;
+    let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = open_entry(keys, lookup, item)
+            .map_err(|(seq, cause)| LogError::new(seq.or(at), cause))?;
+        if let Some(before) = entries.last() {
+            let linked = before.seq.checked_next() == Some(entry.seq)
+                && entry
+                    .prev_hash
+                    .is_some_and(|prev| same(&prev, &before.hash));
+            if !linked {
+                return Err(LogError::new(
+                    Some(entry.seq),
+                    Cause::Format(FormatError::Rollback),
+                ));
             }
-            entries.push(entry);
         }
+        entries.push(entry);
+    }
+    if let Some(expected) = expected {
         let named = entries
             .last()
             .is_some_and(|last| last.seq == expected.seq && same(&last.hash, &expected.hash));
@@ -252,8 +264,24 @@ impl<'a> Log<'a> {
                 Cause::Format(FormatError::NameMismatch),
             ));
         }
-        Ok(entries)
     }
+    Ok(entries)
+}
+
+/// Opens every entry of one segment file as a reader does, checking each (the signature against
+/// a certified signer, the fields, the sealed body, the bytes used) and that they chain among
+/// themselves; the name the file is stored under and the entries before the segment are not
+/// checked. For tools and fuzz targets.
+///
+/// # Errors
+///
+/// The error of the first entry that fails, or of the file.
+pub fn open_segment(
+    keys: &LogKeys<'_>,
+    lookup: &dyn SignerLookup,
+    file: &[u8],
+) -> Result<Vec<Entry>, LogError> {
+    check_segment(keys, lookup, file, None)
 }
 
 /// Hashes are compared in constant time (FS-15).
@@ -501,5 +529,24 @@ mod tests {
             details: vec![0xa0],
         };
         assert!(append(&f, &retry.tail, 3, &[commit]).is_ok());
+    }
+
+    #[test]
+    fn a_segment_file_opens_on_its_own_without_its_name_or_the_entries_before_it() {
+        let f = Fixture::new();
+        let first = append(&f, &Tail::empty(), 1, &[put(1)]).expect("appends");
+        let second = append(&f, &first.tail, 2, &[put(2), put(3)]).expect("appends");
+        let file = f.backend.file(&second.key).expect("stored");
+        let lookup = f.lookup();
+        let entries = open_segment(&f.keys(), &lookup, &file).expect("opens");
+        assert_eq!(
+            entries.iter().map(|e| e.seq.get()).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(entries[1].hash, second.head.hash);
+        let mut bad = file;
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(open_segment(&f.keys(), &lookup, &bad).is_err());
     }
 }

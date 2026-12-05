@@ -2,7 +2,7 @@
 
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{Epoch, KeyringGen, RootSeq};
+use crypthix_types::id::{Epoch, KeyringGen, LogHead, RootSeq};
 
 use crate::index::IndexRoot;
 use crate::root::SupersededShareSet;
@@ -47,6 +47,40 @@ impl OpenedRoot {
     /// [`FormatError::Rollback`] for a lower generation.
     pub fn check_keyring_gen(&self, last: &AcceptedRoot) -> Result<(), FormatError> {
         last.check_keyring_gen(self.content.keyring_gen)
+    }
+
+    /// The newest entry of the genome log that this root commits to, present exactly when the
+    /// root sets `ro_compat` bit 0 (format spec 14.1, FS-85).
+    #[must_use]
+    pub const fn log_head(&self) -> Option<LogHead> {
+        self.content.log_head
+    }
+
+    /// The head of the log is not behind, and not another entry than, the head a device saw
+    /// (`last_log` of the device state, FS-81): `Rollback` for a head behind it or for a root
+    /// without the log when one was seen, `Fork` for another hash at the same sequence number
+    /// (FS-85). A head that moved on is accepted: the commits of other devices, or of this one
+    /// before the state moved, appended entries the device has not seen.
+    ///
+    /// # Errors
+    ///
+    /// `Rollback` or `Fork`.
+    pub fn check_log_head(&self, seen: Option<LogHead>) -> Result<(), FormatError> {
+        match (self.content.log_head, seen) {
+            (None, Some(_)) => Err(FormatError::Rollback),
+            (Some(head), Some(seen)) if head.seq < seen.seq => Err(FormatError::Rollback),
+            (Some(head), Some(seen)) if head.seq == seen.seq => {
+                // The hashes are compared in constant time (FS-15).
+                match (
+                    Hash32::try_from_bytes(*head.hash.as_bytes()),
+                    Hash32::try_from_bytes(*seen.hash.as_bytes()),
+                ) {
+                    (Ok(a), Ok(b)) if a == b => Ok(()),
+                    _ => Err(FormatError::Fork),
+                }
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The sequence number.

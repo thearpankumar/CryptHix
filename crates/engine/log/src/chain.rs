@@ -56,7 +56,7 @@ impl Log<'_> {
         loop {
             let key = StoreKey::LogSegment(expect.seq, expect.hash);
             let file = self.fetch(&key, expect.seq)?;
-            let entries = self.check_segment(&file, expect)?;
+            let entries = self.check_segment(&file, Some(expect))?;
             segments += 1;
             for entry in entries.iter().rev() {
                 // The bytes used move by the entry's own length, in its own class.

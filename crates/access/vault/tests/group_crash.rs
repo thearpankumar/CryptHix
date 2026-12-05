@@ -22,6 +22,7 @@ use crypthix_types::backend::ReadMode;
 use crypthix_types::id::VaultId;
 use crypthix_vault::flow;
 use crypthix_vault::init::{InitParams, init_into};
+use crypthix_vault::log::verify_log;
 use crypthix_vault::session::{Opened, Trust, open_vault};
 use sim_fs::{IMAGES, Image, SimFs};
 
@@ -177,6 +178,17 @@ fn a_crash_at_every_step_of_a_group_commit_leaves_all_of_it_or_none_of_it() {
                         ));
                     }
                 }
+            }
+            // The group's entries and its root land together or not at all (FS-87): root 1 holds
+            // entry 1 of `init` and root 2 holds it and the four puts of the group, whole chain
+            // verified, and the head the root names is the head of the chain.
+            let want = if root == 2 { 5 } else { 1 };
+            let report = verify_log(&restarted, &opened, &mut |_| {})
+                .map_err(|e| format!("crash {crash}/{total} {image:?}: log: {e}"))?;
+            if report.entries != want || report.head_seq != want || report.root_seq != root {
+                return Err(format!(
+                    "crash {crash}/{total} {image:?}: log {report:?} for root {root}"
+                ));
             }
             // The next group works on what is left, shares nothing with the lost one's shards.
             let next = flow::commit(&opened, &lock, &restarted, restarted.fs(), group(), NOW + 2)

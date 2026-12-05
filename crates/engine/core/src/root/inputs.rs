@@ -18,8 +18,20 @@ use crypthix_types::registry::{Features, FormatVersion, SuiteId};
 pub const CAPABILITY_SIGN_ROOT: u64 = 1 << 0;
 /// Bit 1 of a certificate's `capabilities`: the device may sign manifests (13.2).
 pub const CAPABILITY_SIGN_MANIFEST: u64 = 1 << 1;
+/// Bit 2 of a certificate's `capabilities`: the device may sign genome log entries (13.2, 15).
+pub const CAPABILITY_SIGN_LOG: u64 = 1 << 2;
 /// Bit 3 of a certificate's `capabilities`: the device may enrol and revoke devices (13.2).
 pub const CAPABILITY_ADMIN: u64 = 1 << 3;
+
+/// The key and device of a certificate that may sign genome log entries
+/// ([`VerifiedCertificate::log_signer`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LogSigner {
+    /// The certificate's `sig_pk`.
+    pub key: VerifyingKey,
+    /// The certificate's `device_id`, which an entry's `device_id` must equal.
+    pub device_id: DeviceId,
+}
 
 /// The facts of a vault config that a root is checked against (13.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -231,6 +243,22 @@ impl VerifiedCertificate {
             return Err(FormatError::CertChain);
         }
         Ok(ManifestSigner::new(&self.key, self.device_id))
+    }
+
+    /// The signer of genome log entries that this certificate stands for: its `sig_pk` and
+    /// `device_id`, if it is of `vault_id` and holds `sign-log` (FS-76).
+    ///
+    /// # Errors
+    ///
+    /// `CertChain` for another vault's certificate or one without the capability.
+    pub fn log_signer(&self, vault_id: &VaultId) -> Result<LogSigner, FormatError> {
+        if self.vault_id != *vault_id || self.capabilities & CAPABILITY_SIGN_LOG == 0 {
+            return Err(FormatError::CertChain);
+        }
+        Ok(LogSigner {
+            key: self.key,
+            device_id: self.device_id,
+        })
     }
 
     /// The certificate's `sig_pk`.

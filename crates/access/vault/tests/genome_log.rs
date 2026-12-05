@@ -1,0 +1,311 @@
+//! The genome log through the vault: made at `init`, appended in the same commit as every put
+//! and rotation, checked at every open, and verified whole (format spec 14, 15, FS-84, FS-85).
+#![cfg(target_os = "linux")]
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::index::IndexPath;
+use crypthix_crypto::argon2id::KdfParams;
+use crypthix_crypto::key::Passphrase;
+use crypthix_keys::Credential;
+use crypthix_store::{LocalBackend, RealFs, VaultDir, retrust_state};
+use crypthix_types::id::{LogEntryId, LogHead, LogSeq, VaultId};
+use crypthix_vault::VaultError;
+use crypthix_vault::held::{HeldVault, PutJob};
+use crypthix_vault::init::{InitParams, init_into};
+use crypthix_vault::log::{LogLine, LogReport, verify_log};
+use crypthix_vault::session::{Trust, hex, open_vault};
+
+const NOW: u64 = 1_700_000_000;
+const PASS: &str = "violet kettle sparrow mosaic lantern";
+
+fn pass() -> Passphrase {
+    Passphrase::new_normalized(PASS.to_owned()).expect("passphrase")
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("glog-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("folder");
+    dir
+}
+
+fn make(name: &str) -> (PathBuf, VaultId) {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = folder(name);
+    let staging = root.join("staging");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .expect("staging");
+    let dir = VaultDir::create(&staging).unwrap_or_else(|e| panic!("{e:?}"));
+    let backend = dir.backend();
+    let made = init_into(
+        &backend,
+        &RealFs::new(staging.clone()),
+        &InitParams {
+            passphrase: &pass(),
+            kdf: KdfParams::new(262_144, 3, 1).expect("floor"),
+            now: NOW,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    drop((dir, backend));
+    let id = root.join(hex(made.vault_id.as_bytes()));
+    fs::rename(&staging, &id).expect("renames");
+    (id, made.vault_id)
+}
+
+fn held(path: &Path, id: &VaultId) -> HeldVault {
+    HeldVault::open(
+        path,
+        id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn job(dir: &Path, path: &str, bytes: &[u8]) -> PutJob {
+    let file = dir.join(format!("src-{}", path.replace('/', "_")));
+    fs::write(&file, bytes).expect("source");
+    PutJob {
+        path: IndexPath::try_new(path.as_bytes()).expect("path"),
+        class: ObjectClass::Ordinary,
+        source: File::open(&file).expect("open"),
+    }
+}
+
+fn report(vault: &HeldVault) -> (Vec<LogLine>, LogReport) {
+    vault.log(usize::MAX).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn segment_files(path: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(path.join("store/log"))
+        .expect("log folder")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    files.sort();
+    files
+}
+
+fn opened(path: &Path, id: &VaultId) -> Result<crypthix_vault::session::Opened, VaultError> {
+    let dir = VaultDir::open(path).expect("dir");
+    let backend: LocalBackend<RealFs> = dir.backend();
+    let fs = RealFs::new(path.to_path_buf());
+    open_vault(
+        &backend,
+        &fs,
+        id,
+        &Credential::Passphrase(&pass()),
+        &Trust::Strict,
+    )
+}
+
+#[test]
+fn a_new_vault_has_a_log_from_its_first_root_and_the_root_commits_to_its_head() {
+    let (path, id) = make("init");
+    let vault = held(&path, &id);
+    let (lines, report) = report(&vault);
+    assert_eq!(
+        (
+            report.entries,
+            report.segments,
+            report.head_seq,
+            report.root_seq
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "Commit of 0 changes");
+    assert_eq!(segment_files(&path).len(), 1);
+    // The keys, the capability and the feature bit that go with it.
+    assert!(path.join("store/keys/log-key.chx").is_file());
+    let opened = opened(&path, &id).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(opened.root.log_head().map(|h| h.seq.get()), Some(1));
+    assert_eq!(
+        opened.state.as_ref().and_then(|s| s.last_log),
+        opened.root.log_head()
+    );
+    assert_eq!(
+        opened.ctx.config.verified().facts().features.ro_compat() & 1,
+        1
+    );
+    assert!(
+        opened
+            .ctx
+            .certificates
+            .iter()
+            .all(|c| c.log_signer(&opened.ctx.vault_id).is_ok())
+    );
+}
+
+#[test]
+fn a_commit_appends_one_put_entry_for_each_file_in_the_same_commit_and_names_no_path() {
+    let (path, id) = make("put");
+    let mut vault = held(&path, &id);
+    vault
+        .commit_group(
+            vec![
+                job(&path, "secret-name.txt", b"alpha"),
+                job(&path, "b/c.txt", &[7; 5000]),
+            ],
+            NOW,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (lines, report) = report(&vault);
+    assert_eq!(
+        (report.entries, report.head_seq, report.root_seq),
+        (3, 3, 2)
+    );
+    // Newest first: both puts belong to root 2, the first entry to root 1.
+    assert_eq!(
+        lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    assert_eq!(
+        lines.iter().map(|l| l.root_seq).collect::<Vec<_>>(),
+        vec![2, 2, 1]
+    );
+    assert!(lines[0].text.starts_with("Put object ") && lines[0].text.ends_with(" version 1"));
+    // FS-84: no plaintext path in the entry, nor on the disk.
+    for line in &lines {
+        assert!(!line.text.contains("secret-name") && !line.text.contains("c.txt"));
+    }
+    for file in segment_files(&path) {
+        let bytes = fs::read(file).expect("segment");
+        assert!(!bytes.windows(11).any(|w| w == b"secret-name"));
+        assert!(
+            !bytes.windows(10).any(|w| w == b"Put object"),
+            "the kind is sealed"
+        );
+    }
+    // A second version of the same path is the object's version 2.
+    vault
+        .commit_group(vec![job(&path, "b/c.txt", &[8; 5000])], NOW + 1)
+        .expect("second");
+    let (lines, _) = report_of(&vault);
+    assert!(lines[0].text.ends_with(" version 2"), "{}", lines[0].text);
+}
+
+fn report_of(vault: &HeldVault) -> (Vec<LogLine>, LogReport) {
+    report(vault)
+}
+
+#[test]
+fn a_rotation_appends_its_entry_and_a_reopened_vault_continues_the_chain() {
+    let (path, id) = make("rotate");
+    {
+        let mut vault = held(&path, &id);
+        vault.rotate(NOW + 5).unwrap_or_else(|e| panic!("{e}"));
+        let (lines, report) = report(&vault);
+        assert_eq!((report.entries, report.root_seq), (2, 2));
+        assert_eq!(lines[0].text, "Rotate epoch 1 to 2");
+    }
+    let mut vault = held(&path, &id);
+    vault
+        .commit_group(vec![job(&path, "a.txt", b"x")], NOW + 6)
+        .expect("commit");
+    let (lines, report) = report(&vault);
+    assert_eq!((report.entries, report.segments), (3, 3));
+    assert_eq!(
+        lines.iter().map(|l| l.root_seq).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+}
+
+#[test]
+fn a_changed_segment_is_refused_and_names_the_entry() {
+    let (path, id) = make("tamper");
+    let mut vault = held(&path, &id);
+    vault
+        .commit_group(vec![job(&path, "a.txt", b"alpha")], NOW)
+        .expect("commit");
+    vault
+        .commit_group(vec![job(&path, "b.txt", b"beta")], NOW + 1)
+        .expect("commit");
+    drop(vault);
+    // Entry 2 is in the middle: the head is entry 3, so the open (which reads the head's
+    // segment) succeeds and the whole-chain verify finds it.
+    let files = segment_files(&path);
+    assert_eq!(files.len(), 3);
+    let middle = &files[1];
+    let mut bytes = fs::read(middle).expect("segment");
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    fs::write(middle, &bytes).expect("writes");
+    let opened = opened(&path, &id).unwrap_or_else(|e| panic!("{e}"));
+    let backend = VaultDir::open(&path).expect("dir").backend();
+    let error = verify_log(&backend, &opened, &mut |_| {}).expect_err("a changed segment");
+    assert!(matches!(error, VaultError::Damage(_)), "{error}");
+    assert!(error.to_string().contains("entry 2"), "{error}");
+}
+
+#[test]
+fn a_lost_head_segment_is_a_rollback_at_open() {
+    let (path, id) = make("lost");
+    let mut vault = held(&path, &id);
+    vault
+        .commit_group(vec![job(&path, "a.txt", b"alpha")], NOW)
+        .expect("commit");
+    drop(vault);
+    let files = segment_files(&path);
+    fs::remove_file(files.last().expect("a segment")).expect("removes");
+    let error = opened(&path, &id).err().expect("refused");
+    assert!(matches!(error, VaultError::Damage(_)), "{error}");
+    let text = error.to_string();
+    assert!(
+        text.contains("Rollback") && text.contains("entry 2"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_device_that_saw_another_log_head_refuses_the_vault() {
+    // The state says this device accepted entry 2 with another hash: a forked log (T-44).
+    let (path, id) = make("fork");
+    let mut vault = held(&path, &id);
+    vault
+        .commit_group(vec![job(&path, "a.txt", b"alpha")], NOW)
+        .expect("commit");
+    drop(vault);
+    let good = opened(&path, &id).unwrap_or_else(|e| panic!("{e}"));
+    let head = good.root.log_head().expect("a head");
+    let fs = RealFs::new(path.clone());
+    let state = good.state.clone().expect("state");
+    let other = LogHead {
+        seq: head.seq,
+        hash: LogEntryId::try_from_bytes([0xee; 32]).expect("hash"),
+    };
+    retrust_state(
+        &fs,
+        &good.ctx.state_key,
+        &state.clone().with_last_log(Some(other)),
+    )
+    .expect("writes");
+    let text = opened(&path, &id).err().expect("refused").to_string();
+    assert!(text.contains("Fork"), "{text}");
+    // A device that saw a head past the log's: the log was rolled back.
+    let ahead = LogHead {
+        seq: LogSeq::try_new(head.seq.get() + 1).expect("seq"),
+        hash: head.hash,
+    };
+    retrust_state(&fs, &good.ctx.state_key, &state.with_last_log(Some(ahead))).expect("writes");
+    let text = opened(&path, &id).err().expect("refused").to_string();
+    assert!(text.contains("Rollback"), "{text}");
+}
+
+#[test]
+fn a_vault_without_a_log_says_so() {
+    let (path, id) = make("none");
+    let mut opened = opened(&path, &id).unwrap_or_else(|e| panic!("{e}"));
+    opened.log_tail = None;
+    let backend = VaultDir::open(&path).expect("dir").backend();
+    let error = verify_log(&backend, &opened, &mut |_| {}).expect_err("no log");
+    assert!(error.to_string().contains("no genome log"), "{error}");
+    let _ = Duration::from_secs(1);
+}

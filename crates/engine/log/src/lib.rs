@@ -18,7 +18,7 @@ mod kind;
 mod segment;
 mod used;
 
-pub use append::{Appended, Log, Stamp, Tail};
+pub use append::{Appended, Log, Stamp, Tail, open_segment};
 pub use chain::ChainReport;
 pub use details::{commit_details, describe, put_details, rotate_details};
 pub use entry::{

@@ -96,6 +96,11 @@ pub enum WriteError {
     /// one root. After a rotation landed, a writer that still holds the old epoch gets this and
     /// retries with the new root and the new epoch; nothing was written (FS-90).
     EpochMismatch,
+    /// The genome log refused or could not store the entries of the commit, or returned a head
+    /// that is not beyond the base root's (FS-85). Everything the commit wrote stays
+    /// unreferenced and the old root is current. The log's own error is the caller's: it made
+    /// the [`CommitLog`](crate::write::CommitLog) and knows why it refused.
+    Log,
 }
 
 impl fmt::Display for WriteError {
@@ -121,6 +126,7 @@ impl fmt::Display for WriteError {
             WriteError::EpochMismatch => {
                 "the active epoch is not the one of the root the commit builds on"
             }
+            WriteError::Log => "the genome log could not take the entries of the commit",
         })
     }
 }
@@ -142,6 +148,7 @@ impl Error for WriteError {
             | WriteError::TooManyChanges
             | WriteError::PackTableFull
             | WriteError::AlreadyMade
+            | WriteError::Log
             | WriteError::EpochMismatch => None,
         }
     }

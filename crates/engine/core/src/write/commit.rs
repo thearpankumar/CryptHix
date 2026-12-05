@@ -7,7 +7,7 @@ use std::io::Read;
 use crypthix_crypto::sign::{SigningKey, VerifyingKey};
 use crypthix_types::backend::{Backend, BackendError, ByteRange, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, Epoch, KeyringGen, ObjectId};
+use crypthix_types::id::{DeviceId, Epoch, KeyringGen, LogHead, ObjectId, RootSeq};
 use crypthix_types::registry::Features;
 use crypthix_types::store_key::StoreKey;
 
@@ -38,6 +38,7 @@ use crate::write::edit_hooks;
 use crate::write::folder_oracle::{Oracle, OracleChangeset, Step};
 use crate::write::limits::WriterLimits;
 use crate::write::located_placer::LocatedPlacer;
+use crate::write::log_hook::{CommitFacts, CommitLog, MadeObject, Rotation};
 use crate::write::meta_packs::MetaPacks;
 use crate::write::object_writer::{Ctx, State, put_object};
 use crate::write::overlay::Overlay;
@@ -58,6 +59,40 @@ impl From<RebuildError> for WriteError {
 /// lie in a pack with a candidate shard (FS-91).
 fn reuse_of<'c>(ctx: &'c Ctx<'_>, epoch: Epoch) -> Reuse<'c> {
     ctx.gate.nodes(epoch)
+}
+
+/// What the log is told about a commit, besides the root it belongs to.
+pub(crate) struct Facts<'a> {
+    pub(crate) objects: &'a [MadeObject],
+    pub(crate) changes: u64,
+    pub(crate) rotation: Option<Rotation>,
+}
+
+impl<'a> Facts<'a> {
+    pub(crate) const fn new(
+        objects: &'a [MadeObject],
+        changes: u64,
+        rotation: Option<Rotation>,
+    ) -> Self {
+        Self {
+            objects,
+            changes,
+            rotation,
+        }
+    }
+}
+
+/// The genome log and the feature bit go together (format spec 14.1): a root that sets
+/// `ro_compat` bit 0 commits to a head (from the log, or carried over from the base root), and a
+/// root without the bit has none. Refused before anything is stored, so nothing is left behind.
+pub(crate) fn check_log_inputs(params: &CommitParams<'_>) -> Result<(), WriteError> {
+    let bit = params.features.ro_compat() >> Features::RO_COMPAT_LOG & 1 == 1;
+    let head = params.log.is_some() || params.extras.log_head.is_some();
+    if bit == head {
+        Ok(())
+    } else {
+        Err(FormatError::Schema.into())
+    }
 }
 
 /// One change to the vault, applied in order. A path's parents are made as directories when
@@ -123,6 +158,9 @@ pub struct RootExtras {
     pub device_names: Vec<DeviceName>,
     /// The superseded share sets.
     pub superseded_share_sets: Vec<SupersededShareSet>,
+    /// The head of the genome log the root carries when the commit has no [`CommitLog`] to
+    /// append to it: copied from the base root, and present exactly when `ro_compat` bit 0 is.
+    pub log_head: Option<LogHead>,
 }
 
 impl RootExtras {
@@ -135,6 +173,7 @@ impl RootExtras {
             gc_candidates: root.gc_candidates().cloned(),
             device_names: root.device_names().to_vec(),
             superseded_share_sets: root.superseded_share_sets().to_vec(),
+            log_head: root.log_head(),
         }
     }
 }
@@ -166,6 +205,9 @@ pub struct CommitParams<'a> {
     pub features: Features,
     /// Unix seconds for the root's `issued_at` and the manifests' `created_at`.
     pub now: u64,
+    /// The genome log, if the vault has one: appended to after every shard is written and
+    /// checked and before the root is put (FS-87), and the root commits to the head it returns.
+    pub log: Option<&'a dyn CommitLog>,
 }
 
 /// What a commit did.
@@ -272,6 +314,10 @@ impl<'a> Writer<'a> {
         self.commit_inner(base, changes, params, Some(candidates))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered sequence: the order is the crash safety (FS-87)"
+    )]
     fn commit_inner<'c>(
         &self,
         base: Base<'_>,
@@ -288,6 +334,8 @@ impl<'a> Writer<'a> {
             return Err(FormatError::Limit.into());
         }
         let changes = self.bounded(changes)?;
+        check_log_inputs(params)?;
+        let change_count = changes.len() as u64;
         let epoch = params.inputs.active_epoch.epoch();
         Self::check_epoch(base, epoch)?;
         let verifying = params.signer.verifying_key();
@@ -396,7 +444,9 @@ impl<'a> Writer<'a> {
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &made, &signers)?;
         note_caches(&final_nodes, held, &final_cache);
         // 5. seal and sign the root, and only then put it.
-        self.seal_and_put(base, roots, params, candidate_root)
+        let objects = made.objects();
+        let facts = Facts::new(&objects, change_count, None);
+        self.seal_and_put(base, roots, params, candidate_root, &facts)
     }
 
     /// A commit never mixes epochs in one root: only a rotation changes the active epoch.
@@ -479,7 +529,9 @@ impl<'a> Writer<'a> {
         roots: TreeRoots,
         params: &CommitParams<'_>,
         candidate_root: Option<TreeRoot<BlobRef>>,
+        facts: &Facts<'_>,
     ) -> Result<CommitOutcome, WriteError> {
+        let log_head = Self::append_to_log(base, params, facts)?;
         let draft = RootDraft {
             min_format_version: params.min_format_version,
             features: params.features,
@@ -494,6 +546,7 @@ impl<'a> Writer<'a> {
                 gc_candidates: candidate_root,
                 device_names: params.extras.device_names.clone(),
                 superseded_share_sets: params.extras.superseded_share_sets.clone(),
+                log_head,
             },
         };
         let accepted;
@@ -506,6 +559,37 @@ impl<'a> Writer<'a> {
         };
         let sealed = seal_root(&params.inputs, params.signer, previous, &draft)?;
         self.put_root(sealed)
+    }
+
+    /// The one call of the genome log, after every shard of the commit is stored and checked and
+    /// before the root is sealed (FS-87): the head the root commits to. Without a log the root
+    /// carries the head of the base root (`extras`), which is none for a vault with no log.
+    fn append_to_log(
+        base: Base<'_>,
+        params: &CommitParams<'_>,
+        facts: &Facts<'_>,
+    ) -> Result<Option<LogHead>, WriteError> {
+        let Some(log) = params.log else {
+            return Ok(params.extras.log_head);
+        };
+        let root_seq = match base {
+            Base::Empty => RootSeq::FIRST,
+            Base::After(root) => root.root_seq().checked_next().ok_or(FormatError::Limit)?,
+        };
+        let head = log.append(&CommitFacts {
+            root_seq,
+            objects: facts.objects,
+            changes: facts.changes,
+            rotation: facts.rotation,
+        })?;
+        // A commit always appends: a head that is not beyond the base root's goes backwards or
+        // stands still (FS-85).
+        if let Base::After(root) = base
+            && root.log_head().is_some_and(|before| head.seq <= before.seq)
+        {
+            return Err(FormatError::Rollback.into());
+        }
+        Ok(Some(head))
     }
 
     fn write_index(
@@ -894,6 +978,18 @@ struct Made {
 }
 
 impl Made {
+    /// The versions this commit made, in the order its changes made them: what the genome log is
+    /// told (FS-84: objects, never paths).
+    fn objects(&self) -> Vec<MadeObject> {
+        self.entries
+            .iter()
+            .map(|file| MadeObject {
+                object_id: file.object_id,
+                object_version: file.object_version,
+            })
+            .collect()
+    }
+
     /// Whether `file`, the whole entry, is one this commit made.
     fn entry(&self, file: &FileEntry) -> bool {
         self.versions

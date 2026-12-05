@@ -22,6 +22,7 @@ use crypthix_crypto::sign::SigningKey;
 use crypthix_keys::{
     Credential, KeysError, UnlockHints, Unlocked, config_seal_key, open_device_key_file, unlock,
 };
+use crypthix_log::{Log, LogKeys, Tail};
 use crypthix_store::{
     DeviceState, Fs, RealFs, SlotParams, StateError, StateRead, VaultDir, WriterLock, is_enrolled,
     read_state, retrust_state, state_key, unauthenticated_slot_params, write_state,
@@ -32,6 +33,7 @@ use crypthix_types::store_key::{StoreKey, StorePrefix};
 
 use crate::epoch::CheckedEpoch;
 use crate::error::VaultError;
+use crate::log::CertLookup;
 
 /// A reader that accepted a root newer than the stored state brings the state up (FS-81); it
 /// takes the writer lock for that (or uses the one held), and says so on failure instead of
@@ -130,6 +132,8 @@ pub struct Opened {
     pub retrusted: bool,
     /// The Argon2id parameters the passphrase slot asked for, if a passphrase opened it.
     pub opened_slot: Option<SlotParams>,
+    /// Where the genome log goes on from, for a vault that has one (config feature bit 0).
+    pub log_tail: Option<Tail>,
 }
 
 /// Whether to accept a lost or unusable device state (FS-81).
@@ -371,7 +375,7 @@ pub fn state_after(
     let features = previous.map_or(verified.features(), |state| {
         state.features_seen.union(verified.features())
     });
-    DeviceState::new(
+    let state = DeviceState::new(
         (verified.root_seq(), *verified.root_hash()),
         previous.map_or(verified.min_format_version(), |state| {
             state
@@ -386,7 +390,44 @@ pub fn state_after(
         ),
         features,
         slot_params,
-    )
+    );
+    state.with_last_log(root.log_head())
+}
+
+/// The genome log of an opened root: none for a vault that has none; for one that has, the
+/// head the root commits to must not be behind or another entry than the one this device saw
+/// (`Rollback`, `Fork`, FS-85) and its segment must be there and verify, which gives the tail a
+/// writer goes on from.
+fn open_log(
+    backend: &dyn Backend,
+    unlocked: &Unlocked,
+    root: &OpenedRoot,
+    state: Option<&DeviceState>,
+    set: &VerifiedDeviceSet,
+    certificates: &[VerifiedCertificate],
+) -> Result<Option<Tail>, VaultError> {
+    let Some(head) = root.log_head() else {
+        return Ok(None);
+    };
+    root.check_log_head(state.and_then(|state| state.last_log))
+        .map_err(|error| VaultError::damage("genome log head", &error))?;
+    let key = unlocked.log_key.as_ref().ok_or_else(|| {
+        VaultError::Failed(
+            "MissingKey: the root names a genome log and the store shows no log key".to_owned(),
+        )
+    })?;
+    let lookup = CertLookup::new(unlocked.vault_id, certificates, set);
+    let log = Log::new(
+        backend,
+        LogKeys {
+            vault_id: unlocked.vault_id,
+            key,
+        },
+        &lookup,
+    );
+    log.read_tail(head)
+        .map(Some)
+        .map_err(|error| VaultError::Damage(format!("genome log: {error}")))
 }
 
 /// Opens `vault_id` in `backend` and `fs` to its newest root, verified against the stored
@@ -517,6 +558,14 @@ pub fn open_vault(
                 .map_err(|error| VaultError::damage("epoch file", &error))?;
         }
     }
+    let log_tail = open_log(
+        backend,
+        &unlocked,
+        &root,
+        state.as_ref(),
+        &set,
+        &certificates,
+    )?;
     let ring = epoch_keyring(&unlocked, &root)?;
     let k_cfg = config_seal_key(&root_key, vault_id)
         .map_err(|error| VaultError::failed("config key", &error))?;
@@ -543,6 +592,7 @@ pub fn open_vault(
         state,
         retrusted: false,
         opened_slot,
+        log_tail,
     };
     // Only a state that was lost is replaced (FS-81). A readable state keeps everything it
     // records (the slot parameters, the highest minimum format and the feature bits seen).

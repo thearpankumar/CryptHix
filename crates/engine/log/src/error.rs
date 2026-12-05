@@ -36,6 +36,11 @@ impl LogError {
         Self { seq, cause }
     }
 
+    /// A failure that belongs to no entry yet: the input of an append that no entry was made of.
+    pub const fn from_format(error: FormatError) -> Self {
+        Self::new(None, Cause::Format(error))
+    }
+
     /// The error a reader would give, when the cause is a format error.
     #[must_use]
     pub const fn format(&self) -> Option<FormatError> {
@@ -64,7 +69,7 @@ impl fmt::Display for LogError {
             write!(f, "entry {seq}: ")?;
         }
         match self.cause {
-            Cause::Format(error) => write!(f, "{error}"),
+            Cause::Format(error) => write!(f, "{error:?}: {error}"),
             Cause::Backend(error) => write!(f, "the store failed: {error}"),
             Cause::Resource(what) => write!(f, "no {what}"),
         }

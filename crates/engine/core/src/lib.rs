@@ -179,6 +179,7 @@
 //!     device_id,
 //!     other_signers: &[],
 //!     extras: RootExtras {
+//!         log_head: None,
 //!         epochs: vec![EpochEntry { epoch, file_hash: hash(12)?, state: EpochState::Active }],
 //!         keyring_gen: KeyringGen::try_new(1)?,
 //!         gc_candidates: None,
@@ -188,6 +189,7 @@
 //!     min_format_version: 0,
 //!     features: Features::EMPTY,
 //!     now: 1_700_000_000,
+//!     log: None,
 //! };
 //! let writer = Writer::new(&backend, &ring, &gear, WriterLimits::DEFAULT);
 //! let change = Change::PutFile {

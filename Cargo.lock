@@ -522,6 +522,8 @@ dependencies = [
  "crypthix-crypto",
  "crypthix-testkit",
  "crypthix-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -593,6 +595,7 @@ dependencies = [
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-keys",
+ "crypthix-log",
  "crypthix-store",
  "crypthix-testkit",
  "crypthix-types",

@@ -11,21 +11,24 @@ use crypthix_core::error::WriteError;
 use crypthix_core::root::{LastAccepted, MAX_EPOCHS, OpenedRoot, RootInputs, RotationPolicy};
 use crypthix_core::table::EpochKeys;
 use crypthix_core::write::{
-    Base, Change, CommitOutcome, CommitParams, RootExtras, RotateParams, RotateStats, Writer,
-    WriterLimits,
+    Base, Change, CommitLog, CommitOutcome, CommitParams, RootExtras, RotateParams, RotateStats,
+    Writer, WriterLimits,
 };
 use crypthix_keys::new_epoch;
+use crypthix_log::{Appended, Tail};
 use crypthix_store::{DeviceState, Fs, WriterLock, write_state};
 use crypthix_types::backend::Backend;
 use crypthix_types::format_error::FormatError;
-use crypthix_types::registry::Features;
 
 use crate::epoch::CheckedEpoch;
 use crate::error::VaultError;
+use crate::log::{CertLookup, VaultLog, commit_failure};
 use crate::session::{Opened, epoch_keyring, state_after, verify_with};
 
 /// What a landed commit left.
 pub struct Landed {
+    /// Where the genome log goes on from, for a vault that has one.
+    pub log_tail: Option<Tail>,
     /// The new root, opened.
     pub root: OpenedRoot,
     /// The device state now stored.
@@ -40,6 +43,7 @@ fn finish(
     fs: &dyn Fs,
     outcome: CommitOutcome,
     epoch: CheckedEpoch,
+    appended: Option<Appended>,
 ) -> Result<Landed, VaultError> {
     let sealed = match outcome {
         CommitOutcome::Committed(sealed) => sealed,
@@ -76,6 +80,26 @@ fn finish(
              must be opened again"
         ))
     })?;
+    // The root that landed commits to the head that was appended, and does not go behind what
+    // this device saw (FS-85).
+    let log_tail = match (appended, root.log_head()) {
+        (Some(done), Some(head)) if head == done.head => Some(done.tail),
+        (None, None) => None,
+        _ => {
+            return Err(VaultError::Behind(
+                "the root landed but does not commit to the log head that was appended; the vault \
+                 must be opened again"
+                    .to_owned(),
+            ));
+        }
+    };
+    root.check_log_head(opened.state.as_ref().and_then(|state| state.last_log))
+        .map_err(|error| {
+            VaultError::Behind(format!(
+                "the root landed but its log head is refused ({error}); the vault must be opened \
+                 again"
+            ))
+        })?;
     let state = state_after(
         &root,
         &ctx.config,
@@ -88,7 +112,12 @@ fn finish(
              vault again catches the state up"
         ))
     })?;
-    Ok(Landed { root, state, epoch })
+    Ok(Landed {
+        log_tail,
+        root,
+        state,
+        epoch,
+    })
 }
 
 /// One commit of `changes` on top of the opened root.
@@ -106,6 +135,11 @@ pub fn commit<'c>(
 ) -> Result<Landed, VaultError> {
     let ctx = &opened.ctx;
     let active = ctx.epoch.active();
+    let lookup = CertLookup::of(ctx);
+    let log = opened
+        .log_tail
+        .map(|tail| VaultLog::new(backend, ctx, &lookup, tail, now))
+        .transpose()?;
     let params = CommitParams {
         inputs: RootInputs {
             config: ctx.config.verified(),
@@ -118,8 +152,9 @@ pub fn commit<'c>(
         other_signers: &[],
         extras: RootExtras::of(&opened.root),
         min_format_version: 0,
-        features: Features::EMPTY,
+        features: ctx.config.verified().facts().features,
         now,
+        log: log.as_ref().map(|log| log as &dyn CommitLog),
     };
     let outcome = Writer::new(backend, &ctx.ring, &ctx.gear, WriterLimits::DEFAULT)
         .commit(Base::After(&opened.root), changes, &params)
@@ -127,10 +162,17 @@ pub fn commit<'c>(
             WriteError::Format(FormatError::Path) => {
                 VaultError::Refused(format!("commit: {error:?}"))
             }
-            _ => VaultError::failed("commit", &error),
+            _ => commit_failure("commit", &error, log.as_ref()),
         })?;
     let epoch = CheckedEpoch::from_unlocked(&ctx.unlocked, ctx.epoch.epoch())?;
-    finish(opened, lock, fs, outcome, epoch)
+    finish(
+        opened,
+        lock,
+        fs,
+        outcome,
+        epoch,
+        log.as_ref().and_then(VaultLog::appended),
+    )
 }
 
 /// One KEK rotation (E7) on top of the opened root. A root rotation, which is a copy into a new
@@ -174,6 +216,11 @@ pub fn rotate(
     )
     .map_err(|error| VaultError::failed("epoch keyring", &error))?;
     let active = next.active();
+    let lookup = CertLookup::of(ctx);
+    let log = opened
+        .log_tail
+        .map(|tail| VaultLog::new(backend, ctx, &lookup, tail, now))
+        .transpose()?;
     let commit = CommitParams {
         inputs: RootInputs {
             config: ctx.config.verified(),
@@ -186,8 +233,9 @@ pub fn rotate(
         other_signers: &[],
         extras: RootExtras::of(&opened.root),
         min_format_version: 0,
-        features: Features::EMPTY,
+        features: ctx.config.verified().facts().features,
         now,
+        log: log.as_ref().map(|log| log as &dyn CommitLog),
     };
     // Nothing is retired here: a retained root may still list an epoch live and
     // only E8 will walk the retained roots, so every epoch is listed as needed.
@@ -205,6 +253,7 @@ pub fn rotate(
     };
     let (outcome, stats) = Writer::new(backend, &ring, &ctx.gear, WriterLimits::DEFAULT)
         .rotate_with_stats(&opened.root, &params)
-        .map_err(|error| VaultError::failed("rotation", &error))?;
-    Ok((finish(opened, lock, fs, outcome, next)?, stats))
+        .map_err(|error| commit_failure("rotation", &error, log.as_ref()))?;
+    let appended = log.as_ref().and_then(VaultLog::appended);
+    Ok((finish(opened, lock, fs, outcome, next, appended)?, stats))
 }

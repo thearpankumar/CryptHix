@@ -16,6 +16,7 @@ pub mod flow;
 pub mod fs;
 pub mod held;
 pub mod init;
+pub mod log;
 pub mod read;
 pub mod session;
 

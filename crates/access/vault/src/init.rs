@@ -8,8 +8,9 @@ use crypthix_crypto::secure_mem::SecretBuf;
 use std::path::Path;
 
 use crypthix_core::root::{
-    CAPABILITY_ADMIN, CAPABILITY_SIGN_MANIFEST, CAPABILITY_SIGN_ROOT, DeviceSetEntry, DeviceStatus,
-    EpochEntry, EpochState, LastAccepted, RootInputs, VerifiedCertificate, VerifiedDeviceSet,
+    CAPABILITY_ADMIN, CAPABILITY_SIGN_LOG, CAPABILITY_SIGN_MANIFEST, CAPABILITY_SIGN_ROOT,
+    DeviceSetEntry, DeviceStatus, EpochEntry, EpochState, LastAccepted, RootInputs,
+    VerifiedCertificate, VerifiedDeviceSet,
 };
 use crypthix_core::trust::{
     CertificateParams, ConfigFile, ConfigParams, DeviceSetParams, seal_certificate, seal_config,
@@ -33,9 +34,15 @@ use crypthix_types::store_key::StoreKey;
 use crypthix_core::chunk::GearTable;
 use crypthix_core::table::{EpochKeyring, EpochKeys};
 
+use crypthix_log::{EntrySigner, Log, LogKeys, Tail};
+
 use crate::epoch::CheckedEpoch;
 use crate::error::VaultError;
+use crate::log::{CertLookup, VaultLog, commit_failure};
 use crate::session::{DEVICE_KEY_PATH, state_after, verify_with};
+
+/// The feature bits of a new vault: `ro_compat` bit 0, the genome log (format spec 15).
+pub(crate) const LOG_FEATURES: Features = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
 
 /// What a new vault is made with.
 pub struct InitParams<'a> {
@@ -108,7 +115,10 @@ pub fn init_into(
         &CertificateParams {
             vault_id,
             device_id,
-            capabilities: CAPABILITY_SIGN_ROOT | CAPABILITY_SIGN_MANIFEST | CAPABILITY_ADMIN,
+            capabilities: CAPABILITY_SIGN_ROOT
+                | CAPABILITY_SIGN_MANIFEST
+                | CAPABILITY_SIGN_LOG
+                | CAPABILITY_ADMIN,
             valid_from: params.now,
             valid_until: 0,
             cert_seq: CertSeq::try_new(1).map_err(|e| VaultError::failed("cert seq", &e))?,
@@ -150,7 +160,7 @@ pub fn init_into(
             pack_size_classes: vec![18, 19, 20, 21, 22, 23, 24],
             created_at: params.now,
             min_device_set: (set_seq, set_hash),
-            features: Features::EMPTY,
+            features: LOG_FEATURES,
         },
     )
     .map_err(|e| VaultError::failed("config", &e))?;
@@ -183,6 +193,28 @@ pub fn init_into(
     let gear = GearTable::derive(&chunker_seed, &vault_id)
         .map_err(|e| VaultError::failed("chunker table", &e))?;
     let certificates = [certificate];
+    // The first root carries entry 1 of the genome log: a Commit that made no change.
+    let lookup = CertLookup::new(vault_id, &certificates, &set);
+    let log_key = unlocked
+        .log_key
+        .as_ref()
+        .ok_or_else(|| VaultError::Failed("a new vault has no log key".to_owned()))?;
+    let log = VaultLog::from_parts(
+        Log::new(
+            backend,
+            LogKeys {
+                vault_id,
+                key: log_key,
+            },
+            &lookup,
+        ),
+        EntrySigner {
+            key: &device,
+            device_id,
+        },
+        Tail::empty(),
+        params.now,
+    );
     let commit = CommitParams {
         inputs: RootInputs {
             config: config.verified(),
@@ -201,16 +233,18 @@ pub fn init_into(
             }],
             keyring_gen: one_gen,
             gc_candidates: None,
+            log_head: None,
             device_names: Vec::new(),
             superseded_share_sets: Vec::new(),
         },
         min_format_version: 0,
-        features: Features::EMPTY,
+        features: LOG_FEATURES,
         now: params.now,
+        log: Some(&log),
     };
     let sealed = match Writer::new(backend, &ring, &gear, WriterLimits::DEFAULT)
         .commit(Base::Empty, Vec::new(), &commit)
-        .map_err(|e| VaultError::failed("first root", &e))?
+        .map_err(|e| commit_failure("first root", &e, Some(&log)))?
     {
         CommitOutcome::Committed(sealed) => sealed,
         other => {

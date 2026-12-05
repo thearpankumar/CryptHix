@@ -86,6 +86,7 @@ impl SimFs {
                 "store/roots",
                 "store/keys",
                 "store/devices",
+                "store/log",
                 "store/shards",
                 "device",
                 "device/tmp",

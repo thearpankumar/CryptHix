@@ -96,8 +96,8 @@ pub fn seal_root(
     draft: &RootDraft,
 ) -> Result<SealedRoot, WriteError> {
     let config = inputs.config.facts();
-    config.features.check_write(Features::EMPTY)?;
-    draft.features.check_write(Features::EMPTY)?;
+    config.features.check_write(Features::KNOWN)?;
+    draft.features.check_write(Features::KNOWN)?;
     let signer_key = signer.verifying_key();
     let certificate = inputs.certificate(|certificate| *certificate.key() == signer_key)?;
     let (root_seq, prev_root_hash) = match previous {

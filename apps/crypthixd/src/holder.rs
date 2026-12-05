@@ -46,6 +46,10 @@ pub const MAX_GROUP: usize = 64;
 /// How long an open waits for the vault's writer lock.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// The newest entries of the genome log that an answer lists (a line is about 130 bytes and an
+/// answer string holds 4,096); the whole chain is checked whatever this is.
+const LOG_LINES: usize = 20;
+
 /// What the front sends on the control channel with a session's socket.
 pub const SESSION_MARKER: &[u8] = b"s";
 /// What the front sends on the control channel, once, with the channel to the mount process.
@@ -68,6 +72,7 @@ enum Cmd {
         reply: Sender<HolderReply>,
     },
     Verify(Sender<HolderReply>),
+    Log(Sender<HolderReply>),
     Rotate(Sender<HolderReply>),
     Lock(Sender<HolderReply>),
     // The vault itself, for the thread that serves a mount: the owner thread and that thread
@@ -307,6 +312,18 @@ fn owner_thread(
                 };
                 let _ = reply.send(match result {
                     Ok(text) => success(vec![field("summary", Field::Str(text))]),
+                    Err(error) => from_vault_error(&error),
+                });
+            }
+            Cmd::Log(reply) => {
+                let _ = reply.send(match vault.log(LOG_LINES) {
+                    Ok((lines, report)) => {
+                        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+                        success(vec![
+                            field("summary", Field::Str(report.summary())),
+                            field("lines", Field::Str(text.join("\n"))),
+                        ])
+                    }
                     Err(error) => from_vault_error(&error),
                 });
             }
@@ -964,6 +981,7 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             ask(shared, uid, |reply| Cmd::Get { path, sink, reply })
         }
         Request::Verify => ask(shared, uid, Cmd::Verify),
+        Request::Log => ask(shared, uid, Cmd::Log),
         Request::Rotate => ask(shared, uid, Cmd::Rotate),
         Request::Mount { path } => mount_vault(shared, uid, request.gid, &path),
         Request::Unmount { path } => unmount_vault(shared, uid, request.gid, &path),

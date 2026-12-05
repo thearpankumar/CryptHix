@@ -562,3 +562,69 @@ fn a_generated_passphrase_opens_the_vault_it_was_made_for() {
     let r = run(&store, &["status"], &format!("{phrase}\n"));
     assert_eq!(r.code, 0, "{}", r.err);
 }
+
+fn segments(store: &Path) -> Vec<PathBuf> {
+    let mut files = walk(&vault_folder(store).join("store/log"));
+    files.sort();
+    files
+}
+
+#[test]
+fn log_lists_the_entries_and_verify_checks_the_whole_chain() {
+    // E12: init writes entry 1 and every put appends one in its own commit; no path is in the log.
+    let store = vault("log-list");
+    let src = store.join("in.bin");
+    std::fs::write(&src, b"secret contents").expect("writes");
+    let put = run(
+        &store,
+        &["put", src.to_str().expect("utf8"), "private/plans.txt"],
+        &pass(),
+    );
+    assert_eq!(put.code, 0, "{}", put.err);
+    let listed = run(&store, &["log"], &pass());
+    assert_eq!(listed.code, 0, "{}", listed.err);
+    let shown = text(&listed);
+    assert!(shown.contains("Put"), "{shown}");
+    assert!(!shown.contains("plans") && !shown.contains("private"), "{shown}");
+    let verified = run(&store, &["log", "--verify"], &pass());
+    assert_eq!(verified.code, 0, "{}", verified.err);
+    assert!(text(&verified).contains("entries"), "{}", text(&verified));
+    assert_eq!(segments(&store).len(), 2, "one segment for each commit");
+}
+
+#[test]
+fn log_verify_names_the_first_bad_entry_with_exit_code_3() {
+    let store = vault("log-bad");
+    let src = store.join("in.bin");
+    std::fs::write(&src, b"one").expect("writes");
+    for name in ["a", "b"] {
+        assert_eq!(
+            run(&store, &["put", src.to_str().expect("utf8"), name], &pass()).code,
+            0
+        );
+    }
+    // Entry 2 lies below the head (entry 3): only the whole-chain verify can see it.
+    let middle = segments(&store)[1].clone();
+    let mut bytes = std::fs::read(&middle).expect("reads");
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    std::fs::write(&middle, bytes).expect("damages");
+    let r = run(&store, &["log", "--verify"], &pass());
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert!(r.err.contains("entry 2"), "{}", r.err);
+}
+
+#[test]
+fn a_log_with_its_newest_segment_removed_is_a_rollback_with_exit_code_3() {
+    let store = vault("log-cut");
+    let src = store.join("in.bin");
+    std::fs::write(&src, b"one").expect("writes");
+    assert_eq!(
+        run(&store, &["put", src.to_str().expect("utf8"), "a"], &pass()).code,
+        0
+    );
+    std::fs::remove_file(segments(&store).last().expect("segment")).expect("removes");
+    let r = run(&store, &["log", "--verify"], &pass());
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert!(r.err.contains("Rollback"), "{}", r.err);
+}
