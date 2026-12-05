@@ -15,7 +15,8 @@ use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::fs::{self, Mode, OFlags};
@@ -120,7 +121,7 @@ struct SearchCache {
 impl SearchCache {
     /// The most folders kept before the cache starts again.
     const MAX_DIRS: usize = 256;
-    const LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+    const LIFETIME: Duration = Duration::from_secs(2);
 
     fn protected(&mut self, dir: &[u8]) -> bool {
         let now = std::time::Instant::now();
@@ -477,16 +478,13 @@ impl Resolver {
     /// # Errors
     ///
     /// As [`resolve`](Self::resolve).
-    pub fn resolve_shared(
-        &mut self,
-        id: u32,
-    ) -> Result<std::sync::Arc<ProcessIdentity>, IdentityError> {
+    pub fn resolve_shared(&mut self, id: u32) -> Result<Arc<ProcessIdentity>, IdentityError> {
         if let Some(identity) = self.live.hit(id) {
             self.stats.live_hits += 1;
             return Ok(identity);
         }
         let (identity, held, thread) = self.resolve_holding(id)?;
-        let identity = std::sync::Arc::new(identity);
+        let identity = Arc::new(identity);
         self.live.insert(id, &identity, held, thread);
         Ok(identity)
     }
@@ -500,14 +498,28 @@ impl Resolver {
     /// Sets the bounds of the cache of resolved callers: the processes it holds descriptors
     /// for and how old an entry may be.
     #[must_use]
-    pub fn with_live_limits(mut self, max_procs: usize, max_age: std::time::Duration) -> Self {
+    pub fn with_live_limits(mut self, max_procs: usize, max_age: Duration) -> Self {
         self.live = LiveCache::with_limits(max_procs, max_age);
         self
     }
 
+    /// Sets the most resolved callers the cache holds, by request ID (default 1,024): each
+    /// thread that makes a request is one, and holds its `/proc` directory open.
+    #[must_use]
+    pub fn with_live_entries(mut self, max_entries: usize) -> Self {
+        self.live.set_max_entries(max_entries);
+        self
+    }
+
+    /// How many resolved callers the cache holds.
+    #[must_use]
+    pub fn live_entries(&self) -> usize {
+        self.live.entries()
+    }
+
     /// Sets how often a cached process is read in full, a parent included (default 250 ms).
     #[must_use]
-    pub fn with_full_recheck(mut self, every: std::time::Duration) -> Self {
+    pub fn with_full_recheck(mut self, every: Duration) -> Self {
         self.live.set_full_recheck(every);
         self
     }

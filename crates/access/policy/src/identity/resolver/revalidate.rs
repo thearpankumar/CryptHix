@@ -25,6 +25,11 @@ use super::{Held, read_at};
 
 /// The most processes the cache holds descriptors for.
 pub(super) const MAX_LIVE_PROCS: usize = 128;
+/// The most resolved callers the cache holds, by request ID. Each thread that makes a request
+/// has an entry, and an entry for a thread's ID holds that thread's `/proc` directory, so the
+/// bound is a bound on descriptors: with the processes' at most seven each (128 processes: 896)
+/// the cache stays under 2,000 of the 8,192 that `crypthixd.service` allows (M-109, T-159).
+pub(super) const MAX_LIVE_ENTRIES: usize = 1024;
 /// The longest an entry is answered from the cache.
 pub(super) const MAX_LIVE_AGE: Duration = Duration::from_secs(30);
 
@@ -172,6 +177,7 @@ pub(super) struct LiveCache {
     procs: HashMap<u32, Live>,
     entries: HashMap<u32, Entry>,
     max_procs: usize,
+    max_entries: usize,
     max_age: Duration,
     full_recheck: Duration,
     epoch: u64,
@@ -200,12 +206,21 @@ impl LiveCache {
             procs: HashMap::new(),
             entries: HashMap::new(),
             max_procs,
+            max_entries: MAX_LIVE_ENTRIES,
             max_age,
             full_recheck: FULL_RECHECK,
             epoch: 0,
             clock: 0,
             scratch: vec![0; MAX_STATUS_LEN + 1],
         }
+    }
+
+    pub(super) fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+    }
+
+    pub(super) fn entries(&self) -> usize {
+        self.entries.len()
     }
 
     pub(super) fn set_full_recheck(&mut self, every: Duration) {
@@ -350,6 +365,18 @@ impl LiveCache {
                 .iter()
                 .all(|(pid, epoch)| procs.get(pid).is_some_and(|l| l.epoch == *epoch))
         });
+        while self.entries.len() > self.max_entries {
+            // The oldest answer goes, and with it the thread's directory it held open.
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
         while self.procs.len() > self.max_procs {
             let Some(oldest) = self
                 .procs
@@ -392,17 +419,20 @@ mod tests {
                 .spawn()
                 .expect("starts"),
         );
+        // The recheck holds only while the process shows a settled image; it is asked until it
+        // does (the kernel has no event for that), without a fixed pause.
         let mut resolver = Resolver::new().expect("resolver");
+        let end = Instant::now() + Duration::from_secs(20);
         let mut held = None;
-        for _ in 0..400 {
+        while held.is_none() {
+            assert!(Instant::now() < end, "the process did not settle");
             if let Ok(inspected) = resolver.inspect(Target::open(child.0.id()).expect("opens"))
                 && inspected.held.exe_stat.size > 0
                 && Resolver::recheck(&inspected.held).is_ok()
             {
                 held = Some(inspected.held);
-                break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::yield_now();
         }
         let live = Live::open(held.expect("held"), 1, 1).expect("opens files");
         (child, live)

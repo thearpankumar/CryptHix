@@ -4,6 +4,7 @@
 //! inode of its directory, which same-user code cannot make up for a scope it created itself.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::agent::matcher::launcher_name;
 use crate::identity::{AgentEvidence, LauncherScope};
@@ -38,7 +39,7 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct ScopeRegistry {
     entries: Mutex<Vec<Entry>>,
-    generation: std::sync::atomic::AtomicU64,
+    generation: AtomicU64,
 }
 
 /// Each launcher-named segment of `cgroup` with the identity `stat` gives for the path up to it.
@@ -121,8 +122,7 @@ impl ScopeRegistry {
         }
         let mut entries = self.entries();
         entries.retain(|e| e.path != path);
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if entries.len() >= MAX_SCOPES {
             return Err(ScopeError::Full);
         }
@@ -169,8 +169,7 @@ impl ScopeRegistry {
         let before = entries.len();
         entries.retain(|e| alive(&e.path, e.id));
         if entries.len() != before {
-            self.generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.generation.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -178,7 +177,7 @@ impl ScopeRegistry {
     /// so a decision made from the scopes can be told from one made before the change.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// How many scopes are registered.
@@ -196,20 +195,6 @@ impl ScopeRegistry {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_generation_moves_when_a_scope_is_registered_or_forgotten() {
-        let scopes = ScopeRegistry::new();
-        let start = scopes.generation();
-        let path = "/app.slice/crypthix-agent-claude-code-1a2b.scope";
-        scopes.register(path, 5, (1, 1)).expect("registers");
-        let registered = scopes.generation();
-        assert_ne!(registered, start);
-        scopes.prune(|_, _| true);
-        assert_eq!(scopes.generation(), registered, "nothing was forgotten");
-        scopes.prune(|_, _| false);
-        assert_ne!(scopes.generation(), registered);
-    }
-
     use super::*;
 
     const LAUNCHER: Launcher = (100, 5000);
@@ -397,5 +382,19 @@ mod tests {
         assert_eq!(two[0].path, SCOPE);
         assert!(two[1].path.ends_with("crypthix-agent-claude-code-5"));
         assert!(launcher_name("crypthix-agent-codex-1.scope").is_some());
+    }
+
+    #[test]
+    fn the_generation_moves_when_a_scope_is_registered_or_forgotten() {
+        let scopes = ScopeRegistry::new();
+        let start = scopes.generation();
+        let path = "/app.slice/crypthix-agent-claude-code-1a2b.scope";
+        scopes.register(path, 5, (1, 1)).expect("registers");
+        let registered = scopes.generation();
+        assert_ne!(registered, start);
+        scopes.prune(|_, _| true);
+        assert_eq!(scopes.generation(), registered, "nothing was forgotten");
+        scopes.prune(|_, _| false);
+        assert_ne!(scopes.generation(), registered);
     }
 }

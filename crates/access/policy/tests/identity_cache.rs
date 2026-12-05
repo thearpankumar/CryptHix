@@ -9,9 +9,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crypthix_policy::identity::Resolver;
+
+/// Held while a file is open for writing and while a process starts.
+static SPAWN: Mutex<()> = Mutex::new(());
 
 struct Reaped(Child);
 
@@ -38,7 +42,9 @@ fn sleep_copy(dir: &Path, name: &str, extra: &[u8]) -> PathBuf {
     bytes.extend_from_slice(extra);
     let path = dir.join(name);
     {
-        use std::io::Write as _;
+        // No process is started while this file is open for writing, or its exec would fail
+        // with "text file busy" in a child that another test forked meanwhile.
+        let _spawning = SPAWN.lock().unwrap();
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(&bytes).unwrap();
         file.sync_all().unwrap();
@@ -58,28 +64,25 @@ fn which(name: &str) -> PathBuf {
         .unwrap()
 }
 
-fn spawn_retry(command: &mut Command) -> Child {
-    // A file just written may still be open in a process another test forked: "text file busy".
-    for _ in 0..200 {
-        match command.spawn() {
-            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
-            other => return other.unwrap(),
-        }
-    }
+/// Starts `command` with no file of another test open for writing: see [`sleep_copy`]. `spawn`
+/// returns when the exec is done, so the process shows its program at once.
+fn spawn(command: &mut Command) -> Child {
+    let _spawning = SPAWN.lock().unwrap();
     command.spawn().unwrap()
 }
 
-fn sleeper(path: &Path) -> Reaped {
-    let child = spawn_retry(Command::new(path).arg("30"));
-    // Let the exec finish before the first look.
-    for _ in 0..200 {
-        let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
-        if exe.ends_with(path.file_name().unwrap()) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+/// Waits for `cond`, which a change of another process makes true (the kernel has no event for
+/// an `exec` of a process that is not our child's own), without a sleep and for at most 20 s.
+fn until(mut cond: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !cond() {
+        assert!(Instant::now() < end, "the other process did not change");
+        std::thread::yield_now();
     }
-    Reaped(child)
+}
+
+fn sleeper(path: &Path) -> Reaped {
+    Reaped(spawn(Command::new(path).arg("30")))
 }
 
 /// Resolves `id` again until the answer is not "changed while it was read", which an `exec` that
@@ -88,15 +91,15 @@ fn settled(
     resolver: &mut Resolver,
     id: u32,
 ) -> std::sync::Arc<crypthix_policy::identity::ProcessIdentity> {
-    for _ in 0..400 {
-        match resolver.resolve_shared(id) {
-            Err(crypthix_policy::identity::IdentityError::Changed) => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            other => return other.unwrap(),
+    let mut answer = None;
+    until(|| match resolver.resolve_shared(id) {
+        Err(crypthix_policy::identity::IdentityError::Changed) => false,
+        other => {
+            answer = Some(other);
+            true
         }
-    }
-    resolver.resolve_shared(id).unwrap()
+    });
+    answer.unwrap().unwrap()
 }
 
 fn resolver() -> Resolver {
@@ -122,22 +125,14 @@ fn a_process_that_executes_a_different_file_with_the_same_pid_is_not_answered_fr
     let a = sleep_copy(&dir, "first", b"A");
     let b = sleep_copy(&dir, "second", b"BB");
     // `sh` runs the first file as a child's job and then replaces itself with the second.
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("read line; exec {} 30", b.display()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("read line; exec {} 30", b.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
     let id = child.id();
-    // Until the shell's own exec is done the process still shows the test binary.
-    for _ in 0..400 {
-        let exe = std::fs::read_link(format!("/proc/{id}/exe")).unwrap_or_default();
-        if !exe.to_string_lossy().contains("identity_cache") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
     let mut resolver = resolver();
     let before = settled(&mut resolver, id);
     assert!(
@@ -150,12 +145,7 @@ fn a_process_that_executes_a_different_file_with_the_same_pid_is_not_answered_fr
     let hits = resolver.stats().live_hits;
     child.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
     child.stdin.as_mut().unwrap().flush().unwrap();
-    for _ in 0..400 {
-        if std::fs::read_link(format!("/proc/{id}/exe")).is_ok_and(|e| e.ends_with("second")) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    until(|| std::fs::read_link(format!("/proc/{id}/exe")).is_ok_and(|e| e.ends_with("second")));
     // The link changes before the new image is in place: ask again until the exec is done.
     let after = settled(&mut resolver, id);
     let _ = child.kill();
@@ -175,28 +165,23 @@ fn a_parent_that_executes_another_file_changes_the_answer_for_its_child() {
     let dir = work("parent");
     let b = sleep_copy(&dir, "parent-b", b"PB");
     // The shell starts a background sleep, prints its pid, then replaces itself.
-    let mut parent = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!(
-            "sleep 30 & echo $!; read line; exec {} 30",
-            b.display()
-        ))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut parent = spawn(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "sleep 30 & echo $!; read line; exec {} 30",
+                b.display()
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
     let mut line = String::new();
     BufReader::new(parent.stdout.as_mut().unwrap())
         .read_line(&mut line)
         .unwrap();
     let child: u32 = line.trim().parse().unwrap();
     // The background job is a forked shell until its own exec of `sleep` is done.
-    for _ in 0..400 {
-        if std::fs::read_link(format!("/proc/{child}/exe")).is_ok_and(|e| e.ends_with("sleep")) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    until(|| std::fs::read_link(format!("/proc/{child}/exe")).is_ok_and(|e| e.ends_with("sleep")));
     // Every cached process is read in full at each request here; by default a parent is read in
     // full every quarter second (a residual in the threat model).
     let mut resolver = resolver().with_full_recheck(Duration::ZERO);
@@ -205,14 +190,10 @@ fn a_parent_that_executes_another_file_changes_the_answer_for_its_child() {
     let old_parent = before.ancestors[0].program;
     parent.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
     parent.stdin.as_mut().unwrap().flush().unwrap();
-    for _ in 0..400 {
-        if std::fs::read_link(format!("/proc/{}/exe", parent.id()))
+    until(|| {
+        std::fs::read_link(format!("/proc/{}/exe", parent.id()))
             .is_ok_and(|e| e.ends_with("parent-b"))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    });
     let after = settled(&mut resolver, child);
     let _ = Command::new("kill").arg(child.to_string()).status();
     let _ = parent.kill();
