@@ -47,7 +47,7 @@ pub fn policy_hash(text: &[u8]) -> [u8; 32] {
 /// As [`load_policy_file`], and the text must be the one the log names as approved: a file that
 /// anyone with the daemon's user could have written is not policy unless a protected action put
 /// its hash in the log (M-7, F-103). `approved` is the newest hash the log holds, `None` when
-/// it holds none. Returns the policy and its hash.
+/// it holds none. Returns the policy, its text and its hash.
 ///
 /// # Errors
 ///
@@ -57,13 +57,13 @@ pub fn load_approved_policy(
     path: &Path,
     owner: u32,
     approved: Option<&[u8; 32]>,
-) -> Result<(Policy, [u8; 32]), PolicyError> {
+) -> Result<(Policy, Vec<u8>, [u8; 32]), PolicyError> {
     let text = read_policy_file(path, owner)?;
     let hash = policy_hash(&text);
     if approved != Some(&hash) {
         return Err(PolicyError::NotApproved);
     }
-    Ok((Policy::parse(&text)?, hash))
+    Ok((Policy::parse(&text)?, text, hash))
 }
 
 /// The checks of [`load_policy_file`] and the bytes of the file, which are not parsed here.
@@ -151,8 +151,11 @@ mod tests {
     fn a_file_is_policy_only_if_the_log_names_its_hash() {
         let (dir, file) = setup("approved", 0o700, 0o600, TEXT);
         let hash = policy_hash(TEXT.as_bytes());
-        let (policy, got) = load_approved_policy(&file, me(), Some(&hash)).expect("approved");
-        assert_eq!((policy.rule_count(), got), (1, hash));
+        let (policy, text, got) = load_approved_policy(&file, me(), Some(&hash)).expect("approved");
+        assert_eq!(
+            (policy.rule_count(), text, got),
+            (1, TEXT.as_bytes().to_vec(), hash)
+        );
         // Nothing in the log, or another hash: not policy, whatever the file says.
         assert_eq!(
             load_approved_policy(&file, me(), None).map(|_| ()),

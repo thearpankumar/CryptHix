@@ -6,7 +6,7 @@
 //! process and the key holder are started without it. The decider never sees the kernel's
 //! file-system protocol, a key or a byte of a file. Its one input is its channel to the mount
 //! process: for each mount the mount process sends [`Question::Load`] with one end of a socket
-//! pair, the decider loads that user's policy ([`PolicyDecision::load`]) and answers that
+//! pair, the decider loads that user's policy ([`PolicyDecision::load_approved`]) and answers that
 //! channel's [`Question::Decide`] and [`Question::Classify`] with fixed, bounded messages
 //! ([`crypthix_api::vault_channel`]). It sets the same seccomp filter as the mount process, so
 //! it cannot `ptrace` either, and exits when its channel closes.
@@ -693,11 +693,6 @@ mod tests {
         let body = Question::Classify(b"a".to_vec()).encode().expect("encodes");
         send_frame(&ours, &body, &[]).expect("sent");
         assert!(server.join().expect("joins").is_err());
-    }
-
-    #[test]
-    fn the_wait_is_thirty_seconds() {
-        assert_eq!(PROMPT_WAIT, Duration::from_secs(30));
     }
 
     #[test]

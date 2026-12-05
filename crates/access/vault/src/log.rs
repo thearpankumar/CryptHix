@@ -405,20 +405,30 @@ pub fn verify_log(
 ///
 /// # Errors
 ///
-/// As [`verify_log`].
+/// As [`verify_log`]; and `Damage` when the newest policy change does not decode or names no
+/// policy: an older one is never taken in its place, so the policy file is not used.
 pub fn latest_policy(
     backend: &dyn Backend,
     opened: &Opened,
 ) -> Result<Option<[u8; 32]>, VaultError> {
-    let mut found = None;
+    // `None`: no policy change seen yet; `Some(None)`: the newest one names no policy.
+    let mut newest: Option<Option<[u8; 32]>> = None;
     walk_chain(backend, opened, &mut |entry| {
-        if found.is_none() && entry.kind == crypthix_log::KIND_POLICY_CHANGE {
-            found = crypthix_log::AdminRecord::decode(&entry.details)
-                .ok()
-                .and_then(|record| record.policy);
+        if newest.is_none() && entry.kind == crypthix_log::KIND_POLICY_CHANGE {
+            newest = Some(
+                crypthix_log::AdminRecord::decode(&entry.details)
+                    .ok()
+                    .and_then(|record| record.policy),
+            );
         }
     })?;
-    Ok(found)
+    match newest {
+        None => Ok(None),
+        Some(Some(hash)) => Ok(Some(hash)),
+        Some(None) => Err(VaultError::Damage(
+            "the newest policy change in the log names no policy".to_owned(),
+        )),
+    }
 }
 
 #[cfg(test)]

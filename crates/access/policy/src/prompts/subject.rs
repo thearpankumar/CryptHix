@@ -10,8 +10,6 @@ pub const MAX_PROMPT_PATH: usize = 4096;
 pub struct TreeMember {
     /// Hash of its executable.
     pub program: [u8; 32],
-    /// Its executable path as the kernel names it, for display.
-    pub exe_path: Vec<u8>,
 }
 
 /// The program, process tree, path and operation a prompt is about (A3).

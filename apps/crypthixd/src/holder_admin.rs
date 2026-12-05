@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, MAX_ADMIN, PromptRecord};
 use crypthix_api::fds::{recv_frame, send_frame};
+use crypthix_api::frame::FrameError;
 use crypthix_api::internal::HolderReply;
 use crypthix_api::request::{ErrorCode, Field};
 use crypthix_fs::vault_backend::SharedVault;
@@ -22,9 +23,30 @@ const DECIDER_WAIT: Duration = Duration::from_secs(10);
 /// The longest list of prompts one reply shows, in bytes of text (a field holds 4,096).
 const MAX_LIST_TEXT: usize = 3_800;
 
-/// The key holder's end of the channel to the decider.
-#[derive(Default)]
-pub struct AdminLink(Mutex<Option<UnixStream>>);
+/// The key holder's end of the channel to the decider, and how many late answers it still owes
+/// a read: one slow answer is no reason to end prompts for the whole daemon, so a timeout
+/// leaves the channel open and the next call first reads away the answer that came late.
+pub struct AdminLink {
+    link: Mutex<(Option<UnixStream>, u32)>,
+    wait: Duration,
+}
+
+impl Default for AdminLink {
+    fn default() -> Self {
+        Self {
+            link: Mutex::new((None, 0)),
+            wait: DECIDER_WAIT,
+        }
+    }
+}
+
+/// The most late answers waited for: past this the channel is closed for good.
+const MAX_OWED: u32 = 8;
+
+fn timed_out(error: &FrameError) -> bool {
+    matches!(error, FrameError::Io(e) if matches!(e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+}
 
 impl AdminLink {
     /// Takes the channel the front made; false if there is one already.
@@ -33,11 +55,11 @@ impl AdminLink {
     ///
     /// If a thread panicked while it held the link, which is a bug.
     pub fn attach(&self, stream: UnixStream) -> bool {
-        let mut held = self.0.lock().expect("the admin link is not poisoned");
-        if held.is_some() {
+        let mut held = self.link.lock().expect("the admin link is not poisoned");
+        if held.0.is_some() {
             return false;
         }
-        *held = Some(stream);
+        *held = (Some(stream), 0);
         true
     }
 }
@@ -45,19 +67,46 @@ impl AdminLink {
 impl Decider for AdminLink {
     fn call(&self, ask: &AdminAsk) -> Result<AdminReply, String> {
         let unanswered = || "the decider did not answer".to_owned();
-        let mut held = self.0.lock().expect("the admin link is not poisoned");
-        let stream = held.as_ref().ok_or_else(unanswered)?;
-        let answer = (|| {
-            stream.set_read_timeout(Some(DECIDER_WAIT)).ok()?;
-            send_frame(stream, &ask.encode().ok()?, &[]).ok()?;
-            let (body, _) = recv_frame(stream, MAX_ADMIN, 0).ok()?;
-            AdminReply::decode(&body).ok()
-        })();
-        if answer.is_none() {
-            // A channel that failed once is closed for good: the next question is refused.
-            *held = None;
+        let mut held = self.link.lock().expect("the admin link is not poisoned");
+        let (slot, owed) = &mut *held;
+        let stream = slot.as_ref().ok_or_else(unanswered)?;
+        stream
+            .set_read_timeout(Some(self.wait))
+            .map_err(|_| unanswered())?;
+        // Answers that came after their question gave up are read away first, in order.
+        while *owed > 0 {
+            match recv_frame(stream, MAX_ADMIN, 0) {
+                Ok(_) => *owed -= 1,
+                Err(e) if timed_out(&e) => return Err(unanswered()),
+                Err(_) => {
+                    *slot = None;
+                    return Err(unanswered());
+                }
+            }
         }
-        answer.ok_or_else(unanswered)
+        let sent = ask
+            .encode()
+            .ok()
+            .and_then(|bytes| send_frame(stream, &bytes, &[]).ok());
+        if sent.is_none() {
+            *slot = None;
+            return Err(unanswered());
+        }
+        match recv_frame(stream, MAX_ADMIN, 0) {
+            Ok((body, _)) => AdminReply::decode(&body).map_err(|_| {
+                // Not an answer of the protocol: the two sides no longer agree.
+                *slot = None;
+                unanswered()
+            }),
+            Err(e) if timed_out(&e) && *owed < MAX_OWED => {
+                *owed += 1;
+                Err(unanswered())
+            }
+            Err(_) => {
+                *slot = None;
+                Err(unanswered())
+            }
+        }
     }
 }
 
@@ -97,27 +146,49 @@ pub fn push_expected(link: &AdminLink, uid: u32, vault: &SharedVault) {
     let _ = link.call(&AdminAsk::Expect { uid, policy });
 }
 
+/// The most summaries kept for a log that will not take them, and the most one append writes.
+pub const MAX_BACKLOG: usize = 1024;
+const APPEND_AT_ONCE: usize = 64;
+
 /// The denial summaries the decider has for `uid`, written to the log as entries of the ordinary
-/// quota. Returns whether the vault changed.
-pub fn flush_denials(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) -> bool {
-    let Ok(AdminReply::Summaries(list)) = link.call(&AdminAsk::Summaries { uid }) else {
-        return false;
-    };
-    if list.is_empty() {
-        return false;
+/// quota. A summary the log refuses stays in `backlog` for the next flush, up to
+/// [`MAX_BACKLOG`]; the ones past that are the oldest kept, so the newest are never the lost.
+/// Returns whether the vault changed.
+pub fn flush_denials(
+    link: &AdminLink,
+    uid: u32,
+    vault: &SharedVault,
+    now: u64,
+    backlog: &mut Vec<Vec<u8>>,
+) -> bool {
+    if let Ok(AdminReply::Summaries(list)) = link.call(&AdminAsk::Summaries { uid }) {
+        backlog.extend(list);
     }
-    let drafts = list
-        .into_iter()
-        .map(|details| Draft {
-            kind: KIND_GUARD_ALERT,
-            details,
-        })
-        .collect();
-    vault
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.as_mut().map(|v| v.append_log(drafts, now)))
-        .is_some_and(|result| result.is_ok())
+    if backlog.len() > MAX_BACKLOG {
+        backlog.drain(..backlog.len() - MAX_BACKLOG);
+    }
+    let mut changed = false;
+    while !backlog.is_empty() {
+        let take = backlog.len().min(APPEND_AT_ONCE);
+        let drafts = backlog[..take]
+            .iter()
+            .map(|details| Draft {
+                kind: KIND_GUARD_ALERT,
+                details: details.clone(),
+            })
+            .collect();
+        let written = vault
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().map(|v| v.append_log(drafts, now)))
+            .is_some_and(|result| result.is_ok());
+        if !written {
+            break;
+        }
+        backlog.drain(..take);
+        changed = true;
+    }
+    changed
 }
 
 /// The start time of process `pid` in clock ticks (field 22 of `/proc/PID/stat`), which with the
@@ -293,6 +364,92 @@ mod tests {
     fn the_start_time_of_a_process_is_read_past_a_command_name_with_parentheses() {
         assert!(start_ticks_of(std::process::id()).is_some_and(|ticks| ticks > 0));
         assert_eq!(start_ticks_of(u32::MAX), None);
+    }
+
+    fn quick_link(wait_ms: u64) -> AdminLink {
+        AdminLink {
+            link: Mutex::new((None, 0)),
+            wait: Duration::from_millis(wait_ms),
+        }
+    }
+
+    #[test]
+    fn one_slow_answer_does_not_end_the_channel_and_the_late_answer_is_read_away() {
+        let link = quick_link(150);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("first ask");
+            // Answers the first ask only after the caller gave up, then the second at once.
+            std::thread::sleep(Duration::from_millis(400));
+            let late = AdminReply::Refused("late".to_owned())
+                .encode()
+                .expect("late");
+            send_frame(&theirs, &late, &[]).expect("late sent");
+            let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("second ask");
+            let now = AdminReply::Done.encode().expect("done");
+            send_frame(&theirs, &now, &[]).expect("done sent");
+        });
+        assert!(
+            link.call(&AdminAsk::List { uid: 1 }).is_err(),
+            "no answer in time"
+        );
+        // The channel is still there: once the late answer is in, the next call reads it away
+        // and gets its own answer, not the late one.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(link.call(&AdminAsk::List { uid: 1 }), Ok(AdminReply::Done));
+        decider.join().expect("decider");
+    }
+
+    #[test]
+    fn a_reply_that_is_not_the_protocol_closes_the_channel_for_good() {
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+            send_frame(&theirs, &[0xee, 1, 2], &[]).expect("garbage sent");
+            theirs
+        });
+        assert!(link.call(&AdminAsk::List { uid: 1 }).is_err());
+        let _kept = decider.join().expect("decider");
+        assert!(
+            link.call(&AdminAsk::List { uid: 1 }).is_err(),
+            "closed for good"
+        );
+    }
+
+    #[test]
+    fn denials_the_log_will_not_take_stay_for_the_next_flush_and_are_bounded() {
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            for round in 0..3_u8 {
+                let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+                let list = if round < 2 {
+                    vec![vec![round]; 600]
+                } else {
+                    Vec::new()
+                };
+                let reply = AdminReply::Summaries(list.into_iter().take(100).collect());
+                send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+            }
+        });
+        // A vault that was given up takes no entry.
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let mut backlog = Vec::new();
+        assert!(!flush_denials(&link, 1, &vault, 5, &mut backlog));
+        assert_eq!(backlog.len(), 100, "kept, not lost");
+        assert!(!flush_denials(&link, 1, &vault, 6, &mut backlog));
+        assert_eq!(backlog.len(), 200);
+        assert!(!flush_denials(&link, 1, &vault, 7, &mut backlog));
+        assert_eq!(backlog.len(), 200, "nothing new and nothing lost");
+        decider.join().expect("decider");
+        backlog.resize(MAX_BACKLOG + 50, vec![9]);
+        link.attach(UnixStream::pair().expect("pair").0);
+        assert!(!flush_denials(&link, 1, &vault, 8, &mut backlog));
+        assert_eq!(backlog.len(), MAX_BACKLOG, "bounded to the newest");
     }
 
     #[test]

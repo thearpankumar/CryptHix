@@ -283,20 +283,26 @@ fn owner_thread(
     // mount can ask for the policy.
     holder_admin::push_expected(&duty.shared.admin, duty.uid, &vault);
     let mut pending: VecDeque<Cmd> = VecDeque::new();
+    let mut backlog: Vec<Vec<u8>> = Vec::new();
+    let mut flush_at = Instant::now() + DENIAL_EVERY;
     loop {
+        // The denials of the last minutes go to the log as a few summaries (A4), at least every
+        // `DENIAL_EVERY` whatever else arrives: a vault that is never idle must not hide them.
+        if Instant::now() >= flush_at {
+            flush_denials(duty, &vault, summary, &mut backlog);
+            flush_at = Instant::now() + DENIAL_EVERY;
+        }
         let next = match pending.pop_front() {
             Some(cmd) => Ok(cmd),
-            None => rx.recv_timeout(DENIAL_EVERY),
+            None => rx.recv_timeout(flush_at.saturating_duration_since(Instant::now())),
         };
         let cmd = match next {
             Ok(cmd) => cmd,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // The denials of the last minutes go to the log as a few summaries (A4).
-                flush_denials(duty, &vault, summary);
-                continue;
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             // Every session and the map let go of this vault: the lock goes with `vault`.
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // What is still counted gets one last try.
+                flush_denials(duty, &vault, summary, &mut backlog);
                 set_summary(summary, None);
                 return;
             }
@@ -420,8 +426,13 @@ fn serve_rotate(
 }
 
 /// The denial summaries of the last minutes, written to the log (A4).
-fn flush_denials(duty: &Duty, vault: &SharedVault, summary: &Arc<Mutex<Option<Summary>>>) {
-    if !holder_admin::flush_denials(&duty.shared.admin, duty.uid, vault, now()) {
+fn flush_denials(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    backlog: &mut Vec<Vec<u8>>,
+) {
+    if !holder_admin::flush_denials(&duty.shared.admin, duty.uid, vault, now(), backlog) {
         return;
     }
     if let Some(summed) = with_vault(vault, |v| v.summary()) {

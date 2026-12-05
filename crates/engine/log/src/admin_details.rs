@@ -404,14 +404,17 @@ fn short(hash: &[u8; 32]) -> String {
 pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
     use std::fmt::Write;
     match kind {
-        KIND_APPROVAL | KIND_POLICY_CHANGE => {
+        KIND_APPROVAL | KIND_POLICY_CHANGE | KIND_GUARD_ALERT
+            if AdminRecord::decode(details)
+                .is_ok_and(|r| kind != KIND_GUARD_ALERT || r.answer.is_some()) =>
+        {
             let r = AdminRecord::decode(details).ok()?;
             let mut line = format!(
                 "{} {} by uid {} program {} presence {}",
-                if kind == KIND_APPROVAL {
-                    "Approval"
-                } else {
+                if kind == KIND_POLICY_CHANGE {
                     "PolicyChange"
+                } else {
+                    "Approval"
                 },
                 r.action.name(),
                 r.approver_uid,
@@ -546,6 +549,20 @@ mod tests {
             describe_admin(KIND_GUARD_ALERT, &summary)
                 .expect("described")
                 .starts_with("4 denials")
+        );
+    }
+
+    #[test]
+    fn a_once_answer_in_a_guard_alert_reads_as_an_approval_and_not_as_a_refusal() {
+        let mut once = record();
+        once.action = ProtectedAction::OnceApproval;
+        once.answer = Some(Answer::Once);
+        once.presence = Presence::None;
+        let line =
+            describe_admin(KIND_GUARD_ALERT, &once.encode().expect("encodes")).expect("described");
+        assert!(
+            line.starts_with("Approval once-approval by uid 1000") && line.contains("answer once"),
+            "{line}"
         );
     }
 

@@ -156,6 +156,12 @@ impl DenyAggregator {
     pub fn lost(&self) -> u64 {
         self.state().lost
     }
+
+    /// The denials dropped so far, and counts them from zero again: the caller writes the number
+    /// to the log, so that a storm leaves a trace of what it overran.
+    pub fn take_lost(&self) -> u64 {
+        std::mem::take(&mut self.state().lost)
+    }
 }
 
 #[cfg(test)]

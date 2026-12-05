@@ -4,13 +4,15 @@
 //! resolved from the request's process ID (its executable by device, inode and content hash,
 //! its launch, its namespaces), and the user's policy decides what that program may do with the
 //! path. A caller that cannot be resolved (gone, changed while it was read, unreadable), a path
-//! the policy cannot read and an operation it does not know are refused. `ask` is passed on as
-//! it is, and the mount treats it as a refusal until prompts exist (A3).
+//! the policy cannot read and an operation it does not know are refused, and each refusal is
+//! counted for the deny log (A4). An `ask` of a metadata call is refused at once; any other opens
+//! a prompt when the asker holds the request open (A3) and meets the answers already given.
 //!
-//! The policy is the user's `config/policy.toml` in the vault folder, loaded by
-//! [`load_policy_file`], which refuses a file anyone but the daemon's user could have written.
-//! With no file the built-in defaults apply: secret paths are denied and every other path is
-//! asked about, so with no rule nothing is served.
+//! The policy is the user's `config/policy.toml` in the vault folder, read by
+//! [`rules::read_policy_file`], which refuses a file anyone but the daemon's user could have
+//! written, and used only if the log names its hash (M-7, [`PolicyDecision::load_approved`]).
+//! With no usable file the built-in defaults apply: secret paths are denied and every other path
+//! is asked about, so with no rule nothing is served until the user answers.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,9 +21,9 @@ use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
 use crypthix_policy::denylog::{Denial, tagged_hash};
 use crypthix_policy::identity::{ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{MAX_TREE, Request as PromptRequest, Subject, TreeMember};
-use crypthix_policy::rules::{
-    self, NormalPath, Policy, PolicyError, Verdict as RuleVerdict, load_policy_file,
-};
+use crypthix_policy::rules::{self, NormalPath, Policy, PolicyError, Verdict as RuleVerdict};
+
+use crate::prompts::PromptState;
 
 /// The policy of one user's mount, with the resolver of its callers.
 pub struct PolicyDecision {
@@ -81,17 +83,13 @@ impl PolicyDecision {
         {
             return Ok(decision);
         }
-        match rules::read_policy_file(file, owner) {
-            Ok(text) => {
-                let hash = rules::policy_hash(&text);
-                if approved != Some(hash) {
-                    decision.set_notice(&PolicyError::NotApproved.to_string());
-                    return Ok(decision);
-                }
-                let policy = Policy::parse(&text)
-                    .map_err(|e| format!("the approved policy is refused: {e}"))?;
+        match rules::load_approved_policy(file, owner, approved.as_ref()) {
+            Ok((policy, text, hash)) => {
                 decision.replace_policy(policy);
                 decision.set_text(text, hash);
+            }
+            Err(PolicyError::NotApproved) => {
+                decision.set_notice(&PolicyError::NotApproved.to_string());
             }
             Err(e) => {
                 return Err(format!(
@@ -150,27 +148,7 @@ impl PolicyDecision {
     pub fn replace_policy(&self, policy: Policy) {
         *self.policy.write().expect("the policy is not poisoned") = policy;
     }
-
-    /// Decides by the policy file at `file`, owned by `owner` (the daemon's user), or by the
-    /// built-in defaults when there is no such file.
-    ///
-    /// # Errors
-    ///
-    /// A text when the file is there and refused (another owner, group or other permission bits,
-    /// a link, a second name, a size over the limit, a syntax error): the mount is not made, it
-    /// does not fall back to the defaults.
-    pub fn load(file: &Path, owner: u32) -> Result<Self, String> {
-        let policy = match std::fs::symlink_metadata(file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Policy::default(),
-            _ => load_policy_file(file, owner).map_err(|e: PolicyError| {
-                format!("the policy file is refused, so nothing is mounted: {e}")
-            })?,
-        };
-        Self::new(policy)
-    }
 }
-
-use crate::prompts::PromptState;
 
 /// The code of an operation in a prompt and in a denial summary. The codes are part of what a
 /// log entry says, so they never change: 1 lookup, 2 list, 3 attributes, 4 extended attribute,
@@ -208,6 +186,7 @@ impl PolicyDecision {
     /// nothing is opened.
     fn verdict(&self, caller: &Caller, path: &[u8], op: Operation, register: bool) -> Verdict {
         let Some(op) = operation(op) else {
+            self.denied_unknown(path, 0);
             return Verdict::Deny;
         };
         let identity = match self.resolver.lock() {
@@ -218,15 +197,11 @@ impl PolicyDecision {
         // user, the one the kernel checks against the mount).
         let Ok(identity) = identity else {
             // A caller that cannot be identified is counted too, under no program.
-            self.prompts.deny(&Denial {
-                program: [0; 32],
-                path: tagged_hash("path", path),
-                operation: operation_code(op),
-                tree: &[],
-            });
+            self.denied_unknown(path, operation_code(op));
             return Verdict::Deny;
         };
         if identity.uids[3] != caller.uid {
+            self.denied_unknown(path, operation_code(op));
             return Verdict::Deny;
         }
         // The root has no name a rule could match: it may be looked at, and what is in it is
@@ -239,6 +214,7 @@ impl PolicyDecision {
             };
         }
         let Ok(normal) = NormalPath::parse(path) else {
+            self.denied(&identity, path, op);
             return Verdict::Deny;
         };
         let verdict = self
@@ -269,6 +245,7 @@ impl PolicyDecision {
         register: bool,
     ) -> Verdict {
         if op.is_metadata() {
+            self.denied(identity, path, op);
             return Verdict::Deny;
         }
         let subject = Subject {
@@ -283,7 +260,6 @@ impl PolicyDecision {
                 .take(MAX_TREE)
                 .map(|a| TreeMember {
                     program: *a.program.hash.as_bytes(),
-                    exe_path: Vec::new(),
                 })
                 .collect(),
             path: path.to_vec(),
@@ -303,6 +279,17 @@ impl PolicyDecision {
                 Verdict::Deny
             }
         }
+    }
+
+    /// Counts a denial of a caller that is no known program (not identified, not the user the
+    /// kernel named, or an operation this build does not name), under no program.
+    fn denied_unknown(&self, path: &[u8], operation: u8) {
+        self.prompts.deny(&Denial {
+            program: [0; 32],
+            path: tagged_hash("path", path),
+            operation,
+            tree: &[],
+        });
     }
 
     /// Counts a denial for the deny log: hashes only, bounded by the aggregator (A4).
@@ -488,6 +475,45 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_of_refusal_that_reached_the_policy_is_counted() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::clone(&now);
+        let prompts = Arc::new(PromptState::with_clock(Box::new(move || {
+            clock.load(std::sync::atomic::Ordering::SeqCst)
+        })));
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let total = |now_ms: u64| {
+            now.store(now_ms, std::sync::atomic::Ordering::SeqCst);
+            prompts
+                .take_summaries()
+                .iter()
+                .map(|s| s.count)
+                .sum::<u64>()
+        };
+        // A metadata call on a path whose rule is `ask` is refused at once.
+        assert_eq!(
+            decision.decide(&me(), b"src/main.rs", Operation::Lookup),
+            Verdict::Deny
+        );
+        assert_eq!(total(61_000), 1, "a lookup refused by an ask");
+        // A caller whose user is not the one the kernel named.
+        let mut stranger = me();
+        stranger.uid = stranger.uid.wrapping_add(1);
+        assert_eq!(
+            decision.decide(&stranger, b"src/main.rs", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(total(122_000), 1, "a caller of another user");
+        // A path the policy cannot read.
+        assert_eq!(
+            decision.decide(&me(), b"a/../b", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(total(183_000), 1, "a bad path");
+    }
+
+    #[test]
     fn denials_are_counted_for_the_log_by_hashes_and_never_as_one_entry_each() {
         let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let clock = Arc::clone(&now);
@@ -573,38 +599,11 @@ mod tests {
         // A file anyone could write is refused outright, as before.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
         assert!(PolicyDecision::load_approved(&file, owner, Some(hash), prompts()).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_policy_file_that_is_missing_gives_the_defaults_and_one_that_is_refused_mounts_nothing() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("root")
-            .join(format!(
-                "target/tmp-tests/policy-load-{}",
-                std::process::id()
-            ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
-        let owner = rustix::process::geteuid().as_raw();
-        let file = dir.join("policy.toml");
-        let missing = PolicyDecision::load(&file, owner).expect("defaults");
-        assert_eq!(
-            missing.decide(&me(), b".env", Operation::Read),
-            Verdict::Deny
-        );
-        std::fs::write(&file, "version = 1\n").expect("write");
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
-        let refused = PolicyDecision::load(&file, owner).map(|_| ());
-        assert!(refused.is_err_and(|why| why.contains("refused")));
+        // A file the log names but that does not parse is refused too, not mounted around.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
-        assert!(PolicyDecision::load(&file, owner).is_ok());
         std::fs::write(&file, "version = 7\n").expect("write");
-        assert!(PolicyDecision::load(&file, owner).is_err());
+        let bad = rules::policy_hash(b"version = 7\n");
+        assert!(PolicyDecision::load_approved(&file, owner, Some(bad), prompts()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

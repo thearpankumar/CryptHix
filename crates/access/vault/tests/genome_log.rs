@@ -461,6 +461,23 @@ fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confi
         Some([2; 32]),
         "the newest wins"
     );
+    // A newer change that names no policy is not skipped for the older one: M-7 then has no
+    // hash to hold a file to, and the file is not used.
+    let mut nameless = AdminRecord::decode(&change(2).details).expect("decodes");
+    nameless.policy = None;
+    vault
+        .append_log(
+            vec![Draft {
+                kind: KIND_POLICY_CHANGE,
+                details: nameless.encode().expect("encodes"),
+            }],
+            NOW + 3,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(
+        vault.latest_policy(),
+        Err(crypthix_vault::VaultError::Damage(_))
+    ));
     assert!(vault.confirm(&Credential::Passphrase(&pass())).is_ok());
     let wrong = Passphrase::new_normalized("coral ladder pepper violet mosaic".to_owned())
         .expect("passphrase");

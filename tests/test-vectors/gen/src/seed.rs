@@ -824,15 +824,26 @@ fn api_seeds(out: &mut Vec<Seed>) {
             bytes: text.as_bytes().to_vec(),
         });
     }
-    // The messages between the daemon's two processes (version 1, big-endian lengths): a request
-    // is version, user (4), operation, flag, path length (2) and path; a reply is ok, code and
+    internal_seeds(out);
+}
+
+/// The messages between the daemon's two processes, as seeds of the API target.
+fn internal_seeds(out: &mut Vec<Seed>) {
+    // The messages between the daemon's two processes (version 2, big-endian lengths): a request
+    // is version, user (4), group (4), process (4), its start time (8), operation, flag, answer
+    // (1), prompt (8), path length (2) and path; a reply is ok, code and
     // message (each a 2-byte length and text), the number of fields and each field as key length,
     // key, kind (0 text with a 2-byte length, 1 number of 8 bytes, 2 flag of 1 byte).
     let request = |op: u8, flag: u8, path: &str| {
-        let mut b = vec![1_u8];
+        let mut b = vec![2_u8];
         b.extend_from_slice(&1000_u32.to_be_bytes());
+        b.extend_from_slice(&1000_u32.to_be_bytes());
+        b.extend_from_slice(&4242_u32.to_be_bytes());
+        b.extend_from_slice(&987_654_u64.to_be_bytes());
         b.push(op);
         b.push(flag);
+        b.push(0);
+        b.extend_from_slice(&0_u64.to_be_bytes());
         b.extend_from_slice(&u16::try_from(path.len()).expect("short").to_be_bytes());
         b.extend_from_slice(path.as_bytes());
         b
@@ -840,6 +851,14 @@ fn api_seeds(out: &mut Vec<Seed>) {
     let text = |b: &mut Vec<u8>, t: &str| {
         b.extend_from_slice(&u16::try_from(t.len()).expect("short").to_be_bytes());
         b.extend_from_slice(t.as_bytes());
+    };
+    // An answer to a prompt: operation 13, polkit flag, the answer's code and the prompt's number.
+    let approve = |answer: u8, id: u64| {
+        let mut b = request(13, 1, "");
+        let at = b.len() - 2 - 8 - 1;
+        b[at] = answer;
+        b[at + 1..at + 9].copy_from_slice(&id.to_be_bytes());
+        b
     };
     let mut success = vec![1_u8];
     text(&mut success, "");
@@ -857,6 +876,8 @@ fn api_seeds(out: &mut Vec<Seed>) {
     for (name, bytes) in [
         ("internal-put", request(4, 1, "a/b")),
         ("internal-status", request(1, 0, "")),
+        ("internal-approve-always", approve(2, 7)),
+        ("internal-approve-unknown-answer", approve(4, 7)),
         ("internal-path-4096", request(5, 0, &"p".repeat(4096))),
         ("internal-path-4097", request(5, 0, &"p".repeat(4097))),
         ("internal-reply-ok", success),

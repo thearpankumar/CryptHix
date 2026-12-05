@@ -305,8 +305,9 @@ impl PromptQueue {
         Ok(subject)
     }
 
-    /// Forgets every session denial of `program` for `uid` (a policy change made by an "always"
-    /// answer for that program must not be shadowed by an older denial).
+    /// Forgets the session denials of `program` on `path` for `uid` (a policy change made by an
+    /// "always" answer for that program and path must not be shadowed by an older denial; its
+    /// denials of other paths stay).
     pub fn forget_denials(&self, uid: u32, program: &[u8; 32], path: &[u8]) {
         self.state()
             .denied
@@ -326,10 +327,7 @@ mod tests {
             start_ticks: 100,
             program: [program; 32],
             exe_path: b"/home/u/bin/tool".to_vec(),
-            tree: vec![TreeMember {
-                program: [9; 32],
-                exe_path: b"/usr/bin/bash".to_vec(),
-            }],
+            tree: vec![TreeMember { program: [9; 32] }],
             path: path.as_bytes().to_vec(),
             operation: 3,
         }

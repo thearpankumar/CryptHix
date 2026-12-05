@@ -83,7 +83,7 @@ const MIN_SEEDS: [(&str, usize); 40] = [
     ("log_segment", 115),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
-    ("api_message", 42),
+    ("api_message", 44),
     // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
     // their own inputs, at their limits and one over.
     ("policy_toml", 0),
