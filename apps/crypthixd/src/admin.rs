@@ -26,6 +26,7 @@ use crypthix_policy::rules::{
 use crate::policy::PolicyDecision;
 use crate::polkit::{PKCHECK, Pkcheck, PolkitJobs};
 use crate::prompts::PromptState;
+use crypthix_guard::{Subject as GuardSubject, Touch};
 
 /// The code of a write in a prompt ([`crate::policy`]'s operation codes).
 const WRITE_CODE: u8 = 6;
@@ -46,6 +47,12 @@ pub trait Approvers: Send + Sync {
     /// terminal emulator). A shell, an interpreter, an editor and anything the user can write
     /// are not; one that cannot be read is not.
     fn long_lived(&self, pid: u32, start_ticks: u64) -> bool;
+
+    /// What is read of process `pid`, if it is a process of user `uid`, whether or not it may
+    /// answer prompts: the guard counts what any program does. The default reads nothing.
+    fn resolve(&self, _pid: u32, _uid: u32) -> Option<ProcessIdentity> {
+        None
+    }
 }
 
 /// One process of an answerer's family, named so that a reused ID is another process.
@@ -123,6 +130,11 @@ fn is_approver(
 }
 
 impl Approvers for ProcApprovers {
+    fn resolve(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
+        let identity = self.0.lock().ok()?.resolve(pid).ok()?;
+        (identity.uids[3] == uid).then_some(identity)
+    }
+
     fn check(&self, pid: u32, uid: u32) -> Result<Approver, String> {
         let identity = self
             .0
@@ -311,6 +323,43 @@ impl Admin {
         )
     }
 
+    /// A get, a put or a restore of the process `pid`: one touch of the path for its program.
+    fn guard_api(&self, uid: u32, pid: u32, path: &[u8; 32], touch: u8) -> AdminReply {
+        if let Some(identity) = self.approvers.resolve(pid, uid) {
+            let touch = match touch {
+                1 => Touch::Read,
+                2 => Touch::Create,
+                _ => Touch::Write,
+            };
+            self.user(uid).prompts.guard_touch(
+                GuardSubject {
+                    program: *identity.program.hash.as_bytes(),
+                    device: identity.program.file.dev,
+                    inode: identity.program.file.ino,
+                    start_ticks: identity.start_ticks,
+                    tree: identity
+                        .ancestors
+                        .last()
+                        .map(|a| *a.program.hash.as_bytes()),
+                },
+                path,
+                touch,
+            );
+        }
+        AdminReply::Done
+    }
+
+    /// The learning state of `uid`'s guard, as four big-endian numbers.
+    fn guard_learning(&self, uid: u32) -> AdminReply {
+        let (started, learning, ends, held) = self.user(uid).prompts.guard_learning();
+        let mut line = Vec::with_capacity(32);
+        line.extend_from_slice(&started.to_be_bytes());
+        line.extend_from_slice(&u64::from(learning).to_be_bytes());
+        line.extend_from_slice(&ends.to_be_bytes());
+        line.extend_from_slice(&u64::from(held).to_be_bytes());
+        AdminReply::Summaries(vec![line])
+    }
+
     /// Answers one question of the key holder.
     ///
     /// # Panics
@@ -394,15 +443,13 @@ impl Admin {
                 self.user(uid).prompts.guard_state(started, exceptions);
                 AdminReply::Done
             }
-            AdminAsk::GuardLearning { uid } => {
-                let (started, learning, ends, held) = self.user(uid).prompts.guard_learning();
-                let mut line = Vec::with_capacity(32);
-                line.extend_from_slice(&started.to_be_bytes());
-                line.extend_from_slice(&u64::from(learning).to_be_bytes());
-                line.extend_from_slice(&ends.to_be_bytes());
-                line.extend_from_slice(&u64::from(held).to_be_bytes());
-                AdminReply::Summaries(vec![line])
-            }
+            AdminAsk::GuardApi {
+                uid,
+                pid,
+                path,
+                touch,
+            } => self.guard_api(uid, pid, &path, touch),
+            AdminAsk::GuardLearning { uid } => self.guard_learning(uid),
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
                     .prompts
@@ -930,6 +977,44 @@ mod tests {
     }
 
     #[test]
+    fn an_api_touch_of_a_canary_counts_for_the_program_that_made_it_and_an_unknown_one_for_none() {
+        let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
+        let canary = [7_u8; 32];
+        assert_eq!(
+            admin.handle(&AdminAsk::GuardSet {
+                uid: 1,
+                hashes: vec![canary]
+            }),
+            AdminReply::Done
+        );
+        let touch = |pid, path, touch| {
+            admin.handle(&AdminAsk::GuardApi {
+                uid: 1,
+                pid,
+                path,
+                touch,
+            })
+        };
+        // A process that cannot be read counts for no one.
+        assert_eq!(touch(0, canary, 1), AdminReply::Done);
+        assert_eq!(admin.user(1).prompts.guard_status().programs, 0);
+        // A get of a canary and a put over one are the signals of a read and a change.
+        assert_eq!(touch(5, canary, 1), AdminReply::Done);
+        assert_eq!(touch(5, canary, 2), AdminReply::Done);
+        assert_eq!(touch(5, [8; 32], 1), AdminReply::Done);
+        let ops: Vec<u8> = admin
+            .user(1)
+            .prompts
+            .take_summaries_at(u64::MAX / 2)
+            .iter()
+            .map(|s| s.operation)
+            .filter(|op| *op >= 10)
+            .collect();
+        assert!(ops.contains(&10) || ops.contains(&11), "{ops:?}");
+        assert_eq!(admin.user(1).prompts.guard_status().programs, 1);
+    }
+
+    #[test]
     fn learning_state_is_pushed_per_user_and_read_back_as_four_numbers() {
         let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
         let learning = |uid| match admin.handle(&AdminAsk::GuardLearning { uid }) {
@@ -1203,6 +1288,10 @@ mod tests {
     struct Fixed(Result<[u8; 32], String>, Vec<Member>, Vec<u32>);
 
     impl Approvers for Fixed {
+        fn resolve(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
+            self.check(pid, uid).ok().map(|approver| approver.identity)
+        }
+
         fn check(&self, pid: u32, _: u32) -> Result<Approver, String> {
             if pid == 0 {
                 return Err(NOT_AN_APPROVER.to_owned());

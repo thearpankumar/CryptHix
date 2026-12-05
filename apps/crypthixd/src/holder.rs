@@ -2034,6 +2034,26 @@ fn mount_status(shared: &Arc<Shared>, uid: u32) -> HolderReply {
     success(fields)
 }
 
+/// Tells the decider's guard that the process behind a get, a put or a restore of a path touched
+/// it: the API reaches the vault without the mount, so this is the only way the guard sees it
+/// (A6, A7). The path goes as a hash and the program is the decider's to read from the process
+/// ID. The decider being down, or slow to answer, costs the request nothing: the touch is lost
+/// and the request is served (the guard is a detector, not a gate).
+fn note_touch(shared: &Arc<Shared>, request: &HolderRequest) {
+    let (path, touch) = match &request.request {
+        Request::Get { path } => (path, 1),
+        Request::Put { path, .. } => (path, 2),
+        Request::SnapshotRestore { path, .. } => (path, 3),
+        _ => return,
+    };
+    let _ = shared.admin.call(&AdminAsk::GuardApi {
+        uid: request.uid,
+        pid: request.pid,
+        path: crypthix_guard::Guard::hash_of(path.as_bytes()),
+        touch,
+    });
+}
+
 #[expect(clippy::too_many_lines, reason = "a flat dispatch over every command")]
 fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -> HolderReply {
     let uid = request.uid;
@@ -2041,6 +2061,7 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         return fail(ErrorCode::Usage, "wrong number of descriptors");
     }
     reap(shared, uid, request.gid);
+    note_touch(shared, &request);
     match request.request {
         Request::Status => status(shared, uid),
         Request::Unlock { recovery } => match fds.pop() {

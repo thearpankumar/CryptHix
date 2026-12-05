@@ -1142,6 +1142,13 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
     observe.extend_from_slice(&[1, 0, 1, b'a']);
     let mut observe_lie = observe.clone();
     observe_lie[17..21].copy_from_slice(&9_u32.to_be_bytes());
+    let mut api_touch = vec![20];
+    api_touch.extend(be32(1000));
+    api_touch.extend(be32(4242));
+    api_touch.extend_from_slice(&[9; 32]);
+    api_touch.push(1);
+    let mut api_touch_zero = api_touch.clone();
+    *api_touch_zero.last_mut().expect("a byte") = 0;
     let mut learning = vec![19];
     learning.extend(be32(1000));
     let mut guard_status = vec![17];
@@ -1153,6 +1160,8 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
         ("guard-state", state),
         ("guard-state-over", state_over),
         ("guard-learning", learning),
+        ("guard-api-touch", api_touch),
+        ("guard-api-touch-zero", api_touch_zero),
         ("observe-write", observe),
         ("observe-write-high-over-blocks", observe_lie),
         ("feed", feed),

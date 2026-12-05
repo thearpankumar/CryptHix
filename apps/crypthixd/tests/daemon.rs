@@ -739,3 +739,26 @@ fn learning_starts_at_unlock_and_an_exception_needs_presence_and_survives_a_relo
     assert_eq!(int(&again, "started"), started);
     assert_eq!(int(&again, "exceptions"), 1);
 }
+
+/// A put and a get still work with the guard told of each, and it does not take a program for
+/// one that scores before it has done anything that counts (A6, A7).
+#[test]
+fn a_put_and_a_get_through_the_api_work_with_the_guard_watching() {
+    use crypthix_api::json::Value;
+
+    if !common::can_run("a_put_and_a_get_through_the_api_work_with_the_guard_watching") {
+        return;
+    }
+    let env = make_store("apitouch", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let work = env.root.parent().expect("base").join("apitouch-work");
+    fs::create_dir_all(&work).expect("work");
+    assert!(put(&mut client, &work, "docs/a.txt", b"one").ok);
+    let (answer, bytes) = get(&mut client, &work, "docs/a.txt");
+    assert!(answer.ok && bytes == b"one");
+    let status = client.call(&Request::GuardStatus, &[]).expect("answers");
+    assert_eq!(status.fields["programs"], Value::Int(0));
+    assert_eq!(status.fields["alerts"], Value::Int(0));
+}

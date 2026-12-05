@@ -184,6 +184,20 @@ pub enum AdminAsk {
         /// The user.
         uid: u32,
     },
+    /// A get, a put or a restore that process `pid` asked the key holder for, as the guard sees
+    /// it (A6, A7): the decider works out the program from `pid` and counts one touch of the
+    /// path, named by its hash. The API reaches the vault without the mount, so this is how a
+    /// program that reads canaries through it is seen. Numbers and hashes only.
+    GuardApi {
+        /// The user.
+        uid: u32,
+        /// The process that made the request, from the kernel's record, never from the request.
+        pid: u32,
+        /// The hash of the vault path, as the guard hashes mount paths.
+        path: [u8; 32],
+        /// What it did: 1 a read (get), 2 a create or overwrite (put), 3 a restore.
+        touch: u8,
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -336,6 +350,36 @@ fn put_guard_state(
     Ok(())
 }
 
+fn put_guard_api(
+    out: &mut Vec<u8>,
+    ids: [u32; 2],
+    path: &[u8; 32],
+    touch: u8,
+) -> Result<(), InternalError> {
+    if !(1..=3).contains(&touch) {
+        return Err(InternalError);
+    }
+    out.push(20);
+    for id in ids {
+        out.extend_from_slice(&id.to_be_bytes());
+    }
+    out.extend_from_slice(path);
+    out.push(touch);
+    Ok(())
+}
+
+fn read_guard_api(r: &mut Reader<'_>) -> Result<AdminAsk, InternalError> {
+    Ok(AdminAsk::GuardApi {
+        uid: r.u32()?,
+        pid: r.u32()?,
+        path: array(r)?,
+        touch: match r.u8()? {
+            touch @ 1..=3 => touch,
+            _ => return Err(InternalError),
+        },
+    })
+}
+
 fn put_guard_set(out: &mut Vec<u8>, uid: u32, hashes: &[[u8; 32]]) -> Result<(), InternalError> {
     if hashes.len() > MAX_GUARD_HASHES {
         return Err(InternalError);
@@ -359,6 +403,7 @@ impl AdminAsk {
     /// # Errors
     ///
     /// [`InternalError`] for a value over a limit.
+    #[expect(clippy::too_many_lines, reason = "a flat match over every message")]
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
         let mut out = Vec::new();
         match self {
@@ -395,6 +440,12 @@ impl AdminAsk {
             AdminAsk::GuardSet { uid, hashes } => put_guard_set(&mut out, *uid, hashes)?,
             AdminAsk::GuardStatus { uid } => put_uid(&mut out, 17, *uid),
             AdminAsk::GuardLearning { uid } => put_uid(&mut out, 19, *uid),
+            AdminAsk::GuardApi {
+                uid,
+                pid,
+                path,
+                touch,
+            } => put_guard_api(&mut out, [*uid, *pid], path, *touch)?,
             AdminAsk::GuardState {
                 uid,
                 started,
@@ -560,6 +611,7 @@ impl AdminAsk {
                 }
             }
             19 => AdminAsk::GuardLearning { uid: r.u32()? },
+            20 => read_guard_api(&mut r)?,
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -816,6 +868,12 @@ mod tests {
                 exceptions: vec![[1; 32]; MAX_GUARD_HASHES],
             },
             AdminAsk::GuardLearning { uid: 3 },
+            AdminAsk::GuardApi {
+                uid: 3,
+                pid: u32::MAX,
+                path: [9; 32],
+                touch: 3,
+            },
             AdminAsk::PrepareRevoke {
                 uid: 3,
                 approver_pid: 31,
@@ -879,6 +937,35 @@ mod tests {
                 }),
         )
         .collect()
+    }
+
+    #[test]
+    fn an_api_touch_names_one_of_three_touches_and_nothing_else() {
+        let mut bytes = AdminAsk::GuardApi {
+            uid: 3,
+            pid: 4,
+            path: [1; 32],
+            touch: 1,
+        }
+        .encode()
+        .expect("fits");
+        assert_eq!(bytes[0], 20);
+        let at = bytes.len() - 1;
+        for good in 1..=3 {
+            bytes[at] = good;
+            assert!(AdminAsk::decode(&bytes).is_ok(), "touch {good}");
+        }
+        for bad in [0, 4, 255] {
+            bytes[at] = bad;
+            assert!(AdminAsk::decode(&bytes).is_err(), "touch {bad}");
+        }
+        let over = AdminAsk::GuardApi {
+            uid: 3,
+            pid: 4,
+            path: [1; 32],
+            touch: 4,
+        };
+        assert!(over.encode().is_err());
     }
 
     #[test]
