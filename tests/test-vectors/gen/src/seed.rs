@@ -805,6 +805,7 @@ garbage\n";
 /// The seeds of the `admin_details` target: the details of an approval, of a refused attempt and
 /// of a deny summary, written by hand as canonical CBOR, each limit at its value and one over,
 /// and the unknown keys that must be refused or ignored.
+#[allow(clippy::too_many_lines, reason = "one table of seeds")]
 fn admin_seeds(out: &mut Vec<Seed>) {
     // A byte string of 32 bytes: head 0x58 0x20, then the bytes.
     let hash = |b: &mut Vec<u8>, key: u8, fill: u8| {
@@ -878,12 +879,20 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         }
         b
     };
+    // The record with the keys of E17 after it: -13 snapshot_seq, -14 pending number, -15 windows
+    // (`tail` is the encoded pairs, `pairs` how many).
+    let lock = |action: u8, presence: u8, pairs: u8, tail: &[u8]| {
+        let mut b = record(action, presence, false);
+        b[0] += pairs;
+        b.extend_from_slice(tail);
+        b
+    };
     let full = record(3, 1, true);
     let tree = summary(16);
     for (name, bytes) in [
         ("approval", full.clone()),
         ("once-no-presence", record(9, 0, false)),
-        ("unknown-action", record(12, 1, false)),
+        ("unknown-action", record(15, 1, false)),
         ("taint-set", taint(10, 0, &[1, 2], false)),
         ("taint-review-empty", taint(11, 1, &[], false)),
         ("taint-whole-vault", taint(10, 0, &[], true)),
@@ -906,6 +915,35 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         ("summary-unknown-critical", with(&tree, false)),
         ("summary-unknown-ordinary", with(&tree, true)),
         ("empty-map", vec![0xa0]),
+        // Actions 6, 12, 13 and 14 with the keys -13, -14 and -15 at their values.
+        ("snapshot-delete", lock(6, 1, 2, &[0x2c, 3, 0x2d, 5])),
+        ("snapshot-unpin", lock(12, 2, 2, &[0x2c, 3, 0x2d, 5])),
+        (
+            "snapshot-largest",
+            lock(
+                12,
+                1,
+                2,
+                &[
+                    0x2c, 0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2d, 0x1b, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                ],
+            ),
+        ),
+        (
+            "retention-three-windows",
+            lock(13, 1, 2, &[0x2d, 5, 0x2e, 0x83, 1, 0, 2]),
+        ),
+        (
+            "retention-two-windows",
+            lock(13, 1, 2, &[0x2d, 5, 0x2e, 0x82, 1, 0]),
+        ),
+        (
+            "retention-four-windows",
+            lock(13, 1, 2, &[0x2d, 5, 0x2e, 0x84, 1, 0, 2, 3]),
+        ),
+        ("backend-retention", lock(14, 0, 0, &[])),
+        ("snapshot-text", lock(6, 1, 1, &[0x2c, 0x41, 3])),
     ] {
         out.push(Seed {
             target: SeedTarget::AdminDetails,

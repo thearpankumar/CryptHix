@@ -1019,6 +1019,77 @@ fn snapshot_root(bits: u64, set: Option<Vec<u8>>) -> Vec<u8> {
     ))
 }
 
+/// A root 1 with `ro_compat` bits `bits` and the sealed key 6 `lock`; with bit 0 set a
+/// `log_head` goes with it.
+fn lock_root(bits: u64, lock: Vec<u8>) -> Vec<u8> {
+    let mut sealed = content();
+    if bits & 1 == 1 {
+        sealed = with(&sealed, 2, head_map(7, &[0x71; 32]));
+    }
+    sealed = with(&sealed, 6, lock);
+    let padded = padded(&cbor::map(&sealed));
+    body_file(&with(
+        &clear(1, None, &seal(1, &padded)),
+        -7,
+        crate::root_seeds::features(0, bits, 0),
+    ))
+}
+
+fn lock_case(comment: &'static str, expect: &'static str, bits: u64, lock: Vec<u8>) -> TestCase {
+    TestCase::new(
+        comment,
+        &["SnapshotLock"],
+        expect,
+        root_inputs(&lock_root(bits, lock), NOTHING, WORLD),
+    )
+}
+
+/// Root key 6, `snapshot_lock` (14.1, v0.56): present only with `ro_compat` bit 1; the map's
+/// own rules are TV-24's.
+fn snapshot_lock_tests() -> Vec<TestCase> {
+    let lock = || {
+        cbor::map(&[
+            (-1, cbor::uint(7)),
+            (-2, cbor::uint(4)),
+            (-3, cbor::array(&[])),
+            (-4, cbor::array(&[])),
+        ])
+    };
+    let empty = || {
+        cbor::map(&[
+            (-1, cbor::uint(0)),
+            (-2, cbor::uint(0)),
+            (-3, cbor::array(&[])),
+            (-4, cbor::array(&[])),
+        ])
+    };
+    vec![
+        lock_case("bit 1 and a lock of seven ticks", "Ok", 2, lock()),
+        lock_case("bits 0 and 1 with a log head and a lock", "Ok", 3, lock()),
+        lock_case(
+            "bit 1 and a lock that says nothing is read (a writer leaves it out)",
+            "Ok",
+            2,
+            empty(),
+        ),
+        lock_case("a lock and no bit 1", "Schema", 0, lock()),
+        lock_case("a lock and bit 0 only", "Schema", 1, lock()),
+        lock_case("a lock and bit 2 only", "Schema", 4, lock()),
+        lock_case(
+            "a lock that is an array",
+            "Schema",
+            2,
+            cbor::array(&[cbor::uint(7)]),
+        ),
+        lock_case(
+            "a lock that is a byte string",
+            "Schema",
+            2,
+            cbor::bstr(b"x"),
+        ),
+    ]
+}
+
 fn snapshot_case(comment: &'static str, expect: &'static str, file: &[u8], last: Last) -> TestCase {
     TestCase::new(
         comment,
@@ -1372,6 +1443,11 @@ pub(crate) fn set() -> VectorSet {
                 "Root key 3, snapshot_set: present only with ro_compat bit 1, left out for no snapshot, 1 to 4,096 snapshots in a tree of at most 16 levels whose reference names an epoch; a device that saw bit 1 never accepts a root without it.",
             ),
             (
+                "SnapshotLock",
+                &["FS-21", "FS-93", "M-95", "T-145"],
+                "Root key 6, snapshot_lock: present only with ro_compat bit 1 and a map; a map that says nothing is read, and a writer leaves it out.",
+            ),
+            (
                 "LastLog",
                 &["FS-81", "FS-85", "M-60", "T-110"],
                 "Device state key -4, last_log {seq, hash}: the sequence and the hash are non-zero.",
@@ -1387,6 +1463,7 @@ pub(crate) fn set() -> VectorSet {
             ("StateFile", state_tests()),
             ("LogHead", log_head_tests()),
             ("SnapshotSet", snapshot_set_tests()),
+            ("SnapshotLock", snapshot_lock_tests()),
             ("LastLog", last_log_tests()),
             ("LastLogUpdate", last_log_update_tests()),
         ],

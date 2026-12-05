@@ -430,6 +430,65 @@ fn lock_tests() -> Vec<TestCase> {
             critical.cbor(),
             None,
         ),
+        // Two faults at once: the first by the order of the rules decides (FS-93), which is the
+        // array order, then the faults of one change in the order the rules list, then the holds.
+        case(
+            "a number of zero after a number that is lower: zero decides, not the order",
+            "ZeroValue",
+            Lock::new(5)
+                .with(&[Pending::delete(2, 1), Pending::delete(0, 2)])
+                .cbor(),
+            None,
+        ),
+        case(
+            "a number not below the next and a delay of zero in one change: zero decides",
+            "ZeroValue",
+            Lock::new(2)
+                .with(&[Pending {
+                    delay: 0,
+                    ..Pending::delete(3, 1)
+                }])
+                .cbor(),
+            None,
+        ),
+        case(
+            "presence 3 in the first change and a delay of zero in the second: the first decides",
+            "Schema",
+            Lock::new(5)
+                .with(&[
+                    Pending {
+                        presence: 3,
+                        ..Pending::delete(1, 1)
+                    },
+                    Pending {
+                        delay: 0,
+                        ..Pending::delete(2, 2)
+                    },
+                ])
+                .cbor(),
+            None,
+        ),
+        case(
+            "numbers that do not increase and a hold of zeros: the pending changes decide",
+            "Merkle",
+            Lock::new(5)
+                .with(&[Pending::delete(3, 1), Pending::delete(2, 2)])
+                .held(&[(1, &[0; 32])])
+                .cbor(),
+            None,
+        ),
+        case(
+            "presence 3 and a hold of zeros: the pending changes decide",
+            "Schema",
+            Lock::new(5)
+                .with(&[Pending {
+                    presence: 3,
+                    ..Pending::delete(1, 1)
+                }])
+                .held(&[(1, &[0; 32])])
+                .cbor(),
+            None,
+        ),
     ]
 }
 

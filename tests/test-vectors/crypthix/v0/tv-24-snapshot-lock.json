@@ -526,9 +526,64 @@
             "cbor": "a520052101228023802801"
           },
           "expect": "UnknownCritical"
+        },
+        {
+          "tcId": 42,
+          "comment": "a number of zero after a number that is lower: zero decides, not the order",
+          "flags": [
+            "Zero"
+          ],
+          "inputs": {
+            "cbor": "a4200521052282a7200221012201241a6553f1002505261a00093a802701a7200021012202241a6553f1002505261a00093a8027012380"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 43,
+          "comment": "a number not below the next and a delay of zero in one change: zero decides",
+          "flags": [
+            "Zero"
+          ],
+          "inputs": {
+            "cbor": "a4200521022281a7200321012201241a6553f1002505260027012380"
+          },
+          "expect": "ZeroValue"
+        },
+        {
+          "tcId": 44,
+          "comment": "presence 3 in the first change and a delay of zero in the second: the first decides",
+          "flags": [
+            "Shape"
+          ],
+          "inputs": {
+            "cbor": "a4200521052282a7200121012201241a6553f1002505261a00093a802703a7200221012202241a6553f1002505260027012380"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 45,
+          "comment": "numbers that do not increase and a hold of zeros: the pending changes decide",
+          "flags": [
+            "Order"
+          ],
+          "inputs": {
+            "cbor": "a4200521052282a7200321012201241a6553f1002505261a00093a802701a7200221012202241a6553f1002505261a00093a8027012381820158200000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Merkle"
+        },
+        {
+          "tcId": 46,
+          "comment": "presence 3 and a hold of zeros: the pending changes decide",
+          "flags": [
+            "Shape"
+          ],
+          "inputs": {
+            "cbor": "a4200521052281a7200121012201241a6553f1002505261a00093a8027032381820158200000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "expect": "Schema"
         }
       ]
     }
   ],
-  "numberOfTests": 41
+  "numberOfTests": 46
 }

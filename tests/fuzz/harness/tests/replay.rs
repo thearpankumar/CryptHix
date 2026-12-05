@@ -83,7 +83,7 @@ const MIN_SEEDS: [(&str, usize); 43] = [
     ("log_segment", 115),
     ("snapshot_open", 98),
     // TV-24: every lock of the set, each rule of the pending changes and holds broken once.
-    ("snapshot_lock", 41),
+    ("snapshot_lock", 46),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
     ("api_message", 101),
@@ -100,7 +100,7 @@ const MIN_SEEDS: [(&str, usize); 43] = [
     ("helper_request", 16),
     // The details of approvals, refused attempts and deny summaries, each limit at its value and
     // one over, with an unknown critical key and an unknown ordinary one.
-    ("admin_details", 21),
+    ("admin_details", 29),
 ];
 
 #[test]
@@ -737,6 +737,43 @@ fn snapshot_lock_on_inputs_that_open() {
         .find(|seed| seed.name == "tv-24-0009")
         .expect("65 pending");
     assert!(SnapshotLock::parse(&refused.bytes).is_err());
+}
+
+#[test]
+fn admin_details_on_the_keys_and_actions_of_the_snapshot_lock() {
+    use crypthix_log::{AdminRecord, ProtectedAction};
+
+    let seeds = seeds();
+    let record = |name: &str| {
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        crypthix_fuzz_harness::admin_details(&seed.bytes);
+        AdminRecord::decode(&seed.bytes)
+    };
+    let delete = record("admin-snapshot-delete").expect("reads");
+    assert_eq!(delete.action, ProtectedAction::DeleteSnapshot);
+    assert_eq!((delete.snapshot_seq, delete.pending_id), (Some(3), Some(5)));
+    let unpin = record("admin-snapshot-unpin").expect("reads");
+    assert_eq!(unpin.action, ProtectedAction::UnpinSnapshot);
+    let largest = record("admin-snapshot-largest").expect("reads");
+    assert_eq!(largest.snapshot_seq, Some(u64::MAX));
+    let shorten = record("admin-retention-three-windows").expect("reads");
+    assert_eq!(shorten.action, ProtectedAction::ShortenRetention);
+    assert_eq!(shorten.windows, Some([1, 0, 2]));
+    let backend = record("admin-backend-retention").expect("reads");
+    assert_eq!(backend.action, ProtectedAction::BackendRetention);
+    // Windows of two or four numbers, a snapshot number that is text and an action no one has
+    // are refused.
+    for name in [
+        "admin-retention-two-windows",
+        "admin-retention-four-windows",
+        "admin-snapshot-text",
+        "admin-unknown-action",
+    ] {
+        assert!(record(name).is_err(), "{name} should be refused");
+    }
 }
 
 #[test]
