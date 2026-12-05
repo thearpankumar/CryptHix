@@ -73,7 +73,7 @@ impl fmt::Display for PolicyError {
             PolicyError::Undeclared { rule } => write!(f, "undeclared hash program in rule {rule}"),
             PolicyError::Mcp { rule } => write!(f, "invalid MCP profile {rule}"),
             PolicyError::McpGlob { rule } => {
-                write!(f, "MCP profile {rule} names a secret with a wildcard")
+                write!(f, "wildcard in a secret of MCP profile {rule}")
             }
             PolicyError::Untrusted => f.write_str("policy file is not owned by the daemon"),
             PolicyError::Unreadable => f.write_str("policy file cannot be read"),

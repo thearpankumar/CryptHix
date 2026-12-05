@@ -1,6 +1,8 @@
 //! Inputs for the policy and `/proc` fuzz targets, at every limit and one over: random fuzzing
 //! rarely lands on an exact length, so the boundaries are built here and run on stable Rust.
 
+use std::fmt::Write;
+
 use crypthix_fuzz_harness::{policy_path, policy_toml, proc_text};
 
 /// The first byte of a `proc_text` input names the parser.
@@ -38,8 +40,32 @@ fn policy_texts_at_their_limits() {
             items.join(", ")
         )
     };
+    let profiles = |count: usize| {
+        let mut text = String::from("version = 1\n");
+        for n in 0..count {
+            let _ = writeln!(
+                text,
+                "[[mcp]]\nname = \"m{n}\"\nprogram = \"/usr/bin/m\"\nsecrets = [\"s/{n}\"]"
+            );
+        }
+        text
+    };
+    let secrets = |count: usize| {
+        let items: Vec<String> = (0..count).map(|n| format!("\"s/{n}\"")).collect();
+        format!(
+            "version = 1\n[[mcp]]\nname = \"m\"\nprogram = \"/usr/bin/m\"\nsecrets = [{}]\n",
+            items.join(", ")
+        )
+    };
     let inputs: Vec<Vec<u8>> = vec![
         Vec::new(),
+        profiles(256).into_bytes(),
+        profiles(257).into_bytes(),
+        secrets(64).into_bytes(),
+        secrets(65).into_bytes(),
+        b"version = 1\n[[mcp]]\nname = \"m\"\nprogram = \"/usr/bin/m\"\nsecrets = [\"p/.env*\"]\n"
+            .to_vec(),
+        b"version = 1\n[[mcp]]\nname = \"m\"\nprogram = \"/usr/bin/m\"\nsecrets = []\n".to_vec(),
         b"version = 1\n".to_vec(),
         b"version = 1\n\xff".to_vec(),
         rules(4096).into_bytes(),

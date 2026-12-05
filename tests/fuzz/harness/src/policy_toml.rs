@@ -5,7 +5,7 @@ use crypthix_policy::identity::{ExeHash, FileId, ProcessIdentity, ProgramId};
 use crypthix_policy::rules::{MAX_RULES, NormalPath, Operation, Policy};
 
 /// The only texts a policy error may start with; the rest is empty or a rule number.
-const MESSAGES: [&str; 11] = [
+const MESSAGES: [&str; 13] = [
     "policy too large",
     "policy is not UTF-8",
     "policy syntax error",
@@ -16,6 +16,8 @@ const MESSAGES: [&str; 11] = [
     "invalid project in rule ",
     "invalid program in entry ",
     "undeclared hash program in rule ",
+    "invalid MCP profile ",
+    "wildcard in a secret of MCP profile ",
     "policy file is not owned by the daemon",
 ];
 
