@@ -4,7 +4,7 @@
 use crate::landlock::{self, Enforcement, Rules};
 
 /// A group of system calls a process may add to the base list. A closed list, so no profile can
-/// name a call such as `ptrace` or `execve`.
+/// name a call such as `ptrace`, and `execve` comes only with [`Extra::StartProgram`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum Extra {
@@ -16,6 +16,9 @@ pub enum Extra {
     /// `mount`, `umount2` and `openat2`: the root helper, which mounts a user's vault and
     /// opens its mount point through no link.
     Mounting,
+    /// `execve`, `wait4`, `waitid` and `kill`, and `clone` of a process in no new namespace:
+    /// the decider, which runs `pkcheck`. Landlock still decides which file may be run.
+    StartProgram,
 }
 
 impl Extra {
@@ -24,6 +27,12 @@ impl Extra {
             Extra::WaitForChildren => &[libc::SYS_wait4, libc::SYS_waitid],
             Extra::DescriptorAttributes => &[libc::SYS_fgetxattr],
             Extra::Mounting => &[libc::SYS_mount, libc::SYS_umount2, libc::SYS_openat2],
+            Extra::StartProgram => &[
+                libc::SYS_execve,
+                libc::SYS_wait4,
+                libc::SYS_waitid,
+                libc::SYS_kill,
+            ],
         }
     }
 }
@@ -294,10 +303,14 @@ mod tests {
             Extra::WaitForChildren,
             Extra::DescriptorAttributes,
             Extra::Mounting,
+            Extra::StartProgram,
         ];
         for each in all {
             match each {
-                Extra::WaitForChildren | Extra::DescriptorAttributes | Extra::Mounting => {}
+                Extra::WaitForChildren
+                | Extra::DescriptorAttributes
+                | Extra::Mounting
+                | Extra::StartProgram => {}
             }
         }
         all.to_vec()

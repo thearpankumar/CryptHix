@@ -48,15 +48,28 @@ impl Pkcheck {
     }
 }
 
+/// `program` with an empty environment and `/dev/null` as its standard input, output and error.
+/// `/dev/null` is opened for reading only, since the decider's Landlock rules let it write
+/// nothing there: what the child writes is lost either way.
+///
+/// # Errors
+///
+/// `/dev/null` cannot be opened.
+pub fn command(program: &std::path::Path) -> std::io::Result<Command> {
+    let null = std::fs::File::open("/dev/null")?;
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .stdin(Stdio::from(null.try_clone()?))
+        .stdout(Stdio::from(null.try_clone()?))
+        .stderr(Stdio::from(null));
+    Ok(command)
+}
+
 impl PolkitCheck for Pkcheck {
     fn check(&self, subject: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
-        let Ok(mut child) = Command::new(&self.program)
-            .args(pkcheck_args(subject))
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        let Ok(mut child) =
+            command(&self.program).and_then(|mut c| c.args(pkcheck_args(subject)).spawn())
         else {
             return PolkitAnswer::Unavailable;
         };

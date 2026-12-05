@@ -286,6 +286,14 @@ pub const BASE: &[libc::c_long] = &[
 const JSET_K: u16 = 0x45;
 /// Offset of the first argument's low word in `struct seccomp_data`.
 const ARG0_LOW: u32 = 16;
+/// The `clone` flags that make a namespace.
+const NEW_NAMESPACES: u32 = (libc::CLONE_NEWNS
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWNET) as u32;
 
 /// The classic BPF program [`allow_only`] sets.
 ///
@@ -311,14 +319,29 @@ pub fn allowlist_program(
     }
     // `clone` for a thread only: a new process (`fork`, `vfork`, a `clone` with no
     // `CLONE_THREAD`) is refused. `clone3` cannot be checked (its flags are in memory), so it is
-    // refused with `ENOSYS`, which makes the C library use `clone`.
-    code.push((JEQ_K, nr(libc::SYS_clone), Target::Skip(0, 2)));
-    code.push((LD_W_ABS, ARG0_LOW, Target::Next));
-    code.push((
-        JSET_K,
-        libc::CLONE_THREAD as u32,
-        Target::To(Exit::Allow, 1),
-    ));
+    // refused with `ENOSYS`, which makes the C library use `clone`. A profile that may `execve`
+    // (only the decider's, for `pkcheck`) may also `clone` a process, but never into a new
+    // namespace.
+    if extra.contains(&libc::SYS_execve) {
+        code.push((JEQ_K, nr(libc::SYS_clone), Target::Skip(0, 4)));
+        code.push((LD_W_ABS, ARG0_LOW, Target::Next));
+        code.push((
+            JSET_K,
+            libc::CLONE_THREAD as u32,
+            Target::To(Exit::Allow, 0),
+        ));
+        code.push((JSET_K, NEW_NAMESPACES, Target::To(Exit::Deny, 0)));
+        // Always true: the flags name no namespace.
+        code.push((JGE_K, 0, Target::To(Exit::Allow, 0)));
+    } else {
+        code.push((JEQ_K, nr(libc::SYS_clone), Target::Skip(0, 2)));
+        code.push((LD_W_ABS, ARG0_LOW, Target::Next));
+        code.push((
+            JSET_K,
+            libc::CLONE_THREAD as u32,
+            Target::To(Exit::Allow, 1),
+        ));
+    }
     code.push((JEQ_K, nr(libc::SYS_clone3), Target::To(Exit::NoSys, 0)));
     if unix_sockets {
         code.push((JEQ_K, nr(libc::SYS_socket), Target::Skip(0, 2)));
@@ -374,8 +397,9 @@ enum Target {
 
 /// Sets the allowlist on the calling thread, for it and everything it starts after: [`BASE`],
 /// `extra`, and, if `unix_sockets`, `socket` for `AF_UNIX` only. Everything else fails with
-/// `EPERM`; `clone` is allowed for threads only and `clone3` answers `ENOSYS`; another
-/// architecture or an x32 number ends the process.
+/// `EPERM`; `clone` is allowed for threads only (and for a process in no new namespace where
+/// `extra` has `execve`) and `clone3` answers `ENOSYS`; another architecture or an x32 number
+/// ends the process.
 ///
 /// # Errors
 ///
@@ -541,6 +565,64 @@ mod tests {
         );
         assert_eq!(run(&program, nr(libc::SYS_fork), ARCH, 0), EPERM_RET);
         assert_eq!(run(&program, nr(libc::SYS_vfork), ARCH, 0), EPERM_RET);
+    }
+
+    #[test]
+    fn only_a_profile_with_execve_may_clone_a_process_and_never_into_a_namespace() {
+        let spawn = (libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD) as u64;
+        let thread = (libc::CLONE_THREAD | libc::CLONE_VM | libc::CLONE_SIGHAND) as u64;
+        let without = allowlist_program(&[], true).expect("builds");
+        assert_eq!(run(&without, nr(libc::SYS_clone), ARCH, spawn), EPERM_RET);
+        assert_eq!(run(&without, nr(libc::SYS_execve), ARCH, 0), EPERM_RET);
+        let with = allowlist_program(&[libc::SYS_execve], false).expect("builds");
+        assert_eq!(
+            run(&with, nr(libc::SYS_clone), ARCH, spawn),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&with, nr(libc::SYS_clone), ARCH, libc::SIGCHLD as u64),
+            libc::SECCOMP_RET_ALLOW,
+            "a fork"
+        );
+        assert_eq!(
+            run(&with, nr(libc::SYS_clone), ARCH, thread),
+            libc::SECCOMP_RET_ALLOW
+        );
+        for namespace in [
+            libc::CLONE_NEWUSER,
+            libc::CLONE_NEWNS,
+            libc::CLONE_NEWPID,
+            libc::CLONE_NEWNET,
+            libc::CLONE_NEWIPC,
+            libc::CLONE_NEWUTS,
+            libc::CLONE_NEWCGROUP,
+        ] {
+            assert_eq!(
+                run(
+                    &with,
+                    nr(libc::SYS_clone),
+                    ARCH,
+                    spawn | u64::try_from(namespace).expect("a positive flag")
+                ),
+                EPERM_RET,
+                "{namespace:#x}"
+            );
+        }
+        assert_eq!(
+            run(&with, nr(libc::SYS_execve), ARCH, 0),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&with, nr(libc::SYS_clone3), ARCH, 0),
+            libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32)
+        );
+        assert_eq!(run(&with, nr(libc::SYS_fork), ARCH, 0), EPERM_RET);
+        assert_eq!(run(&with, nr(libc::SYS_vfork), ARCH, 0), EPERM_RET);
+        assert_eq!(
+            run(&with, nr(libc::SYS_getpid), ARCH, 0),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(run(&with, nr(libc::SYS_ptrace), ARCH, 0), EPERM_RET);
     }
 
     #[test]

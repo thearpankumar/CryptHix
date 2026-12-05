@@ -4,8 +4,10 @@
 //! setup that needs more (the key holder's secret memory, the front's socket and children) and
 //! before it reads a byte of
 //! untrusted input or starts a thread, since Landlock and seccomp hold for the calling thread and
-//! what it starts afterwards. No profile lets a process start another: `execve`, `fork` and
-//! `vfork` are refused by the allowlist, so a compromised process cannot run a program.
+//! what it starts afterwards. Only the decider may start a process, and Landlock lets it run only
+//! `pkcheck` (A14); for the front, the key holder and the mount process `execve`, `fork`, `vfork`
+//! and a `clone` of a process are refused by the allowlist, so a compromised one cannot run a
+//! program.
 
 use std::path::{Path, PathBuf};
 
@@ -41,8 +43,17 @@ pub enum Role {
 }
 
 /// The calls the decider adds: the extended attributes of the executable it holds open (the IMA
-/// signature, O5).
-const DECIDER_CALLS: &[Extra] = &[Extra::DescriptorAttributes];
+/// signature, O5), and starting and waiting for `pkcheck` (A14), the one program its Landlock
+/// rules let it run.
+const DECIDER_CALLS: &[Extra] = &[Extra::DescriptorAttributes, Extra::StartProgram];
+
+/// The dynamic loader `pkcheck` names, which the kernel opens for execution with it.
+/// shortcut: the usual glibc path of each architecture, not the one `pkcheck` names; read its
+/// `PT_INTERP` if a distribution puts the loader elsewhere (the check is then `Unavailable`).
+#[cfg(target_arch = "x86_64")]
+const ELF_INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
+#[cfg(target_arch = "aarch64")]
+const ELF_INTERPRETER: &str = "/lib/ld-linux-aarch64.so.1";
 
 /// The calls the front adds: it waits for the processes it started.
 const FRONT_CALLS: &[Extra] = &[Extra::WaitForChildren];
@@ -110,9 +121,16 @@ pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Re
         Role::Decider => {
             // The executable of any caller can be anywhere, and it is opened through
             // `/proc/<pid>/exe`, which Landlock judges by the file it names: so the whole
-            // tree is readable and nothing is writable or executable.
+            // tree is readable. The one file it may run is polkit's checker; it may write only
+            // the `config` folder of each vault, where an `always` answer's policy goes.
             disk.read.push(PathBuf::from("/"));
-            ("the decider", DECIDER_CALLS, false)
+            disk.read_execute
+                .push(PathBuf::from(crate::polkit::PKCHECK));
+            // Landlock asks for the execute right on the ELF interpreter too. Through it any
+            // file the decider can read can be run, under the same filter and rules.
+            disk.read_execute.push(PathBuf::from(ELF_INTERPRETER));
+            disk.read_write.extend(vault_configs(store_root));
+            ("the decider", DECIDER_CALLS, true)
         }
     };
     Profile {
@@ -122,6 +140,26 @@ pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Re
         unix_sockets,
         require_landlock: require.landlock,
     }
+}
+
+/// The `config` folder of every vault in the store (`<store>/<uid>/<vault ID>/config`), real
+/// folders only, never a link. A vault made after the decider started is not among them.
+fn vault_configs(store_root: &Path) -> Vec<PathBuf> {
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    folders(store_root)
+        .iter()
+        .flat_map(|user| folders(user))
+        .map(|vault| vault.join("config"))
+        .filter(|config| std::fs::symlink_metadata(config).is_ok_and(|m| m.is_dir()))
+        .collect()
 }
 
 /// A sentence for `status`.
@@ -352,8 +390,91 @@ mod tests {
     }
 
     #[test]
+    fn the_decider_writes_the_config_folder_of_each_vault_and_nothing_else_of_the_store() {
+        if !landlock_here(
+            "the_decider_writes_the_config_folder_of_each_vault_and_nothing_else_of_the_store",
+        ) {
+            return;
+        }
+        let s = scratch("decider-config");
+        let vault = s.root.join("1000").join("0123456789abcdef0123456789abcdef");
+        for folder in ["config", "store"] {
+            fs::create_dir_all(vault.join(folder)).expect("folder");
+        }
+        // A link named `config` is not followed: it gives no right where it points.
+        let linked = s.root.join("1001").join("fedcba9876543210fedcba9876543210");
+        fs::create_dir_all(&linked).expect("folder");
+        std::os::unix::fs::symlink(&s.outside, linked.join("config")).expect("link");
+        let (outside, root) = (s.outside.clone(), s.root.clone());
+        sandboxed(Role::Decider, &s, move || {
+            // What an `always` answer does: a new file beside the policy, renamed over it.
+            let config = vault.join("config");
+            fs::write(config.join("policy.toml.new"), b"version = 1\n").expect("writes");
+            fs::rename(config.join("policy.toml.new"), config.join("policy.toml"))
+                .expect("renames");
+            assert!(refused(
+                &fs::write(vault.join("store").join("x"), b"x").expect_err("the store")
+            ));
+            assert!(refused(
+                &fs::write(root.join("1000").join("x"), b"x").expect_err("the user folder")
+            ));
+            assert!(refused(
+                &fs::write(outside.join("x"), b"x").expect_err("through the link")
+            ));
+        });
+    }
+
+    /// `pkcheck` asked about this process for an action that needs no agent, started as the
+    /// polkit runner starts it: its exit code, or the error of the start.
+    fn ask_pkcheck() -> Result<Option<i32>, std::io::ErrorKind> {
+        crate::polkit::command(Path::new(crate::polkit::PKCHECK))
+            .and_then(|mut command| {
+                command
+                    .args([
+                        "--action-id",
+                        "org.freedesktop.policykit.exec",
+                        "--process",
+                        &std::process::id().to_string(),
+                    ])
+                    .status()
+            })
+            .map(|status| status.code())
+            .map_err(|e| e.kind())
+    }
+
+    #[test]
+    fn the_decider_runs_pkcheck_and_no_other_program() {
+        if !landlock_here("the_decider_runs_pkcheck_and_no_other_program") {
+            return;
+        }
+        if !Path::new(crate::polkit::PKCHECK).exists() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped the_decider_runs_pkcheck_and_no_other_program: no {}",
+                crate::polkit::PKCHECK
+            );
+            return;
+        }
+        let outside = ask_pkcheck().expect("pkcheck runs outside the sandbox");
+        let s = scratch("pkcheck");
+        sandboxed(Role::Decider, &s, move || {
+            // The same answer as outside: polkit was reached, not a sandbox refusal (127).
+            assert_eq!(
+                ask_pkcheck(),
+                Ok(outside),
+                "pkcheck under the decider's sandbox"
+            );
+            for other in ["/bin/true", "/usr/bin/env", "/bin/sh"] {
+                let started = std::process::Command::new(other).env_clear().status();
+                assert!(started.is_err(), "the decider started {other}");
+            }
+        });
+    }
+
+    #[test]
     fn every_role_refuses_a_program_and_a_network_socket() {
         use rustix::net::{AddressFamily, SocketType, socket};
+        let landlock = crypthix_hardening::landlock::abi_version().is_some();
         for role in [
             Role::Front,
             Role::KeyHolder,
@@ -365,19 +486,32 @@ mod tests {
                 let tcp = socket(AddressFamily::INET, SocketType::STREAM, None);
                 assert!(tcp.is_err(), "{role:?} made a network socket");
                 let program = std::process::Command::new("/bin/true").spawn();
-                assert!(program.is_err(), "{role:?} started a program");
+                if role == Role::Decider {
+                    // Its filter lets it start `pkcheck`; Landlock refuses any other program.
+                    assert!(program.is_err() || !landlock, "{role:?} started a program");
+                } else {
+                    // The filter refuses (`EPERM`), whatever Landlock does (`EACCES`): these
+                    // processes, the key holder above all (M-56), can start no process at all.
+                    let error = program.expect_err("a process started");
+                    assert_eq!(
+                        error.raw_os_error(),
+                        Some(rustix::io::Errno::PERM.raw_os_error()),
+                        "{role:?}: {error}"
+                    );
+                }
             });
         }
     }
 
     #[test]
-    fn only_the_key_holder_may_make_a_socket_of_its_own() {
+    fn only_the_key_holder_and_the_decider_may_make_a_socket_of_their_own() {
         use rustix::net::{AddressFamily, SocketType, socket};
         for (role, may) in [
             (Role::KeyHolder, true),
+            // `pkcheck`, which runs under the decider's filter, reaches polkit on the system bus.
+            (Role::Decider, true),
             (Role::Front, false),
             (Role::MountProcess, false),
-            (Role::Decider, false),
         ] {
             let s = scratch("sockets");
             sandboxed(role, &s, move || {
