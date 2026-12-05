@@ -109,7 +109,7 @@ fn sleeper() -> Reaped {
     let child = Command::new("sleep")
         .arg("30")
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", "/usr/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
