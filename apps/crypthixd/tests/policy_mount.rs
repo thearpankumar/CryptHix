@@ -205,8 +205,9 @@ fn a_program_the_policy_names_is_served_and_another_is_refused_in_the_answer() {
     let file = fs.lookup(&granted, docs, b"a.txt").expect("looked up").ino;
     let before = reads.load(Ordering::SeqCst);
 
-    // This test's own process is named by no rule: `ask`, which is a refusal until prompts
-    // exist. A refused lookup and attribute read look like a missing entry, a refused open is
+    // This test's own process is named by no rule: `ask`, which is a refusal for every call
+    // that does not hold a request open (a prompt is opened only by an `open` the mount waits
+    // on). A refused lookup and attribute read look like a missing entry, a refused open is
     // `EACCES`, the root's listing leaves the folder out, and the vault is not read for it.
     let other = me(std::process::id());
     assert_eq!(

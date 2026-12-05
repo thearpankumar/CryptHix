@@ -116,7 +116,7 @@ mod tests {
             "a file named in full is named, whatever it is called"
         );
         // Not a sibling, not a file below a name, not another secret of the project: a path
-        // that is no secret is asked about (and so refused until prompts exist), a secret is
+        // that is no secret is asked about (and so a prompt for an open, a refusal for the rest), a secret is
         // denied.
         for other in [
             "home/u/.config/github-mcp/token2",
