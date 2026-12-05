@@ -45,18 +45,6 @@ pub fn check(
         .get("method")
         .and_then(serde_json::Value::as_str)
         .expect("method");
-    let path = |key: &str| {
-        object
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
-    let flag = |key: &str| {
-        object
-            .get(key)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    };
     let (allowed, required) = keys_of(request);
     for key in object.keys() {
         assert!(
@@ -70,6 +58,27 @@ pub fn check(
             "a required key is missing: {key}"
         );
     }
+    check_meaning(object, method, request);
+}
+
+/// What an accepted request means, read from the oracle's object: its method and each value.
+fn check_meaning(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    request: &Request,
+) {
+    let path = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let flag = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
     match request {
         Request::Status => assert_eq!(method, "status"),
         Request::Lock => assert_eq!(method, "lock"),
