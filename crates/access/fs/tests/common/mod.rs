@@ -417,6 +417,14 @@ pub(crate) struct Policy {
     rules: Mutex<Vec<(Vec<u8>, Vec<Operation>, Verdict)>>,
     pub(crate) log: Mutex<Vec<(Vec<u8>, Operation, u32)>>,
     pub(crate) changed: AtomicUsize,
+    /// The questions a request held open for the user's answer asked.
+    pub(crate) waited: Mutex<Vec<(Vec<u8>, Operation)>>,
+    /// What a held-open question ends with, by path; a path not listed gets the rules' answer.
+    pub(crate) answers: Mutex<Vec<(Vec<u8>, Verdict)>>,
+    /// When set, a held-open question parks until something is sent: the user has not answered.
+    pub(crate) gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Set while a held-open question is parked.
+    pub(crate) parked: AtomicUsize,
 }
 
 impl Policy {
@@ -470,6 +478,23 @@ impl Decision for Steered {
             }
         }
         Verdict::Allow
+    }
+
+    fn decide_waiting(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        self.waited.lock().unwrap().push((path.to_vec(), operation));
+        self.parked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(gate) = self.gate.lock().unwrap().as_ref() {
+            let _ = gate.recv();
+        }
+        let answer = self
+            .answers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, v)| *v);
+        answer.unwrap_or_else(|| self.decide(caller, path, operation))
     }
 
     fn class_of(&self, path: &[u8]) -> PathClass {

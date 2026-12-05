@@ -13,18 +13,21 @@
 //! asked about, so with no rule nothing is served.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
-use crypthix_policy::identity::Resolver;
+use crypthix_policy::denylog::{Denial, tagged_hash};
+use crypthix_policy::identity::{ProcessIdentity, Resolver};
+use crypthix_policy::prompts::{MAX_TREE, Request as PromptRequest, Subject, TreeMember};
 use crypthix_policy::rules::{
     self, NormalPath, Policy, PolicyError, Verdict as RuleVerdict, load_policy_file,
 };
 
 /// The policy of one user's mount, with the resolver of its callers.
 pub struct PolicyDecision {
-    policy: Policy,
+    policy: RwLock<Policy>,
     resolver: Mutex<Resolver>,
+    prompts: Arc<PromptState>,
 }
 
 impl PolicyDecision {
@@ -34,12 +37,32 @@ impl PolicyDecision {
     ///
     /// A text when this process's own namespaces cannot be read, so no caller could be placed.
     pub fn new(policy: Policy) -> Result<Self, String> {
+        Self::with_prompts(policy, Arc::new(PromptState::new()))
+    }
+
+    /// As [`new`](Self::new), sharing the decider's prompts and denial log.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    pub fn with_prompts(policy: Policy, prompts: Arc<PromptState>) -> Result<Self, String> {
         let resolver =
             Resolver::new().map_err(|e| format!("the caller's identity cannot be read: {e}"))?;
         Ok(Self {
-            policy,
+            policy: RwLock::new(policy),
             resolver: Mutex::new(resolver),
+            prompts,
         })
+    }
+
+    /// Decides by `policy` from now on: the text an "always" answer wrote, or the defaults after
+    /// a refused file.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the policy, which is a bug.
+    pub fn replace_policy(&self, policy: Policy) {
+        *self.policy.write().expect("the policy is not poisoned") = policy;
     }
 
     /// Decides by the policy file at `file`, owned by `owner` (the daemon's user), or by the
@@ -61,6 +84,23 @@ impl PolicyDecision {
     }
 }
 
+use crate::prompts::PromptState;
+
+/// The code of an operation in a prompt and in a denial summary. The codes are part of what a
+/// log entry says, so they never change: 1 lookup, 2 list, 3 attributes, 4 extended attribute,
+/// 5 read, 6 write, 0 for one this build does not name.
+const fn operation_code(op: rules::Operation) -> u8 {
+    match op {
+        rules::Operation::Lookup => 1,
+        rules::Operation::ListDir => 2,
+        rules::Operation::GetAttr => 3,
+        rules::Operation::GetXattr => 4,
+        rules::Operation::Read => 5,
+        rules::Operation::Write => 6,
+        _ => 0,
+    }
+}
+
 /// The policy's operation for the mount's, or `None` for one it does not know.
 const fn operation(op: Operation) -> Option<rules::Operation> {
     Some(match op {
@@ -76,8 +116,11 @@ const fn operation(op: Operation) -> Option<rules::Operation> {
     })
 }
 
-impl Decision for PolicyDecision {
-    fn decide(&self, caller: &Caller, path: &[u8], op: Operation) -> Verdict {
+impl PolicyDecision {
+    /// The decision for one request. `register` says the asker holds the request open, so an
+    /// `ask` may open a prompt (A3); without it the answers that exist are honoured and
+    /// nothing is opened.
+    fn verdict(&self, caller: &Caller, path: &[u8], op: Operation, register: bool) -> Verdict {
         let Some(op) = operation(op) else {
             return Verdict::Deny;
         };
@@ -102,21 +145,112 @@ impl Decision for PolicyDecision {
                 Verdict::Deny
             };
         }
-        let Ok(path) = NormalPath::parse(path) else {
+        let Ok(normal) = NormalPath::parse(path) else {
             return Verdict::Deny;
         };
-        match self.policy.decide(&identity, &path, op).verdict {
+        let verdict = self
+            .policy
+            .read()
+            .expect("the policy is not poisoned")
+            .decide(&identity, &normal, op)
+            .verdict;
+        match verdict {
             RuleVerdict::Allow => Verdict::Allow,
-            RuleVerdict::Ask => Verdict::Ask,
-            _ => Verdict::Deny,
+            RuleVerdict::Ask => self.asked(&identity, caller, path, op, register),
+            _ => {
+                self.denied(&identity, path, op);
+                Verdict::Deny
+            }
         }
+    }
+
+    /// An `ask` of the policy: a metadata call is refused (a prompt for a listing would only
+    /// teach the user to click), anything else meets the answers the user already gave or opens
+    /// a prompt.
+    fn asked(
+        &self,
+        identity: &ProcessIdentity,
+        caller: &Caller,
+        path: &[u8],
+        op: rules::Operation,
+        register: bool,
+    ) -> Verdict {
+        if op.is_metadata() {
+            return Verdict::Deny;
+        }
+        let subject = Subject {
+            uid: caller.uid,
+            pid: identity.pid,
+            start_ticks: identity.start_ticks,
+            program: *identity.program.hash.as_bytes(),
+            exe_path: identity.exe_path.clone(),
+            tree: identity
+                .ancestors
+                .iter()
+                .take(MAX_TREE)
+                .map(|a| TreeMember {
+                    program: *a.program.hash.as_bytes(),
+                    exe_path: Vec::new(),
+                })
+                .collect(),
+            path: path.to_vec(),
+            operation: operation_code(op),
+        };
+        let now = self.prompts.now_ms();
+        let answer = if register {
+            Some(self.prompts.queue.request(&subject, now))
+        } else {
+            self.prompts.queue.check(&subject, now)
+        };
+        match answer {
+            Some(PromptRequest::Granted) => Verdict::Allow,
+            Some(PromptRequest::Pending(_)) | None => Verdict::Ask,
+            Some(_) => {
+                self.denied(identity, path, op);
+                Verdict::Deny
+            }
+        }
+    }
+
+    /// Counts a denial for the deny log: hashes only, bounded by the aggregator (A4).
+    fn denied(&self, identity: &ProcessIdentity, path: &[u8], op: rules::Operation) {
+        let tree: Vec<[u8; 32]> = identity
+            .ancestors
+            .iter()
+            .take(MAX_TREE)
+            .map(|a| *a.program.hash.as_bytes())
+            .collect();
+        self.prompts.deny(&Denial {
+            program: *identity.program.hash.as_bytes(),
+            path: tagged_hash("path", path),
+            operation: operation_code(op),
+            tree: &tree,
+        });
+    }
+}
+
+impl Decision for PolicyDecision {
+    fn decide(&self, caller: &Caller, path: &[u8], op: Operation) -> Verdict {
+        self.verdict(caller, path, op, false)
+    }
+
+    /// In the decider this does not wait: it opens the prompt and answers `Ask` at once, and
+    /// the mount process, which holds the request open, asks again until the user answers or
+    /// the wait is over ([`crate::decider::AskedDecision`]).
+    fn decide_waiting(&self, caller: &Caller, path: &[u8], op: Operation) -> Verdict {
+        self.verdict(caller, path, op, true)
     }
 
     fn class_of(&self, path: &[u8]) -> PathClass {
         if path.is_empty() {
             return PathClass::Ordinary;
         }
-        match NormalPath::parse(path).map(|p| self.policy.class_of(&p)) {
+        match NormalPath::parse(path).map(|p| {
+            self.policy
+                .read()
+                .expect("the policy is not poisoned")
+                .class_of(&p)
+        }) {
             // The uncompressed class has no writer option yet (R-35 (8)): stored as ordinary.
             Ok(rules::PathClass::Ordinary | rules::PathClass::Uncompressed) => PathClass::Ordinary,
             // A path the policy cannot read is treated as the stricter class.
@@ -176,6 +310,120 @@ mod tests {
             Verdict::Deny
         );
         assert_eq!(decision.class_of(b"a//b"), PathClass::Secret);
+    }
+
+    fn with_prompts() -> (PolicyDecision, Arc<PromptState>) {
+        let prompts = Arc::new(PromptState::new());
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        (decision, prompts)
+    }
+
+    #[test]
+    fn an_ask_opens_a_prompt_only_for_a_request_that_waits_and_names_the_asker() {
+        let (decision, prompts) = with_prompts();
+        let uid = me().uid;
+        // A request that cannot wait opens nothing.
+        assert_eq!(
+            decision.decide(&me(), b"src/a.rs", Operation::Read),
+            Verdict::Ask
+        );
+        assert_eq!(prompts.queue.list(uid, prompts.now_ms()).len(), 0);
+        // One that waits opens one prompt, however often it asks again.
+        for _ in 0..3 {
+            assert_eq!(
+                decision.decide_waiting(&me(), b"src/a.rs", Operation::Read),
+                Verdict::Ask
+            );
+        }
+        let open = prompts.queue.list(uid, prompts.now_ms());
+        assert_eq!(open.len(), 1);
+        let subject = &open[0].subject;
+        assert_eq!(subject.pid, std::process::id());
+        assert_eq!(subject.path, b"src/a.rs");
+        assert_eq!(subject.operation, 5, "a read");
+        assert!(subject.exe_path.ends_with(b"crypthixd") || !subject.exe_path.is_empty());
+        assert_ne!(subject.program, [0; 32]);
+    }
+
+    #[test]
+    fn a_metadata_request_that_is_asked_about_is_refused_and_opens_no_prompt() {
+        let (decision, prompts) = with_prompts();
+        for op in [Operation::Lookup, Operation::GetAttr, Operation::List] {
+            assert_eq!(
+                decision.decide_waiting(&me(), b"src/a.rs", op),
+                Verdict::Deny,
+                "{op:?}"
+            );
+        }
+        assert_eq!(prompts.queue.list(me().uid, prompts.now_ms()).len(), 0);
+    }
+
+    #[test]
+    fn the_answer_to_a_prompt_decides_the_next_request_of_that_process() {
+        use crypthix_policy::prompts::Resolution;
+        let (decision, prompts) = with_prompts();
+        let uid = me().uid;
+        for (resolution, verdict) in [
+            (Resolution::Allow, Verdict::Allow),
+            (Resolution::Deny, Verdict::Deny),
+        ] {
+            let path: &[u8] = if resolution == Resolution::Allow {
+                b"one.txt"
+            } else {
+                b"two.txt"
+            };
+            assert_eq!(
+                decision.decide_waiting(&me(), path, Operation::Read),
+                Verdict::Ask
+            );
+            let id = prompts.queue.list(uid, prompts.now_ms())[0].id;
+            prompts
+                .queue
+                .resolve(id, uid, resolution, prompts.now_ms())
+                .expect("resolves");
+            assert_eq!(decision.decide(&me(), path, Operation::Read), verdict);
+            assert_eq!(
+                decision.decide_waiting(&me(), path, Operation::Read),
+                verdict
+            );
+            // Bound to the operation: another operation on the same path is asked again.
+            if resolution == Resolution::Allow {
+                assert_eq!(decision.decide(&me(), path, Operation::Write), Verdict::Ask);
+            }
+        }
+    }
+
+    #[test]
+    fn denials_are_counted_for_the_log_by_hashes_and_never_as_one_entry_each() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::clone(&now);
+        let prompts = Arc::new(PromptState::with_clock(Box::new(move || {
+            clock.load(std::sync::atomic::Ordering::SeqCst)
+        })));
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        for _ in 0..1_000 {
+            assert_eq!(
+                decision.decide(&me(), b".env", Operation::Read),
+                Verdict::Deny
+            );
+        }
+        assert_eq!(
+            prompts.take_summaries().len(),
+            0,
+            "the window is still open"
+        );
+        now.store(61_000, std::sync::atomic::Ordering::SeqCst);
+        let summaries = prompts.take_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].count, 1_000);
+        assert_eq!(summaries[0].operation, 5);
+        assert_eq!(
+            summaries[0].path,
+            crypthix_policy::denylog::tagged_hash("path", b".env"),
+            "a hash, never the path"
+        );
     }
 
     #[test]

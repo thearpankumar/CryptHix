@@ -137,6 +137,38 @@ impl PromptQueue {
             .retain(|p| now.saturating_sub(p.opened) < millis(PENDING_TTL));
     }
 
+    /// Whether `subject` already has an answer at `now`: [`Request::Denied`] for a remembered
+    /// denial, [`Request::Granted`] for an allow-once, else `None`. It opens no prompt, so a
+    /// request that cannot wait (a metadata call, a request the mount does not hold open) can
+    /// honour the answers without asking.
+    pub fn check(&self, subject: &Subject, now: u64) -> Option<Request> {
+        let mut state = self.state();
+        Self::prune(&mut state, now);
+        Self::answered(&state, subject)
+    }
+
+    fn answered(state: &State, subject: &Subject) -> Option<Request> {
+        if state
+            .denied
+            .iter()
+            .any(|d| d.uid == subject.uid && d.program == subject.program && d.path == subject.path)
+        {
+            return Some(Request::Denied);
+        }
+        state
+            .once
+            .iter()
+            .any(|g| {
+                g.uid == subject.uid
+                    && g.program == subject.program
+                    && g.path == subject.path
+                    && g.operation == subject.operation
+                    && g.pid == subject.pid
+                    && g.start_ticks == subject.start_ticks
+            })
+            .then_some(Request::Granted)
+    }
+
     /// What a request of `subject` meets at `now`. A grant or a denial is looked up first; then
     /// an open prompt of the same process, path and operation is reused; else a prompt is opened
     /// within the bounds.
@@ -148,22 +180,8 @@ impl PromptQueue {
         }
         let mut state = self.state();
         Self::prune(&mut state, now);
-        if state
-            .denied
-            .iter()
-            .any(|d| d.uid == subject.uid && d.program == subject.program && d.path == subject.path)
-        {
-            return Request::Denied;
-        }
-        if state.once.iter().any(|g| {
-            g.uid == subject.uid
-                && g.program == subject.program
-                && g.path == subject.path
-                && g.operation == subject.operation
-                && g.pid == subject.pid
-                && g.start_ticks == subject.start_ticks
-        }) {
-            return Request::Granted;
+        if let Some(answer) = Self::answered(&state, subject) {
+            return answer;
         }
         if let Some(p) = state.pending.iter().find(|p| {
             p.subject.uid == subject.uid
@@ -487,6 +505,27 @@ mod tests {
             q.resolve(id, 1000, Resolution::Allow, late),
             Err(AnswerError::Unknown)
         );
+    }
+
+    #[test]
+    fn a_check_honours_answers_and_never_opens_a_prompt() {
+        let q = PromptQueue::new();
+        let s = subject(1000, 1, 10, "a");
+        assert_eq!(q.check(&s, 0), None);
+        assert_eq!(q.list(1000, 0).len(), 0, "a check opens nothing");
+        let Request::Pending(id) = q.request(&s, 0) else {
+            panic!("a prompt opens");
+        };
+        assert_eq!(q.check(&s, 0), None, "an open prompt is no answer");
+        q.resolve(id, 1000, Resolution::Allow, 0).expect("resolves");
+        assert_eq!(q.check(&s, 1), Some(Request::Granted));
+        assert_eq!(q.check(&s, 1_000_000), None, "a grant ends");
+        let d = subject(1000, 2, 11, "b");
+        let Request::Pending(id) = q.request(&d, 0) else {
+            panic!("a prompt opens");
+        };
+        q.resolve(id, 1000, Resolution::Deny, 0).expect("resolves");
+        assert_eq!(q.check(&d, 5), Some(Request::Denied));
     }
 
     #[test]

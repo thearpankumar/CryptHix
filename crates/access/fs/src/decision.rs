@@ -83,8 +83,8 @@ pub enum Verdict {
     Allow,
     /// Refuse.
     Deny,
-    /// Ask the user. A request of the kernel cannot wait for an answer, so the mount treats
-    /// this as a refusal until prompts exist (A3).
+    /// Ask the user. Only an open waits for the answer ([`Decision::decide_waiting`]); every
+    /// other request of the kernel treats this as a refusal.
     Ask,
 }
 
@@ -103,6 +103,14 @@ pub enum PathClass {
 pub trait Decision: Send + Sync {
     /// May `caller` do `operation` to `path` (relative to the vault root, `b""` for the root)?
     fn decide(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict;
+
+    /// As [`decide`](Self::decide), for a request the mount holds open while the user answers a
+    /// prompt (A3): an implementation that prompts waits here, for a bounded time, and returns
+    /// `Ask` when none came. It is called with no lock of the mount held, so other requests are
+    /// served meanwhile. The default does not wait.
+    fn decide_waiting(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        self.decide(caller, path, operation)
+    }
 
     /// The class a new file at `path` gets. A file that exists keeps its stored class: it stays
     /// secret if it is, whatever this says.

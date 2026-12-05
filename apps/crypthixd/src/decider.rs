@@ -29,6 +29,7 @@ use crypthix_api::internal::HolderReply;
 use crypthix_api::request::ErrorCode;
 use crypthix_api::vault_channel::{MAX_QUESTION, MAX_REASON, MAX_RULING, Question, Ruling};
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
+use crypthix_policy::prompts::PROMPT_WAIT;
 
 use crate::layout::StoreRoot;
 use crate::policy::PolicyDecision;
@@ -100,11 +101,16 @@ pub fn answer<D: Decision>(stream: &UnixStream, decision: &D) -> io::Result<()> 
                 gid,
                 op,
                 path,
+                wait,
             }) => {
                 let caller = Caller { pid, uid, gid };
-                let verdict = OPS
-                    .get(usize::from(op))
-                    .map_or(Verdict::Deny, |op| decision.decide(&caller, &path, *op));
+                let verdict = OPS.get(usize::from(op)).map_or(Verdict::Deny, |op| {
+                    if wait {
+                        decision.decide_waiting(&caller, &path, *op)
+                    } else {
+                        decision.decide(&caller, &path, *op)
+                    }
+                });
                 match verdict {
                     Verdict::Allow => Ruling::Allow,
                     Verdict::Ask => Ruling::Ask,
@@ -218,7 +224,12 @@ fn load(root: &StoreRoot, live: &Arc<AtomicUsize>, owner: u32, channel: OwnedFd)
 /// channel. A channel that fails is closed for good, and every later question is refused.
 pub struct AskedDecision {
     channel: Mutex<Option<UnixStream>>,
+    wait: Duration,
+    poll: Duration,
 }
+
+/// How often a held-open request asks again while its prompt is open.
+const POLL: Duration = Duration::from_millis(250);
 
 impl AskedDecision {
     /// Opens a channel for `owner`'s mount: the decider loads that user's policy for it.
@@ -252,7 +263,18 @@ impl AskedDecision {
     pub const fn over(channel: UnixStream) -> Self {
         Self {
             channel: Mutex::new(Some(channel)),
+            wait: PROMPT_WAIT,
+            poll: POLL,
         }
+    }
+
+    /// The same decision with another bound on the wait for an answer and another time between
+    /// the asks (tests).
+    #[must_use]
+    pub const fn with_wait(mut self, wait: Duration, poll: Duration) -> Self {
+        self.wait = wait;
+        self.poll = poll;
+        self
     }
 
     fn ask(&self, question: &Question) -> Option<Ruling> {
@@ -272,25 +294,20 @@ impl AskedDecision {
 
 impl Decision for AskedDecision {
     fn decide(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
-        let Some(op) = op_code(operation) else {
-            return Verdict::Deny;
-        };
-        let question = Question::Decide {
-            pid: caller.pid,
-            uid: caller.uid,
-            gid: caller.gid,
-            op,
-            path: path.to_vec(),
-        };
-        match self.ask(&question) {
-            Some(Ruling::Allow) => Verdict::Allow,
-            Some(Ruling::Ask) => Verdict::Ask,
-            Some(Ruling::Deny) => Verdict::Deny,
-            // Anything else breaks the protocol: the channel is closed for good.
-            _ => {
-                self.close();
-                Verdict::Deny
+        self.ask_decider(caller, path, operation, false)
+    }
+
+    /// Asks again, holding no lock but this channel's for the length of one question, until the
+    /// user has answered or [`PROMPT_WAIT`] is over; the last `Ask` is then a refusal for the
+    /// mount (EACCES) and the prompt stays open for the user (A3).
+    fn decide_waiting(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        let started = std::time::Instant::now();
+        loop {
+            let verdict = self.ask_decider(caller, path, operation, true);
+            if verdict != Verdict::Ask || started.elapsed() >= self.wait {
+                return verdict;
             }
+            std::thread::sleep(self.poll);
         }
     }
 
@@ -307,6 +324,36 @@ impl Decision for AskedDecision {
 }
 
 impl AskedDecision {
+    fn ask_decider(
+        &self,
+        caller: &Caller,
+        path: &[u8],
+        operation: Operation,
+        wait: bool,
+    ) -> Verdict {
+        let Some(op) = op_code(operation) else {
+            return Verdict::Deny;
+        };
+        let question = Question::Decide {
+            pid: caller.pid,
+            uid: caller.uid,
+            gid: caller.gid,
+            op,
+            path: path.to_vec(),
+            wait,
+        };
+        match self.ask(&question) {
+            Some(Ruling::Allow) => Verdict::Allow,
+            Some(Ruling::Ask) => Verdict::Ask,
+            Some(Ruling::Deny) => Verdict::Deny,
+            // Anything else breaks the protocol: the channel is closed for good.
+            _ => {
+                self.close();
+                Verdict::Deny
+            }
+        }
+    }
+
     fn close(&self) {
         if let Ok(mut held) = self.channel.lock() {
             *held = None;
@@ -386,6 +433,101 @@ mod tests {
         let _theirs = liar.join().expect("joins");
         assert_eq!(asked.decide(&who(7), b"ok", Operation::Read), Verdict::Deny);
         assert_eq!(asked.class_of(b"plain"), PathClass::Secret);
+    }
+
+    /// A decider that answers `Ask` to the first `asks` held-open questions and `Allow` after,
+    /// and counts what it was asked.
+    struct Slow {
+        asks: std::sync::atomic::AtomicUsize,
+        waiting: std::sync::atomic::AtomicUsize,
+        plain: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Decision for Slow {
+        fn decide(&self, _: &Caller, _: &[u8], _: Operation) -> Verdict {
+            self.plain.fetch_add(1, Ordering::SeqCst);
+            Verdict::Ask
+        }
+
+        fn decide_waiting(&self, _: &Caller, _: &[u8], _: Operation) -> Verdict {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            if self.asks.load(Ordering::SeqCst) == 0 {
+                Verdict::Allow
+            } else {
+                self.asks.fetch_sub(1, Ordering::SeqCst);
+                Verdict::Ask
+            }
+        }
+
+        fn class_of(&self, _: &[u8]) -> PathClass {
+            PathClass::Ordinary
+        }
+    }
+
+    fn slow(asks: usize) -> Arc<Slow> {
+        Arc::new(Slow {
+            asks: AtomicUsize::new(asks),
+            waiting: AtomicUsize::new(0),
+            plain: AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn a_held_open_request_asks_again_until_the_answer_comes_and_a_plain_one_never_waits() {
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let decider = slow(3);
+        let shared = Arc::clone(&decider);
+        let server = std::thread::spawn(move || answer(&theirs, &*shared));
+        let asked =
+            AskedDecision::over(ours).with_wait(Duration::from_secs(5), Duration::from_millis(1));
+        let who = Caller {
+            pid: 1,
+            uid: 2,
+            gid: 3,
+        };
+        assert_eq!(asked.decide(&who, b"a", Operation::Read), Verdict::Ask);
+        assert_eq!(decider.waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            asked.decide_waiting(&who, b"a", Operation::Read),
+            Verdict::Allow
+        );
+        assert_eq!(
+            decider.waiting.load(Ordering::SeqCst),
+            4,
+            "three asks, then the answer"
+        );
+        drop(asked);
+        server.join().expect("joins").expect("served");
+    }
+
+    #[test]
+    fn the_wait_for_an_answer_is_bounded_and_ends_in_ask() {
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let decider = slow(usize::MAX);
+        let shared = Arc::clone(&decider);
+        let server = std::thread::spawn(move || answer(&theirs, &*shared));
+        let asked = AskedDecision::over(ours)
+            .with_wait(Duration::from_millis(60), Duration::from_millis(5));
+        let who = Caller {
+            pid: 1,
+            uid: 2,
+            gid: 3,
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            asked.decide_waiting(&who, b"a", Operation::Read),
+            Verdict::Ask
+        );
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(60), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        drop(asked);
+        server.join().expect("joins").expect("served");
+    }
+
+    #[test]
+    fn the_wait_is_thirty_seconds() {
+        assert_eq!(PROMPT_WAIT, Duration::from_secs(30));
     }
 
     #[test]

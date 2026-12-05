@@ -611,6 +611,10 @@ pub enum Question {
         op: u8,
         /// The path in the vault.
         path: Vec<u8>,
+        /// Whether the asker holds the request open for the user's answer: only then does an
+        /// `ask` verdict open a prompt (A3). A request that cannot wait gets the answers that
+        /// exist and opens nothing.
+        wait: bool,
     },
     /// The class of `path`.
     Classify(Vec<u8>),
@@ -654,11 +658,12 @@ impl Question {
                 gid,
                 op,
                 path,
+                wait,
             } => {
                 if *op > MAX_OP {
                     return Err(InternalError);
                 }
-                out.push(2);
+                out.push(if *wait { 4 } else { 2 });
                 out.extend_from_slice(&pid.to_be_bytes());
                 out.extend_from_slice(&uid.to_be_bytes());
                 out.extend_from_slice(&gid.to_be_bytes());
@@ -685,7 +690,7 @@ impl Question {
         let mut r = Reader(bytes);
         let question = match r.u8()? {
             1 => Question::Load { owner: r.u32()? },
-            2 => {
+            tag @ (2 | 4) => {
                 let pid = r.u32()?;
                 let uid = r.u32()?;
                 let gid = r.u32()?;
@@ -699,6 +704,7 @@ impl Question {
                     gid,
                     op,
                     path: r.bytes(MAX_PATH)?,
+                    wait: tag == 4,
                 }
             }
             3 => Question::Classify(r.bytes(MAX_PATH)?),
@@ -975,6 +981,15 @@ mod tests {
                 gid: 100,
                 op: MAX_OP,
                 path: vec![b'a'; MAX_PATH],
+                wait: false,
+            },
+            Question::Decide {
+                pid: 7,
+                uid: 1000,
+                gid: 100,
+                op: 3,
+                path: b"a".to_vec(),
+                wait: true,
             },
             Question::Classify(Vec::new()),
         ];
@@ -1016,6 +1031,7 @@ mod tests {
             gid: 1,
             op,
             path: Vec::new(),
+            wait: false,
         };
         assert_eq!(decide(MAX_OP + 1).encode(), Err(InternalError));
         let mut over = decide(0).encode().expect("fits");

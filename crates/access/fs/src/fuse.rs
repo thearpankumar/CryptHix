@@ -138,6 +138,9 @@ fn caller_of(req: &Request) -> Option<Caller> {
     })
 }
 
+/// The threads that read the kernel's requests of one mount.
+pub const SESSION_THREADS: usize = 4;
+
 /// Wraps an existing `/dev/fuse` descriptor, handed over by the helper that mounted, in a
 /// session. Every user is let through to the handlers (the kernel already keeps all but the
 /// mount's owner out, and the handlers check again): `SessionACL::All` is not `allow_other`
@@ -150,7 +153,12 @@ pub fn session<B: FsBackend + 'static, D: Decision + 'static>(
     fs: FuseFs<B, D>,
     device: OwnedFd,
 ) -> std::io::Result<Session<FuseFs<B, D>>> {
-    Session::from_fd(fs, device, SessionACL::All, Config::default())
+    // More than one thread, so an open that waits for the user's answer (A3) does not hold up
+    // the other requests of the mount: the handlers keep their state behind one lock that a
+    // waiting open does not hold.
+    let mut config = Config::default();
+    config.n_threads = Some(SESSION_THREADS);
+    Session::from_fd(fs, device, SessionACL::All, config)
 }
 
 /// Tells the kernel to drop what it holds of the inodes the policy's change touches: their

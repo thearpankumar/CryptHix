@@ -450,3 +450,60 @@ fn a_changed_policy_names_the_inodes_to_drop() {
     let named = rig.fs.policy_changed();
     assert!(named.contains(&a) && named.contains(&top), "{named:?}");
 }
+
+#[test]
+fn an_open_that_is_asked_about_waits_for_the_answer_and_follows_it() {
+    for (answer, opened) in [(Verdict::Allow, true), (Verdict::Deny, false)] {
+        let rig = populated();
+        let file = rig.ino("docs/a.txt");
+        rig.policy.rule("docs/a.txt", &[], Verdict::Ask);
+        rig.policy
+            .answers
+            .lock()
+            .unwrap()
+            .push((b"docs/a.txt".to_vec(), answer));
+        let result = rig.fs.open(&owner(), file, OpenFlags::default());
+        assert_eq!(result.is_ok(), opened, "{answer:?}");
+        if !opened {
+            assert_eq!(result.map(|_| ()), Err(Errno::EACCES));
+        }
+        let waited = rig.policy.waited.lock().unwrap().clone();
+        assert_eq!(
+            waited,
+            vec![(b"docs/a.txt".to_vec(), Operation::Read)],
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_open_does_not_hold_up_another_request() {
+    let rig = populated();
+    let file = rig.ino("docs/a.txt");
+    let other = rig.ino("top.txt");
+    rig.policy.rule("docs/a.txt", &[], Verdict::Ask);
+    let (release, gate) = std::sync::mpsc::channel();
+    *rig.policy.gate.lock().unwrap() = Some(gate);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| rig.fs.open(&owner(), file, OpenFlags::default()));
+        while rig.policy.parked.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        // The open is parked on the user: other requests of the mount are answered meanwhile.
+        assert!(rig.fs.getattr(&owner(), other).is_ok());
+        assert!(rig.fs.open(&owner(), other, OpenFlags::default()).is_ok());
+        release.send(()).unwrap();
+        assert_eq!(waiting.join().unwrap().map(|_| ()), Err(Errno::EACCES));
+    });
+}
+
+#[test]
+fn only_an_open_waits_and_a_metadata_request_that_is_asked_about_never_does() {
+    let rig = populated();
+    let dir = rig.ino("docs");
+    rig.policy.rule("docs", &[], Verdict::Ask);
+    let _ = rig.fs.lookup(&owner(), ROOT, b"docs");
+    let _ = rig.fs.opendir(&owner(), dir);
+    let _ = rig.fs.getattr(&owner(), dir);
+    assert_eq!(rig.policy.waited.lock().unwrap().len(), 0);
+}

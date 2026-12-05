@@ -155,6 +155,16 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         self.decision.decide(caller, path, op) == Verdict::Allow
     }
 
+    /// Whether `op` on `path` is allowed, waiting for the user's answer when the policy asks
+    /// (`Ask` after the wait is a refusal). Never call it with the state locked.
+    fn permitted(&self, caller: &Caller, path: &[u8], op: Operation) -> bool {
+        match self.decision.decide(caller, path, op) {
+            Verdict::Allow => true,
+            Verdict::Ask => self.decision.decide_waiting(caller, path, op) == Verdict::Allow,
+            _ => false,
+        }
+    }
+
     /// The attributes of an inode as they are now.
     pub(crate) fn attr_of(&self, ino: u64, inode: &Inode) -> Attr {
         let (size, mode) = match inode.kind() {
@@ -447,9 +457,19 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             NodeKind::File => {}
         }
         let path = inode.path.clone();
-        if !self.allowed(caller, &path, Operation::Read)
-            || (flags.write && !self.allowed(caller, &path, Operation::Write))
-        {
+        // The policy is asked with the state unlocked: a program that is asked about waits for
+        // the user here, and the rest of the mount goes on meanwhile (A3).
+        drop(state);
+        let mut permitted = self.permitted(caller, &path, Operation::Read);
+        if flags.write {
+            permitted = permitted && self.permitted(caller, &path, Operation::Write);
+        }
+        let mut state = self.lock();
+        self.refresh(&mut state, ino)?;
+        let inode = state.inodes.get(&ino).ok_or(Errno::ENOENT)?;
+        if !permitted || inode.path != path {
+            // Refused, or the file moved or went while the user was asked: this open is not the
+            // one that was decided.
             return Err(Errno::EACCES);
         }
         if flags.truncate {
