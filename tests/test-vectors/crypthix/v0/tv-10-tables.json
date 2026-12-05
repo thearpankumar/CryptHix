@@ -1191,6 +1191,18 @@
         },
         {
           "tcId": 75,
+          "comment": "a meta key of kind 7, a snapshot node, is located (v0.53)",
+          "flags": [
+            "LocKeyShape"
+          ],
+          "inputs": {
+            "structure": "location-entry",
+            "cbor": "a2205821070707070707070707070707070707070707070707070707070707070707070707215005050505050505050505050505050505"
+          },
+          "expect": "Ok"
+        },
+        {
+          "tcId": 76,
           "comment": "a 32-byte key",
           "flags": [
             "LocKeyShape"
@@ -1202,7 +1214,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 76,
+          "tcId": 77,
           "comment": "a 34-byte key",
           "flags": [
             "LocKeyShape"
@@ -1214,7 +1226,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 77,
+          "tcId": 78,
           "comment": "a meta key of kind 1",
           "flags": [
             "LocKeyShape"
@@ -1222,18 +1234,6 @@
           "inputs": {
             "structure": "location-entry",
             "cbor": "a2205821010707070707070707070707070707070707070707070707070707070707070707215005050505050505050505050505050505"
-          },
-          "expect": "Schema"
-        },
-        {
-          "tcId": 78,
-          "comment": "a meta key of kind 7",
-          "flags": [
-            "LocKeyShape"
-          ],
-          "inputs": {
-            "structure": "location-entry",
-            "cbor": "a2205821070707070707070707070707070707070707070707070707070707070707070707215005050505050505050505050505050505"
           },
           "expect": "Schema"
         },

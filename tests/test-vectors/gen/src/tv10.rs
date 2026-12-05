@@ -343,17 +343,23 @@ fn structure_tests() -> Vec<TestCase> {
         )),
         "Ok",
     ));
+    tests.push(parse(
+        "location-entry",
+        "a meta key of kind 7, a snapshot node, is located (v0.53)",
+        "LocKeyShape",
+        map(&with(
+            &location_fields(),
+            -1,
+            bstr(&[&[7u8][..], &[7; 32]].concat()),
+        )),
+        "Ok",
+    ));
     for (comment, key, expect) in [
         ("a 32-byte key", [&[2u8][..], &[7; 31]].concat(), "Schema"),
         ("a 34-byte key", [&[2u8][..], &[7; 33]].concat(), "Schema"),
         (
             "a meta key of kind 1",
             [&[1u8][..], &[7; 32]].concat(),
-            "Schema",
-        ),
-        (
-            "a meta key of kind 7",
-            [&[7u8][..], &[7; 32]].concat(),
             "Schema",
         ),
         (

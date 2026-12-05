@@ -1127,8 +1127,8 @@ fn open_tests(seed: &[u8; 32]) -> Vec<TestCase> {
             [&[1u8][..], id_a, id_a].concat(),
         ),
         (
-            2,
-            "a location key of 33 bytes that starts with 0x07",
+            1,
+            "a location key of 33 bytes that starts with 0x07 in a data pack",
             "Schema",
             [&[7u8][..], id_a, id_a].concat(),
         ),
@@ -1180,10 +1180,16 @@ fn open_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "LocKeyShape",
         "Ok",
     ));
-    // Kind 0x08, a garbage-collection candidate node, is a meta kind since v0.25, and 0x07
-    // beside it is not.
+    // Kind 0x08, a garbage-collection candidate node, is a meta kind since v0.25, and 0x07, a
+    // snapshot node, since v0.53.
     tests.push(Open::new(r, 2, &[edge(6, 0), edge(8, 1)], rand()).case(
         "a meta key of kind 0x08, a candidate node, in a meta pack",
+        "LocKeyShape",
+        "Ok",
+    ));
+
+    tests.push(Open::new(r, 2, &[edge(6, 0), edge(7, 1)], rand()).case(
+        "a meta key of kind 0x07, a snapshot node, in a meta pack",
         "LocKeyShape",
         "Ok",
     ));
@@ -1447,7 +1453,7 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
         (
             "LocKeyShape",
             &["FS-60", "FS-58", "T-39"],
-            "a location key is 49 bytes starting 0x01 in a data pack or 33 bytes starting 0x02 to 0x06 or 0x08 in a meta pack",
+            "a location key is 49 bytes starting 0x01 in a data pack or 33 bytes starting 0x02 to 0x08 in a meta pack",
         ),
         (
             "LocKeyZero",

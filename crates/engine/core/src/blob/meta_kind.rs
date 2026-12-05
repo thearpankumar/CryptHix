@@ -15,6 +15,9 @@ pub enum MetaKind {
     /// 0x08: a GC-candidate node, sealed under `K_loc_e`; the kind byte keeps it apart from
     /// location nodes.
     GcCandidate,
+    /// 0x07: a snapshot node, sealed under `K_loc_e` like the candidate node, with its own kind
+    /// byte in the AAD (format spec 10.4, FS-57).
+    Snapshot,
 }
 
 impl MetaKind {
@@ -27,11 +30,11 @@ impl MetaKind {
             MetaKind::Location => 0x05,
             MetaKind::PackTable => 0x06,
             MetaKind::GcCandidate => 0x08,
+            MetaKind::Snapshot => 0x07,
         }
     }
 
-    /// The kind a byte names; `None` for data (0x01), manifest (0x02), the reserved snapshot
-    /// node (0x07) and anything unknown. For the unit tests and, with the `vectors` feature, the
+    /// The kind a byte names; `None` for data (0x01), manifest (0x02) and anything unknown. For the unit tests and, with the `vectors` feature, the
     /// test-vector runners.
     #[cfg(any(test, feature = "vectors"))]
     #[must_use]
@@ -42,6 +45,7 @@ impl MetaKind {
             0x05 => Some(MetaKind::Location),
             0x06 => Some(MetaKind::PackTable),
             0x08 => Some(MetaKind::GcCandidate),
+            0x07 => Some(MetaKind::Snapshot),
             _ => None,
         }
     }
@@ -52,12 +56,13 @@ mod tests {
     use super::*;
 
     /// Every kind, in code order.
-    const ALL: [MetaKind; 5] = [
+    const ALL: [MetaKind; 6] = [
         MetaKind::Index,
         MetaKind::KeyTable,
         MetaKind::Location,
         MetaKind::PackTable,
         MetaKind::GcCandidate,
+        MetaKind::Snapshot,
     ];
 
     #[test]
@@ -66,8 +71,8 @@ mod tests {
             assert_eq!(MetaKind::from_code(kind.code()), Some(kind));
         }
         let known: Vec<u8> = ALL.iter().map(|kind| kind.code()).collect();
-        assert_eq!(known, [3, 4, 5, 6, 8]);
-        for code in [0, 1, 2, 7, 9, 0xFF] {
+        assert_eq!(known, [3, 4, 5, 6, 8, 7]);
+        for code in [0, 1, 2, 9, 0xFF] {
             assert_eq!(MetaKind::from_code(code), None, "{code}");
         }
     }

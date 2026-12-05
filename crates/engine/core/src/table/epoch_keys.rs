@@ -23,6 +23,7 @@ pub struct EpochKeys {
     location: MetaKey,
     pack_table: MetaKey,
     gc_candidate: MetaKey,
+    snapshot: MetaKey,
     wraps: WrapKeys,
 }
 
@@ -46,6 +47,7 @@ impl EpochKeys {
             location: meta(MetaKind::Location)?,
             pack_table: meta(MetaKind::PackTable)?,
             gc_candidate: meta(MetaKind::GcCandidate)?,
+            snapshot: meta(MetaKind::Snapshot)?,
             wraps: WrapKeys::derive(kek, vault_id, epoch)?,
         })
     }
@@ -67,7 +69,7 @@ impl EpochKeys {
     ///
     /// # Errors
     ///
-    /// [`FormatError::MissingKey`] for any other kind (a snapshot node, a manifest and anything unknown have no key here),
+    /// [`FormatError::MissingKey`] for any other kind (a manifest and anything unknown have no key here),
     /// never a stand-in key (FS-30).
     pub fn meta_key(&self, kind: MetaKind) -> Result<&MetaKey, FormatError> {
         match kind {
@@ -76,6 +78,7 @@ impl EpochKeys {
             MetaKind::Location => Ok(&self.location),
             MetaKind::PackTable => Ok(&self.pack_table),
             MetaKind::GcCandidate => Ok(&self.gc_candidate),
+            MetaKind::Snapshot => Ok(&self.snapshot),
         }
     }
 
