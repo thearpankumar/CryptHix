@@ -40,6 +40,17 @@ pub enum PolicyError {
         /// The rule.
         rule: u32,
     },
+    /// An MCP profile has no usable name or secret (T-72).
+    Mcp {
+        /// The profile.
+        rule: u32,
+    },
+    /// A secret of an MCP profile has a wildcard, a class, a brace or an escape in it: a profile
+    /// names its secrets in full and never matches them (T-72).
+    McpGlob {
+        /// The profile.
+        rule: u32,
+    },
     /// The file is not owned by the daemon, is writable by others, is a link, or is in a
     /// directory others can write (M-7).
     Untrusted,
@@ -60,6 +71,10 @@ impl fmt::Display for PolicyError {
             PolicyError::Project { rule } => write!(f, "invalid project in rule {rule}"),
             PolicyError::Program { rule } => write!(f, "invalid program in entry {rule}"),
             PolicyError::Undeclared { rule } => write!(f, "undeclared hash program in rule {rule}"),
+            PolicyError::Mcp { rule } => write!(f, "invalid MCP profile {rule}"),
+            PolicyError::McpGlob { rule } => {
+                write!(f, "MCP profile {rule} names a secret with a wildcard")
+            }
             PolicyError::Untrusted => f.write_str("policy file is not owned by the daemon"),
             PolicyError::Unreadable => f.write_str("policy file cannot be read"),
         }

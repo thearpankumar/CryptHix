@@ -8,10 +8,10 @@ use serde::de::{Deserializer, SeqAccess, Visitor};
 
 use crypthix_types::config::{ConfigErrorKind, parse_toml};
 
-use crate::rules::defaults;
 use crate::rules::{
     NormalPath, PathClass, Pattern, PatternIndex, PolicyError, ProgramKind, ProgramRef,
 };
+use crate::rules::{defaults, mcp, presets};
 
 /// The most bytes a policy text may have, checked before anything is parsed.
 pub const MAX_POLICY_BYTES: usize = 1 << 20;
@@ -19,6 +19,8 @@ pub const MAX_POLICY_BYTES: usize = 1 << 20;
 pub const MAX_RULES: usize = 4096;
 /// The most `[[program]]` entries.
 pub const MAX_PROGRAMS: usize = 1024;
+/// The most `[[mcp]]` profiles.
+pub const MAX_MCP_PROFILES: usize = 256;
 /// The most programs in one list of a rule.
 pub const MAX_PROGRAMS_PER_LIST: usize = 64;
 
@@ -47,8 +49,14 @@ pub(super) struct Rule {
 /// What a policy is made of: the user's rules and the built-in patterns, each with an index.
 #[derive(Debug)]
 pub struct Policy {
+    /// The user's rules, then one rule for each secret of each MCP profile.
     pub(super) rules: Vec<Rule>,
+    pub(super) user_rules: usize,
     pub(super) rule_index: PatternIndex,
+    /// One rule for each pattern of each preset that names programs (U2), tried with the
+    /// user's rules and ranked by the same function.
+    pub(super) preset_rules: Vec<Rule>,
+    pub(super) preset_index: PatternIndex,
     pub(super) builtin_classes: Vec<(Pattern, PathClass)>,
     pub(super) builtin_class_index: PatternIndex,
     pub(super) steering: Vec<Pattern>,
@@ -66,6 +74,24 @@ struct RawPolicy {
     program: Vec<RawProgram>,
     #[serde(default, deserialize_with = "rules")]
     rule: Vec<RawRule>,
+    #[serde(default, deserialize_with = "mcp_profiles")]
+    mcp: Vec<RawMcp>,
+}
+
+/// An MCP server profile before it is checked (T-72).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcp {
+    name: String,
+    program: String,
+    #[serde(deserialize_with = "lists")]
+    secrets: Vec<String>,
+}
+
+impl RawMcp {
+    fn parts(&self) -> (&str, &str, &[String]) {
+        (&self.name, &self.program, &self.secrets)
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,6 +159,10 @@ fn rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RawRule>, D::
     bounded(deserializer, MAX_RULES)
 }
 
+fn mcp_profiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RawMcp>, D::Error> {
+    bounded(deserializer, MAX_MCP_PROFILES)
+}
+
 fn lists<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     bounded(deserializer, MAX_PROGRAMS_PER_LIST)
 }
@@ -146,15 +176,36 @@ impl Default for Policy {
 }
 
 /// The rank of a pattern: more literal bytes first, then more components, then no `**`.
-fn rank(pattern: &Pattern) -> u64 {
+pub(super) fn rank(pattern: &Pattern) -> u64 {
     let literal = u64::try_from(pattern.literal_bytes()).unwrap_or(u64::MAX >> 40);
     let segments = u64::try_from(pattern.segment_count()).unwrap_or(0);
     (literal << 24) | (segments << 8) | u64::from(!pattern.has_any_depth())
 }
 
+/// The grant of `program` (written as `text`), with the kind a `[[program]]` entry declares for
+/// it or the one its name gives; a program the table cannot judge must declare its kind.
+pub(super) fn grant_of(
+    at: u32,
+    text: &str,
+    program: ProgramRef,
+    declared: &HashMap<&str, ProgramKind>,
+) -> Result<Grant, PolicyError> {
+    let kind = match (declared.get(text), &program) {
+        (Some(kind), _) => *kind,
+        (None, ProgramRef::Path(path)) if ProgramKind::needs_declared_kind(path) => {
+            return Err(PolicyError::Undeclared { rule: at });
+        }
+        (None, ProgramRef::Path(path)) => ProgramKind::of_path(path),
+        (None, ProgramRef::Hash(_)) => return Err(PolicyError::Undeclared { rule: at }),
+    };
+    Ok(Grant { program, kind })
+}
+
 impl Policy {
     fn from_rules(rules: Vec<Rule>) -> Self {
         let rule_index = PatternIndex::new(rules.iter().map(|rule| &rule.pattern));
+        let preset_rules = presets::rules();
+        let preset_index = PatternIndex::new(preset_rules.iter().map(|rule| &rule.pattern));
         let builtin_classes: Vec<(Pattern, PathClass)> = defaults::class_patterns()
             .filter_map(|(text, class)| Pattern::parse(text).ok().map(|pattern| (pattern, class)))
             .collect();
@@ -174,8 +225,11 @@ impl Policy {
             })
             .collect();
         Self {
+            user_rules: rules.len(),
             rules,
             rule_index,
+            preset_rules,
+            preset_index,
             builtin_classes,
             builtin_class_index,
             steering,
@@ -237,7 +291,14 @@ impl Policy {
                 &declared,
             )?);
         }
-        Ok(Self::from_rules(rules))
+        let user_rules = rules.len();
+        for (number, profile) in raw.mcp.iter().enumerate() {
+            let at = u32::try_from(number).unwrap_or(u32::MAX);
+            rules.extend(mcp::compile_profile(at, profile.parts(), &declared)?);
+        }
+        let mut policy = Self::from_rules(rules);
+        policy.user_rules = user_rules;
+        Ok(policy)
     }
 
     fn compile_rule(
@@ -258,15 +319,7 @@ impl Policy {
         for text in &raw.allow {
             let program = refer(text)?;
             pinned(text, &program)?;
-            let kind = match (declared.get(text.as_str()), &program) {
-                (Some(kind), _) => *kind,
-                (None, ProgramRef::Path(path)) if ProgramKind::needs_declared_kind(path) => {
-                    return Err(PolicyError::Undeclared { rule: at });
-                }
-                (None, ProgramRef::Path(path)) => ProgramKind::of_path(path),
-                (None, ProgramRef::Hash(_)) => return Err(PolicyError::Undeclared { rule: at }),
-            };
-            allow.push(Grant { program, kind });
+            allow.push(grant_of(at, text, program, declared)?);
         }
         let named = |list: &[String]| -> Result<Vec<ProgramRef>, PolicyError> {
             list.iter()
@@ -306,10 +359,11 @@ impl Policy {
         })
     }
 
-    /// How many rules of its own the policy has.
+    /// How many `[[rule]]` entries the policy has (the grants of `[[mcp]]` profiles and the
+    /// presets are not counted).
     #[must_use]
     pub fn rule_count(&self) -> usize {
-        self.rules.len()
+        self.user_rules
     }
 }
 

@@ -38,3 +38,7 @@ harness = false
 [[bench]]
 name = "cold_hash"
 harness = false
+
+[[bench]]
+name = "preset_decision"
+harness = false

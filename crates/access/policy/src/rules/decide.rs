@@ -109,10 +109,9 @@ impl Policy {
             (1, Verdict::Ask)
         };
         let mut best: Option<(u64, u8, Reason, Verdict)> = None;
-        self.rule_index.candidates(path, |number| {
-            let Some(rule) = self.rules.get(number as usize) else {
-                return;
-            };
+        // The user's rules and the presets' rules are tried alike; a preset names programs for
+        // its own built-in secret paths and is ranked by the same function (U2).
+        let mut consider = |rule: &Rule| {
             if !rule.pattern.matches(path) {
                 return;
             }
@@ -151,6 +150,16 @@ impl Policy {
                 }) {
                     best = Some(candidate);
                 }
+            }
+        };
+        self.rule_index.candidates(path, |number| {
+            if let Some(rule) = self.rules.get(number as usize) {
+                consider(rule);
+            }
+        });
+        self.preset_index.candidates(path, |number| {
+            if let Some(rule) = self.preset_rules.get(number as usize) {
+                consider(rule);
             }
         });
         if let Some((_, _, reason, verdict)) = best {
@@ -495,12 +504,12 @@ mod tests {
     #[test]
     fn a_flag_that_withdraws_secret_grants_refuses_steering_writes_and_secret_asks() {
         let policy = policy(
-            "version = 1\n[[rule]]\npath = \"**\"\nask = [\"/usr/bin/ssh-keygen\"]\n\
-             steering_write = [\"/usr/bin/ssh-keygen\"]\n\
-             [[rule]]\npath = \".ssh/**\"\nask = [\"/usr/bin/ssh-keygen\"]\n\
-             steering_write = [\"/usr/bin/ssh-keygen\"]\n",
+            "version = 1\n[[rule]]\npath = \"**\"\nask = [\"/usr/bin/ssh-keyscan\"]\n\
+             steering_write = [\"/usr/bin/ssh-keyscan\"]\n\
+             [[rule]]\npath = \".ssh/**\"\nask = [\"/usr/bin/ssh-keyscan\"]\n\
+             steering_write = [\"/usr/bin/ssh-keyscan\"]\n",
         );
-        let clean = identity("/usr/bin/ssh-keygen", 1);
+        let clean = identity("/usr/bin/ssh-keyscan", 1);
         for steering in [".ssh/authorized_keys", ".ssh/config", ".bashrc"] {
             assert_eq!(
                 decide(&policy, &clean, steering, Operation::Write),
@@ -515,7 +524,7 @@ mod tests {
         // A steering write is a way to persist (M-6), so it needs the trust a secret needs, and
         // a secret is not asked about for a caller it is withheld from.
         for flag in [LaunchFlag::UnlistedVariable, LaunchFlag::LifecycleScript] {
-            let caller = flagged(identity("/usr/bin/ssh-keygen", 1), flag);
+            let caller = flagged(identity("/usr/bin/ssh-keyscan", 1), flag);
             for steering in [".ssh/authorized_keys", ".ssh/config", ".bashrc"] {
                 assert_eq!(
                     decide(&policy, &caller, steering, Operation::Write),

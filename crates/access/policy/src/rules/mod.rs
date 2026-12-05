@@ -4,6 +4,7 @@ mod class;
 mod decide;
 mod decision;
 mod defaults;
+mod mcp;
 mod normal_path;
 mod path_error;
 mod pattern;
@@ -12,6 +13,7 @@ mod policy;
 mod policy_error;
 #[cfg(target_os = "linux")]
 mod policy_file;
+mod presets;
 mod program_ref;
 
 pub use class::PathClass;
@@ -20,7 +22,9 @@ pub use normal_path::{MAX_SEGMENTS, NormalPath};
 pub use path_error::PathError;
 pub use pattern::{MAX_PATTERN_LEN, MAX_PATTERN_SEGMENTS, Pattern};
 pub use pattern_index::PatternIndex;
-pub use policy::{MAX_POLICY_BYTES, MAX_PROGRAMS, MAX_PROGRAMS_PER_LIST, MAX_RULES, Policy};
+pub use policy::{
+    MAX_MCP_PROFILES, MAX_POLICY_BYTES, MAX_PROGRAMS, MAX_PROGRAMS_PER_LIST, MAX_RULES, Policy,
+};
 pub use policy_error::PolicyError;
 #[cfg(target_os = "linux")]
 pub use policy_file::load_policy_file;
