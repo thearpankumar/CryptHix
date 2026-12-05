@@ -35,6 +35,16 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Whether a daemon that answers takes the command: everything but the usage text, `init`, which
+/// makes the vault, and `secrets import`, which needs the vault's writer lock and the passphrase
+/// in this process (R-45).
+fn goes_through_daemon(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Help | Command::Init { .. } | Command::SecretsImport { .. }
+    )
+}
+
 /// Runs `command`, writing its output to `out` and its notes to `err`.
 ///
 /// # Errors
@@ -46,11 +56,9 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
-    // A daemon that answers is used for everything but `init` and the usage text.
-    if !matches!(
-        command,
-        Command::Help | Command::Init { .. } | Command::SecretsImport { .. }
-    ) && let Some(mut client) = crate::daemon::connect(global)?
+    // A daemon that answers is used for everything but `init`, the usage text and the import.
+    if goes_through_daemon(command)
+        && let Some(mut client) = crate::daemon::connect(global)?
     {
         return crate::daemon::run(&mut client, global, command, out);
     }
@@ -753,6 +761,21 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_import_the_usage_and_init_never_go_through_the_daemon() {
+        use crate::args::Command;
+        let import = Command::SecretsImport {
+            root: None,
+            files: Vec::new(),
+        };
+        assert!(!super::goes_through_daemon(&import));
+        assert!(!super::goes_through_daemon(&Command::Help));
+        assert!(!super::goes_through_daemon(&Command::Init {
+            generate: false
+        }));
+        assert!(super::goes_through_daemon(&Command::Verify));
+        assert!(super::goes_through_daemon(&Command::Status));
+    }
 
     /// A panic between the temporary file and its placing leaves no file: the guard removes it as
     /// the stack unwinds, as it does on an error.
