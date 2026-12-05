@@ -66,22 +66,22 @@ pub struct Policy {
 }
 
 /// The `policy.toml` text before it is checked.
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct RawPolicy {
-    version: u32,
+pub(super) struct RawPolicy {
+    pub(super) version: u32,
     #[serde(default, deserialize_with = "programs")]
-    program: Vec<RawProgram>,
+    pub(super) program: Vec<RawProgram>,
     #[serde(default, deserialize_with = "rules")]
-    rule: Vec<RawRule>,
+    pub(super) rule: Vec<RawRule>,
     #[serde(default, deserialize_with = "mcp_profiles")]
-    mcp: Vec<RawMcp>,
+    pub(super) mcp: Vec<RawMcp>,
 }
 
 /// An MCP server profile before it is checked (T-72).
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct RawMcp {
+pub(super) struct RawMcp {
     name: String,
     program: String,
     #[serde(deserialize_with = "lists")]
@@ -94,30 +94,30 @@ impl RawMcp {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct RawProgram {
+pub(super) struct RawProgram {
     #[serde(rename = "ref")]
-    reference: String,
-    kind: Option<String>,
+    pub(super) reference: String,
+    pub(super) kind: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct RawRule {
-    path: String,
+pub(super) struct RawRule {
+    pub(super) path: String,
     #[serde(default, deserialize_with = "lists")]
-    allow: Vec<String>,
+    pub(super) allow: Vec<String>,
     #[serde(default, deserialize_with = "lists")]
-    deny: Vec<String>,
+    pub(super) deny: Vec<String>,
     #[serde(default, deserialize_with = "lists")]
-    ask: Vec<String>,
+    pub(super) ask: Vec<String>,
     #[serde(default, deserialize_with = "lists")]
-    steering_write: Vec<String>,
-    class: Option<String>,
-    project: Option<String>,
+    pub(super) steering_write: Vec<String>,
+    pub(super) class: Option<String>,
+    pub(super) project: Option<String>,
     #[serde(default)]
-    editor_secrets: bool,
+    pub(super) editor_secrets: bool,
 }
 
 /// Reads a sequence and stops, before it keeps more, at `max` items.
@@ -201,6 +201,23 @@ pub(super) fn grant_of(
     Ok(Grant { program, kind })
 }
 
+/// Reads and bounds a policy text without compiling it.
+pub(super) fn parse_raw(text: &[u8]) -> Result<RawPolicy, PolicyError> {
+    if text.len() > MAX_POLICY_BYTES {
+        return Err(PolicyError::TooLarge);
+    }
+    let text = std::str::from_utf8(text).map_err(|_| PolicyError::Encoding)?;
+    let raw: RawPolicy = parse_toml(text).map_err(|error| match error.kind() {
+        ConfigErrorKind::Invalid => PolicyError::TooMany,
+        ConfigErrorKind::Syntax => PolicyError::Syntax,
+        _ => PolicyError::Schema,
+    })?;
+    if raw.version != 1 {
+        return Err(PolicyError::Version);
+    }
+    Ok(raw)
+}
+
 impl Policy {
     fn from_rules(rules: Vec<Rule>, user_rules: usize) -> Self {
         let rule_index = PatternIndex::new(rules.iter().map(|rule| &rule.pattern));
@@ -248,19 +265,7 @@ impl Policy {
     ///
     /// The first rule the text breaks.
     pub fn parse(text: &[u8]) -> Result<Self, PolicyError> {
-        if text.len() > MAX_POLICY_BYTES {
-            return Err(PolicyError::TooLarge);
-        }
-        let text = std::str::from_utf8(text).map_err(|_| PolicyError::Encoding)?;
-        let raw: RawPolicy = parse_toml(text).map_err(|error| match error.kind() {
-            ConfigErrorKind::Invalid => PolicyError::TooMany,
-            ConfigErrorKind::Syntax => PolicyError::Syntax,
-            _ => PolicyError::Schema,
-        })?;
-        if raw.version != 1 {
-            return Err(PolicyError::Version);
-        }
-        Self::compile(&raw)
+        Self::compile(&parse_raw(text)?)
     }
 
     fn compile(raw: &RawPolicy) -> Result<Self, PolicyError> {

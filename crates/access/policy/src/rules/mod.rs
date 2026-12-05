@@ -1,5 +1,7 @@
 //! The per-program policy engine (A2): rules by program and path.
 
+mod always_rule;
+mod change;
 mod class;
 mod decide;
 mod decision;
@@ -9,13 +11,15 @@ mod normal_path;
 mod path_error;
 mod pattern;
 mod pattern_index;
-mod policy;
+pub(crate) mod policy;
 mod policy_error;
 #[cfg(target_os = "linux")]
 mod policy_file;
 mod presets;
 mod program_ref;
 
+pub use always_rule::{AlwaysError, add_always_rule};
+pub use change::{ChangeKind, classify_change};
 pub use class::PathClass;
 pub use decision::{Decision, Operation, Reason, Verdict};
 pub use normal_path::{MAX_SEGMENTS, NormalPath};
