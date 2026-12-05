@@ -386,6 +386,23 @@ impl Admin {
                 line.extend_from_slice(&u64::from(status.programs).to_be_bytes());
                 AdminReply::Summaries(vec![line])
             }
+            AdminAsk::GuardState {
+                uid,
+                started,
+                ref exceptions,
+            } => {
+                self.user(uid).prompts.guard_state(started, exceptions);
+                AdminReply::Done
+            }
+            AdminAsk::GuardLearning { uid } => {
+                let (started, learning, ends, held) = self.user(uid).prompts.guard_learning();
+                let mut line = Vec::with_capacity(32);
+                line.extend_from_slice(&started.to_be_bytes());
+                line.extend_from_slice(&u64::from(learning).to_be_bytes());
+                line.extend_from_slice(&ends.to_be_bytes());
+                line.extend_from_slice(&u64::from(held).to_be_bytes());
+                AdminReply::Summaries(vec![line])
+            }
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
                     .prompts
@@ -910,6 +927,42 @@ mod tests {
         // A new set replaces the old.
         assert_eq!(set(1, Vec::new()), AdminReply::Done);
         assert_eq!(status(1)[0][..8], 0_u64.to_be_bytes());
+    }
+
+    #[test]
+    fn learning_state_is_pushed_per_user_and_read_back_as_four_numbers() {
+        let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
+        let learning = |uid| match admin.handle(&AdminAsk::GuardLearning { uid }) {
+            AdminReply::Summaries(list) => list,
+            other => panic!("{other:?}"),
+        };
+        // A guard no one has told about learning starts in learning mode, with no start.
+        assert_eq!(learning(1)[0][..8], 0_u64.to_be_bytes());
+        assert_eq!(learning(1)[0][8..16], 1_u64.to_be_bytes());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs());
+        let told = admin.handle(&AdminAsk::GuardState {
+            uid: 1,
+            started: now,
+            exceptions: vec![[4; 32]],
+        });
+        assert_eq!(told, AdminReply::Done);
+        let line = &learning(1)[0];
+        assert_eq!(line.len(), 32);
+        assert_eq!(line[..8], now.to_be_bytes(), "started");
+        assert_eq!(line[8..16], 1_u64.to_be_bytes(), "learning");
+        assert_eq!(line[24..], 1_u64.to_be_bytes(), "exceptions");
+        // A week and a second later it is over.
+        let old = admin.handle(&AdminAsk::GuardState {
+            uid: 1,
+            started: now.saturating_sub(7 * 86_400 + 1),
+            exceptions: Vec::new(),
+        });
+        assert_eq!(old, AdminReply::Done);
+        assert_eq!(learning(1)[0][8..16], 0_u64.to_be_bytes());
+        // Another user's guard is its own.
+        assert_eq!(learning(2)[0][..8], 0_u64.to_be_bytes());
     }
 
     fn taint_for(rig: &Rig, projects: u8) {

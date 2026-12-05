@@ -98,7 +98,9 @@ impl HolderRequest {
         // A revocation names the policy it is for as hex in the text field, and its rule in the
         // number field.
         let revoke_text = match &self.request {
-            Request::Revoke { policy, .. } => crate::request::hash_hex(policy),
+            Request::Revoke { policy: hash, .. } | Request::GuardExcept { program: hash, .. } => {
+                crate::request::hash_hex(hash)
+            }
             _ => String::new(),
         };
         let windows;
@@ -155,6 +157,8 @@ impl HolderRequest {
             Request::AgentAdd { section, polkit } => (16, *polkit, section.as_str(), 0, 0),
             Request::Rules => (17, false, "", 0, 0),
             Request::GuardStatus => (28, false, "", 0, 0),
+            Request::GuardLearning => (29, false, "", 0, 0),
+            Request::GuardExcept { polkit, .. } => (30, *polkit, revoke_text.as_str(), 0, 0),
             Request::Revoke { rule, .. } => (18, false, revoke_text.as_str(), 0, u64::from(*rule)),
         };
         if path.len() > MAX_PATH {
@@ -257,6 +261,11 @@ impl HolderRequest {
             },
             (17, false, true) => Request::Rules,
             (28, false, true) => Request::GuardStatus,
+            (29, false, true) => Request::GuardLearning,
+            (30, polkit, false) => Request::GuardExcept {
+                program: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
+                polkit,
+            },
             (18, false, false) => Request::Revoke {
                 rule: u32::try_from(id).map_err(|_| InternalError)?,
                 policy: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
@@ -480,6 +489,20 @@ fn lock_request(
 mod tests {
     use super::*;
 
+    fn guard_requests() -> Vec<Request> {
+        vec![
+            Request::GuardLearning,
+            Request::GuardExcept {
+                program: [0xcd; 32],
+                polkit: true,
+            },
+            Request::GuardExcept {
+                program: [0; 32],
+                polkit: false,
+            },
+        ]
+    }
+
     fn requests() -> Vec<Request> {
         vec![
             Request::SnapshotList,
@@ -583,7 +606,7 @@ mod tests {
 
     #[test]
     fn every_request_round_trips() {
-        for request in requests() {
+        for request in requests().into_iter().chain(guard_requests()) {
             let message = HolderRequest {
                 uid: 1234,
                 gid: 77,

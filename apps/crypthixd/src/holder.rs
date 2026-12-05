@@ -131,6 +131,8 @@ enum LockChange {
         daily: u64,
         weekly: u64,
     },
+    /// An exception for the program with this hash (A16): the guard's, but the same gate.
+    GuardException([u8; 32]),
 }
 
 /// A protected request of the snapshot lock with the presence that goes with it: the passphrase
@@ -161,6 +163,7 @@ fn lock_action(change: LockChange) -> [u8; 32] {
     match change {
         LockChange::Delete(seq) => tagged_hash("lock-delete", &seq.to_be_bytes()),
         LockChange::Unpin(seq) => tagged_hash("lock-unpin", &seq.to_be_bytes()),
+        LockChange::GuardException(program) => tagged_hash("guard-exception", &program),
         LockChange::Retention {
             hourly,
             daily,
@@ -974,6 +977,14 @@ fn apply_lock_change(
                 ])
             })
         }
+        (LockChange::GuardException(program), Some(who)) => {
+            v.add_exception(now(), program, who).map(|state| {
+                success(vec![field(
+                    "exceptions",
+                    Field::Int(state.exceptions.len() as u64),
+                )])
+            })
+        }
         (LockChange::Unpin(seq), Some(who)) => v.lock_request_unpin(now(), seq, who).map(|info| {
             success(vec![
                 field("pending", Field::Int(info.id)),
@@ -1026,7 +1037,7 @@ fn serve_protected(
     } = given;
     let action = lock_action(change);
     let needs = match change {
-        LockChange::Delete(_) | LockChange::Unpin(_) => true,
+        LockChange::Delete(_) | LockChange::Unpin(_) | LockChange::GuardException(_) => true,
         LockChange::Retention {
             hourly,
             daily,
@@ -1091,6 +1102,9 @@ fn serve_protected(
     set_summary(summary, Some(summed));
     if idle_tightening && answer.is_ok() {
         tighten.made(Instant::now());
+    }
+    if matches!(change, LockChange::GuardException(_)) && answer.is_ok() {
+        holder_admin::push_guard_state(&duty.shared.admin, uid, vault, now());
     }
     let _ = reply.send(answer.unwrap_or_else(|error| from_vault_error(&error)));
     !behind
@@ -1159,6 +1173,7 @@ impl Flushes {
 /// Returns whether the vault holds canaries now (A6): false for one with too few files.
 fn tell_decider(duty: &Duty, vault: &SharedVault) -> bool {
     holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
+    holder_admin::push_guard_state(&duty.shared.admin, duty.uid, vault, now());
     let canaries = holder_admin::push_canaries(&duty.shared.admin, duty.uid, vault, now());
     let read = with_vault(vault, |v| v.latest_taint());
     // A call that fails here means the channel to the decider is down, and then no mount can be
@@ -2114,6 +2129,21 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             },
             fds.pop(),
         ),
+        Request::GuardExcept { program, polkit } => protected_request(
+            shared,
+            &request,
+            LockChange::GuardException(program),
+            if polkit {
+                ApiOffer::Polkit
+            } else {
+                ApiOffer::Passphrase
+            },
+            fds.pop(),
+        ),
+        Request::GuardLearning => match shared.admin.call(&AdminAsk::GuardLearning { uid }) {
+            Ok(reply) => holder_admin::learning_reply(&reply),
+            Err(why) => fail(ErrorCode::Failed, why),
+        },
         Request::SnapshotUnpin { seq, polkit } => protected_request(
             shared,
             &request,

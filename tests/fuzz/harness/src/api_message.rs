@@ -128,6 +128,16 @@ fn check_meaning(
         }
         Request::Rules => assert_eq!(method, "rules"),
         Request::GuardStatus => assert_eq!(method, "guard_status"),
+        Request::GuardLearning => assert_eq!(method, "guard_learning"),
+        Request::GuardExcept { program, polkit } => {
+            assert_eq!(method, "guard_except");
+            assert_eq!(*polkit, flag("polkit"));
+            let hex = path("program").expect("program");
+            assert_eq!(
+                crypthix_api::request::hash_hex(program),
+                hex.to_ascii_lowercase()
+            );
+        }
         Request::SnapshotPending => assert_eq!(method, "snapshot_pending"),
         Request::SnapshotCancel { .. }
         | Request::SnapshotDelete { .. }
@@ -245,6 +255,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::Prompts
         | Request::Rules
         | Request::GuardStatus
+        | Request::GuardLearning
         | Request::SnapshotPending
         | Request::MountStatus
         | Request::SnapshotList
@@ -267,6 +278,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::AgentFeed { .. } => (&["agent"], &[]),
         Request::Review { .. } => (&["polkit"], &[]),
         Request::AgentAdd { .. } => (&["section", "polkit"], &["section"]),
+        Request::GuardExcept { .. } => (&["program", "polkit"], &["program"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {

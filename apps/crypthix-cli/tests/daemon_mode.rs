@@ -601,3 +601,54 @@ fn guard_status_and_canaries_go_through_the_daemon_and_the_canaries_wait_for_rea
     // Counts only: nothing of a path or a hash is in the answer.
     assert!(!text(&status).contains("env") && !text(&status).contains("ssh"));
 }
+
+#[test]
+fn guard_learning_shows_the_state_and_guard_except_asks_for_the_passphrase() {
+    if !can_run("guard_learning_shows_the_state_and_guard_except_asks_for_the_passphrase") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-learning");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-learning-unused");
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    // The first unlock starts the week of learning; the owner thread tells the decider just after
+    // it answers, so ask until the state is there.
+    let mut shown = String::new();
+    for _ in 0..80 {
+        let run = cli(&store, &daemon.socket, &["guard", "learning"], "");
+        assert_eq!(run.code, 0, "{}", run.err);
+        shown = text(&run);
+        if shown.contains("alert-only") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(shown.contains("learning mode: alert-only"), "{shown}");
+    assert!(shown.contains("exceptions: 0"), "{shown}");
+    let hash = "5a".repeat(32);
+    // A wrong passphrase is refused and holds nothing.
+    let wrong = cli(
+        &store,
+        &daemon.socket,
+        &["guard", "except", &hash],
+        "not the passphrase",
+    );
+    assert_ne!(wrong.code, 0);
+    let right = cli(
+        &store,
+        &daemon.socket,
+        &["guard", "except", &hash],
+        &common::pass(),
+    );
+    assert_eq!(right.code, 0, "{}", right.err);
+    assert!(
+        text(&right).contains("never excuses a canary touch (1 held)"),
+        "{}",
+        text(&right)
+    );
+    let after = cli(&store, &daemon.socket, &["guard", "learning"], "");
+    assert!(text(&after).contains("exceptions: 1"), "{}", text(&after));
+}

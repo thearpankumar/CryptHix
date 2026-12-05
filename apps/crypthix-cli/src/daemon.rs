@@ -195,6 +195,27 @@ pub fn run(
             };
             protected(client, &request, out)
         }
+        Command::GuardLearning => guard_learning(client, out),
+        Command::GuardExcept { program, polkit } => {
+            let request = Request::GuardExcept {
+                program: *program,
+                polkit: *polkit,
+            };
+            let pipe = if request.descriptors() == 1 {
+                Some(credential_pipe("Passphrase: ")?)
+            } else {
+                None
+            };
+            let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+            let a = call(client, &request, &fds)?;
+            say(
+                out,
+                &format!(
+                    "exception made: it lowers the weight of the program's behaviour signals and never excuses a canary touch ({} held)\n",
+                    number(&a, "exceptions")
+                ),
+            )
+        }
         Command::SnapshotUnpin { seq, polkit } => {
             let request = Request::SnapshotUnpin {
                 seq: *seq,
@@ -686,6 +707,31 @@ fn guard(client: &mut Client, canaries_only: bool, out: &mut dyn Write) -> Resul
             number(&a, "alerts"),
             number(&a, "suppressed"),
             number(&a, "programs"),
+        ),
+    )
+}
+
+/// The learning state of the guard: numbers and times only (A16, W7).
+fn guard_learning(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::GuardLearning, &[])?;
+    let started = number(&a, "started");
+    let held = number(&a, "exceptions");
+    if started == 0 {
+        return say(
+            out,
+            &format!("learning mode: waiting for the first unlock\nexceptions: {held}\n"),
+        );
+    }
+    let state = if number(&a, "learning") == 1 {
+        "alert-only"
+    } else {
+        "over"
+    };
+    say(
+        out,
+        &format!(
+            "learning mode: {state}\nbegan (Unix seconds): {started}\nends (Unix seconds): {}\nexceptions: {held}\n",
+            number(&a, "ends"),
         ),
     )
 }

@@ -411,6 +411,46 @@ pub fn push_canaries(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) 
     true
 }
 
+/// Starts learning mode in the vault if it has no start yet, then tells the decider's guard the
+/// start and the exceptions the log names (A16, W7). A vault that cannot be read tells the guard
+/// nothing: it stays in learning mode, which only holds alerts back from escalating and changes
+/// no verdict. A failed call is told on standard error without any program or path.
+pub fn push_guard_state(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) {
+    use std::io::Write as _;
+
+    let state = {
+        let Ok(mut held) = vault.lock() else {
+            return;
+        };
+        let Some(held) = held.as_mut() else {
+            return;
+        };
+        match held.begin_learning(now) {
+            Ok(state) => state,
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "crypthixd: learning mode was not started for user {uid}: {error}"
+                );
+                return;
+            }
+        }
+    };
+    if link
+        .call(&AdminAsk::GuardState {
+            uid,
+            started: state.learning_started,
+            exceptions: state.exceptions,
+        })
+        .is_err()
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: the decider was not told the learning state of user {uid}"
+        );
+    }
+}
+
 /// The start time of process `pid` in clock ticks (field 22 of `/proc/PID/stat`), which with the
 /// process ID names one process for polkit (CVE-2013-4288).
 #[must_use]
@@ -579,6 +619,36 @@ pub fn rules_reply(reply: &AdminReply) -> HolderReply {
                 Field::Str(crypthix_api::request::hash_hex(&hash)),
             ),
             ("lines".to_owned(), Field::Str(text)),
+        ],
+    }
+}
+
+/// The reply to a `guard_learning` request: four numbers, from the decider's one 32-byte answer.
+#[must_use]
+pub fn learning_reply(reply: &AdminReply) -> HolderReply {
+    let AdminReply::Summaries(list) = reply else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not a list");
+    };
+    let [line] = list.as_slice() else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not one line");
+    };
+    if line.len() != 32 {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is malformed");
+    }
+    let mut numbers = [0_u64; 4];
+    for (slot, chunk) in numbers.iter_mut().zip(line.as_chunks::<8>().0) {
+        *slot = u64::from_be_bytes(*chunk);
+    }
+    let [started, learning, ends, exceptions] = numbers;
+    HolderReply {
+        ok: true,
+        code: None,
+        message: String::new(),
+        fields: vec![
+            ("started".to_owned(), Field::Int(started)),
+            ("learning".to_owned(), Field::Int(learning)),
+            ("ends".to_owned(), Field::Int(ends)),
+            ("exceptions".to_owned(), Field::Int(exceptions)),
         ],
     }
 }

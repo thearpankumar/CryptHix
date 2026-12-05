@@ -315,6 +315,19 @@ pub enum Request {
     /// What the guard counts for the user: canaries watched, alerts raised, alerts held back and
     /// programs scored, as numbers only, never a path (A6).
     GuardStatus,
+    /// The learning state of the user's guard: when it began, whether it runs, when it ends and
+    /// how many exceptions are held, as numbers only (A16, W7).
+    GuardLearning,
+    /// Proposes an exception for the program with hash `program`: its behaviour signals weigh
+    /// less, a canary touch is never excused. A protected action: it comes with presence,
+    /// either one descriptor (the read end of a pipe that holds the vault passphrase) or
+    /// `polkit` (A16, M-30).
+    GuardExcept {
+        /// The hash of the program's executable.
+        program: [u8; 32],
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Takes back one standing approval, named by its number in [`Request::Rules`] and the hash
     /// of the policy that list was made from, so that a policy that changed meanwhile is not
     /// cut at the wrong place. A tightening: it needs no presence, only a sender that is the
@@ -371,6 +384,7 @@ impl Request {
                 ..
             }
             | Request::Review { polkit: false }
+            | Request::GuardExcept { polkit: false, .. }
             | Request::AgentAdd { polkit: false, .. } => 1,
             Request::Status
             | Request::Lock
@@ -392,6 +406,8 @@ impl Request {
             | Request::Prompts
             | Request::Rules
             | Request::GuardStatus
+            | Request::GuardLearning
+            | Request::GuardExcept { polkit: true, .. }
             | Request::Revoke { .. }
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
@@ -467,7 +483,9 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RequestError> {
 fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
     Some(match method {
         "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
-        | "snapshot_list" | "snapshot_create" | "snapshot_pending" | "guard_status" => &[],
+        | "snapshot_list" | "snapshot_create" | "snapshot_pending" | "guard_status"
+        | "guard_learning" => &[],
+        "guard_except" => &["program", "polkit"],
         "revoke" => &["rule", "policy"],
         "snapshot_delete" | "snapshot_unpin" => &["seq", "polkit"],
         "retention_set" => &["hourly", "daily", "weekly", "presence"],
@@ -628,6 +646,11 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "prompts" => Request::Prompts,
         "rules" => Request::Rules,
         "guard_status" => Request::GuardStatus,
+        "guard_learning" => Request::GuardLearning,
+        "guard_except" => Request::GuardExcept {
+            program: hash_from_hex(text(&value, "program")?).ok_or(RequestError::Schema)?,
+            polkit: flag("polkit")?,
+        },
         "revoke" => revoke_request(&value)?,
         "approve" => {
             let prompt = match members.get("prompt") {
@@ -776,6 +799,14 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Prompts => ("prompts", vec![]),
         Request::Rules => ("rules", vec![]),
         Request::GuardStatus => ("guard_status", vec![]),
+        Request::GuardLearning => ("guard_learning", vec![]),
+        Request::GuardExcept { program, polkit } => (
+            "guard_except",
+            vec![
+                ("program", Field::Str(hash_hex(program))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
         Request::Revoke { rule, policy } => (
             "revoke",
             vec![
@@ -1129,6 +1160,48 @@ mod tests {
             parse(&message(MAX_PATH + 1)),
             Err(RequestError::Json(_))
         ));
+    }
+
+    #[test]
+    fn guard_learning_and_guard_except_take_their_keys_and_no_others() {
+        let hash = "ab".repeat(32);
+        assert_eq!(
+            parse(r#"{"id":2,"method":"guard_learning"}"#),
+            Ok((2, Request::GuardLearning))
+        );
+        assert_eq!(
+            parse(&format!(
+                r#"{{"id":2,"method":"guard_except","program":"{hash}"}}"#
+            )),
+            Ok((
+                2,
+                Request::GuardExcept {
+                    program: [0xab; 32],
+                    polkit: false
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&format!(
+                r#"{{"id":2,"method":"guard_except","program":"{hash}","polkit":true}}"#
+            )),
+            Ok((
+                2,
+                Request::GuardExcept {
+                    program: [0xab; 32],
+                    polkit: true
+                }
+            ))
+        );
+        for bad in [
+            r#"{"id":2,"method":"guard_except"}"#.to_owned(),
+            r#"{"id":2,"method":"guard_except","program":"abcd"}"#.to_owned(),
+            r#"{"id":2,"method":"guard_except","program":5}"#.to_owned(),
+            format!(r#"{{"id":2,"method":"guard_except","program":"{hash}","x":1}}"#),
+            r#"{"id":2,"method":"guard_learning","uid":0}"#.to_owned(),
+        ] {
+            assert_eq!(parse(&bad), Err(RequestError::Schema), "{bad}");
+        }
     }
 
     #[test]
@@ -1526,6 +1599,24 @@ mod tests {
             .descriptors(),
             0
         );
+    }
+
+    #[test]
+    fn a_rendered_guard_request_parses_back_to_itself() {
+        for request in [
+            Request::GuardLearning,
+            Request::GuardExcept {
+                program: [7; 32],
+                polkit: true,
+            },
+            Request::GuardExcept {
+                program: [0; 32],
+                polkit: false,
+            },
+        ] {
+            let bytes = render_request(9, &request);
+            assert_eq!(parse_request(&bytes), Ok((9, request)));
+        }
     }
 
     #[test]

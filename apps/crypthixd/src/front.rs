@@ -553,6 +553,7 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
             Request::Approve { .. }
                 | Request::Review { .. }
                 | Request::AgentAdd { .. }
+                | Request::GuardExcept { polkit: true, .. }
                 | Request::SnapshotRestoreAll { polkit: true, .. }
                 | Request::SnapshotDelete { polkit: true, .. }
                 | Request::SnapshotUnpin { polkit: true, .. }

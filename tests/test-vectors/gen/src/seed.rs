@@ -177,7 +177,7 @@ const CONFIGS: [(&str, &str); 5] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 24] = [
+const CLI_ARGS: [(&str, &str); 27] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -198,6 +198,12 @@ const CLI_ARGS: [(&str, &str); 24] = [
     ("guard-status", "guard\x00status"),
     ("guard-canaries", "guard\x00canaries"),
     ("guard-paths", "guard\x00paths"),
+    ("guard-learning", "guard\x00learning"),
+    (
+        "guard-except",
+        "guard\x00except\x00abababababababababababababababababababababababababababababababab",
+    ),
+    ("guard-except-short", "guard\x00except\x00abab"),
     ("direct", "--direct\x00status"),
     ("snapshot-list", "snapshot\x00list"),
     ("snapshot-create", "--direct\x00snapshot\x00create"),
@@ -211,7 +217,7 @@ const CLI_ARGS: [(&str, &str); 24] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 67] = [
+const API_MESSAGES: [(&str, &str); 71] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -302,6 +308,19 @@ const API_MESSAGES: [(&str, &str); 67] = [
     ),
     ("rules", r#"{"id":43,"method":"rules"}"#),
     ("guard-status", r#"{"id":49,"method":"guard_status"}"#),
+    ("guard-learning", r#"{"id":49,"method":"guard_learning"}"#),
+    (
+        "guard-except",
+        r#"{"id":49,"method":"guard_except","program":"abababababababababababababababababababababababababababababababab"}"#,
+    ),
+    (
+        "guard-except-polkit",
+        r#"{"id":49,"method":"guard_except","program":"abababababababababababababababababababababababababababababababab","polkit":true}"#,
+    ),
+    (
+        "guard-except-short",
+        r#"{"id":49,"method":"guard_except","program":"abab"}"#,
+    ),
     (
         "guard-status-extra-key",
         r#"{"id":50,"method":"guard_status","uid":0}"#,
@@ -1104,12 +1123,27 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
     guard_set_over.extend(be32(1000));
     guard_set_over.extend(be32(33));
     guard_set_over.extend_from_slice(&[1; 33 * 32]);
+    let mut state = vec![18];
+    state.extend(be32(1000));
+    state.extend_from_slice(&1_800_000_000_u64.to_be_bytes());
+    state.extend(be32(1));
+    state.extend_from_slice(&[3; 32]);
+    let mut state_over = vec![18];
+    state_over.extend(be32(1000));
+    state_over.extend_from_slice(&1_800_000_000_u64.to_be_bytes());
+    state_over.extend(be32(33));
+    state_over.extend_from_slice(&[3; 33 * 32]);
+    let mut learning = vec![19];
+    learning.extend(be32(1000));
     let mut guard_status = vec![17];
     guard_status.extend(be32(1000));
     for (name, bytes) in [
         ("guard-set", guard_set),
         ("guard-set-over", guard_set_over),
         ("guard-status", guard_status),
+        ("guard-state", state),
+        ("guard-state-over", state_over),
+        ("guard-learning", learning),
         ("feed", feed),
         ("review", review),
         ("prepare-policy", prepare_policy),

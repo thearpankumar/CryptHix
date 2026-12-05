@@ -638,3 +638,104 @@ fn unpin_waits_and_takes_only_a_pin(
         "the pin is still listed while its removal waits"
     );
 }
+
+/// Learning mode starts at the first unlock and an exception is a protected change that waits for
+/// presence, is logged with its approval and survives a lock and an unlock (A16, W7, M-30).
+#[test]
+fn learning_starts_at_unlock_and_an_exception_needs_presence_and_survives_a_relock() {
+    use crypthix_api::json::Value;
+    use rustix::fd::AsFd;
+
+    if !common::can_run(
+        "learning_starts_at_unlock_and_an_exception_needs_presence_and_survives_a_relock",
+    ) {
+        return;
+    }
+    let env = make_store("learning", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let int = |a: &crypthix_api::request::Answer, key: &str| match a.fields[key] {
+        Value::Int(n) => u64::try_from(n).unwrap(),
+        ref other => panic!("{other:?}"),
+    };
+    // The owner thread answers the unlock first and then tells the decider, so ask until told.
+    let mut first = client.call(&Request::GuardLearning, &[]).expect("answers");
+    for _ in 0..200 {
+        if int(&first, "started") > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        first = client.call(&Request::GuardLearning, &[]).expect("answers");
+    }
+    assert!(first.ok, "{}", first.message);
+    let started = int(&first, "started");
+    assert!(started > 1_700_000_000, "a start from the clock: {started}");
+    assert_eq!(int(&first, "learning"), 1);
+    assert_eq!(int(&first, "ends"), started + 7 * 86_400);
+    assert_eq!(int(&first, "exceptions"), 0);
+    // No presence: polkit that nobody answers, and a wrong passphrase, are refused.
+    let program = [0x5a_u8; 32];
+    let polkit = client
+        .call(
+            &Request::GuardExcept {
+                program,
+                polkit: true,
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(!polkit.ok && polkit.code == "refused", "{polkit:?}");
+    let wrong = common::credential("not the passphrase");
+    let refused = client
+        .call(
+            &Request::GuardExcept {
+                program,
+                polkit: false,
+            },
+            &[wrong.as_fd()],
+        )
+        .expect("answers");
+    assert!(!refused.ok && refused.code == "refused", "{refused:?}");
+    assert_eq!(
+        int(
+            &client.call(&Request::GuardLearning, &[]).expect("a"),
+            "exceptions"
+        ),
+        0
+    );
+    // The right passphrase: the exception is held and is in the log with its approval.
+    let right = common::credential(PASSPHRASE);
+    let done = client
+        .call(
+            &Request::GuardExcept {
+                program,
+                polkit: false,
+            },
+            &[right.as_fd()],
+        )
+        .expect("answers");
+    assert!(done.ok, "{done:?}");
+    let now = client.call(&Request::GuardLearning, &[]).expect("answers");
+    assert_eq!(int(&now, "exceptions"), 1);
+    assert_eq!(int(&now, "started"), started, "the start does not move");
+    let log = client.call(&Request::Log, &[]).expect("answers");
+    let Value::Str(lines) = &log.fields["lines"] else {
+        panic!("{log:?}");
+    };
+    assert!(lines.contains("guard-exception"), "{lines}");
+    assert!(lines.contains("learning mode from"), "{lines}");
+    // Lock and unlock again: the log gives the same start and the exception back.
+    assert!(client.call(&Request::Lock, &[]).expect("answers").ok);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let mut again = client.call(&Request::GuardLearning, &[]).expect("answers");
+    for _ in 0..200 {
+        if int(&again, "started") > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        again = client.call(&Request::GuardLearning, &[]).expect("answers");
+    }
+    assert_eq!(int(&again, "started"), started);
+    assert_eq!(int(&again, "exceptions"), 1);
+}

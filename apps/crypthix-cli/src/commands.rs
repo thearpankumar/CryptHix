@@ -115,6 +115,8 @@ pub fn run(
         | Command::Review { .. }
         | Command::Revoke { .. }
         | Command::Guard { .. }
+        | Command::GuardLearning
+        | Command::GuardExcept { .. }
         | Command::Approve { .. } => Err(CliError::Failed(format!(
             "no daemon answers on {}: unlock, lock, mount, prompts, approve, revoke, agent feed, agent add, guard and review are for the daemon (start crypthixd, or give --socket)",
             crate::daemon::socket_path(global).display()

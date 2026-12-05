@@ -167,6 +167,23 @@ pub enum AdminAsk {
         /// The user.
         uid: u32,
     },
+    /// Tell the guard of `uid` when learning mode began and which programs have an exception
+    /// (W7, A16): from the log, at each unlock and after each change. Memory only.
+    GuardState {
+        /// The user.
+        uid: u32,
+        /// Unix seconds of the first unlock.
+        started: u64,
+        /// The programs with an exception, at most [`MAX_GUARD_HASHES`].
+        exceptions: Vec<[u8; 32]>,
+    },
+    /// The learning state of `uid`'s guard: one [`AdminReply::Summaries`] entry of 32 bytes,
+    /// four big-endian u64 numbers: when learning began (0 if never told), whether it runs now
+    /// (0 or 1), the second it ends and the exceptions held.
+    GuardLearning {
+        /// The user.
+        uid: u32,
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -291,9 +308,32 @@ fn array(r: &mut Reader<'_>) -> Result<[u8; 32], InternalError> {
     r.take(32)?.try_into().map_err(|_| InternalError)
 }
 
-fn put_guard_status(out: &mut Vec<u8>, uid: u32) {
-    out.push(17);
+fn put_uid(out: &mut Vec<u8>, code: u8, uid: u32) {
+    out.push(code);
     out.extend_from_slice(&uid.to_be_bytes());
+}
+
+fn put_guard_state(
+    out: &mut Vec<u8>,
+    uid: u32,
+    started: u64,
+    exceptions: &[[u8; 32]],
+) -> Result<(), InternalError> {
+    if exceptions.len() > MAX_GUARD_HASHES {
+        return Err(InternalError);
+    }
+    out.push(18);
+    out.extend_from_slice(&uid.to_be_bytes());
+    out.extend_from_slice(&started.to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(exceptions.len())
+            .map_err(|_| InternalError)?
+            .to_be_bytes(),
+    );
+    for hash in exceptions {
+        out.extend_from_slice(hash);
+    }
+    Ok(())
 }
 
 fn put_guard_set(out: &mut Vec<u8>, uid: u32, hashes: &[[u8; 32]]) -> Result<(), InternalError> {
@@ -353,15 +393,15 @@ impl AdminAsk {
                 }
             }
             AdminAsk::GuardSet { uid, hashes } => put_guard_set(&mut out, *uid, hashes)?,
-            AdminAsk::GuardStatus { uid } => put_guard_status(&mut out, *uid),
-            AdminAsk::Summaries { uid } => {
-                out.push(5);
-                out.extend_from_slice(&uid.to_be_bytes());
-            }
-            AdminAsk::Taint { uid } => {
-                out.push(8);
-                out.extend_from_slice(&uid.to_be_bytes());
-            }
+            AdminAsk::GuardStatus { uid } => put_uid(&mut out, 17, *uid),
+            AdminAsk::GuardLearning { uid } => put_uid(&mut out, 19, *uid),
+            AdminAsk::GuardState {
+                uid,
+                started,
+                exceptions,
+            } => put_guard_state(&mut out, *uid, *started, exceptions)?,
+            AdminAsk::Summaries { uid } => put_uid(&mut out, 5, *uid),
+            AdminAsk::Taint { uid } => put_uid(&mut out, 8, *uid),
             AdminAsk::Restore { uid, set } => {
                 out.push(9);
                 out.extend_from_slice(&uid.to_be_bytes());
@@ -502,6 +542,24 @@ impl AdminAsk {
                 AdminAsk::GuardSet { uid, hashes }
             }
             17 => AdminAsk::GuardStatus { uid: r.u32()? },
+            18 => {
+                let uid = r.u32()?;
+                let started = r.u64()?;
+                let count = usize::try_from(r.u32()?).map_err(|_| InternalError)?;
+                if count > MAX_GUARD_HASHES {
+                    return Err(InternalError);
+                }
+                let mut exceptions = Vec::with_capacity(count);
+                for _ in 0..count {
+                    exceptions.push(array(&mut r)?);
+                }
+                AdminAsk::GuardState {
+                    uid,
+                    started,
+                    exceptions,
+                }
+            }
+            19 => AdminAsk::GuardLearning { uid: r.u32()? },
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -752,6 +810,12 @@ mod tests {
                 hashes: vec![[1; 32]; MAX_GUARD_HASHES],
             },
             AdminAsk::GuardStatus { uid: 3 },
+            AdminAsk::GuardState {
+                uid: 3,
+                started: u64::MAX,
+                exceptions: vec![[1; 32]; MAX_GUARD_HASHES],
+            },
+            AdminAsk::GuardLearning { uid: 3 },
             AdminAsk::PrepareRevoke {
                 uid: 3,
                 approver_pid: 31,
@@ -815,6 +879,31 @@ mod tests {
                 }),
         )
         .collect()
+    }
+
+    #[test]
+    fn a_guard_state_is_bounded_when_written_and_when_read() {
+        let over = AdminAsk::GuardState {
+            uid: 3,
+            started: 1,
+            exceptions: vec![[1; 32]; MAX_GUARD_HASHES + 1],
+        };
+        assert!(over.encode().is_err());
+        let mut by_hand = vec![18];
+        by_hand.extend_from_slice(&3_u32.to_be_bytes());
+        by_hand.extend_from_slice(&1_u64.to_be_bytes());
+        by_hand.extend_from_slice(
+            &u32::try_from(MAX_GUARD_HASHES + 1)
+                .expect("small")
+                .to_be_bytes(),
+        );
+        for _ in 0..=MAX_GUARD_HASHES {
+            by_hand.extend_from_slice(&[1; 32]);
+        }
+        assert!(
+            AdminAsk::decode(&by_hand).is_err(),
+            "a reader checks the count first"
+        );
     }
 
     #[test]

@@ -216,6 +216,33 @@ impl PromptState {
         self.guard().set_canaries(hashes);
     }
 
+    /// Tells the guard when learning began and who has an exception.
+    pub fn guard_state(&self, started: u64, exceptions: &[[u8; 32]]) {
+        let mut guard = self.guard();
+        guard.set_learning((started > 0).then_some(started));
+        guard.set_exceptions(exceptions);
+    }
+
+    /// The learning state: when it began (0 if never told), whether it runs now, the second it
+    /// ends and the number of exceptions.
+    #[must_use]
+    pub fn guard_learning(&self) -> (u64, bool, u64, u32) {
+        let now = (self.wall)();
+        let guard = self.guard();
+        let started = guard.learning_started().unwrap_or(0);
+        let ends = if started == 0 {
+            0
+        } else {
+            started.saturating_add(crypthix_guard::LEARNING_SECONDS)
+        };
+        (
+            started,
+            guard.learning(now),
+            ends,
+            u32::try_from(guard.exceptions()).unwrap_or(u32::MAX),
+        )
+    }
+
     /// What the guard counts.
     #[must_use]
     pub fn guard_status(&self) -> GuardStatus {

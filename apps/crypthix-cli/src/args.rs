@@ -124,6 +124,17 @@ pub enum Command {
         /// Show the number of canaries only.
         canaries: bool,
     },
+    /// Show the learning state of the guard: when it began, whether it runs and when it ends
+    /// (A16, W7).
+    GuardLearning,
+    /// Propose an exception for the program with this hash: its behaviour signals weigh less,
+    /// a canary touch is never excused. It asks for presence (A16, M-30).
+    GuardExcept {
+        /// The hash of the program's executable, 64 hex digits, as `crypthix log` shows it.
+        program: [u8; 32],
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
     /// asks for presence (M-24).
     Review {
@@ -230,6 +241,11 @@ commands:\n\
                                      them, then asks for presence (passphrase or --polkit)\n\
   review [--polkit]                  say you reviewed what agents changed; secret reads there are\n\
                                      asked about until then (presence: passphrase or --polkit)\n\
+  guard learning                     the guard's learning mode: alert-only for 7 days from the first\n\
+                                     unlock, never allowing or changing anything (daemon)\n\
+  guard except [--polkit] <hash>     propose an exception for a program, by the hash of its\n\
+                                     executable: its behaviour signals weigh less, a canary touch\n\
+                                     is never excused; asks for presence (passphrase or --polkit)\n\
   secrets import [--root=DIR] <file>...  move secret files into the vault, then overwrite and\n\
                                      remove them (this process only, never the daemon)\n\
 \n\
@@ -625,8 +641,18 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
                 Command::SnapshotUnpin { seq, polkit }
             }
         }
-        ("guard", [sub]) if matches!(sub.as_str(), "status" | "canaries") => Command::Guard {
-            canaries: sub.as_str() == "canaries",
+        ("guard", [sub]) if matches!(sub.as_str(), "status" | "canaries") && !has("--polkit") => {
+            Command::Guard {
+                canaries: sub.as_str() == "canaries",
+            }
+        }
+        ("guard", [sub]) if sub.as_str() == "learning" && !has("--polkit") => {
+            Command::GuardLearning
+        }
+        ("guard", [sub, hash]) if sub.as_str() == "except" => Command::GuardExcept {
+            program: crypthix_api::request::hash_from_hex(hash)
+                .ok_or_else(|| usage("the program is its hash: 64 hex digits"))?,
+            polkit: has("--polkit"),
         },
         ("retention", [sub]) if sub.as_str() == "set" => retention_command(&flags)?,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
@@ -705,7 +731,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "get" => &["--force"],
         "rotate" => &["--root"],
         "log" => &["--verify", "--all"],
-        "approve" | "review" | "retention" | "snapshot" => &["--polkit"],
+        "approve" | "review" | "retention" | "snapshot" | "guard" => &["--polkit"],
         "restore" => &["--all"],
         _ => &[],
     }
@@ -851,6 +877,41 @@ mod tests {
             &["guard", "status", "--polkit"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn guard_learning_and_guard_except_take_what_they_need_and_nothing_else() {
+        let hash = "ab".repeat(32);
+        assert_eq!(
+            parsed(&["guard", "learning"]).expect("p").1,
+            Command::GuardLearning
+        );
+        assert_eq!(
+            parsed(&["guard", "except", &hash]).expect("p").1,
+            Command::GuardExcept {
+                program: [0xab; 32],
+                polkit: false
+            }
+        );
+        assert_eq!(
+            parsed(&["guard", "except", "--polkit", &hash])
+                .expect("p")
+                .1,
+            Command::GuardExcept {
+                program: [0xab; 32],
+                polkit: true
+            }
+        );
+        for bad in [
+            vec!["guard", "learning", "x"],
+            vec!["guard", "learning", "--polkit"],
+            vec!["guard", "except"],
+            vec!["guard", "except", "abcd"],
+            vec!["guard", "except", "/usr/bin/cat"],
+            vec!["guard", "except", &hash, &hash],
+        ] {
+            assert!(parsed(&bad).is_err(), "{bad:?}");
         }
     }
 
