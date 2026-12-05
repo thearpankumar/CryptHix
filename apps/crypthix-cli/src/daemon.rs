@@ -125,6 +125,11 @@ pub fn run(
         }
         Command::Mount { path } => mount(client, path, out),
         Command::Prompts => prompts(client, out),
+        Command::AgentFeed { agent } => agent_feed(client, agent.as_deref(), out),
+        Command::Review { polkit } => review(client, *polkit, out),
+        Command::AgentRun { .. } => Err(CliError::Failed(
+            "agent run starts a program here and does not go through the daemon".to_owned(),
+        )),
         Command::Approve {
             id,
             decision,
@@ -309,6 +314,51 @@ fn prompts(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
         say(out, &format!("{} more are not shown\n", count - shown))?;
     }
     Ok(())
+}
+
+fn agent_feed(
+    client: &mut Client,
+    agent: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let a = call(
+        client,
+        &Request::AgentFeed {
+            agent: agent.unwrap_or_default().to_owned(),
+        },
+        &[],
+    )?;
+    let (count, shown) = (number(&a, "count"), number(&a, "shown"));
+    if count == 0 {
+        return say(
+            out,
+            if agent.is_some() {
+                "that agent has asked for nothing\n"
+            } else {
+                "no agent has asked for anything yet\n"
+            },
+        );
+    }
+    say(out, text(&a, "lines"))?;
+    if shown < count {
+        say(out, &format!("{} more are not shown\n", count - shown))?;
+    }
+    Ok(())
+}
+
+fn review(client: &mut Client, polkit: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let request = Request::Review { polkit };
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    call(client, &request, &fds)?;
+    say(
+        out,
+        "reviewed: secret reads in projects an agent wrote in are no longer asked about until it writes again\n",
+    )
 }
 
 fn approve(

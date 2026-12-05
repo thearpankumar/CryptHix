@@ -41,7 +41,10 @@ pub(crate) fn now() -> u64 {
 fn goes_through_daemon(command: &Command) -> bool {
     !matches!(
         command,
-        Command::Help | Command::Init { .. } | Command::SecretsImport { .. }
+        Command::Help
+            | Command::Init { .. }
+            | Command::SecretsImport { .. }
+            | Command::AgentRun { .. }
     )
 }
 
@@ -64,6 +67,10 @@ pub fn run(
     }
     match command {
         Command::Help => write_all(out, crate::args::USAGE.as_bytes()),
+        // Replaces this process with the agent; it returns only with the reason it did not.
+        Command::AgentRun { agent, args } => {
+            crate::agent_run::run(agent, args, err).map_err(CliError::Failed)
+        }
         Command::Init { generate } => init(global, /* generated */ *generate, out, err),
         Command::SecretsImport { root, files } => {
             secrets_import(global, root.as_deref(), files, out, err)
@@ -87,8 +94,10 @@ pub fn run(
         | Command::Mount { .. }
         | Command::Unmount { .. }
         | Command::Prompts
+        | Command::AgentFeed { .. }
+        | Command::Review { .. }
         | Command::Approve { .. } => Err(CliError::Failed(format!(
-            "no daemon answers on {}: unlock, lock, mount, prompts and approve are for the daemon (start crypthixd, or give --socket)",
+            "no daemon answers on {}: unlock, lock, mount, prompts, approve, agent feed and review are for the daemon (start crypthixd, or give --socket)",
             crate::daemon::socket_path(global).display()
         ))),
     }

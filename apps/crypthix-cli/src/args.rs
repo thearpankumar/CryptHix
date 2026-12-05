@@ -1,5 +1,6 @@
 //! The command line.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crypthix_api::request::Decision;
@@ -88,6 +89,25 @@ pub enum Command {
         /// Show presence through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Start an AI coding agent in a control group of its own, so that the daemon knows its
+    /// process tree (U1, M-4). Runs here, never through the daemon.
+    AgentRun {
+        /// The agent's profile name.
+        agent: String,
+        /// Every word after the name, for the agent.
+        args: Vec<OsString>,
+    },
+    /// The accesses of an agent, or with no name the agents that have any (U1).
+    AgentFeed {
+        /// The agent's profile name.
+        agent: Option<String>,
+    },
+    /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
+    /// asks for presence (M-24).
+    Review {
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Take the mount down.
     Unmount {
         /// The mount point.
@@ -123,6 +143,12 @@ commands:\n\
   prompts                            list what programs wait for your answer (daemon)\n\
   approve [--polkit] <id> once|always|deny  answer a prompt; always asks for presence: the\n\
                                      passphrase, or --polkit for the system's own check\n\
+  agent run <agent> [args...]        start claude-code, cursor, codex or a profile of yours in a\n\
+                                     control group the daemon recognises; every word after the\n\
+                                     name goes to the agent\n\
+  agent feed [<agent>]               what an agent tree asked for, or which agents have asked\n\
+  review [--polkit]                  say you reviewed what agents changed; secret reads there are\n\
+                                     asked about until then (presence: passphrase or --polkit)\n\
   secrets import [--root=DIR] <file>...  move secret files into the vault, then overwrite and\n\
                                      remove them (this process only, never the daemon)\n\
 \n\
@@ -174,6 +200,26 @@ fn approve_command(id: &str, answer: &str, polkit: bool) -> Result<Command, CliE
         decision,
         polkit,
     })
+}
+
+/// `agent run <agent> [args...]` and `agent feed [<agent>]`. A run passes every word after the
+/// name to the agent as it is, flags and a lone `--` included.
+fn agent_command(rest: &[String]) -> Result<Command, CliError> {
+    match rest {
+        [run, agent, args @ ..] if run == "run" => Ok(Command::AgentRun {
+            agent: agent.clone(),
+            args: args.iter().map(OsString::from).collect(),
+        }),
+        [feed] if feed == "feed" => Ok(Command::AgentFeed { agent: None }),
+        [feed, agent] if feed == "feed" && !agent.starts_with('-') => Ok(Command::AgentFeed {
+            agent: Some(agent.clone()),
+        }),
+        _ => Err(usage("agent takes run <agent> [args...] or feed [<agent>]")),
+    }
+}
+
+const fn review_command(polkit: bool) -> Command {
+    Command::Review { polkit }
 }
 
 fn mount_command(which: &str, dir: &str) -> Result<Command, CliError> {
@@ -274,6 +320,10 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             other => break other.to_owned(),
         }
     };
+    if command == "agent" {
+        let rest: Vec<String> = iter.cloned().collect();
+        return Ok((global, agent_command(&rest)?));
+    }
     let (mut flags, mut positional): (Vec<&String>, Vec<&String>) = (Vec::new(), Vec::new());
     let mut options_ended = false;
     for arg in iter {
@@ -313,6 +363,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("unlock", []) => Command::Unlock,
         ("prompts", []) => Command::Prompts,
         ("approve", [id, answer]) => approve_command(id, answer, has("--polkit"))?,
+        ("review", []) => review_command(has("--polkit")),
         ("lock", []) => Command::Lock,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
@@ -320,7 +371,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         }
         (
             name @ ("init" | "put" | "get" | "verify" | "log" | "rotate" | "status" | "unlock"
-            | "lock" | "mount" | "unmount" | "secrets" | "prompts" | "approve"),
+            | "lock" | "mount" | "unmount" | "secrets" | "prompts" | "approve" | "review"),
             _,
         ) => {
             return Err(usage(&format!("wrong arguments for {name}")));
@@ -338,7 +389,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "get" => &["--force"],
         "rotate" => &["--root"],
         "log" => &["--verify", "--all"],
-        "approve" => &["--polkit"],
+        "approve" | "review" => &["--polkit"],
         _ => &[],
     }
 }
@@ -353,6 +404,54 @@ mod tests {
 
     fn parsed(list: &[&str]) -> Result<(Global, Command), CliError> {
         parse(&args(list), PathBuf::from("/default"))
+    }
+
+    #[test]
+    fn the_agent_commands_parse_and_a_run_passes_every_word_after_the_name_on_untouched() {
+        assert_eq!(
+            parsed(&["agent", "run", "claude-code", "--resume", "-p", "--", "x"])
+                .expect("p")
+                .1,
+            Command::AgentRun {
+                agent: "claude-code".to_owned(),
+                args: ["--resume", "-p", "--", "x"].map(OsString::from).to_vec(),
+            }
+        );
+        assert_eq!(
+            parsed(&["agent", "run", "codex"]).expect("p").1,
+            Command::AgentRun {
+                agent: "codex".to_owned(),
+                args: Vec::new()
+            }
+        );
+        assert_eq!(
+            parsed(&["agent", "feed"]).expect("p").1,
+            Command::AgentFeed { agent: None }
+        );
+        assert_eq!(
+            parsed(&["agent", "feed", "codex"]).expect("p").1,
+            Command::AgentFeed {
+                agent: Some("codex".to_owned())
+            }
+        );
+        assert_eq!(
+            parsed(&["review"]).expect("p").1,
+            Command::Review { polkit: false }
+        );
+        assert_eq!(
+            parsed(&["review", "--polkit"]).expect("p").1,
+            Command::Review { polkit: true }
+        );
+        for bad in [
+            &["agent"][..],
+            &["agent", "run"],
+            &["agent", "walk", "x"],
+            &["agent", "feed", "a", "b"],
+            &["agent", "feed", "--polkit"],
+            &["review", "now"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
