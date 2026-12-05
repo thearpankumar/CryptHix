@@ -112,6 +112,7 @@ pub fn seal_root(
     };
     if let Predecessor::After(previous) = previous {
         previous.check_keyring_gen(draft.content.keyring_gen)?;
+        previous.check_snapshot_lock(&draft.content.snapshot_lock)?;
     }
     let epoch = inputs.active_epoch;
     let vault_id = config.vault_id;

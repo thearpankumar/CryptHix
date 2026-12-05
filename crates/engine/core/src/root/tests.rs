@@ -1808,6 +1808,78 @@ fn a_keyring_generation_never_goes_down_from_one_root_to_the_next() {
     assert!(fx.open(higher.bytes(), &LastAccepted::Root(state)).is_ok());
 }
 
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn the_lock_counters_never_go_down_from_one_root_to_the_next() {
+    // M-95: the tick counter and the next pending number only move up. A writer refuses a
+    // lower one and a reader that holds the last accepted root refuses it too.
+    use crypthix_types::snapshot_lock::SnapshotLock;
+    let fx = Fixture::new();
+    let with_lock = |ticks: u64, next_id: u64| {
+        let mut draft = Fixture::draft();
+        draft.features = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
+        draft.content.snapshot_lock = SnapshotLock {
+            ticks,
+            next_id,
+            ..SnapshotLock::default()
+        };
+        draft
+    };
+    let first = fx.try_seal(None, &with_lock(5, 4)).expect("seals");
+    let opened = fx
+        .open(first.bytes(), &LastAccepted::Nothing)
+        .expect("opens");
+    let previous = opened.accepted();
+    for (ticks, next_id) in [(5, 4), (6, 4), (5, 9), (99, 99)] {
+        let next = fx
+            .try_seal(Some(&previous), &with_lock(ticks, next_id))
+            .unwrap_or_else(|e| panic!("{ticks} {next_id}: {e:?}"));
+        let reopened = fx
+            .open(next.bytes(), &LastAccepted::Root(previous))
+            .unwrap_or_else(|e| panic!("{ticks} {next_id}: {e:?}"));
+        assert_eq!(reopened.check_snapshot_lock(&previous), Ok(()));
+    }
+    for (ticks, next_id) in [(4, 4), (5, 3), (0, 0)] {
+        let draft = if ticks == 0 {
+            Fixture::draft()
+        } else {
+            with_lock(ticks, next_id)
+        };
+        assert!(
+            matches!(
+                fx.try_seal(Some(&previous), &draft),
+                Err(WriteError::Format(FormatError::Rollback))
+            ),
+            "a writer refuses {ticks} {next_id}"
+        );
+    }
+    // A reader: a device state of FS-81 holds no counters, so a writer that holds only that
+    // can seal a lower one, and the reader that holds the last accepted root refuses it when
+    // it opens it.
+    let state = AcceptedRoot::from_state(
+        previous.root_seq(),
+        *previous.root_hash(),
+        0,
+        DeviceSetSeq::try_new(6).expect("non-zero"),
+        Features::EMPTY,
+    );
+    let lower = fx
+        .try_seal(Some(&state), &with_lock(2, 2))
+        .expect("a state without counters compares nothing");
+    assert!(matches!(
+        fx.open(lower.bytes(), &LastAccepted::Root(previous)),
+        Err(ReadError::Format(FormatError::Rollback))
+    ));
+    let lower_opened = fx
+        .open(lower.bytes(), &LastAccepted::Root(state))
+        .expect("opens");
+    assert_eq!(
+        lower_opened.check_snapshot_lock(&previous),
+        Err(FormatError::Rollback)
+    );
+    assert_eq!(lower_opened.check_snapshot_lock(&state), Ok(()));
+}
+
 // ---- The genome log: feature bit 0 and the head the root commits to (FS-85) ----
 
 fn log_draft(head: Option<LogHead>) -> RootDraft {

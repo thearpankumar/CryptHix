@@ -129,11 +129,7 @@ fn info_of(change: &PendingChange, lock: &SnapshotLock, now: u64) -> PendingInfo
 /// # Errors
 ///
 /// [`VaultError`]: a vault made before snapshots has none.
-pub fn pending(
-    opened: &Opened,
-    _backend: &dyn Backend,
-    now: u64,
-) -> Result<Vec<PendingInfo>, VaultError> {
+pub fn pending(opened: &Opened, now: u64) -> Result<Vec<PendingInfo>, VaultError> {
     need_snapshots(&opened.ctx)?;
     let lock = opened.root.snapshot_lock();
     Ok(lock
@@ -181,10 +177,6 @@ fn need_presence(who: &Approver) -> Result<(), VaultError> {
         ));
     }
     Ok(())
-}
-
-fn presence_code(presence: Presence) -> u8 {
-    presence.code()
 }
 
 fn approval(
@@ -274,7 +266,7 @@ fn push_pending(
         requested_at: now,
         requested_ticks: lock.ticks,
         delay_secs: DEFAULT_DELAY_SECS,
-        presence: presence_code(who.presence),
+        presence: who.presence.code(),
     };
     lock.pending.push(change);
     Ok(change)
@@ -637,7 +629,7 @@ impl crate::held::HeldVault {
     /// [`VaultError`].
     pub fn lock_pending(&self, now: u64) -> Result<Vec<PendingInfo>, VaultError> {
         self.check_current()?;
-        pending(&self.opened, &self.backend, now)
+        pending(&self.opened, now)
     }
 
     /// The retention windows in force.

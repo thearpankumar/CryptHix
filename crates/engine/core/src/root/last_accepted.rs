@@ -5,6 +5,7 @@ use crypthix_crypto::hash::Hash32;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceSetSeq, KeyringGen, RootSeq};
 use crypthix_types::registry::Features;
+use crypthix_types::snapshot_lock::SnapshotLock;
 
 use crate::root::VerifiedRoot;
 use crate::root::fields::RootFields;
@@ -18,6 +19,8 @@ pub struct AcceptedRoot {
     device_set_seq: DeviceSetSeq,
     features_seen: Features,
     keyring_gen: Option<KeyringGen>,
+    /// The tick counter and next pending number of the accepted root's lock (14.1, v0.56).
+    lock_floor: Option<(u64, u64)>,
 }
 
 impl AcceptedRoot {
@@ -37,6 +40,7 @@ impl AcceptedRoot {
             device_set_seq,
             features_seen,
             keyring_gen: None,
+            lock_floor: None,
         }
     }
 
@@ -47,6 +51,31 @@ impl AcceptedRoot {
     pub const fn with_keyring_gen(mut self, keyring_gen: KeyringGen) -> Self {
         self.keyring_gen = Some(keyring_gen);
         self
+    }
+
+    /// The same state with the tick counter and the next pending number of the accepted root's
+    /// snapshot lock; like the keyring generation, a device state holds neither.
+    #[must_use]
+    pub const fn with_snapshot_lock(mut self, ticks: u64, next_id: u64) -> Self {
+        self.lock_floor = Some((ticks, next_id));
+        self
+    }
+
+    /// A root's snapshot lock does not lower the tick counter or the next pending number of the
+    /// accepted root (`Rollback`, format spec 14.1, v0.57): a lower counter would shorten the
+    /// delay of a change and a lower number would give a pending number twice. With no lock
+    /// state known, nothing is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Rollback`] for a lower counter or number.
+    pub fn check_snapshot_lock(&self, next: &SnapshotLock) -> Result<(), FormatError> {
+        match self.lock_floor {
+            Some((ticks, next_id)) if next.ticks < ticks || next.next_id < next_id => {
+                Err(FormatError::Rollback)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The keyring generation of the accepted root, if known.

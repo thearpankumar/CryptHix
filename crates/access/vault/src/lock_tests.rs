@@ -148,8 +148,8 @@ fn step(rig: &Rig, opened: &mut Opened, now: u64, tick: bool) -> Step {
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn states(rig: &Rig, opened: &Opened, now: u64) -> BTreeMap<u64, Status> {
-    pending(opened, &rig.backend, now)
+fn states(opened: &Opened, now: u64) -> BTreeMap<u64, Status> {
+    pending(opened, now)
         .unwrap()
         .into_iter()
         .map(|p| (p.id, p.status))
@@ -217,7 +217,7 @@ fn moving_the_clock_forward_never_shortens_the_delay() {
     let none = step(&rig, &mut opened, t0 + 365 * 86_400, false);
     assert_eq!(none, Step::default());
     assert_eq!(
-        states(&rig, &opened, t0 + 365 * 86_400)[&asked.id],
+        states(&opened, t0 + 365 * 86_400)[&asked.id],
         Status::Waiting(Reason::CounterBehind {
             ticks_missing: NEEDED
         })
@@ -240,7 +240,7 @@ fn a_clock_set_back_keeps_a_ready_counter_pending_and_says_why() {
     let back = t0 + 86_400; // the wall clock says one
     assert_eq!(step(&rig, &mut opened, back, false), Step::default());
     assert_eq!(
-        states(&rig, &opened, back)[&asked.id],
+        states(&opened, back)[&asked.id],
         Status::Waiting(Reason::ClockSetBack)
     );
     assert_eq!(listed(&rig, &opened), vec![1]);
@@ -332,7 +332,7 @@ fn a_held_snapshot_cannot_be_deleted_pruned_or_applied() {
         now += TICK_SECS;
         let done = step(&rig, &mut opened, now, true);
         assert!(done.applied.is_empty(), "a held snapshot is never deleted");
-        held_status = Some(states(&rig, &opened, now)[&asked.id]);
+        held_status = Some(states(&opened, now)[&asked.id]);
     }
     assert_eq!(held_status, Some(Status::Held));
     assert!(listed(&rig, &opened).contains(&other.seq));
@@ -506,7 +506,7 @@ fn the_wall_clock_must_also_have_passed_the_delay() {
         Vec::<u64>::new()
     );
     assert!(matches!(
-        states(&rig, &opened, t0 + 86_400)[&asked.id],
+        states(&opened, t0 + 86_400)[&asked.id],
         Status::Waiting(_)
     ));
     // Both past the delay: applied by the next step even without a tick of its own.

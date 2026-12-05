@@ -790,7 +790,7 @@ pub(crate) fn pending_text(lines: &str, count: u64, windows: [u64; 3]) -> String
 
 fn lock_pending(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
     let session = open_session(global, Access::Read)?;
-    let all = crypthix_vault::lock::pending(&session.opened, &session.backend, now())?;
+    let all = crypthix_vault::lock::pending(&session.opened, now())?;
     let policy = crypthix_vault::lock::effective_policy(&session.opened);
     let lines: Vec<String> = all.iter().map(ToString::to_string).collect();
     say(
