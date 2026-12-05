@@ -5,7 +5,7 @@
 //! exact: a length that does not match, an unknown operation or flag, or more than the limits
 //! is refused.
 
-use crate::request::{Decision, ErrorCode, Field, MAX_PATH, Request, SnapshotAt};
+use crate::request::{Decision, ErrorCode, Field, MAX_PATH, Offer, Request, SnapshotAt};
 
 /// The most fields of one reply.
 pub const MAX_FIELDS: usize = 32;
@@ -101,6 +101,7 @@ impl HolderRequest {
             Request::Revoke { policy, .. } => crate::request::hash_hex(policy),
             _ => String::new(),
         };
+        let windows;
         let (op, flag, path, decision, id) = match &self.request {
             Request::Status => (1_u8, false, "", 0, 0),
             Request::Unlock { recovery } => (2, *recovery, "", 0, 0),
@@ -123,6 +124,26 @@ impl HolderRequest {
                 SnapshotAt::Seq(n) => (22, *polkit, "", 1, *n),
                 SnapshotAt::Time(n) => (22, *polkit, "", 2, *n),
             },
+            Request::SnapshotDelete { seq, polkit } => (23, *polkit, "", 0, *seq),
+            Request::SnapshotUnpin { seq, polkit } => (24, *polkit, "", 0, *seq),
+            Request::SnapshotPending => (25, false, "", 0, 0),
+            Request::SnapshotCancel { id } => (26, false, "", 0, *id),
+            Request::RetentionSet {
+                hourly,
+                daily,
+                weekly,
+                presence,
+            } => {
+                // The three windows are text in the path field, "hourly,daily,weekly"; the
+                // offer is the decision byte.
+                windows = format!("{hourly},{daily},{weekly}");
+                let offer = match presence {
+                    Offer::None => 0,
+                    Offer::Passphrase => 1,
+                    Offer::Polkit => 2,
+                };
+                (27, false, windows.as_str(), offer, 0)
+            }
             Request::Prompts => (12, false, "", 0, 0),
             Request::Approve {
                 id,
@@ -187,7 +208,9 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if !matches!(op, 13 | 18 | 21 | 22) && (decision != 0 || id != 0) {
+        if !matches!(op, 13 | 18 | 21 | 22 | 23 | 24 | 26)
+            && (id != 0 || (decision != 0 && op != 27))
+        {
             return Err(InternalError);
         }
         let request = match (op, flag, path.is_empty()) {
@@ -227,6 +250,7 @@ impl HolderRequest {
                 };
                 Request::SnapshotRestoreAll { at, polkit }
             }
+            (23..=27, ..) => lock_request(op, flag, &path, decision, id)?,
             (13, polkit, true) => {
                 let decision = Decision::from_code(decision).ok_or(InternalError)?;
                 if id > crate::request::MAX_ID {
@@ -404,6 +428,54 @@ impl HolderReply {
     }
 }
 
+/// The requests of the snapshot lock (E17) in the internal message: one reading only.
+fn lock_request(
+    op: u8,
+    flag: bool,
+    path: &str,
+    decision: u8,
+    id: u64,
+) -> Result<Request, InternalError> {
+    let numbered = (1..=crate::request::MAX_ID).contains(&id);
+    match (op, flag, path.is_empty(), decision) {
+        (23, polkit, true, 0) if numbered => Ok(Request::SnapshotDelete { seq: id, polkit }),
+        (24, polkit, true, 0) if numbered => Ok(Request::SnapshotUnpin { seq: id, polkit }),
+        (25, false, true, 0) if id == 0 => Ok(Request::SnapshotPending),
+        (26, false, true, 0) if numbered => Ok(Request::SnapshotCancel { id }),
+        (27, false, false, offer) if id == 0 => {
+            let mut parts = path.split(',').map(|part| {
+                part.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n <= crate::request::MAX_ID)
+            });
+            let (Some(Some(hourly)), Some(Some(daily)), Some(Some(weekly)), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(InternalError);
+            };
+            // One reading only: the text is what the encoder writes, and not all zero.
+            if path != format!("{hourly},{daily},{weekly}")
+                || (hourly == 0 && daily == 0 && weekly == 0)
+            {
+                return Err(InternalError);
+            }
+            let presence = match offer {
+                0 => Offer::None,
+                1 => Offer::Passphrase,
+                2 => Offer::Polkit,
+                _ => return Err(InternalError),
+            };
+            Ok(Request::RetentionSet {
+                hourly,
+                daily,
+                weekly,
+                presence,
+            })
+        }
+        _ => Err(InternalError),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +499,22 @@ mod tests {
             Request::SnapshotRestoreAll {
                 at: SnapshotAt::Time(1_700_000_000),
                 polkit: true,
+            },
+            Request::SnapshotDelete {
+                seq: 9,
+                polkit: true,
+            },
+            Request::SnapshotUnpin {
+                seq: 1,
+                polkit: false,
+            },
+            Request::SnapshotPending,
+            Request::SnapshotCancel { id: 5 },
+            Request::RetentionSet {
+                hourly: 0,
+                daily: 30,
+                weekly: 12,
+                presence: Offer::Polkit,
             },
             Request::Prompts,
             Request::Approve {

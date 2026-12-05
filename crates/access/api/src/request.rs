@@ -225,6 +225,42 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Asks for the deletion of a snapshot (E17). It is a protected action: it comes with
+    /// presence (one descriptor, or `polkit`), is logged, and waits seven days on the vault's
+    /// two counters before it happens. A pin is not deleted this way, and a held one never.
+    SnapshotDelete {
+        /// The snapshot.
+        seq: u64,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Asks for the removal of a pin (E17), with presence and the same delay.
+    SnapshotUnpin {
+        /// The snapshot.
+        seq: u64,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Changes the retention windows (E17). One that keeps at least as much everywhere takes
+    /// effect at once with no presence; one that keeps less comes with presence and waits.
+    RetentionSet {
+        /// The hours of the hourly bucket.
+        hourly: u64,
+        /// The days of the daily bucket.
+        daily: u64,
+        /// The weeks of the weekly bucket.
+        weekly: u64,
+        /// The presence that comes with it, if any: the daemon asks for it only when the change
+        /// keeps less, and refuses a shortening that has none.
+        presence: Offer,
+    },
+    /// The pending changes and the retention in force. Read only (E17).
+    SnapshotPending,
+    /// Cancels a pending change at once, with no presence; the cancel is logged (E17).
+    SnapshotCancel {
+        /// The number of the pending change.
+        id: u64,
+    },
     /// Mount the caller's vault at `path`, a directory of the caller's own (A1). The daemon
     /// asks the root helper to mount, and serves the mount.
     Mount {
@@ -320,6 +356,12 @@ impl Request {
             | Request::Put { .. }
             | Request::Get { .. }
             | Request::SnapshotRestoreAll { polkit: false, .. }
+            | Request::SnapshotDelete { polkit: false, .. }
+            | Request::SnapshotUnpin { polkit: false, .. }
+            | Request::RetentionSet {
+                presence: Offer::Passphrase,
+                ..
+            }
             | Request::Approve {
                 decision: Decision::Always,
                 polkit: false,
@@ -336,6 +378,11 @@ impl Request {
             | Request::SnapshotCreate
             | Request::SnapshotRestore { .. }
             | Request::SnapshotRestoreAll { polkit: true, .. }
+            | Request::SnapshotDelete { polkit: true, .. }
+            | Request::SnapshotUnpin { polkit: true, .. }
+            | Request::RetentionSet { .. }
+            | Request::SnapshotPending
+            | Request::SnapshotCancel { .. }
             | Request::Mount { .. }
             | Request::Unmount { .. }
             | Request::MountStatus
@@ -347,6 +394,37 @@ impl Request {
             | Request::AgentAdd { polkit: true, .. }
             | Request::Approve { .. } => 0,
         }
+    }
+}
+
+/// The presence a request that may or may not need it comes with (E17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// None.
+    None,
+    /// The passphrase, as one descriptor.
+    Passphrase,
+    /// Polkit, for the calling process.
+    Polkit,
+}
+
+impl Offer {
+    /// The name in a request and the code in the internal message.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Offer::None => "none",
+            Offer::Passphrase => "passphrase",
+            Offer::Polkit => "polkit",
+        }
+    }
+
+    /// The offer a name stands for.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Offer::None, Offer::Passphrase, Offer::Polkit]
+            .into_iter()
+            .find(|o| o.name() == name)
     }
 }
 
@@ -381,6 +459,68 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RequestError> {
     }
 }
 
+/// The requests of the snapshot lock (E17), whose keys `parse_request` has checked.
+fn lock_request(method: &str, value: &Value) -> Result<Request, RequestError> {
+    let Value::Object(members) = value else {
+        return Err(RequestError::Schema);
+    };
+    // A number of 0 to `MAX_ID` for `key`, 0 when it is missing.
+    let counted_or_zero = |key: &str| match members.get(key) {
+        None => Ok(0),
+        Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema),
+        Some(_) => Err(RequestError::Schema),
+    };
+    // A number of 1 to `MAX_ID` for `key`.
+    let counted = |key: &str| match members.get(key) {
+        Some(Value::Int(n)) => match u64::try_from(*n) {
+            Ok(n) if n >= 1 => Ok(n),
+            _ => Err(RequestError::Schema),
+        },
+        _ => Err(RequestError::Schema),
+    };
+    let polkit = match members.get("polkit") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RequestError::Schema),
+    };
+    Ok(match method {
+        "snapshot_pending" => Request::SnapshotPending,
+        "snapshot_cancel" => Request::SnapshotCancel {
+            id: counted("pending")?,
+        },
+        "snapshot_delete" => Request::SnapshotDelete {
+            seq: counted("seq")?,
+            polkit,
+        },
+        "snapshot_unpin" => Request::SnapshotUnpin {
+            seq: counted("seq")?,
+            polkit,
+        },
+        _ => {
+            let (hourly, daily, weekly) = (
+                counted_or_zero("hourly")?,
+                counted_or_zero("daily")?,
+                counted_or_zero("weekly")?,
+            );
+            if hourly == 0 && daily == 0 && weekly == 0 {
+                return Err(RequestError::Schema);
+            }
+            let presence = match members.get("presence") {
+                None => Offer::None,
+                Some(_) => {
+                    Offer::from_name(text(value, "presence")?).ok_or(RequestError::Schema)?
+                }
+            };
+            Request::RetentionSet {
+                hourly,
+                daily,
+                weekly,
+                presence,
+            }
+        }
+    })
+}
+
 /// Reads one request and its id.
 ///
 /// # Errors
@@ -399,8 +539,11 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     // Each method names the keys it takes besides `id` and `method`; any other key is refused.
     let allowed: &[&str] = match method {
         "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
-        | "snapshot_list" | "snapshot_create" => &[],
+        | "snapshot_list" | "snapshot_create" | "snapshot_pending" => &[],
         "revoke" => &["rule", "policy"],
+        "snapshot_delete" | "snapshot_unpin" => &["seq", "polkit"],
+        "retention_set" => &["hourly", "daily", "weekly", "presence"],
+        "snapshot_cancel" => &["pending"],
         "approve" => &["prompt", "answer", "polkit"],
         "agent_feed" => &["agent"],
         "review" => &["polkit"],
@@ -485,6 +628,8 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         },
         "snapshot_list" => Request::SnapshotList,
         "snapshot_create" => Request::SnapshotCreate,
+        "snapshot_pending" | "snapshot_cancel" | "snapshot_delete" | "snapshot_unpin"
+        | "retention_set" => lock_request(method, &value)?,
         "snapshot_restore_all" => Request::SnapshotRestoreAll {
             at: snapshot_at()?,
             polkit: flag("polkit")?,
@@ -527,6 +672,36 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Rotate => ("rotate", vec![]),
         Request::SnapshotList => ("snapshot_list", vec![]),
         Request::SnapshotCreate => ("snapshot_create", vec![]),
+        Request::SnapshotPending => ("snapshot_pending", vec![]),
+        Request::SnapshotCancel { id } => (
+            "snapshot_cancel",
+            vec![("id", Field::Int((*id).min(MAX_ID)))],
+        ),
+        Request::SnapshotDelete { seq, polkit } | Request::SnapshotUnpin { seq, polkit } => (
+            if matches!(request, Request::SnapshotDelete { .. }) {
+                "snapshot_delete"
+            } else {
+                "snapshot_unpin"
+            },
+            vec![
+                ("seq", Field::Int((*seq).min(MAX_ID))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::RetentionSet {
+            hourly,
+            daily,
+            weekly,
+            presence,
+        } => (
+            "retention_set",
+            vec![
+                ("hourly", Field::Int((*hourly).min(MAX_ID))),
+                ("daily", Field::Int((*daily).min(MAX_ID))),
+                ("weekly", Field::Int((*weekly).min(MAX_ID))),
+                ("presence", Field::Str(presence.name().to_owned())),
+            ],
+        ),
         Request::SnapshotRestore { path, at } => (
             "snapshot_restore",
             vec![
@@ -1153,6 +1328,65 @@ mod tests {
         assert_eq!(r["mode"], Value::Str("degraded".into()));
         assert_eq!(r["n"], Value::Int(3));
         assert_eq!(r["up"], Value::Bool(true));
+    }
+
+    #[test]
+    fn the_lock_methods_parse_and_refuse_every_other_shape() {
+        let ok = |text: &str, request: Request| assert_eq!(parse(text), Ok((1, request)));
+        ok(
+            r#"{"id":1,"method":"snapshot_delete","seq":4}"#,
+            Request::SnapshotDelete {
+                seq: 4,
+                polkit: false,
+            },
+        );
+        ok(
+            r#"{"id":1,"method":"snapshot_unpin","seq":4,"polkit":true}"#,
+            Request::SnapshotUnpin {
+                seq: 4,
+                polkit: true,
+            },
+        );
+        ok(
+            r#"{"id":1,"method":"retention_set","hourly":24,"weekly":4}"#,
+            Request::RetentionSet {
+                hourly: 24,
+                daily: 0,
+                weekly: 4,
+                presence: Offer::None,
+            },
+        );
+        ok(
+            r#"{"id":1,"method":"snapshot_pending"}"#,
+            Request::SnapshotPending,
+        );
+        ok(
+            r#"{"id":1,"method":"snapshot_cancel","pending":3}"#,
+            Request::SnapshotCancel { id: 3 },
+        );
+        for bad in [
+            r#"{"id":1,"method":"snapshot_delete"}"#,
+            r#"{"id":1,"method":"snapshot_delete","seq":0}"#,
+            r#"{"id":1,"method":"snapshot_delete","seq":-1}"#,
+            r#"{"id":1,"method":"snapshot_delete","seq":"1"}"#,
+            r#"{"id":1,"method":"snapshot_delete","seq":1,"polkit":1}"#,
+            r#"{"id":1,"method":"snapshot_delete","seq":1,"time":2}"#,
+            r#"{"id":1,"method":"snapshot_unpin","seq":1,"pending":2}"#,
+            r#"{"id":1,"method":"retention_set"}"#,
+            r#"{"id":1,"method":"retention_set","hourly":0,"daily":0,"weekly":0}"#,
+            r#"{"id":1,"method":"retention_set","hourly":-1}"#,
+            r#"{"id":1,"method":"retention_set","hourly":"1"}"#,
+            r#"{"id":1,"method":"retention_set","hourly":1,"months":2}"#,
+            r#"{"id":1,"method":"retention_set","hourly":1,"presence":"fingerprint"}"#,
+            r#"{"id":1,"method":"retention_set","hourly":1,"presence":true}"#,
+            r#"{"id":1,"method":"retention_set","hourly":1,"polkit":true}"#,
+            r#"{"id":1,"method":"snapshot_pending","seq":1}"#,
+            r#"{"id":1,"method":"snapshot_cancel"}"#,
+            r#"{"id":1,"method":"snapshot_cancel","pending":0}"#,
+            r#"{"id":1,"method":"snapshot_cancel","polkit":true}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
     }
 
     #[test]

@@ -92,6 +92,16 @@ pub fn run(
         Command::SnapshotList => snapshot_list(global, out),
         Command::SnapshotCreate => snapshot_create(global, out),
         Command::Restore { path, at } => restore(global, path.as_deref(), *at, out),
+        Command::SnapshotPending => lock_pending(global, out),
+        Command::SnapshotCancel { id } => lock_cancel(global, *id, out),
+        Command::SnapshotDelete { seq, polkit } => lock_request(global, *seq, *polkit, false, out),
+        Command::SnapshotUnpin { seq, polkit } => lock_request(global, *seq, *polkit, true, out),
+        Command::RetentionSet {
+            hourly,
+            daily,
+            weekly,
+            polkit,
+        } => lock_retention(global, [*hourly, *daily, *weekly], *polkit, out),
         Command::Log { verify, all } => log(global, *verify, *all, out),
         Command::Rotate { root } => rotate(global, /* root rotation */ *root, out),
         Command::Status => status(global, out),
@@ -744,6 +754,150 @@ fn snapshot_create(global: &Global, out: &mut dyn Write) -> Result<(), CliError>
         SnapshotOrigin::Hand,
     )?;
     say(out, &snapshot_made_text(made.seq, made.root_seq))
+}
+
+/// The approver of a protected change made in this process: the passphrase that opened the
+/// vault is the presence. The program is not hashed here: the field is zero.
+fn direct_approver() -> crypthix_vault::lock::Approver {
+    crypthix_vault::lock::Approver {
+        presence: crypthix_vault::lock::Presence::Passphrase,
+        uid: rustix::process::geteuid().as_raw(),
+        program: [0; 32],
+    }
+}
+
+fn refuse_polkit_direct(polkit: bool) -> Result<(), CliError> {
+    if polkit {
+        return Err(CliError::Usage(
+            "--polkit needs the daemon: this process has no polkit check; it takes the passphrase \
+             that opened the vault as presence"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// What `snapshot pending` prints, the same through the daemon.
+pub(crate) fn pending_text(lines: &str, count: u64, windows: [u64; 3]) -> String {
+    let [hourly, daily, weekly] = windows;
+    let kept = format!("retention in force: {hourly} hours, {daily} days, {weekly} weeks\n");
+    if count == 0 {
+        format!("no change is pending\n{kept}")
+    } else {
+        format!("{lines}\n{kept}")
+    }
+}
+
+fn lock_pending(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let session = open_session(global, Access::Read)?;
+    let all = crypthix_vault::lock::pending(&session.opened, &session.backend, now())?;
+    let policy = crypthix_vault::lock::effective_policy(&session.opened);
+    let lines: Vec<String> = all.iter().map(ToString::to_string).collect();
+    say(
+        out,
+        &pending_text(
+            &lines.join("\n"),
+            all.len() as u64,
+            [policy.hourly_hours, policy.daily_days, policy.weekly_weeks],
+        ),
+    )
+}
+
+fn lock_cancel(global: &Global, id: u64, out: &mut dyn Write) -> Result<(), CliError> {
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    crypthix_vault::lock::cancel(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        id,
+    )?;
+    say(out, &cancelled_text(id))
+}
+
+/// The line `snapshot cancel` prints, the same through the daemon.
+pub(crate) fn cancelled_text(id: u64) -> String {
+    format!("pending change {id} cancelled\n")
+}
+
+fn lock_request(
+    global: &Global,
+    seq: u64,
+    polkit: bool,
+    unpin: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    refuse_polkit_direct(polkit)?;
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let who = direct_approver();
+    let asked = if unpin {
+        crypthix_vault::lock::request_unpin(
+            &mut session.opened,
+            lock,
+            &session.backend,
+            &session.fs,
+            now(),
+            seq,
+            &who,
+        )?
+    } else {
+        crypthix_vault::lock::request_delete(
+            &mut session.opened,
+            lock,
+            &session.backend,
+            &session.fs,
+            now(),
+            seq,
+            &who,
+        )?
+    };
+    say(out, &requested_text(asked.id, &asked.to_string()))
+}
+
+/// The lines a request prints, the same through the daemon.
+pub(crate) fn requested_text(id: u64, line: &str) -> String {
+    format!("{line}\ncancel it with `crypthix snapshot cancel {id}`\n")
+}
+
+fn lock_retention(
+    global: &Global,
+    windows: [u64; 3],
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    use crypthix_vault::lock::RetentionOutcome;
+    refuse_polkit_direct(polkit)?;
+    let policy = crypthix_vault::lock::Policy::new(windows[0], windows[1], windows[2])
+        .map_err(|_| CliError::Usage("retention must keep something".to_owned()))?;
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let who = direct_approver();
+    let outcome = crypthix_vault::lock::set_retention(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        policy,
+        Some(&who),
+    )?;
+    match outcome {
+        RetentionOutcome::Unchanged => say(out, "retention is already so\n"),
+        RetentionOutcome::Applied => say(out, "retention keeps more: in force at once\n"),
+        RetentionOutcome::Pending(info) => say(out, &requested_text(info.id, &info.to_string())),
+    }
 }
 
 /// The line `snapshot create` prints, the same through the daemon.

@@ -118,3 +118,60 @@ fn restore_refuses_a_missing_snapshot_a_time_before_every_snapshot_and_a_bad_whe
     let nowhere = run(&store, &["restore", "nope", "--at", "1"], &pass());
     assert_eq!(nowhere.code, 1, "{}", nowhere.err);
 }
+
+#[test]
+fn a_delete_waits_in_the_vault_and_a_cancel_and_a_longer_retention_are_at_once() {
+    let store = vault("snapshots-lock");
+    put(&store, "a", b"x");
+    assert_eq!(run(&store, &["snapshot", "create"], &pass()).code, 0);
+    let none = run(&store, &["snapshot", "pending"], &pass());
+    assert_eq!(none.code, 0, "{}", none.err);
+    assert_eq!(
+        text(&none),
+        "no change is pending\nretention in force: 48 hours, 30 days, 12 weeks\n"
+    );
+    let asked = run(&store, &["snapshot", "delete", "1"], &pass());
+    assert_eq!(asked.code, 0, "{}", asked.err);
+    let said = text(&asked);
+    assert!(
+        said.starts_with("1: delete snapshot 1, asked at ")
+            && said.contains("a delay of 168 hours"),
+        "{said}"
+    );
+    assert!(said.contains("snapshot cancel 1"), "{said}");
+    // The snapshot is still there, and a second ask for it is refused.
+    assert!(text(&run(&store, &["snapshot", "list"], &pass())).contains("snapshot 1 "));
+    assert_eq!(run(&store, &["snapshot", "delete", "1"], &pass()).code, 1);
+    assert_eq!(run(&store, &["snapshot", "delete", "99"], &pass()).code, 1);
+    let listed = text(&run(&store, &["snapshot", "pending"], &pass()));
+    assert!(listed.starts_with("1: delete snapshot 1"), "{listed}");
+    assert_eq!(run(&store, &["snapshot", "cancel", "1"], &pass()).code, 0);
+    assert_eq!(run(&store, &["snapshot", "cancel", "1"], &pass()).code, 1);
+    // Retention: more is at once, less waits, and --polkit needs the daemon.
+    let more = run(
+        &store,
+        &[
+            "retention",
+            "set",
+            "--hourly=72",
+            "--daily=30",
+            "--weekly=12",
+        ],
+        &pass(),
+    );
+    assert_eq!(more.code, 0, "{}", more.err);
+    assert_eq!(text(&more), "retention keeps more: in force at once\n");
+    let less = run(
+        &store,
+        &["retention", "set", "--hourly=1", "--daily=0", "--weekly=0"],
+        &pass(),
+    );
+    assert_eq!(less.code, 0, "{}", less.err);
+    assert!(
+        text(&less).contains("keep 1 hours, 0 days, 0 weeks"),
+        "{}",
+        text(&less)
+    );
+    let polkit = run(&store, &["snapshot", "delete", "--polkit", "1"], &pass());
+    assert_eq!(polkit.code, 2, "{}", polkit.err);
+}

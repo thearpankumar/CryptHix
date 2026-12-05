@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crypthix_api::client::Client;
 use crypthix_api::json::Value;
-use crypthix_api::request::{Answer, Decision, ErrorCode, Request, SnapshotAt};
+use crypthix_api::request::{Answer, Decision, ErrorCode, Offer, Request, SnapshotAt};
 use crypthix_crypto::wipe::wipe_string;
 
 use crate::args::{Command, Global};
@@ -113,6 +113,7 @@ fn flag(answer: &Answer, key: &str) -> bool {
 /// # Errors
 ///
 /// [`CliError`].
+#[expect(clippy::too_many_lines, reason = "a flat dispatch over every command")]
 pub fn run(
     client: &mut Client,
     global: &Global,
@@ -167,6 +168,45 @@ pub fn run(
             at,
         } => snapshot_restore(client, path, *at, out),
         Command::Restore { path: None, at } => snapshot_restore_all(client, *at, out),
+        Command::SnapshotPending => {
+            let a = call(client, &Request::SnapshotPending, &[])?;
+            say(
+                out,
+                &crate::commands::pending_text(
+                    text(&a, "lines"),
+                    number(&a, "count"),
+                    [
+                        number(&a, "hourly"),
+                        number(&a, "daily"),
+                        number(&a, "weekly"),
+                    ],
+                ),
+            )
+        }
+        Command::SnapshotCancel { id } => {
+            call(client, &Request::SnapshotCancel { id: *id }, &[])?;
+            say(out, &crate::commands::cancelled_text(*id))
+        }
+        Command::SnapshotDelete { seq, polkit } => {
+            let request = Request::SnapshotDelete {
+                seq: *seq,
+                polkit: *polkit,
+            };
+            protected(client, &request, out)
+        }
+        Command::SnapshotUnpin { seq, polkit } => {
+            let request = Request::SnapshotUnpin {
+                seq: *seq,
+                polkit: *polkit,
+            };
+            protected(client, &request, out)
+        }
+        Command::RetentionSet {
+            hourly,
+            daily,
+            weekly,
+            polkit,
+        } => retention_set(client, [*hourly, *daily, *weekly], *polkit, out),
         Command::Verify => {
             let answer = call(client, &Request::Verify, &[])?;
             say(out, &format!("{}\n", text(&answer, "summary")))
@@ -264,6 +304,69 @@ fn snapshot_restore_all(client: &mut Client, at: At, out: &mut dyn Write) -> Res
         out,
         &restored_text(None, at, root, number(&a, "changes"), kept, 0),
     )
+}
+
+/// A delete or an unpin: the presence is the passphrase as a pipe, or polkit (A14).
+fn protected(client: &mut Client, request: &Request, out: &mut dyn Write) -> Result<(), CliError> {
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    let a = call(client, request, &fds)?;
+    say(
+        out,
+        &crate::commands::requested_text(number(&a, "pending"), text(&a, "text")),
+    )
+}
+
+/// A retention change: the daemon says what is in force, and only a shortening asks for
+/// presence here; the daemon decides again and refuses a shortening that comes without it.
+fn retention_set(
+    client: &mut Client,
+    windows: [u64; 3],
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    use crypthix_vault::lock::{Policy, RetentionChange, classify_retention};
+    let now = call(client, &Request::SnapshotPending, &[])?;
+    let current = Policy::new(
+        number(&now, "hourly"),
+        number(&now, "daily"),
+        number(&now, "weekly"),
+    )
+    .map_err(|_| CliError::Failed("the daemon sent no retention".to_owned()))?;
+    let wanted = Policy::new(windows[0], windows[1], windows[2])
+        .map_err(|_| CliError::Usage("retention must keep something".to_owned()))?;
+    let presence = if classify_retention(current, wanted) != RetentionChange::Loosening {
+        Offer::None
+    } else if polkit {
+        Offer::Polkit
+    } else {
+        Offer::Passphrase
+    };
+    let request = Request::RetentionSet {
+        hourly: windows[0],
+        daily: windows[1],
+        weekly: windows[2],
+        presence,
+    };
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    let a = call(client, &request, &fds)?;
+    match text(&a, "text") {
+        "unchanged" => say(out, "retention is already so\n"),
+        "applied" => say(out, "retention keeps more: in force at once\n"),
+        line => say(
+            out,
+            &crate::commands::requested_text(number(&a, "pending"), line),
+        ),
+    }
 }
 
 fn snapshot_list(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {

@@ -484,6 +484,7 @@ fn admit(
     Some((uid, peer))
 }
 
+#[expect(clippy::too_many_lines, reason = "a flat dispatch over every command")]
 fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
     let _ = stream.set_read_timeout(Some(IDLE));
     let _ = stream.set_write_timeout(Some(IDLE));
@@ -553,6 +554,12 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
                 | Request::Review { .. }
                 | Request::AgentAdd { .. }
                 | Request::SnapshotRestoreAll { polkit: true, .. }
+                | Request::SnapshotDelete { polkit: true, .. }
+                | Request::SnapshotUnpin { polkit: true, .. }
+                | Request::RetentionSet {
+                    presence: crypthix_api::request::Offer::Polkit,
+                    ..
+                }
         ) {
             crate::holder_admin::start_ticks_of(peer.pid()).unwrap_or(0)
         } else {

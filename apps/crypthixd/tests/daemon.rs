@@ -316,3 +316,82 @@ fn the_key_holder_takes_snapshots_on_its_own_and_on_request_and_restores_a_path(
     };
     assert!(lines.contains(&format!("snapshot {seq} ")), "{lines}");
 }
+
+#[test]
+fn the_snapshot_lock_refuses_a_delete_without_presence_and_takes_a_tightening_at_once() {
+    use crypthix_api::json::Value;
+    use crypthix_api::request::Offer;
+
+    if !common::can_run(
+        "the_snapshot_lock_refuses_a_delete_without_presence_and_takes_a_tightening_at_once",
+    ) {
+        return;
+    }
+    let env = make_store("snaplock", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let int = |a: &crypthix_api::request::Answer, key: &str| match a.fields[key] {
+        Value::Int(n) => u64::try_from(n).unwrap(),
+        ref other => panic!("{other:?}"),
+    };
+    let pending = client
+        .call(&Request::SnapshotPending, &[])
+        .expect("answers");
+    assert!(pending.ok, "{}", pending.message);
+    assert_eq!(int(&pending, "count"), 0);
+    // The default retention in force is shown, so a caller can tell a shortening.
+    assert_eq!(
+        (
+            int(&pending, "hourly"),
+            int(&pending, "daily"),
+            int(&pending, "weekly")
+        ),
+        (48, 30, 12)
+    );
+    // A delete with polkit that nobody answers is refused and nothing is pending.
+    let delete = client
+        .call(
+            &Request::SnapshotDelete {
+                seq: 1,
+                polkit: true,
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(!delete.ok && delete.code == "refused", "{delete:?}");
+    // A shortening with no presence is refused; a longer one is applied at once.
+    let shorter = client
+        .call(
+            &Request::RetentionSet {
+                hourly: 1,
+                daily: 0,
+                weekly: 0,
+                presence: Offer::None,
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(!shorter.ok && shorter.code == "refused", "{shorter:?}");
+    let longer = client
+        .call(
+            &Request::RetentionSet {
+                hourly: 72,
+                daily: 30,
+                weekly: 12,
+                presence: Offer::None,
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(longer.ok, "{longer:?}");
+    let pending = client
+        .call(&Request::SnapshotPending, &[])
+        .expect("answers");
+    assert_eq!(int(&pending, "hourly"), 72);
+    // A cancel of a number that is not pending is refused; none is pending.
+    let cancel = client
+        .call(&Request::SnapshotCancel { id: 99 }, &[])
+        .expect("answers");
+    assert!(!cancel.ok, "{cancel:?}");
+}

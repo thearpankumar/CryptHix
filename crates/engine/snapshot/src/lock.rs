@@ -44,6 +44,27 @@ pub enum Reason {
     CounterWentBack,
 }
 
+impl core::fmt::Display for Reason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Reason::CounterBehind { ticks_missing } => write!(
+                f,
+                "the key holder has counted the delay for too short a time: {ticks_missing} more hours of running are needed"
+            ),
+            Reason::WallClockEarly { secs_missing } => write!(
+                f,
+                "the clock says the delay is not over: {secs_missing} more seconds are needed"
+            ),
+            Reason::ClockSetBack => f.write_str(
+                "the clock was set back more than the allowed skew since the request, so the change is held",
+            ),
+            Reason::CounterWentBack => f.write_str(
+                "the vault's counter is below its value at the request, so the change is held",
+            ),
+        }
+    }
+}
+
 /// Whether a pending change may take effect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Expiry {
@@ -289,6 +310,25 @@ mod tests {
         assert!(tick_due(Some(1000), 1000 + TICK_MONOTONIC_SECS));
         // A monotonic reading below the last (a new boot's) is not a tick by itself.
         assert!(!tick_due(Some(5000), 10));
+    }
+
+    #[test]
+    fn every_reason_says_what_to_do_in_one_spaced_sentence() {
+        for reason in [
+            Reason::CounterBehind { ticks_missing: 3 },
+            Reason::WallClockEarly { secs_missing: 90 },
+            Reason::ClockSetBack,
+            Reason::CounterWentBack,
+        ] {
+            let text = reason.to_string();
+            assert!(text.len() > 20 && !text.contains("  "), "{text}");
+        }
+        assert!(
+            Reason::CounterBehind { ticks_missing: 3 }
+                .to_string()
+                .contains("3 more hours")
+        );
+        assert!(Reason::ClockSetBack.to_string().contains("clock"));
     }
 
     #[test]

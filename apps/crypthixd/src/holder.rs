@@ -43,6 +43,8 @@ use crypthix_vault::snapshot::{At, RestoreScope, SnapshotInfo};
 use crate::layout::{LayoutError, StoreRoot};
 use crypthix_fs::vault_backend::SharedVault;
 
+use crypthix_api::request::Offer as ApiOffer;
+
 use crate::approve::{self, Decider, Offer, Who};
 use crate::holder_admin::{self, AdminLink, VaultLedger};
 use crate::mount::{self, Mounted, Mounter};
@@ -96,6 +98,8 @@ enum Cmd {
     Snapshot(SnapshotJob, Sender<HolderReply>),
     // A restore of the whole vault, which needs presence (E11, A14).
     RestoreAll(RestoreAllCmd),
+    // A delete, an unpin or a retention change (E17): presence when it is a protected action.
+    Protected(ProtectedCmd),
     Lock(Sender<HolderReply>),
     // The vault itself, for the thread that serves a mount: the owner thread and that thread
     // take turns on it through the lock.
@@ -108,6 +112,71 @@ enum SnapshotJob {
     List,
     Create,
     Restore { path: String, at: SnapshotAt },
+    // The pending changes and the retention in force (E17).
+    Pending,
+    // A cancel needs no presence (E17).
+    Cancel { id: u64 },
+}
+
+/// What a protected snapshot-lock request changes (E17).
+#[derive(Clone, Copy)]
+enum LockChange {
+    Delete(u64),
+    Unpin(u64),
+    Retention {
+        hourly: u64,
+        daily: u64,
+        weekly: u64,
+    },
+}
+
+/// A protected request of the snapshot lock with the presence that goes with it: the passphrase
+/// from a pipe, or the calling process for polkit. A retention change that keeps more is
+/// tightening and takes no presence.
+struct ProtectedCmd {
+    uid: u32,
+    now_ms: u64,
+    change: LockChange,
+    polkit: Option<PolkitSubject>,
+    credential: Option<Secret>,
+    reply: Sender<HolderReply>,
+}
+
+/// The polkit action of each protected change of the snapshot lock: a name only, since the
+/// process and its start time are what polkit judges.
+const DELETE_ACTION: [u8; 32] = *b"crypthix/snapshot/delete\0\0\0\0\0\0\0\0";
+const UNPIN_ACTION: [u8; 32] = *b"crypthix/snapshot/unpin\0\0\0\0\0\0\0\0\0";
+const RETENTION_ACTION: [u8; 32] = *b"crypthix/snapshot/retention\0\0\0\0\0";
+
+/// The key holder counts one tick of the snapshot lock for each of its own monotonic hours, from
+/// when it started: a restart gives no tick at once, and the wall clock never counts (M-32).
+struct TickClock {
+    started: Instant,
+    last: Option<u64>,
+}
+
+impl TickClock {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last: None,
+        }
+    }
+
+    /// Whether a tick is due now, and if so, counts it.
+    fn due(&mut self) -> bool {
+        self.due_at(self.started.elapsed().as_secs())
+    }
+
+    fn due_at(&mut self, now: u64) -> bool {
+        // Time since start counts as the first reading: no tick before a whole hour of uptime.
+        if crypthix_vault::lock::tick_due(Some(self.last.unwrap_or(0)), now) {
+            self.last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// A whole-vault restore with the presence that goes with it (A14): the passphrase from a pipe,
@@ -370,9 +439,10 @@ fn owner_thread(
     // its snapshot of that moment.
     let mut snapshot_at = Instant::now();
     let mut hand = HandLimit::default();
+    let mut ticks = TickClock::new();
     loop {
         flushes.when_due(duty, &vault, summary);
-        if !poll_snapshot(&vault, summary, &mut snapshot_at) {
+        if !poll_snapshot(&vault, summary, &mut snapshot_at, &mut ticks) {
             return give_up(summary, &vault);
         }
         let wake = flushes
@@ -449,6 +519,11 @@ fn owner_thread(
             }
             Cmd::RestoreAll(given) => {
                 if !serve_restore_all(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Protected(given) => {
+                if !serve_protected(duty, &vault, summary, given) {
                     return give_up(summary, &vault);
                 }
             }
@@ -553,27 +628,42 @@ fn poll_snapshot(
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
     next: &mut Instant,
+    ticks: &mut TickClock,
 ) -> bool {
     if Instant::now() < *next {
         return true;
     }
     *next = Instant::now() + SNAPSHOT_POLL;
-    serve_hourly(vault, summary)
+    serve_hourly(vault, summary, ticks)
 }
 
 /// The hourly snapshot, if it is due: one snapshot and the prune of the default policy, each a
 /// commit with its log entry. A failure is noted on standard error and tried again at the next
 /// question; false only when the vault must be given up.
-fn serve_hourly(vault: &SharedVault, summary: &Arc<Mutex<Option<Summary>>>) -> bool {
-    let Some((result, summed, behind)) = with_vault(vault, |v| {
+fn serve_hourly(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    ticks: &mut TickClock,
+) -> bool {
+    let tick = ticks.due();
+    let Some((result, stepped, summed, behind)) = with_vault(vault, |v| {
         let result = v.snapshot_hourly(now());
-        (result, v.summary(), v.is_behind())
+        // The tick and the pending changes whose delay is over, after the hourly work (E17).
+        let stepped = if v.is_behind() {
+            Ok(crypthix_vault::lock::Step::default())
+        } else {
+            v.lock_timer_step(now(), tick)
+        };
+        (result, stepped, v.summary(), v.is_behind())
     }) else {
         return false;
     };
     set_summary(summary, Some(summed));
     if let Err(error) = result {
         eprintln_note(&format!("the hourly snapshot failed: {error}"));
+    }
+    if let Err(error) = stepped {
+        eprintln_note(&format!("the snapshot lock step failed: {error}"));
     }
     !behind
 }
@@ -610,6 +700,20 @@ fn serve_snapshot(
                     field("root", Field::Int(made.root_seq)),
                 ])
             }),
+            SnapshotJob::Pending => v.lock_pending(now()).and_then(|all| {
+                let policy = v.lock_policy()?;
+                let lines: Vec<String> = all.iter().map(ToString::to_string).collect();
+                Ok(success(vec![
+                    field("count", Field::Int(all.len() as u64)),
+                    field("lines", Field::Str(lines.join("\n"))),
+                    field("hourly", Field::Int(policy.hourly_hours)),
+                    field("daily", Field::Int(policy.daily_days)),
+                    field("weekly", Field::Int(policy.weekly_weeks)),
+                ]))
+            }),
+            SnapshotJob::Cancel { id } => v
+                .lock_cancel(now(), id)
+                .map(|()| success(vec![field("cancelled", Field::Int(id))])),
             SnapshotJob::Restore { path, at } => {
                 let at = match at {
                     SnapshotAt::Seq(n) => At::Seq(n),
@@ -712,6 +816,185 @@ fn serve_restore_all(
     };
     set_summary(summary, Some(summed));
     let _ = reply.send(answer);
+    !behind
+}
+
+/// Shows presence through the same gate and limiter as an approval: the passphrase from the
+/// caller's pipe or polkit. No lock of the vault is held while polkit waits for the user.
+fn show_presence(
+    duty: &Duty,
+    vault: &SharedVault,
+    uid: u32,
+    now_ms: u64,
+    polkit: Option<PolkitSubject>,
+    credential: Option<&Secret>,
+    action: &[u8; 32],
+) -> Result<crypthix_log::Presence, String> {
+    let check = || {
+        credential.is_some_and(|secret| {
+            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
+        })
+    };
+    let attempt = polkit.map_or(Attempt::Passphrase(&check), Attempt::Polkit);
+    let gate = &duty.shared.presence;
+    let begun = gate
+        .lock()
+        .expect("the presence gate is not poisoned")
+        .begin(now_ms, uid);
+    if let Err(wait) = begun {
+        return Err(wait.to_string());
+    }
+    let method = run_attempt(
+        &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+        uid,
+        &attempt,
+        action,
+    );
+    let proof = gate
+        .lock()
+        .expect("the presence gate is not poisoned")
+        .finish(now_ms, uid, method)
+        .map_err(|refused| refused.to_string())?;
+    Ok(match proof.method() {
+        crypthix_api::presence::Method::Polkit => crypthix_log::Presence::Polkit,
+        crypthix_api::presence::Method::Passphrase => crypthix_log::Presence::Passphrase,
+    })
+}
+
+/// Whether a retention change keeps less than the one in force, and so needs presence. `Err`
+/// with an answer is a refusal to send; `Err(None)` is a vault that cannot be used.
+fn retention_needs_presence(
+    vault: &SharedVault,
+    windows: [u64; 3],
+) -> Result<bool, Option<HolderReply>> {
+    let Ok(wanted) = crypthix_vault::lock::Policy::new(windows[0], windows[1], windows[2]) else {
+        return Err(Some(fail(ErrorCode::Usage, "retention keeps nothing")));
+    };
+    let current = with_vault(vault, |v| v.lock_policy())
+        .ok_or(None)?
+        .map_err(|error| Some(from_vault_error(&error)))?;
+    Ok(crypthix_vault::lock::classify_retention(current, wanted)
+        == crypthix_vault::lock::RetentionChange::Loosening)
+}
+
+/// Makes the change in the vault: the owner thread's one commit.
+fn apply_lock_change(
+    v: &mut HeldVault,
+    change: LockChange,
+    who: Option<&crypthix_vault::lock::Approver>,
+) -> Result<HolderReply, VaultError> {
+    use crypthix_vault::lock::RetentionOutcome;
+    match (change, who) {
+        (LockChange::Delete(seq), Some(who)) => {
+            v.lock_request_delete(now(), seq, who).map(|info| {
+                success(vec![
+                    field("pending", Field::Int(info.id)),
+                    field("text", Field::Str(info.to_string())),
+                ])
+            })
+        }
+        (LockChange::Unpin(seq), Some(who)) => v.lock_request_unpin(now(), seq, who).map(|info| {
+            success(vec![
+                field("pending", Field::Int(info.id)),
+                field("text", Field::Str(info.to_string())),
+            ])
+        }),
+        (
+            LockChange::Retention {
+                hourly,
+                daily,
+                weekly,
+            },
+            who,
+        ) => crypthix_vault::lock::Policy::new(hourly, daily, weekly)
+            .map_err(|_| VaultError::Usage("retention keeps nothing".to_owned()))
+            .and_then(|policy| v.lock_set_retention(now(), policy, who))
+            .map(|outcome| match outcome {
+                RetentionOutcome::Unchanged => {
+                    success(vec![field("text", Field::Str("unchanged".to_owned()))])
+                }
+                RetentionOutcome::Applied => {
+                    success(vec![field("text", Field::Str("applied".to_owned()))])
+                }
+                RetentionOutcome::Pending(info) => success(vec![
+                    field("pending", Field::Int(info.id)),
+                    field("text", Field::Str(info.to_string())),
+                ]),
+            }),
+        _ => Err(VaultError::Usage("no presence".to_owned())),
+    }
+}
+
+/// A delete, an unpin or a retention change of the snapshot lock (E17). Presence first, for a
+/// protected action; a retention change that keeps at least as much needs none and is applied
+/// at once. A refusal of presence changes nothing.
+fn serve_protected(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ProtectedCmd,
+) -> bool {
+    let ProtectedCmd {
+        uid,
+        now_ms,
+        change,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let (needs, action) = match change {
+        LockChange::Delete(_) => (true, &DELETE_ACTION),
+        LockChange::Unpin(_) => (true, &UNPIN_ACTION),
+        LockChange::Retention {
+            hourly,
+            daily,
+            weekly,
+        } => match retention_needs_presence(vault, [hourly, daily, weekly]) {
+            Ok(needs) => (needs, &RETENTION_ACTION),
+            Err(Some(answer)) => {
+                let _ = reply.send(answer);
+                return true;
+            }
+            Err(None) => {
+                let _ = reply.send(unusable());
+                return false;
+            }
+        },
+    };
+    let who = if needs {
+        match show_presence(
+            duty,
+            vault,
+            uid,
+            now_ms,
+            polkit,
+            credential.as_ref(),
+            action,
+        ) {
+            Ok(presence) => Some(crypthix_vault::lock::Approver {
+                presence,
+                uid,
+                // The key holder does not hash the caller's program: the field is zero.
+                program: [0; 32],
+            }),
+            Err(why) => {
+                let _ = reply.send(fail(ErrorCode::Refused, why));
+                return true;
+            }
+        }
+    } else {
+        drop(credential);
+        None
+    };
+    let Some((answer, summed, behind)) = with_vault(vault, |v| {
+        let answer = apply_lock_change(v, change, who.as_ref());
+        (answer, v.summary(), v.is_behind())
+    }) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer.unwrap_or_else(|error| from_vault_error(&error)));
     !behind
 }
 
@@ -1627,6 +1910,7 @@ fn mount_status(shared: &Arc<Shared>, uid: u32) -> HolderReply {
     success(fields)
 }
 
+#[expect(clippy::too_many_lines, reason = "a flat dispatch over every command")]
 fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -> HolderReply {
     let uid = request.uid;
     if fds.len() != request.request.descriptors() {
@@ -1707,7 +1991,47 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         Request::Rotate => ask(shared, uid, Cmd::Rotate),
         snapshot @ (Request::SnapshotList
         | Request::SnapshotCreate
+        | Request::SnapshotPending
+        | Request::SnapshotCancel { .. }
         | Request::SnapshotRestore { .. }) => snapshot_request(shared, uid, snapshot),
+        Request::SnapshotDelete { seq, polkit } => protected_request(
+            shared,
+            &request,
+            LockChange::Delete(seq),
+            if polkit {
+                ApiOffer::Polkit
+            } else {
+                ApiOffer::Passphrase
+            },
+            fds.pop(),
+        ),
+        Request::SnapshotUnpin { seq, polkit } => protected_request(
+            shared,
+            &request,
+            LockChange::Unpin(seq),
+            if polkit {
+                ApiOffer::Polkit
+            } else {
+                ApiOffer::Passphrase
+            },
+            fds.pop(),
+        ),
+        Request::RetentionSet {
+            hourly,
+            daily,
+            weekly,
+            presence,
+        } => protected_request(
+            shared,
+            &request,
+            LockChange::Retention {
+                hourly,
+                daily,
+                weekly,
+            },
+            presence,
+            fds.pop(),
+        ),
         Request::SnapshotRestoreAll { at, polkit } => {
             restore_all_request(shared, &request, at, polkit, fds.pop())
         }
@@ -1873,6 +2197,8 @@ fn snapshot_request(shared: &Arc<Shared>, uid: u32, request: Request) -> HolderR
     let job = match request {
         Request::SnapshotList => SnapshotJob::List,
         Request::SnapshotCreate => SnapshotJob::Create,
+        Request::SnapshotPending => SnapshotJob::Pending,
+        Request::SnapshotCancel { id } => SnapshotJob::Cancel { id },
         Request::SnapshotRestore { path, at } => {
             // The path is checked before the owner thread is asked: no root, no bad path.
             if IndexPath::try_new(path.as_bytes()).is_err() {
@@ -1917,6 +2243,45 @@ fn restore_all_request(
             uid: request.uid,
             now_ms,
             at,
+            polkit,
+            credential,
+            reply,
+        })
+    })
+}
+
+/// A protected request of the snapshot lock from a caller the front admitted: its presence, if
+/// it has any, is the passphrase from a pipe, read here in the holder, or polkit (E17, A14).
+fn protected_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    change: LockChange,
+    offer: ApiOffer,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let credential = match fd {
+        Some(fd) => {
+            if !is_pipe(&fd) {
+                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+            }
+            match read_credential(fd, false) {
+                Ok(secret) => Some(secret),
+                Err(message) => return fail(ErrorCode::Usage, message),
+            }
+        }
+        None => None,
+    };
+    let polkit = (offer == ApiOffer::Polkit).then_some(PolkitSubject {
+        pid: request.pid,
+        start_ticks: request.start_ticks,
+        uid: request.uid,
+    });
+    let now_ms = u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    ask(shared, request.uid, |reply| {
+        Cmd::Protected(ProtectedCmd {
+            uid: request.uid,
+            now_ms,
+            change,
             polkit,
             credential,
             reply,
@@ -2751,6 +3116,16 @@ mod tests {
         let mut pending = VecDeque::new();
         assert_eq!(collect_group(first(head), &mut pending, &rx2).len(), 1);
         assert!(matches!(pending.pop_front(), Some(Cmd::Lock(_))));
+    }
+
+    #[test]
+    fn a_tick_comes_after_a_whole_hour_of_uptime_never_at_start_and_never_twice_in_a_gap() {
+        let mut clock = TickClock::new();
+        assert!(!clock.due_at(0), "a restart gives no tick at once");
+        assert!(!clock.due_at(3539));
+        assert!(clock.due_at(3540));
+        assert!(!clock.due_at(3540 + 3539));
+        assert!(clock.due_at(3540 + 3540));
     }
 
     #[test]

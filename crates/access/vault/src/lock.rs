@@ -10,14 +10,13 @@
 
 use crypthix_core::table::SnapshotEntry;
 use crypthix_core::write::Change;
+pub use crypthix_log::Presence;
 use crypthix_log::{
-    AdminRecord, Draft, KIND_APPROVAL, KIND_SNAPSHOT, Presence, ProtectedAction,
-    snapshot_apply_details, snapshot_cancel_details, snapshot_retention_details,
-    snapshot_tick_details,
+    AdminRecord, Draft, KIND_APPROVAL, KIND_SNAPSHOT, ProtectedAction, snapshot_apply_details,
+    snapshot_cancel_details, snapshot_retention_details, snapshot_tick_details,
 };
-use crypthix_snapshot::{
-    DEFAULT_DELAY_SECS, Expiry, Policy, Reason, RetentionChange, classify_retention, expiry,
-};
+use crypthix_snapshot::{DEFAULT_DELAY_SECS, Expiry, expiry};
+pub use crypthix_snapshot::{Policy, Reason, RetentionChange, classify_retention, tick_due};
 use crypthix_store::{Fs, WriterLock};
 use crypthix_types::backend::Backend;
 use crypthix_types::id::SnapshotSeq;
@@ -139,6 +138,33 @@ pub fn pending(
         .iter()
         .map(|change| info_of(change, lock, now))
         .collect())
+}
+
+impl std::fmt::Display for PendingInfo {
+    /// One line: the number, what it does, the delay, where it stands.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match (self.kind, self.target, self.policy) {
+            (PendingKind::DeleteSnapshot, Some(seq), _) => format!("delete snapshot {seq}"),
+            (PendingKind::Unpin, Some(seq), _) => format!("unpin snapshot {seq}"),
+            (_, _, Some(p)) => format!(
+                "keep {} hours, {} days, {} weeks",
+                p.hourly_hours, p.daily_days, p.weekly_weeks
+            ),
+            _ => "change".to_owned(),
+        };
+        let state = match self.status {
+            Status::Ready => "ready: it happens at the next hourly step".to_owned(),
+            Status::Held => "ready, but the snapshot is held by an open incident".to_owned(),
+            Status::Waiting(reason) => format!("waiting: {reason}"),
+        };
+        write!(
+            f,
+            "{}: {what}, asked at {} with a delay of {} hours; {state}",
+            self.id,
+            self.requested_at,
+            self.delay_secs / 3600
+        )
+    }
 }
 
 fn refused(text: &str) -> VaultError {
@@ -523,6 +549,151 @@ pub fn timer_step(
         ticked: tick,
         applied: ready.iter().map(|change| change.id).collect(),
     })
+}
+
+impl crate::held::HeldVault {
+    /// The pending changes and where each stands at `now`.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`].
+    pub fn lock_pending(&self, now: u64) -> Result<Vec<PendingInfo>, VaultError> {
+        self.check_current()?;
+        pending(&self.opened, &self.backend, now)
+    }
+
+    /// The retention windows in force.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`].
+    pub fn lock_policy(&self) -> Result<Policy, VaultError> {
+        self.check_current()?;
+        Ok(effective_policy(&self.opened))
+    }
+
+    /// Requests the deletion of a snapshot, see [`request_delete`].
+    ///
+    /// # Errors
+    ///
+    /// As [`request_delete`].
+    pub fn lock_request_delete(
+        &mut self,
+        now: u64,
+        seq: u64,
+        who: &Approver,
+    ) -> Result<PendingInfo, VaultError> {
+        self.check_current()?;
+        let result = request_delete(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            seq,
+            who,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
+    }
+
+    /// Requests the removal of a pin, see [`request_unpin`].
+    ///
+    /// # Errors
+    ///
+    /// As [`request_unpin`].
+    pub fn lock_request_unpin(
+        &mut self,
+        now: u64,
+        seq: u64,
+        who: &Approver,
+    ) -> Result<PendingInfo, VaultError> {
+        self.check_current()?;
+        let result = request_unpin(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            seq,
+            who,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
+    }
+
+    /// Changes the retention windows, see [`set_retention`].
+    ///
+    /// # Errors
+    ///
+    /// As [`set_retention`].
+    pub fn lock_set_retention(
+        &mut self,
+        now: u64,
+        policy: Policy,
+        who: Option<&Approver>,
+    ) -> Result<RetentionOutcome, VaultError> {
+        self.check_current()?;
+        let result = set_retention(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            policy,
+            who,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
+    }
+
+    /// Cancels a pending change, see [`cancel`].
+    ///
+    /// # Errors
+    ///
+    /// As [`cancel`].
+    pub fn lock_cancel(&mut self, now: u64, id: u64) -> Result<(), VaultError> {
+        self.check_current()?;
+        let result = cancel(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            id,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
+    }
+
+    /// The timer's step, see [`timer_step`].
+    ///
+    /// # Errors
+    ///
+    /// As [`timer_step`].
+    pub fn lock_timer_step(&mut self, now: u64, tick: bool) -> Result<Step, VaultError> {
+        self.check_current()?;
+        let result = timer_step(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            tick,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
+    }
 }
 
 #[cfg(test)]

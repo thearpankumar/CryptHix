@@ -133,6 +133,38 @@ pub enum Command {
     SnapshotList,
     /// Take a snapshot of the vault's current root (E11).
     SnapshotCreate,
+    /// Ask for the deletion of a snapshot: protected, logged, delayed (E17).
+    SnapshotDelete {
+        /// The snapshot.
+        seq: u64,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Ask for the removal of a pin: protected, logged, delayed (E17).
+    SnapshotUnpin {
+        /// The snapshot.
+        seq: u64,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Change the retention windows: one that keeps less is protected and delayed (E17).
+    RetentionSet {
+        /// The hours of the hourly bucket.
+        hourly: u64,
+        /// The days of the daily bucket.
+        daily: u64,
+        /// The weeks of the weekly bucket.
+        weekly: u64,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// The pending changes and the retention in force (E17).
+    SnapshotPending,
+    /// Cancel a pending change at once (E17).
+    SnapshotCancel {
+        /// The number from `snapshot pending`.
+        id: u64,
+    },
     /// Put a file or folder, or the whole vault, back as a snapshot had it, in a new commit.
     Restore {
         /// The file or folder; none means the whole vault (`--all`).
@@ -164,6 +196,13 @@ commands:\n\
   rotate                             rotate the epoch key (KEK, E7)\n\
   snapshot list                      the vault's snapshots, each record verified\n\
   snapshot create                    take a snapshot of the vault as it is now\n\
+  snapshot delete [--polkit] <id>    ask to delete a snapshot: needs presence, is logged and waits\n\
+                                     7 days (the daemon counts them); `snapshot cancel` stops it\n\
+  snapshot unpin [--polkit] <id>     ask to remove a pin, the same way\n\
+  snapshot pending                   the changes that wait, and the retention in force\n\
+  snapshot cancel <pending-id>       stop a waiting change at once (no presence; logged)\n\
+  retention set --hourly=H --daily=D --weekly=W [--polkit]\n\
+                                     keep more: at once; keep less: presence and the 7-day wait\n\
   restore --at <when> <vault-path>   put a file or folder back as a snapshot had it (a new commit);\n\
                                      <when> is a snapshot number, @<unix seconds>, YYYY-MM-DD or\n\
                                      YYYY-MM-DDTHH:MM:SSZ (UTC: the newest snapshot at or before)\n\
@@ -283,6 +322,45 @@ const fn review_command(polkit: bool) -> Command {
     Command::Review { polkit }
 }
 
+/// A number of at least 1 that fits the API.
+fn counted(text: &str, what: &str) -> Result<u64, CliError> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|n| *n >= 1 && i64::try_from(*n).is_ok())
+        .ok_or_else(|| usage(&format!("{what} is a number of 1 or more")))
+}
+
+/// `retention set --hourly=H --daily=D --weekly=W`: all three are given, so that a window left
+/// out is never taken as zero (removing a bucket is a shortening).
+fn retention_command(flags: &[&String]) -> Result<Command, CliError> {
+    let value = |name: &str| -> Result<u64, CliError> {
+        let prefix = format!("--{name}=");
+        let mut found = flags.iter().filter_map(|f| f.strip_prefix(prefix.as_str()));
+        let text = found.next().ok_or_else(|| {
+            usage(&format!(
+                "retention set needs --{name}=<number>, 0 for none"
+            ))
+        })?;
+        if found.next().is_some() {
+            return Err(usage(&format!("--{name} is given once")));
+        }
+        text.parse::<u64>()
+            .ok()
+            .filter(|n| i64::try_from(*n).is_ok())
+            .ok_or_else(|| usage(&format!("--{name} is a number")))
+    };
+    let (hourly, daily, weekly) = (value("hourly")?, value("daily")?, value("weekly")?);
+    if hourly == 0 && daily == 0 && weekly == 0 {
+        return Err(usage("retention must keep something: a window above 0"));
+    }
+    Ok(Command::RetentionSet {
+        hourly,
+        daily,
+        weekly,
+        polkit: flags.iter().any(|f| f.as_str() == "--polkit"),
+    })
+}
+
 fn mount_command(which: &str, dir: &str) -> Result<Command, CliError> {
     let path = mount_point(dir)?;
     Ok(if which == "mount" {
@@ -300,6 +378,13 @@ fn check_flags<'a>(command: &str, flags: &[&'a String]) -> Result<Option<&'a str
             && let Some(dir) = flag.strip_prefix("--root=")
         {
             root = Some(dir);
+            continue;
+        }
+        if command == "retention"
+            && ["--hourly=", "--daily=", "--weekly="]
+                .iter()
+                .any(|prefix| flag.starts_with(prefix))
+        {
             continue;
         }
         if !known_flags(command).contains(&flag.as_str()) {
@@ -430,6 +515,7 @@ pub fn store_from_environment() -> PathBuf {
 /// # Errors
 ///
 /// [`CliError::Usage`] for anything unknown or missing.
+#[expect(clippy::too_many_lines, reason = "a flat dispatch over every command")]
 pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command), CliError> {
     let mut global = Global {
         store: default_store,
@@ -481,6 +567,14 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
     if command == "restore" {
         return Ok((global, restore_command(&positional, has("--all"), at)?));
     }
+    if command == "snapshot"
+        && has("--polkit")
+        && !positional
+            .first()
+            .is_some_and(|sub| matches!(sub.as_str(), "delete" | "unpin"))
+    {
+        return Err(usage("--polkit is for snapshot delete and snapshot unpin"));
+    }
     let command = match (command.as_str(), positional.as_slice()) {
         ("init", []) => Command::Init {
             generate: has("--generate-passphrase"),
@@ -512,6 +606,20 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("lock", []) => Command::Lock,
         ("snapshot", [sub]) if sub.as_str() == "list" => Command::SnapshotList,
         ("snapshot", [sub]) if sub.as_str() == "create" => Command::SnapshotCreate,
+        ("snapshot", [sub]) if sub.as_str() == "pending" => Command::SnapshotPending,
+        ("snapshot", [sub, id]) if sub.as_str() == "cancel" => Command::SnapshotCancel {
+            id: counted(id, "the pending change number")?,
+        },
+        ("snapshot", [sub, id]) if matches!(sub.as_str(), "delete" | "unpin") => {
+            let seq = counted(id, "the snapshot number")?;
+            let polkit = has("--polkit");
+            if sub.as_str() == "delete" {
+                Command::SnapshotDelete { seq, polkit }
+            } else {
+                Command::SnapshotUnpin { seq, polkit }
+            }
+        }
+        ("retention", [sub]) if sub.as_str() == "set" => retention_command(&flags)?,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
             import_command(root, files)?
@@ -525,9 +633,25 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
 }
 
 /// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
-const COMMANDS: [&str; 17] = [
-    "init", "put", "get", "verify", "log", "rotate", "status", "unlock", "lock", "mount",
-    "unmount", "secrets", "prompts", "approve", "review", "revoke", "snapshot",
+const COMMANDS: [&str; 18] = [
+    "init",
+    "put",
+    "get",
+    "verify",
+    "log",
+    "rotate",
+    "status",
+    "unlock",
+    "lock",
+    "mount",
+    "unmount",
+    "secrets",
+    "prompts",
+    "approve",
+    "review",
+    "revoke",
+    "snapshot",
+    "retention",
 ];
 
 /// What follows the command: options, positional words and the value of `--at`.
@@ -571,7 +695,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "get" => &["--force"],
         "rotate" => &["--root"],
         "log" => &["--verify", "--all"],
-        "approve" | "review" => &["--polkit"],
+        "approve" | "review" | "retention" | "snapshot" => &["--polkit"],
         "restore" => &["--all"],
         _ => &[],
     }
@@ -912,6 +1036,77 @@ mod tests {
         ] {
             let error = parsed(bad).expect_err("refused");
             assert_eq!(error.exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_lock_commands_parse_and_a_slip_is_refused() {
+        assert_eq!(
+            parsed(&["snapshot", "delete", "7"]).expect("p").1,
+            Command::SnapshotDelete {
+                seq: 7,
+                polkit: false
+            }
+        );
+        assert_eq!(
+            parsed(&["snapshot", "unpin", "--polkit", "3"])
+                .expect("p")
+                .1,
+            Command::SnapshotUnpin {
+                seq: 3,
+                polkit: true
+            }
+        );
+        assert_eq!(
+            parsed(&["snapshot", "pending"]).expect("p").1,
+            Command::SnapshotPending
+        );
+        assert_eq!(
+            parsed(&["snapshot", "cancel", "2"]).expect("p").1,
+            Command::SnapshotCancel { id: 2 }
+        );
+        assert_eq!(
+            parsed(&["retention", "set", "--hourly=24", "--daily=0", "--weekly=4"])
+                .expect("p")
+                .1,
+            Command::RetentionSet {
+                hourly: 24,
+                daily: 0,
+                weekly: 4,
+                polkit: false
+            }
+        );
+        for bad in [
+            &["snapshot", "delete"][..],
+            &["snapshot", "delete", "0"],
+            &["snapshot", "delete", "x"],
+            &["snapshot", "delete", "1", "2"],
+            &["snapshot", "cancel"],
+            &["snapshot", "pending", "1"],
+            &["snapshot", "create", "--polkit"],
+            &["retention"],
+            &["retention", "set"],
+            &["retention", "set", "--hourly=1", "--daily=1"],
+            &["retention", "set", "--hourly=0", "--daily=0", "--weekly=0"],
+            &["retention", "set", "--hourly=x", "--daily=0", "--weekly=1"],
+            &[
+                "retention",
+                "set",
+                "--hourly=1",
+                "--hourly=2",
+                "--daily=0",
+                "--weekly=1",
+            ],
+            &[
+                "retention",
+                "set",
+                "--hourly=1",
+                "--daily=0",
+                "--weekly=1",
+                "--now",
+            ],
+        ] {
+            assert_eq!(parsed(bad).expect_err("refused").exit_code(), 2, "{bad:?}");
         }
     }
 
