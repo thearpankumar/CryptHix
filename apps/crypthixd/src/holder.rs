@@ -99,7 +99,25 @@ struct Shared {
     // The mount process, and where the root helper listens (A1).
     mounter: Mounter,
     helper: PathBuf,
-    mounts: Mutex<HashMap<u32, Mounted>>,
+    mounts: Mutex<HashMap<u32, MountSlot>>,
+}
+
+/// A user's entry in the mounts table. An entry of either kind counts as mounted: a lock, a
+/// second mount and another unmount are refused while it is there.
+enum MountSlot {
+    /// A mount or an unmount at this path is under way, outside the table's lock.
+    Busy(String),
+    /// Mounted and served.
+    Ready(Mounted),
+}
+
+impl MountSlot {
+    fn path(&self) -> &str {
+        match self {
+            Self::Busy(path) => path,
+            Self::Ready(mounted) => &mounted.path,
+        }
+    }
 }
 
 /// Failed unlocks that cost nothing before the waiting starts.
@@ -707,7 +725,7 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
     success(fields)
 }
 
-fn mounts(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, Mounted>> {
+fn mounts(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, MountSlot>> {
     shared
         .mounts
         .lock()
@@ -716,7 +734,8 @@ fn mounts(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, Mounted>> {
 
 /// Mounts the caller's unlocked vault at `path`: only with a mount process to serve it, only
 /// for a path the helper would take, and through the helper. The table's lock is not held while
-/// the helper or the mount process is asked.
+/// the helper or the mount process is asked: the user's entry is reserved first, so a second
+/// mount, an unmount or a lock of the same user meanwhile is refused.
 fn mount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderReply {
     if !shared.mounter.present() {
         return fail(ErrorCode::Unavailable, NO_MOUNT_PROCESS);
@@ -727,11 +746,39 @@ fn mount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderRe
             "the mount point must be an absolute path with no empty, . or .. component",
         );
     }
-    if mounts(shared).contains_key(&uid) {
-        return fail(ErrorCode::Usage, "the vault is already mounted");
+    {
+        let mut table = mounts(shared);
+        if table.contains_key(&uid) {
+            return fail(ErrorCode::Usage, "the vault is already mounted");
+        }
+        table.insert(uid, MountSlot::Busy(path.to_owned()));
     }
+    let started = start_mount(shared, uid, gid, path);
+    let mut table = mounts(shared);
+    match started {
+        Ok(mounted) => {
+            table.insert(uid, MountSlot::Ready(mounted));
+            success(vec![field("path", Field::Str(path.to_owned()))])
+        }
+        Err(reply) => {
+            table.remove(&uid);
+            reply
+        }
+    }
+}
+
+/// The slow part of [`mount_vault`], with the user's entry reserved.
+fn start_mount(
+    shared: &Arc<Shared>,
+    uid: u32,
+    gid: u32,
+    path: &str,
+) -> Result<Mounted, HolderReply> {
     let Some((_, owner, _)) = open_handle(shared, uid) else {
-        return fail(ErrorCode::Locked, "the vault is locked: unlock it first");
+        return Err(fail(
+            ErrorCode::Locked,
+            "the vault is locked: unlock it first",
+        ));
     };
     let (tx, rx) = mpsc::channel();
     let vault = if owner.send(Cmd::Vault(tx)).is_ok() {
@@ -740,38 +787,51 @@ fn mount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderRe
         None
     };
     let Some(vault) = vault else {
-        return fail(ErrorCode::Locked, "the vault is locked: unlock it first");
+        return Err(fail(
+            ErrorCode::Locked,
+            "the vault is locked: unlock it first",
+        ));
     };
-    match mount::start(&shared.helper, &shared.mounter, vault, (uid, gid), path) {
-        Ok(mounted) => {
-            mounts(shared).insert(uid, mounted);
-            success(vec![field("path", Field::Str(path.to_owned()))])
-        }
-        Err(reply) => reply,
-    }
+    mount::start(&shared.helper, &shared.mounter, vault, (uid, gid), path)
 }
 
 fn unmount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderReply {
-    // The entry leaves the table before the slow part (a request to the helper, then the end of
-    // the serving thread), so no other request of any user waits on the table meanwhile; it goes
-    // back if the helper could not take the mount down.
-    let taken = {
-        let mut table = mounts(shared);
-        if table.get(&uid).is_some_and(|m| m.path == path) {
-            table.remove(&uid)
-        } else {
-            None
-        }
-    };
-    let Some(mut mounted) = taken else {
+    // The entry is marked busy before the slow part (a request to the helper, then the end of
+    // the serving thread), so no other request of any user waits on the table meanwhile and the
+    // user's own requests still see a mount; it goes back if the helper could not take the
+    // mount down.
+    let Some(mut mounted) = take_ready(shared, uid, |m| m.path == path) else {
         return fail(ErrorCode::Usage, "nothing is mounted there");
     };
-    match mounted.stop(&shared.helper, (uid, gid)) {
-        Ok(()) => success(Vec::new()),
+    let stopped = mounted.stop(&shared.helper, (uid, gid));
+    let mut table = mounts(shared);
+    match stopped {
+        Ok(()) => {
+            table.remove(&uid);
+            success(Vec::new())
+        }
         Err(reply) => {
-            mounts(shared).entry(uid).or_insert(mounted);
+            table.insert(uid, MountSlot::Ready(mounted));
             reply
         }
+    }
+}
+
+/// Takes `uid`'s mount out of its entry, which is left busy, when it is served and `which`
+/// holds for it.
+fn take_ready(shared: &Shared, uid: u32, which: impl FnOnce(&Mounted) -> bool) -> Option<Mounted> {
+    let mut table = mounts(shared);
+    let slot = table.get_mut(&uid)?;
+    let MountSlot::Ready(mounted) = slot else {
+        return None;
+    };
+    if !which(mounted) {
+        return None;
+    }
+    let busy = MountSlot::Busy(mounted.path.clone());
+    match std::mem::replace(slot, busy) {
+        MountSlot::Ready(mounted) => Some(mounted),
+        MountSlot::Busy(_) => None,
     }
 }
 
@@ -802,17 +862,10 @@ fn reap(shared: &Arc<Shared>, uid: u32, gid: u32) {
         }
         given_up
     };
-    let taken = {
-        let mut table = mounts(shared);
-        if table.get(&uid).is_some_and(|m| gone || m.ended()) {
-            table.remove(&uid)
-        } else {
-            None
-        }
-    };
-    if let Some(mut mounted) = taken {
+    if let Some(mut mounted) = take_ready(shared, uid, |m| gone || m.ended()) {
         // Whether the helper can still take it down or nothing is left of it, the entry is gone.
         let _ = mounted.stop(&shared.helper, (uid, gid));
+        mounts(shared).remove(&uid);
     }
 }
 
@@ -826,9 +879,9 @@ fn mount_status(shared: &Arc<Shared>, uid: u32) -> HolderReply {
         fields.push(field("why", Field::Str(NO_MOUNT_PROCESS.to_owned())));
     }
     match mounts(shared).get(&uid) {
-        Some(mounted) => {
+        Some(slot) => {
             fields.push(field("mounted", Field::Bool(true)));
-            fields.push(field("path", Field::Str(mounted.path.clone())));
+            fields.push(field("path", Field::Str(slot.path().to_owned())));
         }
         None => fields.push(field("mounted", Field::Bool(false))),
     }
@@ -1094,6 +1147,11 @@ mod tests {
     /// stand-in for the mount process when `mount_process` says so, which answers a status and
     /// refuses every mount.
     fn shared_with(mount_process: bool) -> Arc<Shared> {
+        shared_with_helper(mount_process, PathBuf::from("/nonexistent/helper.sock"))
+    }
+
+    /// As [`shared_with`], with the root helper at `helper`.
+    fn shared_with_helper(mount_process: bool, helper: PathBuf) -> Arc<Shared> {
         let uid = rustix::process::geteuid().as_raw();
         let mounter = Mounter::default();
         if mount_process {
@@ -1121,7 +1179,7 @@ mod tests {
             guesses: Mutex::new(Backoff::default()),
             mounter,
             sessions: Mutex::new(HashMap::new()),
-            helper: PathBuf::from("/nonexistent/helper.sock"),
+            helper,
             mounts: Mutex::new(HashMap::new()),
         })
     }
@@ -1244,13 +1302,7 @@ mod tests {
     fn a_mounted_vault_is_not_locked_and_not_mounted_twice() {
         let shared = shared_with(true);
         let _owner = open_slot(&shared, 1000, true);
-        mounts(&shared).insert(
-            1000,
-            Mounted {
-                path: "/home/u/vault".into(),
-                server: None,
-            },
-        );
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
         let reply = ask_holder(&shared, Request::Lock);
         assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
         assert!(
@@ -1295,11 +1347,11 @@ mod tests {
         assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
     }
 
-    fn mounted_entry(path: &str, server: Option<std::thread::JoinHandle<()>>) -> Mounted {
-        Mounted {
+    fn mounted_entry(path: &str, server: Option<std::thread::JoinHandle<()>>) -> MountSlot {
+        MountSlot::Ready(Mounted {
             path: path.into(),
             server,
-        }
+        })
     }
 
     #[test]
@@ -1427,6 +1479,87 @@ mod tests {
         assert!(mounts(&shared).contains_key(&1001));
         assert!(unmounting.join().expect("joins").ok, "taken down already");
         assert!(!mounts(&shared).contains_key(&1000));
+        helper.join().expect("joins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a user's unmount waits on the helper, the vault still counts as mounted for that
+    /// user: a lock and a second mount are refused, and when the helper fails the unmount the
+    /// mount is back in the table, never dropped behind the daemon's back.
+    #[test]
+    fn a_mount_being_taken_down_still_counts_as_mounted_until_the_helper_answers() {
+        use std::os::unix::net::UnixListener;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/failing-helper-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("h.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let helper = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = recv_frame(&stream, 8192, 0).expect("a request");
+            std::thread::sleep(Duration::from_millis(1000));
+            let code = crypthix_fs::helper_proto::Status::MountFailed.code();
+            send_frame(&stream, &[code], &[]).expect("answer");
+        });
+        let shared = shared_with_helper(true, socket);
+        // An owner that answers nothing: a request that reaches it fails instead of waiting.
+        let owner = open_slot(&shared, 1000, true);
+        std::thread::spawn(move || while owner.recv().is_ok() {});
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        let unmounting = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                ask_holder(
+                    &shared,
+                    Request::Unmount {
+                        path: "/home/u/vault".into(),
+                    },
+                )
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let reply = ask_holder(&shared, Request::Lock);
+        assert!(!reply.ok, "a lock during the unmount was taken");
+        assert!(
+            reply.message.contains("unmount it first"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(
+            &shared,
+            Request::Mount {
+                path: "/home/u/other".into(),
+            },
+        );
+        assert!(!reply.ok, "a second mount during the unmount was taken");
+        assert!(
+            reply.message.contains("already mounted"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(&shared, Request::MountStatus);
+        assert!(
+            reply
+                .fields
+                .contains(&("mounted".to_owned(), Field::Bool(true))),
+            "{:?}",
+            reply.fields
+        );
+        let reply = unmounting.join().expect("joins");
+        assert!(!reply.ok, "the helper failed the unmount");
+        assert!(
+            ask_holder(&shared, Request::MountStatus)
+                .fields
+                .contains(&("path".to_owned(), Field::Str("/home/u/vault".into()))),
+            "the mount is back in the table"
+        );
         helper.join().expect("joins");
         let _ = std::fs::remove_dir_all(&dir);
     }
