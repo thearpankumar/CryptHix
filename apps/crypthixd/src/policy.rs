@@ -31,7 +31,7 @@ use crypthix_policy::rules::{
 };
 
 use crate::prompts::PromptState;
-use crypthix_guard::{Guard, Subject as GuardSubject, Touch};
+use crypthix_guard::{Guard, Signal as GuardSignal, Subject as GuardSubject, Touch};
 
 /// The policy of one user's mount, with the resolver of its callers.
 pub struct PolicyDecision {
@@ -396,6 +396,15 @@ impl PolicyDecision {
 
     /// Counts a guard signal of an agent tree's program, by hashes only.
     fn signal(&self, identity: &ProcessIdentity, path: &[u8], kind: u8) {
+        let joined = match kind {
+            OP_SIGNAL_STEERING => Some(GuardSignal::SteeringWrite),
+            OP_SIGNAL_LOCKFILE => Some(GuardSignal::LockfileWrite),
+            OP_SIGNAL_MANIFEST => Some(GuardSignal::ManifestWrite),
+            _ => None,
+        };
+        if let Some(joined) = joined {
+            self.join(identity, path, joined);
+        }
         self.prompts.deny(&Denial {
             program: *identity.program.hash.as_bytes(),
             path: tagged_hash("path", path),
@@ -481,6 +490,26 @@ impl PolicyDecision {
             operation: operation_code(op),
             tree: &tree,
         });
+        self.join(identity, path, GuardSignal::RepeatedDenials);
+    }
+
+    /// Adds a signal to the program's score in the guard, with the outermost known ancestor as
+    /// its tree, so the programs of one agent session add up together.
+    fn join(&self, identity: &ProcessIdentity, path: &[u8], signal: GuardSignal) {
+        self.prompts.guard_signal(
+            GuardSubject {
+                program: *identity.program.hash.as_bytes(),
+                device: identity.program.file.dev,
+                inode: identity.program.file.ino,
+                start_ticks: identity.start_ticks,
+                tree: identity
+                    .ancestors
+                    .last()
+                    .map(|a| *a.program.hash.as_bytes()),
+            },
+            &Guard::hash_of(path),
+            signal,
+        );
     }
 }
 
@@ -820,10 +849,12 @@ mod tests {
         let _ = judge(&d, &agent, b"app/CLAUDE.md", Operation::Read);
         let plain = identity("/usr/bin/cat", 2, false);
         let _ = judge(&d, &plain, b"app/CLAUDE.md", Operation::Write);
+        // The guard's own alerts have codes from 13 up and are a different row of the log.
         let mut ops: Vec<(u8, u64)> = d
             .prompts
             .take_summaries_at(u64::MAX / 2)
             .iter()
+            .filter(|s| s.operation < GuardSignal::MassReads.alert_code())
             .map(|s| (s.operation, s.count))
             .collect();
         ops.sort_unstable();
@@ -906,6 +937,29 @@ mod tests {
                 .all(|(code, _)| *code == OP_SIGNAL_CANARY_CHANGED)
         );
         assert_eq!(prompts.guard_status().canaries, 1);
+    }
+
+    #[test]
+    fn many_denials_to_one_program_add_up_in_the_guard_and_change_no_verdict() {
+        let (decision, prompts) = with_prompts();
+        let other = crypthix_guard::Signal::RepeatedDenials.alert_code();
+        for n in 0..11 {
+            let path = format!("app/{n}/.env");
+            assert_eq!(
+                decision.decide(&me(), path.as_bytes(), Operation::Read),
+                Verdict::Deny
+            );
+        }
+        let ops = trap_ops(&prompts);
+        assert!(
+            ops.iter().any(|(code, _)| *code == other),
+            "an alert for the denials that add up: {ops:?}"
+        );
+        assert_eq!(
+            decision.decide(&me(), b"app/x/.env", Operation::Read),
+            Verdict::Deny,
+            "still denied"
+        );
     }
 
     #[test]
@@ -1086,7 +1140,9 @@ mod tests {
             "the window is still open"
         );
         now.store(61_000, std::sync::atomic::Ordering::SeqCst);
-        let summaries = prompts.take_summaries();
+        let mut summaries = prompts.take_summaries();
+        // The denials add up in the guard too, and its alert is a row of its own.
+        summaries.retain(|s| s.operation < GuardSignal::MassReads.alert_code());
         // A request whose caller could not be read at that moment (the test process is read
         // while other tests start threads) is counted under no program: a second summary, and
         // never a lost count.

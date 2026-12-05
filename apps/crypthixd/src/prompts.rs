@@ -213,6 +213,15 @@ impl PromptState {
         self.record_alert(alert, hash, now);
     }
 
+    /// A signal that something else raised for a program joins its score (A7, M-6): a denial, a
+    /// write to a steering file, a lockfile or a manifest. It is not counted twice: the log's
+    /// summary of it keeps its own code and this only adds the points.
+    pub fn guard_signal(&self, subject: Subject, hash: &[u8; 32], signal: crypthix_guard::Signal) {
+        let now = (self.wall)();
+        let alert = self.guard().signal(subject, signal, now);
+        self.record_alert(alert, hash, now);
+    }
+
     fn record_alert(&self, alert: Option<crypthix_guard::Alert>, hash: &[u8; 32], now: u64) {
         let Some(alert) = alert else {
             return;
