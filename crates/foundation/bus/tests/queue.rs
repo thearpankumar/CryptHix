@@ -1033,6 +1033,7 @@ fn a_damaged_newest_mark_keeps_the_older_ones_and_a_retrust_falls_back_to_them()
         clock.clone(),
         common::identity(),
         QueueLimits::default(),
+        &Shown(true),
     )
     .expect("a retrusting open goes past the mark");
     assert_eq!(report.marks_reset, 1);
@@ -1069,6 +1070,7 @@ fn a_mark_that_does_not_verify_is_discarded_only_by_an_explicit_retrust() {
         clock.clone(),
         common::identity(),
         QueueLimits::default(),
+        &Shown(true),
     )
     .expect("a retrusting open goes past the mark");
     assert_eq!(report.marks_reset, 1);
@@ -1083,4 +1085,39 @@ fn a_mark_that_does_not_verify_is_discarded_only_by_an_explicit_retrust() {
     drop(queue);
     let (_, report) = open(shared, &clock);
     assert_eq!(report.marks_reset, 0, "a plain open never discards");
+}
+
+/// Presence for a retrusting open: a test stand-in for the daemon's checked presence.
+struct Shown(bool);
+
+impl crypthix_bus::PresenceWitness for Shown {
+    fn shown(&self) -> bool {
+        self.0
+    }
+}
+
+/// A14, R-31(8): a retrusting open without presence is refused and changes nothing.
+#[test]
+fn a_retrusting_open_without_presence_is_refused_and_touches_nothing() {
+    let wrong_key = MacKey::from_bytes([0x62; 32]).expect("key");
+    let (disk, shared) = fs();
+    let clock = TestClock::at(1_000);
+    disk.plant(
+        &name_of(1, 4, "done"),
+        &job_file(1, 4, (900, 5_000), &wrong_key),
+    );
+    let refused = crypthix_bus::EmbeddedQueue::open_retrusting(
+        shared.clone(),
+        clock.clone(),
+        common::identity(),
+        QueueLimits::default(),
+        &Shown(false),
+    );
+    assert!(matches!(refused, Err(BusError::PresenceRequired)));
+    assert!(disk.content(&name_of(1, 4, "done")).is_some(), "left alone");
+    // The queue is not left locked by the refusal.
+    assert!(matches!(
+        open_with(shared, &clock, QueueLimits::default()),
+        Err(BusError::Format(FormatError::Signature))
+    ));
 }

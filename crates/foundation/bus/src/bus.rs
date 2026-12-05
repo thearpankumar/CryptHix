@@ -183,6 +183,16 @@ pub enum BusError {
     OutOfOrder,
     /// A token for a job that is not out for delivery.
     UnknownDelivery,
+    /// A protected action was asked for without the user's presence (A14).
+    PresenceRequired,
+}
+
+/// What the caller of a protected action holds: the daemon's record that the user showed
+/// presence for this action. The queue cannot check a passphrase or ask polkit (it sits below
+/// both), so the caller says whether presence was shown and every caller must say it.
+pub trait PresenceWitness {
+    /// Whether presence was shown for this action.
+    fn shown(&self) -> bool;
 }
 
 impl fmt::Display for BusError {
@@ -195,6 +205,7 @@ impl fmt::Display for BusError {
             BusError::Locked => f.write_str("queue is held by another process"),
             BusError::OutOfOrder => f.write_str("acknowledgement out of order"),
             BusError::UnknownDelivery => f.write_str("no such delivery"),
+            BusError::PresenceRequired => f.write_str("queue: user presence is required"),
         }
     }
 }

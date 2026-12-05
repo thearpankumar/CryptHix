@@ -16,7 +16,9 @@ use crypthix_types::id::{JobSeq, SenderId, VaultId};
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::FileType;
 
-use crate::bus::{AckToken, Bus, BusError, Delivery, FullKind, JobId, Publish, Received, Refusal};
+use crate::bus::{
+    AckToken, Bus, BusError, Delivery, FullKind, JobId, PresenceWitness, Publish, Received, Refusal,
+};
 use crate::clock::Clock;
 use crate::envelope::{self, Audience};
 use crate::job::Job;
@@ -215,13 +217,18 @@ impl<F: QueueFs, C: Clock> EmbeddedQueue<F, C> {
     ///
     /// # Errors
     ///
-    /// As [`open`](Self::open), except for a mark that does not verify.
+    /// [`BusError::PresenceRequired`] when `presence` says the user was not present before
+    /// anything is opened; else as [`open`](Self::open), except for a mark that does not verify.
     pub fn open_retrusting(
         fs: F,
         clock: C,
         identity: QueueIdentity,
         limits: QueueLimits,
+        presence: &dyn PresenceWitness,
     ) -> Result<(Self, OpenReport), BusError> {
+        if !presence.shown() {
+            return Err(BusError::PresenceRequired);
+        }
         Self::open_as(fs, clock, identity, limits, true)
     }
 
