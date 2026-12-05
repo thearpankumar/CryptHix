@@ -1749,15 +1749,25 @@ mod tests {
     }
 
     #[test]
-    fn a_very_long_search_path_is_refused_without_asking_about_each_folder() {
-        let long = "/usr/bin:".repeat(MAX_SEARCH_DIRS + 1);
+    fn the_search_path_limit_is_exact() {
+        let path_of = |count: usize| format!("PATH={}\0", vec!["/usr/bin"; count].join(":"));
         let mut asked = 0_usize;
-        let mut flags = LaunchFlags::none();
-        flags.add_search_path(format!("PATH={long}\0").as_bytes(), |_| {
+        let mut at_limit = LaunchFlags::none();
+        at_limit.add_search_path(path_of(MAX_SEARCH_DIRS).as_bytes(), |_| {
             asked += 1;
             true
         });
-        assert!(flags.contains(LaunchFlag::UnsafeSearchPath));
-        assert!(asked <= MAX_SEARCH_DIRS, "asked {asked}");
+        assert!(!at_limit.any(), "exactly the limit of safe folders is safe");
+        assert_eq!(asked, MAX_SEARCH_DIRS);
+
+        // One folder more is refused without asking about it or about any later one.
+        let mut asked = 0_usize;
+        let mut over = LaunchFlags::none();
+        over.add_search_path(path_of(MAX_SEARCH_DIRS + 1).as_bytes(), |_| {
+            asked += 1;
+            true
+        });
+        assert!(over.contains(LaunchFlag::UnsafeSearchPath));
+        assert_eq!(asked, MAX_SEARCH_DIRS);
     }
 }

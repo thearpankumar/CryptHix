@@ -280,10 +280,10 @@ pub(crate) fn search_dir_is_protected(dir: &[u8]) -> bool {
 }
 
 /// The launch flags that do not make a caller untrusted by themselves: a lifecycle script, a
-/// search path folder anyone can write and a variable of no family known to steer a program only withdraw a secret grant, a secret ask
-/// and a steering write (M-25, M-17, M-6; see `launch_is_untrusted_for_secrets`),
-/// and the operands of a program the check has no parser for refuse a hash match and an
-/// interpreter grant only.
+/// search path folder anyone can write and a variable of no family known to steer a program
+/// only withdraw a secret grant, a secret ask and a steering write (M-25, M-17, M-6; see
+/// `launch_is_untrusted_for_secrets`), and the operands of a program the check has no parser
+/// for refuse a hash match and an interpreter grant only.
 const HARMLESS_FLAGS: [LaunchFlag; 4] = [
     LaunchFlag::LifecycleScript,
     LaunchFlag::UnlistedVariable,

@@ -45,7 +45,7 @@ fn main() -> ExitCode {
     let callers = [
         caller("/usr/bin/ssh", 1),
         caller("/usr/bin/python3", 2),
-        caller("/usr/bin/aws", 3),
+        caller("/usr/bin/docker", 3),
         caller("/usr/bin/kubectl", 4),
     ];
     let paths: Vec<NormalPath> = [

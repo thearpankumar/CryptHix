@@ -6,7 +6,8 @@ use crypthix_policy::identity::{
 };
 
 /// Parses `data[1..]` as the `/proc` file `data[0]` selects: 0 `stat`, 1 `status`, 2 `cgroup`,
-/// 3 `environ`, 4 `cmdline`, anything else the executable's path.
+/// 3 `environ`, 4 `cmdline`, 6 the `PATH` entry of an `environ` (U2, M-25), anything else the
+/// executable's path.
 ///
 /// # Panics
 ///
@@ -61,6 +62,24 @@ pub fn proc_text(data: &[u8]) {
                     "{flags:?}"
                 );
             }
+        }
+        6 => {
+            // The folders asked about never pass 64, and a search path that no folder vouches for
+            // is never safe.
+            let environ = [b"PATH=", body].concat();
+            let mut asked = 0_usize;
+            let mut flags = LaunchFlags::none();
+            flags.add_search_path(&environ, |_| {
+                asked += 1;
+                true
+            });
+            assert!(asked <= 64, "folders asked about: {asked}");
+            let mut unvouched = LaunchFlags::none();
+            unvouched.add_search_path(&environ, |_| false);
+            assert!(
+                unvouched.contains(LaunchFlag::UnsafeSearchPath),
+                "a search path with no protected folder must not be trusted"
+            );
         }
         _ => {
             let mut flags = LaunchFlags::none();

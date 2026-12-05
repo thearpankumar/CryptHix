@@ -34,10 +34,7 @@ pub(super) fn compile_profile(
         return Err(PolicyError::Mcp { rule: at });
     }
     let reference = ProgramRef::parse(program).ok_or(PolicyError::Program { rule: at })?;
-    if matches!(reference, ProgramRef::Hash(_)) && !declared.contains_key(program) {
-        return Err(PolicyError::Undeclared { rule: at });
-    }
-    let mut rules = Vec::with_capacity(secrets.len());
+    let mut patterns = Vec::with_capacity(secrets.len());
     for secret in secrets {
         if secret
             .bytes()
@@ -46,21 +43,27 @@ pub(super) fn compile_profile(
             return Err(PolicyError::McpGlob { rule: at });
         }
         NormalPath::parse(secret.as_bytes()).map_err(|_| PolicyError::Mcp { rule: at })?;
-        let pattern = Pattern::parse(secret).map_err(|_| PolicyError::Mcp { rule: at })?;
-        let grant: Grant = grant_of(at, program, reference.clone(), declared)?;
-        rules.push(Rule {
+        patterns.push(Pattern::parse(secret).map_err(|_| PolicyError::Mcp { rule: at })?);
+    }
+    // The program is the same for every secret: a pinned one must be declared, as everywhere.
+    let grant: Grant = grant_of(at, program, reference, declared)?;
+    Ok(patterns
+        .into_iter()
+        .map(|pattern| Rule {
             rank: rank(&pattern),
             pattern,
-            allow: vec![grant],
+            allow: vec![Grant {
+                program: grant.program.clone(),
+                kind: grant.kind,
+            }],
             deny: Vec::new(),
             ask: Vec::new(),
             steering_write: Vec::new(),
             class: Some(PathClass::Secret),
             project: None,
             editor_secrets: false,
-        });
-    }
-    Ok(rules)
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -70,8 +73,8 @@ mod tests {
     use crate::identity::{LaunchFlag, LaunchFlags};
     use crate::rules::program_ref::test_support::identity;
     use crate::rules::{
-        MAX_MCP_PROFILES, MAX_PROGRAMS_PER_LIST, NormalPath, Operation, PathClass, Policy,
-        PolicyError, Reason, Verdict,
+        MAX_MCP_PROFILES, MAX_PROGRAMS_PER_LIST, MAX_RULES, NormalPath, Operation, PathClass,
+        Policy, PolicyError, Reason, Verdict,
     };
 
     const TOKEN: &str = "home/u/.config/github-mcp/token";
@@ -242,6 +245,40 @@ mod tests {
             .expect_err("refused"),
             PolicyError::Undeclared { rule: 0 },
             "a pinned program needs its kind declared, as everywhere"
+        );
+    }
+
+    // The rules a profile compiles to share the bound of `[[rule]]`: 4,096 in all.
+    #[test]
+    fn user_rules_and_profile_rules_share_one_bound() {
+        let body = |rules: usize, secrets: usize| {
+            let mut text = String::from("version = 1\n");
+            for _ in 0..rules {
+                text.push_str("[[rule]]\npath = \"a\"\n");
+            }
+            let list: Vec<String> = (0..secrets).map(|n| format!("\"s/{n}\"")).collect();
+            if secrets > 0 {
+                let _ = write!(
+                    text,
+                    "[[mcp]]\nname = \"m\"\nprogram = \"/usr/bin/m\"\nsecrets = [{}]\n",
+                    list.join(", ")
+                );
+            }
+            text
+        };
+        let policy = parse(&body(MAX_RULES - 3, 3)).expect("exactly the bound");
+        assert_eq!(
+            policy.rule_count(),
+            MAX_RULES - 3,
+            "profiles are not user rules"
+        );
+        assert_eq!(
+            parse(&body(MAX_RULES - 3, 4)).expect_err("one above the bound"),
+            PolicyError::TooMany
+        );
+        assert_eq!(
+            parse(&body(MAX_RULES, 1)).expect_err("a full file and a profile"),
+            PolicyError::TooMany
         );
     }
 

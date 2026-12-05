@@ -12,6 +12,7 @@ const CGROUP: u8 = 2;
 const ENVIRON: u8 = 3;
 const CMDLINE: u8 = 4;
 const EXE_PATH: u8 = 5;
+const SEARCH_PATH: u8 = 6;
 
 fn proc_input(parser: u8, body: &[u8]) -> Vec<u8> {
     [&[parser][..], body].concat()
@@ -168,7 +169,19 @@ fn proc_texts_at_their_limits() {
         proc_input(EXE_PATH, b"/memfd:x (deleted)"),
         proc_input(9, b"anything"),
         Vec::new(),
+        proc_input(SEARCH_PATH, b""),
+        proc_input(SEARCH_PATH, b"/usr/bin:/bin"),
+        proc_input(SEARCH_PATH, b"/usr/bin::/bin"),
+        proc_input(SEARCH_PATH, b"/usr/bin:bin:/a/../b:/a/./b:"),
+        proc_input(SEARCH_PATH, b"/usr/bin\0PATH=/x"),
     ];
+    // 64 folders, the most a search path may have, and 65.
+    for count in [1, 63, 64, 65, 1000] {
+        inputs.push(proc_input(
+            SEARCH_PATH,
+            vec!["/usr/bin"; count].join(":").as_bytes(),
+        ));
+    }
     // An inline-code flag that sits just past the bound is not seen, and one before it is.
     let mut late = b"python3\0".to_vec();
     late.resize(64 * 1024, b'x');

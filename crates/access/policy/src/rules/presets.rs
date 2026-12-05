@@ -6,8 +6,6 @@ use crate::rules::{Pattern, ProgramKind, ProgramRef};
 /// One kind of secret and the programs a preset names for it.
 #[derive(Debug)]
 pub(super) struct Preset {
-    /// A short name, for tests and docs.
-    pub(super) name: &'static str,
     /// Built-in secret patterns (they are in `defaults::SECRET_PATTERNS`, so the class is
     /// secret whatever a rule says).
     pub(super) patterns: &'static [&'static str],
@@ -18,23 +16,21 @@ pub(super) struct Preset {
 
 /// Every preset. A preset gives its programs the paths of its own patterns only, and the
 /// patterns are built-in secret patterns, which no rule can lower (R-35 (2)). No preset names a
-/// program for `.env*` files, keys, `.npmrc`, `.pypirc` or `secrets` folders: what reads them is
-/// the project's own program, often an interpreter, and an interpreter is named only by a rule
-/// bound to a project (M-25). The cloud tools that are scripts run as their interpreter, which
-/// no path names, so a rule must pin them by hash (R-45).
-pub(super) const PRESETS: [Preset; 11] = [
+/// program for `.env*` files, keys, `.npmrc`, `.pypirc`, `secrets` folders, cloud credentials
+/// (`.aws`, `gcloud`, `.azure`), `.netrc`, `.git-credentials` or the GitHub CLI's `hosts.yml`.
+/// What reads the first group is the project's own program, often an interpreter, which only a
+/// rule bound to a project may name (M-25); the cloud tools that are scripts run as their
+/// interpreter, which no path names; and a program that prints or forwards a file it is given
+/// as an operand (`curl`, `wget`, `gh`, `ssh-add`, `git-credential-store`) would hand the secret
+/// to any program of the user that starts it with the right operands, since the launch check
+/// judges operands of a program with no parser as harmless (R-34 (9), R-45). A rule can still
+/// name any of them.
+pub(super) const PRESETS: [Preset; 5] = [
     Preset {
-        name: "ssh",
         patterns: &["**/.ssh/**"],
-        programs: &[
-            "/usr/bin/ssh",
-            "/usr/bin/ssh-agent",
-            "/usr/bin/ssh-add",
-            "/usr/bin/ssh-keygen",
-        ],
+        programs: &["/usr/bin/ssh", "/usr/bin/ssh-agent", "/usr/bin/ssh-keygen"],
     },
     Preset {
-        name: "gnupg",
         patterns: &["**/.gnupg/**"],
         programs: &[
             "/usr/bin/gpg",
@@ -45,47 +41,14 @@ pub(super) const PRESETS: [Preset; 11] = [
         ],
     },
     Preset {
-        name: "aws",
-        patterns: &["**/.aws/**"],
-        programs: &["/usr/bin/aws"],
-    },
-    Preset {
-        name: "gcloud",
-        patterns: &["**/.config/gcloud/**"],
-        programs: &["/usr/bin/gcloud"],
-    },
-    Preset {
-        name: "azure",
-        patterns: &["**/.azure/**"],
-        programs: &["/usr/bin/az"],
-    },
-    Preset {
-        name: "kube",
         patterns: &["**/.kube/**"],
         programs: &["/usr/bin/kubectl", "/usr/bin/helm"],
     },
     Preset {
-        name: "docker",
         patterns: &["**/.docker/config.json"],
         programs: &["/usr/bin/docker"],
     },
     Preset {
-        name: "github-cli",
-        patterns: &["**/.config/gh/hosts.yml"],
-        programs: &["/usr/bin/gh"],
-    },
-    Preset {
-        name: "netrc",
-        patterns: &["**/.netrc"],
-        programs: &["/usr/bin/curl", "/usr/bin/wget"],
-    },
-    Preset {
-        name: "git-credentials",
-        patterns: &["**/.git-credentials"],
-        programs: &["/usr/lib/git-core/git-credential-store"],
-    },
-    Preset {
-        name: "pgpass",
         patterns: &["**/.pgpass"],
         programs: &[
             "/usr/bin/psql",
@@ -100,7 +63,6 @@ pub(super) const PRESETS: [Preset; 11] = [
 pub(super) fn rules() -> Vec<Rule> {
     let mut rules = Vec::new();
     for preset in &PRESETS {
-        debug_assert!(!preset.name.is_empty(), "every preset has a name");
         let allow: Vec<Grant> = preset
             .programs
             .iter()
@@ -164,16 +126,11 @@ mod tests {
     }
 
     /// Every secret path a preset covers, with the programs it names and a sample path.
-    const SAMPLES: [(&str, &str, &[&str]); 11] = [
+    const SAMPLES: [(&str, &str, &[&str]); 5] = [
         (
             "ssh",
             "home/u/.ssh/id_ed25519",
-            &[
-                "/usr/bin/ssh",
-                "/usr/bin/ssh-agent",
-                "/usr/bin/ssh-add",
-                "/usr/bin/ssh-keygen",
-            ],
+            &["/usr/bin/ssh", "/usr/bin/ssh-agent", "/usr/bin/ssh-keygen"],
         ),
         (
             "gnupg",
@@ -186,34 +143,12 @@ mod tests {
                 "/usr/bin/dirmngr",
             ],
         ),
-        ("aws", "home/u/.aws/credentials", &["/usr/bin/aws"]),
-        (
-            "gcloud",
-            "home/u/.config/gcloud/credentials.db",
-            &["/usr/bin/gcloud"],
-        ),
-        ("azure", "home/u/.azure/accessTokens.json", &["/usr/bin/az"]),
         (
             "kube",
             "home/u/.kube/config",
             &["/usr/bin/kubectl", "/usr/bin/helm"],
         ),
         ("docker", "home/u/.docker/config.json", &["/usr/bin/docker"]),
-        (
-            "github-cli",
-            "home/u/.config/gh/hosts.yml",
-            &["/usr/bin/gh"],
-        ),
-        (
-            "netrc",
-            "home/u/.netrc",
-            &["/usr/bin/curl", "/usr/bin/wget"],
-        ),
-        (
-            "git-credentials",
-            "home/u/.git-credentials",
-            &["/usr/lib/git-core/git-credential-store"],
-        ),
         (
             "pgpass",
             "home/u/.pgpass",
@@ -224,6 +159,23 @@ mod tests {
                 "/usr/bin/pg_restore",
             ],
         ),
+    ];
+
+    /// Secret paths whose readers could print or forward them given only operands, and the
+    /// programs that would then pass a preset's check with a clean launch (R-45): no preset
+    /// names them.
+    const PRINTERS: [(&str, &str); 8] = [
+        ("home/u/.netrc", "/usr/bin/curl"),
+        ("home/u/.netrc", "/usr/bin/wget"),
+        ("home/u/.config/gh/hosts.yml", "/usr/bin/gh"),
+        ("home/u/.ssh/id_ed25519", "/usr/bin/ssh-add"),
+        (
+            "home/u/.git-credentials",
+            "/usr/lib/git-core/git-credential-store",
+        ),
+        ("home/u/.aws/credentials", "/usr/bin/aws"),
+        ("home/u/.config/gcloud/credentials.db", "/usr/bin/gcloud"),
+        ("home/u/.azure/accessTokens.json", "/usr/bin/az"),
     ];
 
     /// Secret paths for which no preset names a program: the program is the project's own,
@@ -247,18 +199,55 @@ mod tests {
     #[test]
     fn every_preset_pattern_is_a_built_in_secret_pattern() {
         for preset in &PRESETS {
-            assert!(!preset.patterns.is_empty(), "{}", preset.name);
+            assert!(!preset.patterns.is_empty(), "a preset with no pattern");
             for pattern in preset.patterns {
-                assert!(
-                    defaults::SECRET_PATTERNS.contains(pattern),
-                    "{}: {pattern}",
-                    preset.name
-                );
+                assert!(defaults::SECRET_PATTERNS.contains(pattern), "{pattern}");
             }
         }
-        let names: Vec<&str> = PRESETS.iter().map(|preset| preset.name).collect();
-        for (name, _, _) in SAMPLES {
-            assert!(names.contains(&name), "{name}");
+        // The samples list exactly the programs of the presets.
+        assert_eq!(PRESETS.len(), SAMPLES.len());
+        for (name, _, programs) in SAMPLES {
+            assert!(
+                PRESETS.iter().any(|preset| preset.programs == programs),
+                "{name}"
+            );
+        }
+    }
+
+    // A pattern or program that fails to parse is skipped by `rules`, so count what comes out.
+    #[test]
+    fn every_pattern_and_program_of_a_preset_becomes_part_of_a_rule() {
+        let rules = rules();
+        let patterns: usize = PRESETS.iter().map(|preset| preset.patterns.len()).sum();
+        assert_eq!(rules.len(), patterns);
+        let mut next = 0;
+        for preset in &PRESETS {
+            for _ in preset.patterns {
+                assert_eq!(rules[next].allow.len(), preset.programs.len());
+                next += 1;
+            }
+        }
+    }
+
+    // R-45, M-65: a program that prints or forwards a file named as an operand is no preset's.
+    #[test]
+    fn a_program_that_can_print_what_it_reads_is_in_no_preset() {
+        let policy = Policy::default();
+        for (sample, program) in PRINTERS {
+            for preset in &PRESETS {
+                assert!(!preset.programs.contains(&program), "{program}");
+            }
+            let caller = identity(program, 6);
+            assert_eq!(
+                read(&policy, &caller, sample),
+                (Verdict::Deny, Reason::DefaultSecret),
+                "{program} {sample}"
+            );
+            assert_eq!(
+                policy.class_of(&path(sample)),
+                PathClass::Secret,
+                "{sample}"
+            );
         }
     }
 
@@ -267,11 +256,7 @@ mod tests {
         for preset in &PRESETS {
             for program in preset.programs {
                 let reference = ProgramRef::parse(program);
-                assert!(
-                    matches!(reference, Some(ProgramRef::Path(_))),
-                    "{}: {program}",
-                    preset.name
-                );
+                assert!(matches!(reference, Some(ProgramRef::Path(_))), "{program}");
                 // Never an interpreter, editor or browser: a path names the interpreter, not
                 // the script it runs, and M-26 keeps editors and browsers away.
                 assert_eq!(
@@ -350,13 +335,13 @@ mod tests {
         }
         // A program of one preset reads nothing of another.
         let ssh = identity("/usr/bin/ssh", 1);
-        let aws = identity("/usr/bin/aws", 2);
+        let kubectl = identity("/usr/bin/kubectl", 2);
         assert_eq!(
-            read(&policy, &ssh, "home/u/.aws/credentials"),
+            read(&policy, &ssh, "home/u/.kube/config"),
             (Verdict::Deny, Reason::DefaultSecret)
         );
         assert_eq!(
-            read(&policy, &aws, "home/u/.ssh/id_ed25519"),
+            read(&policy, &kubectl, "home/u/.ssh/id_ed25519"),
             (Verdict::Deny, Reason::DefaultSecret)
         );
         assert_eq!(
@@ -601,17 +586,29 @@ mod tests {
     fn the_presets_are_in_every_policy_and_no_file_or_key_removes_them() {
         let ssh = identity("/usr/bin/ssh", 1);
         let sample = "home/u/.ssh/id_ed25519";
+        // The presets are not user rules: `rule_count` counts only what the file wrote.
         let policies = [
-            Policy::default(),
-            Policy::parse(b"version = 1\n").expect("empty"),
-            Policy::parse(b"version = 1\n[[rule]]\npath = \"nothing/**\"\n").expect("one rule"),
+            (Policy::default(), 0),
+            (Policy::parse(b"version = 1\n").expect("empty"), 0),
+            (
+                Policy::parse(b"version = 1\n[[rule]]\npath = \"nothing/**\"\n")
+                    .expect("one rule"),
+                1,
+            ),
+            (
+                Policy::parse(
+                    b"version = 1\n[[rule]]\npath = \"a/**\"\n[[mcp]]\nname = \"m\"\nprogram = \"/usr/bin/m\"\nsecrets = [\"a/token\"]\n",
+                )
+                .expect("a rule and a profile"),
+                1,
+            ),
         ];
-        for policy in &policies {
+        for (policy, user_rules) in &policies {
             assert_eq!(
                 read(policy, &ssh, sample),
                 (Verdict::Allow, Reason::RuleAllow)
             );
-            assert_eq!(policy.rule_count(), policy.rule_count());
+            assert_eq!(policy.rule_count(), *user_rules);
         }
         // A key that would switch them off is no key of the schema.
         for key in ["presets = false", "builtin = false", "no_presets = true"] {

@@ -171,7 +171,7 @@ impl Default for Policy {
     /// The policy with no rules of its own: the built-in classes and steering files, secrets
     /// denied and every program asked about.
     fn default() -> Self {
-        Self::from_rules(Vec::new())
+        Self::from_rules(Vec::new(), 0)
     }
 }
 
@@ -202,7 +202,7 @@ pub(super) fn grant_of(
 }
 
 impl Policy {
-    fn from_rules(rules: Vec<Rule>) -> Self {
+    fn from_rules(rules: Vec<Rule>, user_rules: usize) -> Self {
         let rule_index = PatternIndex::new(rules.iter().map(|rule| &rule.pattern));
         let preset_rules = presets::rules();
         let preset_index = PatternIndex::new(preset_rules.iter().map(|rule| &rule.pattern));
@@ -225,8 +225,8 @@ impl Policy {
             })
             .collect();
         Self {
-            user_rules: rules.len(),
             rules,
+            user_rules,
             rule_index,
             preset_rules,
             preset_index,
@@ -296,9 +296,11 @@ impl Policy {
             let at = u32::try_from(number).unwrap_or(u32::MAX);
             rules.extend(mcp::compile_profile(at, profile.parts(), &declared)?);
         }
-        let mut policy = Self::from_rules(rules);
-        policy.user_rules = user_rules;
-        Ok(policy)
+        // The rules of the profiles count against the same bound as `[[rule]]`.
+        if rules.len() > MAX_RULES {
+            return Err(PolicyError::TooMany);
+        }
+        Ok(Self::from_rules(rules, user_rules))
     }
 
     fn compile_rule(
