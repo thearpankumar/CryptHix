@@ -5,7 +5,7 @@
 //! exact: a length that does not match, an unknown operation or flag, or more than the limits
 //! is refused.
 
-use crate::request::{Decision, ErrorCode, Field, MAX_PATH, Request};
+use crate::request::{Decision, ErrorCode, Field, MAX_PATH, Request, SnapshotAt};
 
 /// The most fields of one reply.
 pub const MAX_FIELDS: usize = 32;
@@ -113,6 +113,12 @@ impl HolderRequest {
             Request::Unmount { path } => (9, false, path.as_str(), 0, 0),
             Request::MountStatus => (10, false, "", 0, 0),
             Request::Log => (11, false, "", 0, 0),
+            Request::SnapshotList => (19, false, "", 0, 0),
+            Request::SnapshotCreate => (20, false, "", 0, 0),
+            Request::SnapshotRestore { path, at } => match at {
+                SnapshotAt::Seq(n) => (21, false, path.as_str(), 1, *n),
+                SnapshotAt::Time(n) => (21, false, path.as_str(), 2, *n),
+            },
             Request::Prompts => (12, false, "", 0, 0),
             Request::Approve {
                 id,
@@ -177,7 +183,7 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if op != 13 && op != 18 && (decision != 0 || id != 0) {
+        if !matches!(op, 13 | 18 | 21) && (decision != 0 || id != 0) {
             return Err(InternalError);
         }
         let request = match (op, flag, path.is_empty()) {
@@ -193,6 +199,19 @@ impl HolderRequest {
             (10, false, true) => Request::MountStatus,
             (11, false, true) => Request::Log,
             (12, false, true) => Request::Prompts,
+            (19, false, true) => Request::SnapshotList,
+            (20, false, true) => Request::SnapshotCreate,
+            (21, false, false) => {
+                if id > crate::request::MAX_ID {
+                    return Err(InternalError);
+                }
+                let at = match (decision, id) {
+                    (1, seq) if seq >= 1 => SnapshotAt::Seq(seq),
+                    (2, time) => SnapshotAt::Time(time),
+                    _ => return Err(InternalError),
+                };
+                Request::SnapshotRestore { path, at }
+            }
             (13, polkit, true) => {
                 let decision = Decision::from_code(decision).ok_or(InternalError)?;
                 if id > crate::request::MAX_ID {
@@ -376,6 +395,16 @@ mod tests {
 
     fn requests() -> Vec<Request> {
         vec![
+            Request::SnapshotList,
+            Request::SnapshotCreate,
+            Request::SnapshotRestore {
+                path: "a/b".into(),
+                at: SnapshotAt::Seq(9),
+            },
+            Request::SnapshotRestore {
+                path: "é".repeat(MAX_PATH / 2),
+                at: SnapshotAt::Time(1_700_000_000),
+            },
             Request::Prompts,
             Request::Approve {
                 id: 42,

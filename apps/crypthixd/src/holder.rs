@@ -25,7 +25,7 @@ use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::presence::{PolkitSubject, PresenceGate};
-use crypthix_api::request::{ErrorCode, Field, Request};
+use crypthix_api::request::{ErrorCode, Field, Request, SnapshotAt};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_crypto::key::Passphrase;
@@ -37,6 +37,7 @@ use crypthix_types::id::VaultId;
 use crypthix_vault::error::VaultError;
 use crypthix_vault::held::{HeldVault, PutJob, Rotated, Summary};
 use crypthix_vault::session::parse_hex16;
+use crypthix_vault::snapshot::{At, RestoreScope};
 
 use crate::layout::{LayoutError, StoreRoot};
 use crypthix_fs::vault_backend::SharedVault;
@@ -90,10 +91,20 @@ enum Cmd {
     Revoke(RevokeCmd),
     Log(Sender<HolderReply>),
     Rotate(Sender<HolderReply>),
+    // A snapshot request (E11): list, create, or restore a file or folder.
+    Snapshot(SnapshotJob, Sender<HolderReply>),
     Lock(Sender<HolderReply>),
     // The vault itself, for the thread that serves a mount: the owner thread and that thread
     // take turns on it through the lock.
     Vault(Sender<SharedVault>),
+}
+
+/// What a snapshot request asks the owner thread to do. There is no whole-vault restore, no pin
+/// and no prune here: they are not requests (E11, A14, E17).
+enum SnapshotJob {
+    List,
+    Create,
+    Restore { path: String, at: SnapshotAt },
 }
 
 type SharedSummary = Arc<Mutex<Option<Summary>>>;
@@ -131,6 +142,15 @@ struct Shared {
 const DENIAL_EVERY: Duration = Duration::from_secs(60);
 /// How often the tainted projects an agent's writes made go to the log (M-24).
 const TAINT_EVERY: Duration = Duration::from_secs(2);
+
+/// How often the owner thread asks whether the hourly snapshot is due (E11). The question reads
+/// the snapshot set and nothing else; it is asked by the wall clock, not by a count of ticks, so
+/// a suspend of days makes one snapshot when the machine wakes.
+const SNAPSHOT_POLL: Duration = Duration::from_secs(300);
+
+/// The most snapshots a `snapshot_list` answer shows, newest last: a text answer holds 4,096
+/// bytes.
+const SNAPSHOT_LINES: usize = 64;
 
 /// A user's entry in the mounts table. An entry of either kind counts as mounted: a lock, a
 /// second mount and another unmount are refused while it is there.
@@ -283,9 +303,17 @@ fn owner_thread(
     tell_decider(duty, &vault);
     let mut pending: VecDeque<Cmd> = VecDeque::new();
     let mut flushes = Flushes::new();
+    // The first snapshot question is asked at once: a vault unlocked after an hour or more gets
+    // its snapshot of that moment.
+    let mut snapshot_at = Instant::now();
     loop {
         flushes.when_due(duty, &vault, summary);
-        let wake = flushes.wake();
+        if !poll_snapshot(&vault, summary, &mut snapshot_at) {
+            return give_up(summary, &vault);
+        }
+        let wake = flushes
+            .wake()
+            .min(snapshot_at.saturating_duration_since(Instant::now()));
         let next = match pending.pop_front() {
             Some(cmd) => Ok(cmd),
             None => rx.recv_timeout(wake),
@@ -315,24 +343,14 @@ fn owner_thread(
                 mut sink,
                 reply,
             } => {
-                let Some(result) = with_vault(&vault, |v| v.get_into(&path, &mut sink)) else {
-                    let _ = reply.send(unusable());
+                if !serve_get(&vault, &path, &mut sink, &reply) {
                     return give_up(summary, &vault);
-                };
-                let _ = reply.send(match result {
-                    Ok(bytes) => success(vec![field("bytes", Field::Int(bytes))]),
-                    Err(error) => from_vault_error(&error),
-                });
+                }
             }
             Cmd::Verify(reply) => {
-                let Some(result) = with_vault(&vault, |v| v.verify()) else {
-                    let _ = reply.send(unusable());
+                if !serve_verify(&vault, &reply) {
                     return give_up(summary, &vault);
-                };
-                let _ = reply.send(match result {
-                    Ok(text) => success(vec![field("summary", Field::Str(text))]),
-                    Err(error) => from_vault_error(&error),
-                });
+                }
             }
             Cmd::Approve(given) => {
                 if !serve_approve(duty, &vault, summary, given) {
@@ -360,9 +378,12 @@ fn owner_thread(
                     return give_up(summary, &vault);
                 }
             }
-            Cmd::Vault(reply) => {
-                let _ = reply.send(Arc::clone(&vault));
+            Cmd::Snapshot(job, reply) => {
+                if !serve_snapshot(&vault, summary, job, &reply) {
+                    return give_up(summary, &vault);
+                }
             }
+            Cmd::Vault(reply) => hand_over(&vault, &reply),
             Cmd::Lock(reply) => {
                 flush_taint(duty, &vault, summary, &mut flushes.taint);
                 give_up(summary, &vault);
@@ -419,6 +440,119 @@ fn serve_rotate(
     };
     set_summary(summary, Some(summed));
     let _ = reply.send(rotate_reply(&result));
+    !behind
+}
+
+/// Gives the thread that serves a mount the vault itself.
+fn hand_over(vault: &SharedVault, reply: &Sender<SharedVault>) {
+    let _ = reply.send(Arc::clone(vault));
+}
+
+/// A read of one file into `sink`, with its reply; false when the vault must be given up.
+fn serve_get(
+    vault: &SharedVault,
+    path: &str,
+    sink: &mut File,
+    reply: &Sender<HolderReply>,
+) -> bool {
+    let Some(result) = with_vault(vault, |v| v.get_into(path, sink)) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    let _ = reply.send(match result {
+        Ok(bytes) => success(vec![field("bytes", Field::Int(bytes))]),
+        Err(error) => from_vault_error(&error),
+    });
+    true
+}
+
+/// The complete verified walk, with its reply; false when the vault must be given up.
+fn serve_verify(vault: &SharedVault, reply: &Sender<HolderReply>) -> bool {
+    let Some(result) = with_vault(vault, |v| v.verify()) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    let _ = reply.send(match result {
+        Ok(text) => success(vec![field("summary", Field::Str(text))]),
+        Err(error) => from_vault_error(&error),
+    });
+    true
+}
+
+/// Asks the hourly question when its time has come; false when the vault must be given up.
+fn poll_snapshot(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    next: &mut Instant,
+) -> bool {
+    if Instant::now() < *next {
+        return true;
+    }
+    *next = Instant::now() + SNAPSHOT_POLL;
+    serve_hourly(vault, summary)
+}
+
+/// The hourly snapshot, if it is due: one snapshot and the prune of the default policy, each a
+/// commit with its log entry. A failure is noted on standard error and tried again at the next
+/// question; false only when the vault must be given up.
+fn serve_hourly(vault: &SharedVault, summary: &Arc<Mutex<Option<Summary>>>) -> bool {
+    let Some((result, summed, behind)) = with_vault(vault, |v| {
+        let result = v.snapshot_hourly(now());
+        (result, v.summary(), v.is_behind())
+    }) else {
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    if let Err(error) = result {
+        eprintln_note(&format!("the hourly snapshot failed: {error}"));
+    }
+    !behind
+}
+
+/// A snapshot request, with its reply; false when the vault must be given up.
+fn serve_snapshot(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    job: SnapshotJob,
+    reply: &Sender<HolderReply>,
+) -> bool {
+    let Some((answer, summed, behind)) = with_vault(vault, |v| {
+        let answer = match job {
+            SnapshotJob::List => v.snapshot_list().map(|all| {
+                let shown = all.len().saturating_sub(SNAPSHOT_LINES);
+                let lines: Vec<String> = all[shown..].iter().map(ToString::to_string).collect();
+                success(vec![
+                    field("count", Field::Int(all.len() as u64)),
+                    field("lines", Field::Str(lines.join("\n"))),
+                ])
+            }),
+            SnapshotJob::Create => v.snapshot_create(now(), false).map(|made| {
+                success(vec![
+                    field("snapshot", Field::Int(made.seq)),
+                    field("root", Field::Int(made.root_seq)),
+                ])
+            }),
+            SnapshotJob::Restore { path, at } => {
+                let at = match at {
+                    SnapshotAt::Seq(n) => At::Seq(n),
+                    SnapshotAt::Time(t) => At::Time(t),
+                };
+                v.snapshot_restore(now(), at, RestoreScope::Path(&path))
+                    .map(|done| {
+                        success(vec![
+                            field("root", Field::Int(done.root_seq.unwrap_or(0))),
+                            field("changes", Field::Int(done.changes)),
+                        ])
+                    })
+            }
+        };
+        (answer, v.summary(), v.is_behind())
+    }) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer.unwrap_or_else(|error| from_vault_error(&error)));
     !behind
 }
 
@@ -1412,6 +1546,9 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         Request::Verify => ask(shared, uid, Cmd::Verify),
         Request::Log => ask(shared, uid, Cmd::Log),
         Request::Rotate => ask(shared, uid, Cmd::Rotate),
+        snapshot @ (Request::SnapshotList
+        | Request::SnapshotCreate
+        | Request::SnapshotRestore { .. }) => snapshot_request(shared, uid, snapshot),
         Request::Mount { path } => mount_vault(shared, uid, request.gid, &path),
         Request::Unmount { path } => unmount_vault(shared, uid, request.gid, &path),
         Request::MountStatus => mount_status(shared, uid),
@@ -1567,6 +1704,23 @@ fn review_request(
             reply,
         })
     })
+}
+
+/// A snapshot request of a caller the front admitted (E11).
+fn snapshot_request(shared: &Arc<Shared>, uid: u32, request: Request) -> HolderReply {
+    let job = match request {
+        Request::SnapshotList => SnapshotJob::List,
+        Request::SnapshotCreate => SnapshotJob::Create,
+        Request::SnapshotRestore { path, at } => {
+            // The path is checked before the owner thread is asked: no root, no bad path.
+            if IndexPath::try_new(path.as_bytes()).is_err() {
+                return fail(ErrorCode::Usage, "the vault path is refused");
+            }
+            SnapshotJob::Restore { path, at }
+        }
+        _ => return fail(ErrorCode::Usage, "unknown request"),
+    };
+    ask(shared, uid, |reply| Cmd::Snapshot(job, reply))
 }
 
 /// An answer to a prompt, from a caller the front admitted: the passphrase, if that is how the

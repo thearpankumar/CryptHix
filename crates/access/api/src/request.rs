@@ -155,6 +155,15 @@ impl Decision {
     }
 }
 
+/// Which snapshot a restore reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotAt {
+    /// The snapshot with this number.
+    Seq(u64),
+    /// The newest snapshot made at or before this time, in Unix seconds.
+    Time(u64),
+}
+
 /// One request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -189,6 +198,20 @@ pub enum Request {
     Log,
     /// A KEK rotation (E7).
     Rotate,
+    /// The vault's snapshots, each record verified. Read only (E11).
+    SnapshotList,
+    /// Takes a snapshot of the vault's current root (E11). Never a pinned one: pinning is the
+    /// playbook's freeze (A8) and has no request, and nothing here prunes or deletes.
+    SnapshotCreate,
+    /// Puts a file or a folder back as a snapshot had it, in a new commit (E11). A restore of
+    /// the whole vault is not offered here: it removes files, and the command line does it
+    /// itself (`--direct`).
+    SnapshotRestore {
+        /// The file or folder, a path inside the vault.
+        path: String,
+        /// The snapshot.
+        at: SnapshotAt,
+    },
     /// Mount the caller's vault at `path`, a directory of the caller's own (A1). The daemon
     /// asks the root helper to mount, and serves the mount.
     Mount {
@@ -295,6 +318,9 @@ impl Request {
             | Request::Verify
             | Request::Log
             | Request::Rotate
+            | Request::SnapshotList
+            | Request::SnapshotCreate
+            | Request::SnapshotRestore { .. }
             | Request::Mount { .. }
             | Request::Unmount { .. }
             | Request::MountStatus
@@ -357,9 +383,8 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     let method = text(&value, "method")?;
     // Each method names the keys it takes besides `id` and `method`; any other key is refused.
     let allowed: &[&str] = match method {
-        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules" => {
-            &[]
-        }
+        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
+        | "snapshot_list" | "snapshot_create" => &[],
         "revoke" => &["rule", "policy"],
         "approve" => &["prompt", "answer", "polkit"],
         "agent_feed" => &["agent"],
@@ -368,6 +393,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "unlock" => &["recovery"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
+        "snapshot_restore" => &["path", "seq", "time"],
         _ => return Err(RequestError::Schema),
     };
     if members
@@ -426,6 +452,29 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
             section: text(&value, "section")?.to_owned(),
             polkit: flag("polkit")?,
         },
+        "snapshot_list" => Request::SnapshotList,
+        "snapshot_create" => Request::SnapshotCreate,
+        "snapshot_restore" => {
+            // A number of 1 to `MAX_ID`; exactly one of `seq` and `time`.
+            let number = |key: &str| match members.get(key) {
+                None => Ok(None),
+                Some(Value::Int(n)) => u64::try_from(*n)
+                    .map(Some)
+                    .map_err(|_| RequestError::Schema),
+                Some(_) => Err(RequestError::Schema),
+            };
+            let at = match (number("seq")?, number("time")?) {
+                (Some(seq), None) if seq >= 1 => SnapshotAt::Seq(seq),
+                (None, Some(time)) => SnapshotAt::Time(time),
+                _ => return Err(RequestError::Schema),
+            };
+            // The root has no entry: a restore of it is the whole vault, which is no request.
+            let path = path()?;
+            if path.is_empty() {
+                return Err(RequestError::Schema);
+            }
+            Request::SnapshotRestore { path, at }
+        }
         "mount" => Request::Mount { path: path()? },
         "unmount" => Request::Unmount { path: path()? },
         "unlock" => Request::Unlock {
@@ -452,6 +501,18 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Verify => ("verify", vec![]),
         Request::Log => ("log", vec![]),
         Request::Rotate => ("rotate", vec![]),
+        Request::SnapshotList => ("snapshot_list", vec![]),
+        Request::SnapshotCreate => ("snapshot_create", vec![]),
+        Request::SnapshotRestore { path, at } => (
+            "snapshot_restore",
+            vec![
+                ("path", Field::Str(path.clone())),
+                match at {
+                    SnapshotAt::Seq(n) => ("seq", Field::Int((*n).min(MAX_ID))),
+                    SnapshotAt::Time(n) => ("time", Field::Int((*n).min(MAX_ID))),
+                },
+            ],
+        ),
         Request::Unlock { recovery } => ("unlock", vec![("recovery", Field::Bool(*recovery))]),
         Request::Put { path, secret } => (
             "put",
@@ -1061,8 +1122,86 @@ mod tests {
     }
 
     #[test]
+    fn the_snapshot_methods_parse_and_refuse_every_other_shape() {
+        assert_eq!(
+            parse(r#"{"id":1,"method":"snapshot_list"}"#),
+            Ok((1, Request::SnapshotList))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"snapshot_create"}"#),
+            Ok((1, Request::SnapshotCreate))
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"snapshot_restore","path":"a/b","seq":7}"#),
+            Ok((
+                2,
+                Request::SnapshotRestore {
+                    path: "a/b".into(),
+                    at: SnapshotAt::Seq(7)
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"snapshot_restore","path":"a","time":1700000000}"#),
+            Ok((
+                2,
+                Request::SnapshotRestore {
+                    path: "a".into(),
+                    at: SnapshotAt::Time(1_700_000_000)
+                }
+            ))
+        );
+        // No pin, no prune, no whole-vault restore: a key the method does not take, both of
+        // `seq` and `time`, neither, a zero number, a negative one, a number past MAX_ID and a
+        // missing path are all refused.
+        for bad in [
+            r#"{"id":1,"method":"snapshot_list","pinned":true}"#,
+            r#"{"id":1,"method":"snapshot_create","pinned":true}"#,
+            r#"{"id":1,"method":"snapshot_create","path":"a"}"#,
+            r#"{"id":1,"method":"snapshot_restore","path":"a"}"#,
+            r#"{"id":1,"method":"snapshot_restore","path":"a","seq":1,"time":2}"#,
+            r#"{"id":1,"method":"snapshot_restore","path":"a","seq":0}"#,
+            r#"{"id":1,"method":"snapshot_restore","path":"a","seq":-1}"#,
+            r#"{"id":1,"method":"snapshot_restore","seq":1}"#,
+            r#"{"id":1,"method":"snapshot_restore","path":"","seq":1}"#,
+            r#"{"id":1,"method":"snapshot_restore","path":"a","seq":"1"}"#,
+            r#"{"id":1,"method":"snapshot_restore","path":"a","all":true,"seq":1}"#,
+            r#"{"id":1,"method":"snapshot_prune"}"#,
+            r#"{"id":1,"method":"snapshot_pin"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+        let too_big = format!(
+            r#"{{"id":1,"method":"snapshot_restore","path":"a","seq":{}}}"#,
+            MAX_ID + 1
+        );
+        assert!(
+            parse(&too_big).is_err(),
+            "past MAX_ID the JSON reader refuses it"
+        );
+        assert_eq!(
+            Request::SnapshotRestore {
+                path: "a".into(),
+                at: SnapshotAt::Seq(1)
+            }
+            .descriptors(),
+            0
+        );
+    }
+
+    #[test]
     fn a_rendered_request_parses_back_to_itself() {
         for request in [
+            Request::SnapshotList,
+            Request::SnapshotCreate,
+            Request::SnapshotRestore {
+                path: "a \"q\" é".into(),
+                at: SnapshotAt::Seq(MAX_ID),
+            },
+            Request::SnapshotRestore {
+                path: "x".into(),
+                at: SnapshotAt::Time(MAX_ID),
+            },
             Request::Status,
             Request::Lock,
             Request::Verify,

@@ -222,3 +222,83 @@ fn the_daemon_refuses_every_answer_and_change_from_a_caller_that_is_not_the_inst
         .any(|entry| entry.path().join("config").join("policy.toml").exists());
     assert!(!policy, "a policy file was written");
 }
+
+#[test]
+fn the_key_holder_takes_snapshots_on_its_own_and_on_request_and_restores_a_path() {
+    use crypthix_api::json::Value;
+    use crypthix_api::request::SnapshotAt;
+
+    if !common::can_run(
+        "the_key_holder_takes_snapshots_on_its_own_and_on_request_and_restores_a_path",
+    ) {
+        return;
+    }
+    let env = make_store("snapshots", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    let work = env.root.parent().expect("base").join("work");
+    fs::create_dir_all(&work).expect("work");
+    // Locked: nothing.
+    assert_eq!(
+        client
+            .call(&Request::SnapshotList, &[])
+            .expect("answers")
+            .code,
+        "locked"
+    );
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    // The timer's first question is asked at once: the vault has a snapshot of its own making.
+    let count = |client: &mut crypthix_api::client::Client| {
+        let a = client.call(&Request::SnapshotList, &[]).expect("answers");
+        assert!(a.ok, "{}", a.message);
+        match a.fields["count"] {
+            Value::Int(n) => u64::try_from(n).unwrap(),
+            ref other => panic!("{other:?}"),
+        }
+    };
+    let mut waited = 0;
+    while count(&mut client) == 0 {
+        waited += 1;
+        assert!(waited < 100, "no hourly snapshot after ten seconds");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A second question within the hour makes none, so the next count is from the request.
+    assert!(put(&mut client, &work, "a.txt", b"one").ok);
+    let made = client.call(&Request::SnapshotCreate, &[]).expect("answers");
+    assert!(made.ok, "{}", made.message);
+    let seq = match made.fields["snapshot"] {
+        Value::Int(n) => u64::try_from(n).unwrap(),
+        ref other => panic!("{other:?}"),
+    };
+    assert!(put(&mut client, &work, "a.txt", b"two").ok);
+    let restored = client
+        .call(
+            &Request::SnapshotRestore {
+                path: "a.txt".into(),
+                at: SnapshotAt::Seq(seq),
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(restored.ok, "{}", restored.message);
+    let (got, bytes) = get(&mut client, &work, "a.txt");
+    assert!(got.ok);
+    assert_eq!(bytes, b"one");
+    // Refused: a snapshot that is not there. (An empty path never reaches the holder: the
+    // front's parser refuses it, a unit test of the API.)
+    let missing = client
+        .call(
+            &Request::SnapshotRestore {
+                path: "a.txt".into(),
+                at: SnapshotAt::Seq(9999),
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(!missing.ok && missing.code == "failed", "{missing:?}");
+    let listed = client.call(&Request::SnapshotList, &[]).expect("answers");
+    let Value::Str(lines) = &listed.fields["lines"] else {
+        panic!("lines")
+    };
+    assert!(lines.contains(&format!("snapshot {seq} ")), "{lines}");
+}

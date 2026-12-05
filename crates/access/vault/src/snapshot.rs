@@ -38,6 +38,8 @@ use crate::fs::ChunkSource;
 use crate::read::signers_of;
 use crate::session::{Ctx, Opened, read_root};
 
+/// The gap the hourly snapshot keeps, in seconds.
+const HOURLY_GAP: u64 = 3600;
 /// The block a file comparison reads from each side.
 const COMPARE_BLOCK: usize = 64 << 10;
 /// The bytes of verified packs one restore keeps.
@@ -56,6 +58,36 @@ pub struct SnapshotInfo {
     pub pinned: bool,
 }
 
+impl std::fmt::Display for SnapshotInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let days = i64::try_from(self.created_at / 86_400).unwrap_or(0);
+        let rest = self.created_at % 86_400;
+        // The civil date of a day count (Howard Hinnant's algorithm), in UTC.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        write!(
+            f,
+            "snapshot {}  root {}  {year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+            self.seq,
+            self.root_seq,
+            rest / 3600,
+            rest % 3600 / 60,
+            rest % 60
+        )?;
+        if self.pinned {
+            f.write_str("  pinned")?;
+        }
+        Ok(())
+    }
+}
+
 /// Which snapshot a restore reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum At {
@@ -72,6 +104,15 @@ pub enum RestoreScope<'a> {
     Path(&'a str),
     /// The whole vault; the current tree is kept as a pinned snapshot first.
     All,
+}
+
+/// What the hourly call did: the snapshot it took and the numbers it pruned.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Hourly {
+    /// The snapshot taken.
+    pub created: SnapshotInfo,
+    /// The numbers pruned by the default policy in the same call.
+    pub pruned: Vec<u64>,
 }
 
 /// What a restore did.
@@ -811,6 +852,33 @@ impl crate::held::HeldVault {
             self.note(error);
         }
         result
+    }
+
+    /// The key holder's hourly snapshot: takes one when no snapshot dated at or before `now`
+    /// is less than an hour old, then prunes by the default policy. One snapshot per gap, so a
+    /// suspend of days makes one, not one for each missed hour. `None` when it is not due, and for a vault made before snapshots.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::held::HeldVault::snapshot_create`].
+    pub fn snapshot_hourly(&mut self, now: u64) -> Result<Option<Hourly>, VaultError> {
+        self.check_current()?;
+        // A vault made before snapshots has none to take: nothing is due, and it is no error.
+        if need_snapshots(&self.opened.ctx).is_err() {
+            return Ok(None);
+        }
+        // The set's own entries decide (the signed root commits to them); no record is read.
+        let newest = read_set(&self.backend, &self.opened)?
+            .iter()
+            .map(|entry| entry.created_at)
+            .filter(|created| *created <= now)
+            .max();
+        if newest.is_some_and(|created| now - created < HOURLY_GAP) {
+            return Ok(None);
+        }
+        let created = self.snapshot_create(now, false)?;
+        let pruned = self.snapshot_prune(now, Policy::DEFAULT)?;
+        Ok(Some(Hourly { created, pruned }))
     }
 
     /// Takes a pinned snapshot, which retention never prunes: the snapshot of a freeze (E17).

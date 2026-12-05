@@ -849,3 +849,59 @@ fn a_whole_restore_that_fails_leaves_no_safety_snapshot_and_no_root() {
         .unwrap();
     assert_eq!(tree(&vault)["a"], Some(noise(50, 1)));
 }
+
+#[test]
+fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the_default_policy() {
+    // E11: the key holder's timer asks this every few minutes; it makes one snapshot per gap
+    // (never a burst after a suspend), by the wall clock, and prunes in the same call.
+    let (path, id) = make("hourly");
+    let mut vault = held(&path, &id);
+    commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
+    let first = vault
+        .snapshot_hourly(NOW + 5)
+        .unwrap()
+        .expect("none yet: due");
+    assert_eq!((first.created.seq, first.created.pinned), (1, false));
+    assert_eq!(first.pruned, Vec::<u64>::new());
+    let root = vault.summary().root_seq;
+    assert!(
+        vault.snapshot_hourly(NOW + 5 + HOUR - 1).unwrap().is_none(),
+        "not due"
+    );
+    assert_eq!(
+        vault.summary().root_seq,
+        root,
+        "a call that is not due commits nothing"
+    );
+    // A suspend of three days: one snapshot, not seventy-two.
+    let late = NOW + 5 + 3 * DAY;
+    let next = vault.snapshot_hourly(late).unwrap().expect("due");
+    assert_eq!(next.created.seq, 2);
+    assert!(vault.snapshot_hourly(late + 1).unwrap().is_none());
+    assert_eq!(
+        vault.snapshot_list().unwrap().len(),
+        2,
+        "both inside the 30-day window"
+    );
+    // A pin counts as a recent snapshot; a future-dated one does not.
+    vault.snapshot_pin(late + 2 * HOUR).unwrap();
+    assert!(
+        vault
+            .snapshot_hourly(late + 2 * HOUR + 1)
+            .unwrap()
+            .is_none()
+    );
+    vault.snapshot_create(late + 100 * DAY, false).unwrap();
+    assert!(
+        vault.snapshot_hourly(late + 3 * HOUR).unwrap().is_some(),
+        "the newest snapshot not dated after now decides, not a future-dated one"
+    );
+    // The timer's snapshot is the daily/weekly bucket winner and old ones are pruned by it.
+    let far = late + 200 * DAY;
+    let made = vault.snapshot_hourly(far).unwrap().expect("due");
+    assert!(
+        !made.pruned.is_empty(),
+        "snapshots past every window go in the same call"
+    );
+    vault.log(usize::MAX).unwrap();
+}

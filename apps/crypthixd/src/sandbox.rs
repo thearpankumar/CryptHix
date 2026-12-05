@@ -280,6 +280,18 @@ mod tests {
             fs::rename(root.join("new"), root.join("renamed")).expect("renames in the store");
             fs::remove_file(root.join("renamed")).expect("removes");
             fs::create_dir(root.join("sub")).expect("makes a folder");
+            // A snapshot record is put the way every store file is: a temporary file, a
+            // no-replace link to its name in `snapshots/`, a read back (E11, FS-87). The
+            // profile needs nothing beyond the store for it.
+            fs::create_dir(root.join("sub").join("snapshots")).expect("makes snapshots/");
+            let record = root.join("sub/snapshots/00000000000000000001.chx");
+            fs::write(root.join("sub/tmp"), b"record").expect("temporary file");
+            fs::hard_link(root.join("sub/tmp"), &record).expect("no-replace link");
+            assert!(
+                fs::hard_link(root.join("sub/tmp"), &record).is_err(),
+                "never replaced"
+            );
+            assert_eq!(fs::read(&record).expect("reads back"), b"record");
             assert!(refused(
                 &fs::read(outside.join("file")).expect_err("read outside")
             ));

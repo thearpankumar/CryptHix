@@ -69,11 +69,16 @@ impl Policy {
     }
 }
 
+/// The most pinned snapshots retention keeps: the newest ones. Older pins are pruned, so pins
+/// (which age never prunes) cannot fill the set of 4,096 and stop the hourly snapshot (T-49).
+pub const MAX_PINNED: u64 = 256;
+
 /// A snapshot as retention sees it.
 type Item = (SnapshotSeq, u64, bool);
 
 /// The snapshots to prune at `now`: every one that is not pinned, not dated after `now` and not
-/// the newest of an hour, day or week that the policy still keeps. `snapshots` are
+/// the newest of an hour, day or week that the policy still keeps, and every pin beyond the
+/// newest [`MAX_PINNED`]. `snapshots` are
 /// `(sequence number, created_at, pinned)`; their order does not matter. Equal times are
 /// decided by the higher sequence number, so the answer never depends on the input order.
 #[must_use]
@@ -96,9 +101,28 @@ pub fn plan_prune(
     for (period, count) in rules {
         keep.extend(newest_per_bucket(&past, now, period, count));
     }
+    // The newest pins stay; a pin dated after `now` is left alone like any future-dated one.
+    let mut pins: Vec<(u64, SnapshotSeq)> = past
+        .iter()
+        .filter(|(_, _, pinned)| *pinned)
+        .map(|(seq, created, _)| (*created, *seq))
+        .collect();
+    pins.sort_unstable_by(|a, b| b.cmp(a));
+    let old_pins: BTreeSet<SnapshotSeq> = pins
+        .iter()
+        .skip(usize::try_from(MAX_PINNED).unwrap_or(usize::MAX))
+        .map(|(_, seq)| *seq)
+        .collect();
     snapshots
         .iter()
-        .filter(|(seq, created, pinned)| !pinned && *created <= now && !keep.contains(seq))
+        .filter(|(seq, created, pinned)| {
+            *created <= now
+                && if *pinned {
+                    old_pins.contains(seq)
+                } else {
+                    !keep.contains(seq)
+                }
+        })
         .map(|(seq, _, _)| *seq)
         .collect()
 }
@@ -221,6 +245,22 @@ mod tests {
         assert_eq!(
             pruned(&[near_future, in_hour], NOW, two_hours),
             Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn pins_beyond_the_newest_cap_are_pruned_so_they_cannot_fill_the_set() {
+        // T-49: a pinned snapshot is never pruned by age, but a flood of pins must not fill the
+        // 4,096 places: the oldest pins past the cap go, the newest `MAX_PINNED` stay.
+        let list: Vec<(u64, u64, bool)> = (1..=MAX_PINNED + 3)
+            .map(|n| (n, NOW - 1000 + n, true))
+            .collect();
+        assert_eq!(pruned(&list, NOW, Policy::DEFAULT), vec![1, 2, 3]);
+        let few: Vec<(u64, u64, bool)> =
+            (1..=MAX_PINNED).map(|n| (n, at(24 * 400), true)).collect();
+        assert!(
+            pruned(&few, NOW, Policy::DEFAULT).is_empty(),
+            "the cap itself stays"
         );
     }
 

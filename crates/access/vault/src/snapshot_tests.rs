@@ -468,3 +468,34 @@ fn a_prune_needs_no_record_so_a_lost_one_cannot_stop_retention() {
     .unwrap();
     assert_eq!(gone, vec![1, 2]);
 }
+
+#[test]
+fn a_snapshot_is_shown_as_one_line_with_its_number_root_and_utc_time() {
+    let info = |seq, created_at, pinned| SnapshotInfo {
+        seq,
+        root_seq: 12,
+        created_at,
+        pinned,
+    };
+    assert_eq!(
+        info(3, 1_796_601_600, false).to_string(),
+        "snapshot 3  root 12  2026-12-07 00:00:00 UTC"
+    );
+    assert_eq!(
+        info(4, 1_796_601_600 + 3661, true).to_string(),
+        "snapshot 4  root 12  2026-12-07 01:01:01 UTC  pinned"
+    );
+    assert_eq!(
+        info(1, 0, false).to_string(),
+        "snapshot 1  root 12  1970-01-01 00:00:00 UTC"
+    );
+    // The last second of a leap day, and a time far past 2038.
+    assert_eq!(
+        info(1, 1_709_251_199, false).to_string(),
+        "snapshot 1  root 12  2024-02-29 23:59:59 UTC"
+    );
+    assert_eq!(
+        info(1, 4_102_444_800, false).to_string(),
+        "snapshot 1  root 12  2100-01-01 00:00:00 UTC"
+    );
+}
