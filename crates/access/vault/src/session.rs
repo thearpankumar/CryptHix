@@ -620,6 +620,50 @@ pub fn open_vault(
     Ok(opened)
 }
 
+/// The most bytes of a root file read to open an older root.
+pub(crate) const ROOT_READ: u64 = 2 << 20;
+
+/// An older stored root (FS-79 except monotonicity, which is for the newest root) and the keys
+/// of its epochs. When `expect` is given the file must hash to it first (`Binding`), before
+/// anything in it is looked at.
+///
+/// # Errors
+///
+/// The read, the hash, or the first failing check of FS-79.
+pub(crate) fn read_root(
+    backend: &dyn Backend,
+    ctx: &Ctx,
+    seq: RootSeq,
+    expect: Option<&crypthix_crypto::hash::Hash32>,
+) -> Result<(OpenedRoot, EpochKeyring), VaultError> {
+    let file = backend
+        .get(
+            &StoreKey::Root(seq),
+            ByteRange::prefix(ROOT_READ),
+            ReadMode::Uncached,
+        )
+        .map_err(|e| VaultError::damage("reading a root", &e))?;
+    if let Some(hash) = expect
+        && crypthix_crypto::hash::hash(crypthix_crypto::label::HashLabel::RootChain, &file) != *hash
+    {
+        return Err(VaultError::damage(
+            "the snapshot's root",
+            &crypthix_types::format_error::FormatError::Binding,
+        ));
+    }
+    let (root, _checked) = verify_root(
+        &file,
+        seq,
+        &ctx.unlocked,
+        &ctx.config,
+        &ctx.set,
+        &ctx.certificates,
+        &LastAccepted::Nothing,
+    )?;
+    let ring = epoch_keyring(&ctx.unlocked, &root)?;
+    Ok((root, ring))
+}
+
 /// The keys of every epoch of `root` that is not retired and whose KEK `unlocked` holds.
 ///
 /// # Errors

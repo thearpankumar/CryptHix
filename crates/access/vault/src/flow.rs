@@ -37,6 +37,13 @@ pub struct Landed {
     pub epoch: CheckedEpoch,
 }
 
+/// Makes `opened` the vault that a landed commit left.
+pub(crate) fn advance(opened: &mut Opened, landed: Landed) {
+    opened.root = landed.root;
+    opened.state = Some(landed.state);
+    opened.log_tail = landed.log_tail;
+}
+
 fn finish(
     opened: &Opened,
     _lock: &WriterLock,

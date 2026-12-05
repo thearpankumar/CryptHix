@@ -7,6 +7,7 @@
 mod sim_fs;
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
@@ -112,6 +113,8 @@ fn story(
         vec![remove("big"), put("small", noise(60, 2))],
         NOW + 2,
     )?;
+    // A pinned one of the tree without `big`: retention never prunes it.
+    create(opened, lock, backend, fs, NOW + 3, true)?;
     // Out of retention but for the newest root: only the snapshot keeps `big`.
     mark(opened, lock, dir, backend, fs, LATER, gc)?;
     sweep_due(opened, lock, dir, backend, fs, LATER + 2 * DAY, gc)?;
@@ -123,13 +126,34 @@ fn story(
         LATER + 2 * DAY,
         Policy::new(0, 0, 1).expect("policy"),
     )?;
-    mark(opened, lock, dir, backend, fs, LATER + 3 * DAY, gc)?;
-    sweep_due(opened, lock, dir, backend, fs, LATER + 5 * DAY, gc)?;
+    // After the prune: a whole-vault restore (a pinned snapshot of the current tree and a
+    // second commit with the log entries) and a plain commit, then another collection.
+    restore(
+        opened,
+        lock,
+        backend,
+        fs,
+        LATER + 3 * DAY,
+        At::Seq(2),
+        RestoreScope::All,
+    )?;
+    commit(
+        opened,
+        lock,
+        backend,
+        vec![put("later", noise(70, 3))],
+        LATER + 3 * DAY,
+    )?;
+    mark(opened, lock, dir, backend, fs, LATER + 4 * DAY, gc)?;
+    sweep_due(opened, lock, dir, backend, fs, LATER + 6 * DAY, gc)?;
     Ok(())
 }
 
-fn shards(fs: &SimFs) -> usize {
-    fs.names().iter().filter(|n| n.contains("/shards/")).count()
+fn shards(fs: &SimFs) -> std::collections::BTreeSet<String> {
+    fs.names()
+        .into_iter()
+        .filter(|n| n.contains("/shards/"))
+        .collect()
 }
 
 #[test]
@@ -176,9 +200,11 @@ fn a_crash_at_every_step_of_snapshots_prune_and_collection_loses_no_shard_a_snap
         shards(kept.fs())
     };
     assert!(
-        shards(dry.fs()) < grown,
+        !grown.is_subset(&shards(dry.fs())),
         "the last sweep deletes the shards of `big`"
     );
+    let small = noise(60, 2);
+    let restored = AtomicU64::new(0);
     for_each_case(total + 3, |crash| {
         let (crashed, ..) = run(base.image(Image::Lost), Some(crash));
         for image in IMAGES {
@@ -188,15 +214,9 @@ fn a_crash_at_every_step_of_snapshots_prune_and_collection_loses_no_shard_a_snap
             let listed = list(&restarted, &opened)
                 .map_err(|e| format!("crash {crash}/{total} {image:?}: list: {e}"))?;
             for snapshot in listed {
-                // Make the tree lack `big`, then bring it back from the snapshot: the whole file
-                // is read from the snapshot's own root, so a missing shard is found.
-                let _ = commit(
-                    &mut opened,
-                    &lock,
-                    &restarted,
-                    vec![remove("big")],
-                    LATER + 6 * DAY,
-                );
+                // The whole tree comes back from the snapshot's own root, so a shard a kept
+                // snapshot needs and the sweep deleted is found. Snapshot 1 held `big`, 2 held
+                // `small`; whatever else a snapshot holds must read back right.
                 restore(
                     &mut opened,
                     &lock,
@@ -204,20 +224,38 @@ fn a_crash_at_every_step_of_snapshots_prune_and_collection_loses_no_shard_a_snap
                     restarted.fs(),
                     LATER + 7 * DAY,
                     At::Seq(snapshot.seq),
-                    RestoreScope::Path("big"),
+                    RestoreScope::All,
                 )
                 .map_err(|e| format!("crash {crash}/{total} {image:?}: restore: {e}"))?;
-                let mut out = Vec::new();
-                read_file(&restarted, &opened, "big", &mut out)
-                    .map_err(|e| format!("crash {crash}/{total} {image:?}: read: {e}"))?;
-                if out != big {
-                    return Err(format!("crash {crash}/{total} {image:?}: wrong bytes"));
+                restored.fetch_add(1, Ordering::Relaxed);
+                for (name, want) in [("big", &big[..]), ("small", &small[..])] {
+                    let mut out = Vec::new();
+                    let read = read_file(&restarted, &opened, name, &mut out);
+                    let must = (snapshot.seq == 1 && name == "big")
+                        || (snapshot.seq == 2 && name == "small");
+                    match read {
+                        Ok(_) if out != want => {
+                            return Err(format!("crash {crash}/{total} {image:?}: wrong bytes"));
+                        }
+                        Err(e) if must => {
+                            return Err(format!(
+                                "crash {crash}/{total} {image:?}: snapshot {} read {name}: {e}",
+                                snapshot.seq
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
         Ok::<(), String>(())
     })
     .unwrap_or_else(|message| panic!("{message}"));
+    assert!(
+        restored.load(Ordering::Relaxed) > total,
+        "the restores ran: {}",
+        restored.load(Ordering::Relaxed)
+    );
 }
 
 /// The story up to and including the first sweep, for the shard count before the second one.
@@ -250,6 +288,7 @@ fn run_until_second_collection(
         NOW + 2,
     )
     .expect("change");
+    create(&mut opened, lock, &backend, fs, NOW + 3, true).expect("pinned");
     mark(&mut opened, lock, dir, &backend, fs, LATER, gc).expect("mark");
     sweep_due(&mut opened, lock, dir, &backend, fs, LATER + 2 * DAY, gc).expect("sweep");
     (backend,)

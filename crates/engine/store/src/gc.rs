@@ -216,27 +216,30 @@ fn retained(
     Ok(retained_roots(&dated, now, retention))
 }
 
-/// The retained roots and the roots the snapshots of `current` pin, each once, oldest first.
+/// The roots kept by age, and apart from them the roots the snapshots of `current` pin, each
+/// list oldest first. They are kept apart because the two are walked differently: a pinned root
+/// is walked on its own, while the range of roots from the oldest retained one is walked whole
+/// (a root committed since a mark may reuse what a candidate holds), so a snapshot kept for
+/// months adds one walk and not one for every root since.
 fn kept_roots(
     source: &dyn RootSource,
     roots: &[RootSeq],
     now: u64,
     retention: Retention,
     current: RootSeq,
-) -> Result<Vec<RootSeq>, GcError> {
-    let mut kept: BTreeSet<RootSeq> = retained(source, roots, now, retention)?
-        .into_iter()
-        .collect();
-    for pinned in source.pinned(current)? {
+) -> Result<(Vec<RootSeq>, Vec<RootSeq>), GcError> {
+    let retained = retained(source, roots, now, retention)?;
+    let mut pinned: BTreeSet<RootSeq> = BTreeSet::new();
+    for named in source.pinned(current)? {
         // A snapshot that names a root the store does not hold cannot be kept whole.
-        if !roots.contains(&pinned) {
+        if !roots.contains(&named) {
             return Err(GcError::Source(
                 "a snapshot names a root the store does not hold".into(),
             ));
         }
-        kept.insert(pinned);
+        pinned.insert(named);
     }
-    Ok(kept.into_iter().collect())
+    Ok((retained, pinned.into_iter().collect()))
 }
 
 fn newest_is(backend: &dyn Backend, current: RootSeq) -> Result<Vec<RootSeq>, GcError> {
@@ -339,7 +342,8 @@ fn plan(
     }
     let roots = newest_is(backend, current)?;
     let mut referenced = BTreeSet::new();
-    for seq in kept_roots(source, &roots, now, policy.retention, current)? {
+    let (retained, pinned) = kept_roots(source, &roots, now, policy.retention, current)?;
+    for seq in retained.into_iter().chain(pinned).collect::<BTreeSet<_>>() {
         referenced.extend(source.referenced(seq)?);
     }
     let existing = match existing_list {
@@ -412,7 +416,8 @@ pub struct SweepOutcome {
 /// A candidate is due once `policy.grace` seconds have passed since it was marked. Before the
 /// first deletion, with the lock held from here to the last one, every root that could need a
 /// due shard is walked in full: every root from the oldest retained root, or the earliest mark
-/// of a due candidate if that is older, to `current`. If any walk fails, nothing is deleted. A due
+/// of a due candidate if that is older, to `current`, and each root a live snapshot names, on its
+/// own. If any walk fails, nothing is deleted. A due
 /// candidate that a walk finds referenced is not deleted and leaves the list. A refusal because
 /// of a retention lock is not an error (FS-91).
 ///
@@ -457,11 +462,12 @@ pub fn sweep(
     // Every root from the oldest one that is retained or marked since: the signed
     // `marked_at_seq` and `issued_at` only ever add roots to this walk, so a signer who lies in
     // either cannot take a root out of it.
-    let retained_now = kept_roots(source, &roots, now, policy.retention, current)?;
+    let (retained_now, pinned_now) = kept_roots(source, &roots, now, policy.retention, current)?;
     let from = retained_now
         .first()
         .map_or(oldest_mark, |oldest| oldest.get().min(oldest_mark));
     let mut to_walk: BTreeSet<RootSeq> = retained_now.into_iter().collect();
+    to_walk.extend(pinned_now);
     to_walk.extend(roots.iter().filter(|seq| seq.get() >= from));
     to_walk.insert(current);
     let mut referenced = BTreeSet::new();

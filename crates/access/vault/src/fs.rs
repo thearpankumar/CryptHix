@@ -554,9 +554,7 @@ impl HeldVault {
             .inspect_err(|error| self.note(error))?
         };
         let seq = landed.root.root_seq().get();
-        self.opened.root = landed.root;
-        self.opened.state = Some(landed.state);
-        self.opened.log_tail = landed.log_tail;
+        flow::advance(&mut self.opened, landed);
         Ok(seq)
     }
 }

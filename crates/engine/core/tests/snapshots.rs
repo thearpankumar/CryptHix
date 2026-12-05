@@ -6,7 +6,7 @@ mod vault;
 use std::collections::BTreeSet;
 
 use crypthix_core::blob::ObjectClass;
-use crypthix_core::error::WriteError;
+use crypthix_core::error::{ReadError, WriteError};
 use crypthix_core::manifest::ManifestSigner;
 use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
 use crypthix_core::root::{LastAccepted, MAX_SNAPSHOTS, OpenedRoot};
@@ -235,10 +235,24 @@ fn a_set_whose_count_is_not_its_entries_is_refused_on_read() {
             reader.snapshot_entries(Some(&changed))
         };
         assert_eq!(with(size).expect("the real count reads").len() as u64, size);
-        for wrong in [size + 1, size - 1] {
+        for wrong in [size + 1, size - 1, size * 2] {
             if wrong != 0 {
-                assert!(with(wrong).is_err(), "size {size} read as {wrong}");
+                assert!(
+                    matches!(with(wrong), Err(ReadError::Format(FormatError::Merkle))),
+                    "size {size} read as {wrong}"
+                );
             }
+        }
+        // The root commits to the node's level as well (14.1): a level that is not the node's is
+        // refused with the tree's own error, and a count that is also wrong still is.
+        for level in [tree.level + 1, tree.level.wrapping_add(2)] {
+            let mut changed = tree.clone();
+            changed.level = level;
+            let got = reader.snapshot_entries(Some(&changed));
+            assert!(
+                matches!(got, Err(ReadError::Format(FormatError::Merkle))),
+                "size {size} read at level {level}: {got:?}"
+            );
         }
         assert!(
             matches!(with(0), Err(e) if e.to_string().contains("zero") || format!("{e:?}").contains("ZeroValue")),

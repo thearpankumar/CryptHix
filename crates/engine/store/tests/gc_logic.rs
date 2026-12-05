@@ -800,3 +800,39 @@ fn a_snapshot_that_names_a_missing_root_stops_the_collector_with_nothing_deleted
     );
     assert_eq!(shards_of(&backend), before);
 }
+
+#[test]
+fn an_old_pinned_root_is_walked_alone_and_the_roots_between_it_and_the_retained_ones_are_not() {
+    // Root 1 is pinned by a snapshot; roots 2 to 4 are past `max_age` and unpinned; roots 5 and 6
+    // are retained and 5 is where the candidate was marked. A freeze kept for months must not
+    // make every sweep walk every root since it (a walk opens every manifest).
+    let (vault, lock) = lock();
+    let backend = store(&[1, 7, 8], &[1, 2, 3, 4, 5, 6]);
+    let source = Roots::default()
+        .root(1, NOW - 90 * DAY, &[1, 7])
+        .root(2, NOW - 80 * DAY, &[1])
+        .root(3, NOW - 70 * DAY, &[1])
+        .root(4, NOW - 60 * DAY, &[1])
+        .root(5, NOW - 2 * DAY, &[1])
+        .root(6, NOW - DAY, &[1])
+        .list(
+            6,
+            vec![mark(7, 5, NOW - 2 * DAY), mark(8, 5, NOW - 2 * DAY)],
+        )
+        .pin(6, &[1]);
+    let policy = GcPolicy {
+        retention: Retention {
+            min_age: DAY,
+            min_count: 1,
+            max_age: 30 * DAY,
+        },
+        ..GcPolicy::DEFAULT
+    };
+    let out = sweep(&backend, &source, &vault, &lock, policy, NOW, seq(6)).expect("sweeps");
+    assert_eq!(out.referenced, vec![id(7)], "the pinned root keeps shard 7");
+    assert_eq!(out.deleted, vec![id(8)]);
+    let mut walked = source.walked();
+    walked.sort_unstable();
+    walked.dedup();
+    assert_eq!(walked, vec![1, 5, 6], "roots 2 to 4 are in no one's way");
+}

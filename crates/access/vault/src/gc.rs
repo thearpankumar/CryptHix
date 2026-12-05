@@ -4,32 +4,30 @@
 use std::collections::BTreeSet;
 
 use crypthix_core::read::{TreeRoots, VaultReader, WalkLimits, referenced_shards};
-use crypthix_core::root::{LastAccepted, OpenedRoot};
+use crypthix_core::root::OpenedRoot;
 use crypthix_core::table::{CandidateEntry, EpochKeyring};
 use crypthix_core::write::Change;
 use crypthix_store::{
     Candidate, Fs, GcError, GcPolicy, MarkPlan, RootSource, SweepOutcome, VaultDir, WriterLock,
     plan_mark, sweep,
 };
-use crypthix_types::backend::{Backend, ByteRange, ReadMode};
+use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::id::{RootSeq, ShardId};
-use crypthix_types::store_key::StoreKey;
 
 use crate::error::VaultError;
 use crate::flow::{self, Extras};
 use crate::read::signers_of;
-use crate::session::{Opened, epoch_keyring, verify_root};
+use crate::session::{Opened, read_root};
 use crate::snapshot::{record_of, set_of};
 
-const ROOT_READ: u64 = 2 << 20;
 const CANDIDATE_READ_LIMIT: u64 = 1 << 24;
 
 /// Answers the collector from the stored roots of one open vault. Every answer comes from a
 /// root verified here (FS-79); anything that does not verify is an error, and an error stops
 /// the collector before it deletes anything.
-struct VaultRootSource<'a> {
-    backend: &'a dyn Backend,
-    opened: &'a Opened,
+pub(crate) struct VaultRootSource<'a> {
+    pub(crate) backend: &'a dyn Backend,
+    pub(crate) opened: &'a Opened,
 }
 
 fn source_error(what: &str, error: &dyn std::fmt::Debug) -> GcError {
@@ -38,28 +36,8 @@ fn source_error(what: &str, error: &dyn std::fmt::Debug) -> GcError {
 
 impl VaultRootSource<'_> {
     fn root(&self, seq: RootSeq) -> Result<(OpenedRoot, EpochKeyring), GcError> {
-        let file = self
-            .backend
-            .get(
-                &StoreKey::Root(seq),
-                ByteRange::prefix(ROOT_READ),
-                ReadMode::Uncached,
-            )
-            .map_err(|e| source_error("reading a root", &e))?;
-        let ctx = &self.opened.ctx;
-        let (root, _) = verify_root(
-            &file,
-            seq,
-            &ctx.unlocked,
-            &ctx.config,
-            &ctx.set,
-            &ctx.certificates,
-            &LastAccepted::Nothing,
-        )
-        .map_err(|e| source_error("verifying a root", &e))?;
-        let ring =
-            epoch_keyring(&ctx.unlocked, &root).map_err(|e| source_error("epoch keys", &e))?;
-        Ok((root, ring))
+        read_root(self.backend, &self.opened.ctx, seq, None)
+            .map_err(|e| source_error("reading a root", &e))
     }
 }
 
@@ -221,9 +199,7 @@ fn commit_candidates(
         Vec::new(),
         Extras::Candidates(list),
     )?;
-    opened.root = landed.root;
-    opened.state = Some(landed.state);
-    opened.log_tail = landed.log_tail;
+    flow::advance(opened, landed);
     Ok(())
 }
 

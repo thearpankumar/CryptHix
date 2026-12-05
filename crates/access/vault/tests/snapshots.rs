@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::too_many_lines, reason = "tests")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -139,6 +139,16 @@ fn shard_count(path: &Path) -> usize {
         n += fs::read_dir(fan.unwrap().path()).unwrap().count();
     }
     n
+}
+
+fn shard_names(path: &Path) -> BTreeSet<PathBuf> {
+    let mut names = BTreeSet::new();
+    for fan in fs::read_dir(path.join("store/shards")).unwrap() {
+        for shard in fs::read_dir(fan.unwrap().path()).unwrap() {
+            names.insert(shard.unwrap().path());
+        }
+    }
+    names
 }
 
 fn log_text(vault: &HeldVault) -> Vec<String> {
@@ -463,7 +473,10 @@ fn collection_keeps_every_shard_a_kept_snapshot_needs_and_prune_lets_them_go() {
     let (path, id) = make("gc");
     let mut vault = held(&path, &id);
     let big = noise(900_000, 7);
+    let empty = shard_names(&path);
     commit(&mut vault, NOW, vec![put("big", big.clone())]);
+    let big_shards: BTreeSet<PathBuf> = shard_names(&path).difference(&empty).cloned().collect();
+    assert!(!big_shards.is_empty());
     let snap = vault.snapshot_create(NOW + 1, false).unwrap();
     commit(
         &mut vault,
@@ -476,16 +489,27 @@ fn collection_keeps_every_shard_a_kept_snapshot_needs_and_prune_lets_them_go() {
     commit(&mut vault, NOW + 3, vec![put("small", noise(81, 9))]);
     let policy = crypthix_store::GcPolicy::DEFAULT;
     let late = NOW + 40 * DAY;
-    let before = shard_count(&path);
+    let before = shard_names(&path);
     vault.gc_mark(late, policy).unwrap();
     let swept = vault.gc_sweep(late + 2 * DAY, policy).unwrap();
-    // Roots before the newest are out of retention, yet the snapshot keeps its root whole.
-    assert!(shard_count(&path) >= before.min(1));
+    // Roots before the newest are out of retention, yet the snapshot keeps its root whole: the
+    // sweep deleted garbage (the shards of roots nobody keeps) and not one shard of `big`.
+    assert!(!swept.deleted.is_empty(), "the sweep collected garbage");
+    let after = shard_names(&path);
+    assert!(
+        after.len() < before.len(),
+        "{} -> {}",
+        before.len(),
+        after.len()
+    );
+    assert!(
+        big_shards.is_subset(&after),
+        "every shard of the file the snapshot names is still stored"
+    );
     vault
         .snapshot_restore(late + 3 * DAY, At::Seq(snap.seq), RestoreScope::Path("big"))
         .unwrap();
     assert_eq!(tree(&vault)["big"], Some(big));
-    let _ = swept;
     // Without the snapshot the same collection deletes what only its root held.
     let (path2, id2) = make("gc-control");
     let mut control = held(&path2, &id2);
@@ -538,4 +562,290 @@ fn a_number_a_prune_freed_is_never_given_again() {
     // The record files stay in the store, so the next number is above them.
     let next = vault.snapshot_create(NOW + 400 * DAY + 1, false).unwrap();
     assert_eq!(next.seq, 3);
+}
+
+/// Every entry of the vault: what it is and, for a file, its bytes, class and stored mode.
+#[derive(PartialEq, Eq, Debug)]
+enum Shape {
+    Dir,
+    File {
+        bytes: Vec<u8>,
+        secret: bool,
+        mode: Option<u16>,
+        mtime_ns: Option<u64>,
+    },
+    Link(Vec<u8>),
+}
+
+fn shape(vault: &HeldVault) -> BTreeMap<String, Shape> {
+    fn walk(vault: &HeldVault, dir: &str, out: &mut BTreeMap<String, Shape>) {
+        for child in vault.fs_children(dir.as_bytes(), None, 10_000).unwrap() {
+            let name = String::from_utf8(child.name).unwrap();
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            let stat = vault.fs_stat(path.as_bytes()).unwrap().unwrap();
+            match child.kind {
+                FsKind::Dir => {
+                    out.insert(path.clone(), Shape::Dir);
+                    walk(vault, &path, out);
+                }
+                FsKind::Symlink => {
+                    out.insert(
+                        path.clone(),
+                        Shape::Link(vault.fs_readlink(path.as_bytes()).unwrap()),
+                    );
+                }
+                FsKind::File => {
+                    let bytes = vault
+                        .fs_read(path.as_bytes(), 0, usize::try_from(stat.size).unwrap())
+                        .unwrap()
+                        .as_slice()
+                        .to_vec();
+                    out.insert(
+                        path,
+                        Shape::File {
+                            bytes,
+                            secret: stat.secret,
+                            mode: stat.mode,
+                            mtime_ns: stat.mtime_ns,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(vault, "", &mut out);
+    out
+}
+
+fn secret_put(path: &str, bytes: Vec<u8>) -> FsChange<'static> {
+    FsChange::Put {
+        path: path.as_bytes().to_vec(),
+        secret: true,
+        mode: 0o600,
+        mtime_ns: 9,
+        source: Box::new(Cursor::new(bytes)),
+    }
+}
+
+#[test]
+fn a_whole_restore_puts_back_links_folders_secret_files_and_entries_that_changed_kind() {
+    let (path, id) = make("kinds");
+    let mut vault = held(&path, &id);
+    commit(
+        &mut vault,
+        NOW,
+        vec![
+            put("keep", noise(40, 1)),
+            FsChange::Symlink {
+                path: b"ln".to_vec(),
+                target: b"keep".to_vec(),
+            },
+            put("was_file", noise(60, 2)),
+            put("was_dir/inner", noise(70, 3)),
+            put("deep/a/b/c", noise(80, 4)),
+            FsChange::Mkdir(b"empty".to_vec()),
+            secret_put("keys/id", noise(90, 5)),
+            put("plain_then_secret", noise(95, 6)),
+        ],
+    );
+    let wanted = shape(&vault);
+    assert!(matches!(wanted["ln"], Shape::Link(_)));
+    assert!(matches!(
+        wanted["keys/id"],
+        Shape::File { secret: true, .. }
+    ));
+    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    // Every kind of entry is replaced by another: a link by a file, a file by a folder, a folder
+    // by a file, a secret file by an ordinary one and the reverse; an empty folder and a deep
+    // chain are removed; the neighbour is changed.
+    commit(
+        &mut vault,
+        NOW + 2,
+        vec![
+            FsChange::Remove(b"ln".to_vec()),
+            put("ln", noise(10, 11)),
+            FsChange::Remove(b"was_file".to_vec()),
+            put("was_file/child", noise(10, 12)),
+            FsChange::Remove(b"was_dir/inner".to_vec()),
+            FsChange::Remove(b"was_dir".to_vec()),
+            put("was_dir", noise(10, 13)),
+            FsChange::Remove(b"deep/a/b/c".to_vec()),
+            FsChange::Remove(b"deep/a/b".to_vec()),
+            FsChange::Remove(b"deep/a".to_vec()),
+            FsChange::Remove(b"deep".to_vec()),
+            FsChange::Remove(b"empty".to_vec()),
+            FsChange::Remove(b"keys/id".to_vec()),
+            put("keys/id", noise(90, 5)),
+            FsChange::Remove(b"plain_then_secret".to_vec()),
+            secret_put("plain_then_secret", noise(95, 6)),
+            put("keep", noise(41, 14)),
+        ],
+    );
+    assert_ne!(shape(&vault), wanted);
+    let out = vault
+        .snapshot_restore(NOW + 3, At::Seq(snap.seq), RestoreScope::All)
+        .unwrap();
+    assert!(out.changes > 5 && out.pre_snapshot.is_some(), "{out:?}");
+    assert_eq!(shape(&vault), wanted, "the vault is what the snapshot had");
+    // Again: nothing differs, so nothing is written, and no safety snapshot is made for it.
+    let roots = files(&path, "store/roots").len();
+    let listed = vault.snapshot_list().unwrap().len();
+    let again = vault
+        .snapshot_restore(NOW + 4, At::Seq(snap.seq), RestoreScope::All)
+        .unwrap();
+    assert_eq!(
+        (again.root_seq, again.changes, again.pre_snapshot),
+        (None, 0, None)
+    );
+    assert_eq!(files(&path, "store/roots").len(), roots);
+    assert_eq!(vault.snapshot_list().unwrap().len(), listed);
+}
+
+#[test]
+fn a_file_written_again_with_the_same_bytes_and_mode_is_not_a_change_but_another_mode_is() {
+    let (path, id) = make("same");
+    let mut vault = held(&path, &id);
+    commit(&mut vault, NOW, vec![put("f", noise(300_000, 1))]);
+    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    // A new version with the same content and attributes: the entry differs, the bytes do not.
+    commit(&mut vault, NOW + 2, vec![put("f", noise(300_000, 1))]);
+    let same = vault
+        .snapshot_restore(NOW + 3, At::Seq(snap.seq), RestoreScope::Path("f"))
+        .unwrap();
+    assert_eq!((same.root_seq, same.changes), (None, 0));
+    // The same bytes with another time: the manifest differs, so the file is put back as it was.
+    commit(
+        &mut vault,
+        NOW + 4,
+        vec![FsChange::Put {
+            path: b"f".to_vec(),
+            secret: false,
+            mode: 0o640,
+            mtime_ns: 77,
+            source: Box::new(Cursor::new(noise(300_000, 1))),
+        }],
+    );
+    let different = vault
+        .snapshot_restore(NOW + 5, At::Seq(snap.seq), RestoreScope::Path("f"))
+        .unwrap();
+    assert_eq!(different.changes, 1);
+    let stat = vault.fs_stat(b"f").unwrap().unwrap();
+    assert_eq!((stat.mode, stat.mtime_ns), (Some(0o640), Some(5)));
+}
+
+#[test]
+fn a_restore_of_many_files_and_a_big_one_puts_them_all_back() {
+    let (path, id) = make("many");
+    let mut vault = held(&path, &id);
+    let changes: Vec<_> = (0..60_u64)
+        .map(|i| {
+            put(
+                &format!("d/f{i:02}"),
+                noise(2_000 + usize::try_from(i).unwrap(), i),
+            )
+        })
+        .chain([put("big", noise(2_500_000, 99))])
+        .collect();
+    commit(&mut vault, NOW, changes);
+    let wanted = shape(&vault);
+    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let rewrites: Vec<_> = (0..60_u64)
+        .map(|i| put(&format!("d/f{i:02}"), noise(1_000, 500 + i)))
+        .chain([FsChange::Remove(b"big".to_vec())])
+        .collect();
+    commit(&mut vault, NOW + 2, rewrites);
+    let out = vault
+        .snapshot_restore(NOW + 3, At::Seq(snap.seq), RestoreScope::All)
+        .unwrap();
+    assert_eq!(out.changes, 61);
+    assert_eq!(shape(&vault), wanted);
+}
+
+#[test]
+fn a_damaged_record_of_one_snapshot_does_not_stop_a_restore_of_another() {
+    let (path, id) = make("beside");
+    let mut vault = held(&path, &id);
+    commit(&mut vault, NOW, vec![put("a", noise(60, 1))]);
+    let s1 = vault.snapshot_create(NOW + 10, false).unwrap();
+    commit(&mut vault, NOW + 11, vec![put("a", noise(60, 2))]);
+    let s2 = vault.snapshot_create(NOW + 20, false).unwrap();
+    commit(&mut vault, NOW + 21, vec![put("a", noise(60, 3))]);
+    let s3 = vault.snapshot_create(NOW + 30, false).unwrap();
+    // The first record is gone, the third is changed by a bit.
+    let records = files(&path, "store/snapshots");
+    fs::remove_file(&records[0]).unwrap();
+    let mut bytes = fs::read(&records[2]).unwrap();
+    bytes[40] ^= 1;
+    fs::write(&records[2], &bytes).unwrap();
+    assert!(
+        vault.snapshot_list().is_err(),
+        "the damage is found when all are read"
+    );
+    // The second restores, by number and by time, and the damaged ones refuse on their own.
+    vault
+        .snapshot_restore(NOW + 40, At::Seq(s2.seq), RestoreScope::Path("a"))
+        .unwrap();
+    assert_eq!(tree(&vault)["a"], Some(noise(60, 2)));
+    vault
+        .snapshot_restore(NOW + 41, At::Time(NOW + 25), RestoreScope::Path("a"))
+        .unwrap();
+    for bad in [s1.seq, s3.seq] {
+        assert!(
+            vault
+                .snapshot_restore(NOW + 42, At::Seq(bad), RestoreScope::Path("a"))
+                .is_err(),
+            "snapshot {bad}"
+        );
+    }
+    // Retention reads no record: the damaged ones can be pruned, and the set is whole again.
+    let pruned = vault
+        .snapshot_prune(NOW + 400 * DAY, Policy::new(0, 0, 1).unwrap())
+        .unwrap();
+    assert_eq!(pruned.len(), 3);
+    assert_eq!(vault.snapshot_list().unwrap(), Vec::new());
+}
+
+#[test]
+fn a_whole_restore_that_fails_leaves_no_safety_snapshot_and_no_root() {
+    let (path, id) = make("atomic");
+    let mut vault = held(&path, &id);
+    // `a` and `big` are put in commits of their own, so they do not share a data pack.
+    commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
+    commit(&mut vault, NOW, vec![put("big", noise(900_000, 5))]);
+    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    commit(
+        &mut vault,
+        NOW + 2,
+        vec![FsChange::Remove(b"big".to_vec()), put("a", noise(50, 2))],
+    );
+    // The data pack of `big` is lost from the store (a hostile or failing backend).
+    for shard in shard_names(&path) {
+        if fs::metadata(&shard).unwrap().len() > 600_000 {
+            fs::remove_file(shard).unwrap();
+        }
+    }
+    let roots = files(&path, "store/roots").len();
+    let listed = vault.snapshot_list().unwrap();
+    let failed = vault.snapshot_restore(NOW + 3, At::Seq(snap.seq), RestoreScope::All);
+    assert!(failed.is_err(), "the file cannot be read back");
+    assert_eq!(
+        files(&path, "store/roots").len(),
+        roots,
+        "no root was written"
+    );
+    assert_eq!(
+        vault.snapshot_list().unwrap(),
+        listed,
+        "no pinned snapshot was left behind"
+    );
+    // What is left is still usable: the other file restores.
+    vault
+        .snapshot_restore(NOW + 4, At::Seq(snap.seq), RestoreScope::Path("a"))
+        .unwrap();
+    assert_eq!(tree(&vault)["a"], Some(noise(50, 1)));
 }

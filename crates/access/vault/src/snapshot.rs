@@ -7,16 +7,16 @@
 //! new commit on top of the newest root: history is never rewritten.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::ops::ControlFlow;
 
 use crypthix_core::index::{EntryKind, FileEntry, IndexPath};
-use crypthix_core::manifest::ManifestSigner;
+use crypthix_core::manifest::{FsAttrs, ManifestSigner};
 use crypthix_core::read::{ObjectRead, TreeRoots, VaultReader};
-use crypthix_core::root::{DeviceStatus, LastAccepted, OpenedRoot};
+use crypthix_core::root::{DeviceStatus, OpenedRoot};
 use crypthix_core::table::{EpochKeyring, PackCache, SnapshotEntry};
-use crypthix_core::write::Change;
-use crypthix_crypto::hash::{self, Hash32};
-use crypthix_crypto::label::HashLabel;
+use crypthix_core::write::{Change, WriterLimits};
+use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::secure_mem::SecretBuf;
 use crypthix_log::{
     Draft, KIND_SNAPSHOT, MAX_PRUNED_PER_ENTRY, snapshot_create_details, snapshot_prune_details,
@@ -29,19 +29,18 @@ use crypthix_store::{Fs, WriterLock};
 use crypthix_types::backend::{Backend, ByteRange, ListEntry, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{KeyId, RootSeq, SnapshotSeq};
+use crypthix_types::registry::Features;
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 
 use crate::error::VaultError;
-use crate::flow::{self, Extras, Landed};
+use crate::flow::{self, Extras};
 use crate::fs::ChunkSource;
 use crate::read::signers_of;
-use crate::session::{Ctx, Opened, epoch_keyring, verify_root};
+use crate::session::{Ctx, Opened, read_root};
 
-/// The most bytes of a root file read to open a snapshot's root.
-const ROOT_READ: u64 = 2 << 20;
-/// The bytes of verified packs one restore keeps.
 /// The block a file comparison reads from each side.
 const COMPARE_BLOCK: usize = 64 << 10;
+/// The bytes of verified packs one restore keeps.
 const RESTORE_CACHE_BYTES: usize = 64 << 20;
 
 /// One live snapshot, as its verified record says.
@@ -86,21 +85,21 @@ pub struct Restored {
     pub pre_snapshot: Option<u64>,
 }
 
-fn advance(opened: &mut Opened, landed: Landed) {
-    opened.root = landed.root;
-    opened.state = Some(landed.state);
-    opened.log_tail = landed.log_tail;
-}
-
-fn need_snapshots(ctx: &Ctx) -> Result<(), VaultError> {
-    if ctx.config.verified().facts().features.has_snapshots() {
+fn need_bit(features: Features) -> Result<(), VaultError> {
+    if features.has_snapshots() {
         Ok(())
     } else {
         Err(VaultError::Failed(
-            "this vault was made before snapshots and has none: ro_compat bit 1 is set by              `init`, and a later commit cannot add it (format 0 is a draft); make a new vault              and copy the data"
+            "this vault was made before snapshots and has none: ro_compat bit 1 is set by \
+             `init`, and a later commit cannot add it (format 0 is a draft); make a new vault \
+             and copy the data"
                 .to_owned(),
         ))
     }
+}
+
+fn need_snapshots(ctx: &Ctx) -> Result<(), VaultError> {
+    need_bit(ctx.config.verified().facts().features)
 }
 
 /// The entries of the snapshot tree of `opened`'s root, read through the real tree code.
@@ -205,6 +204,23 @@ fn info_of(record: &SnapshotRecord) -> SnapshotInfo {
     }
 }
 
+/// A record that verified against its entry (`record_of`) and names a root that exists: a
+/// record that names a root newer than the newest one is `Rollback`.
+fn verified(
+    backend: &dyn Backend,
+    opened: &Opened,
+    entry: &SnapshotEntry,
+) -> Result<SnapshotRecord, VaultError> {
+    let record = record_of(backend, &opened.ctx, entry)?;
+    if record.root_seq > opened.root.root_seq().get() {
+        return Err(VaultError::damage(
+            "snapshot record",
+            &FormatError::Rollback,
+        ));
+    }
+    Ok(record)
+}
+
 /// The snapshots the newest root lists, each record read and verified.
 ///
 /// # Errors
@@ -213,16 +229,7 @@ fn info_of(record: &SnapshotRecord) -> SnapshotInfo {
 pub fn list(backend: &dyn Backend, opened: &Opened) -> Result<Vec<SnapshotInfo>, VaultError> {
     read_set(backend, opened)?
         .iter()
-        .map(|entry| {
-            let record = record_of(backend, &opened.ctx, entry)?;
-            if record.root_seq > opened.root.root_seq().get() {
-                return Err(VaultError::damage(
-                    "snapshot record",
-                    &FormatError::Rollback,
-                ));
-            }
-            Ok(info_of(&record))
-        })
+        .map(|entry| verified(backend, opened, entry).map(|record| info_of(&record)))
         .collect()
 }
 
@@ -252,27 +259,21 @@ fn draft(details: Result<Vec<u8>, FormatError>) -> Result<Draft, VaultError> {
     })
 }
 
-/// Takes a snapshot of the current root, and logs it in the same commit. `pinned` is a freeze's:
-/// retention never prunes it.
-///
-/// # Errors
-///
-/// [`VaultError`]: a vault with no snapshots, a full set, or a failed commit; nothing is
-/// changed when it fails (a record that was written stays as an orphan that nothing names).
-pub fn create(
-    opened: &mut Opened,
-    lock: &WriterLock,
+/// Writes the record of a snapshot of the current root and reads it back; the caller puts the
+/// returned entry in the set it commits. `entries` is the set as it is now.
+fn write_record(
+    opened: &Opened,
     backend: &dyn Backend,
-    fs: &dyn Fs,
+    entries: &[SnapshotEntry],
     now: u64,
     pinned: bool,
-) -> Result<SnapshotInfo, VaultError> {
-    need_snapshots(&opened.ctx)?;
-    let mut entries = read_set(backend, opened)?;
+) -> Result<(SnapshotRecord, SnapshotEntry), VaultError> {
     if entries.len() >= crypthix_core::root::MAX_SNAPSHOTS {
-        return Err(VaultError::Failed(
-            "the vault lists the most snapshots it may; prune some first".to_owned(),
-        ));
+        return Err(VaultError::Failed(format!(
+            "the vault lists the most snapshots it may ({}); prune some first (a pinned snapshot \
+             is never pruned)",
+            crypthix_core::root::MAX_SNAPSHOTS
+        )));
     }
     let highest = entries
         .iter()
@@ -316,13 +317,43 @@ pub fn create(
         };
         return Err(VaultError::Failed(why.to_owned()));
     }
-    entries.push(SnapshotEntry {
+    let entry = SnapshotEntry {
         seq,
         record_hash: record_hash(&file),
         created_at: now,
         pinned,
-    });
-    let log = draft(snapshot_create_details(seq.get(), record.root_seq, pinned))?;
+    };
+    Ok((record, entry))
+}
+
+/// Takes a snapshot of the current root, and logs it in the same commit. `pinned` is a freeze's:
+/// retention never prunes it.
+///
+/// Creating, pruning and pinning are protected actions once the lock of E17 and the presence
+/// checks of A14 exist; this function has no guard of its own, and a caller must not offer it
+/// to a program without one.
+///
+/// # Errors
+///
+/// [`VaultError`]: a vault with no snapshots, a full set, or a failed commit; nothing is
+/// changed when it fails (a record that was written stays as an orphan that nothing names).
+pub fn create(
+    opened: &mut Opened,
+    lock: &WriterLock,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    now: u64,
+    pinned: bool,
+) -> Result<SnapshotInfo, VaultError> {
+    need_snapshots(&opened.ctx)?;
+    let mut entries = read_set(backend, opened)?;
+    let (record, entry) = write_record(opened, backend, &entries, now, pinned)?;
+    entries.push(entry);
+    let log = draft(snapshot_create_details(
+        record.seq.get(),
+        record.root_seq,
+        pinned,
+    ))?;
     let landed = flow::commit_extras(
         opened,
         lock,
@@ -333,13 +364,27 @@ pub fn create(
         vec![log],
         Extras::Snapshots(&entries),
     )?;
-    advance(opened, landed);
+    flow::advance(opened, landed);
     Ok(info_of(&record))
+}
+
+/// The log entries of one prune: its numbers, at most [`MAX_PRUNED_PER_ENTRY`] to an entry
+/// (an entry's details are at most 4,096 bytes).
+pub(crate) fn prune_drafts(numbers: &[u64]) -> Result<Vec<Draft>, VaultError> {
+    numbers
+        .chunks(MAX_PRUNED_PER_ENTRY)
+        .map(|chunk| draft(snapshot_prune_details(chunk)))
+        .collect()
 }
 
 /// Prunes the snapshots the policy no longer keeps (never a pinned one, never one dated after
 /// `now`) and logs it in the same commit. No commit is made when nothing is to be pruned.
 /// Returns the numbers pruned; their record files stay in the store.
+///
+/// Retention decides by the set's own entries, which the signed root commits to, and reads no
+/// record: a snapshot whose record file is lost or damaged is still listed, and pruning is how
+/// its place is freed (a hostile store that damages one record cannot stop retention). Pruning
+/// is a protected action once E17 and A14 exist; see [`create`].
 ///
 /// # Errors
 ///
@@ -354,12 +399,10 @@ pub fn prune(
 ) -> Result<Vec<u64>, VaultError> {
     need_snapshots(&opened.ctx)?;
     let entries = read_set(backend, opened)?;
-    // Retention decides by the times of verified records, never by the set's copy alone.
-    let mut facts = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        let record = record_of(backend, &opened.ctx, entry)?;
-        facts.push((record.seq, record.created_at, record.pinned));
-    }
+    let facts: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.seq, entry.created_at, entry.pinned))
+        .collect();
     let gone = plan_prune(&facts, now, policy);
     if gone.is_empty() {
         return Ok(Vec::new());
@@ -369,10 +412,6 @@ pub fn prune(
         .filter(|entry| !gone.contains(&entry.seq))
         .collect();
     let numbers: Vec<u64> = gone.iter().map(|seq| seq.get()).collect();
-    let mut logs = Vec::new();
-    for chunk in numbers.chunks(MAX_PRUNED_PER_ENTRY) {
-        logs.push(draft(snapshot_prune_details(chunk))?);
-    }
     let landed = flow::commit_extras(
         opened,
         lock,
@@ -380,21 +419,23 @@ pub fn prune(
         fs,
         Vec::<Change<'static>>::new(),
         now,
-        logs,
+        prune_drafts(&numbers)?,
         Extras::Snapshots(&kept),
     )?;
-    advance(opened, landed);
+    flow::advance(opened, landed);
     Ok(numbers)
 }
 
-/// The snapshot a restore reads, from a number or a time.
-fn resolve(snapshots: &[SnapshotInfo], at: At) -> Result<SnapshotInfo, VaultError> {
+/// The entry a restore reads, from a number or a time. Only the chosen entry's record is read
+/// afterwards, so a damaged record of another snapshot does not stop a restore. A time is
+/// compared with the entry's `created_at`, which the chosen record must repeat (`Binding`).
+fn pick(entries: &[SnapshotEntry], at: At) -> Result<SnapshotEntry, VaultError> {
     let found = match at {
-        At::Seq(seq) => snapshots.iter().find(|s| s.seq == seq),
-        At::Time(time) => snapshots
+        At::Seq(seq) => entries.iter().find(|e| e.seq.get() == seq),
+        At::Time(time) => entries
             .iter()
-            .filter(|s| s.created_at <= time)
-            .max_by_key(|s| (s.created_at, s.seq)),
+            .filter(|e| e.created_at <= time)
+            .max_by_key(|e| (e.created_at, e.seq.get())),
     };
     found.copied().ok_or_else(|| {
         VaultError::NotFound(
@@ -412,31 +453,7 @@ fn snapshot_root(
 ) -> Result<(OpenedRoot, EpochKeyring), VaultError> {
     let seq =
         RootSeq::try_new(record.root_seq).map_err(|e| VaultError::damage("snapshot record", &e))?;
-    let file = backend
-        .get(
-            &StoreKey::Root(seq),
-            ByteRange::prefix(ROOT_READ),
-            ReadMode::Uncached,
-        )
-        .map_err(|e| VaultError::damage("the snapshot's root", &e))?;
-    if hash::hash(HashLabel::RootChain, &file) != record.root_hash {
-        return Err(VaultError::damage(
-            "the snapshot's root",
-            &FormatError::Binding,
-        ));
-    }
-    let ctx = &opened.ctx;
-    let (root, _checked) = verify_root(
-        &file,
-        seq,
-        &ctx.unlocked,
-        &ctx.config,
-        &ctx.set,
-        &ctx.certificates,
-        &LastAccepted::Nothing,
-    )?;
-    let ring = epoch_keyring(&ctx.unlocked, &root)?;
-    Ok((root, ring))
+    read_root(backend, &opened.ctx, seq, Some(&record.root_hash))
 }
 
 /// What a restore does to one path.
@@ -445,7 +462,7 @@ enum Op {
     Remove(Vec<u8>),
     Directory(Vec<u8>),
     Link(Vec<u8>, Vec<u8>),
-    File(Vec<u8>, crypthix_core::index::FileEntry),
+    File(Vec<u8>, FileEntry, Option<FsAttrs>),
 }
 
 type Entries = BTreeMap<Vec<u8>, EntryKind>;
@@ -473,6 +490,7 @@ fn plan(snapshot: &Entries, current: &Entries) -> Vec<Op> {
         let keep = match (snapshot.get(path), now) {
             (Some(EntryKind::Directory), EntryKind::Directory) => true,
             (Some(EntryKind::File(then)), EntryKind::File(is)) => then.class == is.class,
+            (Some(EntryKind::Symlink(then)), EntryKind::Symlink(is)) => then == is,
             _ => false,
         };
         if !keep {
@@ -486,7 +504,7 @@ fn plan(snapshot: &Entries, current: &Entries) -> Vec<Op> {
         ops.push(match then {
             EntryKind::Directory => Op::Directory(path.clone()),
             EntryKind::Symlink(target) => Op::Link(path.clone(), target.as_bytes().to_vec()),
-            EntryKind::File(file) => Op::File(path.clone(), *file),
+            EntryKind::File(file) => Op::File(path.clone(), *file, None),
             _ => continue,
         });
     }
@@ -552,6 +570,41 @@ fn to_path(path: &[u8]) -> Result<IndexPath, VaultError> {
         .map_err(|e| VaultError::Usage(format!("a path the vault refuses: {e:?}")))
 }
 
+/// A file of the snapshot, opened when the commit first reads it and closed at its end, so a
+/// restore holds the manifest and keys of one file at a time and never those of every changed
+/// file (FS-87: what a commit holds follows named limits, not the number of files).
+struct LazyFile<'a, 'b, 'c> {
+    reader: &'a VaultReader<'b>,
+    entry: FileEntry,
+    signers: &'a [ManifestSigner<'c>],
+    open: Option<ChunkSource<'a>>,
+    done: bool,
+}
+
+impl Read for LazyFile<'_, '_, '_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        if self.open.is_none() {
+            let read = self
+                .reader
+                .open_file(&self.entry, self.signers)
+                .map_err(|_| io::Error::other("the file did not verify"))?;
+            self.open = Some(ChunkSource::new(read));
+        }
+        let n = match self.open.as_mut() {
+            Some(source) => source.read(out)?,
+            None => 0,
+        };
+        if n == 0 {
+            self.open = None;
+            self.done = true;
+        }
+        Ok(n)
+    }
+}
+
 /// What a restore of `scope` changes in the vault's current tree to make it the snapshot's.
 fn restore_ops(
     backend: &dyn Backend,
@@ -578,14 +631,26 @@ fn restore_ops(
     let signers = signers_of(opened)?;
     let mut kept = Vec::new();
     for op in plan(&then, &is) {
-        // A file the tree holds again as a newer version is not a change when its bytes and mode
-        // are the snapshot's: a second restore of the same snapshot is a no-op.
-        if let Op::File(path, file) = &op
-            && let Some(EntryKind::File(is_file)) = is.get(path)
-            && same_file(old, &current, &signers, file, is_file)?
-        {
-            continue;
-        }
+        let op = match op {
+            Op::File(path, file, _) => {
+                // A file the tree holds again as a newer version is not a change when its bytes
+                // and mode are the snapshot's: a second restore of the same snapshot is a no-op.
+                if let Some(EntryKind::File(is_file)) = is.get(&path)
+                    && same_file(old, &current, &signers, &file, is_file)?
+                {
+                    continue;
+                }
+                // The mode and time come from the snapshot's manifest; the reader is dropped at
+                // once, and the commit opens the file again when it reads it.
+                let attrs = old
+                    .open_file(&file, &signers)
+                    .map_err(|e| VaultError::damage("opening the file", &e))?
+                    .manifest()
+                    .fs_attrs;
+                Op::File(path, file, attrs)
+            }
+            other => other,
+        };
         kept.push(op);
     }
     Ok(kept)
@@ -594,13 +659,19 @@ fn restore_ops(
 /// Restores a file, a folder or the whole vault from a snapshot, in one new commit on top of the
 /// newest root, with the Snapshot entry of the log in the same commit. What the snapshot lacks
 /// inside the scope is removed too, so the scope ends as the snapshot had it. A whole-vault
-/// restore first keeps the current tree as a pinned snapshot (its own commit). No commit is made
+/// restore also keeps the current tree as a pinned snapshot, in the same commit (so a restore
+/// that fails leaves no snapshot behind, and one that lands leaves both). No commit is made
 /// when the scope already matches.
+///
+/// Memory: the paths and index entries of the scope in the snapshot and in the tree are held
+/// (the limit is that of the commit, `max_changes` changes, refused before anything is stored),
+/// and the manifest and keys of one file at a time; the plaintext of a file is read in chunks.
+/// The time follows the changed files. A restore is not measured against a large vault yet.
 ///
 /// # Errors
 ///
 /// [`VaultError`]: no such snapshot or path (`NotFound`), a record or root that does not verify
-/// (`Damage`), or a failed commit; the vault is as it was, apart from the safety snapshot.
+/// (`Damage`), too many changes, or a failed commit; the vault is as it was.
 pub fn restore(
     opened: &mut Opened,
     lock: &WriterLock,
@@ -610,6 +681,7 @@ pub fn restore(
     at: At,
     scope: RestoreScope<'_>,
 ) -> Result<Restored, VaultError> {
+    need_snapshots(&opened.ctx)?;
     let scope_bytes: Vec<u8> = match scope {
         RestoreScope::All => Vec::new(),
         RestoreScope::Path(path) => {
@@ -617,13 +689,9 @@ pub fn restore(
             path.as_bytes().to_vec()
         }
     };
-    let snapshots = list(backend, opened)?;
-    let wanted = resolve(&snapshots, at)?;
-    let entry = read_set(backend, opened)?
-        .into_iter()
-        .find(|e| e.seq.get() == wanted.seq)
-        .ok_or_else(|| VaultError::Failed("the snapshot left the set".to_owned()))?;
-    let record = record_of(backend, &opened.ctx, &entry)?;
+    let mut entries = read_set(backend, opened)?;
+    let wanted = pick(&entries, at)?;
+    let record = verified(backend, opened, &wanted)?;
     let (old_root, old_ring) = snapshot_root(backend, opened, &record)?;
     let cache = PackCache::new(RESTORE_CACHE_BYTES);
     let old = VaultReader::open(
@@ -642,19 +710,35 @@ pub fn restore(
             pre_snapshot: None,
         });
     }
-    // The tree about to be replaced is kept first. It is pinned, so retention never takes it:
-    // the data a mistaken restore replaced stays until a protected deletion (E17).
+    let most = WriterLimits::DEFAULT.max_changes;
+    if ops.len() > most {
+        return Err(VaultError::Refused(format!(
+            "the restore would make {} changes and one commit takes at most {most}; restore a \
+             folder at a time",
+            ops.len()
+        )));
+    }
+    let changes = ops.len() as u64;
+    let mut logs = Vec::new();
+    // The tree about to be replaced is kept in the same commit, pinned, so retention never
+    // takes it: the data a mistaken restore replaced stays until a protected deletion (E17).
     let pre_snapshot = if scope == RestoreScope::All {
-        Some(create(opened, lock, backend, fs, now, true)?.seq)
+        let (kept, entry) = write_record(opened, backend, &entries, now, true)?;
+        entries.push(entry);
+        logs.push(draft(snapshot_create_details(
+            kept.seq.get(),
+            kept.root_seq,
+            true,
+        ))?);
+        Some(kept.seq.get())
     } else {
         None
     };
-    let changes = ops.len() as u64;
-    let log = draft(snapshot_restore_details(
-        wanted.seq,
+    logs.push(draft(snapshot_restore_details(
+        wanted.seq.get(),
         scope == RestoreScope::All,
         changes,
-    ))?;
+    ))?);
     let landed = {
         let signers = signers_of(opened)?;
         let mut built: Vec<Change<'_>> = Vec::with_capacity(ops.len());
@@ -667,33 +751,29 @@ pub fn restore(
                     target: crypthix_core::index::SymlinkTarget::try_new(&target)
                         .map_err(|e| VaultError::failed("link target", &e))?,
                 },
-                Op::File(path, file) => {
-                    let read = old
-                        .open_file(&file, &signers)
-                        .map_err(|e| VaultError::damage("opening the file", &e))?;
-                    let fs_attrs = read.manifest().fs_attrs;
-                    Change::PutFile {
-                        path: to_path(&path)?,
-                        class: file.class,
-                        source: Box::new(ChunkSource::new(read)),
-                        fs_attrs,
-                    }
-                }
+                Op::File(path, file, fs_attrs) => Change::PutFile {
+                    path: to_path(&path)?,
+                    class: file.class,
+                    source: Box::new(LazyFile {
+                        reader: &old,
+                        entry: file,
+                        signers: &signers,
+                        open: None,
+                        done: false,
+                    }),
+                    fs_attrs,
+                },
             });
         }
-        flow::commit_extras(
-            opened,
-            lock,
-            backend,
-            fs,
-            built,
-            now,
-            vec![log],
-            Extras::None,
-        )?
+        let extras = if pre_snapshot.is_some() {
+            Extras::Snapshots(&entries)
+        } else {
+            Extras::None
+        };
+        flow::commit_extras(opened, lock, backend, fs, built, now, logs, extras)?
     };
     let root_seq = landed.root.root_seq().get();
-    advance(opened, landed);
+    flow::advance(opened, landed);
     Ok(Restored {
         root_seq: Some(root_seq),
         changes,
@@ -791,3 +871,7 @@ impl crate::held::HeldVault {
         result
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod tests;
