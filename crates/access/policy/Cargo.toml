@@ -43,3 +43,11 @@ harness = false
 [[bench]]
 name = "preset_decision"
 harness = false
+
+[[bench]]
+name = "prompt_cached"
+harness = false
+
+[[bench]]
+name = "deny_storm"
+harness = false
