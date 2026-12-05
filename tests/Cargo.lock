@@ -306,6 +306,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypthix-demo"
+version = "0.0.0"
+
+[[package]]
 name = "crypthix-fs"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,15 @@
+[package]
+name = "crypthix-demo"
+description = "The scripted demo: a test that runs it in a throwaway virtual machine (slow, run at the end of a phase)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
