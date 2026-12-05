@@ -13,14 +13,17 @@ use std::path::{Path, PathBuf};
 
 use crypthix_api::client::Client;
 use crypthix_api::json::Value;
-use crypthix_api::request::{Answer, Decision, ErrorCode, Request};
+use crypthix_api::request::{Answer, Decision, ErrorCode, Request, SnapshotAt};
 use crypthix_crypto::wipe::wipe_string;
 
 use crate::args::{Command, Global};
-use crate::commands::{TemporaryFile, io_failed, place_file, say, temporary_path};
+use crate::commands::{
+    TemporaryFile, io_failed, place_file, restored_text, say, snapshot_made_text, temporary_path,
+};
 use crate::error::CliError;
 use crate::secret_input;
 use crypthix_vault::read;
+use crypthix_vault::snapshot::At;
 
 /// The socket when neither `--socket` nor `CRYPTHIX_SOCKET` says otherwise.
 pub const DEFAULT_SOCKET: &str = "/run/crypthix/api.sock";
@@ -157,6 +160,12 @@ pub fn run(
             out: target,
             force,
         } => get(client, path, target, *force, out),
+        Command::SnapshotList => snapshot_list(client, out),
+        Command::SnapshotCreate => snapshot_create(client, out),
+        Command::Restore {
+            path: Some(path),
+            at,
+        } => snapshot_restore(client, path, *at, out),
         Command::Verify => {
             let answer = call(client, &Request::Verify, &[])?;
             say(out, &format!("{}\n", text(&answer, "summary")))
@@ -193,10 +202,59 @@ pub fn run(
                 ),
             )
         }
-        Command::Init { .. } | Command::SecretsImport { .. } | Command::Help => Err(
-            CliError::Failed("this command does not go through the daemon".to_owned()),
-        ),
+        Command::Init { .. }
+        | Command::SecretsImport { .. }
+        | Command::Restore { path: None, .. }
+        | Command::Help => Err(CliError::Failed(
+            "this command does not go through the daemon".to_owned(),
+        )),
     }
+}
+
+fn snapshot_create(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::SnapshotCreate, &[])?;
+    say(
+        out,
+        &snapshot_made_text(number(&a, "snapshot"), number(&a, "root")),
+    )
+}
+
+fn snapshot_restore(
+    client: &mut Client,
+    path: &str,
+    at: At,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let wanted = match at {
+        At::Seq(n) => SnapshotAt::Seq(n),
+        At::Time(t) => SnapshotAt::Time(t),
+    };
+    let request = Request::SnapshotRestore {
+        path: path.to_owned(),
+        at: wanted,
+    };
+    let a = call(client, &request, &[])?;
+    let root = Some(number(&a, "root")).filter(|r| *r != 0);
+    say(
+        out,
+        &restored_text(Some(path), at, root, number(&a, "changes"), None),
+    )
+}
+
+fn snapshot_list(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::SnapshotList, &[])?;
+    let (count, lines) = (number(&a, "count"), text(&a, "lines"));
+    if count == 0 {
+        return say(out, "no snapshots\n");
+    }
+    let shown = u64::try_from(lines.lines().count()).unwrap_or(0);
+    if shown < count {
+        say(
+            out,
+            &format!("{} older snapshots are not shown\n", count - shown),
+        )?;
+    }
+    say(out, &format!("{lines}\n"))
 }
 
 fn mount_text(path: &std::path::Path) -> Result<String, CliError> {

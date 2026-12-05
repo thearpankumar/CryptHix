@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crypthix_api::request::Decision;
+use crypthix_vault::snapshot::At;
 
 use crate::error::CliError;
 
@@ -128,6 +129,17 @@ pub enum Command {
         /// The mount point.
         path: PathBuf,
     },
+    /// The vault's snapshots (E11).
+    SnapshotList,
+    /// Take a snapshot of the vault's current root (E11).
+    SnapshotCreate,
+    /// Put a file or folder, or the whole vault, back as a snapshot had it, in a new commit.
+    Restore {
+        /// The file or folder; none means the whole vault (`--all`).
+        path: Option<String>,
+        /// The snapshot, by number or by time.
+        at: At,
+    },
     /// Move secret files into the vault and remove them from the disk (direct mode only).
     SecretsImport {
         /// The folder the vault paths are taken below; none means the working directory.
@@ -150,6 +162,13 @@ commands:\n\
   log [--verify] [--all]             check the whole genome log (chain, signatures, root, device\n\
                                      state) and list the newest entries; --verify lists none\n\
   rotate                             rotate the epoch key (KEK, E7)\n\
+  snapshot list                      the vault's snapshots, each record verified\n\
+  snapshot create                    take a snapshot of the vault as it is now\n\
+  restore --at <when> <vault-path>   put a file or folder back as a snapshot had it (a new commit);\n\
+                                     <when> is a snapshot number, @<unix seconds>, YYYY-MM-DD or\n\
+                                     YYYY-MM-DDTHH:MM:SSZ (UTC: the newest snapshot at or before)\n\
+  restore --all --at <when>          the whole vault; the current tree is kept as a pinned snapshot\n\
+                                     first (this process only, never the daemon)\n\
   status                             vault, device state, hardening and secure memory\n\
   unlock                             give the daemon the passphrase (or --recovery text)\n\
   lock                               make the daemon drop the vault's keys\n\
@@ -304,6 +323,96 @@ fn import_command(root: Option<&str>, files: &[&String]) -> Result<Command, CliE
     })
 }
 
+/// The snapshot `--at` names: a number is a snapshot's, `@<unix seconds>`, `YYYY-MM-DD` and
+/// `YYYY-MM-DDTHH:MM:SSZ` (UTC) are a time.
+fn parse_at(text: &str) -> Result<At, CliError> {
+    let bad = || {
+        usage(
+            "--at is a snapshot number, @<unix seconds>, YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (UTC)",
+        )
+    };
+    let digits = |t: &str| t.len() <= 20 && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if digits(text) {
+        return match text.parse::<u64>() {
+            Ok(n) if n >= 1 => Ok(At::Seq(n)),
+            _ => Err(bad()),
+        };
+    }
+    if let Some(seconds) = text.strip_prefix('@') {
+        return seconds
+            .parse::<u64>()
+            .ok()
+            .filter(|_| digits(seconds))
+            .map(At::Time)
+            .ok_or_else(bad);
+    }
+    civil_time(text).map(At::Time).ok_or_else(bad)
+}
+
+/// Unix seconds of `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`, in UTC; none for any other text, a
+/// date that does not exist, or one before 1970.
+fn civil_time(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let part = bytes.get(from..to)?;
+        if !part.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(part).ok()?.parse::<i64>().ok()
+    };
+    let (date_only, long) = (bytes.len() == 10, bytes.len() == 20);
+    if !(date_only || long) || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = if long {
+        if bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' || bytes[19] != b'Z' {
+            return None;
+        }
+        (number(11, 13)?, number(14, 16)?, number(17, 19)?)
+    } else {
+        (0, 0, 0)
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let longest = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=longest).contains(&day) || hour > 23 || minute > 59 || second > 59 || year < 1970 {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
+}
+
+/// `restore <path> --at X` or `restore --all --at X`.
+fn restore_command(
+    positional: &[&String],
+    all: bool,
+    at: Option<&str>,
+) -> Result<Command, CliError> {
+    let at = parse_at(at.ok_or_else(|| usage("restore needs --at <snapshot number or time>"))?)?;
+    match (positional, all) {
+        ([path], false) => Ok(Command::Restore {
+            path: Some((*path).clone()),
+            at,
+        }),
+        ([], true) => Ok(Command::Restore { path: None, at }),
+        _ => Err(usage(
+            "restore takes one path, or --all for the whole vault, and never both",
+        )),
+    }
+}
+
 fn usage(text: &str) -> CliError {
     CliError::Usage(format!("{text}\n{USAGE}"))
 }
@@ -366,19 +475,12 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         let rest: Vec<String> = iter.cloned().collect();
         return Ok((global, agent_command(&rest)?));
     }
-    let (mut flags, mut positional): (Vec<&String>, Vec<&String>) = (Vec::new(), Vec::new());
-    let mut options_ended = false;
-    for arg in iter {
-        if !options_ended && arg == "--" {
-            options_ended = true;
-        } else if !options_ended && arg.starts_with("--") {
-            flags.push(arg);
-        } else {
-            positional.push(arg);
-        }
-    }
+    let (flags, positional, at) = split_args(&command, iter)?;
     let has = |name: &str| flags.iter().any(|f| f.as_str() == name);
     let root = check_flags(&command, &flags)?;
+    if command == "restore" {
+        return Ok((global, restore_command(&positional, has("--all"), at)?));
+    }
     let command = match (command.as_str(), positional.as_slice()) {
         ("init", []) => Command::Init {
             generate: has("--generate-passphrase"),
@@ -408,6 +510,8 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("review", []) => review_command(has("--polkit")),
         ("revoke", [] | [_]) => revoke_command(positional.as_slice())?,
         ("lock", []) => Command::Lock,
+        ("snapshot", [sub]) if sub.as_str() == "list" => Command::SnapshotList,
+        ("snapshot", [sub]) if sub.as_str() == "create" => Command::SnapshotCreate,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
             import_command(root, files)?
@@ -421,10 +525,43 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
 }
 
 /// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
-const COMMANDS: [&str; 16] = [
+const COMMANDS: [&str; 17] = [
     "init", "put", "get", "verify", "log", "rotate", "status", "unlock", "lock", "mount",
-    "unmount", "secrets", "prompts", "approve", "review", "revoke",
+    "unmount", "secrets", "prompts", "approve", "review", "revoke", "snapshot",
 ];
+
+/// What follows the command: options, positional words and the value of `--at`.
+type Split<'a> = (Vec<&'a String>, Vec<&'a String>, Option<&'a str>);
+
+/// The words after the command: its options, its positional words and `--at`'s value.
+fn split_args<'a>(
+    command: &str,
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<Split<'a>, CliError> {
+    let (mut flags, mut positional): (Vec<&String>, Vec<&String>) = (Vec::new(), Vec::new());
+    let (mut options_ended, mut at) = (false, None::<&str>);
+    while let Some(arg) = iter.next() {
+        if !options_ended && arg == "--" {
+            options_ended = true;
+        } else if !options_ended
+            && command == "restore"
+            && (arg == "--at" || arg.starts_with("--at="))
+        {
+            let value = match arg.strip_prefix("--at=") {
+                Some(value) => value,
+                None => iter.next().ok_or_else(|| usage("--at needs a value"))?,
+            };
+            if at.replace(value).is_some() {
+                return Err(usage("--at is given once"));
+            }
+        } else if !options_ended && arg.starts_with("--") {
+            flags.push(arg);
+        } else {
+            positional.push(arg);
+        }
+    }
+    Ok((flags, positional, at))
+}
 
 /// The options a command takes.
 fn known_flags(command: &str) -> &'static [&'static str] {
@@ -435,6 +572,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "rotate" => &["--root"],
         "log" => &["--verify", "--all"],
         "approve" | "review" => &["--polkit"],
+        "restore" => &["--all"],
         _ => &[],
     }
 }
@@ -774,6 +912,111 @@ mod tests {
         ] {
             let error = parsed(bad).expect_err("refused");
             assert_eq!(error.exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_snapshot_and_restore_commands_parse() {
+        assert_eq!(
+            parsed(&["snapshot", "list"]).expect("p").1,
+            Command::SnapshotList
+        );
+        assert_eq!(
+            parsed(&["snapshot", "create"]).expect("p").1,
+            Command::SnapshotCreate
+        );
+        assert_eq!(
+            parsed(&["restore", "a/b", "--at", "12"]).expect("p").1,
+            Command::Restore {
+                path: Some("a/b".into()),
+                at: At::Seq(12)
+            }
+        );
+        assert_eq!(
+            parsed(&["restore", "--at", "@1700000000", "a"])
+                .expect("p")
+                .1,
+            Command::Restore {
+                path: Some("a".into()),
+                at: At::Time(1_700_000_000)
+            }
+        );
+        assert_eq!(
+            parsed(&["restore", "--all", "--at", "2026-12-07T00:00:00Z"])
+                .expect("p")
+                .1,
+            Command::Restore {
+                path: None,
+                at: At::Time(1_796_601_600)
+            }
+        );
+        // After `--`, a path may begin with two dashes.
+        assert_eq!(
+            parsed(&["restore", "--at", "3", "--", "--odd"])
+                .expect("p")
+                .1,
+            Command::Restore {
+                path: Some("--odd".into()),
+                at: At::Seq(3)
+            }
+        );
+        for bad in [
+            &["snapshot"][..],
+            &["snapshot", "delete"],
+            &["snapshot", "prune"],
+            &["snapshot", "pin"],
+            &["snapshot", "list", "x"],
+            &["snapshot", "create", "--pinned"],
+            &["restore", "a"],
+            &["restore", "--at", "1"],
+            &["restore", "--all"],
+            &["restore", "--all", "a", "--at", "1"],
+            &["restore", "a", "b", "--at", "1"],
+            &["restore", "a", "--at"],
+            &["restore", "a", "--at", "0"],
+            &["restore", "a", "--at", "soon"],
+            &["restore", "a", "--at", "--all"],
+            &["restore", "a", "--at", "1", "--at", "2"],
+        ] {
+            assert_eq!(parsed(bad).expect_err("usage").exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_time_is_a_unix_second_an_iso_date_and_time_or_a_date() {
+        let at = |text: &str| parse_at(text).ok();
+        assert_eq!(at("7"), Some(At::Seq(7)));
+        assert_eq!(at("18446744073709551615"), Some(At::Seq(u64::MAX)));
+        assert_eq!(at("@0"), Some(At::Time(0)));
+        assert_eq!(at("1970-01-01T00:00:00Z"), Some(At::Time(0)));
+        assert_eq!(at("2024-02-29T23:59:59Z"), Some(At::Time(1_709_251_199)));
+        assert_eq!(at("2026-12-07"), Some(At::Time(1_796_601_600)));
+        assert_eq!(at("2100-01-01T00:00:00Z"), Some(At::Time(4_102_444_800)));
+        for bad in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "1.5",
+            "@",
+            "@-1",
+            "@x",
+            "18446744073709551616",
+            "2026-13-01",
+            "2026-12-32",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-12-07T24:00:00Z",
+            "2026-12-07T00:60:00Z",
+            "2026-12-07T00:00:60Z",
+            "2026-12-07T00:00:00",
+            "2026-12-07T00:00:00+01:00",
+            "2026-12-07 00:00:00Z",
+            "1969-12-31",
+            "２０２６-12-07",
+            "2026-1-7",
+        ] {
+            assert!(parse_at(bad).is_err(), "{bad:?}");
         }
     }
 

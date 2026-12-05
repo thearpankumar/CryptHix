@@ -25,6 +25,7 @@ use crate::init::{InitParams, init_into};
 use crate::secret_input::{self, MIN_BITS};
 use crate::session::{Opened, Trust, hex, open_vault, parse_hex16};
 use crypthix_vault::read;
+use crypthix_vault::snapshot::{At, RestoreScope};
 
 /// How long a writer waits for the vault's lock before it says another writer holds it.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -45,6 +46,8 @@ fn goes_through_daemon(command: &Command) -> bool {
             | Command::Init { .. }
             | Command::SecretsImport { .. }
             | Command::AgentRun { .. }
+            // A whole-vault restore removes files; it is no request of the daemon (E11, A14).
+            | Command::Restore { path: None, .. }
     )
 }
 
@@ -86,6 +89,9 @@ pub fn run(
             force,
         } => get(global, path, target, /* replace */ *force, out),
         Command::Verify => verify(global, out),
+        Command::SnapshotList => snapshot_list(global, out),
+        Command::SnapshotCreate => snapshot_create(global, out),
+        Command::Restore { path, at } => restore(global, path.as_deref(), *at, out),
         Command::Log { verify, all } => log(global, *verify, *all, out),
         Command::Rotate { root } => rotate(global, /* root rotation */ *root, out),
         Command::Status => status(global, out),
@@ -708,6 +714,98 @@ fn log(global: &Global, verify: bool, all: bool, out: &mut dyn Write) -> Result<
         say(out, &format!("{line}\n"))?;
     }
     say(out, &format!("{}\n", report.summary()))
+}
+
+/// The snapshots, each record verified, one line each.
+fn snapshot_list(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let session = open_session(global, Access::Read)?;
+    let all = crypthix_vault::snapshot::list(&session.backend, &session.opened)?;
+    if all.is_empty() {
+        return say(out, "no snapshots\n");
+    }
+    for info in all {
+        say(out, &format!("{info}\n"))?;
+    }
+    Ok(())
+}
+
+fn snapshot_create(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let made = crypthix_vault::snapshot::create(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        /* pinned */ false,
+    )?;
+    say(out, &snapshot_made_text(made.seq, made.root_seq))
+}
+
+/// The line `snapshot create` prints, the same through the daemon.
+pub(crate) fn snapshot_made_text(seq: u64, root_seq: u64) -> String {
+    format!("snapshot {seq} of root {root_seq}\n")
+}
+
+fn restore(
+    global: &Global,
+    path: Option<&str>,
+    at: At,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let scope = match path {
+        Some(path) => {
+            IndexPath::try_new(path.as_bytes())
+                .map_err(|e| CliError::Usage(format!("vault path refused: {e:?}")))?;
+            RestoreScope::Path(path)
+        }
+        None => RestoreScope::All,
+    };
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let done = crypthix_vault::snapshot::restore(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        at,
+        scope,
+    )?;
+    say(
+        out,
+        &restored_text(path, at, done.root_seq, done.changes, done.pre_snapshot),
+    )
+}
+
+/// The line `restore` prints, the same through the daemon.
+pub(crate) fn restored_text(
+    path: Option<&str>,
+    at: At,
+    root: Option<u64>,
+    changes: u64,
+    pre_snapshot: Option<u64>,
+) -> String {
+    let what = path.unwrap_or("the whole vault");
+    let from = match at {
+        At::Seq(n) => format!("snapshot {n}"),
+        At::Time(t) => format!("the newest snapshot at or before @{t}"),
+    };
+    let Some(root) = root else {
+        return format!("nothing to restore: {what} already matches {from}\n");
+    };
+    let plural = if changes == 1 { "" } else { "s" };
+    let kept = pre_snapshot.map_or_else(String::new, |n| {
+        format!("; the tree as it was is kept as pinned snapshot {n}")
+    });
+    format!("restored {what} from {from}: {changes} change{plural} (root {root}){kept}\n")
 }
 
 fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliError> {

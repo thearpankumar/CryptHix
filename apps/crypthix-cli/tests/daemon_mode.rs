@@ -245,7 +245,8 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
     assert!(!unlocked.err.contains(PASSPHRASE) && !text(&unlocked).contains(PASSPHRASE));
     let put = cli(&store, &daemon.socket, &["put", src, "docs/in.txt"], "");
     assert_eq!(put.code, 0, "{}", put.err);
-    assert!(text(&put).contains("committed root 2"), "{}", text(&put));
+    // Root 2 is the snapshot the key holder took when the vault was unlocked (E11).
+    assert!(text(&put).contains("committed root 3"), "{}", text(&put));
     // Nothing waits for an answer, and an answer to a prompt that is not there is refused.
     let none = cli(&store, &daemon.socket, &["prompts"], "");
     assert_eq!(none.code, 0, "{}", none.err);
@@ -396,4 +397,58 @@ fn a_daemon_that_does_not_keep_a_vault_for_the_user_is_an_error_and_never_a_sile
         &common::pass(),
     );
     assert_eq!(direct.code, 0, "{}", direct.err);
+}
+
+#[test]
+fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_does_not() {
+    if !can_run("snapshots_go_through_the_daemon_and_a_whole_vault_restore_does_not") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-snap");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-snap-unused-store");
+    let work = target_dir("cli-snap-work");
+    let source = work.join("in.txt");
+    let src = source.to_str().expect("utf8");
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    std::fs::write(&source, b"one").expect("source");
+    assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
+    // The key holder took one snapshot at the unlock; this is the second.
+    let made = cli(&store, &daemon.socket, &["snapshot", "create"], "");
+    assert_eq!(made.code, 0, "{}", made.err);
+    assert_eq!(text(&made), "snapshot 2 of root 3\n");
+    let listed = cli(&store, &daemon.socket, &["snapshot", "list"], "");
+    assert_eq!(listed.code, 0, "{}", listed.err);
+    assert_eq!(text(&listed).lines().count(), 2, "{}", text(&listed));
+    std::fs::write(&source, b"two").expect("source");
+    assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
+    let restored = cli(&store, &daemon.socket, &["restore", "a", "--at", "2"], "");
+    assert_eq!(restored.code, 0, "{}", restored.err);
+    assert!(
+        text(&restored).starts_with("restored a from snapshot 2: 1 change"),
+        "{}",
+        text(&restored)
+    );
+    let out = work.join("out.txt");
+    let got = cli(
+        &store,
+        &daemon.socket,
+        &["get", "a", out.to_str().expect("utf8")],
+        "",
+    );
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert_eq!(std::fs::read(&out).expect("read"), b"one");
+    // A whole-vault restore never goes through the daemon: with no vault in this store folder
+    // the command opens the vault itself and finds none.
+    let whole = cli(
+        &store,
+        &daemon.socket,
+        &["restore", "--all", "--at", "1"],
+        "",
+    );
+    assert_eq!(whole.code, 1, "{}", whole.err);
+    assert!(whole.err.contains("no vault"), "{}", whole.err);
 }
