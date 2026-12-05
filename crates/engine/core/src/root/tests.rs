@@ -166,14 +166,14 @@ fn a_successor_names_its_predecessor_and_may_follow_it() {
 fn a_writer_refuses_a_write_with_an_unknown_ro_compat_bit_the_configs_included() {
     let mut fx = Fixture::new();
     let mut draft = Fixture::draft();
-    draft.features = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
+    draft.features = Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0);
     assert_eq!(
         write_code(&fx.try_seal(None, &draft)),
         fail(FormatError::Feature)
     );
     // A bit in the config makes every root carry it, and a writer that knows no such bit
     // refuses, whether or not the draft repeats it.
-    fx.config.features = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
+    fx.config.features = Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0);
     let mut with_bit = Fixture::draft();
     with_bit.features = fx.config.features;
     assert_eq!(

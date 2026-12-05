@@ -547,6 +547,7 @@ impl<'a> Writer<'a> {
                 device_names: params.extras.device_names.clone(),
                 superseded_share_sets: params.extras.superseded_share_sets.clone(),
                 log_head,
+                snapshot_set: None,
             },
         };
         let accepted;

@@ -137,6 +137,9 @@ pub fn referenced_shards(
 /// A root with a snapshot, erasure-coding or another feature bit this walk does not know
 /// references packs it cannot find, so the walk fails closed (FS-91, FS-21).
 fn check_features(features: Features) -> Result<(), FormatError> {
+    if features.ro_compat() >> Features::RO_COMPAT_SNAPSHOTS & 1 == 1 {
+        return Err(FormatError::Feature);
+    }
     features.check_write(Features::KNOWN)
 }
 
@@ -310,8 +313,8 @@ mod tests {
 
     #[test]
     fn the_walk_refuses_a_root_with_the_snapshot_bit_or_an_unknown_incompatible_bit() {
-        // A snapshot root references packs this walk does not know how to find: refusing is the
-        // only safe answer, since the sweep would otherwise delete what a snapshot needs.
+        // The walk does not yet keep the packs a snapshot needs: refusing is the only safe
+        // answer, since the sweep would otherwise delete what a snapshot needs.
         let snapshots = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
         assert_eq!(check_features(snapshots), Err(FormatError::Feature));
         let erasure = Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0);

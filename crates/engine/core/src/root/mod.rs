@@ -39,8 +39,8 @@ pub use last_accepted::{AcceptedRoot, Chain, LastAccepted};
 pub use opened_root::OpenedRoot;
 pub use parsed_root::ParsedRoot;
 pub use root_content::{
-    DeviceName, EpochEntry, EpochState, MAX_DEVICE_NAMES, MAX_EPOCHS, MAX_SUPERSEDED_SHARE_SETS,
-    RootContent, SupersededShareSet,
+    DeviceName, EpochEntry, EpochState, MAX_DEVICE_NAMES, MAX_EPOCHS, MAX_SNAPSHOTS,
+    MAX_SUPERSEDED_SHARE_SETS, RootContent, SnapshotSet, SupersededShareSet,
 };
 pub use seal_root::{Predecessor, RootDraft, SealedRoot, seal_root};
 pub use verified_root::VerifiedRoot;
