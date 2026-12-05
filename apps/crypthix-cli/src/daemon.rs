@@ -277,6 +277,15 @@ fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
             text(&a, "minimum_level")
         ),
     )?;
+    // What each process is bound by (O2) and what each executable is (O5), where the daemon says.
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        if let Some(Value::Str(what)) = a.fields.get(&format!("sandbox_{name}")) {
+            say(out, &format!("sandbox {name}: {what}\n"))?;
+        }
+    }
+    if let Some(Value::Str(what)) = a.fields.get("binaries") {
+        say(out, &format!("binaries: {what}\n"))?;
+    }
     let dumps = flag(&a, "core_dumps") || flag(&a, "front_core_dumps");
     say(
         out,

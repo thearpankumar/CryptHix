@@ -215,6 +215,19 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
         "{}",
         text(&status)
     );
+    // O2, O5: each process's sandbox and each executable are shown (M-77, M-78).
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        assert!(
+            text(&status).contains(&format!("sandbox {name}: no_new_privs, ")),
+            "{name}: {}",
+            text(&status)
+        );
+    }
+    assert!(
+        text(&status).contains("binaries: front: ") && text(&status).contains("helper: "),
+        "{}",
+        text(&status)
+    );
     let source = work.join("in.txt");
     std::fs::write(&source, b"through the daemon").expect("source");
     let src = source.to_str().expect("utf8");
