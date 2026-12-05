@@ -185,6 +185,9 @@ mod tests {
         assert_eq!(board.score(&who(1), HALF_LIFE), full / 2);
         assert_eq!(board.score(&who(1), 2 * HALF_LIFE), full / 4);
         assert_eq!(board.score(&who(1), 70 * HALF_LIFE), 0);
+        // Within a half-life the score falls in a straight line to the next half: a quarter of
+        // the way down is a quarter of the drop, so the score never waits for the half-life.
+        assert_eq!(board.score(&who(1), HALF_LIFE / 2), full - full / 4);
         assert_eq!(board.score(&who(1), 0), full, "reading does not change it");
     }
 

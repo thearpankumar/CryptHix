@@ -717,6 +717,36 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_reply_is_four_numbers_from_exactly_one_line_of_32_bytes() {
+        let mut line = Vec::new();
+        for n in [3_u64, 5, 7, 11] {
+            line.extend_from_slice(&n.to_be_bytes());
+        }
+        let good = guard_reply(&AdminReply::Summaries(vec![line.clone()]));
+        assert!(good.ok);
+        assert_eq!(
+            good.fields,
+            vec![
+                ("canaries".to_owned(), Field::Int(3)),
+                ("alerts".to_owned(), Field::Int(5)),
+                ("suppressed".to_owned(), Field::Int(7)),
+                ("programs".to_owned(), Field::Int(11)),
+            ]
+        );
+        let mut long = line.clone();
+        long.push(0);
+        for bad in [
+            AdminReply::Done,
+            AdminReply::Summaries(Vec::new()),
+            AdminReply::Summaries(vec![line[..31].to_vec()]),
+            AdminReply::Summaries(vec![long]),
+            AdminReply::Summaries(vec![line.clone(), line]),
+        ] {
+            assert!(!guard_reply(&bad).ok, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_rules_reply_numbers_each_standing_approval_and_carries_the_policy_hash() {
         let mut one = 3_u32.to_be_bytes().to_vec();
         one.extend_from_slice(b"src/a\x1b.rs for hash:0101");
