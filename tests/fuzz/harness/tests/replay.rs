@@ -55,7 +55,7 @@ const MIN_SEEDS: [(&str, usize); 43] = [
     // candidate tree's and TV-21's index nodes too) and eight edits of a sealed tree and four of
     // a tree cut by size.
     ("table_structure", 190),
-    ("tree_node", 137),
+    ("tree_node", 138),
     ("tree_read", 12),
     // Eight edits of a pack table and a location tree: references, records and shards, and ten
     // of a location tree with short children in the pack of its node (part 7d1).
@@ -86,7 +86,7 @@ const MIN_SEEDS: [(&str, usize); 43] = [
     ("snapshot_lock", 46),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
-    ("api_message", 101),
+    ("api_message", 102),
     // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
     // their own inputs, at their limits and one over.
     ("policy_toml", 0),
