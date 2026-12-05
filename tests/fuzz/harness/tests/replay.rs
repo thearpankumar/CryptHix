@@ -100,7 +100,7 @@ const MIN_SEEDS: [(&str, usize); 43] = [
     ("helper_request", 16),
     // The details of approvals, refused attempts and deny summaries, each limit at its value and
     // one over, with an unknown critical key and an unknown ordinary one.
-    ("admin_details", 34),
+    ("admin_details", 39),
 ];
 
 #[test]

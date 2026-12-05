@@ -204,7 +204,7 @@ impl PromptState {
             &Denial {
                 program: alert.crossing.subject.program,
                 path: *hash,
-                operation: alert.crossing.signal.code().unwrap_or(0),
+                operation: alert.crossing.signal.alert_code(),
                 tree: &tree,
             },
             now,

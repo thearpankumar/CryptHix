@@ -225,9 +225,10 @@ const fn operation_code(op: rules::Operation) -> u8 {
 const fn touch_of(op: Operation) -> Touch {
     match op {
         Operation::Read | Operation::ReadLink => Touch::Read,
-        Operation::Write | Operation::Create | Operation::Remove | Operation::Rename => {
-            Touch::Change
-        }
+        Operation::Write => Touch::Write,
+        Operation::Create => Touch::Create,
+        Operation::Remove => Touch::Remove,
+        Operation::Rename => Touch::Rename,
         _ => Touch::Look,
     }
 }

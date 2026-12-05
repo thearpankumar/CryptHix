@@ -16,6 +16,7 @@ mod chain;
 mod details;
 mod entry;
 mod error;
+mod guard_state;
 mod kind;
 mod segment;
 mod used;
@@ -37,6 +38,7 @@ pub use details::{
 };
 pub use entry::{Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_LEN, SignerLookup};
 pub use error::{Cause, LogError};
+pub use guard_state::{GuardState, MAX_EXCEPTIONS};
 pub use kind::{
     Class, KIND_APPROVAL, KIND_COMMIT, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, KIND_PUT, KIND_ROTATE,
     KIND_SNAPSHOT,

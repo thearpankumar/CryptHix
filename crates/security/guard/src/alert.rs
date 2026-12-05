@@ -22,6 +22,17 @@ pub struct Alert {
     pub at: u64,
     /// How many alerts the limiter held back since the last one it let through.
     pub suppressed: u64,
+    /// Whether learning mode was on and the signal is a behaviour one: such an alert is an alert
+    /// and nothing more, whatever the response playbook does later (W7).
+    pub learning: bool,
+}
+
+impl Alert {
+    /// Whether the response playbook may escalate on this alert: not one raised in learning mode.
+    #[must_use]
+    pub const fn escalates(&self) -> bool {
+        !self.learning
+    }
 }
 
 /// A token bucket for a vault and a cool-down for each program: a flood of signals, from one
@@ -43,7 +54,7 @@ impl AlertLimiter {
     }
 
     /// Lets `crossing` through as an alert, or counts it as held back.
-    pub fn admit(&mut self, crossing: Crossing, now: u64) -> Option<Alert> {
+    pub fn admit(&mut self, crossing: Crossing, learning: bool, now: u64) -> Option<Alert> {
         self.refill(now);
         let quiet = self
             .last
@@ -65,6 +76,7 @@ impl AlertLimiter {
             crossing,
             at: now,
             suppressed: std::mem::take(&mut self.suppressed),
+            learning: learning && !crossing.immediate,
         })
     }
 
@@ -127,11 +139,15 @@ mod tests {
         };
         // A new minute for each, so the bucket always has a token and only the memory is tested.
         for n in 0..MAX_PROGRAMS as u64 {
-            assert!(limiter.admit(at(n), n * REFILL_SECONDS).is_some());
+            assert!(limiter.admit(at(n), false, n * REFILL_SECONDS).is_some());
         }
         assert_eq!(limiter.last.len(), MAX_PROGRAMS, "exactly the limit");
         let when = MAX_PROGRAMS as u64 * REFILL_SECONDS;
-        assert!(limiter.admit(at(MAX_PROGRAMS as u64), when).is_some());
+        assert!(
+            limiter
+                .admit(at(MAX_PROGRAMS as u64), false, when)
+                .is_some()
+        );
         assert!(
             limiter.last.len() <= MAX_PROGRAMS,
             "one more does not grow the memory"
@@ -143,7 +159,7 @@ mod tests {
         let mut limiter = AlertLimiter::new();
         let mut written = 0;
         for n in 0..=100_u8 {
-            if limiter.admit(crossing(n), 1000).is_some() {
+            if limiter.admit(crossing(n), false, 1000).is_some() {
                 written += 1;
             }
         }
@@ -158,10 +174,10 @@ mod tests {
     fn the_next_alert_reports_how_many_were_held_back() {
         let mut limiter = AlertLimiter::new();
         for n in 0..20_u8 {
-            limiter.admit(crossing(n), 1000);
+            limiter.admit(crossing(n), false, 1000);
         }
         let later = limiter
-            .admit(crossing(200), 1000 + REFILL_SECONDS)
+            .admit(crossing(200), false, 1000 + REFILL_SECONDS)
             .expect("refilled");
         assert_eq!(later.suppressed, 12);
         assert_eq!(limiter.suppressed(), 0);
@@ -170,15 +186,15 @@ mod tests {
     #[test]
     fn one_program_raises_one_alert_per_cooldown() {
         let mut limiter = AlertLimiter::new();
-        assert!(limiter.admit(crossing(1), 1000).is_some());
+        assert!(limiter.admit(crossing(1), false, 1000).is_some());
         assert!(
             limiter
-                .admit(crossing(1), 1000 + COOLDOWN_SECONDS - 1)
+                .admit(crossing(1), false, 1000 + COOLDOWN_SECONDS - 1)
                 .is_none()
         );
         assert!(
             limiter
-                .admit(crossing(1), 1000 + COOLDOWN_SECONDS)
+                .admit(crossing(1), false, 1000 + COOLDOWN_SECONDS)
                 .is_some()
         );
     }
@@ -186,14 +202,14 @@ mod tests {
     #[test]
     fn a_clock_that_goes_back_neither_floods_nor_blocks_for_ever() {
         let mut limiter = AlertLimiter::new();
-        assert!(limiter.admit(crossing(1), 10_000).is_some());
+        assert!(limiter.admit(crossing(1), false, 10_000).is_some());
         assert!(
-            limiter.admit(crossing(2), 5).is_some(),
+            limiter.admit(crossing(2), false, 5).is_some(),
             "another program, spare tokens"
         );
         assert!(
             limiter
-                .admit(crossing(1), 10_000 + COOLDOWN_SECONDS)
+                .admit(crossing(1), false, 10_000 + COOLDOWN_SECONDS)
                 .is_some()
         );
     }

@@ -944,7 +944,7 @@ fn admin_seeds(out: &mut Vec<Seed>) {
     for (name, bytes) in [
         ("approval", full.clone()),
         ("once-no-presence", record(9, 0, false)),
-        ("unknown-action", record(15, 1, false)),
+        ("unknown-action", record(16, 1, false)),
         ("taint-set", taint(10, 0, &[1, 2], false)),
         ("taint-review-empty", taint(11, 1, &[], false)),
         ("taint-whole-vault", taint(10, 0, &[], true)),
@@ -973,6 +973,18 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         ("canary-set-32", canary_set(&(1..=32).collect::<Vec<u8>>())),
         ("canary-set-33", canary_set(&(1..=33).collect::<Vec<u8>>())),
         ("canary-set-unsorted", canary_set(&[2, 1])),
+        // The guard's state, kind 8 subtype 3: none, 32 (the cap), 33, out of order, a start of 0.
+        ("guard-state-empty", guard_state(1_800_000_000, &[])),
+        (
+            "guard-state-32",
+            guard_state(1_800_000_000, &(1..=32).collect::<Vec<u8>>()),
+        ),
+        (
+            "guard-state-33",
+            guard_state(1_800_000_000, &(1..=33).collect::<Vec<u8>>()),
+        ),
+        ("guard-state-unsorted", guard_state(1_800_000_000, &[2, 1])),
+        ("guard-state-zero-start", guard_state(0, &[1])),
         // Actions 6, 12, 13 and 14 with the keys -13, -14 and -15 at their values.
         ("snapshot-delete", lock(6, 1, 2, &[0x2c, 3, 0x2d, 5])),
         ("snapshot-unpin", lock(12, 2, 2, &[0x2c, 3, 0x2d, 5])),
@@ -1015,6 +1027,28 @@ fn admin_seeds(out: &mut Vec<Seed>) {
 /// fill byte.
 fn canary_set(fills: &[u8]) -> Vec<u8> {
     let mut b = vec![0xa2, 0x20, 2, 0x21];
+    match u8::try_from(fills.len()) {
+        Ok(n) if n < 24 => b.push(0x80 | n),
+        Ok(n) => b.extend_from_slice(&[0x98, n]),
+        Err(_) => {}
+    }
+    for fill in fills {
+        b.extend_from_slice(&[0x58, 0x20]);
+        b.extend_from_slice(&[*fill; 32]);
+    }
+    b
+}
+
+/// The details of the guard's state: `{-1 3, -2 started, -3 [hashes]}`.
+fn guard_state(started: u32, fills: &[u8]) -> Vec<u8> {
+    let mut b = vec![0xa3, 0x20, 3, 0x21];
+    if let Ok(small @ 0..=23) = u8::try_from(started) {
+        b.push(small);
+    } else {
+        b.push(0x1a);
+        b.extend_from_slice(&started.to_be_bytes());
+    }
+    b.push(0x22);
     match u8::try_from(fills.len()) {
         Ok(n) if n < 24 => b.push(0x80 | n),
         Ok(n) => b.extend_from_slice(&[0x98, n]),

@@ -2,7 +2,9 @@
 //! at a time (A6).
 
 use crate::alert::{Alert, AlertLimiter};
+use crate::behaviour::{Behaviour, Identity, Observation};
 use crate::canary::CanaryKind;
+use crate::entropy::BlockStats;
 use crate::registry::{CanaryRegistry, path_hash};
 use crate::score::{Scoreboard, Subject};
 use crate::signal::Signal;
@@ -15,9 +17,22 @@ pub enum Touch {
     Look,
     /// An open or a read of the contents.
     Read,
-    /// A write, a rename, a removal or a new file at the path.
-    Change,
+    /// A write to the file.
+    Write,
+    /// A new file, directory or link at the path.
+    Create,
+    /// A removal.
+    Remove,
+    /// A rename from or to the path.
+    Rename,
 }
+
+/// The seconds of learning mode from the first unlock (W7).
+pub const LEARNING_SECONDS: u64 = 7 * 24 * 3600;
+/// The most programs with an exception.
+pub const MAX_EXCEPTIONS: usize = 32;
+/// The share of its points that a behaviour signal of a program with an exception keeps.
+pub const EXCEPTION_PERCENT: u32 = 25;
 
 /// What the guard counts, for `crypthix guard status`.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -38,8 +53,11 @@ pub struct Guard {
     registry: CanaryRegistry,
     board: Scoreboard,
     limiter: AlertLimiter,
+    behaviour: Behaviour,
     raised: u64,
     held_back: u64,
+    learning_started: Option<u64>,
+    exceptions: Vec<[u8; 32]>,
 }
 
 impl Guard {
@@ -58,14 +76,46 @@ impl Guard {
         self.registry = registry;
     }
 
+    /// Sets when learning mode began (Unix seconds), as the log holds it; `None` when no start is
+    /// recorded yet, which is learning mode too (W7).
+    pub fn set_learning(&mut self, started: Option<u64>) {
+        self.learning_started = started;
+    }
+
+    /// Replaces the programs with an exception (by the hash of their content): at most
+    /// [`MAX_EXCEPTIONS`], the rest are ignored.
+    pub fn set_exceptions(&mut self, programs: &[[u8; 32]]) {
+        self.exceptions = programs.iter().copied().take(MAX_EXCEPTIONS).collect();
+    }
+
+    /// Whether learning mode is on at `now`.
+    #[must_use]
+    pub fn learning(&self, now: u64) -> bool {
+        self.learning_started
+            .is_none_or(|started| now < started.saturating_add(LEARNING_SECONDS))
+    }
+
+    /// When learning mode began, if it is recorded.
+    #[must_use]
+    pub fn learning_started(&self) -> Option<u64> {
+        self.learning_started
+    }
+
+    /// How many programs have an exception.
+    #[must_use]
+    pub fn exceptions(&self) -> usize {
+        self.exceptions.len()
+    }
+
     /// The hash of `path` as every touch is looked up by.
     #[must_use]
     pub fn hash_of(path: &[u8]) -> [u8; 32] {
         path_hash(path)
     }
 
-    /// One touch of the path whose hash is `hash`. Every touch costs the same lookup; only a
-    /// read or a change of a canary scores. No program is excused: not an indexer, not an agent.
+    /// One touch of the path whose hash is `hash`. Every touch costs the same lookup; a read or a
+    /// change of a canary scores at once, and every touch of any path counts for the program's
+    /// behaviour (A7). No program is excused from a canary: not an indexer, not an agent.
     pub fn touch(
         &mut self,
         subject: Subject,
@@ -74,13 +124,90 @@ impl Guard {
         now: u64,
     ) -> Option<Alert> {
         let hit = self.registry.contains_hash(hash);
-        let signal = match (hit, touch) {
-            (true, Touch::Read) => Signal::CanaryRead,
-            (true, Touch::Change) => Signal::CanaryChanged,
-            _ => return None,
+        let canary = match (hit, touch) {
+            (true, Touch::Read) => Some(Signal::CanaryRead),
+            (true, Touch::Write | Touch::Create | Touch::Remove | Touch::Rename) => {
+                Some(Signal::CanaryChanged)
+            }
+            _ => None,
         };
-        let crossing = self.board.add(subject, signal, now)?;
-        let admitted = self.limiter.admit(crossing, now);
+        let first = canary.and_then(|signal| self.score(subject, signal, 100, now));
+        let seen = match touch {
+            Touch::Look => None,
+            Touch::Read => Some(Observation::Read),
+            Touch::Write | Touch::Create => Some(Observation::Write),
+            Touch::Remove => Some(Observation::Remove),
+            Touch::Rename => Some(Observation::Rename),
+        };
+        let second = seen.and_then(|what| self.behave(subject, what, now));
+        first.or(second)
+    }
+
+    /// What a write held, as the mount saw it: blocks judged, high-entropy blocks and a format
+    /// change (A7).
+    pub fn data(
+        &mut self,
+        subject: Subject,
+        stats: BlockStats,
+        magic_changed: bool,
+        now: u64,
+    ) -> Option<Alert> {
+        let what = Observation::Data {
+            blocks: stats.blocks,
+            high: stats.high,
+            magic_changed,
+        };
+        self.behave(subject, what, now)
+    }
+
+    /// A signal that something else raised for `subject` (an agent tree's write to a steering
+    /// file, a lockfile or a manifest, a denial): it joins the score here and is not raised twice.
+    pub fn signal(&mut self, subject: Subject, signal: Signal, now: u64) -> Option<Alert> {
+        self.score(subject, signal, 100, now)
+    }
+
+    fn behave(&mut self, subject: Subject, what: Observation, now: u64) -> Option<Alert> {
+        let id = Identity {
+            program: subject.program,
+            device: subject.device,
+            inode: subject.inode,
+        };
+        let excepted = self.exceptions.contains(&subject.program);
+        let mut alert = None;
+        for raised in self.behaviour.observe(id, what, now) {
+            // An exception lowers the weight of a count over the limit its baseline allows; a
+            // count over the hard ceiling is never excused (T-23).
+            let percent = if raised.hard {
+                200
+            } else if excepted && raised.signal.excusable() {
+                EXCEPTION_PERCENT
+            } else {
+                100
+            };
+            alert = alert.or(self.score(subject, raised.signal, percent, now));
+        }
+        alert
+    }
+
+    /// Adds `signal` at `percent` of its points for the program and, if it is in a tree, for the
+    /// tree, and lets a crossing through the rate bound.
+    fn score(&mut self, subject: Subject, signal: Signal, percent: u32, now: u64) -> Option<Alert> {
+        let own = self.board.add_weighted(subject, signal, percent, now);
+        // The tree's own score adds the same points, so programs that each stay under the
+        // threshold but belong to one agent still cross it together (U1).
+        let tree = subject.tree.and_then(|name| {
+            let pseudo = Subject {
+                program: name,
+                device: 0,
+                inode: 0,
+                start_ticks: 0,
+                tree: None,
+            };
+            self.board.add_weighted(pseudo, signal, percent, now)
+        });
+        let crossing = own.or(tree)?;
+        let learning = self.learning(now);
+        let admitted = self.limiter.admit(crossing, learning, now);
         let counter = if admitted.is_some() {
             &mut self.raised
         } else {
@@ -127,7 +254,7 @@ mod tests {
     fn a_read_or_a_change_of_a_canary_alerts_at_once() {
         for (touch, signal) in [
             (Touch::Read, Signal::CanaryRead),
-            (Touch::Change, Signal::CanaryChanged),
+            (Touch::Write, Signal::CanaryChanged),
         ] {
             let (mut guard, hash) = watching();
             let alert = guard.touch(who(1), &hash, touch, 100).expect("an alert");
@@ -143,7 +270,7 @@ mod tests {
         assert!(guard.touch(who(1), &hash, Touch::Look, 100).is_none());
         let other = Guard::hash_of(b"proj/main.rs");
         assert!(guard.touch(who(1), &other, Touch::Read, 100).is_none());
-        assert!(guard.touch(who(1), &other, Touch::Change, 100).is_none());
+        assert!(guard.touch(who(1), &other, Touch::Write, 100).is_none());
         assert_eq!(
             guard.status(),
             Status {
@@ -202,5 +329,174 @@ mod tests {
         guard.set_canaries(&[]);
         assert!(guard.touch(who(1), &hash, Touch::Read, 100).is_none());
         assert_eq!(guard.status().canaries, 0);
+    }
+
+    fn ransom_window(guard: &mut Guard, subject: Subject, now: u64) -> Option<Alert> {
+        let mut last = None;
+        let stats = BlockStats { blocks: 1, high: 1 };
+        for n in 0..70 {
+            last = guard
+                .touch(
+                    subject,
+                    &Guard::hash_of(format!("f{n}").as_bytes()),
+                    Touch::Rename,
+                    now,
+                )
+                .or(last);
+            last = guard
+                .touch(
+                    subject,
+                    &Guard::hash_of(format!("g{n}").as_bytes()),
+                    Touch::Remove,
+                    now,
+                )
+                .or(last);
+            last = guard.data(subject, stats, n % 10 == 0, now).or(last);
+        }
+        last
+    }
+
+    #[test]
+    fn a_window_of_renames_removals_and_noise_alerts_from_the_sum_of_signals() {
+        let mut guard = Guard::new();
+        guard.set_learning(Some(0));
+        let alert = ransom_window(&mut guard, who(1), 100 * 86_400).expect("an alert");
+        assert!(
+            !alert.crossing.immediate,
+            "a behaviour signal alone is not level 3"
+        );
+        assert!(alert.crossing.score >= 100);
+        // One signal alone is nothing.
+        let mut calm = Guard::new();
+        calm.set_learning(Some(0));
+        for n in 0..40 {
+            let hash = Guard::hash_of(format!("r{n}").as_bytes());
+            assert!(
+                calm.touch(who(2), &hash, Touch::Remove, 100 * 86_400)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn learning_mode_marks_behaviour_alerts_and_never_a_canary_alert() {
+        let start = 1_000_000;
+        let mut guard = Guard::new();
+        guard.set_learning(Some(start));
+        let canary = Guard::hash_of(b"proj/.env");
+        guard.set_canaries(&[canary]);
+        assert!(guard.learning(start + LEARNING_SECONDS - 1));
+        assert!(
+            !guard.learning(start + LEARNING_SECONDS),
+            "exactly seven days"
+        );
+        let behaviour = ransom_window(&mut guard, who(1), start + 10).expect("alert");
+        assert!(
+            behaviour.learning && !behaviour.escalates(),
+            "alert only while learning"
+        );
+        let read = guard
+            .touch(who(2), &canary, Touch::Read, start + 10)
+            .expect("alert");
+        assert!(
+            !read.learning && read.escalates(),
+            "a canary still acts in learning mode"
+        );
+        let later =
+            ransom_window(&mut guard, who(3), start + LEARNING_SECONDS + 10).expect("alert");
+        assert!(!later.learning && later.escalates());
+    }
+
+    #[test]
+    fn no_recorded_start_is_learning_mode() {
+        let guard = Guard::new();
+        assert!(guard.learning(10_000_000_000));
+        assert_eq!(guard.learning_started(), None);
+    }
+
+    #[test]
+    fn an_exception_lowers_the_weight_and_never_excuses_a_canary() {
+        let mut guard = Guard::new();
+        guard.set_learning(Some(0));
+        let canary = Guard::hash_of(b"proj/.env");
+        guard.set_canaries(&[canary]);
+        guard.set_exceptions(&[who(1).program]);
+        assert!(
+            ransom_window(&mut guard, who(1), 100 * 86_400).is_none(),
+            "a noisy tool with an exception"
+        );
+        assert!(
+            ransom_window(&mut guard, who(2), 100 * 86_400).is_some(),
+            "the same window without"
+        );
+        let read = guard
+            .touch(who(1), &canary, Touch::Read, 100 * 86_400)
+            .expect("alert");
+        assert!(
+            read.crossing.score >= 200,
+            "full weight for a canary: {}",
+            read.crossing.score
+        );
+        // A tool with an exception that goes over every hard ceiling still alerts.
+        let mut hard = Guard::new();
+        hard.set_learning(Some(0));
+        hard.set_exceptions(&[who(1).program]);
+        let mut got = None;
+        for n in 0..3000_u32 {
+            let h = Guard::hash_of(&n.to_be_bytes());
+            got = hard.touch(who(1), &h, Touch::Remove, 100 * 86_400).or(got);
+            got = hard
+                .data(
+                    who(1),
+                    BlockStats { blocks: 1, high: 1 },
+                    true,
+                    100 * 86_400,
+                )
+                .or(got);
+        }
+        assert!(
+            got.is_some(),
+            "an exception lowers a weight; it does not silence the ceiling"
+        );
+    }
+
+    #[test]
+    fn exceptions_are_bounded() {
+        let mut guard = Guard::new();
+        let all: Vec<[u8; 32]> = (0..=u8::try_from(MAX_EXCEPTIONS).expect("32"))
+            .map(|n| [n + 1; 32])
+            .collect();
+        guard.set_exceptions(&all[..MAX_EXCEPTIONS]);
+        assert_eq!(guard.exceptions(), MAX_EXCEPTIONS);
+        guard.set_exceptions(&all);
+        assert_eq!(guard.exceptions(), MAX_EXCEPTIONS, "one above");
+        guard.set_exceptions(&[]);
+        assert_eq!(guard.exceptions(), 0);
+    }
+
+    #[test]
+    fn programs_of_one_agent_tree_add_up_and_the_tree_is_named() {
+        let mut guard = Guard::new();
+        guard.set_learning(Some(0));
+        let tree = Some([7; 32]);
+        let mut alert = None;
+        for n in 1..=12_u8 {
+            let member = Subject { tree, ..who(n) };
+            alert = guard
+                .signal(member, Signal::LockfileWrite, 100 * 86_400)
+                .or(alert);
+        }
+        let alert = alert.expect("twelve programs of one tree together cross the score");
+        assert_eq!(
+            alert.crossing.subject.program, [7; 32],
+            "the alert names the tree"
+        );
+        // Twelve unrelated programs do not.
+        let mut other = Guard::new();
+        assert!((1..=12_u8).all(|n| {
+            other
+                .signal(who(n), Signal::LockfileWrite, 100 * 86_400)
+                .is_none()
+        }));
     }
 }

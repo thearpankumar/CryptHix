@@ -7,7 +7,9 @@
 //! item. Time is always an argument, so tests move it by hand.
 
 pub mod alert;
+pub mod behaviour;
 pub mod canary;
+pub mod entropy;
 pub mod guard;
 pub mod registry;
 pub mod score;

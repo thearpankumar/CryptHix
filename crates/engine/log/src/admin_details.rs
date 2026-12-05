@@ -82,11 +82,14 @@ pub enum ProtectedAction {
     /// A change of a backend's own retention or lifecycle settings, seen by the guard as signal
     /// S8 (M-42). It records a change made elsewhere and needs no presence.
     BackendRetention,
+    /// A per-program exception of the guard that lowers the weight of the program's behaviour
+    /// signals (A16): it loosens, so it needs presence. The program is in key -6.
+    GuardException,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -101,6 +104,7 @@ impl ProtectedAction {
         Self::UnpinSnapshot,
         Self::ShortenRetention,
         Self::BackendRetention,
+        Self::GuardException,
     ];
 
     /// The code in a log entry and on the API.
@@ -121,6 +125,7 @@ impl ProtectedAction {
             Self::UnpinSnapshot => 12,
             Self::ShortenRetention => 13,
             Self::BackendRetention => 14,
+            Self::GuardException => 15,
         }
     }
 
@@ -158,6 +163,7 @@ impl ProtectedAction {
             Self::UnpinSnapshot => "unpin-snapshot",
             Self::ShortenRetention => "shorten-retention",
             Self::BackendRetention => "backend-retention",
+            Self::GuardException => "guard-exception",
         }
     }
 }
@@ -603,6 +609,14 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                         "renames, overwrites or removals of a trap file by program"
                     }
                     OP_SIGNAL_HONEY_KEY => "uses of a trap key by program",
+                    13 => "alerts for many reads by program",
+                    14 => "alerts for many high-entropy writes by program",
+                    15 => "alerts for many writes by program",
+                    16 => "alerts for many renames by program",
+                    17 => "alerts for many removals by program",
+                    18 => "alerts for files that changed format by program",
+                    19 => "alerts for an agent tree's signals by program",
+                    20 => "alerts for other signals by program",
                     _ => "denials of program",
                 };
                 return Some(format!(
@@ -618,6 +632,15 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                 && let Ok(set) = crate::canary_set::CanarySet::decode(details)
             {
                 return Some(format!("GuardAlert trap set of {}", set.hashes.len()));
+            }
+            if kind == KIND_GUARD_ALERT
+                && let Ok(state) = crate::guard_state::GuardState::decode(details)
+            {
+                return Some(format!(
+                    "GuardAlert learning mode from {}, {} exceptions",
+                    state.learning_started,
+                    state.exceptions.len()
+                ));
             }
             let r = AdminRecord::decode(details).ok()?;
             let mut line = format!(
@@ -736,7 +759,7 @@ mod tests {
         let mut bytes = bad.encode().expect("encodes");
         // Key -1 holds the action code at bytes[2]; 0x0f is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 15;
+        bytes[2] = 16;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
@@ -758,11 +781,15 @@ mod tests {
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(15), None);
+        assert_eq!(ProtectedAction::from_code(16), None);
+        assert_eq!(
+            ProtectedAction::from_code(15),
+            Some(ProtectedAction::GuardException)
+        );
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 14);
+        assert_eq!(codes.len(), 15);
     }
 
     fn taint_record(action: ProtectedAction, taint: TaintSet) -> AdminRecord {
@@ -1003,6 +1030,14 @@ mod tests {
                 "renames, overwrites or removals of a trap file",
             ),
             (OP_SIGNAL_HONEY_KEY, "uses of a trap key"),
+            (13, "alerts for many reads by program"),
+            (14, "alerts for many high-entropy writes by program"),
+            (15, "alerts for many writes by program"),
+            (16, "alerts for many renames by program"),
+            (17, "alerts for many removals by program"),
+            (18, "alerts for files that changed format by program"),
+            (19, "alerts for an agent tree's signals by program"),
+            (20, "alerts for other signals by program"),
         ] {
             let line = describe_admin(KIND_GUARD_ALERT, &make(op)).expect("described");
             assert!(line.contains(text), "{line}");
@@ -1013,6 +1048,25 @@ mod tests {
         let line =
             describe_admin(KIND_GUARD_ALERT, &set.encode().expect("encodes")).expect("described");
         assert_eq!(line, "GuardAlert trap set of 2");
+        let state = crate::guard_state::GuardState {
+            learning_started: 5,
+            exceptions: vec![[1; 32]],
+        };
+        let line =
+            describe_admin(KIND_GUARD_ALERT, &state.encode().expect("encodes")).expect("described");
+        assert_eq!(line, "GuardAlert learning mode from 5, 1 exceptions");
+    }
+
+    #[test]
+    fn a_guard_exception_needs_presence_and_names_the_program() {
+        assert!(ProtectedAction::GuardException.requires_presence());
+        let mut r = record();
+        r.action = ProtectedAction::GuardException;
+        r.subject_program = Some([9; 32]);
+        let bytes = r.encode().expect("encodes");
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
+        let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
+        assert!(line.starts_with("Approval guard-exception"), "{line}");
     }
 
     #[test]

@@ -72,7 +72,19 @@ impl Scoreboard {
     /// threshold. Every call at or over the threshold returns a crossing: the alert limiter
     /// decides what is written.
     pub fn add(&mut self, subject: Subject, signal: Signal, now: u64) -> Option<Crossing> {
-        let points = signal.points();
+        self.add_weighted(subject, signal, 100, now)
+    }
+
+    /// As [`add`](Self::add) with `percent` of the signal's points: 200 for a count over a hard
+    /// ceiling, a quarter for a program with an exception (A7, A16).
+    pub fn add_weighted(
+        &mut self,
+        subject: Subject,
+        signal: Signal,
+        percent: u32,
+        now: u64,
+    ) -> Option<Crossing> {
+        let points = signal.points().saturating_mul(percent) / 100;
         let held = self.scores.get(&subject).copied();
         let new = held.map_or(points, |(score, at)| {
             decay(score, now.saturating_sub(at))
@@ -278,5 +290,16 @@ mod tests {
             0,
             "a copy of the binary is another identity"
         );
+    }
+
+    #[test]
+    fn a_weight_scales_the_points_and_a_crossing_names_the_signal() {
+        let mut board = Scoreboard::new();
+        board.add_weighted(who(1), Signal::MassRenames, 200, 0);
+        assert_eq!(board.score(&who(1), 0), 50);
+        board.add_weighted(who(2), Signal::MassRenames, 25, 0);
+        assert_eq!(board.score(&who(2), 0), 6);
+        board.add_weighted(who(3), Signal::MassRenames, 0, 0);
+        assert_eq!(board.score(&who(3), 0), 0);
     }
 }

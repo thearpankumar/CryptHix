@@ -2,8 +2,9 @@
 //! hostile bytes (FS-84, FS-09, FS-20, M-31).
 
 use crypthix_log::{
-    AdminRecord, CanarySet, DenySummary, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE,
-    MAX_CANARIES, MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS, MAX_TREE, ProtectedAction, describe_admin,
+    AdminRecord, CanarySet, DenySummary, GuardState, KIND_APPROVAL, KIND_GUARD_ALERT,
+    KIND_POLICY_CHANGE, MAX_CANARIES, MAX_EXCEPTIONS, MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS,
+    MAX_TREE, ProtectedAction, describe_admin,
 };
 
 use crate::oracle::{OracleLimits, accepts};
@@ -21,8 +22,9 @@ pub fn admin_details(data: &[u8]) {
     let record = AdminRecord::decode(data);
     let summary = DenySummary::decode(data);
     let set = CanarySet::decode(data);
+    let state = GuardState::decode(data);
     assert!(
-        [record.is_ok(), summary.is_ok(), set.is_ok()]
+        [record.is_ok(), summary.is_ok(), set.is_ok(), state.is_ok()]
             .into_iter()
             .filter(|reads| *reads)
             .count()
@@ -41,6 +43,9 @@ pub fn admin_details(data: &[u8]) {
         );
         let written = set.encode().expect("a set that was read can be written");
         assert_eq!(written, data, "a set is written as it was read");
+    }
+    if let Ok(state) = &state {
+        check_state(state, data);
     }
     if let Ok(record) = &record {
         assert!(
@@ -99,11 +104,32 @@ pub fn admin_details(data: &[u8]) {
         let line = describe_admin(kind, data);
         let reads = match kind {
             KIND_APPROVAL | KIND_POLICY_CHANGE => record.is_ok(),
-            KIND_GUARD_ALERT => record.is_ok() || summary.is_ok() || set.is_ok(),
+            KIND_GUARD_ALERT => record.is_ok() || summary.is_ok() || set.is_ok() || state.is_ok(),
             _ => false,
         };
         assert_eq!(line.is_some(), reads, "a line for details that do not read");
     }
+}
+
+/// What a guard state that reads must be.
+fn check_state(state: &GuardState, data: &[u8]) {
+    assert!(
+        accepts(data, &OracleLimits::FS_11),
+        "a guard state read from a document the oracle refuses"
+    );
+    assert!(
+        state.exceptions.len() <= MAX_EXCEPTIONS,
+        "too many exceptions"
+    );
+    assert!(state.learning_started > 0, "a start of zero");
+    assert!(
+        state.exceptions.windows(2).all(|pair| pair[0] < pair[1]),
+        "hashes out of order"
+    );
+    let written = state
+        .encode()
+        .expect("a state that was read can be written");
+    assert_eq!(written, data, "a state is written as it was read");
 }
 
 #[cfg(test)]

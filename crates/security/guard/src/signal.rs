@@ -35,11 +35,19 @@ pub enum Signal {
     LockfileWrite,
     /// M-6: a write to a dependency manifest.
     ManifestWrite,
+    /// A7: a program made far more writes in a minute than is normal for it.
+    MassWrites,
+    /// A7, S3: a program renamed far more files in a minute than is normal for it.
+    MassRenames,
+    /// A7: a program removed far more files in a minute than is normal for it.
+    MassDeletes,
+    /// A7, S3: files whose first bytes changed from a known format to high-entropy data.
+    MagicChange,
 }
 
 impl Signal {
     /// Every signal.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 17] = [
         Self::CanaryRead,
         Self::CanaryChanged,
         Self::HoneyKeyUsed,
@@ -53,6 +61,10 @@ impl Signal {
         Self::SteeringWrite,
         Self::LockfileWrite,
         Self::ManifestWrite,
+        Self::MassWrites,
+        Self::MassRenames,
+        Self::MassDeletes,
+        Self::MagicChange,
     ];
 
     /// The points the signal adds to a program's score. A signal the vision says has almost no
@@ -68,10 +80,12 @@ impl Signal {
             | Self::BackendTampered => 2 * ALERT_THRESHOLD,
             Self::RetiredKeyUsed => 60,
             Self::SteeringWrite => 40,
+            Self::MagicChange => 50,
+            Self::MassRenames | Self::MassDeletes => 25,
             Self::EntropyRewrite => 30,
             Self::MassReads => 20,
             Self::LockfileWrite | Self::ManifestWrite => 15,
-            Self::RepeatedDenials => 10,
+            Self::RepeatedDenials | Self::MassWrites => 10,
         }
     }
 
@@ -87,6 +101,43 @@ impl Signal {
                 | Self::LsmViolation
                 | Self::UnauthenticatedAdmin
                 | Self::BackendTampered
+        )
+    }
+
+    /// The operation code an alert about this signal is counted under in the log. The counts of
+    /// U1 keep 7, 8 and 9; an alert that those signals made cross the score is 19, so the two
+    /// are not one summary twice.
+    #[must_use]
+    pub const fn alert_code(self) -> u8 {
+        match self {
+            Self::CanaryRead => 10,
+            Self::CanaryChanged => 11,
+            Self::HoneyKeyUsed => 12,
+            Self::MassReads => 13,
+            Self::EntropyRewrite => 14,
+            Self::MassWrites => 15,
+            Self::MassRenames => 16,
+            Self::MassDeletes => 17,
+            Self::MagicChange => 18,
+            Self::SteeringWrite | Self::LockfileWrite | Self::ManifestWrite => 19,
+            _ => 20,
+        }
+    }
+
+    /// Whether a program's exception (A16) lowers this signal's weight: the behaviour signals of
+    /// a noisy but legitimate tool. A canary, a honey key, a violation, an unauthenticated
+    /// command, a tampered backend and an agent's own signals are never excused.
+    #[must_use]
+    pub const fn excusable(self) -> bool {
+        matches!(
+            self,
+            Self::MassReads
+                | Self::EntropyRewrite
+                | Self::MassWrites
+                | Self::MassRenames
+                | Self::MassDeletes
+                | Self::MagicChange
+                | Self::RepeatedDenials
         )
     }
 
@@ -132,6 +183,10 @@ mod tests {
             Signal::RepeatedDenials,
             Signal::LockfileWrite,
             Signal::ManifestWrite,
+            Signal::MassWrites,
+            Signal::MassRenames,
+            Signal::MassDeletes,
+            Signal::MagicChange,
         ] {
             assert!(!signal.immediate(), "{signal:?}");
             assert!(
@@ -154,5 +209,43 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), n);
+    }
+
+    #[test]
+    fn an_exception_never_reaches_a_canary_or_an_agents_own_signal() {
+        for signal in Signal::ALL {
+            let never = signal.immediate()
+                || matches!(
+                    signal,
+                    Signal::SteeringWrite
+                        | Signal::LockfileWrite
+                        | Signal::ManifestWrite
+                        | Signal::RetiredKeyUsed
+                );
+            assert_eq!(signal.excusable(), !never, "{signal:?}");
+        }
+    }
+
+    #[test]
+    fn an_alert_has_a_code_of_its_own_that_the_counts_of_u1_do_not_share() {
+        assert_eq!(Signal::MassReads.alert_code(), 13);
+        assert_eq!(Signal::EntropyRewrite.alert_code(), 14);
+        assert_eq!(Signal::MassWrites.alert_code(), 15);
+        assert_eq!(Signal::MassRenames.alert_code(), 16);
+        assert_eq!(Signal::MassDeletes.alert_code(), 17);
+        assert_eq!(Signal::MagicChange.alert_code(), 18);
+        for signal in [
+            Signal::SteeringWrite,
+            Signal::LockfileWrite,
+            Signal::ManifestWrite,
+        ] {
+            assert_eq!(
+                signal.alert_code(),
+                19,
+                "{signal:?}: not the count's own 7, 8, 9"
+            );
+        }
+        assert_eq!(Signal::CanaryRead.alert_code(), 10);
+        assert_eq!(Signal::RepeatedDenials.alert_code(), 20);
     }
 }
