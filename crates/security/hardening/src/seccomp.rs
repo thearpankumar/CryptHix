@@ -103,9 +103,471 @@ pub fn deny_process_access() -> Result<(), String> {
     }
 }
 
+/// `memfd_secret` is 447 on every architecture; libc does not name it yet.
+const SYS_MEMFD_SECRET: libc::c_long = 447;
+
+/// The system calls every sandboxed process of the daemon may make: memory, threads and
+/// futexes, time, signals of its own threads, descriptors it already holds (read, write, `poll`,
+/// `epoll`, `dup`, `fcntl`, messages and descriptor passing on sockets it has), and opening,
+/// making and removing files, which the Landlock rules bound by path. Not here: `execve`, `fork`,
+/// `ptrace`, `mount`, `bpf`, `keyctl`, `io_uring`, `perf_event_open`, `unshare`, `setns`,
+/// `kill` (only `tgkill` to own threads) and the calls that make a socket (a profile adds
+/// `socket` for Unix sockets only). `ioctl` is allowed whole: the calls the daemon makes are
+/// `FIONREAD`, `FIOCLEX` and the FUSE device's, and an argument filter on them would break with
+/// a library's next release; Landlock's `IOCTL_DEV` right bounds it on devices.
+pub const BASE: &[libc::c_long] = &[
+    libc::SYS_read,
+    libc::SYS_write,
+    libc::SYS_readv,
+    libc::SYS_writev,
+    libc::SYS_pread64,
+    libc::SYS_pwrite64,
+    libc::SYS_preadv,
+    libc::SYS_pwritev,
+    libc::SYS_close,
+    libc::SYS_close_range,
+    libc::SYS_lseek,
+    libc::SYS_fstat,
+    libc::SYS_newfstatat,
+    libc::SYS_statx,
+    libc::SYS_fstatfs,
+    libc::SYS_statfs,
+    libc::SYS_openat,
+    libc::SYS_readlinkat,
+    libc::SYS_faccessat,
+    libc::SYS_faccessat2,
+    libc::SYS_getdents64,
+    libc::SYS_mkdirat,
+    libc::SYS_unlinkat,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_linkat,
+    libc::SYS_ftruncate,
+    libc::SYS_fsync,
+    libc::SYS_fdatasync,
+    libc::SYS_fallocate,
+    libc::SYS_fadvise64,
+    libc::SYS_flock,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    libc::SYS_fcntl,
+    libc::SYS_ioctl,
+    libc::SYS_dup,
+    libc::SYS_dup3,
+    libc::SYS_pipe2,
+    libc::SYS_ppoll,
+    libc::SYS_pselect6,
+    libc::SYS_epoll_create1,
+    libc::SYS_epoll_ctl,
+    libc::SYS_epoll_pwait,
+    libc::SYS_epoll_pwait2,
+    libc::SYS_eventfd2,
+    libc::SYS_memfd_create,
+    SYS_MEMFD_SECRET,
+    libc::SYS_mmap,
+    libc::SYS_mprotect,
+    libc::SYS_munmap,
+    libc::SYS_mremap,
+    libc::SYS_madvise,
+    libc::SYS_mlock,
+    libc::SYS_mlock2,
+    libc::SYS_munlock,
+    libc::SYS_mincore,
+    libc::SYS_brk,
+    libc::SYS_futex,
+    libc::SYS_set_robust_list,
+    libc::SYS_get_robust_list,
+    libc::SYS_rseq,
+    libc::SYS_set_tid_address,
+    libc::SYS_sched_yield,
+    libc::SYS_sched_getaffinity,
+    libc::SYS_nanosleep,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_clock_gettime,
+    libc::SYS_clock_getres,
+    libc::SYS_gettimeofday,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_sigaltstack,
+    libc::SYS_tgkill,
+    libc::SYS_getpid,
+    libc::SYS_gettid,
+    libc::SYS_getppid,
+    libc::SYS_getuid,
+    libc::SYS_geteuid,
+    libc::SYS_getgid,
+    libc::SYS_getegid,
+    libc::SYS_getrandom,
+    libc::SYS_prlimit64,
+    libc::SYS_prctl,
+    libc::SYS_capget,
+    libc::SYS_uname,
+    libc::SYS_sysinfo,
+    libc::SYS_getcwd,
+    libc::SYS_umask,
+    libc::SYS_socketpair,
+    libc::SYS_accept4,
+    libc::SYS_bind,
+    libc::SYS_listen,
+    libc::SYS_connect,
+    libc::SYS_getsockname,
+    libc::SYS_getpeername,
+    libc::SYS_getsockopt,
+    libc::SYS_setsockopt,
+    libc::SYS_sendto,
+    libc::SYS_recvfrom,
+    libc::SYS_sendmsg,
+    libc::SYS_recvmsg,
+    libc::SYS_shutdown,
+    libc::SYS_pidfd_open,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_poll,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_arch_prctl,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_open,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_stat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_lstat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_access,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_readlink,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_unlink,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_rename,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_mkdir,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_rmdir,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_getdents,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_pipe,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_dup2,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_epoll_wait,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_eventfd,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_getrlimit,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_select,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_time,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_chmod,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_link,
+];
+
+const JSET_K: u16 = 0x45;
+/// Offset of the first argument's low word in `struct seccomp_data`.
+const ARG0_LOW: u32 = 16;
+
+/// The classic BPF program [`allow_only`] sets.
+///
+/// # Errors
+///
+/// A jump that does not fit (too many calls).
+pub fn allowlist_program(
+    extra: &[libc::c_long],
+    unix_sockets: bool,
+) -> Result<Vec<libc::sock_filter>, String> {
+    // Layout: arch check, x32 check, one `JEQ` for each plain call, the argument-checked calls,
+    // then four exits. A jump to an exit is relative and a byte wide: too many calls fail here.
+    let plain: Vec<u32> = BASE.iter().chain(extra).map(|call| nr(*call)).collect();
+    let mut code: Vec<(u16, u32, Target)> = vec![
+        (LD_W_ABS, ARCH_AT, Target::Next),
+        (JEQ_K, ARCH, Target::Skip(1, 0)),
+        (RET_K, libc::SECCOMP_RET_KILL_PROCESS, Target::Next),
+        (LD_W_ABS, NR, Target::Next),
+        (JGE_K, X32_BIT, Target::To(Exit::Kill, 0)),
+    ];
+    for call in plain {
+        code.push((JEQ_K, call, Target::To(Exit::Allow, 0)));
+    }
+    // `clone` for a thread only: a new process (`fork`, `vfork`, a `clone` with no
+    // `CLONE_THREAD`) is refused. `clone3` cannot be checked (its flags are in memory), so it is
+    // refused with `ENOSYS`, which makes the C library use `clone`.
+    code.push((JEQ_K, nr(libc::SYS_clone), Target::Skip(0, 2)));
+    code.push((LD_W_ABS, ARG0_LOW, Target::Next));
+    code.push((
+        JSET_K,
+        libc::CLONE_THREAD as u32,
+        Target::To(Exit::Allow, 1),
+    ));
+    code.push((JEQ_K, nr(libc::SYS_clone3), Target::To(Exit::NoSys, 0)));
+    if unix_sockets {
+        code.push((JEQ_K, nr(libc::SYS_socket), Target::Skip(0, 2)));
+        code.push((LD_W_ABS, ARG0_LOW, Target::Next));
+        code.push((JEQ_K, libc::AF_UNIX as u32, Target::To(Exit::Allow, 0)));
+    }
+    // Falling off the end, and a failed argument check, land on the refusal.
+    let deny_at = code.len();
+    let exits = [Exit::Deny, Exit::Allow, Exit::NoSys, Exit::Kill];
+    let at = |exit: Exit| deny_at + exits.iter().position(|e| *e == exit).unwrap_or(0);
+    let mut program = Vec::with_capacity(code.len() + exits.len());
+    for (index, (opcode, k, target)) in code.iter().enumerate() {
+        let relative = |to: usize| {
+            u8::try_from(to - index - 1).map_err(|_| "the filter is too long to jump".to_owned())
+        };
+        let (jt, jf) = match *target {
+            Target::Next => (0, 0),
+            Target::Skip(jt, jf) => (jt, jf),
+            // The true branch goes to an exit; the false branch falls through (`Skip` only
+            // means "no jump") except after a `JSET`/`JEQ` that guards an argument check,
+            // where a false answer is a refusal.
+            Target::To(exit, 0) => (relative(at(exit))?, 0),
+            Target::To(exit, _) => (relative(at(exit))?, relative(deny_at)?),
+        };
+        program.push(op(*opcode, jt, jf, *k));
+    }
+    let deny = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32 & libc::SECCOMP_RET_DATA);
+    let nosys = libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32 & libc::SECCOMP_RET_DATA);
+    program.push(op(RET_K, 0, 0, deny));
+    program.push(op(RET_K, 0, 0, libc::SECCOMP_RET_ALLOW));
+    program.push(op(RET_K, 0, 0, nosys));
+    program.push(op(RET_K, 0, 0, libc::SECCOMP_RET_KILL_PROCESS));
+    Ok(program)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Deny,
+    Allow,
+    NoSys,
+    Kill,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Next,
+    /// Literal skip counts for the true and false branches.
+    Skip(u8, u8),
+    /// True goes to the exit; the second number is 0 when false falls through, else false goes
+    /// to the refusal.
+    To(Exit, u8),
+}
+
+/// Sets the allowlist on the calling thread, for it and everything it starts after: [`BASE`],
+/// `extra`, and, if `unix_sockets`, `socket` for `AF_UNIX` only. Everything else fails with
+/// `EPERM`; `clone` is allowed for threads only and `clone3` answers `ENOSYS`; another
+/// architecture or an x32 number ends the process.
+///
+/// # Errors
+///
+/// The system's error text, or an architecture the filter is not written for.
+pub fn allow_only(extra: &[libc::c_long], unix_sockets: bool) -> Result<(), String> {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return Err("no allowlist is written for this architecture".to_owned());
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let filter = allowlist_program(extra, unix_sockets)?;
+        install(&filter)
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn install(filter: &[libc::sock_filter]) -> Result<(), String> {
+    let prog = libc::sock_fprog {
+        len: u16::try_from(filter.len()).map_err(|_| "the filter is too long".to_owned())?,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments only.
+    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(format!(
+            "cannot set no_new_privs: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `prog` points at `filter`, which outlives the call; the kernel copies the program.
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &raw const prog,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "cannot set the seccomp filter: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a classic BPF program over a `seccomp_data` the way the kernel does.
+    fn run(program: &[libc::sock_filter], nr: u32, arch: u32, arg0: u64) -> u32 {
+        let load = |offset: u32| -> u32 {
+            match offset {
+                0 => nr,
+                4 => arch,
+                16 => (arg0 & 0xffff_ffff) as u32,
+                20 => (arg0 >> 32) as u32,
+                _ => 0,
+            }
+        };
+        let (mut acc, mut pc) = (0_u32, 0_usize);
+        loop {
+            let i = program[pc];
+            pc += 1;
+            match i.code {
+                LD_W_ABS => acc = load(i.k),
+                JEQ_K => pc += usize::from(if acc == i.k { i.jt } else { i.jf }),
+                JGE_K => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
+                0x45 => pc += usize::from(if acc & i.k != 0 { i.jt } else { i.jf }),
+                RET_K => return i.k,
+                other => panic!("opcode {other:#x} is not one the filter may use"),
+            }
+        }
+    }
+
+    const EPERM_RET: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+
+    #[test]
+    fn the_allowlist_allows_listed_calls_and_refuses_the_rest() {
+        let program = allowlist_program(&[libc::SYS_getpid], false).expect("builds");
+        assert_eq!(
+            run(&program, nr(libc::SYS_getpid), ARCH, 0),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&program, nr(libc::SYS_read), ARCH, 0),
+            libc::SECCOMP_RET_ALLOW,
+            "a base call"
+        );
+        for refused in [
+            libc::SYS_ptrace,
+            libc::SYS_execve,
+            libc::SYS_mount,
+            libc::SYS_bpf,
+            libc::SYS_process_vm_readv,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_io_uring_setup,
+            libc::SYS_perf_event_open,
+            libc::SYS_keyctl,
+        ] {
+            assert_eq!(
+                run(&program, nr(refused), ARCH, 0),
+                EPERM_RET,
+                "call {refused}"
+            );
+        }
+        assert_eq!(
+            run(&program, nr(libc::SYS_getpid) | 0x0100_0000, ARCH, 0),
+            EPERM_RET,
+            "no wrap-around match"
+        );
+    }
+
+    #[test]
+    fn another_architecture_and_every_x32_number_kill_the_process() {
+        let program = allowlist_program(&[], false).expect("builds");
+        for arch in [
+            0x4000_0003_u32,
+            0xC000_00B7 ^ ARCH ^ 0xC000_003E,
+            0,
+            0x4000_0028,
+        ] {
+            if arch == ARCH {
+                continue;
+            }
+            assert_eq!(
+                run(&program, nr(libc::SYS_read), arch, 0),
+                libc::SECCOMP_RET_KILL_PROCESS,
+                "arch {arch:#x}"
+            );
+        }
+        for number in [
+            X32_BIT | nr(libc::SYS_read),
+            X32_BIT | nr(libc::SYS_ptrace),
+            X32_BIT,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                run(&program, number, ARCH, 0),
+                libc::SECCOMP_RET_KILL_PROCESS,
+                "number {number:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_is_for_threads_only_and_clone3_falls_back() {
+        let program = allowlist_program(&[], false).expect("builds");
+        let thread = (libc::CLONE_THREAD | libc::CLONE_VM | libc::CLONE_SIGHAND) as u64;
+        assert_eq!(
+            run(&program, nr(libc::SYS_clone), ARCH, thread),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&program, nr(libc::SYS_clone), ARCH, libc::SIGCHLD as u64),
+            EPERM_RET,
+            "a fork"
+        );
+        assert_eq!(
+            run(&program, nr(libc::SYS_clone), ARCH, libc::CLONE_VM as u64),
+            EPERM_RET,
+            "a vfork-like clone"
+        );
+        assert_eq!(
+            run(&program, nr(libc::SYS_clone3), ARCH, 0),
+            libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32)
+        );
+        assert_eq!(run(&program, nr(libc::SYS_fork), ARCH, 0), EPERM_RET);
+        assert_eq!(run(&program, nr(libc::SYS_vfork), ARCH, 0), EPERM_RET);
+    }
+
+    #[test]
+    fn sockets_are_unix_only_and_only_where_the_profile_says() {
+        let with = allowlist_program(&[], true).expect("builds");
+        assert_eq!(
+            run(&with, nr(libc::SYS_socket), ARCH, libc::AF_UNIX as u64),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&with, nr(libc::SYS_socket), ARCH, libc::AF_INET as u64),
+            EPERM_RET
+        );
+        assert_eq!(
+            run(
+                &with,
+                nr(libc::SYS_socket),
+                ARCH,
+                (1_u64 << 32) | libc::AF_INET as u64
+            ),
+            EPERM_RET,
+            "high bits do not hide the family"
+        );
+        let without = allowlist_program(&[], false).expect("builds");
+        assert_eq!(
+            run(&without, nr(libc::SYS_socket), ARCH, libc::AF_UNIX as u64),
+            EPERM_RET
+        );
+    }
+
+    #[test]
+    fn the_program_fits_the_jump_limit_with_a_large_extra_list() {
+        let many: Vec<libc::c_long> = (0..40).map(|n| 1000 + n).collect();
+        assert!(allowlist_program(&many, true).is_ok());
+        let too_many: Vec<libc::c_long> = (0..400).map(|n| 1000 + n).collect();
+        assert!(allowlist_program(&too_many, true).is_err());
+    }
 
     /// `process_vm_readv` of this process's own memory.
     fn read_own() -> std::io::Result<usize> {
@@ -148,5 +610,49 @@ mod tests {
         .expect("the filtered thread");
         // This thread was never filtered.
         assert_eq!(read_own().expect("still allowed here"), 8);
+    }
+
+    /// `mount` of a path that does not exist: the kernel answers `ENOENT` when the call gets
+    /// through the filter and `EPERM` when the filter stops it.
+    fn mount_nowhere() -> i32 {
+        let none = c"none";
+        let target = c"/crypthix-no-such-folder";
+        // SAFETY: valid C strings; the target does not exist, so nothing is mounted.
+        let rc = unsafe {
+            libc::mount(
+                none.as_ptr(),
+                target.as_ptr(),
+                none.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, -1);
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .expect("an errno")
+    }
+
+    #[test]
+    fn a_call_a_profile_adds_gets_through_and_the_same_call_without_it_does_not() {
+        let with = std::thread::spawn(|| {
+            assert_eq!(
+                mount_nowhere(),
+                libc::ENOENT,
+                "the kernel's own answer before"
+            );
+            allow_only(&[libc::SYS_mount], false).expect("set");
+            mount_nowhere()
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(with, libc::ENOENT, "the added call reached the kernel");
+        let without = std::thread::spawn(|| {
+            allow_only(&[], false).expect("set");
+            mount_nowhere()
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(without, libc::EPERM, "the filter stopped it");
     }
 }

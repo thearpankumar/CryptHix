@@ -1,0 +1,282 @@
+//! One call that sets a process's whole sandbox: no new privileges, Landlock, then a seccomp
+//! allowlist (O2, M-13, M-29, M-56).
+
+use crate::landlock::{self, Enforcement, Rules};
+
+/// A group of system calls a process may add to the base list. A closed list, so no profile can
+/// name a call such as `ptrace` or `execve`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Extra {
+    /// `wait4` and `waitid`: a process that waits for the children it started before its
+    /// sandbox.
+    WaitForChildren,
+    /// `fgetxattr`: the extended attributes (the IMA signature) of a descriptor it holds.
+    DescriptorAttributes,
+    /// `mount`, `umount2` and `openat2`: the root helper, which mounts a user's vault and
+    /// opens its mount point through no link.
+    Mounting,
+}
+
+impl Extra {
+    fn calls(self) -> &'static [libc::c_long] {
+        match self {
+            Extra::WaitForChildren => &[libc::SYS_wait4, libc::SYS_waitid],
+            Extra::DescriptorAttributes => &[libc::SYS_fgetxattr],
+            Extra::Mounting => &[libc::SYS_mount, libc::SYS_umount2, libc::SYS_openat2],
+        }
+    }
+}
+
+/// What a process needs: the disk it may reach and the system calls it may make.
+#[derive(Clone, Debug)]
+pub struct Profile {
+    /// Names the process in error texts.
+    pub name: &'static str,
+    /// The disk rules, or `None` for a process that cannot have any (the helper: Landlock
+    /// refuses mounting).
+    pub disk: Option<Rules>,
+    /// The system calls beyond [`crate::seccomp::BASE`] this process may make.
+    pub extra: &'static [Extra],
+    /// Whether the process may make a socket of its own (a Unix socket only).
+    pub unix_sockets: bool,
+    /// Refuse to start where Landlock is not fully available (the unit or config says so).
+    pub require_landlock: bool,
+}
+
+/// What a process is now bound by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    /// How much of the disk rules the kernel enforces.
+    pub landlock: Enforcement,
+    /// Whether `PR_SET_NO_NEW_PRIVS` is set.
+    pub no_new_privs: bool,
+    /// Whether the seccomp allowlist is set.
+    pub seccomp: bool,
+}
+
+/// What `/proc` says about a thread's sandbox.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Observed {
+    /// The `NoNewPrivs` line.
+    pub no_new_privs: bool,
+    /// The `Seccomp` line: 2 is a filter.
+    pub seccomp_mode: u32,
+}
+
+/// Sets the sandbox on the calling thread, for it and everything it starts after: no new
+/// privileges, then the Landlock rules, then the seccomp allowlist. Call it after the setup that
+/// needs more (opening, binding, starting other processes) and before the first byte of
+/// untrusted input. Nothing is applied if Landlock is required and not fully there.
+///
+/// # Errors
+///
+/// The system's error text, or Landlock missing where `require_landlock` says it is needed.
+pub fn apply(profile: &Profile) -> Result<Applied, String> {
+    if profile.require_landlock && profile.disk.is_some() {
+        match landlock::abi_version() {
+            Some(abi) if abi >= landlock::NEWEST_USED => {}
+            Some(abi) => {
+                return Err(format!(
+                    "{}: Landlock is required and the kernel's ABI is {abi}, below {}",
+                    profile.name,
+                    landlock::NEWEST_USED
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{}: Landlock is required and not available",
+                    profile.name
+                ));
+            }
+        }
+    }
+    let landlock = match &profile.disk {
+        Some(rules) => {
+            landlock::apply(rules)
+                .map_err(|e| format!("{}: {e}", profile.name))?
+                .enforcement
+        }
+        None => Enforcement::NotUsed,
+    };
+    let calls: Vec<libc::c_long> = profile
+        .extra
+        .iter()
+        .flat_map(|e| e.calls())
+        .copied()
+        .collect();
+    crate::seccomp::allow_only(&calls, profile.unix_sockets)
+        .map_err(|e| format!("{}: {e}", profile.name))?;
+    Ok(Applied {
+        landlock,
+        no_new_privs: true,
+        seccomp: true,
+    })
+}
+
+/// Reads the sandbox state of the calling thread from `/proc/thread-self/status`.
+///
+/// # Errors
+///
+/// The text that could not be read or understood.
+pub fn observe() -> Result<Observed, String> {
+    let status = std::fs::read_to_string("/proc/thread-self/status")
+        .map_err(|e| format!("cannot read the thread's status: {}", e.kind()))?;
+    parse_status(&status)
+}
+
+/// Parses the `NoNewPrivs` and `Seccomp` lines of a `status` file.
+///
+/// # Errors
+///
+/// The line that is missing or not a number.
+pub fn parse_status(status: &str) -> Result<Observed, String> {
+    let field = |name: &str| -> Result<u32, String> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .ok_or_else(|| format!("no {name} line"))?
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("{name} is not a number"))
+    };
+    Ok(Observed {
+        no_new_privs: field("NoNewPrivs")? == 1,
+        seccomp_mode: field("Seccomp")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketType, socket};
+
+    use super::*;
+
+    #[test]
+    fn parse_status_reads_the_two_lines_and_refuses_anything_else() {
+        let ok = parse_status("Name:\tx\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n")
+            .expect("parses");
+        assert_eq!(
+            ok,
+            Observed {
+                no_new_privs: true,
+                seccomp_mode: 2
+            }
+        );
+        let off = parse_status("NoNewPrivs:\t0\nSeccomp:\t0\n").expect("parses");
+        assert_eq!(
+            off,
+            Observed {
+                no_new_privs: false,
+                seccomp_mode: 0
+            }
+        );
+        assert!(parse_status("Seccomp:\t2\n").is_err());
+        assert!(parse_status("NoNewPrivs:\t1\n").is_err());
+        assert!(parse_status("NoNewPrivs:\tx\nSeccomp:\t2\n").is_err());
+        assert!(parse_status("").is_err());
+    }
+
+    fn profile(unix_sockets: bool, require_landlock: bool) -> Profile {
+        Profile {
+            name: "test",
+            // The tests read their own status from /proc afterwards.
+            disk: Some(Rules {
+                read: vec!["/proc".into()],
+                ..Rules::default()
+            }),
+            extra: &[],
+            unix_sockets,
+            require_landlock,
+        }
+    }
+
+    #[test]
+    fn the_sandbox_sets_no_new_privs_and_a_filter_and_refuses_what_it_should() {
+        std::thread::spawn(|| {
+            let before = observe().expect("observes");
+            assert_eq!(before.seccomp_mode, 0);
+            let applied = apply(&profile(false, false)).expect("applies");
+            assert!(applied.no_new_privs && applied.seccomp);
+            assert_eq!(
+                observe().expect("observes"),
+                Observed {
+                    no_new_privs: true,
+                    seccomp_mode: 2
+                }
+            );
+            // A network socket is refused, a Unix one too without `unix_sockets`.
+            let tcp = socket(AddressFamily::INET, SocketType::STREAM, None);
+            assert_eq!(tcp.expect_err("refused"), Errno::PERM);
+            let unix = socket(AddressFamily::UNIX, SocketType::STREAM, None);
+            assert_eq!(unix.expect_err("refused"), Errno::PERM);
+            // A new process is refused: `fork` and `execve` both.
+            let refused = std::process::Command::new("/bin/true")
+                .spawn()
+                .expect_err("no exec");
+            assert!(refused.raw_os_error().is_some());
+            // A thread is still allowed, and the filter holds in it.
+            let inner = std::thread::spawn(|| observe().expect("observes"))
+                .join()
+                .expect("thread");
+            assert_eq!(inner.seccomp_mode, 2);
+        })
+        .join()
+        .expect("the sandboxed thread");
+    }
+
+    #[test]
+    fn a_process_that_may_use_unix_sockets_gets_unix_and_nothing_else() {
+        std::thread::spawn(|| {
+            apply(&profile(true, false)).expect("applies");
+            socket(AddressFamily::UNIX, SocketType::STREAM, None).expect("unix socket refused");
+            let tcp = socket(AddressFamily::INET, SocketType::STREAM, None);
+            assert_eq!(tcp.expect_err("refused"), Errno::PERM);
+            let raw = socket(AddressFamily::NETLINK, SocketType::RAW, None);
+            assert_eq!(raw.expect_err("refused"), Errno::PERM);
+        })
+        .join()
+        .expect("the sandboxed thread");
+    }
+
+    #[test]
+    fn a_profile_that_requires_landlock_refuses_where_it_is_missing_and_never_runs_weaker() {
+        std::thread::spawn(|| {
+            let abi = landlock::abi_version();
+            let result = apply(&profile(false, true));
+            match abi {
+                Some(abi) if abi >= landlock::NEWEST_USED => {
+                    assert_eq!(result.expect("applies").landlock, Enforcement::Full);
+                }
+                _ => {
+                    assert!(
+                        result.is_err(),
+                        "ran with weaker Landlock though it was required"
+                    );
+                    // Nothing was applied: no filter either.
+                    assert_eq!(observe().expect("observes").seccomp_mode, 0);
+                }
+            }
+        })
+        .join()
+        .expect("the thread");
+    }
+
+    #[test]
+    fn a_profile_with_no_disk_rules_uses_no_landlock_and_still_sets_the_filter() {
+        std::thread::spawn(|| {
+            let mut given = profile(false, true);
+            given.disk = None;
+            let applied = apply(&given).expect("applies");
+            assert_eq!(applied.landlock, Enforcement::NotUsed);
+            assert!(applied.seccomp);
+            assert!(
+                std::fs::read("/etc/hostname").is_ok()
+                    || !std::path::Path::new("/etc/hostname").exists()
+            );
+        })
+        .join()
+        .expect("thread");
+    }
+}

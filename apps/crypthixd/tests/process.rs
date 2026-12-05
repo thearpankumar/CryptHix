@@ -207,6 +207,30 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() 
             "the decider passes on a capability ({set})"
         );
     }
+    // O2: every process, the front and the key holder too, has no_new_privs and a filter, and
+    // the status says what each is bound by.
+    for pid in [daemon.child.id(), child_as(daemon.child.id(), "key-holder")] {
+        assert_eq!(status_field(pid, "Seccomp"), "2", "the filter of {pid}");
+        assert_eq!(
+            status_field(pid, "NoNewPrivs"),
+            "1",
+            "no_new_privs of {pid}"
+        );
+    }
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        let Some(crypthix_api::json::Value::Str(text)) =
+            status.fields.get(&format!("sandbox_{name}"))
+        else {
+            panic!("no sandbox_{name} in the status: {:?}", status.fields);
+        };
+        assert!(
+            text.contains("no_new_privs")
+                && text.contains("seccomp allowlist")
+                && text.contains("landlock"),
+            "{name}: {text}"
+        );
+    }
     let mount_process = child_as(daemon.child.id(), "mount-server");
     for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
         assert_eq!(
@@ -215,6 +239,36 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() 
             "the mount process holds a capability ({set})"
         );
     }
+}
+
+/// O2: each process sets its sandbox after the setup that needs more and before it reads a byte
+/// of untrusted input or starts a thread (the rules hold for the thread that sets them and what
+/// it starts afterwards). Read from the sources, since the order is the property.
+#[test]
+fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threads() {
+    let before = |source: &str, first: &str, second: &str| {
+        let a = source.find(first).unwrap_or_else(|| panic!("no {first}"));
+        let b = source.find(second).unwrap_or_else(|| panic!("no {second}"));
+        assert!(a < b, "{first} must come before {second}");
+    };
+    let holder = include_str!("../src/holder.rs");
+    let run = holder.split("pub fn run_with").nth(1).expect("run_with");
+    before(run, "startup::begin", "crate::sandbox::apply");
+    before(run, "crate::sandbox::apply", "recv_frame");
+    before(run, "crate::sandbox::apply", "thread::Builder");
+    let mount = include_str!("../src/mountproc.rs");
+    let run = mount.split("pub fn run(").nth(1).expect("run");
+    before(run, "drop_all_capabilities", "crate::sandbox::apply");
+    before(run, "crate::sandbox::apply", "recv_frame");
+    let decider = include_str!("../src/decider.rs");
+    let run = decider.split("pub fn run(").nth(1).expect("run");
+    before(run, "crate::sandbox::apply", "recv_frame");
+    let front = include_str!("../src/front.rs");
+    let run = front.split("pub fn run(").nth(1).expect("run");
+    before(run, "start_child(\"key-holder\"", "front_sandbox(config)");
+    before(run, "bind(&config.socket", "front_sandbox(config)");
+    before(run, "front_sandbox(config)", "start_watchers(");
+    before(run, "front_sandbox(config)", "accept_loop(");
 }
 
 /// A field of `/proc/<pid>/status`.

@@ -58,6 +58,8 @@ pub struct Config {
     pub store_root: PathBuf,
     /// The socket (`/run/crypthix/api.sock`).
     pub socket: PathBuf,
+    /// Refuse to start where Landlock is not fully available, in any process (O2).
+    pub require_landlock: bool,
 }
 
 /// Who holds the connection slots: one pool for all connections and a share of it for each user.
@@ -141,6 +143,8 @@ struct Front {
     socket: PathBuf,
     control: Mutex<UnixStream>,
     slots: Mutex<Slots>,
+    /// What each process's sandbox is and lacks, for `status`: (name, what, gap).
+    sandboxes: Vec<(&'static str, String, String)>,
 }
 
 impl Front {
@@ -202,7 +206,10 @@ fn bind(socket: &Path, daemon_uid: u32) -> Result<UnixListener, String> {
 
 /// Starts the key holder (`role` `key-holder`), the mount process (`mount-server`) or the
 /// decider (`decider`), each with `exec`, and waits for it to report that it is ready.
-fn start_child(role: &str, root: &Path) -> Result<(std::process::Child, UnixStream), String> {
+/// A started process: the child, the front's end of its channel and what its sandbox is.
+type Started = (std::process::Child, UnixStream, (String, String));
+
+fn start_child(role: &str, root: &Path, require_landlock: bool) -> Result<Started, String> {
     let name = match role {
         "key-holder" => "the key holder",
         "decider" => "the decider",
@@ -210,10 +217,12 @@ fn start_child(role: &str, root: &Path) -> Result<(std::process::Child, UnixStre
     };
     let (mine, theirs) = UnixStream::pair().map_err(|e| format!("socket pair: {}", e.kind()))?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {}", e.kind()))?;
-    let mut child = Command::new(exe)
-        .arg(role)
-        .arg("--store-root")
-        .arg(root)
+    let mut command = Command::new(exe);
+    command.arg(role).arg("--store-root").arg(root);
+    if require_landlock {
+        command.arg(crate::sandbox::REQUIRE_LANDLOCK_ARGUMENT);
+    }
+    let mut child = command
         .env_clear()
         .stdin(Stdio::from(OwnedFd::from(theirs)))
         .stdout(Stdio::null())
@@ -228,7 +237,19 @@ fn start_child(role: &str, root: &Path) -> Result<(std::process::Child, UnixStre
     mine.set_read_timeout(None)
         .map_err(|e| format!("{}", e.kind()))?;
     match ready {
-        Some(reply) if reply.ok => Ok((child, mine)),
+        Some(reply) if reply.ok => {
+            let text = |name: &str| {
+                reply.fields.iter().find_map(|(key, value)| match value {
+                    Field::Str(text) if key == name => Some(text.clone()),
+                    _ => None,
+                })
+            };
+            let sandbox = (
+                text("sandbox").unwrap_or_default(),
+                text("sandbox_gap").unwrap_or_default(),
+            );
+            Ok((child, mine, sandbox))
+        }
         Some(reply) => {
             let _ = child.wait();
             Err(reply.message)
@@ -309,10 +330,17 @@ fn render(id: u64, reply: &HolderReply) -> Vec<u8> {
 fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
     let memory = crypthix_crypto::secure_mem::status();
     let bpf = read_lsm();
+    let gaps: Vec<String> = front
+        .sandboxes
+        .iter()
+        .filter(|(_, _, gap)| !gap.is_empty())
+        .map(|(_, _, gap)| gap.clone())
+        .collect();
     let report = determine(&Evidence {
         bpf_lsm_active: bpf,
+        sandbox_gaps: gaps,
     });
-    vec![
+    let mut fields = vec![
         (
             "mode".to_owned(),
             Field::Str(report.mode.as_str().to_owned()),
@@ -337,7 +365,12 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
                     .is_ok_and(|d| d.dumpable || d.core_limit != Some(0)),
             ),
         ),
-    ]
+    ];
+    // What each process is bound by (O2).
+    for (name, what, _) in &front.sandboxes {
+        fields.push((format!("sandbox_{name}"), Field::Str(what.clone())));
+    }
+    fields
 }
 
 fn refuse(stream: &UnixStream, code: ErrorCode, message: &str) {
@@ -518,13 +551,12 @@ fn start_admin(decider_channel: &UnixStream) -> Result<UnixStream, String> {
     Ok(holder_end)
 }
 
-/// Any of the three processes lost stops the daemon: a mount cannot be served without all three.
-fn watch(front: &Arc<Front>, holder: Child, mounter: Child, decider: Child) -> Result<(), String> {
-    for (name, mut process) in [
-        ("holder-watch", holder),
-        ("mount-watch", mounter),
-        ("decider-watch", decider),
-    ] {
+/// Any process lost stops the daemon: a mount cannot be served without all three.
+fn start_watchers(
+    front: &Arc<Front>,
+    processes: [(&'static str, Child); 3],
+) -> Result<(), String> {
+    for (name, mut process) in processes {
         let watcher = Arc::clone(front);
         std::thread::Builder::new()
             .name(name.to_owned())
@@ -537,8 +569,23 @@ fn watch(front: &Arc<Front>, holder: Child, mounter: Child, decider: Child) -> R
     Ok(())
 }
 
-/// Serves each connection on a thread of its own, within the limits.
-fn accept(front: &Arc<Front>, listener: &UnixListener) {
+/// Sets the front's own sandbox and says what it is and lacks.
+fn front_sandbox(config: &Config) -> Result<(String, String), String> {
+    let profile = crate::sandbox::profile(
+        crate::sandbox::Role::Front,
+        &config.store_root,
+        Some(&config.socket),
+        config.require_landlock,
+    );
+    let applied = crate::sandbox::apply(&profile)?;
+    Ok((
+        crate::sandbox::describe(&applied),
+        crate::sandbox::gap("the front", &applied).unwrap_or_default(),
+    ))
+}
+
+/// Accepts callers for as long as the listener lives.
+fn accept_loop(front: &Arc<Front>, listener: &UnixListener) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             std::thread::sleep(ACCEPT_REST);
@@ -589,7 +636,9 @@ pub fn run(config: &Config) -> Result<(), String> {
     // keeps the grant; the front then drops it before it starts a thread or another process
     // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
     // and the key holder are started without it.
-    let (mut decider, decider_channel) = start_child("decider", &config.store_root)?;
+    let require = config.require_landlock;
+    let (mut decider, decider_channel, decider_box) =
+        start_child("decider", &config.store_root, require)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
         stop_all(&mut [&mut decider]);
         return Err(reason);
@@ -601,13 +650,14 @@ pub fn run(config: &Config) -> Result<(), String> {
             return Err(reason);
         }
     };
-    let (mut mounter, mount_channel) = match start_child("mount-server", &config.store_root) {
-        Ok(started) => started,
-        Err(reason) => {
-            stop_all(&mut [&mut decider]);
-            return Err(reason);
-        }
-    };
+    let (mut mounter, mount_channel, mount_box) =
+        match start_child("mount-server", &config.store_root, require) {
+            Ok(started) => started,
+            Err(reason) => {
+                stop_all(&mut [&mut decider]);
+                return Err(reason);
+            }
+        };
     // The mount process's channel to the decider; the front keeps no end of it.
     if let Err(e) = send_frame(
         &mount_channel,
@@ -618,13 +668,14 @@ pub fn run(config: &Config) -> Result<(), String> {
         return Err(format!("passing on the decider: {}", e.kind()));
     }
     drop(decider_channel);
-    let (mut child, control) = match start_child("key-holder", &config.store_root) {
-        Ok(started) => started,
-        Err(reason) => {
-            stop_all(&mut [&mut decider, &mut mounter]);
-            return Err(reason);
-        }
-    };
+    let (mut child, control, holder_box) =
+        match start_child("key-holder", &config.store_root, require) {
+            Ok(started) => started,
+            Err(reason) => {
+                stop_all(&mut [&mut decider, &mut mounter]);
+                return Err(reason);
+            }
+        };
     // The key holder's channel to the mount process; the front keeps no end of it.
     if let Err(e) = send_frame(&control, MOUNT_MARKER, &[mount_channel.as_fd()]) {
         stop_all(&mut [&mut decider, &mut mounter, &mut child]);
@@ -647,14 +698,39 @@ pub fn run(config: &Config) -> Result<(), String> {
             return Err(reason);
         }
     };
+    // The front's own sandbox: after the children and the socket, which need more, and before
+    // any thread, since the rules hold for the calling thread and what it starts, and before the
+    // first byte of a caller's.
+    let front_box = match front_sandbox(config) {
+        Ok(sandbox) => sandbox,
+        Err(reason) => {
+            stop_all(&mut [&mut decider, &mut mounter, &mut child]);
+            let _ = std::fs::remove_file(&config.socket);
+            return Err(reason);
+        }
+    };
+    let sandboxes = vec![
+        ("front", front_box.0, front_box.1),
+        ("key_holder", holder_box.0, holder_box.1),
+        ("mount_process", mount_box.0, mount_box.1),
+        ("decider", decider_box.0, decider_box.1),
+    ];
     let front = Arc::new(Front {
         root,
         socket: config.socket.clone(),
         control: Mutex::new(control),
         slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
+        sandboxes,
     });
-    watch(&front, child, mounter, decider)?;
-    accept(&front, &listener);
+    start_watchers(
+        &front,
+        [
+            ("holder-watch", child),
+            ("mount-watch", mounter),
+            ("decider-watch", decider),
+        ],
+    )?;
+    accept_loop(&front, &listener);
     Ok(())
 }
 
@@ -735,6 +811,7 @@ mod tests {
             socket: root.join("unused.sock"),
             control: Mutex::new(control),
             slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
+            sandboxes: Vec::new(),
         });
         let (client, served) = UnixStream::pair().expect("pair");
         client

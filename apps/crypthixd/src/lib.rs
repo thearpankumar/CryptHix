@@ -33,4 +33,6 @@ pub mod polkit;
 #[cfg(target_os = "linux")]
 pub mod prompts;
 #[cfg(target_os = "linux")]
+pub mod sandbox;
+#[cfg(target_os = "linux")]
 pub mod startup;

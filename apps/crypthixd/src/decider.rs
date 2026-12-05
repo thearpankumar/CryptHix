@@ -216,7 +216,7 @@ pub fn drop_inherited_capabilities() -> Result<(), String> {
 ///
 /// The reason it could not start, also sent on the channel, or a message that is not a
 /// question of the mount process's.
-pub fn run(store_root: PathBuf) -> Result<(), String> {
+pub fn run(store_root: PathBuf, require_landlock: bool) -> Result<(), String> {
     let control = UnixStream::from(
         std::io::stdin()
             .as_fd()
@@ -226,13 +226,21 @@ pub fn run(store_root: PathBuf) -> Result<(), String> {
     // The capability stays effective for reading /proc; nothing this process starts gets it.
     let started = crypthix_hardening::process::harden()
         .and_then(|()| drop_inherited_capabilities())
-        .and_then(|()| crypthix_hardening::seccomp::deny_process_access());
+        .and_then(|()| {
+            let profile = crate::sandbox::profile(
+                crate::sandbox::Role::Decider,
+                &store_root,
+                None,
+                require_landlock,
+            );
+            crate::sandbox::apply(&profile)
+        });
     let ready = match &started {
-        Ok(()) => HolderReply {
+        Ok(applied) => HolderReply {
             ok: true,
             code: None,
             message: String::new(),
-            fields: Vec::new(),
+            fields: crate::sandbox::ready_fields("the decider", applied),
         },
         Err(reason) => HolderReply::failure(ErrorCode::Startup, reason),
     };

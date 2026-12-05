@@ -30,6 +30,9 @@ impl Mode {
 pub struct Evidence {
     /// Whether `bpf` is in the active LSM list.
     pub bpf_lsm_active: bool,
+    /// What the processes' sandboxes lack (Landlock missing or partial), one sentence each
+    /// (O2): the mode says so and never runs weaker in silence.
+    pub sandbox_gaps: Vec<String>,
 }
 
 /// The mode and what is missing.
@@ -44,11 +47,12 @@ pub struct Report {
 /// Decides the mode.
 #[must_use]
 pub fn determine(evidence: &Evidence) -> Report {
-    let mut missing = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     if !evidence.bpf_lsm_active {
-        missing.push("BPF-LSM is not active");
+        missing.push("BPF-LSM is not active".to_owned());
     }
-    missing.push("no root helper is attached with its BPF guard loaded");
+    missing.push("no root helper is attached with its BPF guard loaded".to_owned());
+    missing.extend(evidence.sandbox_gaps.iter().cloned());
     Report {
         mode: Mode::Degraded,
         why: missing.join("; "),
@@ -63,14 +67,38 @@ mod tests {
     fn the_mode_is_degraded_whatever_the_kernel_shows_and_says_why() {
         let with_bpf = determine(&Evidence {
             bpf_lsm_active: true,
+            sandbox_gaps: Vec::new(),
         });
         assert_eq!(with_bpf.mode, Mode::Degraded);
         assert!(with_bpf.why.contains("root helper"), "{}", with_bpf.why);
         assert!(!with_bpf.why.contains("BPF-LSM is not active"));
         let without = determine(&Evidence {
             bpf_lsm_active: false,
+            sandbox_gaps: Vec::new(),
         });
         assert_eq!(without.mode, Mode::Degraded);
         assert!(without.why.contains("BPF-LSM") && without.why.contains("root helper"));
+    }
+
+    #[test]
+    fn a_sandbox_gap_is_named_in_the_reason_and_none_adds_nothing() {
+        let gaps = vec!["Landlock is unavailable for the decider".to_owned()];
+        let report = determine(&Evidence {
+            bpf_lsm_active: true,
+            sandbox_gaps: gaps,
+        });
+        assert_eq!(report.mode, Mode::Degraded);
+        assert!(
+            report
+                .why
+                .contains("Landlock is unavailable for the decider"),
+            "{}",
+            report.why
+        );
+        let clean = determine(&Evidence {
+            bpf_lsm_active: true,
+            sandbox_gaps: Vec::new(),
+        });
+        assert!(!clean.why.contains("Landlock"), "{}", clean.why);
     }
 }

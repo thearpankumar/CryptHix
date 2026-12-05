@@ -219,3 +219,58 @@ fn the_socket_goes_only_in_a_folder_that_nobody_else_can_change() {
     let said = refused_start(&store, &real.join("../real/h.sock"));
     assert!(said.contains("socket"), "{said}");
 }
+
+/// O2: once it listens the helper has no new privileges and a seccomp allowlist (it has no
+/// Landlock rules: Landlock refuses the mount calls of a sandboxed process), and still answers.
+#[test]
+fn the_helper_runs_under_no_new_privs_and_a_filter_and_still_answers() {
+    let dir = scratch("sandbox");
+    let store = dir.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.join("h.sock");
+    let helper = start(&store, &socket);
+    let pid = helper.0.id();
+    let field = |name: &str| {
+        fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix(&format!("{name}:"))
+                    .map(|v| v.trim().to_owned())
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(field("NoNewPrivs"), "1");
+    assert_eq!(field("Seccomp"), "2");
+    // It still answers, through the checks that open the mount point and read the store: a
+    // mount point the human does not own is refused with its reason, nothing is mounted.
+    let human = me() + 1;
+    fs::create_dir(store.join(human.to_string())).unwrap();
+    fs::set_permissions(
+        store.join(human.to_string()),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let point = dir.join("vault");
+    fs::create_dir(&point).unwrap();
+    let path = point.to_str().unwrap().as_bytes();
+    let refused = request_mount(&socket, human, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::BadMountpoint)),
+        "{refused:?}"
+    );
+    let refused = request_unmount(&socket, human, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::NotMounted)),
+        "{refused:?}"
+    );
+    let source = include_str!("../src/run.rs");
+    let listen = source.find("let listener = listen(").unwrap();
+    let sandbox = source.find("sandbox::apply").unwrap();
+    let accept = source.find("listener.incoming()").unwrap();
+    assert!(
+        listen < sandbox && sandbox < accept,
+        "the sandbox comes after the setup and before the first request"
+    );
+}

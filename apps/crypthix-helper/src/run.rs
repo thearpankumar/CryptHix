@@ -119,6 +119,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Err("the store belongs to root: the daemon has a user of its own".to_owned());
     }
     let listener = listen(&args, owner)?;
+    // After the setup that needs more (the socket) and before the first request. No Landlock: it
+    // refuses the mount calls of a sandboxed process, so the helper has no disk rules; the
+    // allowlist takes away `execve`, `fork`, `ptrace`, `bpf` and everything else it does not use,
+    // and keeps `mount`, `umount2` and `openat2` (O2, M-57).
+    crypthix_hardening::sandbox::apply(&crypthix_hardening::sandbox::Profile {
+        name: "the root helper",
+        disk: None,
+        extra: &[crypthix_hardening::sandbox::Extra::Mounting],
+        unix_sockets: false,
+        require_landlock: false,
+    })?;
     let mut helper = Helper::new(
         HelperConfig {
             store_root: args.store,

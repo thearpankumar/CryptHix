@@ -5,8 +5,12 @@
 //! the calls that reach into another process's memory ([`seccomp`]).
 
 #[cfg(target_os = "linux")]
+pub mod landlock;
+#[cfg(target_os = "linux")]
 pub mod peer;
 #[cfg(target_os = "linux")]
 pub mod process;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod seccomp;

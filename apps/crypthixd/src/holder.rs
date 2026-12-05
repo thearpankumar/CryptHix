@@ -1676,8 +1676,8 @@ fn session(shared: &Arc<Shared>, stream: &UnixStream) {
 /// # Errors
 ///
 /// The reason the holder could not start, also sent to the front.
-pub fn run(store_root: PathBuf) -> Result<(), String> {
-    run_with(store_root, PathBuf::from(HELPER_SOCKET))
+pub fn run(store_root: PathBuf, require_landlock: bool) -> Result<(), String> {
+    run_with(store_root, PathBuf::from(HELPER_SOCKET), require_landlock)
 }
 
 /// Where the root helper listens.
@@ -1688,7 +1688,11 @@ pub const HELPER_SOCKET: &str = "/run/crypthix-helper/helper.sock";
 /// # Errors
 ///
 /// As [`run`].
-pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
+pub fn run_with(
+    store_root: PathBuf,
+    helper: PathBuf,
+    require_landlock: bool,
+) -> Result<(), String> {
     use std::os::fd::AsFd;
     let control = UnixStream::from(
         std::io::stdin()
@@ -1696,10 +1700,20 @@ pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
             .try_clone_to_owned()
             .map_err(|e| format!("no control channel: {}", e.kind()))?,
     );
+    // Secret memory first, then the sandbox: it refuses the calls and files that setup needs.
     let started = crypthix_hardening::process::drop_all_capabilities()
-        .and_then(|()| startup::begin().map(|_| ()).map_err(|e| e.0));
+        .and_then(|()| startup::begin().map(|_| ()).map_err(|e| e.0))
+        .and_then(|()| {
+            let profile = crate::sandbox::profile(
+                crate::sandbox::Role::KeyHolder,
+                &store_root,
+                None,
+                require_landlock,
+            );
+            crate::sandbox::apply(&profile)
+        });
     let ready = match &started {
-        Ok(()) => success(Vec::new()),
+        Ok(applied) => success(crate::sandbox::ready_fields("the key holder", applied)),
         Err(reason) => fail(ErrorCode::Startup, reason),
     };
     send_reply(&control, &ready).map_err(|e| format!("control channel: {}", e.kind()))?;

@@ -141,7 +141,11 @@ fn serve(
 ///
 /// The reason it could not start, also sent on the channel, or a message that is not an order
 /// of the key holder's.
-pub fn run(_store_root: PathBuf) -> Result<(), String> {
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the same signature as the other processes' mains"
+)]
+pub fn run(store_root: PathBuf, require_landlock: bool) -> Result<(), String> {
     let control = UnixStream::from(
         std::io::stdin()
             .as_fd()
@@ -152,9 +156,17 @@ pub fn run(_store_root: PathBuf) -> Result<(), String> {
     // threads started after.
     let started = crypthix_hardening::process::drop_all_capabilities()
         .and_then(|()| crypthix_hardening::process::harden())
-        .and_then(|()| crypthix_hardening::seccomp::deny_process_access());
+        .and_then(|()| {
+            let profile = crate::sandbox::profile(
+                crate::sandbox::Role::MountProcess,
+                &store_root,
+                None,
+                require_landlock,
+            );
+            crate::sandbox::apply(&profile)
+        });
     let ready = match &started {
-        Ok(()) => success(Vec::new()),
+        Ok(applied) => success(crate::sandbox::ready_fields("the mount process", applied)),
         Err(reason) => fail(ErrorCode::Startup, reason),
     };
     send_reply(&control, &ready).map_err(|e| format!("channel: {}", e.kind()))?;
