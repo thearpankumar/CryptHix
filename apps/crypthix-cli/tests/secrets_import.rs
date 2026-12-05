@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use common::{PASSPHRASE, pass, run, target_dir, text, vault, vault_folder};
 use crypthix_cli::error::CliError;
 use crypthix_cli::secrets_import::{
-    BATCH_FILES, MAX_IMPORT_BYTES, OVERWRITE_WARNING, Outcome, Step, Target, import,
+    BATCH_BYTES, BATCH_FILES, MAX_IMPORT_BYTES, OVERWRITE_WARNING, Outcome, Step, Target, import,
 };
 use crypthix_cli::session::{Opened, Trust, open_vault, parse_hex16};
 use crypthix_core::blob::ObjectClass;
@@ -21,6 +21,7 @@ use crypthix_core::write::Change;
 use crypthix_crypto::key::Passphrase;
 use crypthix_keys::Credential;
 use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock};
+use crypthix_testkit::{Fault, FaultBackend, ReadLie};
 use crypthix_types::id::VaultId;
 use crypthix_vault::read::{FileRead, read_file_of};
 
@@ -520,33 +521,146 @@ fn a_commit_that_fails_removes_nothing() {
     write(&key, b"K=1\n", 0o600);
     let before = held.seq();
     let (result, ..) = held.run(&home, std::slice::from_ref(&key));
-    assert!(result.is_err() || result.as_ref().is_ok_and(|o| o.imported == 0));
+    let error = result.expect_err("the commit is refused, not skipped");
+    assert!(!error.to_string().contains("K=1"), "{error}");
     assert_eq!(held.seq(), before);
     assert_eq!(fs::read(&key).expect("kept"), b"K=1\n");
 }
 
-#[test]
-fn many_files_go_in_a_few_commits() {
-    let store = vault("import-batches");
+/// Imports `count` files of `size` bytes each and returns the number of roots it made.
+fn roots_made_for(name: &str, count: usize, size: usize) -> u64 {
+    let store = vault(name);
     let mut held = open(&store);
-    let home = folder("import-batches-home");
-    let count = BATCH_FILES + 3;
+    let home = folder(&format!("{name}-home"));
     let files: Vec<PathBuf> = (0..count)
         .map(|n| {
             let path = home.join(format!("s{n}.env"));
-            write(&path, format!("N={n}\n").as_bytes(), 0o600);
+            let mut bytes = format!("N={n}\n").into_bytes();
+            bytes.resize(size, b'x');
+            write(&path, &bytes, 0o600);
             path
         })
         .collect();
     let before = held.seq();
     let (result, ..) = held.run(&home, &files);
     assert_eq!(result.expect("imports").imported, count);
-    assert_eq!(held.seq(), before + 2, "two batches, two roots");
     for (n, path) in files.iter().enumerate() {
         assert!(!path.exists());
+        let (bytes, _) = held.get(&format!("s{n}.env")).expect("there");
+        assert!(bytes.starts_with(format!("N={n}\n").as_bytes()));
+        assert_eq!(bytes.len(), size);
+    }
+    held.seq() - before
+}
+
+#[test]
+fn a_batch_ends_at_exactly_the_file_count_limit() {
+    // One commit for the limit, a second for the file above it.
+    assert_eq!(roots_made_for("import-count-at", BATCH_FILES, 8), 1);
+    assert_eq!(roots_made_for("import-count-over", BATCH_FILES + 1, 8), 2);
+}
+
+#[test]
+fn a_batch_ends_at_exactly_the_byte_limit() {
+    let size = usize::try_from(MAX_IMPORT_BYTES).expect("fits");
+    let files = usize::try_from(BATCH_BYTES / MAX_IMPORT_BYTES).expect("fits");
+    // The batch ends at the file that reaches the limit; the next file starts another.
+    assert_eq!(roots_made_for("import-bytes-at", files, size), 1);
+    assert_eq!(roots_made_for("import-bytes-over", files + 1, size), 2);
+}
+
+#[test]
+fn a_file_changed_in_place_after_it_was_read_is_not_zeroed() {
+    let store = vault("import-changed");
+    let mut held = open(&store);
+    let home = folder("import-changed-home");
+    let key = home.join("credentials");
+    write(&key, KEY, 0o600);
+    let newer: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\nREFRESHED-1-0123456789\n-----END OPENSSH PRIVATE KEY-----\n";
+    assert_eq!(newer.len(), KEY.len(), "the same inode and size");
+    let (result, _, err) = held.run_with(&home, std::slice::from_ref(&key), &mut |step| {
+        if step == Step::ReadBack {
+            // A token refresh: the same file, the same inode, other bytes.
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(&key)
+                .expect("opens");
+            std::io::Write::write_all(&mut file, newer).expect("writes");
+        }
+        Ok(())
+    });
+    let error = result.expect_err("the import stops");
+    assert!(
+        error.to_string().contains("changed after it was read"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&key).expect("kept"),
+        newer,
+        "the newer bytes are not zeroed or removed"
+    );
+    assert!(!err.contains("REFRESHED"), "{err}");
+}
+
+#[test]
+fn a_vault_that_does_not_read_back_as_the_file_removes_nothing() {
+    let lies = [
+        ReadLie::Flip,
+        ReadLie::Short,
+        ReadLie::Empty,
+        ReadLie::Missing,
+        ReadLie::Fail,
+        ReadLie::Stale,
+        ReadLie::Replay,
+    ];
+    // A run that tells no lie shows how many reads the commit made; the read-back is the next.
+    let reads_before_read_back = |name: &str, fault: Fault| {
+        let store = vault(name);
+        let mut held = open(&store);
+        let home = folder(&format!("{name}-home"));
+        let key = home.join("id_ed25519");
+        write(&key, KEY, 0o600);
+        let faulty = FaultBackend::new(LocalBackend::new(RealFs::new(vault_folder(&store))), fault);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut at = None;
+        let mut target = Target {
+            backend: &faulty,
+            fs: &held.fs,
+            opened: &mut held.opened,
+            lock: &held.lock,
+        };
+        let result = import(
+            &mut target,
+            &home,
+            std::slice::from_ref(&key),
+            NOW,
+            &mut |step| {
+                if step == Step::Committed && at.is_none() {
+                    at = Some(faulty.reads());
+                }
+                Ok(())
+            },
+            &mut out,
+            &mut err,
+        );
+        (result, at.expect("committed"), faulty.applied(), key, held)
+    };
+    let (result, reads, ..) = reads_before_read_back("import-lie-count", Fault::None);
+    assert_eq!(result.expect("imports").imported, 1);
+    for lie in lies {
+        let (result, _, applied, key, held) =
+            reads_before_read_back(&format!("import-lie-{lie:?}"), Fault::ReadLieAt(reads, lie));
+        assert!(applied, "{lie:?}: the lie was told at the read-back");
+        assert!(result.is_err(), "{lie:?}: the import stops");
         assert_eq!(
-            held.get(&format!("s{n}.env")).expect("there").0,
-            format!("N={n}\n").as_bytes()
+            fs::read(&key).expect("kept"),
+            KEY,
+            "{lie:?}: nothing was removed"
+        );
+        assert_eq!(
+            held.get("id_ed25519").expect("the copy is there").0,
+            KEY,
+            "{lie:?}"
         );
     }
 }

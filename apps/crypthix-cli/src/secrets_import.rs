@@ -5,10 +5,12 @@
 //! then is the file overwritten with zeros, synced and removed. The order leaves the plaintext
 //! or a verified copy at every instant, so a crash at any step loses nothing; a second run
 //! finishes the work. A file that is a link, a special file, owned by another user, has a second
-//! name, is over [`MAX_IMPORT_BYTES`] or changes while it is read is refused and left alone.
+//! name, is over [`MAX_IMPORT_BYTES`] or changes while it is read is refused and left alone, and a
+//! file that changes after it was read (while the batch is committed) is read again before the
+//! zeros and left as it is if it no longer holds what the vault holds.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -30,8 +32,9 @@ use crate::session::Opened;
 pub const MAX_IMPORT_BYTES: u64 = 1 << 20;
 /// The most files of one commit.
 pub const BATCH_FILES: usize = 256;
-/// The most plaintext held in protected memory for one commit.
-const BATCH_BYTES: u64 = 16 << 20;
+/// The most plaintext held in protected memory for one commit: a batch ends at the file that
+/// reaches it.
+pub const BATCH_BYTES: u64 = 16 << 20;
 
 /// What the import says before it starts, because it cannot be said afterwards if it stops.
 pub const OVERWRITE_WARNING: &str = "Warning: overwriting a file does not erase it everywhere. On an SSD, on a copy-on-write, \
@@ -82,8 +85,7 @@ struct Prepared {
     path: PathBuf,
     vault_path: String,
     bytes: SecretBuf,
-    mode: u16,
-    mtime_ns: u64,
+    attrs: FsAttrs,
     identity: (u64, u64),
     /// The handle the file was read from, to make it writable without a second look at the name.
     handle: File,
@@ -204,12 +206,13 @@ fn prepare(root: &Path, file: &Path) -> Result<Prepared, &'static str> {
         .and_then(|s| s.checked_mul(1_000_000_000))
         .and_then(|n| n.checked_add(u64::try_from(meta.mtime_nsec()).unwrap_or(0)))
         .unwrap_or(0);
+    let mode = u16::try_from(meta.mode() & 0o777).map_err(|_| "a mode the vault cannot hold")?;
+    let attrs = FsAttrs::new(mode, mtime_ns).map_err(|_| "a mode the vault cannot hold")?;
     Ok(Prepared {
         path: file.to_path_buf(),
         vault_path,
         bytes,
-        mode: u16::try_from(meta.mode() & 0o777).unwrap_or(0o600),
-        mtime_ns,
+        attrs,
         identity: (meta.dev(), meta.ino()),
         handle,
         stored: false,
@@ -230,7 +233,11 @@ enum Held {
 }
 
 /// Reads `path` back from the vault as `opened` shows it and compares it with `bytes`.
-fn compare_stored(target: &Target<'_>, path: &str, bytes: &[u8]) -> Result<Held, CliError> {
+fn compare_stored(
+    target: &Target<'_>,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(Held, Option<u16>), CliError> {
     let mut sink = Compare {
         expected: bytes,
         at: 0,
@@ -248,18 +255,73 @@ fn compare_stored(target: &Target<'_>, path: &str, bytes: &[u8]) -> Result<Held,
             let whole = sink.at == bytes.len()
                 && read.length == bytes.len() as u64
                 && read.class == ObjectClass::Secret;
-            Ok(if whole && sink.same {
+            let held = if whole && sink.same {
                 Held::Same
             } else if whole && sink.partial {
                 Held::Leftover
             } else {
                 Held::Other
-            })
+            };
+            Ok((held, read.mode))
         }
-        Err(CliError::NotFound(_)) => Ok(Held::Nothing),
+        Err(CliError::NotFound(_)) => Ok((Held::Nothing, None)),
         // A path that is a directory or the like is a refusal of that file, not of the work.
-        Err(CliError::Failed(_)) => Ok(Held::Other),
+        Err(CliError::Failed(_)) => Ok((Held::Other, None)),
         Err(other) => Err(other),
+    }
+}
+
+fn changed_error() -> CliError {
+    CliError::Failed(
+        "a file changed after it was read and is not what the vault holds; it is left as it is"
+            .to_owned(),
+    )
+}
+
+/// Writes `count` zero bytes in fixed blocks, so the memory does not follow the file's size.
+fn write_zeros(file: &mut File, count: usize) -> std::io::Result<()> {
+    let block = [0_u8; 8 * 1024];
+    let mut left = count;
+    while left > 0 {
+        let step = left.min(block.len());
+        file.write_all(&block[..step])?;
+        left -= step;
+    }
+    Ok(())
+}
+
+/// Reads the file again through the handle it was read from and fails unless every byte is the
+/// one the vault holds (or a zero, for a file an earlier import part-overwrote). The file waits
+/// in a batch through a commit and its read-back, and a program may rewrite it in place meanwhile
+/// (M-68): that newer content is in no vault and must not be zeroed.
+fn still_the_file(item: &Prepared) -> Result<(), CliError> {
+    let mut handle = &item.handle;
+    handle
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| changed_error())?;
+    let expected = item.bytes.as_slice();
+    let mut block = [0_u8; 8 * 1024];
+    let mut at = 0_usize;
+    loop {
+        let got = handle.read(&mut block).map_err(|_| changed_error())?;
+        if got == 0 {
+            break;
+        }
+        let end = at.checked_add(got).ok_or_else(changed_error)?;
+        let stored = expected.get(at..end).ok_or_else(changed_error)?;
+        let same = block
+            .iter()
+            .zip(stored)
+            .all(|(disk, held)| disk == held || (item.stored && *disk == 0));
+        if !same {
+            return Err(changed_error());
+        }
+        at = end;
+    }
+    if at == expected.len() {
+        Ok(())
+    } else {
+        Err(changed_error())
     }
 }
 
@@ -268,8 +330,9 @@ fn overwrite_and_remove(
     hook: &mut dyn FnMut(Step) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let io = |e: &dyn std::fmt::Debug| CliError::failed("overwriting a file", e);
+    still_the_file(item)?;
     // A read-only key (mode 0400) is made writable through the handle it was read from.
-    if item.mode & 0o200 == 0 {
+    if item.attrs.mode() & 0o200 == 0 {
         rustix::fs::fchmod(&item.handle, Mode::from_raw_mode(0o600)).map_err(|e| io(&e))?;
     }
     let mut file = open_plain(&item.path, OFlags::RDWR).map_err(|e| io(&e))?;
@@ -279,13 +342,15 @@ fn overwrite_and_remove(
             "a file was replaced while it was imported; it is left as it is".to_owned(),
         ));
     }
-    let len = usize::try_from(meta.len()).map_err(|_| io(&"size"))?;
-    let zeros = vec![0_u8; len];
+    let len = item.bytes.as_slice().len();
+    if meta.len() != len as u64 {
+        return Err(changed_error());
+    }
     let half = len / 2;
-    file.write_all(&zeros[..half]).map_err(|e| io(&e.kind()))?;
+    write_zeros(&mut file, half).map_err(|e| io(&e.kind()))?;
     file.flush().map_err(|e| io(&e.kind()))?;
     hook(Step::OverwriteHalf)?;
-    file.write_all(&zeros[half..]).map_err(|e| io(&e.kind()))?;
+    write_zeros(&mut file, len - half).map_err(|e| io(&e.kind()))?;
     file.sync_all().map_err(|e| io(&e.kind()))?;
     drop(file);
     hook(Step::Overwritten)?;
@@ -304,7 +369,7 @@ fn commit_batch(target: &mut Target<'_>, batch: &[Prepared], now: u64) -> Result
         let path = IndexPath::try_new(item.vault_path.as_bytes())
             .map_err(|e| CliError::Usage(format!("vault path refused: {e:?}")))?;
         changes.push(Change::PutFile {
-            fs_attrs: FsAttrs::new(item.mode, item.mtime_ns).ok(),
+            fs_attrs: Some(item.attrs),
             path,
             class: ObjectClass::Secret,
             source: Box::new(item.bytes.as_slice()),
@@ -336,8 +401,9 @@ fn finish_batch(
     commit_batch(target, batch, now)?;
     for item in batch.iter() {
         hook(Step::Committed)?;
-        let back = compare_stored(target, &item.vault_path, item.bytes.as_slice())?;
-        if back != Held::Same && !(item.stored && back == Held::Leftover) {
+        let (back, mode) = compare_stored(target, &item.vault_path, item.bytes.as_slice())?;
+        let mode_kept = item.stored || mode == Some(item.attrs.mode());
+        if !mode_kept || (back != Held::Same && !(item.stored && back == Held::Leftover)) {
             return Err(CliError::Failed(
                 "the vault's copy did not read back as the file; nothing was removed".to_owned(),
             ));
@@ -392,7 +458,7 @@ pub fn import(
                 continue;
             }
         };
-        match compare_stored(target, &item.vault_path, item.bytes.as_slice())? {
+        match compare_stored(target, &item.vault_path, item.bytes.as_slice())?.0 {
             Held::Nothing => {}
             Held::Same | Held::Leftover => item.stored = true,
             Held::Other => {
