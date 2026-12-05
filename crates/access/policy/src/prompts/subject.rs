@@ -1,0 +1,36 @@
+//! What a prompt is about: the resolved program, its process tree, the path and the operation.
+
+/// The most ancestors a prompt shows.
+pub const MAX_TREE: usize = 16;
+/// The longest path a prompt holds; a longer one is refused before it is kept.
+pub const MAX_PROMPT_PATH: usize = 4096;
+
+/// One ancestor of the asking program.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TreeMember {
+    /// Hash of its executable.
+    pub program: [u8; 32],
+    /// Its executable path as the kernel names it, for display.
+    pub exe_path: Vec<u8>,
+}
+
+/// The program, process tree, path and operation a prompt is about (A3).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Subject {
+    /// The human's user ID (the file-system user of the request).
+    pub uid: u32,
+    /// The process that asked.
+    pub pid: u32,
+    /// Its start time in clock ticks, which with the PID names one process.
+    pub start_ticks: u64,
+    /// Hash of its executable (`HashLabel::File`).
+    pub program: [u8; 32],
+    /// Its executable path as the kernel names it, for display.
+    pub exe_path: Vec<u8>,
+    /// Its ancestors, nearest first, at most [`MAX_TREE`].
+    pub tree: Vec<TreeMember>,
+    /// The path in the vault, normalised, as the decider received it.
+    pub path: Vec<u8>,
+    /// The operation's code on the decider's channel.
+    pub operation: u8,
+}
