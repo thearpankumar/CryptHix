@@ -1154,6 +1154,23 @@ mod tests {
                 }
             ))
         );
+        // The inode at the largest number a message may carry is taken, one above is not.
+        let at = format!(r#"{{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":{MAX_ID}}}"#);
+        assert_eq!(
+            parse_request(at.as_bytes()),
+            Ok((
+                1,
+                Request::AgentScope {
+                    cgroup: "/a".into(),
+                    id: MAX_ID
+                }
+            ))
+        );
+        let over = format!(
+            r#"{{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":{}}}"#,
+            MAX_ID + 1
+        );
+        assert!(parse_request(over.as_bytes()).is_err());
         for bad in [
             r#"{"id":1,"method":"agent_scope","cgroup":"/a"}"#,
             r#"{"id":1,"method":"agent_scope","scope_id":5}"#,

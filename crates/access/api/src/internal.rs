@@ -406,6 +406,10 @@ mod tests {
                 cgroup: "/a/crypthix-agent-codex-1.scope".into(),
                 id: 12,
             },
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: crate::request::MAX_ID,
+            },
             Request::Rules,
             Request::Revoke {
                 rule: 3,
@@ -449,6 +453,30 @@ mod tests {
                 path: "é".repeat(MAX_PATH / 2),
             },
         ]
+    }
+
+    #[test]
+    fn a_scope_inode_is_taken_at_the_wire_limit_and_refused_one_above() {
+        let message = |id: u64| HolderRequest {
+            uid: 1,
+            gid: 1,
+            pid: 2,
+            start_ticks: 3,
+            request: Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id,
+            },
+        };
+        let at = message(crate::request::MAX_ID);
+        assert_eq!(
+            HolderRequest::decode(&at.encode().expect("within the limits")),
+            Ok(at)
+        );
+        let over = message(crate::request::MAX_ID + 1);
+        assert_eq!(
+            HolderRequest::decode(&over.encode().expect("within the limits")),
+            Err(InternalError)
+        );
     }
 
     #[test]

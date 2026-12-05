@@ -17,5 +17,5 @@ pub use profile::{
     AgentProfile, MAX_AGENT_MATCHES, MAX_AGENT_NAME, MAX_AGENT_PROFILES, RawAgent, is_agent_name,
 };
 pub use scopes::{
-    CGROUP_ROOT, MAX_SCOPES, ScopeError, ScopeRegistry, cgroup_dir_id, launcher_scopes,
+    CGROUP_ROOT, Launcher, MAX_SCOPES, ScopeError, ScopeRegistry, cgroup_dir_id, launcher_scopes,
 };

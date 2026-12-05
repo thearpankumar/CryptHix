@@ -18,6 +18,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crypthix_crypto::key::Passphrase;
+use crypthix_crypto::wipe::wipe_string;
 use crypthix_keys::Credential;
 use crypthix_log::{AdminRecord, Draft, KIND_POLICY_CHANGE, Presence, ProtectedAction};
 use crypthix_policy::rules::{Policy, policy_hash};
@@ -40,12 +41,12 @@ fn run(vault: &Path, file: &Path) -> Result<(), String> {
     let text = std::fs::read(file).map_err(|e| format!("the policy file: {e}"))?;
     Policy::parse(&text).map_err(|e| format!("the policy is refused: {e}"))?;
     let mut line = String::new();
-    std::io::stdin()
-        .take(4096)
-        .read_to_string(&mut line)
-        .map_err(|e| format!("the passphrase: {e}"))?;
-    let passphrase = Passphrase::new_normalized(line.trim_end_matches(['\n', '\r']).to_owned())
-        .map_err(|_| "the passphrase is not usable".to_owned())?;
+    let read = std::io::stdin().take(4096).read_to_string(&mut line);
+    // The typed text is the caller's to wipe (R-28, R-32): the passphrase wipes its own copy.
+    let made = Passphrase::new_normalized(line.trim_end_matches(['\n', '\r']).to_owned());
+    wipe_string(line);
+    read.map_err(|e| format!("the passphrase: {e}"))?;
+    let passphrase = made.map_err(|_| "the passphrase is not usable".to_owned())?;
     let name = vault
         .file_name()
         .and_then(|n| n.to_str())

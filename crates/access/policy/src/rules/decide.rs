@@ -421,6 +421,37 @@ mod tests {
     const SSH_RULE: &str =
         "version = 1\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\", \"/usr/bin/git\"]\n";
 
+    /// A broad rule names its programs for every path it matches, secrets included, and a more
+    /// specific rule that names other programs does not take it back; a deny names the program
+    /// and does, and hides the name too (M-23, F-127: a listing showed `.env` to `git` because the
+    /// policy had granted it, not because a listing ignores the policy).
+    #[test]
+    fn a_broad_rule_grants_a_secret_and_only_a_deny_for_the_program_takes_it_back() {
+        let text = "version = 1\n[[rule]]\npath = \"proj/**\"\nallow = [\"/usr/bin/git\"]\n\
+                    [[rule]]\npath = \"proj/.env\"\nallow = [\"/usr/bin/cat\"]\n";
+        let git = identity("/usr/bin/git", 1);
+        for op in [Operation::Lookup, Operation::ListDir, Operation::Read] {
+            assert_eq!(
+                decide(&policy(text), &git, "proj/.env", op),
+                (Verdict::Allow, Reason::RuleAllow),
+                "{op:?}"
+            );
+        }
+        let denied = format!("{text}[[rule]]\npath = \"proj/.env\"\ndeny = [\"/usr/bin/git\"]\n");
+        for op in [Operation::Lookup, Operation::ListDir, Operation::Read] {
+            assert_eq!(
+                decide(&policy(&denied), &git, "proj/.env", op).0,
+                Verdict::Deny,
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            decide(&policy(&denied), &git, "proj/app.py", Operation::Read).0,
+            Verdict::Allow,
+            "the code stays open to git"
+        );
+    }
+
     #[test]
     fn the_defaults_deny_secrets_and_ask_about_the_rest() {
         let policy = Policy::default();

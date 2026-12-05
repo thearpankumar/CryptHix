@@ -285,9 +285,20 @@ impl PolicyDecision {
         register: bool,
     ) -> Verdict {
         // Only a launcher scope the installed command line registered lets a profile grant.
-        let mut vouched = identity.clone();
-        self.prompts.scopes.vouch_identity(&mut vouched);
-        let identity = &vouched;
+        let vouched;
+        let identity = if identity.evidence.scopes.is_empty()
+            && identity
+                .ancestors
+                .iter()
+                .all(|a| a.evidence.scopes.is_empty())
+        {
+            identity
+        } else {
+            let mut copy = identity.clone();
+            self.prompts.scopes.vouch_identity(&mut copy);
+            vouched = copy;
+            &vouched
+        };
         let (mut verdict, agent, secret, steering) = {
             let policy = self.policy.read().expect("the policy is not poisoned");
             let evaluation = policy.evaluate(identity, normal, op);
@@ -566,7 +577,7 @@ mod tests {
         decision
             .prompts
             .scopes
-            .register(SCOPE, 5)
+            .register(SCOPE, 5, (4001, 1))
             .expect("registers");
         decision.replace_policy(Policy::parse(text.as_bytes()).expect("policy"));
         decision
@@ -623,6 +634,39 @@ mod tests {
         assert_eq!(d.prompts.agent_feed("claude-code", 10).len(), 3);
     }
 
+    /// A decider without `CAP_DAC_READ_SEARCH` cannot read `environ` of another user's process:
+    /// the resolver then marks the launch unreadable, and no grant of any rule applies to it
+    /// (R-81: the demo's guest gives the capability, the shipped unit does not).
+    #[test]
+    fn a_caller_whose_environment_cannot_be_read_is_never_granted_by_a_rule() {
+        use crypthix_policy::identity::LaunchFlag;
+        let d = agents_on(
+            "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/cat\"]\n\
+             [[rule]]\npath = \"**/.env\"\nallow = [\"/usr/bin/cat\"]\n",
+        );
+        let mut blind = identity("/usr/bin/cat", 3, false);
+        blind.launch.insert(LaunchFlag::EnvironmentUnreadable);
+        for path in [&b"app/.env"[..], b"app/src/a.rs"] {
+            let verdict = judge(&d, &blind, path, Operation::Read);
+            assert_ne!(
+                verdict,
+                Verdict::Allow,
+                "{}: an unreadable environment fails closed",
+                String::from_utf8_lossy(path)
+            );
+        }
+        assert_eq!(
+            judge(&d, &blind, b"app/.env", Operation::Read),
+            Verdict::Deny
+        );
+        // The same program with a readable launch is granted by the same rules.
+        let seen = identity("/usr/bin/cat", 3, false);
+        assert_eq!(
+            judge(&d, &seen, b"app/.env", Operation::Read),
+            Verdict::Allow
+        );
+    }
+
     #[test]
     fn a_scope_the_command_line_did_not_register_gets_no_code_grant_through_the_decider() {
         let d = agents_on("version = 1\n");
@@ -637,6 +681,14 @@ mod tests {
             judge(&d, &forged, b"app/.env", Operation::Read),
             Verdict::Deny,
             "secrets stay closed to it"
+        );
+        // The right scope and inode, but a process that joined it: the launcher (4001) is not
+        // among its parents, so it gets nothing either.
+        let joined = identity("/usr/bin/cat", 2, true);
+        assert_eq!(
+            judge(&d, &joined, b"app/src/a.rs", Operation::Read),
+            Verdict::Ask,
+            "a process that wrote itself into the scope is not the launch"
         );
         let launched = identity("/usr/bin/cat", 1, true);
         assert_eq!(

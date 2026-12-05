@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, Prepared, PromptRecord};
 use crypthix_api::presence::PolkitCheck;
+use crypthix_policy::agent::ScopeError;
 use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
@@ -78,6 +79,9 @@ pub const CHANGED_DURING_REVIEW: &str = "the agent changed files while the revie
 /// Why a scope is not registered: it is not a launcher scope of the user's, as the control group
 /// file system shows it.
 pub const NOT_A_SCOPE: &str = "that is not a control group of yours that crypthix agent run made";
+
+/// Why a scope is not registered when the registry holds its most: none is dropped for it.
+pub const TOO_MANY_SCOPES: &str = "too many agents are running: end one, then start this one again";
 
 /// The one reason that is given for every refusal of an approver: it does not tell a script from
 /// an editor from an unknown process.
@@ -526,8 +530,10 @@ impl Admin {
         user.prompts
             .scopes
             .prune(|p, i| (self.scope_dir)(p).is_some_and(|(found, _)| found == i));
-        match user.prompts.scopes.register(path, id) {
+        let launcher = (approver.identity.pid, approver.identity.start_ticks);
+        match user.prompts.scopes.register(path, id, launcher) {
             Ok(()) => AdminReply::Done,
+            Err(ScopeError::Full) => AdminReply::Refused(TOO_MANY_SCOPES.to_owned()),
             Err(_) => AdminReply::Refused(NOT_A_SCOPE.to_owned()),
         }
     }
@@ -1215,6 +1221,11 @@ mod tests {
     }
 
     fn registered(rig: &Rig, cgroup: &str, id: u64) -> bool {
+        registered_under(rig, cgroup, id, 4242)
+    }
+
+    /// Whether a process that has `launcher` among its parents is vouched for.
+    fn registered_under(rig: &Rig, cgroup: &str, id: u64, launcher: u32) -> bool {
         let mut evidence = crypthix_policy::identity::AgentEvidence {
             cgroup: Some(cgroup.to_owned()),
             scopes: vec![crypthix_policy::identity::LauncherScope {
@@ -1223,7 +1234,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        rig.admin.user(rig.uid).prompts.scopes.vouch(&mut evidence);
+        rig.admin
+            .user(rig.uid)
+            .prompts
+            .scopes
+            .vouch(&mut evidence, &[(launcher, 1)]);
         evidence.registered
     }
 
@@ -1253,6 +1268,9 @@ mod tests {
         // The installed command line: registered.
         assert_eq!(scope_ask(&rig, 4242, GOOD, 7), AdminReply::Done);
         assert!(registered(&rig, GOOD, 7));
+        // The grant is to the launch that registered it: a process that only joined the scope
+        // has no such parent (R-80).
+        assert!(!registered_under(&rig, GOOD, 7, 4243));
     }
 
     #[test]

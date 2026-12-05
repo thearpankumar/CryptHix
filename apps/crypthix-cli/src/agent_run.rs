@@ -284,8 +284,21 @@ fn register_with_daemon(socket: &Path, path: &str, id: u64) -> Result<(), String
 /// What the launcher says when the scope is not registered.
 fn unregistered_note(why: &str) -> String {
     format!(
-        "the agent's scope is not registered ({why}), so it gets no access to code from its          profile: it is denied secrets and asked about every other file like an unknown program,          and the tree grants nothing"
+        "the agent's scope is not registered ({why}), so it gets no access to code from its \
+         profile: it is denied secrets and asked about every other file like an unknown \
+         program, and the tree grants nothing"
     )
+}
+
+/// The exit code for how the agent ended: its own, or 128 plus the signal that ended it, as a
+/// shell reports it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
 }
 
 /// How long the launcher waits for `systemd-run` to make the scope.
@@ -299,10 +312,12 @@ fn run_under_systemd(
     socket: &Path,
     say: &mut dyn std::io::Write,
 ) -> Result<i32, String> {
-    let mut child = std::process::Command::new("systemd-run")
-        .args(systemd_args(plan))
-        .spawn()
-        .map_err(|e| format!("systemd-run cannot be started: {e}"))?;
+    // If this launcher is killed the agent gets SIGTERM, so it never runs with nobody above it.
+    let mut child = crypthix_hardening::child::die_with_parent(
+        std::process::Command::new("systemd-run").args(systemd_args(plan)),
+    )
+    .spawn()
+    .map_err(|e| format!("systemd-run cannot be started: {e}"))?;
     let uid = rustix::process::geteuid().as_raw();
     let start = std::time::Instant::now();
     let mut registered = Err("the scope did not appear".to_owned());
@@ -322,7 +337,7 @@ fn run_under_systemd(
     let status = child
         .wait()
         .map_err(|e| format!("the agent's status cannot be read: {e}"))?;
-    Ok(status.code().unwrap_or(1))
+    Ok(exit_code(status))
 }
 
 /// Starts the agent in its scope. Where the control group file interface is used, this process
@@ -453,6 +468,57 @@ mod tests {
         let dash = args.iter().position(|a| a == "--").expect("a separator");
         assert_eq!(args[dash + 1], OsString::from("codex"));
         assert_eq!(args.last(), Some(&OsString::from("x")));
+    }
+
+    #[test]
+    fn the_unregistered_note_is_one_plain_sentence() {
+        assert_eq!(
+            unregistered_note("no daemon"),
+            "the agent's scope is not registered (no daemon), so it gets no access to code from \
+             its profile: it is denied secrets and asked about every other file like an unknown \
+             program, and the tree grants nothing"
+        );
+        assert!(!unregistered_note("x").contains("  "));
+    }
+
+    #[test]
+    fn an_agent_that_a_signal_ended_gives_128_plus_the_signal() {
+        let run = |script: &str| {
+            exit_code(
+                std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .status()
+                    .expect("sh runs"),
+            )
+        };
+        assert_eq!(run("exit 3"), 3);
+        assert_eq!(run("kill -TERM $$"), 128 + 15);
+        assert_eq!(run("kill -HUP $$"), 128 + 1);
+    }
+
+    #[test]
+    fn a_scope_is_found_below_four_folders_of_the_manager_and_not_below_five() {
+        let root = fake_root("depth");
+        let manager = "user.slice/user-1000.slice/user@1000.service";
+        let scope = "crypthix-agent-codex-ab12.scope";
+        for (levels, found) in [(MAX_SEARCH_DEPTH, true), (MAX_SEARCH_DEPTH + 1, false)] {
+            let mut path = PathBuf::from(manager);
+            for n in 0..levels {
+                path.push(format!("d{n}"));
+            }
+            // A directory of the right depth, one level shorter than the scope's parent.
+            let dir = root.join(&path);
+            std::fs::create_dir_all(&dir).expect("levels");
+            let there = dir.join(scope);
+            std::fs::create_dir(&there).expect("scope");
+            assert_eq!(
+                find_scope(&root, 1000, scope).is_some(),
+                found,
+                "{levels} levels"
+            );
+            std::fs::remove_dir_all(root.join(manager)).expect("clean");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
