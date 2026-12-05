@@ -390,6 +390,9 @@ fn entries_appended_alone_land_with_their_own_root_and_are_listed_with_what_they
         policy: Some([4; 32]),
         previous_policy: None,
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     let seq = vault
         .append_log(
@@ -444,6 +447,9 @@ fn the_newest_taint_record_is_the_set_of_tainted_projects_and_a_review_empties_i
         policy,
         previous_policy: None,
         taint: Some(set),
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     let set = |tag: u8| TaintSet {
         all: false,
@@ -539,6 +545,9 @@ fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confi
             policy: Some([hash; 32]),
             previous_policy: None,
             taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         };
         Draft {
             kind: KIND_POLICY_CHANGE,

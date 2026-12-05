@@ -22,8 +22,8 @@ use crypthix_log::{
     snapshot_restore_details,
 };
 use crypthix_snapshot::{
-    CertifiedKey, MAX_PINNED, Policy, RECORD_FILE_LIMIT, SnapshotRecord, plan_prune, record_hash,
-    seal_record,
+    CertifiedKey, MAX_PINNED, Policy, RECORD_FILE_LIMIT, SnapshotRecord, plan_prune_except,
+    record_hash, seal_record,
 };
 use crypthix_store::{Fs, WriterLock};
 use crypthix_types::backend::{Backend, ByteRange, PutMode, PutOutcome, ReadMode};
@@ -146,12 +146,15 @@ fn need_bit(features: Features) -> Result<(), VaultError> {
     }
 }
 
-fn need_snapshots(ctx: &Ctx) -> Result<(), VaultError> {
+pub(crate) fn need_snapshots(ctx: &Ctx) -> Result<(), VaultError> {
     need_bit(ctx.config.verified().facts().features)
 }
 
 /// The entries of the snapshot tree of `opened`'s root, read through the real tree code.
-fn read_set(backend: &dyn Backend, opened: &Opened) -> Result<Vec<SnapshotEntry>, VaultError> {
+pub(crate) fn read_set(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Vec<SnapshotEntry>, VaultError> {
     set_of(backend, &opened.ctx.ring, &opened.root)
 }
 
@@ -443,7 +446,14 @@ pub fn prune(
         .iter()
         .map(|entry| (entry.seq, entry.created_at, entry.origin))
         .collect();
-    let gone = plan_prune(&facts, now, policy);
+    let held: Vec<SnapshotSeq> = opened
+        .root
+        .snapshot_lock()
+        .holds
+        .iter()
+        .map(|hold| hold.seq)
+        .collect();
+    let gone = plan_prune_except(&facts, now, policy, &held);
     if gone.is_empty() {
         return Ok(Vec::new());
     }
@@ -487,7 +497,8 @@ pub fn hourly(
     if need_snapshots(&opened.ctx).is_err() {
         return Ok(None);
     }
-    let pruned = prune(opened, lock, backend, fs, now, Policy::DEFAULT)?;
+    let policy = crate::lock::effective_policy(opened);
+    let pruned = prune(opened, lock, backend, fs, now, policy)?;
     // The set's own entries decide (the signed root commits to them); no record is read.
     let newest = read_set(backend, opened)?
         .iter()
@@ -994,4 +1005,4 @@ impl crate::held::HeldVault {
 
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]
-mod tests;
+pub(crate) mod tests;

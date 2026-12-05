@@ -281,6 +281,9 @@ fn taint_record(
         policy: None,
         previous_policy: None,
         taint: Some(set),
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     }
 }
 
@@ -1051,6 +1054,9 @@ mod tests {
             policy: None,
             previous_policy: None,
             taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         }
         .encode()
         .expect("encodes");
@@ -1086,6 +1092,9 @@ mod tests {
                 all: false,
                 projects: vec![vec![[tag; 32]]],
             }),
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         }
         .encode()
         .expect("encodes")

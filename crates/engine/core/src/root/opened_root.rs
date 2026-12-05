@@ -166,6 +166,12 @@ impl OpenedRoot {
         self.content.gc_candidates.as_ref()
     }
 
+    /// The snapshot lock state (format spec 14.1, key 6): pending changes, holds and ticks.
+    #[must_use]
+    pub const fn snapshot_lock(&self) -> &crypthix_types::snapshot_lock::SnapshotLock {
+        &self.content.snapshot_lock
+    }
+
     /// The tree of live snapshots (format spec 14.1, key 3), if any: only with `ro_compat`
     /// bit 1.
     #[must_use]

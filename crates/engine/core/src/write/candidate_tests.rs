@@ -342,6 +342,7 @@ fn content_of(root: &OpenedRoot) -> RootContent {
         superseded_share_sets: root.superseded_share_sets().to_vec(),
         log_head: root.log_head(),
         snapshot_set: None,
+        snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock::default(),
     }
 }
 

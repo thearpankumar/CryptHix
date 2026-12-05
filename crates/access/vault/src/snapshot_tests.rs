@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines, reason = "tests")]
 
 #[path = "../../../engine/store/tests/common/sim_fs.rs"]
-mod sim_fs;
+pub(crate) mod sim_fs;
 
 use std::io::Cursor;
 use std::ops::ControlFlow;

@@ -29,7 +29,9 @@ pub use chain::ChainReport;
 pub use crypthix_crypto::sign::CertifiedSigner;
 pub use details::{
     MAX_PRUNED_PER_ENTRY, commit_details, describe, put_details, rotate_details,
-    snapshot_create_details, snapshot_prune_details, snapshot_restore_details,
+    snapshot_apply_details, snapshot_cancel_details, snapshot_create_details,
+    snapshot_prune_details, snapshot_restore_details, snapshot_retention_details,
+    snapshot_tick_details,
 };
 pub use entry::{Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_LEN, SignerLookup};
 pub use error::{Cause, LogError};

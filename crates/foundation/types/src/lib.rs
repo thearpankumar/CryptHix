@@ -15,4 +15,5 @@ pub mod id;
 pub mod preamble;
 pub mod registry;
 pub mod response;
+pub mod snapshot_lock;
 pub mod store_key;

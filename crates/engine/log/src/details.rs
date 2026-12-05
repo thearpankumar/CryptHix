@@ -159,11 +159,109 @@ pub fn snapshot_restore_details(
     encoder.finish(&Limits::FORMAT_0)
 }
 
+/// The details of a Snapshot entry for the cancel of a pending change: `{-1 4, -2 id}` (E17).
+///
+/// # Errors
+///
+/// `Limit` if the encoding fails (never for these values).
+pub fn snapshot_cancel_details(id: u64) -> Result<Vec<u8>, FormatError> {
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(SNAPSHOT_CANCEL);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.uint(id);
+            Ok(())
+        })
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
+/// The details of a Snapshot entry for a retention change that keeps more (a tightening, no
+/// presence): `{-1 5, -2 [hourly_hours, daily_days, weekly_weeks]}` (E17).
+///
+/// # Errors
+///
+/// `Limit` if the encoding fails (never for these values).
+pub fn snapshot_retention_details(windows: [u64; 3]) -> Result<Vec<u8>, FormatError> {
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(SNAPSHOT_RETENTION);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.array(|items| {
+                for window in windows {
+                    items.uint(window);
+                }
+                Ok(())
+            })
+        })
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
+/// The details of a Snapshot entry for a pending change that took effect: `{-1 6, -2 id,
+/// -3 kind (1 delete, 2 unpin, 3 retention), -4 snapshot_seq (0 for retention)}` (E17).
+///
+/// # Errors
+///
+/// `Limit` if the encoding fails (never for these values).
+pub fn snapshot_apply_details(id: u64, kind: u64, seq: u64) -> Result<Vec<u8>, FormatError> {
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(SNAPSHOT_APPLY);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.uint(id);
+            Ok(())
+        })?;
+        map.entry(-3, |e| {
+            e.uint(kind);
+            Ok(())
+        })?;
+        map.entry(-4, |e| {
+            e.uint(seq);
+            Ok(())
+        })
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
+/// The details of a Snapshot entry for a tick of the hourly timer: `{-1 7, -2 ticks}` (E17).
+///
+/// # Errors
+///
+/// `Limit` if the encoding fails (never for these values).
+pub fn snapshot_tick_details(ticks: u64) -> Result<Vec<u8>, FormatError> {
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(SNAPSHOT_TICK);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.uint(ticks);
+            Ok(())
+        })
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
 /// The most snapshot numbers one prune entry names.
 pub const MAX_PRUNED_PER_ENTRY: usize = 200;
 const SNAPSHOT_CREATE: u64 = 1;
 const SNAPSHOT_PRUNE: u64 = 2;
 const SNAPSHOT_RESTORE: u64 = 3;
+const SNAPSHOT_CANCEL: u64 = 4;
+const SNAPSHOT_RETENTION: u64 = 5;
+const SNAPSHOT_APPLY: u64 = 6;
+const SNAPSHOT_TICK: u64 = 7;
 
 /// One line for a list: the name of the kind and what its details say, never a path or content.
 #[must_use]
@@ -242,6 +340,35 @@ fn said_snapshot(map: &mut crypthix_types::cbor::MapReader<'_>) -> Option<String
                 "Restore of {what} from snapshot {seq} with {changes} changes"
             ))
         }
+        SNAPSHOT_CANCEL => {
+            let id = map.required(-2).ok()?.uint().ok()?;
+            Some(format!("Pending change {id} cancelled"))
+        }
+        SNAPSHOT_TICK => {
+            let ticks = map.required(-2).ok()?.uint().ok()?;
+            Some(format!("Timer tick {ticks}"))
+        }
+        SNAPSHOT_RETENTION => {
+            let mut parts = map.required(-2).ok()?.array().ok()?;
+            let hours = parts.next()?.ok()?.uint().ok()?;
+            let days = parts.next()?.ok()?.uint().ok()?;
+            let weeks = parts.next()?.ok()?.uint().ok()?;
+            Some(format!(
+                "Retention raised to {hours} hours, {days} days, {weeks} weeks"
+            ))
+        }
+        SNAPSHOT_APPLY => {
+            let id = map.required(-2).ok()?.uint().ok()?;
+            let kind = map.required(-3).ok()?.uint().ok()?;
+            let seq = map.required(-4).ok()?.uint().ok()?;
+            let what = match kind {
+                1 => format!("delete of snapshot {seq}"),
+                2 => format!("unpin of snapshot {seq}"),
+                3 => "retention change".to_owned(),
+                _ => return None,
+            };
+            Some(format!("Pending change {id} applied: {what}"))
+        }
         _ => None,
     }
 }
@@ -271,6 +398,41 @@ mod tests {
         assert_eq!(describe(KIND_APPROVAL, &[0xa0]), "Approval");
         assert_eq!(describe(KIND_PUT, &commit), "Put (details not understood)");
         assert_eq!(describe(KIND_PUT, &[0xff]), "Put (details not understood)");
+    }
+
+    #[test]
+    fn a_tick_entry_says_the_count() {
+        let tick = snapshot_tick_details(12).expect("encodes");
+        assert_eq!(describe(KIND_SNAPSHOT, &tick), "Timer tick 12");
+    }
+
+    #[test]
+    fn the_lock_entries_say_what_was_done() {
+        let cancel = snapshot_cancel_details(3).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &cancel),
+            "Pending change 3 cancelled"
+        );
+        let raised = snapshot_retention_details([48, 30, 12]).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &raised),
+            "Retention raised to 48 hours, 30 days, 12 weeks"
+        );
+        let applied = snapshot_apply_details(3, 1, 7).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &applied),
+            "Pending change 3 applied: delete of snapshot 7"
+        );
+        let unpin = snapshot_apply_details(4, 2, 8).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &unpin),
+            "Pending change 4 applied: unpin of snapshot 8"
+        );
+        let retention = snapshot_apply_details(5, 3, 0).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &retention),
+            "Pending change 5 applied: retention change"
+        );
     }
 
     #[test]

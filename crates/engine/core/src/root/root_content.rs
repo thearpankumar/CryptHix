@@ -9,6 +9,7 @@ use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceId, Epoch, KeyringGen, LogEntryId, LogHead, LogSeq, ShareSetId};
 use crypthix_types::registry::Features;
+use crypthix_types::snapshot_lock::SnapshotLock;
 
 use crate::index::IndexRoot;
 use crate::pad::padme;
@@ -120,6 +121,8 @@ pub struct RootContent {
     /// The snapshot set (key 3): only with `ro_compat` bit 1, and left out while no snapshot
     /// exists (format spec 14.1).
     pub snapshot_set: Option<TreeRoot<BlobRef>>,
+    /// The snapshot lock state (key 6, E17): only with `ro_compat` bit 1, left out while empty.
+    pub snapshot_lock: SnapshotLock,
 }
 
 impl RootContent {
@@ -147,6 +150,10 @@ impl RootContent {
         }
         // Key 3 needs `ro_compat` bit 1, for a writer as for a reader; the bit alone is allowed.
         if self.snapshot_set.is_some() && !has_snapshots(features) {
+            return Err(FormatError::Schema);
+        }
+        // Key 6 needs `ro_compat` bit 1 and is left out while empty (14.1, v0.56).
+        if !self.snapshot_lock.is_empty() && !has_snapshots(features) {
             return Err(FormatError::Schema);
         }
         if self.device_names.len() > MAX_DEVICE_NAMES
@@ -210,6 +217,9 @@ impl RootContent {
                     Ok(())
                 })
             })?;
+            if !self.snapshot_lock.is_empty() {
+                map.entry(6, |e| self.snapshot_lock.write(e))?;
+            }
             map.entry(5, |e| {
                 e.array(|e| {
                     for share in &self.superseded_share_sets {
@@ -240,8 +250,8 @@ impl RootContent {
     /// every pad byte is zero: `Padding`), then the schema, key by key.
     ///
     /// `features` are the root's: a `log_head` (key 2) needs `ro_compat` bit 0 and a
-    /// `snapshot_set` (key 3) bit 1, else `Schema`. Their contents, and key 4
-    /// (`counter_anchors`), belong to later phases and are ignored like any unknown
+    /// `snapshot_set` (key 3) and `snapshot_lock` (key 6) bit 1, else `Schema`. Key 4
+    /// (`counter_anchors`) belongs to a later phase and is ignored like any unknown
     /// non-critical key.
     pub(crate) fn from_plaintext(plain: &[u8], features: Features) -> Result<Self, FormatError> {
         let (document, rest) = Document::parse_prefix(plain, &Limits::FORMAT_0)?;
@@ -271,6 +281,12 @@ impl RootContent {
             (Some(_), false) => return Err(FormatError::Schema),
         };
         let superseded_share_sets = read_superseded(map.required(5)?)?;
+        // Key 6 (`snapshot_lock`) goes with bit 1 and may be absent with it (14.1, v0.56).
+        let snapshot_lock = match (map.optional(6)?, has_snapshots(features)) {
+            (Some(item), true) => SnapshotLock::read(item)?,
+            (None, _) => SnapshotLock::default(),
+            (Some(_), false) => return Err(FormatError::Schema),
+        };
         let index = IndexRoot::from(read_tree_root::<BlobRef>(map.required(-1)?)?);
         let key_table = read_tree_root::<BlobRef>(map.required(-2)?)?;
         let location = read_tree_root::<LocatedRef>(map.required(-3)?)?;
@@ -296,6 +312,7 @@ impl RootContent {
             superseded_share_sets,
             log_head,
             snapshot_set,
+            snapshot_lock,
         })
     }
 }
@@ -543,6 +560,7 @@ pub(crate) mod tests {
             }],
             log_head: None,
             snapshot_set: None,
+            snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock::default(),
         }
     }
 
@@ -728,13 +746,22 @@ pub(crate) mod tests {
             read(&with(&entries(), -8, uint(1))),
             Err(FormatError::UnknownCritical)
         );
-        for key in [6, 100, 4096, 0x0A0A, -0x0A0A, 4] {
+        for key in [100, 4096, 0x0A0A, -0x0A0A, 4] {
             assert_eq!(
                 read(&with(&entries(), key, bstr(b"x"))),
                 Ok(content()),
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn key_six_is_the_snapshot_lock_and_needs_bit_one() {
+        // v0.56 assigned key 6: without bit 1 it is `Schema`, like key 3.
+        assert_eq!(
+            read(&with(&entries(), 6, bstr(b"x"))),
+            Err(FormatError::Schema)
+        );
     }
 
     fn head_entry(seq: u64, hash: &[u8]) -> Vec<u8> {
@@ -786,6 +813,36 @@ pub(crate) mod tests {
         let mut log_only = expect();
         log_only.snapshot_set = None;
         assert_eq!(RootContent::from_plaintext(&log, LOG), Ok(log_only));
+    }
+
+    #[test]
+    fn the_snapshot_lock_is_written_and_read_with_feature_bit_one() {
+        // Format spec 14.1 key 6 (v0.56): present only with bit 1 and while not empty.
+        use crypthix_types::snapshot_lock::{SnapshotHold, SnapshotLock};
+        let lock = SnapshotLock {
+            ticks: 3,
+            next_id: 1,
+            holds: vec![SnapshotHold {
+                seq: crypthix_types::id::SnapshotSeq::try_new(2).expect("non-zero"),
+                reference: [9; 32],
+            }],
+            ..SnapshotLock::default()
+        };
+        let mut with_lock = content();
+        with_lock.snapshot_lock = lock.clone();
+        let plain = with_lock.to_plaintext(SNAP).expect("writes");
+        let back = RootContent::from_plaintext(&plain, SNAP).expect("reads");
+        assert_eq!(back.snapshot_lock, lock);
+        // The writer refuses what the reader refuses: a lock without its bit.
+        assert_eq!(
+            with_lock.to_plaintext(Features::EMPTY),
+            Err(FormatError::Schema)
+        );
+        // An empty state leaves the key out, so an old root's bytes do not change.
+        assert_eq!(
+            content().to_plaintext(SNAP).expect("writes"),
+            padded(&map(&entries()))
+        );
     }
 
     #[test]

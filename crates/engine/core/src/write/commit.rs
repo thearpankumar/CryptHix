@@ -165,6 +165,9 @@ pub struct RootExtras {
     /// ever drops a snapshot (FS-21: a writer must not lose what it carries). A commit that
     /// changes the set is [`Writer::commit_with_snapshots`].
     pub snapshot_set: Option<TreeRoot<BlobRef>>,
+    /// The snapshot lock state (key 6, E17): pending changes, holds and the tick counter,
+    /// copied from the base root; a commit that changes it gives the new state.
+    pub snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock,
 }
 
 impl RootExtras {
@@ -179,6 +182,7 @@ impl RootExtras {
             superseded_share_sets: root.superseded_share_sets().to_vec(),
             log_head: root.log_head(),
             snapshot_set: root.snapshot_set().cloned(),
+            snapshot_lock: root.snapshot_lock().clone(),
         }
     }
 }
@@ -583,6 +587,7 @@ impl<'a> Writer<'a> {
                 superseded_share_sets: params.extras.superseded_share_sets.clone(),
                 log_head,
                 snapshot_set,
+                snapshot_lock: params.extras.snapshot_lock.clone(),
             },
         };
         let accepted;

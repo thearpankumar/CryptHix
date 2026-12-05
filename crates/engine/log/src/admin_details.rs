@@ -66,11 +66,18 @@ pub enum ProtectedAction {
     /// The user reviewed the agent's changes and cleared taint (M-24): it removes a check, so
     /// it needs presence.
     AgentReview,
+    /// Removing a pin: delayed like a deletion (E17).
+    UnpinSnapshot,
+    /// A retention change that keeps less: delayed (E17).
+    ShortenRetention,
+    /// A change of a backend's own retention or lifecycle settings, seen by the guard as signal
+    /// S8 (M-42). It records a change made elsewhere and needs no presence.
+    BackendRetention,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -82,6 +89,9 @@ impl ProtectedAction {
         Self::OnceApproval,
         Self::AgentTaint,
         Self::AgentReview,
+        Self::UnpinSnapshot,
+        Self::ShortenRetention,
+        Self::BackendRetention,
     ];
 
     /// The code in a log entry and on the API.
@@ -99,6 +109,9 @@ impl ProtectedAction {
             Self::OnceApproval => 9,
             Self::AgentTaint => 10,
             Self::AgentReview => 11,
+            Self::UnpinSnapshot => 12,
+            Self::ShortenRetention => 13,
+            Self::BackendRetention => 14,
         }
     }
 
@@ -114,7 +127,7 @@ impl ProtectedAction {
     pub const fn requires_presence(self) -> bool {
         !matches!(
             self,
-            Self::PolicyTighten | Self::OnceApproval | Self::AgentTaint
+            Self::PolicyTighten | Self::OnceApproval | Self::AgentTaint | Self::BackendRetention
         )
     }
 
@@ -133,6 +146,9 @@ impl ProtectedAction {
             Self::OnceApproval => "once-approval",
             Self::AgentTaint => "agent-taint",
             Self::AgentReview => "agent-review",
+            Self::UnpinSnapshot => "unpin-snapshot",
+            Self::ShortenRetention => "shorten-retention",
+            Self::BackendRetention => "backend-retention",
         }
     }
 }
@@ -251,6 +267,13 @@ pub struct AdminRecord {
     /// The tainted projects after the change; present for an agent taint or review record and
     /// for no other.
     pub taint: Option<TaintSet>,
+    /// The snapshot a delete or unpin names (key -13, E17).
+    pub snapshot_seq: Option<u64>,
+    /// The number of the pending change (key -14, E17).
+    pub pending_id: Option<u64>,
+    /// The retention windows `[hourly_hours, daily_days, weekly_weeks]` of a retention change
+    /// (key -15, E17).
+    pub windows: Option<[u64; 3]>,
 }
 
 fn put_bytes(map: &mut MapWriter, key: i32, value: Option<[u8; 32]>) -> Result<(), FormatError> {
@@ -272,7 +295,8 @@ fn put_uint(map: &mut MapWriter, key: i32, value: u64) -> Result<(), FormatError
 
 impl AdminRecord {
     /// The details: `{-1 action, -2 presence, -3 uid, -4 approver, [-5 answer, -6 program,
-    /// -7 path, -8 operation, -9 policy, -10 previous, -11 taint chains, -12 taint all]}`.
+    /// -7 path, -8 operation, -9 policy, -10 previous, -11 taint chains, -12 taint all,
+    /// -13 snapshot, -14 pending change, -15 retention windows]}`.
     ///
     /// # Errors
     ///
@@ -328,6 +352,22 @@ impl AdminRecord {
                 if set.all {
                     put_uint(map, -12, 1)?;
                 }
+            }
+            if let Some(seq) = self.snapshot_seq {
+                put_uint(map, -13, seq)?;
+            }
+            if let Some(id) = self.pending_id {
+                put_uint(map, -14, id)?;
+            }
+            if let Some(windows) = self.windows {
+                map.entry(-15, |e| {
+                    e.array(|e| {
+                        for window in windows {
+                            e.uint(window);
+                        }
+                        Ok(())
+                    })
+                })?;
             }
             Ok(())
         })?;
@@ -399,6 +439,20 @@ impl AdminRecord {
         {
             return Err(FormatError::Schema);
         }
+        let snapshot_seq = map.optional(-13)?.map(|d| d.uint()).transpose()?;
+        let pending_id = map.optional(-14)?.map(|d| d.uint()).transpose()?;
+        let windows = match map.optional(-15)? {
+            Some(item) => {
+                let mut parts = item.array()?;
+                let (Some(h), Some(d), Some(w), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(FormatError::Schema);
+                };
+                Some([h?.uint()?, d?.uint()?, w?.uint()?])
+            }
+            None => None,
+        };
         // An unknown critical key is refused (FS-09, FS-20); an unknown non-critical one is not.
         let _ignored = map.finish()?;
         Ok(Self {
@@ -413,6 +467,9 @@ impl AdminRecord {
             policy: policy_after,
             previous_policy: policy_before,
             taint,
+            snapshot_seq,
+            pending_id,
+            windows,
         })
     }
 }
@@ -575,6 +632,15 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                     if set.all { " and the whole vault" } else { "" }
                 );
             }
+            if let Some(id) = r.pending_id {
+                let _ = write!(line, " pending change {id}");
+            }
+            if let Some(seq) = r.snapshot_seq {
+                let _ = write!(line, " snapshot {seq}");
+            }
+            if let Some([hours, days, weeks]) = r.windows {
+                let _ = write!(line, " retention {hours}h {days}d {weeks}w");
+            }
             Some(line)
         }
         _ => None,
@@ -598,6 +664,9 @@ mod tests {
             policy: Some([4; 32]),
             previous_policy: None,
             taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         }
     }
 
@@ -616,13 +685,39 @@ mod tests {
     }
 
     #[test]
+    fn the_snapshot_lock_actions_carry_their_target_and_need_presence() {
+        // E17: delete, unpin and a shortened retention are delayed protected actions; the S8
+        // signal of a backend's retention change needs none (M-42).
+        for (action, needs) in [
+            (ProtectedAction::DeleteSnapshot, true),
+            (ProtectedAction::UnpinSnapshot, true),
+            (ProtectedAction::ShortenRetention, true),
+            (ProtectedAction::BackendRetention, false),
+        ] {
+            assert_eq!(action.requires_presence(), needs, "{}", action.name());
+        }
+        let mut r = record();
+        r.action = ProtectedAction::ShortenRetention;
+        r.answer = None;
+        r.snapshot_seq = Some(7);
+        r.pending_id = Some(3);
+        r.windows = Some([1, 0, 2]);
+        let bytes = r.encode().expect("encodes");
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
+        let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
+        assert!(line.contains("shorten-retention"), "{line}");
+        assert!(line.contains("pending change 3"), "{line}");
+        assert!(line.contains("snapshot 7"), "{line}");
+    }
+
+    #[test]
     fn a_record_with_an_unknown_code_or_a_missing_approver_is_schema() {
         let mut bad = record();
         bad.approver_uid = 1;
         let mut bytes = bad.encode().expect("encodes");
-        // Key -1 holds the action code at bytes[2]; 0x0c is no action.
+        // Key -1 holds the action code at bytes[2]; 0x0f is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 12;
+        bytes[2] = 15;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
@@ -638,16 +733,17 @@ mod tests {
                     ProtectedAction::PolicyTighten
                         | ProtectedAction::OnceApproval
                         | ProtectedAction::AgentTaint
+                        | ProtectedAction::BackendRetention
                 )
             );
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(12), None);
+        assert_eq!(ProtectedAction::from_code(15), None);
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 11);
+        assert_eq!(codes.len(), 14);
     }
 
     fn taint_record(action: ProtectedAction, taint: TaintSet) -> AdminRecord {
@@ -667,6 +763,9 @@ mod tests {
             policy: None,
             previous_policy: None,
             taint: Some(taint),
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         }
     }
 
@@ -925,10 +1024,10 @@ mod tests {
 
     #[test]
     fn an_unknown_critical_key_is_refused_and_an_unknown_ordinary_one_is_ignored() {
-        // FS-09, FS-20: -13 is one past the last key of a record, -9 one past a summary's.
+        // FS-09, FS-20: -16 is one past the last key of a record, -9 one past a summary's.
         let bytes = record().encode().expect("encodes");
         assert_eq!(
-            AdminRecord::decode(&with_pair(&bytes, false, 0x2c, 1)),
+            AdminRecord::decode(&with_pair(&bytes, false, 0x2f, 1)),
             Err(FormatError::UnknownCritical)
         );
         assert_eq!(

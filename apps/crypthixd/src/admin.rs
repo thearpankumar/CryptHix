@@ -402,6 +402,9 @@ impl Admin {
             policy: None,
             previous_policy: None,
             taint: Some(set),
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         };
         record.encode().into_iter().collect()
     }

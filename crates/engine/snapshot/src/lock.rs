@@ -1,0 +1,299 @@
+//! The snapshot lock (E17, M-32): when a pending change may take effect, and which retention
+//! changes need a delay.
+//!
+//! A delay is counted on two things at once. The *tick counter* is signed state in the root:
+//! the key holder's hourly timer commits one tick, and only when a boot-aware monotonic clock
+//! says an hour passed since its last tick, so moving the system clock forward cannot make ticks
+//! come faster. The *wall clock* must also have passed the delay, within a stated skew. A change
+//! is ready only when both say so; when they disagree by more than the skew it stays pending and
+//! says why. Format spec 14.1 (v0.56) explains the choice.
+
+use crypthix_types::snapshot_lock::{PendingChange, Windows};
+
+use crate::policy::Policy;
+
+/// The default delay of a protected change: 7 days.
+pub const DEFAULT_DELAY_SECS: u64 = 7 * 24 * 3600;
+/// Seconds one tick stands for.
+pub const TICK_SECS: u64 = 3600;
+/// How far the wall clock and the counter may disagree, and how early the wall clock may be at
+/// expiry, before a change stays pending: two hours.
+pub const SKEW_SECS: u64 = 2 * 3600;
+/// A tick is committed when this many seconds of the monotonic clock passed since the last.
+pub const TICK_MONOTONIC_SECS: u64 = TICK_SECS - 60;
+
+/// Why a change is not ready yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Reason {
+    /// The counter has not counted the whole delay (the daemon did not run that long, or the
+    /// wall clock was moved forward): it stays pending.
+    CounterBehind {
+        /// Ticks still missing.
+        ticks_missing: u64,
+    },
+    /// The counter counted the delay but the wall clock has not (within the skew).
+    WallClockEarly {
+        /// Seconds still missing, beyond the skew.
+        secs_missing: u64,
+    },
+    /// The counter says more time passed than the wall clock by more than the skew: the clock
+    /// was set back. Fails closed.
+    ClockSetBack,
+    /// The counter is below the one at the request: a root older than the request. Fails closed.
+    CounterWentBack,
+}
+
+/// Whether a pending change may take effect.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Expiry {
+    /// Both the counter and the wall clock passed the delay.
+    Ready,
+    /// Not yet, and why.
+    Pending(Reason),
+}
+
+/// Checks `change` against the wall clock `now` (Unix seconds) and the root's tick counter.
+#[must_use]
+pub fn expiry(change: &PendingChange, now: u64, ticks: u64) -> Expiry {
+    let Some(elapsed_ticks) = ticks.checked_sub(change.requested_ticks) else {
+        return Expiry::Pending(Reason::CounterWentBack);
+    };
+    // A clock before the request counts as no time passed.
+    let wall = now.saturating_sub(change.requested_at);
+    let counted = elapsed_ticks.saturating_mul(TICK_SECS);
+    if counted > wall.saturating_add(SKEW_SECS) {
+        return Expiry::Pending(Reason::ClockSetBack);
+    }
+    let needed = change.delay_secs.div_ceil(TICK_SECS);
+    if elapsed_ticks < needed {
+        return Expiry::Pending(Reason::CounterBehind {
+            ticks_missing: needed - elapsed_ticks,
+        });
+    }
+    if wall.saturating_add(SKEW_SECS) < change.delay_secs {
+        return Expiry::Pending(Reason::WallClockEarly {
+            secs_missing: change.delay_secs - wall - SKEW_SECS,
+        });
+    }
+    Expiry::Ready
+}
+
+/// What a retention change does to protection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RetentionChange {
+    /// The same windows.
+    Unchanged,
+    /// Every window keeps as much or more, one more: no presence, no delay.
+    Tightening,
+    /// Any window keeps less: protected and delayed.
+    Loosening,
+}
+
+/// Compares `old` with `new`. A mixed change (one window longer, another shorter) is a
+/// loosening, since the shorter one drops history.
+#[must_use]
+pub fn classify_retention(old: Policy, new: Policy) -> RetentionChange {
+    if old == new {
+        return RetentionChange::Unchanged;
+    }
+    let keeps_no_less = new.hourly_hours >= old.hourly_hours
+        && new.daily_days >= old.daily_days
+        && new.weekly_weeks >= old.weekly_weeks;
+    if keeps_no_less {
+        RetentionChange::Tightening
+    } else {
+        RetentionChange::Loosening
+    }
+}
+
+/// Whether the hourly timer may commit a tick: the first in this process, or when
+/// [`TICK_MONOTONIC_SECS`] of the monotonic clock passed since the last one.
+#[must_use]
+pub fn tick_due(last_tick_monotonic: Option<u64>, now_monotonic: u64) -> bool {
+    last_tick_monotonic.is_none_or(|last| {
+        now_monotonic
+            .checked_sub(last)
+            .is_some_and(|passed| passed >= TICK_MONOTONIC_SECS)
+    })
+}
+
+impl Policy {
+    /// The windows as plain numbers, for the root.
+    #[must_use]
+    pub const fn to_windows(self) -> Windows {
+        Windows {
+            hourly_hours: self.hourly_hours,
+            daily_days: self.daily_days,
+            weekly_weeks: self.weekly_weeks,
+        }
+    }
+
+    /// The policy of windows read from a root.
+    #[must_use]
+    pub const fn from_windows(windows: Windows) -> Self {
+        Self {
+            hourly_hours: windows.hourly_hours,
+            daily_days: windows.daily_days,
+            weekly_weeks: windows.weekly_weeks,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crypthix_types::id::SnapshotSeq;
+    use crypthix_types::snapshot_lock::PendingKind;
+
+    const T0: u64 = 1_800_000_000;
+
+    fn change(delay: u64) -> PendingChange {
+        PendingChange {
+            id: 1,
+            kind: PendingKind::DeleteSnapshot,
+            target: Some(SnapshotSeq::try_new(3).expect("non-zero")),
+            windows: None,
+            requested_at: T0,
+            requested_ticks: 10,
+            delay_secs: delay,
+            presence: 1,
+        }
+    }
+
+    const D: u64 = DEFAULT_DELAY_SECS;
+    const NEEDED: u64 = D / TICK_SECS;
+
+    #[test]
+    fn a_change_is_ready_only_when_counter_and_clock_both_passed_the_delay() {
+        let c = change(D);
+        assert_eq!(expiry(&c, T0 + D, 10 + NEEDED), Expiry::Ready);
+        assert_eq!(expiry(&c, T0 + 3 * D, 10 + 3 * NEEDED), Expiry::Ready);
+        // Just requested.
+        assert_eq!(
+            expiry(&c, T0, 10),
+            Expiry::Pending(Reason::CounterBehind {
+                ticks_missing: NEEDED
+            })
+        );
+    }
+
+    #[test]
+    fn moving_the_clock_forward_never_shortens_the_delay() {
+        let c = change(D);
+        // The clock jumps a year; the counter has not moved: still pending, says why.
+        assert_eq!(
+            expiry(&c, T0 + 365 * 86_400, 10),
+            Expiry::Pending(Reason::CounterBehind {
+                ticks_missing: NEEDED
+            })
+        );
+        // One tick short of the delay, clock far ahead: pending.
+        assert_eq!(
+            expiry(&c, T0 + 365 * 86_400, 10 + NEEDED - 1),
+            Expiry::Pending(Reason::CounterBehind { ticks_missing: 1 })
+        );
+    }
+
+    #[test]
+    fn a_clock_set_back_fails_closed() {
+        let c = change(D);
+        // The counter says 7 days, the wall clock only 1 day since the request.
+        assert_eq!(
+            expiry(&c, T0 + 86_400, 10 + NEEDED),
+            Expiry::Pending(Reason::ClockSetBack)
+        );
+        // A clock before the request itself.
+        assert_eq!(
+            expiry(&c, T0 - 100, 10 + NEEDED),
+            Expiry::Pending(Reason::ClockSetBack)
+        );
+    }
+
+    #[test]
+    fn skew_is_tolerated_up_to_the_bound_and_not_past_it() {
+        let c = change(D);
+        // The wall clock is early by exactly the skew: ready.
+        assert_eq!(expiry(&c, T0 + D - SKEW_SECS, 10 + NEEDED), Expiry::Ready);
+        // One second more: the counter is ahead of the wall by more than the skew.
+        assert_eq!(
+            expiry(&c, T0 + D - SKEW_SECS - 1, 10 + NEEDED),
+            Expiry::Pending(Reason::ClockSetBack)
+        );
+        // Counter ahead of the clock by exactly the skew, not yet at the delay: pending as a
+        // wait, not as a set-back (one tick less than needed so the clock check decides).
+        let short = change(3 * TICK_SECS);
+        assert_eq!(expiry(&short, T0 + 3 * TICK_SECS, 10 + 3), Expiry::Ready);
+    }
+
+    #[test]
+    fn a_counter_below_the_request_is_a_root_from_before_it() {
+        let c = change(D);
+        assert_eq!(
+            expiry(&c, T0 + 2 * D, 9),
+            Expiry::Pending(Reason::CounterWentBack)
+        );
+    }
+
+    #[test]
+    fn a_short_recorded_delay_still_needs_a_whole_tick() {
+        let c = change(1);
+        assert_eq!(
+            expiry(&c, T0 + 1, 10),
+            Expiry::Pending(Reason::CounterBehind { ticks_missing: 1 })
+        );
+        assert_eq!(expiry(&c, T0 + 1, 11), Expiry::Ready);
+    }
+
+    fn p(h: u64, d: u64, w: u64) -> Policy {
+        Policy::new(h, d, w).expect("a policy")
+    }
+
+    #[test]
+    fn only_a_policy_that_keeps_at_least_as_much_everywhere_is_a_tightening() {
+        let base = p(48, 30, 12);
+        assert_eq!(classify_retention(base, base), RetentionChange::Unchanged);
+        assert_eq!(
+            classify_retention(base, p(49, 30, 12)),
+            RetentionChange::Tightening
+        );
+        assert_eq!(
+            classify_retention(base, p(48, 30, 20)),
+            RetentionChange::Tightening
+        );
+        // Adding a bucket that was off is keeping more.
+        assert_eq!(
+            classify_retention(p(0, 30, 12), p(24, 30, 12)),
+            RetentionChange::Tightening
+        );
+        // Shortening or removing any window loosens; a mix loosens.
+        assert_eq!(
+            classify_retention(base, p(47, 30, 12)),
+            RetentionChange::Loosening
+        );
+        assert_eq!(
+            classify_retention(base, p(48, 0, 12)),
+            RetentionChange::Loosening
+        );
+        assert_eq!(
+            classify_retention(base, p(100, 30, 11)),
+            RetentionChange::Loosening
+        );
+    }
+
+    #[test]
+    fn a_tick_is_due_once_per_monotonic_hour_and_once_at_start() {
+        assert!(tick_due(None, 0));
+        assert!(!tick_due(Some(1000), 1000));
+        assert!(!tick_due(Some(1000), 1000 + TICK_MONOTONIC_SECS - 1));
+        assert!(tick_due(Some(1000), 1000 + TICK_MONOTONIC_SECS));
+        // A monotonic reading below the last (a new boot's) is not a tick by itself.
+        assert!(!tick_due(Some(5000), 10));
+    }
+
+    #[test]
+    fn policies_convert_to_windows_and_back() {
+        let policy = p(1, 2, 3);
+        assert_eq!(Policy::from_windows(policy.to_windows()), policy);
+    }
+}

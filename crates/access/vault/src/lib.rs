@@ -17,6 +17,7 @@ pub mod fs;
 pub mod gc;
 pub mod held;
 pub mod init;
+pub mod lock;
 pub mod log;
 pub mod read;
 pub mod session;

@@ -6,8 +6,13 @@
 //! `snapshots/<seq, 20 digits>.chx`, signed under `sig/snapshot`; the root's `snapshot_set`
 //! lists the live snapshots with the hash of each record (format spec 14.1, v0.53).
 
+mod lock;
 mod policy;
 mod record;
 
-pub use policy::{MAX_HAND, MAX_PINNED, Policy, PolicyError, plan_prune};
+pub use lock::{
+    DEFAULT_DELAY_SECS, Expiry, Reason, RetentionChange, SKEW_SECS, TICK_MONOTONIC_SECS, TICK_SECS,
+    classify_retention, expiry, tick_due,
+};
+pub use policy::{MAX_HAND, MAX_PINNED, Policy, PolicyError, plan_prune, plan_prune_except};
 pub use record::{CertifiedKey, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record};

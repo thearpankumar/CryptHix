@@ -114,6 +114,9 @@ mod tests {
             policy: Some([4; 32]),
             previous_policy: None,
             taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         };
         admin_details(&record.encode().expect("encodes"));
         let summary = DenySummary {
@@ -146,6 +149,9 @@ mod tests {
                 all: true,
                 projects: vec![vec![[8; 32]; MAX_TAINT_DEPTH]; MAX_TAINT_PROJECTS],
             }),
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         };
         let bytes = record.encode().expect("encodes");
         admin_details(&bytes);

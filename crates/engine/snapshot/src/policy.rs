@@ -135,6 +135,20 @@ pub fn plan_prune(
         .collect()
 }
 
+/// As [`plan_prune`], but a snapshot in `held` is never pruned (E17: a snapshot tied to an open
+/// incident cannot be deleted, not even by retention).
+#[must_use]
+pub fn plan_prune_except(
+    snapshots: &[(SnapshotSeq, u64, SnapshotOrigin)],
+    now: u64,
+    policy: Policy,
+    held: &[SnapshotSeq],
+) -> Vec<SnapshotSeq> {
+    let mut gone = plan_prune(snapshots, now, policy);
+    gone.retain(|seq| !held.contains(seq));
+    gone
+}
+
 /// The bucket of `time` for a period: weeks are Monday-based.
 fn bucket(time: u64, period: u64) -> u64 {
     if period == 7 * DAY {
@@ -314,6 +328,21 @@ mod tests {
         let policy = Policy::new(48, 0, 0).expect("a policy");
         assert_eq!(pruned(&a, NOW, policy), vec![1, 2]);
         assert_eq!(pruned(&b, NOW, policy), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_held_snapshot_is_never_pruned() {
+        let old = (seq(1), at(24 * 400), SnapshotOrigin::Timer);
+        let old_hand: Vec<Item> = (2..=MAX_HAND + 3)
+            .map(|n| (seq(n), NOW - 100 + n, SnapshotOrigin::Hand))
+            .collect();
+        let mut all = vec![old];
+        all.extend(old_hand);
+        let free = plan_prune_except(&all, NOW, Policy::DEFAULT, &[]);
+        assert!(free.contains(&seq(1)) && free.contains(&seq(2)));
+        let held = plan_prune_except(&all, NOW, Policy::DEFAULT, &[seq(1), seq(2)]);
+        assert!(!held.contains(&seq(1)) && !held.contains(&seq(2)));
+        assert_eq!(held.len(), free.len() - 2);
     }
 
     #[test]

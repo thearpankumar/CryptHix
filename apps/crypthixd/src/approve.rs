@@ -136,6 +136,9 @@ fn record(
         policy: nonzero(prepared.new_policy),
         previous_policy: nonzero(prepared.old_policy),
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     }
 }
 
@@ -153,6 +156,9 @@ fn attempt(who: &Who) -> Option<Draft> {
         policy: None,
         previous_policy: None,
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     record.encode().ok().map(|details| Draft {
         kind: KIND_GUARD_ALERT,
@@ -441,6 +447,9 @@ fn log_and_write_policy(
         policy: nonzero(prepared.new_policy),
         previous_policy: nonzero(prepared.old_policy),
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     ledger
         .append(vec![draft(KIND_POLICY_CHANGE, &change)?])

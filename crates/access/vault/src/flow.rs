@@ -19,6 +19,7 @@ use crypthix_log::{Appended, Tail};
 use crypthix_store::{DeviceState, Fs, WriterLock, write_state};
 use crypthix_types::backend::Backend;
 use crypthix_types::format_error::FormatError;
+use crypthix_types::snapshot_lock::SnapshotLock;
 
 use crate::epoch::CheckedEpoch;
 use crate::error::VaultError;
@@ -172,6 +173,10 @@ pub(crate) enum Extras<'a> {
     Snapshots(&'a [SnapshotEntry]),
     /// The whole candidate list the new root names (the marking commit of garbage collection).
     Candidates(&'a [CandidateEntry]),
+    /// The snapshot list and the lock state the new root names (E17).
+    SnapshotsLock(&'a [SnapshotEntry], &'a SnapshotLock),
+    /// The lock state the new root names, the snapshot list carried over (E17).
+    Lock(&'a SnapshotLock),
 }
 
 #[expect(
@@ -207,7 +212,13 @@ pub(crate) fn commit_extras<'c>(
         signer: &ctx.signer,
         device_id: ctx.device_id,
         other_signers: &[],
-        extras: RootExtras::of(&opened.root),
+        extras: {
+            let mut extras = RootExtras::of(&opened.root);
+            if let Extras::SnapshotsLock(_, lock) | Extras::Lock(lock) = what {
+                extras.snapshot_lock = lock.clone();
+            }
+            extras
+        },
         min_format_version: 0,
         features: ctx.config.verified().facts().features,
         now,
@@ -216,9 +227,12 @@ pub(crate) fn commit_extras<'c>(
     let writer = Writer::new(backend, &ctx.ring, &ctx.gear, WriterLimits::DEFAULT);
     let base = Base::After(&opened.root);
     let outcome = match what {
-        Extras::None => writer.commit(base, changes, &params),
+        Extras::None | Extras::Lock(_) => writer.commit(base, changes, &params),
         Extras::Snapshots(list) => writer.commit_with_snapshots(base, changes, &params, list),
         Extras::Candidates(list) => writer.commit_with_candidates(base, changes, &params, list),
+        Extras::SnapshotsLock(list, _) => {
+            writer.commit_with_snapshots(base, changes, &params, list)
+        }
     }
     .map_err(|error| match error {
         WriteError::Format(FormatError::Path) => VaultError::Refused(format!("commit: {error:?}")),

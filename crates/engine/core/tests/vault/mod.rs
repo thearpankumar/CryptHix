@@ -335,6 +335,7 @@ impl TestVault {
             superseded_share_sets: Vec::new(),
             log_head: None,
             snapshot_set: None,
+            snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock::default(),
         }
     }
 

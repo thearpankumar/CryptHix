@@ -181,6 +181,7 @@
 //!     extras: RootExtras {
 //!         log_head: None,
 //!         snapshot_set: None,
+//!         snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock::default(),
 //!         epochs: vec![EpochEntry { epoch, file_hash: hash(12)?, state: EpochState::Active }],
 //!         keyring_gen: KeyringGen::try_new(1)?,
 //!         gc_candidates: None,
