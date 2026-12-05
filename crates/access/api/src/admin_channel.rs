@@ -20,6 +20,8 @@ pub const MAX_LIST: usize = 64;
 pub const MAX_ANCESTORS: usize = 16;
 /// The longest path or executable path.
 pub const MAX_NAME: usize = 4096;
+/// The most bytes of the changed-files line of a prompt.
+pub const MAX_CHANGED: usize = 1024;
 /// The longest text of a refusal.
 pub const MAX_WHY: usize = 1024;
 /// The most denial summaries one answer carries.
@@ -110,6 +112,8 @@ pub struct PromptRecord {
     pub path: Vec<u8>,
     /// The operation's code.
     pub operation: u8,
+    /// The agent's changed files the prompt is about (M-24), as one line, or empty.
+    pub changed: Vec<u8>,
 }
 
 /// What the decider worked out for an answer.
@@ -319,6 +323,7 @@ impl AdminReply {
                     }
                     put_name(&mut out, &p.path)?;
                     out.push(p.operation);
+                    put_bytes(&mut out, &p.changed, MAX_CHANGED)?;
                 }
             }
             AdminReply::Prepared(p) => {
@@ -406,6 +411,7 @@ impl AdminReply {
                         tree,
                         path: r.bytes(MAX_NAME)?,
                         operation: r.u8()?,
+                        changed: r.bytes(MAX_CHANGED)?,
                     });
                 }
                 AdminReply::Prompts { notice, list }
@@ -470,6 +476,7 @@ mod tests {
             tree: vec![[1; 32], [2; 32]],
             path: b"src/a.rs".to_vec(),
             operation: 5,
+            changed: b"src/b.rs, src/c.rs".to_vec(),
         }
     }
 

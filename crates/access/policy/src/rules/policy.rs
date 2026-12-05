@@ -416,6 +416,16 @@ impl Policy {
         })
     }
 
+    /// The policy with no agent profile at all, so a test that runs inside an agent's process
+    /// tree (a developer's own coding agent) sees the plain rules. Never use it outside a test.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_agents_for_tests(mut self) -> Self {
+        self.agents.clear();
+        self.agent_deny.clear();
+        self
+    }
+
     /// The names of the agent profiles in force: the user's, then the built-in ones.
     #[must_use]
     pub fn agent_names(&self) -> Vec<&str> {

@@ -36,4 +36,7 @@ pub struct Subject {
     pub path: Vec<u8>,
     /// The operation's code on the decider's channel.
     pub operation: u8,
+    /// For a secret read in a project that holds an agent's unreviewed changes (M-24), the
+    /// changed files as one line for the prompt; empty otherwise. Not part of what names a prompt.
+    pub changed: Vec<u8>,
 }

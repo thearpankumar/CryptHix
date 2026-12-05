@@ -368,6 +368,7 @@ impl Admin {
                 tree: view.subject.tree.iter().map(|m| m.program).collect(),
                 path: view.subject.path,
                 operation: view.subject.operation,
+                changed: view.subject.changed,
             })
             .collect();
         let notice = user
@@ -876,6 +877,7 @@ mod tests {
             ],
             path: b"t.txt".to_vec(),
             operation: 5,
+            changed: Vec::new(),
         };
         user.prompts.queue.request(&subject, user.prompts.now_ms());
         let AdminReply::Prompts { list, .. } = rig.admin.handle(&AdminAsk::List { uid: rig.uid })

@@ -67,6 +67,12 @@ impl PromptState {
         (self.clock)()
     }
 
+    /// The wall clock in Unix seconds.
+    #[must_use]
+    pub fn wall_seconds(&self) -> u64 {
+        (self.wall)()
+    }
+
     /// Records a denial for the log. The aggregator bounds what this keeps.
     pub fn deny(&self, denial: &Denial<'_>) {
         self.denials.record(denial, (self.wall)());
@@ -78,7 +84,12 @@ impl PromptState {
     /// Denials that overran the closed list come last, as one summary of no program and no path
     /// that holds their number, so the log shows that a storm lost some.
     pub fn take_summaries(&self) -> Vec<DenySummary> {
-        let seconds = (self.wall)();
+        self.take_summaries_at((self.wall)())
+    }
+
+    /// As [`take_summaries`](Self::take_summaries) for the windows that are over at `seconds`.
+    #[must_use]
+    pub fn take_summaries_at(&self, seconds: u64) -> Vec<DenySummary> {
         let mut out = self.denials.drain(seconds);
         let lost = self.denials.take_lost();
         if lost > 0 {

@@ -308,8 +308,13 @@ const fn operation_name(code: u8) -> &'static str {
 #[must_use]
 pub fn prompt_line(p: &PromptRecord) -> String {
     let tree: Vec<String> = p.tree.iter().map(|h| hex(&h[..4])).collect();
+    let changed = if p.changed.is_empty() {
+        String::new()
+    } else {
+        format!(", unreviewed agent changes: {}", plain(&p.changed))
+    };
     format!(
-        "{}: {} wants to {} {} (program {} {}, pid {}, tree {}, {} s ago)",
+        "{}: {} wants to {} {} (program {} {}, pid {}, tree {}, {} s ago{changed})",
         p.id,
         plain(&p.exe_path),
         operation_name(p.operation),
@@ -373,6 +378,7 @@ mod tests {
             tree: vec![[1; 32], [2; 32]],
             path: path.to_vec(),
             operation: 5,
+            changed: Vec::new(),
         }
     }
 
@@ -391,6 +397,19 @@ mod tests {
         ] {
             assert!(line.contains(part), "{part} in {line}");
         }
+        assert!(!line.contains('\x1b'));
+    }
+
+    #[test]
+    fn a_prompt_about_an_agents_changes_lists_them_without_a_control_byte() {
+        let mut p = record(3, b"app/.env");
+        assert!(!prompt_line(&p).contains("unreviewed"));
+        p.changed = b"src/a.rs, src/\x1b[31mb.rs (+3 more)".to_vec();
+        let line = prompt_line(&p);
+        assert!(
+            line.contains("unreviewed agent changes: src/a.rs, src/?[31mb.rs (+3 more)"),
+            "{line}"
+        );
         assert!(!line.contains('\x1b'));
     }
 

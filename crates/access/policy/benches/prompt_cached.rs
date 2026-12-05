@@ -42,6 +42,7 @@ fn subject(number: u32, path: &[u8]) -> Subject {
             .collect(),
         path: path.to_vec(),
         operation: 5,
+        changed: Vec::new(),
     }
 }
 

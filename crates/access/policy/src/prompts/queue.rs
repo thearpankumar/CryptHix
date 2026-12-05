@@ -334,6 +334,7 @@ mod tests {
             }],
             path: path.as_bytes().to_vec(),
             operation: 3,
+            changed: Vec::new(),
         }
     }
 
