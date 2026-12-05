@@ -109,16 +109,16 @@ impl Policy {
         path: &NormalPath,
         operation: Operation,
     ) -> Evaluation<'a> {
+        let class = self.class_of(path);
         let Some(hit) = crate::agent::find(&self.agents, &self.generic_agent, caller) else {
             return Evaluation {
-                decision: self.decide_plain(caller, path, operation),
+                decision: self.decide_plain(caller, path, operation, class),
                 agent: None,
             };
         };
         // An agent's tree is judged as one: a program it starts (`cat`, `python`, `git`) is never
         // judged by its own grant, which would hand the agent whatever that program may read
         // (M-4). The checks run in the order of what they protect.
-        let class = self.class_of(path);
         let closed = |verdict, reason| Decision {
             verdict,
             reason,
@@ -146,14 +146,14 @@ impl Policy {
         {
             // Only proof a program cannot give itself by a name, a path or a variable lets the
             // profile grant, and the user's own deny for the caller still wins (M-85).
-            let plain = self.decide_plain(caller, path, operation);
+            let plain = self.decide_plain(caller, path, operation, class);
             if plain.verdict == Verdict::Deny {
                 plain
             } else {
                 closed(Verdict::Allow, Reason::AgentCode)
             }
         } else {
-            self.decide_plain(caller, path, operation)
+            self.decide_plain(caller, path, operation, class)
         };
         Evaluation {
             decision,
@@ -166,8 +166,8 @@ impl Policy {
         caller: &ProcessIdentity,
         path: &NormalPath,
         operation: Operation,
+        class: PathClass,
     ) -> Decision {
-        let class = self.class_of(path);
         let decision = |verdict, reason| Decision {
             verdict,
             reason,

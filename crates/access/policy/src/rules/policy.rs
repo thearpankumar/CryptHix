@@ -191,7 +191,7 @@ impl Default for Policy {
     /// The policy with no rules of its own: the built-in classes and steering files, secrets
     /// denied and every program asked about.
     fn default() -> Self {
-        Self::from_rules(Vec::new(), 0, Vec::new(), Vec::new())
+        Self::from_rules(Vec::new(), 0, Vec::new(), Vec::new(), builtin_profiles())
     }
 }
 
@@ -244,8 +244,9 @@ impl Policy {
         user_rules: usize,
         mut agents: Vec<AgentProfile>,
         agent_deny: Vec<Pattern>,
+        builtin: Vec<AgentProfile>,
     ) -> Self {
-        agents.extend(builtin_profiles());
+        agents.extend(builtin);
         let rule_index = PatternIndex::new(rules.iter().map(|rule| &rule.pattern));
         let preset_rules = presets::rules();
         let preset_index = PatternIndex::new(preset_rules.iter().map(|rule| &rule.pattern));
@@ -334,6 +335,7 @@ impl Policy {
         if rules.len() > MAX_RULES {
             return Err(PolicyError::TooMany);
         }
+        let builtin = builtin_profiles();
         let mut agents: Vec<AgentProfile> = Vec::new();
         for (number, raw_agent) in raw.agent.iter().enumerate() {
             let at = u32::try_from(number).unwrap_or(u32::MAX);
@@ -341,7 +343,7 @@ impl Policy {
                 AgentProfile::compile(raw_agent).map_err(|()| PolicyError::Agent { rule: at })?;
             let taken = agents
                 .iter()
-                .chain(&builtin_profiles())
+                .chain(&builtin)
                 .any(|p| p.name() == profile.name());
             if taken {
                 return Err(PolicyError::Agent { rule: at });
@@ -354,7 +356,9 @@ impl Policy {
             .filter(|rule| rule.deny_under_agents)
             .filter_map(|rule| Pattern::parse(&rule.path).ok())
             .collect();
-        Ok(Self::from_rules(rules, user_rules, agents, agent_deny))
+        Ok(Self::from_rules(
+            rules, user_rules, agents, agent_deny, builtin,
+        ))
     }
 
     fn compile_rule(

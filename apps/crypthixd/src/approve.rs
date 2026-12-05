@@ -51,6 +51,19 @@ pub enum Offer<'a> {
     Polkit(crypthix_api::presence::PolkitSubject),
 }
 
+impl<'a> Offer<'a> {
+    /// The proof the caller brought: polkit when it named itself for it, else the passphrase.
+    pub fn proof(
+        polkit: Option<crypthix_api::presence::PolkitSubject>,
+        check: &'a dyn Fn() -> bool,
+    ) -> Self {
+        match polkit {
+            Some(subject) => Self::Polkit(subject),
+            None => Self::Passphrase(check),
+        }
+    }
+}
+
 /// Who answers what.
 #[derive(Clone, Copy, Debug)]
 pub struct Who {

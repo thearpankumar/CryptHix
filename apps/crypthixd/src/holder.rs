@@ -561,25 +561,20 @@ fn serve_review(
         reply,
     } = given;
     let mut ledger = VaultLedger { vault, now: now() };
-    let check = || {
-        credential.as_ref().is_some_and(|secret| {
-            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
-        })
-    };
-    let offer = match polkit {
-        Some(subject) => Offer::Polkit(subject),
-        None => Offer::Passphrase(&check),
-    };
-    let answer = match approve::review(
-        &duty.shared.admin,
-        &mut ledger,
-        &duty.shared.presence,
-        &holder_admin::DeciderPolkit::new(&duty.shared.admin),
-        &who,
-        &offer,
-    ) {
-        Ok(()) => success(Vec::new()),
-        Err(failure) => fail(failure.code, failure.message),
+    let answer = {
+        let check = passphrase_check(vault, credential.as_ref());
+        let offer = Offer::proof(polkit, &check);
+        match approve::review(
+            &duty.shared.admin,
+            &mut ledger,
+            &duty.shared.presence,
+            &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+            &who,
+            &offer,
+        ) {
+            Ok(()) => success(Vec::new()),
+            Err(failure) => fail(failure.code, failure.message),
+        }
     };
     let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
         let _ = reply.send(unusable());
@@ -598,6 +593,18 @@ struct Duty {
     uid: u32,
 }
 
+/// The check of a passphrase against the vault, run only when the user may try.
+fn passphrase_check<'a>(
+    vault: &'a SharedVault,
+    credential: Option<&'a Secret>,
+) -> impl Fn() -> bool + 'a {
+    move || {
+        credential.is_some_and(|secret| {
+            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
+        })
+    }
+}
+
 /// Takes one answer to a prompt for the vault (A3, A14).
 ///
 /// A passphrase is checked by the unlock path under the vault's lock, which costs one key
@@ -610,17 +617,11 @@ fn approve_answer(
     credential: Option<&Secret>,
 ) -> HolderReply {
     let mut ledger = VaultLedger { vault, now: now() };
-    let check = || {
-        credential.is_some_and(|secret| {
-            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
-        })
-    };
-    let offer = if who.answer != crypthix_api::admin_channel::Answer::Always {
-        Offer::Nothing
-    } else if let Some(subject) = polkit {
-        Offer::Polkit(subject)
+    let check = passphrase_check(vault, credential);
+    let offer = if who.answer == crypthix_api::admin_channel::Answer::Always {
+        Offer::proof(polkit, &check)
     } else {
-        Offer::Passphrase(&check)
+        Offer::Nothing
     };
     match approve::approve(
         &duty.shared.admin,
