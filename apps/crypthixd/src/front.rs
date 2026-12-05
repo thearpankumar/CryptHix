@@ -13,7 +13,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -492,6 +492,75 @@ fn stop_all(children: &mut [&mut std::process::Child]) {
     }
 }
 
+/// Makes the channel between the key holder and the decider for prompts and protected changes:
+/// the decider's end goes to it now and the key holder's is returned. The front keeps no end of
+/// it, so neither process is reached through the front.
+fn start_admin(decider_channel: &UnixStream) -> Result<UnixStream, String> {
+    let (holder_end, decider_end) =
+        UnixStream::pair().map_err(|e| format!("admin channel: {}", e.kind()))?;
+    send_frame(
+        decider_channel,
+        crate::decider::ADMIN_MARKER,
+        &[decider_end.as_fd()],
+    )
+    .map_err(|e| format!("passing on the admin channel: {}", e.kind()))?;
+    Ok(holder_end)
+}
+
+/// Any of the three processes lost stops the daemon: a mount cannot be served without all three.
+fn watch(front: &Arc<Front>, holder: Child, mounter: Child, decider: Child) -> Result<(), String> {
+    for (name, mut process) in [
+        ("holder-watch", holder),
+        ("mount-watch", mounter),
+        ("decider-watch", decider),
+    ] {
+        let watcher = Arc::clone(front);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let status = process.wait();
+                watcher.lost_holder(&format!("{name}: {status:?}"));
+            })
+            .map_err(|e| format!("cannot start the watcher: {}", e.kind()))?;
+    }
+    Ok(())
+}
+
+/// Serves each connection on a thread of its own, within the limits.
+fn accept(front: &Arc<Front>, listener: &UnixListener) {
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            std::thread::sleep(ACCEPT_REST);
+            continue;
+        };
+        if !lock(&front.slots).enter() {
+            refuse(&stream, ErrorCode::Busy, "too many connections");
+            continue;
+        }
+        let spawned = std::thread::Builder::new().name("conn".to_owned()).spawn({
+            let front = Arc::clone(front);
+            let stream = stream.try_clone();
+            move || {
+                let mut permit = Permit {
+                    slots: &front.slots,
+                    uid: None,
+                };
+                if let Ok(stream) = stream {
+                    serve(&front, &mut permit, &stream);
+                }
+            }
+        });
+        if spawned.is_err() {
+            lock(&front.slots).leave(None);
+            refuse(
+                &stream,
+                ErrorCode::Busy,
+                "the daemon cannot start another session",
+            );
+        }
+    }
+}
+
 /// Runs the daemon until the key holder, the mount process or the decider is lost.
 ///
 /// # Errors
@@ -514,6 +583,13 @@ pub fn run(config: &Config) -> Result<(), String> {
         stop_all(&mut [&mut decider]);
         return Err(reason);
     }
+    let admin_holder = match start_admin(&decider_channel) {
+        Ok(end) => end,
+        Err(reason) => {
+            stop_all(&mut [&mut decider]);
+            return Err(reason);
+        }
+    };
     let (mut mounter, mount_channel) = match start_child("mount-server", &config.store_root) {
         Ok(started) => started,
         Err(reason) => {
@@ -544,6 +620,15 @@ pub fn run(config: &Config) -> Result<(), String> {
         return Err(format!("passing on the mount process: {}", e.kind()));
     }
     drop(mount_channel);
+    if let Err(e) = send_frame(
+        &control,
+        crate::decider::ADMIN_MARKER,
+        &[admin_holder.as_fd()],
+    ) {
+        stop_all(&mut [&mut decider, &mut mounter, &mut child]);
+        return Err(format!("passing on the admin channel: {}", e.kind()));
+    }
+    drop(admin_holder);
     let listener = match bind(&config.socket, daemon_uid) {
         Ok(listener) => listener,
         Err(reason) => {
@@ -557,52 +642,8 @@ pub fn run(config: &Config) -> Result<(), String> {
         control: Mutex::new(control),
         slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
     });
-    // Any of them lost stops the daemon: a mount cannot be served without all three.
-    for (name, mut process) in [
-        ("holder-watch", child),
-        ("mount-watch", mounter),
-        ("decider-watch", decider),
-    ] {
-        let watcher = Arc::clone(&front);
-        std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                let status = process.wait();
-                watcher.lost_holder(&format!("{name}: {status:?}"));
-            })
-            .map_err(|e| format!("cannot start the watcher: {}", e.kind()))?;
-    }
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            std::thread::sleep(ACCEPT_REST);
-            continue;
-        };
-        if !lock(&front.slots).enter() {
-            refuse(&stream, ErrorCode::Busy, "too many connections");
-            continue;
-        }
-        let spawned = std::thread::Builder::new().name("conn".to_owned()).spawn({
-            let front = Arc::clone(&front);
-            let stream = stream.try_clone();
-            move || {
-                let mut permit = Permit {
-                    slots: &front.slots,
-                    uid: None,
-                };
-                if let Ok(stream) = stream {
-                    serve(&front, &mut permit, &stream);
-                }
-            }
-        });
-        if spawned.is_err() {
-            lock(&front.slots).leave(None);
-            refuse(
-                &stream,
-                ErrorCode::Busy,
-                "the daemon cannot start another session",
-            );
-        }
-    }
+    watch(&front, child, mounter, decider)?;
+    accept(&front, &listener);
     Ok(())
 }
 

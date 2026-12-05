@@ -8,6 +8,7 @@
 //! capability, never forks (so no key can reach a child without `exec`), and exits when its
 //! control channel closes, so keys do not outlive the daemon.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
@@ -19,10 +20,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crypthix_api::admin_channel::AdminAsk;
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
-use crypthix_api::request::{ErrorCode, Field, Request};
+use crypthix_api::presence::{Pkcheck, PolkitSubject, PresenceGate};
+use crypthix_api::request::{Decision as Answered, ErrorCode, Field, Request};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_crypto::key::Passphrase;
@@ -37,6 +40,8 @@ use crypthix_vault::session::parse_hex16;
 use crate::layout::{LayoutError, StoreRoot};
 use crypthix_fs::vault_backend::SharedVault;
 
+use crate::approve::{self, Decider, Offer, Who};
+use crate::holder_admin::{self, AdminLink, VaultLedger};
 use crate::mount::{self, Mounted, Mounter};
 use crate::startup;
 
@@ -72,6 +77,14 @@ enum Cmd {
         reply: Sender<HolderReply>,
     },
     Verify(Sender<HolderReply>),
+    // An answer to a prompt: a protected action the owner thread takes, since it holds the vault
+    // that the passphrase is checked against and the log is written to (A3, A14).
+    Approve {
+        who: Who,
+        polkit: bool,
+        credential: Option<Secret>,
+        reply: Sender<HolderReply>,
+    },
     Log(Sender<HolderReply>),
     Rotate(Sender<HolderReply>),
     Lock(Sender<HolderReply>),
@@ -105,7 +118,17 @@ struct Shared {
     mounter: Mounter,
     helper: PathBuf,
     mounts: Mutex<HashMap<u32, MountSlot>>,
+    // The decider's channel for prompts and protected changes, and the check of presence (A14).
+    admin: AdminLink,
+    presence: Mutex<PresenceGate<Pkcheck>>,
+    started: Instant,
 }
+
+/// Where polkit's checker is.
+const PKCHECK: &str = "/usr/bin/pkcheck";
+
+/// How often the owner thread hands the decider's denial summaries to the log.
+const DENIAL_EVERY: Duration = Duration::from_secs(60);
 
 /// A user's entry in the mounts table. An entry of either kind counts as mounted: a lock, a
 /// second mount and another unmount are refused while it is there.
@@ -236,6 +259,7 @@ fn summary_fields(summary: &Summary) -> Vec<(String, Field)> {
 /// time. Puts that wait together are one commit (FS-59): the files share packs, and the commit
 /// is read back and checked whole (FS-88) as any commit is.
 fn owner_thread(
+    duty: &Duty,
     path: &Path,
     vault_id: VaultId,
     credential: Secret,
@@ -254,40 +278,32 @@ fn owner_thread(
     set_summary(summary, Some(opened_vault.summary()));
     let _ = opened.send(Ok(opened_vault.summary()));
     let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
+    // The decider holds a policy file to the hash the log names (M-7): say which, before any
+    // mount can ask for the policy.
+    holder_admin::push_expected(&duty.shared.admin, duty.uid, &vault);
     let mut pending: VecDeque<Cmd> = VecDeque::new();
     loop {
-        let Some(cmd) = pending.pop_front().or_else(|| rx.recv().ok()) else {
+        let next = match pending.pop_front() {
+            Some(cmd) => Ok(cmd),
+            None => rx.recv_timeout(DENIAL_EVERY),
+        };
+        let cmd = match next {
+            Ok(cmd) => cmd,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // The denials of the last minutes go to the log as a few summaries (A4).
+                flush_denials(duty, &vault, summary);
+                continue;
+            }
             // Every session and the map let go of this vault: the lock goes with `vault`.
-            set_summary(summary, None);
-            return;
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                set_summary(summary, None);
+                return;
+            }
         };
         match cmd {
             Cmd::Put { path, job, reply } => {
                 let group = collect_group((path, job, reply), &mut pending, rx);
-                let size = group.len() as u64;
-                let (jobs, replies): (Vec<PutJob>, Vec<Sender<HolderReply>>) =
-                    group.into_iter().unzip();
-                let Some((result, summed, behind)) = with_vault(&vault, |v| {
-                    let result = v.commit_group(jobs, now());
-                    (result, v.summary(), v.is_behind())
-                }) else {
-                    // The vault is gone or its lock was poisoned: nothing can be trusted.
-                    for reply in replies {
-                        let _ = reply.send(unusable());
-                    }
-                    return give_up(summary, &vault);
-                };
-                set_summary(summary, Some(summed));
-                for reply in replies {
-                    let _ = reply.send(match &result {
-                        Ok(seq) => success(vec![
-                            field("root", Field::Int(*seq)),
-                            field("group", Field::Int(size)),
-                        ]),
-                        Err(error) => from_vault_error(error),
-                    });
-                }
-                if behind {
+                if !serve_puts(&vault, summary, group) {
                     return give_up(summary, &vault);
                 }
             }
@@ -315,22 +331,29 @@ fn owner_thread(
                     Err(error) => from_vault_error(&error),
                 });
             }
+            Cmd::Approve {
+                who,
+                polkit,
+                credential,
+                reply,
+            } => {
+                let given = ApproveCmd {
+                    who,
+                    polkit,
+                    credential,
+                    reply,
+                };
+                if !serve_approve(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+            }
             Cmd::Log(reply) => {
                 if !serve_log(&vault, &reply) {
                     return give_up(summary, &vault);
                 }
             }
             Cmd::Rotate(reply) => {
-                let Some((result, summed, behind)) = with_vault(&vault, |v| {
-                    let result = v.rotate(now());
-                    (result, v.summary(), v.is_behind())
-                }) else {
-                    let _ = reply.send(unusable());
-                    return give_up(summary, &vault);
-                };
-                set_summary(summary, Some(summed));
-                let _ = reply.send(rotate_reply(&result));
-                if behind {
+                if !serve_rotate(&vault, summary, &reply) {
                     return give_up(summary, &vault);
                 }
             }
@@ -343,6 +366,144 @@ fn owner_thread(
                 return;
             }
         }
+    }
+}
+
+/// One commit of grouped puts, with a reply to each; false when the vault must be given up.
+fn serve_puts(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    group: Vec<(PutJob, Sender<HolderReply>)>,
+) -> bool {
+    let size = group.len() as u64;
+    let (jobs, replies): (Vec<PutJob>, Vec<Sender<HolderReply>>) = group.into_iter().unzip();
+    let Some((result, summed, behind)) = with_vault(vault, |v| {
+        let result = v.commit_group(jobs, now());
+        (result, v.summary(), v.is_behind())
+    }) else {
+        // The vault is gone or its lock was poisoned: nothing can be trusted.
+        for reply in replies {
+            let _ = reply.send(unusable());
+        }
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    for reply in replies {
+        let _ = reply.send(match &result {
+            Ok(seq) => success(vec![
+                field("root", Field::Int(*seq)),
+                field("group", Field::Int(size)),
+            ]),
+            Err(error) => from_vault_error(error),
+        });
+    }
+    !behind
+}
+
+/// A rotation, with its reply; false when the vault must be given up.
+fn serve_rotate(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    reply: &Sender<HolderReply>,
+) -> bool {
+    let Some((result, summed, behind)) = with_vault(vault, |v| {
+        let result = v.rotate(now());
+        (result, v.summary(), v.is_behind())
+    }) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    let _ = reply.send(rotate_reply(&result));
+    !behind
+}
+
+/// The denial summaries of the last minutes, written to the log (A4).
+fn flush_denials(duty: &Duty, vault: &SharedVault, summary: &Arc<Mutex<Option<Summary>>>) {
+    if !holder_admin::flush_denials(&duty.shared.admin, duty.uid, vault, now()) {
+        return;
+    }
+    if let Some(summed) = with_vault(vault, |v| v.summary()) {
+        set_summary(summary, Some(summed));
+    }
+}
+
+/// An answer to a prompt, with where its reply goes.
+struct ApproveCmd {
+    who: Who,
+    polkit: bool,
+    credential: Option<Secret>,
+    reply: Sender<HolderReply>,
+}
+
+/// Takes the answer and replies; false when the vault must be given up.
+fn serve_approve(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let Some((answer, summed, behind)) = with_vault(vault, |v| {
+        let answer = approve_answer(duty, v, &who, polkit, credential.as_ref());
+        (answer, v.summary(), v.is_behind())
+    }) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    drop(credential);
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer);
+    !behind
+}
+
+/// What an owner thread needs to know about its place: whose vault it holds and the process's
+/// shared state.
+struct Duty {
+    shared: Arc<Shared>,
+    uid: u32,
+}
+
+/// Takes one answer to a prompt for the vault `v` (A3, A14).
+fn approve_answer(
+    duty: &Duty,
+    v: &mut HeldVault,
+    who: &Who,
+    polkit: bool,
+    credential: Option<&Secret>,
+) -> HolderReply {
+    let cell = RefCell::new(v);
+    let mut ledger = VaultLedger {
+        vault: &cell,
+        now: now(),
+    };
+    let check =
+        || credential.is_some_and(|secret| cell.borrow().confirm(&secret.credential()).is_ok());
+    let offer = if who.answer != crypthix_api::admin_channel::Answer::Always {
+        Offer::Nothing
+    } else if polkit {
+        Offer::Polkit(PolkitSubject {
+            pid: who.pid,
+            start_ticks: holder_admin::start_ticks_of(who.pid).unwrap_or(0),
+            uid: who.uid,
+        })
+    } else {
+        Offer::Passphrase(&check)
+    };
+    match approve::approve(
+        &duty.shared.admin,
+        &mut ledger,
+        &duty.shared.presence,
+        who,
+        &offer,
+    ) {
+        Ok(()) => success(Vec::new()),
+        Err(failure) => fail(failure.code, failure.message),
     }
 }
 
@@ -685,9 +846,23 @@ fn unlock_inner(
     let summary = Arc::new(Mutex::new(None));
     let (opened_tx, opened_rx) = mpsc::channel();
     let shared_summary = Arc::clone(&summary);
+    let duty = Duty {
+        shared: Arc::clone(shared),
+        uid,
+    };
     std::thread::Builder::new()
         .name("vault-owner".to_owned())
-        .spawn(move || owner_thread(&path, vault_id, secret, &rx, &shared_summary, &opened_tx))
+        .spawn(move || {
+            owner_thread(
+                &duty,
+                &path,
+                vault_id,
+                secret,
+                &rx,
+                &shared_summary,
+                &opened_tx,
+            );
+        })
         .map_err(|e| {
             fail(
                 ErrorCode::Failed,
@@ -1011,8 +1186,61 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         Request::Mount { path } => mount_vault(shared, uid, request.gid, &path),
         Request::Unmount { path } => unmount_vault(shared, uid, request.gid, &path),
         Request::MountStatus => mount_status(shared, uid),
+        Request::Prompts => match shared.admin.call(&AdminAsk::List { uid }) {
+            Ok(reply) => holder_admin::prompts_reply(&reply),
+            Err(why) => fail(ErrorCode::Failed, why),
+        },
+        Request::Approve {
+            id,
+            decision,
+            polkit,
+        } => approve_request(shared, &request, id, decision, polkit, fds.pop()),
         _ => fail(ErrorCode::Usage, "unknown request"),
     }
+}
+
+/// An answer to a prompt, from a caller the front admitted: the passphrase, if that is how the
+/// user shows presence, is read from its pipe here, in the holder (A14).
+fn approve_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    id: u64,
+    decision: Answered,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    use crypthix_api::admin_channel::Answer;
+    let answer = match decision {
+        Answered::Once => Answer::Once,
+        Answered::Always => Answer::Always,
+        Answered::Deny => Answer::Deny,
+        _ => return fail(ErrorCode::Usage, "unknown answer"),
+    };
+    let credential = match fd {
+        Some(fd) => {
+            if !is_pipe(&fd) {
+                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+            }
+            match read_credential(fd, false) {
+                Ok(secret) => Some(secret),
+                Err(message) => return fail(ErrorCode::Usage, message),
+            }
+        }
+        None => None,
+    };
+    let who = Who {
+        uid: request.uid,
+        pid: request.pid,
+        id,
+        answer,
+        now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    ask(shared, request.uid, |reply| Cmd::Approve {
+        who,
+        polkit,
+        credential,
+        reply,
+    })
 }
 
 /// A session's place in its user's share, given back when the session ends.
@@ -1134,6 +1362,9 @@ pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
         mounter: Mounter::default(),
         helper,
         mounts: Mutex::new(HashMap::new()),
+        admin: AdminLink::default(),
+        presence: Mutex::new(PresenceGate::new(Pkcheck::new(PKCHECK))),
+        started: Instant::now(),
     });
     loop {
         match recv_frame(&control, 64, 1) {
@@ -1141,6 +1372,12 @@ pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
                 // The front's messages: `m` and the channel to the mount process, once; `s`
                 // and the holder's end of a new session.
                 let Some(fd) = fds.pop() else { continue };
+                if body == crate::decider::ADMIN_MARKER {
+                    if !shared.admin.attach(UnixStream::from(fd)) {
+                        return Err("the front sent a second admin channel".to_owned());
+                    }
+                    continue;
+                }
                 if body == MOUNT_MARKER {
                     if !shared.mounter.attach(UnixStream::from(fd)) {
                         return Err("the front sent a second mount process".to_owned());
@@ -1224,6 +1461,9 @@ mod tests {
             sessions: Mutex::new(HashMap::new()),
             helper,
             mounts: Mutex::new(HashMap::new()),
+            admin: AdminLink::default(),
+            presence: Mutex::new(PresenceGate::new(Pkcheck::new("/nonexistent/pkcheck"))),
+            started: Instant::now(),
         })
     }
 
@@ -1486,6 +1726,9 @@ mod tests {
             mounter: Mounter::default(),
             helper: socket,
             mounts: Mutex::new(HashMap::new()),
+            admin: AdminLink::default(),
+            presence: Mutex::new(PresenceGate::new(Pkcheck::new("/nonexistent/pkcheck"))),
+            started: Instant::now(),
         });
         let _owners = (
             open_slot(&shared, 1000, true),
@@ -1858,6 +2101,9 @@ mod tests {
             mounter: Mounter::default(),
             helper: PathBuf::from("/nonexistent/helper.sock"),
             mounts: Mutex::new(HashMap::new()),
+            admin: AdminLink::default(),
+            presence: Mutex::new(PresenceGate::new(Pkcheck::new("/nonexistent/pkcheck"))),
+            started: Instant::now(),
         });
         let start = || {
             let (mine, theirs) = UnixStream::pair().expect("pair");

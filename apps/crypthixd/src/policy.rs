@@ -217,6 +217,13 @@ impl PolicyDecision {
         // The process must still be the user the kernel named in the request (its file-system
         // user, the one the kernel checks against the mount).
         let Ok(identity) = identity else {
+            // A caller that cannot be identified is counted too, under no program.
+            self.prompts.deny(&Denial {
+                program: [0; 32],
+                path: tagged_hash("path", path),
+                operation: operation_code(op),
+                tree: &[],
+            });
             return Verdict::Deny;
         };
         if identity.uids[3] != caller.uid {
@@ -502,14 +509,23 @@ mod tests {
         );
         now.store(61_000, std::sync::atomic::Ordering::SeqCst);
         let summaries = prompts.take_summaries();
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].count, 1_000);
-        assert_eq!(summaries[0].operation, 5);
-        assert_eq!(
-            summaries[0].path,
-            crypthix_policy::denylog::tagged_hash("path", b".env"),
-            "a hash, never the path"
+        // A request whose caller could not be read at that moment (the test process is read
+        // while other tests start threads) is counted under no program: a second summary, and
+        // never a lost count.
+        assert!(
+            !summaries.is_empty() && summaries.len() <= 2,
+            "{}",
+            summaries.len()
         );
+        assert_eq!(summaries.iter().map(|s| s.count).sum::<u64>(), 1_000);
+        for summary in &summaries {
+            assert_eq!(summary.operation, 5);
+            assert_eq!(
+                summary.path,
+                crypthix_policy::denylog::tagged_hash("path", b".env"),
+                "a hash, never the path"
+            );
+        }
     }
 
     #[test]

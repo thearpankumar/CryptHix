@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crypthix_api::admin_channel::{AdminAsk, AdminReply, MAX_ADMIN};
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::internal::HolderReply;
 use crypthix_api::request::ErrorCode;
@@ -31,6 +32,7 @@ use crypthix_api::vault_channel::{MAX_QUESTION, MAX_REASON, MAX_RULING, Question
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
 use crypthix_policy::prompts::PROMPT_WAIT;
 
+use crate::admin::{Admin, ProcApprovers};
 use crate::layout::StoreRoot;
 use crate::policy::PolicyDecision;
 
@@ -63,13 +65,53 @@ fn op_code(op: Operation) -> Option<u8> {
         .and_then(|i| u8::try_from(i).ok())
 }
 
-/// The policy of `uid`'s vault: `config/policy.toml` in the vault folder.
-fn decision_for(root: &StoreRoot, uid: u32) -> Result<PolicyDecision, String> {
+/// The first message of the front to the decider, and to the key holder: it carries the end of
+/// the channel for prompts and protected policy changes ([`crypthix_api::admin_channel`]).
+pub const ADMIN_MARKER: &[u8] = b"a";
+
+/// The policy of `uid`'s vault: `config/policy.toml` in the vault folder, used only if the log
+/// names its hash (M-7); a file that does not match is not used and the notice says why.
+fn decision_for(root: &StoreRoot, admin: &Admin, uid: u32) -> Result<Arc<PolicyDecision>, String> {
     let layout = |e| format!("the store folder is not usable: {e:?}");
     let user_dir = root.user_dir(uid).map_err(layout)?;
     let (_, vault) = root.the_vault(&user_dir).map_err(layout)?;
     let owner = rustix::process::geteuid().as_raw();
-    PolicyDecision::load(&vault.join("config").join("policy.toml"), owner)
+    let file = vault.join("config").join("policy.toml");
+    let user = admin.user(uid);
+    let decision = Arc::new(PolicyDecision::load_approved(
+        &file,
+        owner,
+        user.approved(),
+        Arc::clone(&user.prompts),
+    )?);
+    let notice = decision.notice();
+    if !notice.is_empty() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "crypthixd: user {uid}: {notice}");
+    }
+    user.register(Arc::clone(&decision), file);
+    Ok(decision)
+}
+
+/// Answers the key holder's questions on `stream` until it closes.
+///
+/// # Errors
+///
+/// The channel's error, or `InvalidData` for a message that is not a question of this channel.
+pub fn serve_admin(stream: &UnixStream, admin: &Admin) -> io::Result<()> {
+    loop {
+        let Ok((body, _)) = recv_frame(stream, MAX_ADMIN, 0) else {
+            return Ok(());
+        };
+        let ask =
+            AdminAsk::decode(&body).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        let reply = admin.handle(&ask);
+        let bytes = reply
+            .encode()
+            .or_else(|_| AdminReply::Refused("the answer was over a limit".to_owned()).encode())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        send_frame(stream, &bytes, &[])?;
+    }
 }
 
 fn send(
@@ -180,26 +222,50 @@ pub fn run(store_root: PathBuf) -> Result<(), String> {
         rustix::process::geteuid().as_raw(),
     ));
     let live = Arc::new(AtomicUsize::new(0));
+    let admin = Arc::new(Admin::new(Box::new(ProcApprovers::new()?)));
+    let mut admin_served = false;
     loop {
         let Ok((body, mut fds)) = recv_frame(&control, MAX_QUESTION, 1) else {
             return Ok(());
         };
+        // The front's one message before the channel goes to the mount process: the key
+        // holder's channel for prompts and protected changes.
+        if body == ADMIN_MARKER {
+            let (Some(channel), false) = (fds.pop(), admin_served) else {
+                return Err("the front sent an admin channel that cannot be used".to_owned());
+            };
+            admin_served = true;
+            let served = Arc::clone(&admin);
+            std::thread::Builder::new()
+                .name("admin".to_owned())
+                .spawn(move || {
+                    let _ = serve_admin(&UnixStream::from(channel), &served);
+                })
+                .map_err(|e| format!("cannot start the admin thread: {}", e.kind()))?;
+            continue;
+        }
         let (Ok(Question::Load { owner }), Some(channel)) = (Question::decode(&body), fds.pop())
         else {
             return Err("the mount process sent a message that is not a load".to_owned());
         };
-        let ruling = load(&root, &live, owner, channel);
+        let ruling = load(&root, &admin, &live, owner, channel);
         send(&control, &ruling, &[]).map_err(|e| format!("channel: {}", e.kind()))?;
     }
 }
 
 /// Loads `owner`'s policy and starts answering `channel` with it.
-fn load(root: &StoreRoot, live: &Arc<AtomicUsize>, owner: u32, channel: OwnedFd) -> Ruling {
+fn load(
+    root: &StoreRoot,
+    admin: &Admin,
+    live: &Arc<AtomicUsize>,
+    owner: u32,
+    channel: OwnedFd,
+) -> Ruling {
     if live.fetch_add(1, Ordering::SeqCst) >= MAX_CHANNELS {
         live.fetch_sub(1, Ordering::SeqCst);
         return Ruling::Refused("the decider serves too many mounts".to_owned());
     }
-    let decision = match decision_for(root, owner) {
+    let decision = match decision_for(root, admin, owner) {
         Ok(decision) => decision,
         Err(why) => {
             live.fetch_sub(1, Ordering::SeqCst);
@@ -210,7 +276,7 @@ fn load(root: &StoreRoot, live: &Arc<AtomicUsize>, owner: u32, channel: OwnedFd)
     let started = std::thread::Builder::new()
         .name("decide".to_owned())
         .spawn(move || {
-            let _ = answer(&UnixStream::from(channel), &decision);
+            let _ = answer(&UnixStream::from(channel), &*decision);
             held.fetch_sub(1, Ordering::SeqCst);
         });
     if started.is_err() {
@@ -523,6 +589,43 @@ mod tests {
         assert!(took < Duration::from_secs(5), "{took:?}");
         drop(asked);
         server.join().expect("joins").expect("served");
+    }
+
+    #[test]
+    fn the_admin_channel_answers_the_key_holder_and_ends_on_a_message_that_is_not_its_own() {
+        struct No;
+        impl crate::admin::Approvers for No {
+            fn check(&self, _: u32, _: u32) -> Result<[u8; 32], String> {
+                Err("no".to_owned())
+            }
+        }
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let server = std::thread::spawn(move || serve_admin(&theirs, &Admin::new(Box::new(No))));
+        let ask = |ask: &AdminAsk| {
+            send_frame(&ours, &ask.encode().expect("encodes"), &[]).expect("sent");
+            let (body, _) = recv_frame(&ours, MAX_ADMIN, 0).expect("answer");
+            AdminReply::decode(&body).expect("decodes")
+        };
+        assert_eq!(
+            ask(&AdminAsk::Expect {
+                uid: 1,
+                policy: Some([1; 32])
+            }),
+            AdminReply::Done
+        );
+        assert_eq!(
+            ask(&AdminAsk::Prepare {
+                uid: 1,
+                id: 1,
+                answer: crypthix_api::admin_channel::Answer::Once,
+                approver_pid: 5
+            }),
+            AdminReply::Refused("no".to_owned())
+        );
+        // A question of the mount channel is not a question of this one.
+        let body = Question::Classify(b"a".to_vec()).encode().expect("encodes");
+        send_frame(&ours, &body, &[]).expect("sent");
+        assert!(server.join().expect("joins").is_err());
     }
 
     #[test]
