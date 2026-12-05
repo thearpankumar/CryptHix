@@ -352,6 +352,95 @@ pub fn approve(
     }
 }
 
+/// Takes `[[agent]]` tables for the policy (U1, A14, M-7): the decider checks who sends them and
+/// works out the new policy, presence is shown for exactly that policy's hash, the log gets a
+/// signed policy change, the decider is told the hash to expect, and only then does it write the
+/// file. The extension of the editor never gets here (M-26): the sender is the installed command
+/// line on a terminal or nothing.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the policy is as it was before unless the text says the
+/// change is logged.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+pub fn add_agent_tables(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
+    who: &Who,
+    offer: &Offer<'_>,
+    section: &[u8],
+) -> Result<(), Failure> {
+    let asked = decider
+        .call(&AdminAsk::PreparePolicy {
+            uid: who.uid,
+            approver_pid: who.pid,
+            section: section.to_vec(),
+        })
+        .map_err(unanswered)?;
+    let prepared = match asked {
+        AdminReply::Prepared(prepared) => prepared,
+        AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
+            let refusals = gate
+                .lock()
+                .expect("the presence gate is not poisoned")
+                .count_refusal(who.uid);
+            log_attempt(ledger, who, refusals);
+            return Err(fail(ErrorCode::Refused, why));
+        }
+        AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
+        _ => return Err(protocol()),
+    };
+    let presence = show_presence(ledger, gate, polkit, who, offer, &prepared.new_policy)?;
+    let change = AdminRecord {
+        action: ProtectedAction::PolicyLoosen,
+        answer: None,
+        presence,
+        approver_uid: who.uid,
+        approver_program: prepared.approver_program,
+        subject_program: None,
+        subject_path: None,
+        operation: None,
+        policy: nonzero(prepared.new_policy),
+        previous_policy: nonzero(prepared.old_policy),
+        taint: None,
+    };
+    ledger
+        .append(vec![draft(KIND_POLICY_CHANGE, &change)?])
+        .map_err(|why| {
+            fail(
+                ErrorCode::Failed,
+                format!("the change could not be logged, so nothing was changed: {why}"),
+            )
+        })?;
+    let told = decider
+        .call(&AdminAsk::Expect {
+            uid: who.uid,
+            policy: nonzero(prepared.new_policy),
+        })
+        .map_err(unanswered)?;
+    if told != AdminReply::Done {
+        return Err(fail(
+            ErrorCode::Internal,
+            "the decider did not take the policy hash",
+        ));
+    }
+    let logged = " The change is logged, but the policy file was not changed, so the built-in \
+                  defaults apply until it is approved again.";
+    match decider
+        .call(&AdminAsk::CommitPolicy { uid: who.uid })
+        .map_err(|why| fail(ErrorCode::Failed, format!("{why}.{logged}")))?
+    {
+        AdminReply::Done => Ok(()),
+        AdminReply::Refused(why) => Err(fail(ErrorCode::Failed, format!("{why}.{logged}"))),
+        _ => Err(protocol()),
+    }
+}
+
 /// Takes a review of an agent's changes (M-24): the decider checks who asks, presence is shown,
 /// the log gets a signed review, and only then does the decider forget the taint. A review that
 /// is not in the log clears nothing, so a vault that cannot take the entry stays tainted.
@@ -457,6 +546,8 @@ mod tests {
                     },
                 ),
                 AdminAsk::Review { commit: true, .. } => ("clear", self.commit.clone()),
+                AdminAsk::PreparePolicy { .. } => ("prepare-policy", self.prepare.clone()),
+                AdminAsk::CommitPolicy { .. } => ("commit-policy", self.commit.clone()),
                 _ => ("other", AdminReply::Done),
             };
             self.log.borrow_mut().push(name.to_owned());
@@ -598,6 +689,124 @@ mod tests {
         );
         let kinds = ledger.kinds;
         (result, log.into_inner(), kinds)
+    }
+
+    fn add_run(
+        offer: &Offer<'_>,
+        prepare: AdminReply,
+        commit: AdminReply,
+        ledger_fails: bool,
+    ) -> (Result<(), Failure>, Vec<String>, Vec<u64>) {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare,
+            commit,
+        };
+        let mut ledger = FakeLedger {
+            log: &log,
+            kinds: Vec::new(),
+            fails: ledger_fails,
+        };
+        let result = add_agent_tables(
+            &decider,
+            &mut ledger,
+            &gate(),
+            &Mock(PolkitAnswer::Authorized),
+            &who(Answer::Always),
+            offer,
+            b"[[agent]]\nname = \"mine\"\n",
+        );
+        let kinds = ledger.kinds;
+        (result, log.into_inner(), kinds)
+    }
+
+    #[test]
+    fn agent_tables_check_the_sender_show_presence_log_a_policy_change_and_only_then_write() {
+        let (result, calls, kinds) = add_run(
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            ["prepare-policy", "append", "expect", "commit-policy"]
+        );
+        assert_eq!(kinds, [KIND_POLICY_CHANGE], "a protected entry (M-31)");
+        let (polkit, ..) = add_run(
+            &Offer::Polkit(PolkitSubject {
+                pid: 31,
+                start_ticks: 5,
+                uid: 1000,
+            }),
+            good(),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(polkit, Ok(()));
+    }
+
+    #[test]
+    fn agent_tables_without_presence_from_a_non_approver_or_that_the_log_refuses_change_nothing() {
+        let asked = std::cell::Cell::new(false);
+        let (result, calls, kinds) = add_run(
+            &Offer::Passphrase(&|| {
+                asked.set(true);
+                true
+            }),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert!(
+            !asked.get(),
+            "presence is not asked of a sender that is refused"
+        );
+        assert_eq!(
+            calls,
+            ["prepare-policy", "append"],
+            "only the attempt is logged"
+        );
+        assert_eq!(kinds, [KIND_GUARD_ALERT]);
+        let (result, calls, _) = add_run(&Offer::Nothing, good(), AdminReply::Done, false);
+        assert_eq!(result.expect_err("no presence").code, ErrorCode::Usage);
+        assert_eq!(calls, ["prepare-policy"]);
+        let (result, calls, _) = add_run(
+            &Offer::Passphrase(&|| false),
+            good(),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result.expect_err("wrong").code, ErrorCode::Refused);
+        assert!(!calls.contains(&"commit-policy".to_owned()), "{calls:?}");
+        let (result, calls, _) =
+            add_run(&Offer::Passphrase(&|| true), good(), AdminReply::Done, true);
+        assert_eq!(result.expect_err("log").code, ErrorCode::Failed);
+        assert_eq!(calls, ["prepare-policy"], "no expect and no commit");
+        let (result, calls, _) = add_run(
+            &Offer::Passphrase(&|| true),
+            AdminReply::Refused("a name in use".to_owned()),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result.expect_err("usage").code, ErrorCode::Usage);
+        assert_eq!(calls, ["prepare-policy"]);
+    }
+
+    #[test]
+    fn a_proposal_that_cannot_be_written_after_the_log_says_so() {
+        let (result, ..) = add_run(
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Refused("the policy folder: PermissionDenied".to_owned()),
+            false,
+        );
+        let failure = result.expect_err("failed");
+        assert_eq!(failure.code, ErrorCode::Failed);
+        assert!(failure.message.contains("is logged"), "{}", failure.message);
     }
 
     #[test]

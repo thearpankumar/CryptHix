@@ -243,3 +243,7 @@ __marimo__/
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
+
+# VS Code extension: installed packages and the compiled output
+/extensions/vscode/node_modules/
+/extensions/vscode/out/

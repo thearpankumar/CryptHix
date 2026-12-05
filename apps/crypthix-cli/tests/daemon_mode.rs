@@ -123,6 +123,49 @@ fn cli(store: &Path, socket: &Path, args: &[&str], stdin: &str) -> Run {
     run(store, &all, stdin)
 }
 
+/// M-26: this process is no approver (no installed `crypthix` on a terminal), so a proposal for
+/// the policy is refused with the one text, after the user was shown what it holds; a file that
+/// is no proposal is refused before the daemon is asked.
+fn agent_add_is_refused_for_a_process_that_is_no_approver(
+    store: &Path,
+    socket: &Path,
+    work: &Path,
+) {
+    let proposal = work.join("proposal.toml");
+    std::fs::write(
+        &proposal,
+        "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\nallow = [\"src/**\"]\n",
+    )
+    .expect("proposal");
+    let proposal_path = proposal.to_str().expect("utf8");
+    let refused = cli(
+        store,
+        socket,
+        &["agent", "add", "--polkit", proposal_path],
+        "",
+    );
+    assert_eq!(refused.code, 1, "{}", refused.err);
+    assert!(
+        text(&refused).contains("name = \"mine\""),
+        "the proposal is shown first: {}",
+        text(&refused)
+    );
+    assert!(
+        refused.err.contains("not come from the installed crypthix"),
+        "{}",
+        refused.err
+    );
+    let empty = work.join("empty.toml");
+    std::fs::write(&empty, "").expect("empty");
+    let bad = cli(
+        store,
+        socket,
+        &["agent", "add", empty.to_str().expect("utf8")],
+        "",
+    );
+    assert_eq!(bad.code, 2, "{}", bad.err);
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -191,6 +234,7 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
         "wrong\n",
     );
     assert_eq!(absent.code, 1, "{}", absent.err);
+    agent_add_is_refused_for_a_process_that_is_no_approver(&store, &daemon.socket, &work);
     let out = work.join("out.txt");
     let out_path = out.to_str().expect("utf8");
     let got = cli(

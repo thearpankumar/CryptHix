@@ -113,6 +113,23 @@ pub enum AdminAsk {
         /// The agent's name, at most [`MAX_AGENT_NAME`] bytes.
         agent: String,
     },
+    /// Check who asks and work out what adding the `[[agent]]` tables in `section` to the policy
+    /// in force would write (U1, A14); the answer is [`AdminReply::Prepared`] with the hash of
+    /// the new policy text in `new_policy`, and nothing is written until
+    /// [`AdminAsk::CommitPolicy`].
+    PreparePolicy {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The text of the tables, at most [`MAX_NAME`] bytes.
+        section: Vec<u8>,
+    },
+    /// Write what [`AdminAsk::PreparePolicy`] worked out and put it in force.
+    CommitPolicy {
+        /// The user.
+        uid: u32,
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -297,6 +314,20 @@ impl AdminAsk {
                 out.extend_from_slice(&uid.to_be_bytes());
                 put_bytes(&mut out, agent.as_bytes(), MAX_AGENT_NAME)?;
             }
+            AdminAsk::PreparePolicy {
+                uid,
+                approver_pid,
+                section,
+            } => {
+                out.push(12);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+                put_name(&mut out, section)?;
+            }
+            AdminAsk::CommitPolicy { uid } => {
+                out.push(13);
+                out.extend_from_slice(&uid.to_be_bytes());
+            }
             AdminAsk::PolkitStart { subject, action } => {
                 out.push(6);
                 put_subject(&mut out, subject, action);
@@ -357,6 +388,12 @@ impl AdminAsk {
                 uid: r.u32()?,
                 agent: String::from_utf8(r.bytes(MAX_AGENT_NAME)?).map_err(|_| InternalError)?,
             },
+            12 => AdminAsk::PreparePolicy {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                section: r.bytes(MAX_NAME)?,
+            },
+            13 => AdminAsk::CommitPolicy { uid: r.u32()? },
             6 => {
                 let (subject, action) = subject(&mut r)?;
                 AdminAsk::PolkitStart { subject, action }
@@ -599,6 +636,12 @@ mod tests {
                 uid: 3,
                 agent: "claude-code".to_owned(),
             },
+            AdminAsk::PreparePolicy {
+                uid: 3,
+                approver_pid: 31,
+                section: b"[[agent]]\nname = \"mine\"\n".to_vec(),
+            },
+            AdminAsk::CommitPolicy { uid: 3 },
             AdminAsk::PolkitStart {
                 subject: PolkitSubject {
                     pid: 4242,
@@ -730,6 +773,13 @@ mod tests {
         };
         assert!(restore(MAX_NAME).encode().is_ok());
         assert!(restore(MAX_NAME + 1).encode().is_err());
+        let policy = |n: usize| AdminAsk::PreparePolicy {
+            uid: 1,
+            approver_pid: 2,
+            section: vec![b'a'; n],
+        };
+        assert!(policy(MAX_NAME).encode().is_ok());
+        assert!(policy(MAX_NAME + 1).encode().is_err());
         let mut bytes = feed("a".to_owned()).encode().expect("fits");
         *bytes.last_mut().expect("a byte") = 0xff;
         assert!(AdminAsk::decode(&bytes).is_err(), "not text");

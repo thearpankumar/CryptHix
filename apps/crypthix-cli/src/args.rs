@@ -102,6 +102,14 @@ pub enum Command {
         /// The agent's profile name.
         agent: Option<String>,
     },
+    /// Propose the `[[agent]]` tables in a file for the policy (U1); it asks for presence and
+    /// the daemon checks the sender (A14, M-26).
+    AgentAdd {
+        /// The file that holds the tables.
+        file: PathBuf,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
     /// asks for presence (M-24).
     Review {
@@ -147,6 +155,8 @@ commands:\n\
                                      control group the daemon recognises; every word after the\n\
                                      name goes to the agent\n\
   agent feed [<agent>]               what an agent tree asked for, or which agents have asked\n\
+  agent add [--polkit] <file>        propose the [[agent]] tables in a file for your policy; shows\n\
+                                     them, then asks for presence (passphrase or --polkit)\n\
   review [--polkit]                  say you reviewed what agents changed; secret reads there are\n\
                                      asked about until then (presence: passphrase or --polkit)\n\
   secrets import [--root=DIR] <file>...  move secret files into the vault, then overwrite and\n\
@@ -210,11 +220,23 @@ fn agent_command(rest: &[String]) -> Result<Command, CliError> {
             agent: agent.clone(),
             args: args.iter().map(OsString::from).collect(),
         }),
+        [add, file] if add == "add" && !file.starts_with("--") => Ok(Command::AgentAdd {
+            file: PathBuf::from(file),
+            polkit: false,
+        }),
+        [add, flag, file] if add == "add" && flag == "--polkit" && !file.starts_with("--") => {
+            Ok(Command::AgentAdd {
+                file: PathBuf::from(file),
+                polkit: true,
+            })
+        }
         [feed] if feed == "feed" => Ok(Command::AgentFeed { agent: None }),
         [feed, agent] if feed == "feed" && !agent.starts_with('-') => Ok(Command::AgentFeed {
             agent: Some(agent.clone()),
         }),
-        _ => Err(usage("agent takes run <agent> [args...] or feed [<agent>]")),
+        _ => Err(usage(
+            "agent takes run <agent> [args...], feed [<agent>] or add [--polkit] <file>",
+        )),
     }
 }
 
@@ -449,6 +471,35 @@ mod tests {
             &["agent", "feed", "a", "b"],
             &["agent", "feed", "--polkit"],
             &["review", "now"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn agent_add_takes_one_file_and_an_optional_polkit_flag() {
+        assert_eq!(
+            parsed(&["agent", "add", "p.toml"]).expect("p").1,
+            Command::AgentAdd {
+                file: PathBuf::from("p.toml"),
+                polkit: false
+            }
+        );
+        assert_eq!(
+            parsed(&["agent", "add", "--polkit", "/a b/p.toml"])
+                .expect("p")
+                .1,
+            Command::AgentAdd {
+                file: PathBuf::from("/a b/p.toml"),
+                polkit: true
+            }
+        );
+        for bad in [
+            &["agent", "add"][..],
+            &["agent", "add", "a", "b"],
+            &["agent", "add", "--polkit"],
+            &["agent", "add", "--other", "a"],
+            &["agent", "add", "--polkit", "--polkit", "a"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }

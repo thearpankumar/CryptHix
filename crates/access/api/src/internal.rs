@@ -115,6 +115,7 @@ impl HolderRequest {
             } => (13, *polkit, "", decision.code(), *id),
             Request::AgentFeed { agent } => (14, false, agent.as_str(), 0, 0),
             Request::Review { polkit } => (15, *polkit, "", 0, 0),
+            Request::AgentAdd { section, polkit } => (16, *polkit, section.as_str(), 0, 0),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -197,6 +198,10 @@ impl HolderRequest {
             }
             (14, false, _) => Request::AgentFeed { agent: path },
             (15, polkit, true) => Request::Review { polkit },
+            (16, polkit, _) => Request::AgentAdd {
+                section: path,
+                polkit,
+            },
             _ => return Err(InternalError),
         };
         Ok(Self {
@@ -377,6 +382,14 @@ mod tests {
             },
             Request::Review { polkit: true },
             Request::Review { polkit: false },
+            Request::AgentAdd {
+                section: "[[agent]]\nname = \"mine\"\n".into(),
+                polkit: true,
+            },
+            Request::AgentAdd {
+                section: "x".repeat(MAX_PATH),
+                polkit: false,
+            },
             Request::Status,
             Request::Lock,
             Request::Verify,

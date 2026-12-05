@@ -84,6 +84,8 @@ enum Cmd {
     // A review of an agent's changes: presence, then a signed entry, then the taint is cleared
     // (M-24).
     Review(ApproveCmd),
+    // `[[agent]]` tables for the policy: presence, a signed policy change, then the file (U1, A14).
+    AgentAdd(ApproveCmd, Vec<u8>),
     Log(Sender<HolderReply>),
     Rotate(Sender<HolderReply>),
     Lock(Sender<HolderReply>),
@@ -341,6 +343,11 @@ fn owner_thread(
                 }
                 flush_taint(duty, &vault, summary, &mut flushes.taint);
             }
+            Cmd::AgentAdd(given, section) => {
+                if !serve_agent_add(duty, &vault, summary, given, &section) {
+                    return give_up(summary, &vault);
+                }
+            }
             Cmd::Log(reply) => {
                 if !serve_log(&vault, &reply) {
                     return give_up(summary, &vault);
@@ -571,6 +578,47 @@ fn serve_review(
             &holder_admin::DeciderPolkit::new(&duty.shared.admin),
             &who,
             &offer,
+        ) {
+            Ok(()) => success(Vec::new()),
+            Err(failure) => fail(failure.code, failure.message),
+        }
+    };
+    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    drop(credential);
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer);
+    !behind
+}
+
+/// Takes `[[agent]]` tables for the policy and replies; false when the vault must be given up.
+fn serve_agent_add(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+    section: &[u8],
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let answer = {
+        let check = passphrase_check(vault, credential.as_ref());
+        let offer = Offer::proof(polkit, &check);
+        match approve::add_agent_tables(
+            &duty.shared.admin,
+            &mut ledger,
+            &duty.shared.presence,
+            &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+            &who,
+            &offer,
+            section,
         ) {
             Ok(()) => success(Vec::new()),
             Err(failure) => fail(failure.code, failure.message),
@@ -1327,6 +1375,10 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         } => approve_request(shared, &request, id, decision, polkit, fds.pop()),
         Request::AgentFeed { agent } => agent_feed(shared, uid, agent),
         Request::Review { polkit } => review_request(shared, &request, polkit, fds.pop()),
+        Request::AgentAdd {
+            ref section,
+            polkit,
+        } => agent_add_request(shared, &request, section.clone(), polkit, fds.pop()),
         _ => fail(ErrorCode::Usage, "unknown request"),
     }
 }
@@ -1341,6 +1393,52 @@ fn agent_feed(shared: &Arc<Shared>, uid: u32, agent: String) -> HolderReply {
         Ok(reply) => holder_admin::feed_reply(&reply, names),
         Err(why) => fail(ErrorCode::Failed, why),
     }
+}
+
+/// `[[agent]]` tables for the policy, from a caller the front admitted; the passphrase, if that
+/// is how the user shows presence, is read from its pipe here, in the holder (A14).
+fn agent_add_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    section: String,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let credential = match fd {
+        Some(fd) => {
+            if !is_pipe(&fd) {
+                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+            }
+            match read_credential(fd, false) {
+                Ok(secret) => Some(secret),
+                Err(message) => return fail(ErrorCode::Usage, message),
+            }
+        }
+        None => None,
+    };
+    let who = Who {
+        uid: request.uid,
+        pid: request.pid,
+        id: 0,
+        answer: Answer::Always,
+        now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    let polkit = polkit.then_some(PolkitSubject {
+        pid: request.pid,
+        start_ticks: request.start_ticks,
+        uid: request.uid,
+    });
+    ask(shared, request.uid, |reply| {
+        Cmd::AgentAdd(
+            ApproveCmd {
+                who,
+                polkit,
+                credential,
+                reply,
+            },
+            section.into_bytes(),
+        )
+    })
 }
 
 /// A review of an agent's changes, from a caller the front admitted; the passphrase, if that is

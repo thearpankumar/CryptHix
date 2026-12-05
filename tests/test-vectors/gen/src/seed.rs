@@ -191,7 +191,7 @@ const CLI_ARGS: [(&str, &str); 15] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 34] = [
+const API_MESSAGES: [(&str, &str); 39] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -259,6 +259,26 @@ const API_MESSAGES: [(&str, &str); 34] = [
     (
         "review-wrong-key",
         r#"{"id":37,"method":"review","agent":"x"}"#,
+    ),
+    (
+        "agent-add",
+        r#"{"id":38,"method":"agent_add","section":"[[agent]]\nname = \"mine\"\n"}"#,
+    ),
+    (
+        "agent-add-polkit",
+        r#"{"id":39,"method":"agent_add","section":"x","polkit":true}"#,
+    ),
+    (
+        "agent-add-without-section",
+        r#"{"id":40,"method":"agent_add"}"#,
+    ),
+    (
+        "agent-add-wrong-type",
+        r#"{"id":41,"method":"agent_add","section":3}"#,
+    ),
+    (
+        "agent-add-names-approver",
+        r#"{"id":42,"method":"agent_add","section":"x","uid":0}"#,
     ),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
@@ -851,6 +871,13 @@ fn api_seeds(out: &mut Vec<Seed>) {
     review.extend(be32(4242));
     review.push(1);
     review.extend_from_slice(&7u64.to_be_bytes());
+    let mut prepare_policy = vec![12];
+    prepare_policy.extend(be32(1000));
+    prepare_policy.extend(be32(4242));
+    prepare_policy.extend_from_slice(&[0, 9]);
+    prepare_policy.extend_from_slice(b"[[agent]]");
+    let mut commit_policy = vec![13];
+    commit_policy.extend(be32(1000));
     let mut restore = vec![9];
     restore.extend(be32(1000));
     restore.extend_from_slice(&[0, 4, 1, 2, 3, 4]);
@@ -859,6 +886,8 @@ fn api_seeds(out: &mut Vec<Seed>) {
     for (name, bytes) in [
         ("feed", feed),
         ("review", review),
+        ("prepare-policy", prepare_policy),
+        ("commit-policy", commit_policy),
         ("restore", restore),
         ("taint", taint),
     ] {
@@ -972,6 +1001,8 @@ fn internal_seeds(out: &mut Vec<Seed>) {
         ("internal-status", request(1, 0, "")),
         ("internal-approve-always", approve(2, 7)),
         ("internal-approve-unknown-answer", approve(4, 7)),
+        ("internal-agent-add", request(16, 1, "[[agent]]")),
+        ("internal-agent-add-no-section", request(16, 0, "")),
         ("internal-path-4096", request(5, 0, &"p".repeat(4096))),
         ("internal-path-4097", request(5, 0, &"p".repeat(4097))),
         ("internal-reply-ok", success),

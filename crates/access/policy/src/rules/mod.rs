@@ -1,5 +1,6 @@
 //! The per-program policy engine (A2): rules by program and path.
 
+mod agent_add;
 mod always_rule;
 mod change;
 mod class;
@@ -19,6 +20,7 @@ mod presets;
 pub(crate) mod program_ref;
 mod signal;
 
+pub use agent_add::{AgentAddError, add_agent_profiles};
 pub use always_rule::{AlwaysError, add_always_rule};
 pub use change::{ChangeKind, classify_change};
 pub use class::PathClass;

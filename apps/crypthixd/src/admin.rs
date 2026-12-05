@@ -19,8 +19,8 @@ use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
 use crypthix_policy::rules::{
-    ChangeKind, Policy, ProgramKind, add_always_rule, classify_change, launch_is_untrusted,
-    policy_hash,
+    AgentAddError, ChangeKind, Policy, ProgramKind, add_agent_profiles, add_always_rule,
+    classify_change, launch_is_untrusted, policy_hash,
 };
 
 use crate::policy::PolicyDecision;
@@ -195,6 +195,10 @@ fn answered_from_the_prompts_own_family(
             .any(|m| same(m.pid, m.start_ticks) && !approvers.long_lived(m.pid, m.start_ticks))
 }
 
+/// The ID a prepared policy proposal has in place of a prompt's: above every ID a request can
+/// carry ([`crypthix_api::request::MAX_ID`]), so no answer to a prompt can commit it.
+const POLICY_ID: u64 = u64::MAX;
+
 struct Pending {
     id: u64,
     text: Vec<u8>,
@@ -330,6 +334,12 @@ impl Admin {
                     .expect("approved is not poisoned") = policy;
                 AdminReply::Done
             }
+            AdminAsk::PreparePolicy {
+                uid,
+                approver_pid,
+                ref section,
+            } => self.prepare_policy(uid, approver_pid, section),
+            AdminAsk::CommitPolicy { uid } => self.commit_policy(uid),
             AdminAsk::PolkitStart { subject, action } => match self.polkit.start(&subject, &action)
             {
                 Ok(()) => AdminReply::Polkit {
@@ -566,6 +576,87 @@ impl Admin {
             old_policy: old_hash,
             new_policy: new_hash,
         })
+    }
+
+    /// Checks who proposes `[[agent]]` tables (an approver, as for a prompt, and not in an
+    /// agent's tree: a profile is what the agent must not write for itself, T-138, T-121) and
+    /// works out the policy text and hash that adding them would give. Nothing is written until
+    /// [`Self::commit_policy`], after the key holder has seen presence and logged the change.
+    fn prepare_policy(&self, uid: u32, approver_pid: u32, section: &[u8]) -> AdminReply {
+        let approver = match self.approvers.check(approver_pid, uid) {
+            Ok(approver) => approver,
+            Err(why) => return AdminReply::Refused(why),
+        };
+        let user = self.user(uid);
+        let in_agent_tree = user
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .as_ref()
+            .map_or_else(
+                || Policy::default().in_agent_tree(&approver.identity),
+                |d| d.in_agent_tree(&approver.identity),
+            );
+        let mut pending = user.pending.lock().expect("pending is not poisoned");
+        *pending = None;
+        if in_agent_tree {
+            return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
+        }
+        let (old_text, old_hash) = user
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .as_ref()
+            .map_or((Vec::new(), [0; 32]), |d| d.text());
+        let refused = |why: &str| AdminReply::Refused(why.to_owned());
+        let (Ok(section), Ok(old)) = (std::str::from_utf8(section), String::from_utf8(old_text))
+        else {
+            return refused("the proposal is not text");
+        };
+        let text = match add_agent_profiles(&old, section) {
+            Ok(text) => text,
+            Err(AgentAddError::Duplicate) => {
+                return refused("the policy has an agent profile of that name already");
+            }
+            Err(AgentAddError::NotAgentTables) => {
+                return refused("the proposal must be [[agent]] tables and nothing else");
+            }
+            Err(error) => {
+                return AdminReply::Refused(format!("the proposal is refused: {error:?}"));
+            }
+        };
+        let new_hash = policy_hash(text.as_bytes());
+        *pending = Some(Pending {
+            id: POLICY_ID,
+            text: text.into_bytes(),
+            hash: new_hash,
+        });
+        AdminReply::Prepared(Prepared {
+            approver_program: approver.program,
+            subject_program: [0; 32],
+            subject_path: [0; 32],
+            operation: 0,
+            old_policy: old_hash,
+            new_policy: new_hash,
+        })
+    }
+
+    /// Writes the proposal [`Self::prepare_policy`] made and puts it in force.
+    fn commit_policy(&self, uid: u32) -> AdminReply {
+        let user = self.user(uid);
+        let taken = user
+            .pending
+            .lock()
+            .expect("pending is not poisoned")
+            .take()
+            .filter(|p| p.id == POLICY_ID);
+        let Some(pending) = taken else {
+            return AdminReply::Refused("no proposal was prepared".to_owned());
+        };
+        match write_policy(&user, &pending) {
+            Ok(()) => AdminReply::Done,
+            Err(why) => AdminReply::Refused(why),
+        }
     }
 
     fn commit(&self, uid: u32, id: u64, answer: Answer) -> AdminReply {
@@ -1150,6 +1241,126 @@ mod tests {
                 id,
                 answer: Answer::Always
             }),
+            AdminReply::Refused(_)
+        ));
+    }
+
+    const MINE: &str =
+        "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\nallow = [\"src/**\"]\n";
+
+    fn propose(rig: &Rig, pid: u32, section: &str) -> AdminReply {
+        rig.admin.handle(&AdminAsk::PreparePolicy {
+            uid: rig.uid,
+            approver_pid: pid,
+            section: section.as_bytes().to_vec(),
+        })
+    }
+
+    #[test]
+    fn agent_tables_are_written_only_after_a_prepare_from_an_approver_and_a_commit() {
+        // M-26, A14: the proposal is checked and hashed first; the file changes at the commit.
+        let rig = rig("agentadd", Ok([5; 32]));
+        let AdminReply::Prepared(p) = propose(&rig, 4242, MINE) else {
+            panic!("prepared");
+        };
+        assert_eq!(p.approver_program, [5; 32]);
+        assert_eq!(p.old_policy, [0; 32]);
+        assert!(!rig.file.exists(), "prepare changes nothing");
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Done
+        );
+        let text = std::fs::read(&rig.file).expect("written");
+        assert_eq!(policy_hash(&text), p.new_policy);
+        assert!(String::from_utf8_lossy(&text).ends_with(MINE));
+        assert_eq!(rig.decision.text(), (text, p.new_policy));
+        // The commit is spent, and the next proposal builds on the new text.
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Refused(_)
+        ));
+        let other = MINE.replace("mine", "other");
+        let AdminReply::Prepared(q) = propose(&rig, 4242, &other) else {
+            panic!("prepared");
+        };
+        assert_eq!(q.old_policy, p.new_policy);
+    }
+
+    #[test]
+    fn agent_tables_from_an_editor_a_script_or_an_agent_tree_are_refused_and_change_nothing() {
+        // M-26: the extension's process, or anything that is not the installed command line in
+        // a terminal, is no approver; nor is a process in an agent's tree (T-121).
+        let rig = rig("agentadd-refused", Err(NOT_AN_APPROVER.to_owned()));
+        assert_eq!(
+            propose(&rig, 4242, MINE),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Refused(_)
+        ));
+        assert!(!rig.file.exists());
+        let tree = rig_with("agentadd-tree", Ok([5; 32]), Vec::new(), Vec::new(), |_| {
+            true
+        });
+        assert_eq!(
+            propose(&tree, IN_AGENT_TREE, MINE),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert!(!tree.file.exists());
+    }
+
+    #[test]
+    fn a_section_that_is_not_agent_tables_or_a_name_in_use_is_refused_and_a_commit_needs_a_prepare()
+    {
+        let rig = rig("agentadd-bad", Ok([5; 32]));
+        for bad in ["", "[[rule]]\npath = \"a\"\n", "allow = [\"**\"]\n"] {
+            assert!(
+                matches!(propose(&rig, 4242, bad), AdminReply::Refused(_)),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Refused(_)
+        ));
+        let _ = propose(&rig, 4242, MINE);
+        let _ = rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid });
+        assert!(
+            matches!(propose(&rig, 4242, MINE), AdminReply::Refused(_)),
+            "a name in use"
+        );
+        // A refused proposal drops one that was prepared.
+        let other = MINE.replace("mine", "other");
+        let _ = propose(&rig, 4242, &other);
+        let _ = propose(&rig, 4242, "");
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_prepared_answer_to_a_prompt_and_a_prepared_policy_do_not_commit_each_other() {
+        let rig = rig("agentadd-cross", Ok([5; 32]));
+        let id = rig.ask_for(b"x.txt");
+        let _ = propose(&rig, 4242, MINE);
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::Commit {
+                uid: rig.uid,
+                id,
+                answer: Answer::Always
+            }),
+            AdminReply::Refused(_)
+        ));
+        let _ = rig.admin.handle(&AdminAsk::Prepare {
+            uid: rig.uid,
+            id,
+            answer: Answer::Always,
+            approver_pid: 4242,
+        });
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
             AdminReply::Refused(_)
         ));
     }

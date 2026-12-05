@@ -112,6 +112,11 @@ pub fn check(
             assert_eq!(method, "review");
             assert_eq!(*polkit, flag("polkit"));
         }
+        Request::AgentAdd { section, polkit } => {
+            assert_eq!(method, "agent_add");
+            assert_eq!(Some(section.clone()), path("section"));
+            assert_eq!(*polkit, flag("polkit"));
+        }
         _ => panic!("a request the harness does not know"),
     }
 }
@@ -129,6 +134,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
         Request::AgentFeed { .. } => (&["agent"], &[]),
         Request::Review { .. } => (&["polkit"], &[]),
+        Request::AgentAdd { .. } => (&["section", "polkit"], &["section"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {

@@ -67,6 +67,10 @@ fn secret(class: Option<&str>) -> bool {
 }
 
 fn only_tightens(old: &RawPolicy, new: &RawPolicy) -> bool {
+    // Agent tables give a tree code access, so any change to them is a loosening.
+    if old.agent != new.agent {
+        return false;
+    }
     // Programs and profiles may only stay or go.
     if !new.program.iter().all(|p| old.program.contains(p))
         || !new.mcp.iter().all(|m| old.mcp.contains(m))
@@ -256,5 +260,19 @@ mod tests {
         assert_eq!(kind(&wide, &narrow), ChangeKind::Tightening);
         assert_eq!(kind(&narrow, &wide), ChangeKind::Loosening);
         assert_eq!(kind("", &narrow), ChangeKind::Loosening);
+    }
+
+    #[test]
+    fn an_agent_table_that_comes_or_changes_is_a_loosening() {
+        // A profile with an allow list gives a tree code access (U1), so the comparison must not
+        // skip the tables; any change to them is a loosening, never a proof of less access.
+        let agent =
+            "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\nallow = [\"src/**\"]\n";
+        let deny_only =
+            "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\ndeny = [\"**/.env*\"]\n";
+        assert_eq!(kind(&text(""), &text(agent)), ChangeKind::Loosening);
+        assert_eq!(kind(&text(agent), &text(deny_only)), ChangeKind::Loosening);
+        assert_eq!(kind(&text(agent), &text("")), ChangeKind::Loosening);
+        assert_eq!(kind(&text(agent), &text(agent)), ChangeKind::Unchanged);
     }
 }

@@ -253,3 +253,119 @@ fn a_prompt_is_answered_once_denied_and_refused_and_the_once_answer_is_in_the_lo
         "{lines:?}"
     );
 }
+
+#[test]
+fn agent_tables_reach_the_policy_only_through_the_sender_check_presence_the_log_and_the_hash() {
+    use crypthixd::approve::add_agent_tables;
+    const SECTION: &str = "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\ndeny = [\"**/.env*\"]\nallow = [\"src/**\"]\n";
+    let (path, id) = make_vault("agentadd");
+    let vault = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let shared: SharedVault = Arc::new(Mutex::new(Some(vault)));
+    let admin = Admin::new(Box::new(Cli));
+    let uid = me().uid;
+    let user = admin.user(uid);
+    let decision = Arc::new(
+        PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+            .expect("resolver"),
+    );
+    let file = path.join("policy.toml");
+    user.register(Arc::clone(&decision), file.clone());
+    let gate = Mutex::new(PresenceGate::new());
+    let right = || {
+        shared
+            .lock()
+            .expect("vault")
+            .as_ref()
+            .expect("held")
+            .confirm(&Credential::Passphrase(&pass()))
+            .is_ok()
+    };
+    let wrong = || false;
+    let add = |pid: u32, offer: &Offer<'_>| {
+        let mut ledger = VaultLedger {
+            vault: &shared,
+            now: 1_700_000_100,
+        };
+        let who = Who {
+            uid,
+            pid,
+            id: 0,
+            answer: Answer::Always,
+            now_ms: 1_000_000,
+        };
+        add_agent_tables(
+            &Direct(&admin),
+            &mut ledger,
+            &gate,
+            &Never,
+            &who,
+            offer,
+            SECTION.as_bytes(),
+        )
+    };
+    let policy_changes = || {
+        the_log(&shared)
+            .iter()
+            .filter(|l| l.starts_with("PolicyChange"))
+            .count()
+    };
+
+    // The editor's process, a wrong passphrase and no presence each change nothing.
+    assert!(
+        add(99, &Offer::Passphrase(&right)).is_err(),
+        "not an approver"
+    );
+    assert!(
+        add(4242, &Offer::Passphrase(&wrong)).is_err(),
+        "wrong passphrase"
+    );
+    assert!(add(4242, &Offer::Nothing).is_err(), "no presence");
+    assert!(!file.exists());
+    assert_eq!(policy_changes(), 0);
+
+    // The command line with the right passphrase: logged, then written, then in force.
+    add(4242, &Offer::Passphrase(&right)).expect("added");
+    assert_eq!(policy_changes(), 1);
+    let text = std::fs::read(&file).expect("written");
+    assert!(String::from_utf8_lossy(&text).ends_with(SECTION));
+    let named = shared
+        .lock()
+        .expect("vault")
+        .as_ref()
+        .expect("held")
+        .latest_policy()
+        .expect("log")
+        .expect("a hash");
+    assert_eq!(named, crypthix_policy::rules::policy_hash(&text));
+
+    // A restart reads the file back only because the log names its hash; a changed file is not
+    // used and the defaults apply (M-7).
+    let owner = std::fs::metadata(&file).expect("meta");
+    let owner = std::os::unix::fs::MetadataExt::uid(&owner);
+    let loaded = PolicyDecision::load_approved(
+        &file,
+        owner,
+        Some(named),
+        Arc::new(crypthixd::prompts::PromptState::new()),
+    )
+    .expect("loads");
+    assert_eq!(loaded.text().1, named);
+    let mut changed = text.clone();
+    changed.extend_from_slice(b"\n# edited\n");
+    std::fs::write(&file, &changed).expect("rewrite");
+    let refused = PolicyDecision::load_approved(
+        &file,
+        owner,
+        Some(named),
+        Arc::new(crypthixd::prompts::PromptState::new()),
+    )
+    .expect("loads with a notice");
+    assert_eq!(refused.text().1, [0; 32]);
+    assert_ne!(refused.notice(), "");
+}

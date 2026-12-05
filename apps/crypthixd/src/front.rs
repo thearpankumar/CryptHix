@@ -448,7 +448,10 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
         let is_status = request == Request::Status;
         // An approval is by a process polkit may be asked about: its start time is read here,
         // right after the pidfd showed it alive (CVE-2013-4288), never later in the holder.
-        let start_ticks = if matches!(request, Request::Approve { .. } | Request::Review { .. }) {
+        let start_ticks = if matches!(
+            request,
+            Request::Approve { .. } | Request::Review { .. } | Request::AgentAdd { .. }
+        ) {
             crate::holder_admin::start_ticks_of(peer.pid()).unwrap_or(0)
         } else {
             0

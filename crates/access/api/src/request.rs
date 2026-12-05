@@ -228,6 +228,15 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Proposes `[[agent]]` tables for the user's policy (U1, A14). A protected action: it
+    /// comes with presence, either one descriptor (the read end of a pipe that holds the vault
+    /// passphrase) or `polkit`.
+    AgentAdd {
+        /// The text of the tables.
+        section: String,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
 }
 
 impl Request {
@@ -243,7 +252,8 @@ impl Request {
                 polkit: false,
                 ..
             }
-            | Request::Review { polkit: false } => 1,
+            | Request::Review { polkit: false }
+            | Request::AgentAdd { polkit: false, .. } => 1,
             Request::Status
             | Request::Lock
             | Request::Verify
@@ -255,6 +265,7 @@ impl Request {
             | Request::Prompts
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
+            | Request::AgentAdd { polkit: true, .. }
             | Request::Approve { .. } => 0,
         }
     }
@@ -312,6 +323,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "approve" => &["prompt", "answer", "polkit"],
         "agent_feed" => &["agent"],
         "review" => &["polkit"],
+        "agent_add" => &["section", "polkit"],
         "unlock" => &["recovery"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
@@ -360,6 +372,10 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "review" => Request::Review {
             polkit: flag("polkit")?,
         },
+        "agent_add" => Request::AgentAdd {
+            section: text(&value, "section")?.to_owned(),
+            polkit: flag("polkit")?,
+        },
         "mount" => Request::Mount { path: path()? },
         "unmount" => Request::Unmount { path: path()? },
         "unlock" => Request::Unlock {
@@ -401,6 +417,13 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Prompts => ("prompts", vec![]),
         Request::AgentFeed { agent } => ("agent_feed", vec![("agent", Field::Str(agent.clone()))]),
         Request::Review { polkit } => ("review", vec![("polkit", Field::Bool(*polkit))]),
+        Request::AgentAdd { section, polkit } => (
+            "agent_add",
+            vec![
+                ("section", Field::Str(section.clone())),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
         Request::Approve {
             id,
             decision,
@@ -678,6 +701,47 @@ mod tests {
         assert_eq!(Request::Review { polkit: false }.descriptors(), 1);
         assert_eq!(Request::Review { polkit: true }.descriptors(), 0);
         assert_eq!(Request::AgentFeed { agent: "x".into() }.descriptors(), 0);
+    }
+
+    #[test]
+    fn agent_add_takes_a_section_and_brings_a_passphrase_unless_polkit() {
+        let section = "[[agent]]\\nname = \\\"mine\\\"\\n";
+        let ok = format!(r#"{{"id":4,"method":"agent_add","section":"{section}"}}"#);
+        assert_eq!(
+            parse(&ok),
+            Ok((
+                4,
+                Request::AgentAdd {
+                    section: "[[agent]]\nname = \"mine\"\n".into(),
+                    polkit: false
+                }
+            ))
+        );
+        let polkit = r#"{"id":4,"method":"agent_add","section":"x","polkit":true}"#;
+        assert!(matches!(
+            parse(polkit),
+            Ok((4, Request::AgentAdd { polkit: true, .. }))
+        ));
+        for bad in [
+            r#"{"id":4,"method":"agent_add"}"#,
+            r#"{"id":4,"method":"agent_add","section":3}"#,
+            r#"{"id":4,"method":"agent_add","section":"x","polkit":1}"#,
+            r#"{"id":4,"method":"agent_add","section":"x","uid":0}"#,
+            r#"{"id":4,"method":"agent_add","section":"x","approver":"extension"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+        let add = |polkit| Request::AgentAdd {
+            section: "x".into(),
+            polkit,
+        };
+        assert_eq!(add(false).descriptors(), 1);
+        assert_eq!(add(true).descriptors(), 0);
+        for polkit in [false, true] {
+            let request = add(polkit);
+            let wire = render_request(9, &request);
+            assert_eq!(parse_request(&wire), Ok((9, request)));
+        }
     }
 
     #[test]

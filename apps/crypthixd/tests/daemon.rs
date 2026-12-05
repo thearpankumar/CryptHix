@@ -7,7 +7,7 @@ use std::fs;
 use std::time::Duration;
 
 use common::{PASSPHRASE, connect, get, make_store, me, put, spawn, unlock};
-use crypthix_api::request::Request;
+use crypthix_api::request::{Decision, Request};
 
 #[test]
 fn status_before_unlock_shows_mode_memory_and_that_it_is_locked() {
@@ -160,4 +160,61 @@ fn a_store_with_the_wrong_mode_is_a_startup_error() {
         !env.socket.exists(),
         "a socket was made for a refused store"
     );
+}
+
+#[test]
+fn the_daemon_refuses_every_answer_and_change_from_a_caller_that_is_not_the_installed_command_line()
+{
+    // M-26, T-121: this test process stands in for the VS Code extension, an editor, or a script
+    // of the user's own. The decider resolves the process the kernel reports and takes an answer
+    // only from the installed `crypthix` on a terminal (`admin::is_approver`), so every answer,
+    // review and policy change is refused with the one text, whatever it asks for.
+    if !common::can_run(
+        "the_daemon_refuses_every_answer_and_change_from_a_caller_that_is_not_the_installed_command_line",
+    ) {
+        return;
+    }
+    let env = make_store("editor", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    let opened = unlock(&mut client, PASSPHRASE);
+    assert!(opened.ok, "{}: {}", opened.code, opened.message);
+    let refused = [
+        Request::Approve {
+            id: 1,
+            decision: Decision::Once,
+            polkit: false,
+        },
+        Request::Approve {
+            id: 1,
+            decision: Decision::Deny,
+            polkit: false,
+        },
+        Request::Approve {
+            id: 1,
+            decision: Decision::Always,
+            polkit: true,
+        },
+        Request::Review { polkit: true },
+        Request::AgentAdd {
+            section: "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\n".to_owned(),
+            polkit: true,
+        },
+    ];
+    for request in refused {
+        let answer = client.call(&request, &[]).expect("answers");
+        assert!(!answer.ok, "{request:?} was taken");
+        assert_eq!(answer.code, "refused", "{request:?}: {}", answer.message);
+        assert_eq!(
+            answer.message,
+            crypthixd::admin::NOT_AN_APPROVER,
+            "{request:?}"
+        );
+    }
+    // Nothing was written: no policy file appeared under the vault folder.
+    let policy = fs::read_dir(&env.root)
+        .expect("store")
+        .flatten()
+        .any(|entry| entry.path().join("config").join("policy.toml").exists());
+    assert!(!policy, "a policy file was written");
 }

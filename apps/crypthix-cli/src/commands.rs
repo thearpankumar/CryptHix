@@ -95,9 +95,10 @@ pub fn run(
         | Command::Unmount { .. }
         | Command::Prompts
         | Command::AgentFeed { .. }
+        | Command::AgentAdd { .. }
         | Command::Review { .. }
         | Command::Approve { .. } => Err(CliError::Failed(format!(
-            "no daemon answers on {}: unlock, lock, mount, prompts, approve, agent feed and review are for the daemon (start crypthixd, or give --socket)",
+            "no daemon answers on {}: unlock, lock, mount, prompts, approve, agent feed, agent add and review are for the daemon (start crypthixd, or give --socket)",
             crate::daemon::socket_path(global).display()
         ))),
     }

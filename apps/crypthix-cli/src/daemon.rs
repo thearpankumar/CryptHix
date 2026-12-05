@@ -126,6 +126,7 @@ pub fn run(
         Command::Mount { path } => mount(client, path, out),
         Command::Prompts => prompts(client, out),
         Command::AgentFeed { agent } => agent_feed(client, agent.as_deref(), out),
+        Command::AgentAdd { file, polkit } => agent_add(client, file, *polkit, out),
         Command::Review { polkit } => review(client, *polkit, out),
         Command::AgentRun { .. } => Err(CliError::Failed(
             "agent run starts a program here and does not go through the daemon".to_owned(),
@@ -344,6 +345,36 @@ fn agent_feed(
         say(out, &format!("{} older are not shown\n", count - shown))?;
     }
     Ok(())
+}
+
+/// Shows the proposed tables, then sends them with presence: the daemon checks that this process
+/// is the installed command line on a terminal, and the passphrase or polkit is asked for after
+/// the user has seen exactly what is proposed (A14, M-26).
+fn agent_add(
+    client: &mut Client,
+    file: &Path,
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let section = crate::agent_add::read_proposal(file)?;
+    say(
+        out,
+        &format!(
+            "proposed for your policy (agent profiles give a tree the paths in allow):\n{section}\n"
+        ),
+    )?;
+    let request = Request::AgentAdd { section, polkit };
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    call(client, &request, &fds)?;
+    say(
+        out,
+        "added: the profiles are in the policy and the log, and in force now\n",
+    )
 }
 
 fn review(client: &mut Client, polkit: bool, out: &mut dyn Write) -> Result<(), CliError> {
