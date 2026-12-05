@@ -483,6 +483,27 @@ pub fn latest_canaries(
     Ok(newest)
 }
 
+/// The newest guard state the log names (kind 8, subtype 3), if any.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_guard_state(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<crypthix_log::GuardState>, VaultError> {
+    let mut newest: Option<crypthix_log::GuardState> = None;
+    walk_chain(backend, opened, &mut |entry| {
+        if newest.is_none()
+            && entry.kind == crypthix_log::KIND_GUARD_ALERT
+            && let Ok(state) = crypthix_log::GuardState::decode(&entry.details)
+        {
+            newest = Some(state);
+        }
+    })?;
+    Ok(newest)
+}
+
 #[cfg(test)]
 mod tests {
     use crypthix_core::write::{CommitFacts, MadeObject, Rotation};

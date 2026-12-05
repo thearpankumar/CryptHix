@@ -4,11 +4,14 @@ use std::io::Cursor;
 
 use crypthix_guard::CanaryRegistry;
 use crypthix_guard::canary::{CanaryKind, FileSample, plan};
-use crypthix_log::{CanarySet, Draft, KIND_GUARD_ALERT};
+use crypthix_log::{
+    AdminRecord, CanarySet, Draft, GuardState, KIND_GUARD_ALERT, Presence, ProtectedAction,
+};
 
 use crate::error::VaultError;
 use crate::fs::{FsChange, FsKind};
 use crate::held::HeldVault;
+use crate::lock::Approver;
 
 /// What a placement did.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -199,4 +202,120 @@ fn parent_of(path: &[u8]) -> &[u8] {
     path.iter()
         .rposition(|b| *b == b'/')
         .map_or(&[][..], |at| &path[..at])
+}
+
+impl HeldVault {
+    /// The newest guard state the log names, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] for damage to the log.
+    pub fn latest_guard_state(&self) -> Result<Option<GuardState>, VaultError> {
+        self.check_current()?;
+        crate::log::latest_guard_state(&self.backend, &self.opened)
+    }
+
+    /// Starts learning mode (W7) at `now` unless the log already names a start: the first unlock
+    /// writes it, later ones read it. Returns the state in force.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] as a commit.
+    pub fn begin_learning(&mut self, now: u64) -> Result<GuardState, VaultError> {
+        if let Some(state) = self.latest_guard_state()? {
+            return Ok(state);
+        }
+        let state = GuardState {
+            learning_started: now.max(1),
+            exceptions: Vec::new(),
+        };
+        self.write_state(&state, now, None)?;
+        Ok(state)
+    }
+
+    /// Adds an exception for the program with hash `program`: a protected change, so `who` must
+    /// show presence. The new list and the approval land in one commit. A program that has one
+    /// already changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError::Usage`] for no presence or more than the limit, else as a commit.
+    pub fn add_exception(
+        &mut self,
+        now: u64,
+        program: [u8; 32],
+        who: &Approver,
+    ) -> Result<GuardState, VaultError> {
+        if who.presence == Presence::None {
+            return Err(VaultError::Usage(
+                "an exception needs the user's presence".to_owned(),
+            ));
+        }
+        let mut state = self.begin_learning(now)?;
+        if let Err(at) = state.exceptions.binary_search(&program) {
+            if state.exceptions.len() >= crypthix_log::MAX_EXCEPTIONS {
+                return Err(VaultError::Usage("too many exceptions".to_owned()));
+            }
+            state.exceptions.insert(at, program);
+            self.write_state(&state, now, Some((program, who)))?;
+        }
+        Ok(state)
+    }
+
+    /// Takes an exception back: a tightening, so it needs no presence.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] as a commit.
+    pub fn remove_exception(
+        &mut self,
+        now: u64,
+        program: [u8; 32],
+    ) -> Result<GuardState, VaultError> {
+        let mut state = self.begin_learning(now)?;
+        if let Ok(at) = state.exceptions.binary_search(&program) {
+            state.exceptions.remove(at);
+            self.write_state(&state, now, None)?;
+        }
+        Ok(state)
+    }
+
+    fn write_state(
+        &mut self,
+        state: &GuardState,
+        now: u64,
+        approval: Option<([u8; 32], &Approver)>,
+    ) -> Result<(), VaultError> {
+        let mut drafts = vec![Draft {
+            kind: KIND_GUARD_ALERT,
+            details: state
+                .encode()
+                .map_err(|e| VaultError::failed("guard state", &e))?,
+        }];
+        if let Some((program, who)) = approval {
+            let record = AdminRecord {
+                action: ProtectedAction::GuardException,
+                answer: None,
+                presence: who.presence,
+                approver_uid: who.uid,
+                approver_program: who.program,
+                subject_program: Some(program),
+                subject_path: None,
+                operation: None,
+                policy: None,
+                previous_policy: None,
+                taint: None,
+                snapshot_seq: None,
+                pending_id: None,
+                windows: None,
+            };
+            drafts.push(Draft {
+                kind: crypthix_log::KIND_APPROVAL,
+                details: record
+                    .encode()
+                    .map_err(|e| VaultError::failed("log details", &e))?,
+            });
+        }
+        self.append_log(drafts, now).map(|_| ())
+    }
 }
