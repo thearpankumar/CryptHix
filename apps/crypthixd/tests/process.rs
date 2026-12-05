@@ -134,6 +134,11 @@ fn killed_child_stops_the_daemon(name: &str, role: &str) {
 
 #[test]
 fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
+    // The test process sets up secret memory before `make_store` makes the first key, so no
+    // other test of this binary finds it set up with the defaults.
+    if !common::can_run("a_limit_too_low_for_secret_memory_is_a_clear_startup_error") {
+        return;
+    }
     let env = make_store("memlock", me());
     let out = Command::new("sh")
         .arg("-c")
@@ -273,10 +278,20 @@ fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threa
     before(run, "crate::sandbox::settle", "recv_frame");
     let decider = include_str!("../src/decider.rs");
     let run = decider.split("pub fn run(").nth(1).expect("run");
+    before(run, "drop_inherited_capabilities", "crate::sandbox::settle");
     before(run, "crate::sandbox::settle", "recv_frame");
     let front = include_str!("../src/front.rs");
+    let children = front
+        .split("fn start_children(")
+        .nth(1)
+        .expect("start_children");
+    before(
+        children,
+        "start_child(\"decider\"",
+        "start_child(\"key-holder\"",
+    );
     let run = front.split("pub fn run(").nth(1).expect("run");
-    before(run, "start_child(\"key-holder\"", "front_sandbox(config)");
+    before(run, "start_children(config)", "front_sandbox(config)");
     before(run, "bind(&config.socket", "front_sandbox(config)");
     before(run, "front_sandbox(config)", "start_watchers(");
     before(run, "front_sandbox(config)", "accept_loop(");
@@ -658,6 +673,9 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
 /// test binary is owned by whoever runs the tests), and makes no socket.
 #[test]
 fn a_binary_the_user_owns_is_refused_where_binary_integrity_is_required() {
+    if !common::can_run("a_binary_the_user_owns_is_refused_where_binary_integrity_is_required") {
+        return;
+    }
     if rustix::process::geteuid().is_root() {
         let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped: running as root\n");
         return;
@@ -683,6 +701,9 @@ fn a_binary_the_user_owns_is_refused_where_binary_integrity_is_required() {
 /// status says Landlock is full for every process.
 #[test]
 fn a_daemon_that_requires_landlock_starts_where_the_kernel_has_it() {
+    if !common::can_run("a_daemon_that_requires_landlock_starts_where_the_kernel_has_it") {
+        return;
+    }
     if !crypthix_hardening::landlock::available_to_test(
         "a_daemon_that_requires_landlock_starts_where_the_kernel_has_it",
         crypthix_hardening::landlock::NEWEST_USED,
@@ -716,6 +737,9 @@ fn a_daemon_that_requires_landlock_starts_where_the_kernel_has_it() {
 /// it afterwards never started on a machine with the helper installed.)
 #[test]
 fn a_daemon_starts_with_a_helper_installed_and_says_what_is_wrong_with_it() {
+    if !common::can_run("a_daemon_starts_with_a_helper_installed_and_says_what_is_wrong_with_it") {
+        return;
+    }
     if rustix::process::geteuid().is_root() {
         let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped: running as root\n");
         return;
@@ -746,6 +770,11 @@ fn a_daemon_without_landlock_refuses_when_it_is_required_and_names_the_gap_when_
     use crypthix_hardening::seccomp::refuse_calls;
     /// `landlock_create_ruleset`, 444 on every architecture.
     const LANDLOCK_CREATE_RULESET: std::ffi::c_long = 444;
+    if !common::can_run(
+        "a_daemon_without_landlock_refuses_when_it_is_required_and_names_the_gap_when_not",
+    ) {
+        return;
+    }
     // The filter takes the Landlock calls away from this thread and from everything it starts,
     // so the daemon and its children see a kernel without Landlock.
     let env = make_store("llgone", me());

@@ -622,10 +622,7 @@ fn start_admin(decider_channel: &UnixStream) -> Result<UnixStream, String> {
 }
 
 /// Any process lost stops the daemon: a mount cannot be served without all three.
-fn start_watchers(
-    front: &Arc<Front>,
-    processes: [(&'static str, Child); 3],
-) -> Result<(), String> {
+fn start_watchers(front: &Arc<Front>, processes: [(&'static str, Child); 3]) -> Result<(), String> {
     for (name, mut process) in processes {
         let watcher = Arc::clone(front);
         std::thread::Builder::new()
@@ -711,23 +708,10 @@ fn accept_loop(front: &Arc<Front>, listener: &UnixListener) {
     }
 }
 
-/// Runs the daemon until the key holder, the mount process or the decider is lost.
-///
-/// # Errors
-///
-/// The reason the daemon could not start.
-pub fn run(config: &Config) -> Result<(), String> {
-    crypthix_hardening::process::harden()?;
-    let daemon_uid = rustix::process::geteuid().as_raw();
-    let root = StoreRoot::new(config.store_root.clone(), daemon_uid);
-    root.check_root().map_err(|e| {
-        format!("the store folder is not usable ({e:?}): it must be a real folder owned by the daemon's user with mode 0700")
-    })?;
-    // The unit grants `CAP_SYS_PTRACE` for reading a caller's identity from /proc (OQ-7), which
-    // the decider alone does. It is started first, with `exec` and before any key exists, and
-    // keeps the grant; the front then drops it before it starts a thread or another process
-    // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
-    // and the key holder are started without it.
+/// Starts the decider, the mount process and the key holder, in that order, and passes each the
+/// channels it has to the others. Returns the key holder, with the front's channel to it, and
+/// the decider and the mount process; on an error the ones started are stopped.
+fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), String> {
     let require = config.require;
     let mut decider = start_child("decider", &config.store_root, require)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
@@ -765,34 +749,65 @@ pub fn run(config: &Config) -> Result<(), String> {
             return Err(reason);
         }
     };
-    // The key holder's channel to the mount process; the front keeps no end of it.
-    if let Err(e) = send_frame(&holder.channel, MOUNT_MARKER, &[mounter.channel.as_fd()]) {
+    // The key holder's channels to the mount process and to the decider; the front keeps no end
+    // of either.
+    let passed = send_frame(&holder.channel, MOUNT_MARKER, &[mounter.channel.as_fd()])
+        .map_err(|e| format!("passing on the mount process: {}", e.kind()))
+        .and_then(|()| {
+            send_frame(
+                &holder.channel,
+                crate::decider::ADMIN_MARKER,
+                &[admin_holder.as_fd()],
+            )
+            .map_err(|e| format!("passing on the admin channel: {}", e.kind()))
+        });
+    if let Err(reason) = passed {
         stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
-        return Err(format!("passing on the mount process: {}", e.kind()));
+        return Err(reason);
     }
     drop(mounter.channel);
-    if let Err(e) = send_frame(
-        &holder.channel,
-        crate::decider::ADMIN_MARKER,
-        &[admin_holder.as_fd()],
-    ) {
-        stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
-        return Err(format!("passing on the admin channel: {}", e.kind()));
-    }
     drop(admin_holder);
+    Ok((
+        holder,
+        [
+            (decider.child, decider.posture),
+            (mounter.child, mounter.posture),
+        ],
+    ))
+}
+
+/// Runs the daemon until the key holder, the mount process or the decider is lost.
+///
+/// # Errors
+///
+/// The reason the daemon could not start.
+pub fn run(config: &Config) -> Result<(), String> {
+    crypthix_hardening::process::harden()?;
+    let daemon_uid = rustix::process::geteuid().as_raw();
+    let root = StoreRoot::new(config.store_root.clone(), daemon_uid);
+    root.check_root().map_err(|e| {
+        format!("the store folder is not usable ({e:?}): it must be a real folder owned by the daemon's user with mode 0700")
+    })?;
+    // The unit grants `CAP_SYS_PTRACE` for reading a caller's identity from /proc (OQ-7), which
+    // the decider alone does. It is started first, with `exec` and before any key exists, and
+    // keeps the grant; the front then drops it before it starts a thread or another process
+    // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
+    // and the key holder are started without it.
+    let require = config.require;
+    let (mut holder, [mut decider, mut mounter]) = start_children(config)?;
     // The helper's executable is read here, before the front's own sandbox, whose rules do not
     // reach it (a read of a file outside them is refused, which is not "not installed").
     let helper = match crate::binary::helper(&config.helper_exe, require.binary) {
         Ok(found) => found,
         Err(reason) => {
-            stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
+            stop_all(&mut [&mut decider.0, &mut mounter.0, &mut holder.child]);
             return Err(reason);
         }
     };
     let listener = match bind(&config.socket, daemon_uid) {
         Ok(listener) => listener,
         Err(reason) => {
-            stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
+            stop_all(&mut [&mut decider.0, &mut mounter.0, &mut holder.child]);
             return Err(reason);
         }
     };
@@ -803,7 +818,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     let front_posture = match front_sandbox(config) {
         Ok(posture) => posture,
         Err(reason) => {
-            stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
+            stop_all(&mut [&mut decider.0, &mut mounter.0, &mut holder.child]);
             let _ = std::fs::remove_file(&config.socket);
             return Err(reason);
         }
@@ -812,8 +827,8 @@ pub fn run(config: &Config) -> Result<(), String> {
         [
             ("front", front_posture),
             ("key_holder", holder.posture),
-            ("mount_process", mounter.posture),
-            ("decider", decider.posture),
+            ("mount_process", mounter.1),
+            ("decider", decider.1),
         ],
         helper,
     );
@@ -829,8 +844,8 @@ pub fn run(config: &Config) -> Result<(), String> {
         &front,
         [
             ("holder-watch", holder.child),
-            ("mount-watch", mounter.child),
-            ("decider-watch", decider.child),
+            ("mount-watch", mounter.0),
+            ("decider-watch", decider.0),
         ],
     )?;
     accept_loop(&front, &listener);
