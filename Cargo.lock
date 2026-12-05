@@ -612,6 +612,7 @@ version = "0.0.0"
 dependencies = [
  "crypthix-core",
  "crypthix-crypto",
+ "crypthix-guard",
  "crypthix-keys",
  "crypthix-log",
  "crypthix-snapshot",

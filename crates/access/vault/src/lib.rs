@@ -10,6 +10,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod canary;
 pub mod epoch;
 pub mod error;
 pub mod flow;

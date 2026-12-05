@@ -17,7 +17,9 @@ use crypthix_core::root::{
 use crypthix_core::table::{EpochKeyring, EpochKeys};
 use crypthix_core::trust::{ConfigFile, select_certificates};
 use crypthix_crypto::argon2id::KdfParams;
-use crypthix_crypto::key::MacKey;
+use crypthix_crypto::kdf::{self, KdfContext};
+use crypthix_crypto::key::{KdfKey, MacKey};
+use crypthix_crypto::label::KdfKeyLabel;
 use crypthix_crypto::sign::SigningKey;
 use crypthix_keys::{
     Credential, KeysError, UnlockHints, Unlocked, config_seal_key, open_device_key_file, unlock,
@@ -115,6 +117,8 @@ pub struct Ctx {
     pub device_id: DeviceId,
     /// This device's signing key.
     pub signer: SigningKey,
+    /// `K_canary = KDF(RK, -, kdf/canary-seed, vault_id)`, the seed of the guard's decoys (A-14).
+    pub canary_seed: KdfKey,
     /// `K_state`.
     pub state_key: MacKey,
 }
@@ -583,6 +587,13 @@ pub fn open_vault(
         .map_err(|error| VaultError::damage("config seal", &error))?;
     let gear = GearTable::derive(&seed, vault_id)
         .map_err(|error| VaultError::failed("chunker table", &error))?;
+    let canary_seed = kdf::kdf(
+        &root_key,
+        None,
+        KdfKeyLabel::CanarySeed,
+        &KdfContext::new().field(vault_id.as_bytes()),
+    )
+    .map_err(|error| VaultError::failed("canary seed", &error))?;
     let mut opened = Opened {
         ctx: Ctx {
             vault_id: *vault_id,
@@ -595,6 +606,7 @@ pub fn open_vault(
             gear,
             device_id,
             signer,
+            canary_seed,
             state_key,
         },
         root,

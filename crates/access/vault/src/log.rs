@@ -462,6 +462,27 @@ pub fn latest_taint(
     Ok(newest)
 }
 
+/// The newest set of canaries the log names (kind 8, subtype 2), if any.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_canaries(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<crypthix_log::CanarySet>, VaultError> {
+    let mut newest: Option<crypthix_log::CanarySet> = None;
+    walk_chain(backend, opened, &mut |entry| {
+        if newest.is_none()
+            && entry.kind == crypthix_log::KIND_GUARD_ALERT
+            && let Ok(set) = crypthix_log::CanarySet::decode(&entry.details)
+        {
+            newest = Some(set);
+        }
+    })?;
+    Ok(newest)
+}
+
 #[cfg(test)]
 mod tests {
     use crypthix_core::write::{CommitFacts, MadeObject, Rotation};

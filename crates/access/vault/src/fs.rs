@@ -499,6 +499,21 @@ impl HeldVault {
     ///
     /// [`VaultError`]; nothing is changed when it fails.
     pub fn fs_commit(&mut self, changes: Vec<FsChange<'_>>, now: u64) -> Result<u64, VaultError> {
+        self.fs_commit_logged(changes, now, Vec::new())
+    }
+
+    /// As [`fs_commit`](Self::fs_commit), with `entries` appended to the log in the same
+    /// commit, so they land with the root that holds the changes or not at all.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]; nothing is changed when it fails.
+    pub fn fs_commit_logged(
+        &mut self,
+        changes: Vec<FsChange<'_>>,
+        now: u64,
+        entries: Vec<crypthix_log::Draft>,
+    ) -> Result<u64, VaultError> {
         self.check_current()?;
         let landed = {
             // A retag reads the file it keeps from the current version while the commit writes
@@ -543,13 +558,14 @@ impl HeldVault {
                     other => convert(other)?,
                 });
             }
-            flow::commit(
+            flow::commit_with_entries(
                 &self.opened,
                 &self.lock,
                 &self.backend,
                 &self.fs,
                 converted,
                 now,
+                entries,
             )
             .inspect_err(|error| self.note(error))?
         };
