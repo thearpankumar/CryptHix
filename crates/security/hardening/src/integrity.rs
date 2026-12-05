@@ -22,6 +22,8 @@ pub struct ExecutableCheck {
     pub verity: VerityState,
     /// Its `security.ima` attribute.
     pub ima: Option<ImaXattr>,
+    /// Whether it carries an IMA signature and the kernel is known to appraise programs.
+    pub ima_appraised: bool,
 }
 
 /// Owner and mode of a file: whether root owns it and whether anyone else can write it.
@@ -38,9 +40,9 @@ impl ExecutableCheck {
     }
 
     /// What is wrong, as sentences naming `name`: not owned by root, writable by others, and
-    /// when `need_verity`, no fs-verity.
+    /// when `need_evidence`, neither fs-verity nor an IMA signature the kernel enforces.
     #[must_use]
-    pub fn problems(&self, name: &str, need_verity: bool) -> Vec<String> {
+    pub fn problems(&self, name: &str, need_evidence: bool) -> Vec<String> {
         let mut problems = Vec::new();
         if !self.owner_root {
             problems.push(format!("{name} is not owned by root"));
@@ -48,8 +50,10 @@ impl ExecutableCheck {
         if self.writable_by_others {
             problems.push(format!("{name} can be written by someone else"));
         }
-        if need_verity && !self.verity.protected() {
-            problems.push(format!("{name} has no fs-verity"));
+        if need_evidence && !self.verity.protected() && !self.ima_appraised {
+            problems.push(format!(
+                "{name} has neither fs-verity nor an IMA signature that the kernel enforces"
+            ));
         }
         problems
     }
@@ -62,8 +66,15 @@ impl ExecutableCheck {
             VerityState::NotEnabled => "no fs-verity",
             VerityState::Unsupported => "fs-verity unsupported here",
         };
+        let ima = match (self.ima, self.ima_appraised) {
+            (_, true) => "IMA signature enforced",
+            (Some(ImaXattr::Signature), false) => "IMA signature, appraisal not known to be on",
+            (Some(ImaXattr::Digest), false) => "IMA digest only",
+            (Some(_), false) => "IMA attribute of no use",
+            (None, false) => "no IMA attribute",
+        };
         format!(
-            "{}, {}, {verity}",
+            "{}, {}, {verity}, {ima}",
             if self.owner_root {
                 "owned by root"
             } else {
@@ -86,11 +97,13 @@ impl ExecutableCheck {
 pub fn check_descriptor(fd: BorrowedFd<'_>) -> Result<ExecutableCheck, String> {
     let stat = rustix::fs::fstat(fd).map_err(|e| format!("cannot stat the executable: {e}"))?;
     let (owner_root, writable_by_others) = assess(stat.st_uid, stat.st_mode);
+    let ima = verity::read_ima_xattr(fd)?;
     Ok(ExecutableCheck {
         owner_root,
         writable_by_others,
         verity: verity::measure(fd)?,
-        ima: verity::read_ima_xattr(fd)?,
+        ima,
+        ima_appraised: verity::appraised(ima, &verity::system_ima()),
     })
 }
 
@@ -153,13 +166,26 @@ mod tests {
             writable_by_others: false,
             verity: VerityState::NotEnabled,
             ima: None,
+            ima_appraised: false,
         };
         assert!(good.protected());
         assert_eq!(good.problems("the front", false), Vec::<String>::new());
-        assert_eq!(
-            good.problems("the front", true),
-            vec!["the front has no fs-verity".to_owned()]
-        );
+        let neither = good.problems("the front", true);
+        assert_eq!(neither.len(), 1, "{neither:?}");
+        assert!(neither[0].contains("neither fs-verity nor an IMA signature"));
+        // An IMA signature the kernel enforces stands in for verity; a signature alone does not.
+        let signed = ExecutableCheck {
+            ima: Some(ImaXattr::Signature),
+            ..good.clone()
+        };
+        assert_eq!(signed.problems("the front", true).len(), 1);
+        assert!(signed.describe().contains("appraisal not known"));
+        let enforced = ExecutableCheck {
+            ima_appraised: true,
+            ..signed
+        };
+        assert_eq!(enforced.problems("the front", true), Vec::<String>::new());
+        assert!(enforced.describe().contains("IMA signature enforced"));
         let bad = ExecutableCheck {
             owner_root: false,
             writable_by_others: true,
@@ -173,7 +199,7 @@ mod tests {
             bad.describe().contains("not owned by root")
                 && bad.describe().contains("writable by others")
         );
-        assert!(good.describe().contains("no fs-verity"));
+        assert!(good.describe().contains("no fs-verity") && good.describe().contains("no IMA"));
     }
 
     #[test]

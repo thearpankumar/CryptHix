@@ -137,7 +137,7 @@ pub(super) struct RawRule {
     pub(super) read_only: bool,
     #[serde(default)]
     pub(super) deny_under_agents: bool,
-    pub(super) integrity: Option<String>,
+    pub(super) integrity: Option<Requirement>,
 }
 
 /// Reads a sequence and stops, before it keeps more, at `max` items.
@@ -421,12 +421,7 @@ impl Policy {
             class,
             project,
             editor_secrets: raw.editor_secrets,
-            integrity: match raw.integrity.as_deref() {
-                None => None,
-                Some("verity") => Some(Requirement::Verity),
-                Some("ima") => Some(Requirement::Ima),
-                Some(_) => return Err(PolicyError::Schema),
-            },
+            integrity: raw.integrity,
         })
     }
 

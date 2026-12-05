@@ -99,6 +99,7 @@ mod tests {
                 VerityState::NotEnabled
             },
             ima: None,
+            ima_appraised: false,
         }
     }
 
@@ -129,6 +130,24 @@ mod tests {
         let ok = judge("the decider", &check(true, false, true), true).expect("passes");
         assert_eq!(ok.problems, Vec::<String>::new());
         assert!(ok.what.contains("fs-verity on"));
+    }
+
+    /// O5: the daemon's IMA check. A signature the kernel enforces satisfies the requirement
+    /// where fs-verity is not there; a signature alone, with appraisal unknown, does not.
+    #[test]
+    fn an_ima_signature_the_kernel_enforces_satisfies_the_requirement_and_one_alone_does_not() {
+        use crypthix_hardening::verity::ImaXattr;
+        let mut signed = check(true, false, false);
+        signed.ima = Some(ImaXattr::Signature);
+        let error = judge("the decider", &signed, true).expect_err("not known to be enforced");
+        assert!(
+            error.contains("neither fs-verity nor an IMA signature"),
+            "{error}"
+        );
+        signed.ima_appraised = true;
+        let ok = judge("the decider", &signed, true).expect("passes");
+        assert!(ok.what.contains("IMA signature enforced"), "{}", ok.what);
+        assert_eq!(ok.problems, Vec::<String>::new());
     }
 
     #[test]

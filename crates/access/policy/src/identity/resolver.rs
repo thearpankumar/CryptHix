@@ -52,17 +52,6 @@ pub struct ResolverStats {
     pub cache_hits: u64,
 }
 
-/// What the kernel's IMA does: the LSM list, the policy where it can be read (root only) and the
-/// command line.
-fn read_ima() -> crypthix_hardening::verity::Ima {
-    let read = |path: &str| std::fs::read_to_string(path).ok();
-    crypthix_hardening::verity::ima_state(
-        &read("/sys/kernel/security/lsm").unwrap_or_default(),
-        read("/sys/kernel/security/ima/policy").as_deref(),
-        &read("/proc/cmdline").unwrap_or_default(),
-    )
-}
-
 /// Resolves callers. It holds the daemon's own namespaces and the cache of executable hashes.
 #[derive(Debug)]
 pub struct Resolver {
@@ -456,7 +445,7 @@ impl Resolver {
             search: SearchCache::default(),
             stats: ResolverStats::default(),
             own,
-            ima: read_ima(),
+            ima: crypthix_hardening::verity::system_ima(),
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
             remaining: MAX_HASH_BYTES_PER_RESOLVE,
         })

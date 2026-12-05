@@ -234,17 +234,66 @@ pub fn ima_state(lsm_list: &str, policy: Option<&str>, cmdline: &str) -> Ima {
             appraising: Some(false),
         };
     }
-    let appraising = if let Some(text) = policy {
-        Some(
-            text.lines()
-                .any(|line| line.trim_start().starts_with("appraise")),
-        )
-    } else {
-        let named = value_of("ima_policy")
-            .is_some_and(|names| names.contains("appraise") || names.contains("secure_boot"));
-        (mode == Some("enforce") && named).then_some(true)
-    };
+    // Without the policy (root reads it) nothing is known: the builtin names on the command line
+    // cover root-owned files (`appraise_tcb`) or kexec, modules and firmware (`secure_boot`),
+    // never every program.
+    let appraising = policy.and_then(appraises_programs);
     Ima { active, appraising }
+}
+
+/// What a readable policy says of programs: `Some(true)` for a rule that appraises every program
+/// when it runs, `None` where a rule might (it has a condition a file could fail, or names a
+/// function other than `BPRM_CHECK`) and nothing broader does, `Some(false)` with no appraise
+/// rule at all.
+fn appraises_programs(text: &str) -> Option<bool> {
+    // Conditions that limit a rule to some files or callers.
+    const CONDITIONS: [&str; 15] = [
+        "fowner=",
+        "fgroup=",
+        "uid=",
+        "euid=",
+        "gid=",
+        "egid=",
+        "fsuuid=",
+        "fsname=",
+        "fsmagic=",
+        "obj_user=",
+        "obj_role=",
+        "obj_type=",
+        "subj_user=",
+        "subj_role=",
+        "subj_type=",
+    ];
+    let mut narrow = false;
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("appraise") {
+            continue;
+        }
+        let words: Vec<&str> = words.collect();
+        let function = words.iter().find_map(|w| w.strip_prefix("func="));
+        let covers = function.is_none_or(|f| f.split('|').any(|name| name == "BPRM_CHECK"));
+        let limited = words
+            .iter()
+            .any(|w| CONDITIONS.iter().any(|c| w.starts_with(c)));
+        if covers && !limited {
+            return Some(true);
+        }
+        narrow = true;
+    }
+    if narrow { None } else { Some(false) }
+}
+
+/// What IMA does on this system, read from `/sys/kernel/security/lsm`, the policy where this user
+/// can read it and `/proc/cmdline`. A file that cannot be read counts as empty.
+#[must_use]
+pub fn system_ima() -> Ima {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    ima_state(
+        &read("/sys/kernel/security/lsm").unwrap_or_default(),
+        read("/sys/kernel/security/ima/policy").as_deref(),
+        &read("/proc/cmdline").unwrap_or_default(),
+    )
 }
 
 /// Whether a file is IMA-appraised as far as a program can tell: it carries a signature and the
@@ -390,15 +439,85 @@ mod tests {
                 "{mode}"
             );
         }
-        // No readable policy: the command line decides only when it says enforce and names a policy.
-        assert_eq!(
-            on(None, "ima_appraise=enforce ima_policy=appraise_tcb").appraising,
-            Some(true)
-        );
-        assert_eq!(on(None, "ima_appraise=enforce").appraising, None);
-        assert_eq!(on(None, "ima_policy=appraise_tcb").appraising, None);
+        // No readable policy: the command line never says that executables are appraised. The
+        // builtin `appraise_tcb` covers root-owned files only and `secure_boot` covers kexec
+        // images, modules, firmware and the policy, not programs (F-113).
+        for cmdline in [
+            "ima_appraise=enforce ima_policy=appraise_tcb",
+            "ima_appraise=enforce ima_policy=secure_boot",
+            "ima_appraise=enforce ima_policy=appraise_tcb|secure_boot",
+            "ima_appraise=enforce",
+            "ima_policy=appraise_tcb",
+        ] {
+            assert_eq!(on(None, cmdline).appraising, None, "{cmdline}");
+        }
         assert_eq!(
             on(None, "ima_policy=appraise_tcb ima_appraise=log").appraising,
+            Some(false)
+        );
+    }
+
+    /// A readable policy counts only a rule that appraises every program when it runs: no
+    /// condition the file could fail (owner, user, file system) and a function that covers
+    /// `execve` (none named, or `BPRM_CHECK`). Anything narrower is "cannot tell".
+    #[test]
+    fn a_policy_rule_with_a_condition_or_another_function_is_not_appraisal_of_programs() {
+        let on = |policy: &str| ima_state("ima", Some(policy), "").appraising;
+        assert_eq!(
+            on("appraise
+"),
+            Some(true),
+            "no function means every one"
+        );
+        assert_eq!(
+            on("appraise func=BPRM_CHECK
+"),
+            Some(true)
+        );
+        assert_eq!(
+            on("appraise func=BPRM_CHECK appraise_type=imasig|modsig
+"),
+            Some(true)
+        );
+        for narrow in [
+            "appraise func=MODULE_CHECK
+",
+            "appraise func=FIRMWARE_CHECK
+appraise func=KEXEC_KERNEL_CHECK
+",
+            "appraise func=BPRM_CHECK fowner=0
+",
+            "appraise fowner=0
+",
+            "appraise func=BPRM_CHECK uid=1000
+",
+            "appraise func=BPRM_CHECK euid=0
+",
+            "appraise func=BPRM_CHECK fsuuid=0123
+",
+            "appraise func=BPRM_CHECK fsname=ext4
+",
+            "appraise func=BPRM_CHECK fgroup=0
+",
+        ] {
+            assert_eq!(on(narrow), None, "{narrow:?}");
+        }
+        // A broad rule among narrow ones decides; a `dont_appraise` is not an appraise.
+        assert_eq!(
+            on("appraise func=MODULE_CHECK
+appraise func=BPRM_CHECK
+"),
+            Some(true)
+        );
+        assert_eq!(
+            on("dont_appraise fsmagic=0x9fa0
+"),
+            Some(false)
+        );
+        assert_eq!(
+            on("# appraise
+measure func=BPRM_CHECK
+"),
             Some(false)
         );
     }

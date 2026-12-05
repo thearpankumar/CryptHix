@@ -9,8 +9,9 @@ use std::os::fd::BorrowedFd;
 
 use crypthix_hardening::verity::{self, Digest, Ima, ImaXattr, VerityState};
 
-/// What a rule can ask of the program's file.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What a rule can ask of the program's file: `integrity = "verity"` or `"ima"` in `policy.toml`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Requirement {
     /// The file has fs-verity enabled: its bytes cannot change, and the kernel measured them.

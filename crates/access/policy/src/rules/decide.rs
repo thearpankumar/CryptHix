@@ -227,7 +227,11 @@ impl Policy {
                 .iter()
                 .any(|program| program.matches_trusted(caller))
             {
-                Some((1, Verdict::Ask, Reason::RuleAsk))
+                if Self::integrity_unmet(rule, caller) {
+                    Some((withheld.0, withheld.1, Reason::UnverifiedBinary))
+                } else {
+                    Some((1, Verdict::Ask, Reason::RuleAsk))
+                }
             } else {
                 None
             };
@@ -292,10 +296,12 @@ impl Policy {
                     .iter()
                     .find(|program| program.matches_named(caller))
                     .map(|program| {
-                        if trusted && program.matches_trusted(caller) {
-                            (false, Reason::SteeringApproved)
-                        } else {
+                        if !(trusted && program.matches_trusted(caller)) {
                             (true, Reason::SteeringFile)
+                        } else if Self::integrity_unmet(rule, caller) {
+                            (true, Reason::UnverifiedBinary)
+                        } else {
+                            (false, Reason::SteeringApproved)
                         }
                     })
             };
@@ -310,6 +316,14 @@ impl Policy {
             Some((_, true, reason)) => (Verdict::Deny, reason),
             None => (Verdict::Deny, Reason::SteeringFile),
         }
+    }
+
+    /// Whether `rule` asks for evidence about the program's file (O5, M-3, M-79) that the kernel
+    /// did not give. An unmet requirement withholds every grant of the rule: allow, ask and
+    /// steering write.
+    fn integrity_unmet(rule: &Rule, caller: &ProcessIdentity) -> bool {
+        rule.integrity
+            .is_some_and(|requirement| !caller.integrity.satisfies(requirement))
     }
 
     /// Whether an allow of `grant` in `rule` holds for this caller and path: a caller that is
@@ -330,10 +344,7 @@ impl Policy {
                 Reason::UnprotectedProgram
             });
         }
-        // The rule asks for evidence about the program's file that the kernel gave (O5, M-3).
-        if let Some(requirement) = rule.integrity
-            && !caller.integrity.satisfies(requirement)
-        {
+        if Self::integrity_unmet(rule, caller) {
             return Err(Reason::UnverifiedBinary);
         }
         let launch = caller.launch;
@@ -493,6 +504,66 @@ mod tests {
         assert_eq!(
             read(&policy, &ima, "src/a.c"),
             (Verdict::Allow, Reason::RuleAllow)
+        );
+    }
+
+    /// M-79: a file that does not meet a rule's requirement gets no grant from that rule, and a
+    /// steering-write approval is the most sensitive grant there is (M-6: it puts persistence
+    /// files in place), so the requirement binds it too.
+    #[test]
+    fn a_steering_write_approval_needs_the_rules_integrity_requirement_too() {
+        let rule = "version = 1\n[[rule]]\npath = \".git/hooks/**\"\n\
+                    steering_write = [\"/usr/bin/git\"]\nintegrity = \"verity\"\n";
+        let required = policy(rule);
+        let plain = identity("/usr/bin/git", 3);
+        let write = |caller: &ProcessIdentity| {
+            decide(&required, caller, ".git/hooks/pre-commit", Operation::Write)
+        };
+        assert_eq!(
+            write(&plain),
+            (Verdict::Deny, Reason::UnverifiedBinary),
+            "a git with no verity put a hook in place"
+        );
+        assert_eq!(
+            write(&with_verity(plain.clone())),
+            (Verdict::Allow, Reason::SteeringApproved)
+        );
+        // IMA does not stand in for verity here either.
+        let mut ima = plain.clone();
+        ima.integrity.ima_appraised = true;
+        assert_eq!(write(&ima), (Verdict::Deny, Reason::UnverifiedBinary));
+        // With no requirement the approval is as before.
+        let open = policy(
+            "version = 1\n[[rule]]\npath = \".git/hooks/**\"\nsteering_write = [\"/usr/bin/git\"]\n",
+        );
+        assert_eq!(
+            decide(&open, &plain, ".git/hooks/pre-commit", Operation::Write),
+            (Verdict::Allow, Reason::SteeringApproved)
+        );
+    }
+
+    /// An `ask` of a rule with a requirement does not ask for a file that fails it: on a secret
+    /// path that is a deny, on an ordinary one the default ask, and the reason says why.
+    #[test]
+    fn an_ask_entry_needs_the_rules_integrity_requirement_too() {
+        let secret = policy(
+            "version = 1\n[[rule]]\npath = \".ssh/**\"\nask = [\"/usr/bin/ssh\"]\nintegrity = \"verity\"\n",
+        );
+        let plain = identity("/usr/bin/ssh", 1);
+        assert_eq!(
+            read(&secret, &plain, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary)
+        );
+        assert_eq!(
+            read(&secret, &with_verity(plain.clone()), ".ssh/id_rsa"),
+            (Verdict::Ask, Reason::RuleAsk)
+        );
+        let ordinary = policy(
+            "version = 1\n[[rule]]\npath = \"src/**\"\nask = [\"/usr/bin/cc\"]\nintegrity = \"ima\"\n",
+        );
+        assert_eq!(
+            read(&ordinary, &identity("/usr/bin/cc", 2), "src/a.c"),
+            (Verdict::Ask, Reason::UnverifiedBinary)
         );
     }
 
@@ -1442,6 +1513,8 @@ mod tests {
             "class = \"ordinary\"\n",
             "editor_secrets = true\n",
             "project = \"a\"\n",
+            "integrity = \"verity\"\n",
+            "integrity = \"ima\"\n",
         ][extra];
         format!(
             "[[rule]]\npath = \"{}\"\n{list} = [\"{}\"]\n{extra}",
@@ -1468,13 +1541,18 @@ mod tests {
         let mut no_tty = identity(ORDER_PROGRAMS[0], 1);
         no_tty.has_tty = false;
         callers.push(no_tty);
+        // Evidence about the file: verity, an IMA signature, both (rules may require either).
+        callers.push(with_verity(identity(ORDER_PROGRAMS[0], 1)));
+        let mut ima = identity(ORDER_PROGRAMS[2], 3);
+        ima.integrity.ima_appraised = true;
+        callers.push(ima);
         callers
     }
 
     proptest! {
         #[test]
         fn the_order_of_the_rules_never_changes_a_decision(
-            rules in proptest::collection::vec((0..ORDER_PATTERNS.len(), 0..4usize, 0..ORDER_PROGRAMS.len(), 0..6usize), 1..10)
+            rules in proptest::collection::vec((0..ORDER_PATTERNS.len(), 0..4usize, 0..ORDER_PROGRAMS.len(), 0..8usize), 1..10)
                 .prop_flat_map(|rules| (Just(rules.clone()), Just(rules).prop_shuffle())),
         ) {
             let text = |list: &[(usize, usize, usize, usize)]| {
