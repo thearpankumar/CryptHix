@@ -42,7 +42,7 @@ pub struct EntrySigner<'a> {
 /// Finds the key that may sign an entry: the answer of the access layer, from the certificates it
 /// verified (FS-76: the vault, the capability `sign-log`, the newest `cert_seq`, an active
 /// device).
-pub trait SignerLookup {
+pub trait SignerLookup: Sync {
     /// The key whose ID is `signer`, and the device its certificate names.
     ///
     /// # Errors
@@ -251,7 +251,7 @@ pub(crate) fn seal_entry(
     Ok(envelope)
 }
 
-type Refused = (Option<LogSeq>, Cause);
+pub(crate) type Refused = (Option<LogSeq>, Cause);
 
 /// Checks one entry, given its envelope item, in the order of FS-93: the length, the envelope's
 /// shape, the signer (FS-76), the signature on the raw body (FS-13), only then the body's CBOR

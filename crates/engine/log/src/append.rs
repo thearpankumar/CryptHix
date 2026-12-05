@@ -3,12 +3,14 @@
 
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::backend::{Backend, BackendError, ByteRange, PutMode, PutOutcome, ReadMode};
+use crypthix_types::cbor::RawItem;
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{LogEntryId, LogHead, LogSeq, RootSeq};
 use crypthix_types::store_key::StoreKey;
 
 use crate::entry::{
-    Draft, Entry, EntrySigner, Link, LogKeys, SignerLookup, entry_hash, open_entry, seal_entry,
+    Draft, Entry, EntrySigner, Link, LogKeys, Refused, SignerLookup, entry_hash, open_entry,
+    seal_entry,
 };
 use crate::error::{Cause, LogError};
 use crate::kind::class_of;
@@ -205,18 +207,21 @@ impl<'a> Log<'a> {
         let file = frame_segment(&envelopes)
             .map_err(|error| fail(Some(head.seq), Cause::Format(error)))?;
         let key = StoreKey::LogSegment(head.seq, head.hash);
+        // The bytes are checked as a reader would check them once, before they are written: a
+        // segment this process would refuse is never stored. The read-back below is then only a
+        // comparison, since equal bytes have the same outcome.
+        self.check_segment(&file, Some(head))?;
         match self.backend.put(&key, &file, PutMode::IfAbsent) {
             Ok(PutOutcome::Created | PutOutcome::AlreadyExists) => {}
             Ok(_) => return Err(fail(Some(head.seq), Cause::Backend(BackendError::Conflict))),
             Err(error) => return Err(fail(Some(head.seq), Cause::Backend(error))),
         }
         // FS-88: the bytes the store holds are read back, bypassing its caches, and are the ones
-        // written; then the segment is checked as a reader would check it.
+        // written (which were checked above).
         let stored = self.fetch(&key, head.seq)?;
         if stored != file {
             return Err(fail(Some(head.seq), Cause::Format(FormatError::Binding)));
         }
-        self.check_segment(&stored, Some(head))?;
         Ok(Appended {
             head,
             tail: Tail {
@@ -265,10 +270,13 @@ pub(crate) fn check_segment(
 ) -> Result<Vec<Entry>, LogError> {
     let at = expected.map(|head| head.seq);
     let items = parse_segment(file).map_err(|error| LogError::new(at, Cause::Format(error)))?;
-    let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
-    for item in items {
-        let entry = open_entry(keys, lookup, item)
-            .map_err(|(seq, cause)| LogError::new(seq.or(at), cause))?;
+    // The per-entry work (signature, open, decode) is independent per entry and runs on several
+    // threads; the links and the first failure in order are decided afterwards, in order, so the
+    // outcome is the one a one-by-one check gives.
+    let opened = open_all(keys, lookup, items);
+    let mut entries: Vec<Entry> = Vec::with_capacity(opened.len());
+    for result in opened {
+        let entry = result.map_err(|(seq, cause)| LogError::new(seq.or(at), cause))?;
         if let Some(before) = entries.last() {
             let linked = before.seq.checked_next() == Some(entry.seq)
                 && entry
@@ -295,6 +303,49 @@ pub(crate) fn check_segment(
         }
     }
     Ok(entries)
+}
+
+/// The most threads that open the entries of a segment, and the fewest entries a thread takes.
+const MAX_WORKERS: usize = 8;
+const MIN_PER_WORKER: usize = 16;
+
+/// [`open_entry`] of every item, in order, on up to [`MAX_WORKERS`] threads over contiguous
+/// parts. One segment at a time is in flight, so memory stays that of one segment.
+fn open_all(
+    keys: &LogKeys<'_>,
+    lookup: &dyn SignerLookup,
+    items: Vec<RawItem<'_>>,
+) -> Vec<Result<Entry, Refused>> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = cores.min(MAX_WORKERS).min(items.len() / MIN_PER_WORKER);
+    if workers < 2 {
+        return items
+            .into_iter()
+            .map(|item| open_entry(keys, lookup, item))
+            .collect();
+    }
+    let part = items.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(part)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|item| open_entry(keys, lookup, *item))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| match handle.join() {
+                Ok(done) => done,
+                // A panic in a worker is a panic of the check, as it was on one thread.
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    })
 }
 
 /// Opens every entry of one segment file as a reader does, checking each (the signature against
@@ -364,6 +415,65 @@ mod tests {
         let lookup = f.lookup();
         f.log(&lookup)
             .append(&f.entry_signer(), tail, stamp(root_seq), drafts)
+    }
+
+    /// The one-by-one check the threaded one must agree with: the first failure in order.
+    fn one_by_one(f: &Fixture, file: &[u8]) -> Result<usize, (Option<u64>, Cause)> {
+        let lookup = f.lookup();
+        let keys = f.keys();
+        let mut before: Option<Entry> = None;
+        let mut count = 0;
+        for item in parse_segment(file).map_err(|e| (None, Cause::Format(e)))? {
+            let entry = open_entry(&keys, &lookup, item)
+                .map_err(|(seq, cause)| (seq.map(LogSeq::get), cause))?;
+            if let Some(b) = &before {
+                let linked = b.seq.checked_next() == Some(entry.seq)
+                    && entry.prev_hash.is_some_and(|p| same(&p, &b.hash));
+                if !linked {
+                    return Err((Some(entry.seq.get()), Cause::Format(FormatError::Rollback)));
+                }
+            }
+            before = Some(entry);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    #[test]
+    fn the_threaded_check_names_the_same_first_bad_entry_as_one_by_one() {
+        let f = Fixture::new();
+        let drafts: Vec<Draft> = (0..200)
+            .map(|n| put(u8::try_from(n + 1).expect("n")))
+            .collect();
+        let done = append(&f, &Tail::empty(), 1, &drafts).expect("appends");
+        let file = f.backend.file(&done.key).expect("stored");
+        let lookup = f.lookup();
+        let threaded = |file: &[u8]| {
+            f.log(&lookup)
+                .check_segment(file, None)
+                .map(|entries| entries.len())
+                .map_err(|e| (e.seq.map(LogSeq::get), e.cause))
+        };
+        assert_eq!(threaded(&file), Ok(200));
+        assert_eq!(one_by_one(&f, &file), Ok(200));
+        // Damage the body of entries 150 and 60: the first in order is named, whatever thread
+        // met which first.
+        let items = parse_segment(&file).expect("parses");
+        let at = |n: usize| {
+            let bytes = items[n].as_bytes();
+            bytes.as_ptr() as usize - file.as_ptr() as usize + bytes.len() / 2
+        };
+        let (a, b) = (at(150), at(60));
+        drop(items);
+        for damage in [vec![a], vec![b], vec![a, b]] {
+            let mut bad = file.clone();
+            for place in damage {
+                bad[place] ^= 0x01;
+            }
+            let expected = one_by_one(&f, &bad);
+            assert!(expected.is_err());
+            assert_eq!(threaded(&bad), expected);
+        }
     }
 
     #[test]
