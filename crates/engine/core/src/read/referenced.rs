@@ -126,6 +126,9 @@ pub fn referenced_shards(
     count_locations(&reader)?;
     count_keys(&reader)?;
     walk_candidates(&reader, root.gc_candidates(), limits.candidate_entries)?;
+    // The snapshot tree's own nodes are shards this root needs; the roots the snapshots name
+    // are walked by whoever retains them (the sweep gives each its own walk, FS-91).
+    reader.snapshot_entries(root.snapshot_set())?;
     walk_files(&reader, signers)?;
     let read = log
         .read
@@ -134,12 +137,9 @@ pub fn referenced_shards(
     Ok(read.clone())
 }
 
-/// A root with a snapshot, erasure-coding or another feature bit this walk does not know
+/// A root with the erasure-coding bit or another feature bit this walk does not know
 /// references packs it cannot find, so the walk fails closed (FS-91, FS-21).
 fn check_features(features: Features) -> Result<(), FormatError> {
-    if features.ro_compat() >> Features::RO_COMPAT_SNAPSHOTS & 1 == 1 {
-        return Err(FormatError::Feature);
-    }
     features.check_write(Features::KNOWN)
 }
 

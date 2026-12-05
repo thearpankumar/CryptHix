@@ -20,9 +20,8 @@ impl Features {
     };
 
     /// The bits this build writes and understands: `ro_compat` bit 0, the genome log, and bit 1,
-    /// the snapshots. A root or
-    /// config with another `ro_compat` bit is read but never written to, and with another
-    /// `incompat` bit is refused (FS-21).
+    /// the snapshots. A root or config with another `ro_compat` bit is read but never written
+    /// to, and with another `incompat` bit is refused (FS-21).
     pub const KNOWN: Self = Self::new(
         0,
         1 << Self::RO_COMPAT_LOG | 1 << Self::RO_COMPAT_SNAPSHOTS,
@@ -37,6 +36,12 @@ impl Features {
     pub const RO_COMPAT_ERASURE: u32 = 2;
     /// `incompat` bit 3: several devices may write. Reserved for Phase 4.
     pub const INCOMPAT_MULTI_WRITER: u32 = 3;
+
+    /// Whether `ro_compat` bit 1, snapshots, is set.
+    #[must_use]
+    pub const fn has_snapshots(self) -> bool {
+        self.ro_compat >> Self::RO_COMPAT_SNAPSHOTS & 1 == 1
+    }
 
     /// Builds a feature set from its three raw bit sets.
     #[must_use]

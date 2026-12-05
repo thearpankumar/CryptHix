@@ -69,8 +69,8 @@ impl EpochKeys {
     ///
     /// # Errors
     ///
-    /// [`FormatError::MissingKey`] for any other kind (a manifest and anything unknown have no key here),
-    /// never a stand-in key (FS-30).
+    /// [`FormatError::MissingKey`] for any other kind (a manifest and anything unknown have no
+    /// key here), never a stand-in key (FS-30).
     pub fn meta_key(&self, kind: MetaKind) -> Result<&MetaKey, FormatError> {
         match kind {
             MetaKind::Index => Ok(&self.index),

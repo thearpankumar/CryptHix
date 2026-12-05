@@ -34,8 +34,8 @@ impl MetaKind {
         }
     }
 
-    /// The kind a byte names; `None` for data (0x01), manifest (0x02) and anything unknown. For the unit tests and, with the `vectors` feature, the
-    /// test-vector runners.
+    /// The kind a byte names; `None` for data (0x01), manifest (0x02) and anything unknown. For
+    /// the unit tests and, with the `vectors` feature, the test-vector runners.
     #[cfg(any(test, feature = "vectors"))]
     #[must_use]
     pub const fn from_code(code: u8) -> Option<Self> {

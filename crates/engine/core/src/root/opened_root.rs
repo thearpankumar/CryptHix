@@ -166,6 +166,13 @@ impl OpenedRoot {
         self.content.gc_candidates.as_ref()
     }
 
+    /// The tree of live snapshots (format spec 14.1, key 3), if any: only with `ro_compat`
+    /// bit 1.
+    #[must_use]
+    pub const fn snapshot_set(&self) -> Option<&TreeRoot<BlobRef>> {
+        self.content.snapshot_set.as_ref()
+    }
+
     /// The device names.
     #[must_use]
     pub fn device_names(&self) -> &[DeviceName] {

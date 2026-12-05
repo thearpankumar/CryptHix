@@ -78,21 +78,10 @@ pub const MAX_EPOCHS: usize = 64;
 /// more (`Limit`). Each costs 36 bytes of CBOR.
 pub const MAX_SUPERSEDED_SHARE_SETS: usize = 64;
 
-/// The most snapshots one snapshot set lists (format spec 14.1, v0.53): a count above it is
-/// `Limit`, read or written, so the node a reader opens cannot grow with anything a signer
-/// could make it list.
-pub const MAX_SNAPSHOTS: u64 = 4096;
-
-/// `{-1 ref, -2 count}`: the snapshot set of a root (format spec 14.1, key 3): one snapshot
-/// node, a meta blob of kind 0x07 found through the location tree, and the number of snapshots
-/// it lists.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SnapshotSet {
-    /// The node, sealed under the epoch the reference names.
-    pub reference: BlobRef,
-    /// How many snapshots the node lists, from 1 to [`MAX_SNAPSHOTS`].
-    pub count: u64,
-}
+/// The most snapshots a snapshot set lists (format spec 14.1, v0.53): a count above it is
+/// `Limit`, read or written, so the tree a reader opens cannot grow with anything a signer could
+/// make it list.
+pub const MAX_SNAPSHOTS: usize = 4096;
 
 /// `{-1 share_set_id, -2 superseded_at}` (FS-45).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,7 +119,7 @@ pub struct RootContent {
     pub log_head: Option<LogHead>,
     /// The snapshot set (key 3): only with `ro_compat` bit 1, and left out while no snapshot
     /// exists (format spec 14.1).
-    pub snapshot_set: Option<SnapshotSet>,
+    pub snapshot_set: Option<TreeRoot<BlobRef>>,
 }
 
 impl RootContent {
@@ -204,7 +193,8 @@ impl RootContent {
                 map.entry(2, |e| write_log_head(e, head))?;
             }
             if let Some(set) = &self.snapshot_set {
-                map.entry(3, |e| write_snapshot_set(e, set))?;
+                check_snapshot_count(set.count)?;
+                map.entry(3, |e| write_tree_root(e, set))?;
             }
             map.entry(1, |e| {
                 e.array(|e| {
@@ -272,7 +262,11 @@ impl RootContent {
         };
         // Key 3 (`snapshot_set`) goes with `ro_compat` bit 1 and may be absent with it (14.1).
         let snapshot_set = match (map.optional(3)?, has_snapshots(features)) {
-            (Some(item), true) => Some(read_snapshot_set(item)?),
+            (Some(item), true) => {
+                let set = read_tree_root::<BlobRef>(item)?;
+                check_snapshot_count(set.count)?;
+                Some(set)
+            }
             (None, _) => None,
             (Some(_), false) => return Err(FormatError::Schema),
         };
@@ -359,39 +353,16 @@ fn has_log(features: Features) -> bool {
 }
 
 /// Whether `features` set `ro_compat` bit 1, snapshots.
-fn has_snapshots(features: Features) -> bool {
-    features.ro_compat() >> Features::RO_COMPAT_SNAPSHOTS & 1 == 1
+const fn has_snapshots(features: Features) -> bool {
+    features.has_snapshots()
 }
 
-/// `{-1 ref, -2 count}`: the count is 1 to [`MAX_SNAPSHOTS`] (`ZeroValue`, `Limit`).
-fn write_snapshot_set(encoder: &mut Encoder, set: &SnapshotSet) -> Result<(), FormatError> {
-    check_snapshot_count(set.count)?;
-    encoder.map(|map| {
-        map.entry(-1, |e| set.reference.write(e))?;
-        map.entry(-2, |e| {
-            e.uint(set.count);
-            Ok(())
-        })
-    })
-}
-
-fn read_snapshot_set(item: Decoder<'_>) -> Result<SnapshotSet, FormatError> {
-    let mut map = item.map()?;
-    let reference = BlobRef::read(map.required(-1)?)?;
-    // A node is sealed under an epoch's key.
-    if reference.epoch.is_none() {
-        return Err(FormatError::Schema);
-    }
-    let count = map.required(-2)?.uint()?;
-    map.finish()?;
-    check_snapshot_count(count)?;
-    Ok(SnapshotSet { reference, count })
-}
-
+/// The count of a snapshot set is 1 to [`MAX_SNAPSHOTS`] (`ZeroValue`, `Limit`); the field is
+/// left out for no snapshot.
 fn check_snapshot_count(count: u64) -> Result<(), FormatError> {
-    match count {
-        0 => Err(FormatError::ZeroValue),
-        1..=MAX_SNAPSHOTS => Ok(()),
+    match usize::try_from(count) {
+        Ok(0) => Err(FormatError::ZeroValue),
+        Ok(1..=MAX_SNAPSHOTS) => Ok(()),
         _ => Err(FormatError::Limit),
     }
 }
@@ -780,15 +751,18 @@ pub(crate) mod tests {
     const LOG: Features = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
 
     fn set_entry(count: u64) -> Vec<u8> {
-        map(&[(-1, cbor(&|e| blob_ref(3).write(e))), (-2, uint(count))])
+        map(&[
+            (-1, cbor(&|e| blob_ref(3).write(e))),
+            (-2, uint(1)),
+            (-3, uint(count)),
+        ])
     }
 
-    fn the_set(count: u64) -> SnapshotSet {
-        SnapshotSet {
-            reference: blob_ref(3),
-            count,
-        }
+    fn the_set(count: u64) -> TreeRoot<BlobRef> {
+        TreeRoot::new(blob_ref(3), 1, count)
     }
+
+    const MAX: u64 = MAX_SNAPSHOTS as u64;
 
     const SNAP: Features = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
 
@@ -816,7 +790,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_snapshot_set_is_written_and_read_with_feature_bit_one() {
-        // Format spec 14.1 key 3: `{-1 ref, -2 count}`, present only with bit 1.
+        // Format spec 14.1 key 3: `{-1 ref, -2 level, -3 count}`, present only with bit 1.
         let mut with_set = content();
         with_set.snapshot_set = Some(the_set(5));
         let plain = with_set.to_plaintext(SNAP).expect("writes");
@@ -840,20 +814,23 @@ pub(crate) mod tests {
         let read = |item: Vec<u8>| {
             RootContent::from_plaintext(&padded(&map(&with(&entries(), 3, item))), SNAP).map(|_| ())
         };
-        assert_eq!(read(set_entry(MAX_SNAPSHOTS)), Ok(()));
-        assert_eq!(read(set_entry(MAX_SNAPSHOTS + 1)), Err(FormatError::Limit));
+        assert_eq!(read(set_entry(MAX)), Ok(()));
+        assert_eq!(read(set_entry(MAX + 1)), Err(FormatError::Limit));
         assert_eq!(read(set_entry(0)), Err(FormatError::ZeroValue));
         let no_epoch =
             cbor(&|e| BlobRef::new(blob_ref(3).blob_id, blob_ref(3).blob_hash, None).write(e));
         assert_eq!(
-            read(map(&[(-1, no_epoch), (-2, uint(1))])),
+            read(map(&[(-1, no_epoch), (-2, uint(1)), (-3, uint(1))])),
             Err(FormatError::Schema),
             "a node is sealed under an epoch"
         );
-        assert_eq!(read(map(&[(-2, uint(1))])), Err(FormatError::Schema));
+        assert_eq!(
+            read(map(&[(-2, uint(1)), (-3, uint(1))])),
+            Err(FormatError::Schema)
+        );
         assert_eq!(read(uint(1)), Err(FormatError::Schema));
         let mut over = content();
-        over.snapshot_set = Some(the_set(MAX_SNAPSHOTS + 1));
+        over.snapshot_set = Some(the_set(MAX + 1));
         assert_eq!(over.to_plaintext(SNAP), Err(FormatError::Limit));
         over.snapshot_set = Some(the_set(0));
         assert_eq!(over.to_plaintext(SNAP), Err(FormatError::ZeroValue));

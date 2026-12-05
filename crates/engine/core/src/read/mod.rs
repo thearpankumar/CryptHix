@@ -7,6 +7,7 @@ mod object_read;
 mod read_ahead;
 mod referenced;
 mod reseal;
+mod snapshots;
 mod tree_roots;
 mod vault_reader;
 mod verify_changes;

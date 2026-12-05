@@ -26,6 +26,7 @@ mod pack_reader;
 mod pack_record;
 mod pack_table;
 mod shard_source;
+mod snapshot_entry;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -52,3 +53,4 @@ pub use pack_table::{
     MAX_PACK_INLINE_BYTES, MAX_PACK_RECORDS, MAX_PACK_TABLE_BYTES, PackLimits, PackTable,
 };
 pub use shard_source::ShardSource;
+pub use snapshot_entry::SnapshotEntry;
