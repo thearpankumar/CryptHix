@@ -335,6 +335,7 @@ dependencies = [
  "crypthix-crypto",
  "crypthix-fs",
  "crypthix-keys",
+ "crypthix-log",
  "crypthix-policy",
  "crypthix-store",
  "crypthix-types",
@@ -357,6 +358,14 @@ dependencies = [
 
 [[package]]
 name = "crypthix-keys"
+version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+ "crypthix-types",
+]
+
+[[package]]
+name = "crypthix-log"
 version = "0.0.0"
 dependencies = [
  "crypthix-crypto",
@@ -398,6 +407,7 @@ dependencies = [
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-keys",
+ "crypthix-log",
  "crypthix-store",
  "crypthix-types",
 ]

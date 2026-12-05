@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{cbor_differential, cbor_document, cbor_structured, config_toml, cx_open, id_text};
 use crate::{chunker, data_blob_open, decompress, inner_plaintext, key_file_open};
-use crate::{device_state, job_open, recovery_decode, slot_parse, trust_open};
+use crate::{device_state, job_open, log_segment, recovery_decode, slot_parse, trust_open};
 use crate::{
     index_entry, index_path, index_read, manifest_open, pack_header, preamble, root_open,
     shard_open, store_key, table_load, table_structure, tree_node, tree_read, vault_read,
@@ -17,7 +17,7 @@ use crate::{
 pub type Target = fn(&[u8]);
 
 /// Every target, by the name its fuzz binary and regression directory use.
-pub const TARGETS: [(&str, Target); 39] = [
+pub const TARGETS: [(&str, Target); 40] = [
     ("preamble", preamble),
     ("cbor_document", cbor_document),
     ("cbor_differential", cbor_differential),
@@ -51,6 +51,7 @@ pub const TARGETS: [(&str, Target); 39] = [
     ("trust_open", trust_open),
     ("device_state", device_state),
     ("job_open", job_open),
+    ("log_segment", log_segment),
     ("api_message", api_message),
     ("policy_toml", policy_toml),
     ("policy_path", policy_path),

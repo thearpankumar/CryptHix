@@ -308,7 +308,10 @@ fn clear_cases_format() -> Vec<Case> {
         set("body-min-format-1", -5, cbor::uint(1)),
         set("body-suite-2", -6, cbor::uint(2)),
         set("body-incompat-bit", -7, features(0, 0, 8)),
-        set("body-ro-compat-bit", -7, features(0, 1, 0)),
+        // An unknown ro_compat bit (2, erasure coding) is read; bit 0, the genome log, goes with
+        // a log head in the sealed part, which this root has none of.
+        set("body-ro-compat-bit", -7, features(0, 4, 0)),
+        set("body-log-bit-without-head", -7, features(0, 1, 0)),
         set("body-compat-bit", -7, features(1 << 7, 0, 0)),
         set("body-grease-bits", -7, features(1 << 42, 1 << 58, 1 << 63)),
         set(

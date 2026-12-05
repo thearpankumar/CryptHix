@@ -250,6 +250,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "log_segment"
+path = "fuzz_targets/log_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "api_message"
 path = "fuzz_targets/api_message.rs"
 test = false

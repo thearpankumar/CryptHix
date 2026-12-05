@@ -86,6 +86,8 @@ pub enum SeedTarget {
     QueueJob,
     /// The `recovery_decode` target's input: the 16-byte vault ID and the recovery text.
     RecoveryText,
+    /// The `log_segment` target's input: a segment file of the genome log.
+    LogSegment,
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
     /// key, a vault ID and a certificate or a device set.
     TrustFile,
@@ -130,6 +132,7 @@ impl SeedTarget {
             SeedTarget::QueueJob => &["job_open"],
             SeedTarget::RecoveryText => &["recovery_decode"],
             SeedTarget::TrustFile => &["trust_open"],
+            SeedTarget::LogSegment => &["log_segment"],
         }
     }
 }
@@ -870,6 +873,11 @@ pub fn seeds() -> Vec<Seed> {
                     ("sealed", Input::Bytes(bytes)) => (SeedTarget::Sealed, bytes.clone()),
                     ("inner", Input::Bytes(bytes)) => (SeedTarget::Inner, bytes.clone()),
                     ("chunk", Input::Bytes(bytes)) => (SeedTarget::Chunk, bytes.clone()),
+                    (name, Input::Bytes(bytes))
+                        if set.set == "TV-19" && name.starts_with("segment") =>
+                    {
+                        (SeedTarget::LogSegment, bytes.clone())
+                    }
                     ("frame", Input::Bytes(bytes)) => match int_input(test, "plainLen") {
                         Some(plain_len) => (SeedTarget::Frame, framed(plain_len, bytes)),
                         None => continue,

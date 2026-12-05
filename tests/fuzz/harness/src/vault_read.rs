@@ -261,12 +261,14 @@ fn build(candidates: Option<&[CandidateEntry]>) -> World {
             }],
             keyring_gen: KeyringGen::try_new(1).expect("non-zero"),
             gc_candidates: None,
+            log_head: None,
             device_names: Vec::new(),
             superseded_share_sets: Vec::new(),
         },
         min_format_version: 0,
         features: Features::EMPTY,
         now: 1_700_000_000,
+        log: None,
     };
     let writer = Writer::new(&backend, &trust.ring, &gear, WriterLimits::DEFAULT);
     let outcome = match candidates {

@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 38] = [
+const MIN_SEEDS: [(&str, usize); 39] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -62,7 +62,7 @@ const MIN_SEEDS: [(&str, usize); 38] = [
     ("table_load", 18),
     // The signed vault root: whole files, clear bodies with one rule broken each and sealed
     // plaintexts (the seeds of the generator's `root_seeds`).
-    ("root_open", 91),
+    ("root_open", 92),
     // Edit scripts of a stored vault: one edit of each kind, edits of every shard, and the
     // untouched store.
     ("vault_read", 14),
@@ -79,6 +79,8 @@ const MIN_SEEDS: [(&str, usize); 38] = [
     ("device_state", 28),
     // TV-18: every job file of the set, and seven covered maps the target gives a MAC itself.
     ("job_open", 89),
+    // TV-19: every segment file of the set, each rule of an entry and of a segment broken once.
+    ("log_segment", 88),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
     ("api_message", 35),
@@ -538,6 +540,7 @@ fn root_open_on_inputs_that_open() {
     }
     // And the ones that must not: older, forked, damaged.
     for name in [
+        "root-body-log-bit-without-head",
         "root-file-one-rollback",
         "root-file-one-rollback-below-two",
         "root-file-two-fork",
@@ -700,4 +703,42 @@ fn index_entry_on_inputs_that_open() {
     let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
     // Every bit of an entry: most flips break a rule, some give another valid entry.
     base_and_flips("index entry", &bytes, 0..bytes.len() * 8, accepts_entry);
+}
+
+#[test]
+fn log_segment_on_inputs_that_open() {
+    use crypthix_fuzz_harness::log_segment_accepts;
+
+    let seeds = seeds();
+    let accepted = |name: &str| {
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        log_segment_accepts(&seed.bytes)
+    };
+    // Segments of valid entries, and ones whose only difference is a key a reader ignores or
+    // details at their longest.
+    for name in [
+        "tv-19-0001-segment1",
+        "tv-19-0002-segment3",
+        "tv-19-0003-segment2",
+        "tv-19-0033-segment1",
+        "tv-19-0034-segment1",
+        "tv-19-0039-segment1",
+    ] {
+        assert!(accepted(name), "{name} should open");
+    }
+    // And the ones with one rule broken: a changed signature, an unknown critical key, details
+    // one byte too long, a file of another type.
+    for name in [
+        "tv-19-0016-segment1",
+        "tv-19-0032-segment1",
+        "tv-19-0035-segment1",
+        "tv-19-0040-segment1",
+        "tv-19-0048-segment1",
+        "tv-19-0056-segment1",
+    ] {
+        assert!(!accepted(name), "{name} should not open");
+    }
 }

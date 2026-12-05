@@ -76,6 +76,7 @@ jobs:
           - trust_open
           - device_state
           - job_open
+          - log_segment
           - vault_read
           - api_message
           - policy_toml
