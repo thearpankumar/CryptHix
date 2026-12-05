@@ -174,7 +174,7 @@ const CONFIGS: [(&str, &str); 5] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 15] = [
+const CLI_ARGS: [(&str, &str); 21] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -193,10 +193,19 @@ const CLI_ARGS: [(&str, &str); 15] = [
     ("unlock", "--socket\x00/run/s\x00--recovery\x00unlock"),
     ("lock", "lock"),
     ("direct", "--direct\x00status"),
+    ("snapshot-list", "snapshot\x00list"),
+    ("snapshot-create", "--direct\x00snapshot\x00create"),
+    ("restore-at", "restore\x00a/b\x00--at\x0012"),
+    (
+        "restore-all-at-time",
+        "restore\x00--all\x00--at=2026-12-07T00:00:00Z",
+    ),
+    ("restore-no-at", "restore\x00a/b"),
+    ("restore-bad-at", "restore\x00a\x00--at\x002026-02-30"),
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 45] = [
+const API_MESSAGES: [(&str, &str); 51] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -302,6 +311,24 @@ const API_MESSAGES: [(&str, &str); 45] = [
     (
         "revoke-names-approver",
         r#"{"id":48,"method":"revoke","rule":3,"policy":"abababababababababababababababababababababababababababababababab","uid":0}"#,
+    ),
+    ("snapshot-list", r#"{"id":31,"method":"snapshot_list"}"#),
+    ("snapshot-create", r#"{"id":32,"method":"snapshot_create"}"#),
+    (
+        "snapshot-restore-seq",
+        r#"{"id":33,"method":"snapshot_restore","path":"docs/a","seq":7}"#,
+    ),
+    (
+        "snapshot-restore-time",
+        r#"{"id":34,"method":"snapshot_restore","path":"docs/a","time":1700000000}"#,
+    ),
+    (
+        "snapshot-restore-both",
+        r#"{"id":35,"method":"snapshot_restore","path":"a","seq":1,"time":2}"#,
+    ),
+    (
+        "snapshot-restore-empty-path",
+        r#"{"id":36,"method":"snapshot_restore","path":"","seq":1}"#,
     ),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),

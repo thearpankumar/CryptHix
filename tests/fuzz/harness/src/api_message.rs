@@ -10,7 +10,7 @@ use crypthix_api::admin_channel::{AdminAsk, AdminReply};
 use crypthix_api::frame::{FrameError, read_frame};
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::request::{
-    ErrorCode, Field, Request, RequestError, error_response, ok_response, parse_answer,
+    ErrorCode, Field, Request, RequestError, SnapshotAt, error_response, ok_response, parse_answer,
     parse_request,
 };
 use crypthix_api::vault_channel::{self, Answer, Ask, Question, Ruling};
@@ -119,6 +119,9 @@ pub fn check(
         }
         Request::Rules => assert_eq!(method, "rules"),
         Request::Revoke { rule, policy } => check_revoke(object, method, *rule, policy),
+        Request::SnapshotList => assert_eq!(method, "snapshot_list"),
+        Request::SnapshotCreate => assert_eq!(method, "snapshot_create"),
+        Request::SnapshotRestore { path: p, at } => check_restore(object, method, p, at),
         _ => panic!("a request the harness does not know"),
     }
 }
@@ -156,7 +159,13 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::Rotate
         | Request::Prompts
         | Request::Rules
-        | Request::MountStatus => (&[], &[]),
+        | Request::MountStatus
+        | Request::SnapshotList
+        | Request::SnapshotCreate => (&[], &[]),
+        Request::SnapshotRestore { at, .. } => match at {
+            SnapshotAt::Seq(_) => (&["path", "seq"], &["path", "seq"]),
+            SnapshotAt::Time(_) => (&["path", "time"], &["path", "time"]),
+        },
         Request::Revoke { .. } => (&["rule", "policy"], &["rule", "policy"]),
         Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
         Request::AgentFeed { .. } => (&["agent"], &[]),
@@ -168,6 +177,26 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
             (&["path"], &["path"])
         }
         _ => panic!("a request the harness does not know"),
+    }
+}
+
+/// The meaning of an accepted `snapshot_restore`, read from the oracle's object.
+fn check_restore(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    path: &str,
+    at: &SnapshotAt,
+) {
+    assert_eq!(method, "snapshot_restore");
+    assert_eq!(
+        object.get("path").and_then(serde_json::Value::as_str),
+        Some(path)
+    );
+    assert!(!path.is_empty(), "an empty path was accepted");
+    let number = |key: &str| object.get(key).and_then(serde_json::Value::as_u64);
+    match at {
+        SnapshotAt::Seq(n) => assert_eq!((Some(*n), *n >= 1), (number("seq"), true)),
+        SnapshotAt::Time(t) => assert_eq!(Some(*t), number("time")),
     }
 }
 
@@ -410,6 +439,24 @@ mod tests {
             request: Request::Get { path: "a".into() },
         };
         check_internal(&request.encode().expect("encodes"));
+        for snapshot in [
+            Request::SnapshotList,
+            Request::SnapshotCreate,
+            Request::SnapshotRestore {
+                path: "a/b".into(),
+                at: SnapshotAt::Seq(3),
+            },
+            Request::SnapshotRestore {
+                path: "a/b".into(),
+                at: SnapshotAt::Time(1_700_000_000),
+            },
+        ] {
+            let request = HolderRequest {
+                request: snapshot,
+                ..request.clone()
+            };
+            check_internal(&request.encode().expect("encodes"));
+        }
         let reply = HolderReply::failure(ErrorCode::Locked, "x");
         check_internal(&reply.encode().expect("encodes"));
         check_internal(&[1, 0, 0]);
