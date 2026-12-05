@@ -5,15 +5,16 @@
 use std::fmt::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, MAX_ADMIN, PromptRecord};
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::HolderReply;
+use crypthix_api::presence::{POLKIT_WAIT, PolkitAnswer, PolkitCheck, PolkitSubject};
 use crypthix_api::request::{ErrorCode, Field};
 use crypthix_fs::vault_backend::SharedVault;
-use crypthix_log::{Draft, KIND_GUARD_ALERT};
+use crypthix_log::{DenySummary, Draft, KIND_GUARD_ALERT};
 use crypthix_vault::held::HeldVault;
 
 use crate::approve::{Decider, Ledger};
@@ -146,6 +147,66 @@ pub fn push_expected(link: &AdminLink, uid: u32, vault: &SharedVault) {
     let _ = link.call(&AdminAsk::Expect { uid, policy });
 }
 
+/// The key holder's polkit check: it starts no process (M-56) and asks the decider, which runs
+/// `pkcheck` on a thread of its own and with a time limit ([`crate::polkit`]). The verdict counts
+/// only if it is for the subject and the action hash asked about; anything else, a decider that
+/// does not answer and a check that does not end in time are no presence (F-117).
+pub struct DeciderPolkit<'a> {
+    link: &'a AdminLink,
+    every: Duration,
+    give_up: Duration,
+}
+
+impl<'a> DeciderPolkit<'a> {
+    /// A check over `link`, polling every 100 ms for as long as `pkcheck` may take and a little
+    /// more.
+    #[must_use]
+    pub const fn new(link: &'a AdminLink) -> Self {
+        Self {
+            link,
+            every: Duration::from_millis(100),
+            give_up: Duration::from_secs(POLKIT_WAIT.as_secs() + 5),
+        }
+    }
+}
+
+impl PolkitCheck for DeciderPolkit<'_> {
+    fn check(&self, subject: &PolkitSubject, action: &[u8; 32]) -> PolkitAnswer {
+        let ours = |reply: &AdminReply| {
+            matches!(reply, AdminReply::Polkit { subject: s, action: a, .. }
+                if s == subject && a == action)
+        };
+        let started = self.link.call(&AdminAsk::PolkitStart {
+            subject: *subject,
+            action: *action,
+        });
+        if !matches!(&started, Ok(reply) if ours(reply)) {
+            return PolkitAnswer::Unavailable;
+        }
+        let deadline = Instant::now() + self.give_up;
+        while Instant::now() < deadline {
+            std::thread::sleep(self.every);
+            match self.link.call(&AdminAsk::PolkitPoll {
+                subject: *subject,
+                action: *action,
+            }) {
+                Ok(AdminReply::Polkit { answer: None, .. }) => {}
+                Ok(reply @ AdminReply::Polkit { .. }) if ours(&reply) => {
+                    if let AdminReply::Polkit {
+                        answer: Some(answer),
+                        ..
+                    } = reply
+                    {
+                        return answer;
+                    }
+                }
+                _ => return PolkitAnswer::Unavailable,
+            }
+        }
+        PolkitAnswer::Unavailable
+    }
+}
+
 /// The most summaries kept for a log that will not take them, and the most one append writes.
 pub const MAX_BACKLOG: usize = 1024;
 const APPEND_AT_ONCE: usize = 64;
@@ -162,7 +223,13 @@ pub fn flush_denials(
     backlog: &mut Vec<Vec<u8>>,
 ) -> bool {
     if let Ok(AdminReply::Summaries(list)) = link.call(&AdminAsk::Summaries { uid }) {
-        backlog.extend(list);
+        // The decider is a process that may be confused or taken over (M-56): only bytes that
+        // are a deny summary are written, and as the key holder encodes them, so nothing it
+        // sends can take the form of an approval or any other record (M-31, F-116).
+        backlog.extend(
+            list.iter()
+                .filter_map(|bytes| DenySummary::decode(bytes).ok()?.encode().ok()),
+        );
     }
     if backlog.len() > MAX_BACKLOG {
         backlog.drain(..backlog.len() - MAX_BACKLOG);
@@ -373,6 +440,184 @@ mod tests {
         }
     }
 
+    const WHO: PolkitSubject = PolkitSubject {
+        pid: 4242,
+        start_ticks: 99,
+        uid: 1000,
+    };
+
+    /// A decider that answers each ask with `script(ask)`, for `asks` asks.
+    fn scripted(
+        link: &AdminLink,
+        asks: usize,
+        script: impl Fn(&AdminAsk) -> AdminReply + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<AdminAsk>> {
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..asks {
+                let (body, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+                let ask = AdminAsk::decode(&body).expect("an ask");
+                let reply = script(&ask);
+                seen.push(ask);
+                send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+            }
+            seen
+        })
+    }
+
+    fn polkit_over(link: &AdminLink) -> DeciderPolkit<'_> {
+        DeciderPolkit {
+            link,
+            every: Duration::from_millis(5),
+            give_up: Duration::from_millis(400),
+        }
+    }
+
+    #[test]
+    fn the_key_holder_asks_the_decider_to_run_polkit_and_polls_for_the_verdict_of_its_own_action() {
+        // F-117: the verdict is the decider's, tied to the subject and the action hash.
+        let link = quick_link(500);
+        let polls = std::sync::atomic::AtomicU32::new(0);
+        let decider = scripted(&link, 4, move |ask| match ask {
+            AdminAsk::PolkitStart { subject, action } => AdminReply::Polkit {
+                subject: *subject,
+                action: *action,
+                answer: None,
+            },
+            AdminAsk::PolkitPoll { subject, action } => AdminReply::Polkit {
+                subject: *subject,
+                action: *action,
+                answer: (polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2)
+                    .then_some(PolkitAnswer::Authorized),
+            },
+            _ => AdminReply::Done,
+        });
+        assert_eq!(
+            polkit_over(&link).check(&WHO, &[7; 32]),
+            PolkitAnswer::Authorized
+        );
+        let seen = decider.join().expect("decider");
+        assert_eq!(
+            seen[0],
+            AdminAsk::PolkitStart {
+                subject: WHO,
+                action: [7; 32]
+            }
+        );
+        assert!(
+            seen[1..]
+                .iter()
+                .all(|a| matches!(a, AdminAsk::PolkitPoll { .. }))
+        );
+    }
+
+    #[test]
+    fn a_verdict_for_another_subject_or_action_or_a_refusal_or_silence_is_no_presence() {
+        let wrong_action = |_: &AdminAsk| AdminReply::Polkit {
+            subject: WHO,
+            action: [0; 32],
+            answer: Some(PolkitAnswer::Authorized),
+        };
+        let wrong_subject = |ask: &AdminAsk| match ask {
+            AdminAsk::PolkitStart { subject, action } => AdminReply::Polkit {
+                subject: PolkitSubject { pid: 1, ..*subject },
+                action: *action,
+                answer: Some(PolkitAnswer::Authorized),
+            },
+            _ => AdminReply::Done,
+        };
+        let refused = |_: &AdminAsk| AdminReply::Refused("too many".to_owned());
+        for (name, script) in [
+            (
+                "action",
+                &wrong_action as &(dyn Fn(&AdminAsk) -> AdminReply + Send + Sync),
+            ),
+            ("subject", &wrong_subject),
+            ("refused", &refused),
+        ] {
+            let link = quick_link(500);
+            let decider = scripted(&link, 1, {
+                // `script` borrows nothing that outlives this loop turn.
+                let answer = script(&AdminAsk::PolkitStart {
+                    subject: WHO,
+                    action: [7; 32],
+                });
+                move |_| answer.clone()
+            });
+            assert_eq!(
+                polkit_over(&link).check(&WHO, &[7; 32]),
+                PolkitAnswer::Unavailable,
+                "{name}"
+            );
+            decider.join().expect("decider");
+        }
+        // A start that is taken, then a poll with a verdict that is a refusal: refused.
+        let link = quick_link(500);
+        let decider = scripted(&link, 2, |ask| match ask {
+            AdminAsk::PolkitStart { subject, action }
+            | AdminAsk::PolkitPoll { subject, action } => AdminReply::Polkit {
+                subject: *subject,
+                action: *action,
+                answer: matches!(ask, AdminAsk::PolkitPoll { .. }).then_some(PolkitAnswer::Refused),
+            },
+            _ => AdminReply::Done,
+        });
+        assert_eq!(
+            polkit_over(&link).check(&WHO, &[7; 32]),
+            PolkitAnswer::Refused
+        );
+        decider.join().expect("decider");
+        // No decider at all.
+        assert_eq!(
+            polkit_over(&quick_link(50)).check(&WHO, &[7; 32]),
+            PolkitAnswer::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_check_that_never_ends_gives_up_as_no_presence() {
+        let link = quick_link(500);
+        let decider = scripted(&link, 200, |ask| match ask {
+            AdminAsk::PolkitStart { subject, action }
+            | AdminAsk::PolkitPoll { subject, action } => AdminReply::Polkit {
+                subject: *subject,
+                action: *action,
+                answer: None,
+            },
+            _ => AdminReply::Done,
+        });
+        let started = Instant::now();
+        assert_eq!(
+            polkit_over(&link).check(&WHO, &[7; 32]),
+            PolkitAnswer::Unavailable
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(link);
+        let _ = decider;
+    }
+
+    #[test]
+    fn the_key_holders_sources_start_no_process() {
+        // M-56, F-117: the one process the daemon starts for polkit is the decider's.
+        for (name, source) in [
+            ("holder.rs", include_str!("holder.rs")),
+            ("holder_admin.rs", include_str!("holder_admin.rs")),
+            ("approve.rs", include_str!("approve.rs")),
+        ] {
+            let code = source.split("#[cfg(test)]").next().expect("code");
+            for word in [
+                "Command::new",
+                "process::Command",
+                "pkcheck_args",
+                "Pkcheck",
+            ] {
+                assert!(!code.contains(word), "{name} mentions {word}");
+            }
+        }
+    }
+
     #[test]
     fn one_slow_answer_does_not_end_the_channel_and_the_late_answer_is_read_away() {
         let link = quick_link(150);
@@ -419,6 +664,54 @@ mod tests {
         );
     }
 
+    fn summary(count: u8) -> Vec<u8> {
+        DenySummary {
+            program: [5; 32],
+            path: [6; 32],
+            operation: 3,
+            count: u64::from(count) + 1,
+            since: 1,
+            until: 2,
+            tree: Vec::new(),
+        }
+        .encode()
+        .expect("encodes")
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_deny_summary_are_not_written_and_a_summary_is_written_as_the_holder_encodes_it()
+     {
+        // F-116: a decider that sends an approval-looking record gets nothing into the log.
+        let approval = crypthix_log::AdminRecord {
+            action: crypthix_log::ProtectedAction::PolicyLoosen,
+            answer: Some(crypthix_log::Answer::Always),
+            presence: crypthix_log::Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: None,
+            previous_policy: None,
+        }
+        .encode()
+        .expect("encodes");
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let sent = vec![approval, vec![0xff, 0x00], summary(1)];
+        let decider = std::thread::spawn(move || {
+            let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+            let reply = AdminReply::Summaries(sent);
+            send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+        });
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let mut backlog = Vec::new();
+        assert!(!flush_denials(&link, 1, &vault, 5, &mut backlog));
+        decider.join().expect("decider");
+        assert_eq!(backlog, vec![summary(1)], "only the summary, as encoded");
+    }
+
     #[test]
     fn denials_the_log_will_not_take_stay_for_the_next_flush_and_are_bounded() {
         let link = quick_link(500);
@@ -428,7 +721,7 @@ mod tests {
             for round in 0..3_u8 {
                 let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
                 let list = if round < 2 {
-                    vec![vec![round]; 600]
+                    vec![summary(round); 600]
                 } else {
                     Vec::new()
                 };
@@ -446,7 +739,7 @@ mod tests {
         assert!(!flush_denials(&link, 1, &vault, 7, &mut backlog));
         assert_eq!(backlog.len(), 200, "nothing new and nothing lost");
         decider.join().expect("decider");
-        backlog.resize(MAX_BACKLOG + 50, vec![9]);
+        backlog.resize(MAX_BACKLOG + 50, summary(9));
         link.attach(UnixStream::pair().expect("pair").0);
         assert!(!flush_denials(&link, 1, &vault, 8, &mut backlog));
         assert_eq!(backlog.len(), MAX_BACKLOG, "bounded to the newest");

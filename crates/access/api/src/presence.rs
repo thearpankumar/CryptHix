@@ -44,10 +44,12 @@ pub enum PolkitAnswer {
     Unavailable,
 }
 
-/// The polkit check, behind a trait so tests never run `pkcheck`.
+/// The polkit check, behind a trait so tests never run `pkcheck`. The key holder's end asks the
+/// decider, which alone runs `pkcheck` (M-56); the answer is tied to `action`.
 pub trait PolkitCheck {
-    /// Asks whether `subject` is authorised for [`POLKIT_ACTION`].
-    fn check(&self, subject: &PolkitSubject) -> PolkitAnswer;
+    /// Asks whether `subject` is authorised for [`POLKIT_ACTION`], for the change whose hash is
+    /// `action`.
+    fn check(&self, subject: &PolkitSubject, action: &[u8; 32]) -> PolkitAnswer;
 }
 
 /// The arguments of `pkcheck` for `subject`.
@@ -73,54 +75,9 @@ pub const fn pkcheck_answer(code: Option<i32>) -> PolkitAnswer {
     }
 }
 
-/// How long `pkcheck` may wait for the user. The wait holds no lock of the vault or of the
-/// limiter, and still ends the answer's thread, so it is short.
+/// How long `pkcheck` may wait for the user. The decider kills it after this; the wait holds no
+/// lock of the vault or of the limiter, and still ends the answer's thread, so it is short.
 pub const POLKIT_WAIT: Duration = Duration::from_secs(60);
-
-/// `pkcheck` run as a child process with an empty environment, killed after [`POLKIT_WAIT`].
-pub struct Pkcheck {
-    program: std::path::PathBuf,
-}
-
-impl Pkcheck {
-    /// Runs `program`, normally `/usr/bin/pkcheck`.
-    #[must_use]
-    pub fn new(program: impl Into<std::path::PathBuf>) -> Self {
-        Self {
-            program: program.into(),
-        }
-    }
-}
-
-impl PolkitCheck for Pkcheck {
-    fn check(&self, subject: &PolkitSubject) -> PolkitAnswer {
-        use std::process::{Command, Stdio};
-        let Ok(mut child) = Command::new(&self.program)
-            .args(pkcheck_args(subject))
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return PolkitAnswer::Unavailable;
-        };
-        let started = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return pkcheck_answer(status.code()),
-                Ok(None) if started.elapsed() < POLKIT_WAIT => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return PolkitAnswer::Unavailable;
-                }
-            }
-        }
-    }
-}
 
 /// How presence was shown. A new method is a new variant that every user must name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -186,12 +143,17 @@ impl std::fmt::Display for Refused {
 /// A polkit attempt with no start time is not shown: asking polkit about a process by its ID
 /// alone is the race of CVE-2013-4288.
 #[must_use]
-pub fn run_attempt(polkit: &dyn PolkitCheck, uid: u32, attempt: &Attempt<'_>) -> Option<Method> {
+pub fn run_attempt(
+    polkit: &dyn PolkitCheck,
+    uid: u32,
+    attempt: &Attempt<'_>,
+    action: &[u8; 32],
+) -> Option<Method> {
     match attempt {
         Attempt::Passphrase(check) => check().then_some(Method::Passphrase),
         Attempt::Polkit(subject) => (subject.start_ticks != 0
             && subject.uid == uid
-            && polkit.check(subject) == PolkitAnswer::Authorized)
+            && polkit.check(subject, action) == PolkitAnswer::Authorized)
             .then_some(Method::Polkit),
     }
 }
@@ -421,18 +383,10 @@ mod tests {
         assert_eq!(gate.refusals(full), 1);
     }
 
-    #[test]
-    fn the_runner_maps_a_programs_exit_to_an_answer_and_a_missing_program_is_unavailable() {
-        let run = |program: &str| Pkcheck::new(program).check(&WHO);
-        assert_eq!(run("/usr/bin/true"), PolkitAnswer::Authorized);
-        assert_eq!(run("/usr/bin/false"), PolkitAnswer::Refused);
-        assert_eq!(run("/nonexistent/pkcheck"), PolkitAnswer::Unavailable);
-    }
-
     struct Mock(PolkitAnswer);
 
     impl PolkitCheck for Mock {
-        fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+        fn check(&self, _: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
             self.0
         }
     }
@@ -445,7 +399,7 @@ mod tests {
         attempt: &Attempt<'_>,
     ) -> Result<PresenceProof, Refused> {
         gate.begin(now, uid)?;
-        let method = run_attempt(polkit, uid, attempt);
+        let method = run_attempt(polkit, uid, attempt, &[0; 32]);
         gate.finish(now, uid, method)
     }
 
@@ -454,7 +408,7 @@ mod tests {
         // CVE-2013-4288: pid alone is the racy form; an unknown start time is not shown.
         struct Counting(std::cell::Cell<u32>);
         impl PolkitCheck for Counting {
-            fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+            fn check(&self, _: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
                 self.0.set(self.0.get() + 1);
                 PolkitAnswer::Authorized
             }
@@ -464,10 +418,13 @@ mod tests {
             start_ticks: 0,
             ..WHO
         };
-        assert_eq!(run_attempt(&polkit, 1000, &Attempt::Polkit(unknown)), None);
+        assert_eq!(
+            run_attempt(&polkit, 1000, &Attempt::Polkit(unknown), &[0; 32]),
+            None
+        );
         assert_eq!(polkit.0.get(), 0, "polkit was not even asked");
         assert_eq!(
-            run_attempt(&polkit, 1000, &Attempt::Polkit(WHO)),
+            run_attempt(&polkit, 1000, &Attempt::Polkit(WHO), &[0; 32]),
             Some(Method::Polkit)
         );
         assert_eq!(polkit.0.get(), 1);

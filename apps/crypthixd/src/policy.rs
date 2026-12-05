@@ -260,6 +260,8 @@ impl PolicyDecision {
                 .take(MAX_TREE)
                 .map(|a| TreeMember {
                     program: *a.program.hash.as_bytes(),
+                    pid: a.pid,
+                    start_ticks: a.start_ticks,
                 })
                 .collect(),
             path: path.to_vec(),

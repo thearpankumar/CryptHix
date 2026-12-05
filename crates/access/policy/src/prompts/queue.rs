@@ -327,7 +327,11 @@ mod tests {
             start_ticks: 100,
             program: [program; 32],
             exe_path: b"/home/u/bin/tool".to_vec(),
-            tree: vec![TreeMember { program: [9; 32] }],
+            tree: vec![TreeMember {
+                program: [9; 32],
+                pid: 2,
+                start_ticks: 3,
+            }],
             path: path.as_bytes().to_vec(),
             operation: 3,
         }

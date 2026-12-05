@@ -196,6 +196,17 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() 
         assert_eq!(status_field(pid, "Seccomp"), "2", "the {role}'s filter");
         assert_eq!(status_field(pid, "NoNewPrivs"), "1", "the {role}");
     }
+    // The decider starts `pkcheck` on demand (A14, F-117): it keeps no inheritable or ambient
+    // capability, so that child is given none (its effective and permitted sets are the unit's
+    // `CAP_SYS_PTRACE`, which `exec` of a program that has no file capability does not pass on).
+    let decider = child_as(daemon.child.id(), "decider");
+    for set in ["CapInh", "CapAmb"] {
+        assert_eq!(
+            status_field(decider, set),
+            "0000000000000000",
+            "the decider passes on a capability ({set})"
+        );
+    }
     let mount_process = child_as(daemon.child.id(), "mount-server");
     for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
         assert_eq!(

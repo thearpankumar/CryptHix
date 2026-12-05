@@ -212,6 +212,7 @@ fn show_presence(
     polkit: &dyn PolkitCheck,
     who: &Who,
     offer: &Offer<'_>,
+    action: &[u8; 32],
 ) -> Result<Presence, Failure> {
     let attempt = match offer {
         Offer::Nothing => {
@@ -227,7 +228,7 @@ fn show_presence(
     if let Err(wait) = gate_locked().begin(who.now_ms, who.uid) {
         return Err(fail(ErrorCode::Refused, wait.to_string()));
     }
-    let method = run_attempt(polkit, who.uid, &attempt);
+    let method = run_attempt(polkit, who.uid, &attempt, action);
     let mut locked = gate_locked();
     match locked.finish(who.now_ms, who.uid, method) {
         Ok(proof) => Ok(presence_of(proof.method())),
@@ -294,7 +295,7 @@ pub fn approve(
     let prepared = prepare(decider, ledger, gate, who)?;
     let always = who.answer == Answer::Always;
     let presence = if always {
-        show_presence(ledger, gate, polkit, who, offer)?
+        show_presence(ledger, gate, polkit, who, offer, &prepared.new_policy)?
     } else {
         Presence::None
     };
@@ -382,7 +383,7 @@ mod tests {
     struct Mock(PolkitAnswer);
 
     impl PolkitCheck for Mock {
-        fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+        fn check(&self, _: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
             self.0
         }
     }
@@ -708,7 +709,7 @@ mod tests {
             Mutex<std::sync::mpsc::Receiver<()>>,
         );
         impl PolkitCheck for Blocked {
-            fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+            fn check(&self, _: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
                 let _ = self.0.send(());
                 let _ = self
                     .1

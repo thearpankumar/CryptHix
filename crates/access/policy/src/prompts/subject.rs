@@ -10,6 +10,11 @@ pub const MAX_PROMPT_PATH: usize = 4096;
 pub struct TreeMember {
     /// Hash of its executable.
     pub program: [u8; 32],
+    /// Its process ID.
+    pub pid: u32,
+    /// Its start time in clock ticks, which with the PID names one process (a reused PID is
+    /// another process): the decider compares it with the answerer's own family (R-51).
+    pub start_ticks: u64,
 }
 
 /// The program, process tree, path and operation a prompt is about (A3).

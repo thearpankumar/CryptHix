@@ -24,7 +24,7 @@ use crypthix_api::admin_channel::Answer;
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
-use crypthix_api::presence::{Pkcheck, PolkitSubject, PresenceGate};
+use crypthix_api::presence::{PolkitSubject, PresenceGate};
 use crypthix_api::request::{ErrorCode, Field, Request};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
@@ -121,12 +121,8 @@ struct Shared {
     // The decider's channel for prompts and protected changes, and the check of presence (A14).
     admin: AdminLink,
     presence: Mutex<PresenceGate>,
-    polkit: Pkcheck,
     started: Instant,
 }
-
-/// Where polkit's checker is.
-const PKCHECK: &str = "/usr/bin/pkcheck";
 
 /// How often the owner thread hands the decider's denial summaries to the log.
 const DENIAL_EVERY: Duration = Duration::from_secs(60);
@@ -510,7 +506,7 @@ fn approve_answer(
         &duty.shared.admin,
         &mut ledger,
         &duty.shared.presence,
-        &duty.shared.polkit,
+        &holder_admin::DeciderPolkit::new(&duty.shared.admin),
         who,
         &offer,
     ) {
@@ -1378,7 +1374,6 @@ pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
         mounts: Mutex::new(HashMap::new()),
         admin: AdminLink::default(),
         presence: Mutex::new(PresenceGate::new()),
-        polkit: Pkcheck::new(PKCHECK),
         started: Instant::now(),
     });
     loop {
@@ -1478,7 +1473,6 @@ mod tests {
             mounts: Mutex::new(HashMap::new()),
             admin: AdminLink::default(),
             presence: Mutex::new(PresenceGate::new()),
-            polkit: Pkcheck::new("/nonexistent/pkcheck"),
             started: Instant::now(),
         })
     }
@@ -1746,7 +1740,6 @@ mod tests {
             mounts: Mutex::new(HashMap::new()),
             admin: AdminLink::default(),
             presence: Mutex::new(PresenceGate::new()),
-            polkit: Pkcheck::new("/nonexistent/pkcheck"),
             started: Instant::now(),
         });
         let _owners = (
@@ -2124,7 +2117,6 @@ mod tests {
             mounts: Mutex::new(HashMap::new()),
             admin: AdminLink::default(),
             presence: Mutex::new(PresenceGate::new()),
-            polkit: Pkcheck::new("/nonexistent/pkcheck"),
             started: Instant::now(),
         });
         let start = || {

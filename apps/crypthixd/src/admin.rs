@@ -14,15 +14,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, Prepared, PromptRecord};
+use crypthix_api::presence::PolkitCheck;
 use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, Resolver};
-use crypthix_policy::prompts::{AnswerError, Resolution};
+use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
 use crypthix_policy::rules::{
     ChangeKind, Policy, ProgramKind, add_always_rule, classify_change, launch_is_untrusted,
     policy_hash,
 };
 
 use crate::policy::PolicyDecision;
+use crate::polkit::{PKCHECK, Pkcheck, PolkitJobs};
 use crate::prompts::PromptState;
 
 /// The code of a write in a prompt ([`crate::policy`]'s operation codes).
@@ -37,6 +39,22 @@ pub trait Approvers: Send + Sync {
     ///
     /// The reason it may not, in words for the user.
     fn check(&self, pid: u32, uid: u32) -> Result<Approver, String>;
+
+    /// Whether the process (by ID and start time) is a long-lived parent that every terminal of
+    /// the user shares, which is no sign that a program started its own answer: the first
+    /// process, or a root-owned native tool of a system folder (the user's service manager, a
+    /// terminal emulator). A shell, an interpreter, an editor and anything the user can write
+    /// are not; one that cannot be read is not.
+    fn long_lived(&self, pid: u32, start_ticks: u64) -> bool;
+}
+
+/// One process of an answerer's family, named so that a reused ID is another process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Member {
+    /// Its process ID.
+    pub pid: u32,
+    /// Its start time in clock ticks.
+    pub start_ticks: u64,
 }
 
 /// A process that may answer.
@@ -44,9 +62,9 @@ pub trait Approvers: Send + Sync {
 pub struct Approver {
     /// The hash of its program.
     pub program: [u8; 32],
-    /// Its own process ID and those of its parents: a program that started the answer is not
-    /// the one who answers it (R-51).
-    pub family: Vec<u32>,
+    /// Itself and its parents: a program that started the answer is not the one who answers
+    /// it (R-51).
+    pub family: Vec<Member>,
 }
 
 /// The one reason that is given for every refusal of an approver: it does not tell a script from
@@ -115,14 +133,57 @@ impl Approvers for ProcApprovers {
         ) {
             return Err(NOT_AN_APPROVER.to_owned());
         }
-        let family = std::iter::once(identity.pid)
-            .chain(identity.ancestors.iter().map(|a| a.pid))
-            .collect();
+        let family = std::iter::once(Member {
+            pid: identity.pid,
+            start_ticks: identity.start_ticks,
+        })
+        .chain(identity.ancestors.iter().map(|a| Member {
+            pid: a.pid,
+            start_ticks: a.start_ticks,
+        }))
+        .collect();
         Ok(Approver {
             program: *identity.program.hash.as_bytes(),
             family,
         })
     }
+
+    fn long_lived(&self, pid: u32, start_ticks: u64) -> bool {
+        if pid == 1 {
+            return start_ticks != 0;
+        }
+        let Ok(mut resolver) = self.0.lock() else {
+            return false;
+        };
+        resolver.resolve(pid).is_ok_and(|identity| {
+            identity.start_ticks == start_ticks
+                && identity.exe_protected
+                && kind_is_known(&identity.exe_path)
+                && ProgramKind::of_path(&identity.exe_path) == ProgramKind::Tool
+        })
+    }
+}
+
+/// Whether the answerer's family and the waiting process's own are one process anywhere that
+/// is no shared long-lived parent (R-51): the waiting process or any program of its tree that
+/// started the answer or sits above it in the answerer's own parents, as a sibling, a parent or
+/// a cousin does. The process that waits itself is never excused.
+fn answered_from_the_prompts_own_family(
+    approvers: &dyn Approvers,
+    approver: &Approver,
+    subject: &Subject,
+) -> bool {
+    let same = |pid: u32, start_ticks: u64| {
+        approver
+            .family
+            .iter()
+            .any(|m| m.pid == pid && m.start_ticks == start_ticks)
+    };
+    same(subject.pid, subject.start_ticks)
+        || subject
+            .tree
+            .iter()
+            .any(|m| same(m.pid, m.start_ticks) && !approvers.long_lived(m.pid, m.start_ticks))
 }
 
 struct Pending {
@@ -177,6 +238,8 @@ impl UserState {
 pub struct Admin {
     users: Mutex<HashMap<u32, Arc<UserState>>>,
     approvers: Box<dyn Approvers>,
+    /// The polkit checks the key holder asked for (A14, M-56).
+    polkit: PolkitJobs,
     /// Whether the kind a program's name gives is one a policy may declare for it.
     kind_known: fn(&[u8]) -> bool,
 }
@@ -193,9 +256,19 @@ impl Admin {
     /// An admin that lets `approvers` say who may answer.
     #[must_use]
     pub fn new(approvers: Box<dyn Approvers>) -> Self {
+        Self::with_polkit(approvers, Arc::new(Pkcheck::new(PKCHECK)))
+    }
+
+    /// An admin whose polkit checks are run by `polkit`.
+    #[must_use]
+    pub fn with_polkit(
+        approvers: Box<dyn Approvers>,
+        polkit: Arc<dyn PolkitCheck + Send + Sync>,
+    ) -> Self {
         Self {
             users: Mutex::new(HashMap::new()),
             approvers,
+            polkit: PolkitJobs::new(polkit),
             kind_known: kind_is_known,
         }
     }
@@ -248,6 +321,23 @@ impl Admin {
                     .expect("approved is not poisoned") = policy;
                 AdminReply::Done
             }
+            AdminAsk::PolkitStart { subject, action } => match self.polkit.start(&subject, &action)
+            {
+                Ok(()) => AdminReply::Polkit {
+                    subject,
+                    action,
+                    answer: None,
+                },
+                Err(why) => AdminReply::Refused(why),
+            },
+            AdminAsk::PolkitPoll { subject, action } => match self.polkit.poll(&subject, &action) {
+                Some(answer) => AdminReply::Polkit {
+                    subject,
+                    action,
+                    answer,
+                },
+                None => AdminReply::Refused("no such polkit check".to_owned()),
+            },
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
                     .prompts
@@ -299,8 +389,9 @@ impl Admin {
         let Ok(subject) = user.prompts.queue.peek(id, uid, now) else {
             return AdminReply::Refused("no such prompt".to_owned());
         };
-        // The program that waits, or one that started the answer, does not answer for itself.
-        if approver.family.contains(&subject.pid) {
+        // The program that waits, one that started the answer and any process of its tree that
+        // the answer descends from or shares does not answer for itself (R-51, F-115).
+        if answered_from_the_prompts_own_family(self.approvers.as_ref(), &approver, &subject) {
             return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
         }
         let (old_text, old_hash) = user
@@ -448,6 +539,7 @@ mod tests {
 
     use super::*;
     use crypthix_fs::decision::{Caller, Decision, Operation, Verdict};
+    use crypthix_policy::prompts::TreeMember;
 
     #[test]
     fn only_the_installed_crypthix_with_a_terminal_of_the_same_user_may_answer() {
@@ -482,8 +574,9 @@ mod tests {
         }
     }
 
-    /// An answer for every process but 0, with the given parents.
-    struct Fixed(Result<[u8; 32], String>, Vec<u32>);
+    /// An answer for every process but 0, with the given parents; the processes with the IDs of
+    /// the third field are long-lived shared parents.
+    struct Fixed(Result<[u8; 32], String>, Vec<Member>, Vec<u32>);
 
     impl Approvers for Fixed {
         fn check(&self, pid: u32, _: u32) -> Result<Approver, String> {
@@ -494,6 +587,10 @@ mod tests {
                 program,
                 family: self.1.clone(),
             })
+        }
+
+        fn long_lived(&self, pid: u32, _: u64) -> bool {
+            self.2.contains(&pid)
         }
     }
 
@@ -514,13 +611,14 @@ mod tests {
     }
 
     fn rig(name: &str, approver: Result<[u8; 32], String>) -> Rig {
-        rig_with(name, approver, Vec::new(), |_| true)
+        rig_with(name, approver, Vec::new(), Vec::new(), |_| true)
     }
 
     fn rig_with(
         name: &str,
         approver: Result<[u8; 32], String>,
-        family: Vec<u32>,
+        family: Vec<Member>,
+        long_lived: Vec<u32>,
         kind_known: fn(&[u8]) -> bool,
     ) -> Rig {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -534,7 +632,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let uid = me().uid;
-        let admin = Admin::with_kind_check(Box::new(Fixed(approver, family)), kind_known);
+        let admin =
+            Admin::with_kind_check(Box::new(Fixed(approver, family, long_lived)), kind_known);
         let user = admin.user(uid);
         let decision = Arc::new(
             PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
@@ -749,29 +848,156 @@ mod tests {
         assert!(!rig.file.exists());
     }
 
-    #[test]
-    fn the_program_that_waits_or_started_the_answer_cannot_answer_its_own_prompt() {
-        // R-51: the subject's process is among the answerer's own and its parents.
-        let rig = rig_with("family", Ok([5; 32]), vec![7, me().pid], |_| true);
-        let id = rig.ask_for(b"own.txt");
-        let prepared = rig.admin.handle(&AdminAsk::Prepare {
+    fn member(pid: u32, start_ticks: u64) -> Member {
+        Member { pid, start_ticks }
+    }
+
+    /// A prompt of process 500 (started at tick 50) whose parent is 400 (40) and whose
+    /// grandparent is 300 (30); the answerer is process 600 with the given family.
+    fn tree_prompt(rig: &Rig) -> u64 {
+        let user = rig.admin.user(rig.uid);
+        let subject = Subject {
+            uid: rig.uid,
+            pid: 500,
+            start_ticks: 50,
+            program: [8; 32],
+            exe_path: b"/usr/bin/cat".to_vec(),
+            tree: vec![
+                TreeMember {
+                    program: [9; 32],
+                    pid: 400,
+                    start_ticks: 40,
+                },
+                TreeMember {
+                    program: [10; 32],
+                    pid: 300,
+                    start_ticks: 30,
+                },
+            ],
+            path: b"t.txt".to_vec(),
+            operation: 5,
+        };
+        user.prompts.queue.request(&subject, user.prompts.now_ms());
+        let AdminReply::Prompts { list, .. } = rig.admin.handle(&AdminAsk::List { uid: rig.uid })
+        else {
+            panic!("a list");
+        };
+        list.iter().find(|p| p.path == b"t.txt").expect("prompt").id
+    }
+
+    fn prepare_for(rig: &Rig, id: u64) -> AdminReply {
+        rig.admin.handle(&AdminAsk::Prepare {
             uid: rig.uid,
             id,
             answer: Answer::Once,
-            approver_pid: 7,
-        });
-        assert_eq!(prepared, AdminReply::Refused(NOT_AN_APPROVER.to_owned()));
-        assert_eq!(
-            rig.decision.decide(&me(), b"own.txt", Operation::Read),
-            Verdict::Ask,
-            "still waiting"
+            approver_pid: 600,
+        })
+    }
+
+    #[test]
+    fn the_program_that_waits_or_started_the_answer_cannot_answer_its_own_prompt() {
+        // R-51: the subject's process is among the answerer's own and its parents.
+        // The waiting process itself, a parent of the answerer: refused, even with a pid that
+        // the answerer shares only as long-lived (the process that waits is never excused).
+        let rig = rig_with(
+            "family",
+            Ok([5; 32]),
+            vec![member(600, 60), member(500, 50)],
+            vec![500],
+            |_| true,
         );
+        let id = tree_prompt(&rig);
+        assert_eq!(
+            prepare_for(&rig, id),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_sibling_a_parent_or_a_cousin_of_the_waiting_process_cannot_answer_for_it() {
+        // F-115, R-51: the answerer shares a process of the waiting program's tree.
+        for (name, family) in [
+            // A child of the waiting process's parent: its sibling.
+            ("sibling", vec![member(600, 60), member(400, 40)]),
+            // The waiting process's own parent runs the answer.
+            ("parent", vec![member(400, 40)]),
+            // A descendant of the grandparent through another branch.
+            (
+                "cousin",
+                vec![member(600, 60), member(550, 55), member(300, 30)],
+            ),
+        ] {
+            let rig = rig_with(name, Ok([5; 32]), family, Vec::new(), |_| true);
+            let id = tree_prompt(&rig);
+            assert_eq!(
+                prepare_for(&rig, id),
+                AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_child_of_the_waiting_process_cannot_answer_for_it() {
+        let rig = rig_with(
+            "child",
+            Ok([5; 32]),
+            vec![member(600, 60), member(500, 50), member(400, 40)],
+            Vec::new(),
+            |_| true,
+        );
+        let id = tree_prompt(&rig);
+        assert_eq!(
+            prepare_for(&rig, id),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_shared_long_lived_parent_or_a_reused_process_id_is_no_reason_to_refuse() {
+        // The user's service manager above both terminals is shared by every program.
+        let rig = rig_with(
+            "shared",
+            Ok([5; 32]),
+            vec![member(600, 60), member(300, 30)],
+            vec![300],
+            |_| true,
+        );
+        let id = tree_prompt(&rig);
+        assert!(matches!(prepare_for(&rig, id), AdminReply::Prepared(_)));
+        // The same process ID with another start time is another process.
+        let rig = rig_with(
+            "reused",
+            Ok([5; 32]),
+            vec![member(600, 60), member(400, 41)],
+            Vec::new(),
+            |_| true,
+        );
+        let id = tree_prompt(&rig);
+        assert!(matches!(prepare_for(&rig, id), AdminReply::Prepared(_)));
+    }
+
+    #[test]
+    fn only_the_first_process_or_a_protected_native_tool_is_a_long_lived_parent() {
+        let approvers = ProcApprovers::new().expect("resolver");
+        assert!(approvers.long_lived(1, 1));
+        assert!(!approvers.long_lived(1, 0), "no start time, no proof");
+        // This test process is a program of the user's build folder, not a protected tool, and a
+        // process that is gone or has another start time is not one either.
+        assert!(!approvers.long_lived(std::process::id(), 1));
+        assert!(!approvers.long_lived(u32::MAX, 1));
     }
 
     #[test]
     fn an_always_answer_for_a_program_of_an_unknown_name_and_place_is_refused() {
         // T-04, M-25: its kind would be written by its name. Once is still possible.
-        let rig = rig_with("unknown", Ok([5; 32]), Vec::new(), kind_is_known);
+        let rig = rig_with(
+            "unknown",
+            Ok([5; 32]),
+            Vec::new(),
+            Vec::new(),
+            kind_is_known,
+        );
         let id = rig.ask_for(b"u.txt");
         let (prepared, _) = rig.answer(id, Answer::Always);
         assert!(matches!(prepared, AdminReply::Refused(_)), "{prepared:?}");
@@ -813,7 +1039,7 @@ mod tests {
 
     #[test]
     fn the_expected_hash_is_kept_for_the_loader() {
-        let admin = Admin::new(Box::new(Fixed(Ok([0; 32]), Vec::new())));
+        let admin = Admin::new(Box::new(Fixed(Ok([0; 32]), Vec::new(), Vec::new())));
         assert_eq!(admin.user(1).approved(), None);
         let hash = Some([3; 32]);
         assert_eq!(

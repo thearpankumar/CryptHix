@@ -29,6 +29,8 @@ pub mod mountproc;
 #[cfg(target_os = "linux")]
 pub mod policy;
 #[cfg(target_os = "linux")]
+pub mod polkit;
+#[cfg(target_os = "linux")]
 pub mod prompts;
 #[cfg(target_os = "linux")]
 pub mod startup;

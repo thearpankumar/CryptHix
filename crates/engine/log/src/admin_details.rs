@@ -400,21 +400,36 @@ fn short(hash: &[u8; 32]) -> String {
 }
 
 /// One line for a list, or `None` if `kind`'s details are not of this module's forms.
+///
+/// The line starts with the name of the entry's kind and never with a name that the details
+/// pick: only an entry of the protected kinds (approvals and policy changes) reads as one, so an
+/// entry of the ordinary quota, whatever it holds, cannot pass for a signed approval (M-31).
 #[must_use]
 pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
     use std::fmt::Write;
     match kind {
-        KIND_APPROVAL | KIND_POLICY_CHANGE | KIND_GUARD_ALERT
-            if AdminRecord::decode(details)
-                .is_ok_and(|r| kind != KIND_GUARD_ALERT || r.answer.is_some()) =>
-        {
+        KIND_APPROVAL | KIND_POLICY_CHANGE | KIND_GUARD_ALERT => {
+            if kind == KIND_GUARD_ALERT
+                && let Ok(d) = DenySummary::decode(details)
+            {
+                return Some(format!(
+                    "{} denials of program {} on path {} from {} to {}",
+                    d.count,
+                    short(&d.program),
+                    short(&d.path),
+                    d.since,
+                    d.until
+                ));
+            }
             let r = AdminRecord::decode(details).ok()?;
             let mut line = format!(
                 "{} {} by uid {} program {} presence {}",
                 if kind == KIND_POLICY_CHANGE {
                     "PolicyChange"
-                } else {
+                } else if kind == KIND_APPROVAL {
                     "Approval"
+                } else {
+                    "GuardAlert"
                 },
                 r.action.name(),
                 r.approver_uid,
@@ -431,26 +446,6 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                 let _ = write!(line, " policy {}", short(&p));
             }
             Some(line)
-        }
-        KIND_GUARD_ALERT => {
-            if let Ok(r) = AdminRecord::decode(details) {
-                // A refused attempt at a protected action: no presence was shown.
-                return Some(format!(
-                    "Refused {} by uid {} program {}",
-                    r.action.name(),
-                    r.approver_uid,
-                    short(&r.approver_program)
-                ));
-            }
-            let d = DenySummary::decode(details).ok()?;
-            Some(format!(
-                "{} denials of program {} on path {} from {} to {}",
-                d.count,
-                short(&d.program),
-                short(&d.path),
-                d.since,
-                d.until
-            ))
         }
         _ => None,
     }
@@ -531,7 +526,7 @@ mod tests {
         let bytes = attempt.encode().expect("encodes");
         let line = describe_admin(KIND_GUARD_ALERT, &bytes).expect("described");
         assert!(
-            line.starts_with("Refused always-approval by uid 1000"),
+            line.starts_with("GuardAlert always-approval by uid 1000"),
             "{line}"
         );
         let summary = DenySummary {
@@ -553,7 +548,8 @@ mod tests {
     }
 
     #[test]
-    fn a_once_answer_in_a_guard_alert_reads_as_an_approval_and_not_as_a_refusal() {
+    fn a_guard_alert_never_reads_as_an_approval_whatever_its_details_hold() {
+        // F-116, M-31: the label comes from the kind alone.
         let mut once = record();
         once.action = ProtectedAction::OnceApproval;
         once.answer = Some(Answer::Once);
@@ -561,9 +557,15 @@ mod tests {
         let line =
             describe_admin(KIND_GUARD_ALERT, &once.encode().expect("encodes")).expect("described");
         assert!(
-            line.starts_with("Approval once-approval by uid 1000") && line.contains("answer once"),
+            line.starts_with("GuardAlert once-approval by uid 1000")
+                && line.contains("answer once"),
             "{line}"
         );
+        // Even details of an always answer with presence, in the ordinary kind.
+        let line = describe_admin(KIND_GUARD_ALERT, &record().encode().expect("encodes"))
+            .expect("described");
+        assert!(line.starts_with("GuardAlert "), "{line}");
+        assert!(!line.starts_with("Approval"), "{line}");
     }
 
     #[test]

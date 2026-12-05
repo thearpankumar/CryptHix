@@ -47,12 +47,16 @@ impl Approvers for Cli {
             Err("the answer did not come from the installed crypthix command line".to_owned())
         }
     }
+
+    fn long_lived(&self, _: u32, _: u64) -> bool {
+        false
+    }
 }
 
 struct Never;
 
 impl PolkitCheck for Never {
-    fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+    fn check(&self, _: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
         PolkitAnswer::Refused
     }
 }
@@ -236,7 +240,10 @@ fn a_prompt_is_answered_once_denied_and_refused_and_the_once_answer_is_in_the_lo
     // and no presence. A deny is kept for the session but not logged (R-50 (4)), and the refused
     // answers left no entry either.
     let lines = the_log(&shared);
-    let answers: Vec<&String> = lines.iter().filter(|l| l.starts_with("Approval")).collect();
+    let answers: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("GuardAlert once-approval"))
+        .collect();
     assert_eq!(answers.len(), 1, "{lines:?}");
     assert!(
         answers[0].contains("answer once") && answers[0].contains("presence none"),

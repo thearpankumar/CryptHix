@@ -33,7 +33,13 @@ fn subject(number: u32, path: &[u8]) -> Subject {
         start_ticks: u64::from(number),
         program: [byte; 32],
         exe_path: b"/usr/bin/some-program".to_vec(),
-        tree: (0..4).map(|n| TreeMember { program: [n; 32] }).collect(),
+        tree: (0..4)
+            .map(|n| TreeMember {
+                program: [n; 32],
+                pid: 10 + u32::from(n),
+                start_ticks: 1,
+            })
+            .collect(),
         path: path.to_vec(),
         operation: 5,
     }

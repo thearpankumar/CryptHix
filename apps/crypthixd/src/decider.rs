@@ -185,6 +185,30 @@ fn send_ready(stream: &UnixStream, reply: &HolderReply) -> Result<(), String> {
     send_frame(stream, &body, &[]).map_err(|e| format!("channel: {}", e.kind()))
 }
 
+/// Clears the ambient and the inheritable capability sets and keeps the effective and permitted
+/// ones, so that the one process the decider starts, `pkcheck` (A14, F-117), is given none: after
+/// `exec` a child's capabilities come from its inheritable and ambient sets and its file's, and
+/// the filter the decider sets next turns on `no_new_privs`, which ignores the file's.
+///
+/// # Errors
+///
+/// The system's error text.
+pub fn drop_inherited_capabilities() -> Result<(), String> {
+    rustix::thread::clear_ambient_capability_set()
+        .map_err(|e| format!("cannot clear the ambient capabilities: {e}"))?;
+    let held =
+        rustix::thread::capabilities(None).map_err(|e| format!("cannot read capabilities: {e}"))?;
+    rustix::thread::set_capabilities(
+        None,
+        rustix::thread::CapabilitySets {
+            effective: held.effective,
+            permitted: held.permitted,
+            inheritable: rustix::thread::CapabilitySet::empty(),
+        },
+    )
+    .map_err(|e| format!("cannot clear the inheritable capabilities: {e}"))
+}
+
 /// The decider's main. Its channel to the mount process is its standard input; it returns when
 /// that closes.
 ///
@@ -201,10 +225,7 @@ pub fn run(store_root: PathBuf) -> Result<(), String> {
     );
     // The capability stays effective for reading /proc; nothing this process starts gets it.
     let started = crypthix_hardening::process::harden()
-        .and_then(|()| {
-            rustix::thread::clear_ambient_capability_set()
-                .map_err(|e| format!("cannot clear the ambient capabilities: {e}"))
-        })
+        .and_then(|()| drop_inherited_capabilities())
         .and_then(|()| crypthix_hardening::seccomp::deny_process_access());
     let ready = match &started {
         Ok(()) => HolderReply {
@@ -664,6 +685,10 @@ mod tests {
         impl crate::admin::Approvers for No {
             fn check(&self, _: u32, _: u32) -> Result<crate::admin::Approver, String> {
                 Err("no".to_owned())
+            }
+
+            fn long_lived(&self, _: u32, _: u64) -> bool {
+                false
             }
         }
         let (ours, theirs) = UnixStream::pair().expect("pair");

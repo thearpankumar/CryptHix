@@ -9,6 +9,7 @@
 //! limits, with one reading: what decodes encodes back to the same bytes.
 
 use crate::internal::InternalError;
+use crate::presence::{PolkitAnswer, PolkitSubject};
 use crate::vault_channel::{Reader, finish, put_bytes};
 
 /// The most bytes of one message of this channel.
@@ -69,6 +70,22 @@ pub enum AdminAsk {
     Summaries {
         /// The user.
         uid: u32,
+    },
+    /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
+    /// starts no process (M-56) and learns only the verdict for this one change (A14).
+    PolkitStart {
+        /// The process polkit is asked about.
+        subject: PolkitSubject,
+        /// The hash of the change the check is for; the verdict names it again.
+        action: [u8; 32],
+    },
+    /// Ask whether the check [`AdminAsk::PolkitStart`] began for the same subject and action has
+    /// ended, and take its verdict.
+    PolkitPoll {
+        /// The process polkit was asked about.
+        subject: PolkitSubject,
+        /// The hash of the change.
+        action: [u8; 32],
     },
 }
 
@@ -131,6 +148,32 @@ pub enum AdminReply {
     Refused(String),
     /// The details of each denial summary, as the log holds them.
     Summaries(Vec<Vec<u8>>),
+    /// The state of a polkit check, with the subject and action it is for: `None` while it
+    /// runs. The key holder takes a verdict only for the subject and action it asked about.
+    Polkit {
+        /// The process polkit was asked about.
+        subject: PolkitSubject,
+        /// The hash of the change.
+        action: [u8; 32],
+        /// The verdict, once there is one.
+        answer: Option<PolkitAnswer>,
+    },
+}
+
+fn put_subject(out: &mut Vec<u8>, subject: &PolkitSubject, action: &[u8; 32]) {
+    out.extend_from_slice(&subject.pid.to_be_bytes());
+    out.extend_from_slice(&subject.start_ticks.to_be_bytes());
+    out.extend_from_slice(&subject.uid.to_be_bytes());
+    out.extend_from_slice(action);
+}
+
+fn subject(r: &mut Reader<'_>) -> Result<(PolkitSubject, [u8; 32]), InternalError> {
+    let subject = PolkitSubject {
+        pid: r.u32()?,
+        start_ticks: r.u64()?,
+        uid: r.u32()?,
+    };
+    Ok((subject, array(r)?))
 }
 
 fn put_name(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), InternalError> {
@@ -184,6 +227,14 @@ impl AdminAsk {
                 out.push(5);
                 out.extend_from_slice(&uid.to_be_bytes());
             }
+            AdminAsk::PolkitStart { subject, action } => {
+                out.push(6);
+                put_subject(&mut out, subject, action);
+            }
+            AdminAsk::PolkitPoll { subject, action } => {
+                out.push(7);
+                put_subject(&mut out, subject, action);
+            }
         }
         finish(out, MAX_ADMIN)
     }
@@ -221,6 +272,14 @@ impl AdminAsk {
                 AdminAsk::Expect { uid, policy }
             }
             5 => AdminAsk::Summaries { uid: r.u32()? },
+            6 => {
+                let (subject, action) = subject(&mut r)?;
+                AdminAsk::PolkitStart { subject, action }
+            }
+            7 => {
+                let (subject, action) = subject(&mut r)?;
+                AdminAsk::PolkitPoll { subject, action }
+            }
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -285,6 +344,20 @@ impl AdminReply {
                 for details in list {
                     put_bytes(&mut out, details, MAX_SUMMARY)?;
                 }
+            }
+            AdminReply::Polkit {
+                subject,
+                action,
+                answer,
+            } => {
+                out.push(6);
+                put_subject(&mut out, subject, action);
+                out.push(match answer {
+                    None => 0,
+                    Some(PolkitAnswer::Authorized) => 1,
+                    Some(PolkitAnswer::Refused) => 2,
+                    Some(_) => 3,
+                });
             }
         }
         finish(out, MAX_ADMIN)
@@ -360,6 +433,21 @@ impl AdminReply {
                 }
                 AdminReply::Summaries(list)
             }
+            6 => {
+                let (subject, action) = subject(&mut r)?;
+                let answer = match r.u8()? {
+                    0 => None,
+                    1 => Some(PolkitAnswer::Authorized),
+                    2 => Some(PolkitAnswer::Refused),
+                    3 => Some(PolkitAnswer::Unavailable),
+                    _ => return Err(InternalError),
+                };
+                AdminReply::Polkit {
+                    subject,
+                    action,
+                    answer,
+                }
+            }
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -408,6 +496,22 @@ mod tests {
                 policy: None,
             },
             AdminAsk::Summaries { uid: 3 },
+            AdminAsk::PolkitStart {
+                subject: PolkitSubject {
+                    pid: 4242,
+                    start_ticks: u64::MAX,
+                    uid: 1000,
+                },
+                action: [8; 32],
+            },
+            AdminAsk::PolkitPoll {
+                subject: PolkitSubject {
+                    pid: 1,
+                    start_ticks: 2,
+                    uid: 3,
+                },
+                action: [0; 32],
+            },
         ]
     }
 
@@ -433,6 +537,22 @@ mod tests {
             AdminReply::Refused("not from a terminal".to_owned()),
             AdminReply::Summaries(vec![vec![1, 2, 3], Vec::new()]),
         ]
+        .into_iter()
+        .chain(
+            [None, Some(PolkitAnswer::Authorized)]
+                .into_iter()
+                .chain([Some(PolkitAnswer::Refused), Some(PolkitAnswer::Unavailable)])
+                .map(|answer| AdminReply::Polkit {
+                    subject: PolkitSubject {
+                        pid: 7,
+                        start_ticks: 9,
+                        uid: 1000,
+                    },
+                    action: [6; 32],
+                    answer,
+                }),
+        )
+        .collect()
     }
 
     #[test]
@@ -479,6 +599,21 @@ mod tests {
         }
         assert!(AdminAsk::decode(&[9]).is_err());
         assert!(AdminReply::decode(&[0]).is_err());
+    }
+
+    #[test]
+    fn a_polkit_verdict_that_is_not_one_of_the_four_is_refused() {
+        let mut bytes = replies()
+            .into_iter()
+            .find(|r| matches!(r, AdminReply::Polkit { .. }))
+            .expect("one")
+            .encode()
+            .expect("fits");
+        let last = bytes.len() - 1;
+        for code in [4, 9, 255] {
+            bytes[last] = code;
+            assert!(AdminReply::decode(&bytes).is_err(), "{code}");
+        }
     }
 
     #[test]
