@@ -97,6 +97,22 @@ fn policy_texts_at_their_limits() {
         b"version = 1\n[[agent]]\nname = \"a\"\n".to_vec(),
         b"version = 1\n[[agent]]\nname = \"X y\"\nmatch_script = [\"x\"]\n".to_vec(),
         b"version = 1\n[[rule]]\npath = \"a/**\"\ndeny_under_agents = true\n".to_vec(),
+        // What an always answer writes (taken back by number), a rule that is more than a grant,
+        // a header with odd spacing, and tables that add a name the base policy has.
+        format!(
+            "version = 1\n[[program]]\nref = \"hash:{h}\"\nkind = \"tool\"\n\n[[rule]]\npath = \"src/a.rs\"\nallow = [\"hash:{h}\"]\nread_only = true\n\n[[rule]]\npath = \"src/b.rs\"\nallow = [\"hash:{h}\"]\n",
+            h = "01".repeat(32)
+        )
+        .into_bytes(),
+        format!(
+            "version = 1\n[[program]]\nref = \"hash:{h}\"\nkind = \"tool\"\n  [[ rule ]]  # mine\npath = \"p\"\nallow = [\"hash:{h}\"]\n[[rule]]\npath = \"q\"\ndeny = [\"**\"]\n[[rule]]\npath = \"r\"\nallow = [\"hash:{h}\"]\ndeny_under_agents = true\n",
+            h = "01".repeat(32)
+        )
+        .into_bytes(),
+        b"[[agent]]\nname = \"base\"\nmatch_ancestor = [\"x\"]\n".to_vec(),
+        b"[[agent]]\nname = \"other\"\nmatch_ancestor = [\"x\"]\nallow = [\"**\"]\n".to_vec(),
+        b"allow = [\"**\"]\n[[agent]]\nname = \"b\"\n".to_vec(),
+        b"[[rule]]\npath = \"a\"\n".to_vec(),
         secrets(64).into_bytes(),
         secrets(65).into_bytes(),
         b"version = 1\n[[mcp]]\nname = \"m\"\nprogram = \"/usr/bin/m\"\nsecrets = [\"p/.env*\"]\n"

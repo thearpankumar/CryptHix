@@ -18,6 +18,7 @@ mod policy_error;
 mod policy_file;
 mod presets;
 pub(crate) mod program_ref;
+mod revoke;
 mod signal;
 
 pub use agent_add::{AgentAddError, add_agent_profiles};
@@ -41,4 +42,5 @@ pub use program_ref::{
     launch_is_untrusted_for_secrets, launch_is_untrusted_for_steering,
 };
 pub(crate) use program_ref::{program_stem, search_dir_is_protected};
+pub use revoke::{RevokeError, StandingRule, revoke_rule, standing_rules};
 pub use signal::{Signal, dependency_file};

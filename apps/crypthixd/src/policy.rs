@@ -41,6 +41,14 @@ pub struct PolicyDecision {
     notice: Mutex<String>,
 }
 
+/// The file name of the program at `path`: what follows its last `/`.
+fn exe_name(path: &[u8]) -> Vec<u8> {
+    path.rsplit(|b| *b == b'/')
+        .next()
+        .unwrap_or_default()
+        .to_vec()
+}
+
 impl PolicyDecision {
     /// Decides by `policy`.
     ///
@@ -330,6 +338,7 @@ impl PolicyDecision {
                 operation: operation_code(op),
                 allowed,
                 path: path.to_vec(),
+                program: exe_name(&identity.exe_path),
             },
             write.then_some(normal),
         );
@@ -563,6 +572,14 @@ mod tests {
     const CAT_SECRET: &str = "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/cat\"]\n[[rule]]\npath = \"app/.env\"\nallow = [\"/usr/bin/cat\"]\n";
 
     #[test]
+    fn the_name_of_a_program_is_what_follows_the_last_slash() {
+        assert_eq!(exe_name(b"/usr/bin/cat"), b"cat");
+        assert_eq!(exe_name(b"cat"), b"cat");
+        assert_eq!(exe_name(b"/usr/bin/"), b"");
+        assert_eq!(exe_name(b""), b"");
+    }
+
+    #[test]
     fn an_agent_tree_reads_and_writes_code_and_never_a_secret_and_its_accesses_are_fed() {
         let d = agents_on("version = 1\n");
         let agent = identity("/usr/bin/cat", 1, true);
@@ -582,6 +599,8 @@ mod tests {
         let feed = d.prompts.agent_feed("claude-code", 10);
         assert_eq!(feed.len(), 3);
         assert_eq!(feed[0].path, b"app/src/a.rs");
+        // The feed names the program of the tree that asked: `cat`, not its folder (A5, F22).
+        assert!(feed.iter().all(|entry| entry.program == b"cat"));
         assert!(feed[0].allowed && !feed[1].allowed && feed[2].operation == 6);
         // A caller that is no agent is not in any feed.
         let plain = identity("/usr/bin/cat", 2, false);

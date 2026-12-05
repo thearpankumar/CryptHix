@@ -7,7 +7,9 @@ mod matcher;
 mod profile;
 
 pub(crate) use builtin::builtin_profiles;
-pub use feed::{Feed, FeedEntry, MAX_FEED_AGENTS, MAX_FEED_ENTRIES, MAX_FEED_PATH};
+pub use feed::{
+    Feed, FeedEntry, MAX_FEED_AGENTS, MAX_FEED_ENTRIES, MAX_FEED_PATH, MAX_FEED_PROGRAM,
+};
 pub(crate) use matcher::find;
 pub use matcher::{AgentHit, Proof};
 pub use profile::{

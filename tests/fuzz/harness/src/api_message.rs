@@ -117,8 +117,33 @@ pub fn check(
             assert_eq!(Some(section.clone()), path("section"));
             assert_eq!(*polkit, flag("polkit"));
         }
+        Request::Rules => assert_eq!(method, "rules"),
+        Request::Revoke { rule, policy } => check_revoke(object, method, *rule, policy),
         _ => panic!("a request the harness does not know"),
     }
+}
+
+/// A revocation names a rule by a number and the policy by 64 hex digits.
+fn check_revoke(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    rule: u32,
+    policy: &[u8; 32],
+) {
+    assert_eq!(method, "revoke");
+    assert_eq!(
+        object.get("rule").and_then(serde_json::Value::as_u64),
+        Some(u64::from(rule))
+    );
+    let hex = object
+        .get("policy")
+        .and_then(serde_json::Value::as_str)
+        .expect("policy");
+    assert_eq!(hex.len(), 64, "a hash is 64 digits");
+    assert_eq!(
+        crypthix_api::request::hash_hex(policy),
+        hex.to_ascii_lowercase()
+    );
 }
 
 /// The keys each method may carry besides `id` and `method`, and the ones it needs.
@@ -130,7 +155,9 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::Log
         | Request::Rotate
         | Request::Prompts
+        | Request::Rules
         | Request::MountStatus => (&[], &[]),
+        Request::Revoke { .. } => (&["rule", "policy"], &["rule", "policy"]),
         Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
         Request::AgentFeed { .. } => (&["agent"], &[]),
         Request::Review { .. } => (&["polkit"], &[]),

@@ -110,6 +110,13 @@ pub enum Command {
         /// Show presence through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// List the standing approvals of the policy, or with a number take that one back (A5): a
+    /// tightening, which needs no presence and which the daemon takes only from this command
+    /// line on a terminal.
+    Revoke {
+        /// The approval's number, from the list; none lists them.
+        rule: Option<u32>,
+    },
     /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
     /// asks for presence (M-24).
     Review {
@@ -238,6 +245,19 @@ fn agent_command(rest: &[String]) -> Result<Command, CliError> {
             "agent takes run <agent> [args...], feed [<agent>] or add [--polkit] <file>",
         )),
     }
+}
+
+/// `revoke` lists the standing approvals; `revoke <number>` takes one back.
+fn revoke_command(rest: &[&String]) -> Result<Command, CliError> {
+    let rule = rest
+        .first()
+        .map(|number| {
+            number
+                .parse::<u32>()
+                .map_err(|_| usage("the approval is a number: see `crypthix revoke`"))
+        })
+        .transpose()?;
+    Ok(Command::Revoke { rule })
 }
 
 const fn review_command(polkit: bool) -> Command {
@@ -386,22 +406,25 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("prompts", []) => Command::Prompts,
         ("approve", [id, answer]) => approve_command(id, answer, has("--polkit"))?,
         ("review", []) => review_command(has("--polkit")),
+        ("revoke", [] | [_]) => revoke_command(positional.as_slice())?,
         ("lock", []) => Command::Lock,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
             import_command(root, files)?
         }
-        (
-            name @ ("init" | "put" | "get" | "verify" | "log" | "rotate" | "status" | "unlock"
-            | "lock" | "mount" | "unmount" | "secrets" | "prompts" | "approve" | "review"),
-            _,
-        ) => {
+        (name, _) if COMMANDS.contains(&name) => {
             return Err(usage(&format!("wrong arguments for {name}")));
         }
         (other, _) => return Err(usage(&format!("unknown command {other}"))),
     };
     Ok((global, command))
 }
+
+/// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
+const COMMANDS: [&str; 16] = [
+    "init", "put", "get", "verify", "log", "rotate", "status", "unlock", "lock", "mount",
+    "unmount", "secrets", "prompts", "approve", "review", "revoke",
+];
 
 /// The options a command takes.
 fn known_flags(command: &str) -> &'static [&'static str] {
@@ -534,6 +557,33 @@ mod tests {
             &["approve", "--polkit", "7", "once"],
             &["approve", "--force", "7", "once"],
             &["prompts", "7"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn revoke_lists_or_takes_a_number_and_nothing_else() {
+        assert_eq!(
+            parsed(&["revoke"]).expect("p").1,
+            Command::Revoke { rule: None }
+        );
+        assert_eq!(
+            parsed(&["revoke", "4"]).expect("p").1,
+            Command::Revoke { rule: Some(4) }
+        );
+        assert_eq!(
+            parsed(&["revoke", "4294967295"]).expect("p").1,
+            Command::Revoke {
+                rule: Some(u32::MAX)
+            }
+        );
+        for bad in [
+            &["revoke", "4294967296"][..],
+            &["revoke", "-1"],
+            &["revoke", "x"],
+            &["revoke", "1", "2"],
+            &["revoke", "--polkit", "1"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }

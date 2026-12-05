@@ -86,6 +86,8 @@ enum Cmd {
     Review(ApproveCmd),
     // `[[agent]]` tables for the policy: presence, a signed policy change, then the file (U1, A14).
     AgentAdd(ApproveCmd, Vec<u8>),
+    // Takes back a standing approval: a signed policy change that needs no presence (A5, A14).
+    Revoke(RevokeCmd),
     Log(Sender<HolderReply>),
     Rotate(Sender<HolderReply>),
     Lock(Sender<HolderReply>),
@@ -343,8 +345,8 @@ fn owner_thread(
                 }
                 flush_taint(duty, &vault, summary, &mut flushes.taint);
             }
-            Cmd::AgentAdd(given, section) => {
-                if !serve_agent_add(duty, &vault, summary, given, &section) {
+            change @ (Cmd::Revoke(_) | Cmd::AgentAdd(..)) => {
+                if !serve_policy_change(duty, &vault, summary, change) {
                     return give_up(summary, &vault);
                 }
             }
@@ -527,6 +529,45 @@ struct ApproveCmd {
     reply: Sender<HolderReply>,
 }
 
+/// A change of the policy that a person asked for (`[[agent]]` tables or taking back an approval).
+fn serve_policy_change(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    change: Cmd,
+) -> bool {
+    match change {
+        Cmd::AgentAdd(given, section) => serve_agent_add(duty, vault, summary, given, &section),
+        Cmd::Revoke(given) => serve_revoke(duty, vault, summary, given),
+        _ => true,
+    }
+}
+
+/// Sends the reply of a protected action and keeps the vault's summary current; false when the
+/// vault is gone or fell behind its device state and must be given up.
+fn finish_protected(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    reply: &Sender<HolderReply>,
+    answer: HolderReply,
+) -> bool {
+    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer);
+    !behind
+}
+
+/// A revocation of a standing approval, with where its reply goes.
+struct RevokeCmd {
+    who: Who,
+    rule: u32,
+    policy: [u8; 32],
+    reply: Sender<HolderReply>,
+}
+
 /// Takes the answer and replies; false when the vault must be given up.
 fn serve_approve(
     duty: &Duty,
@@ -544,14 +585,8 @@ fn serve_approve(
     // decider and the log each take it for their own step, so a polkit dialog that nobody
     // answers stops no mount and no other request that needs the vault (A14).
     let answer = approve_answer(duty, vault, &who, polkit, credential.as_ref());
-    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
-        let _ = reply.send(unusable());
-        return false;
-    };
     drop(credential);
-    set_summary(summary, Some(summed));
-    let _ = reply.send(answer);
-    !behind
+    finish_protected(vault, summary, &reply, answer)
 }
 
 /// Takes a review of an agent's changes and replies; false when the vault must be given up.
@@ -583,14 +618,8 @@ fn serve_review(
             Err(failure) => fail(failure.code, failure.message),
         }
     };
-    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
-        let _ = reply.send(unusable());
-        return false;
-    };
     drop(credential);
-    set_summary(summary, Some(summed));
-    let _ = reply.send(answer);
-    !behind
+    finish_protected(vault, summary, &reply, answer)
 }
 
 /// Takes `[[agent]]` tables for the policy and replies; false when the vault must be given up.
@@ -624,14 +653,36 @@ fn serve_agent_add(
             Err(failure) => fail(failure.code, failure.message),
         }
     };
-    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
-        let _ = reply.send(unusable());
-        return false;
-    };
     drop(credential);
-    set_summary(summary, Some(summed));
-    let _ = reply.send(answer);
-    !behind
+    finish_protected(vault, summary, &reply, answer)
+}
+
+/// Takes back a standing approval and replies; false when the vault must be given up.
+fn serve_revoke(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: RevokeCmd,
+) -> bool {
+    let RevokeCmd {
+        who,
+        rule,
+        policy,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let answer = match approve::revoke_standing_rule(
+        &duty.shared.admin,
+        &mut ledger,
+        &duty.shared.presence,
+        &who,
+        rule,
+        policy,
+    ) {
+        Ok(()) => success(Vec::new()),
+        Err(failure) => fail(failure.code, failure.message),
+    };
+    finish_protected(vault, summary, &reply, answer)
 }
 
 /// What an owner thread needs to know about its place: whose vault it holds and the process's
@@ -1379,7 +1430,17 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             ref section,
             polkit,
         } => agent_add_request(shared, &request, section.clone(), polkit, fds.pop()),
+        Request::Rules => rules_request(shared, uid),
+        Request::Revoke { rule, policy } => revoke_request(shared, &request, rule, policy),
         _ => fail(ErrorCode::Usage, "unknown request"),
+    }
+}
+
+/// The standing approvals of the policy.
+fn rules_request(shared: &Arc<Shared>, uid: u32) -> HolderReply {
+    match shared.admin.call(&AdminAsk::Rules { uid }) {
+        Ok(reply) => holder_admin::rules_reply(&reply),
+        Err(why) => fail(ErrorCode::Failed, why),
     }
 }
 
@@ -1404,30 +1465,11 @@ fn agent_add_request(
     polkit: bool,
     fd: Option<OwnedFd>,
 ) -> HolderReply {
-    let credential = match fd {
-        Some(fd) => {
-            if !is_pipe(&fd) {
-                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
-            }
-            match read_credential(fd, false) {
-                Ok(secret) => Some(secret),
-                Err(message) => return fail(ErrorCode::Usage, message),
-            }
-        }
-        None => None,
-    };
-    let who = Who {
-        uid: request.uid,
-        pid: request.pid,
-        id: 0,
-        answer: Answer::Always,
-        now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    };
-    let polkit = polkit.then_some(PolkitSubject {
-        pid: request.pid,
-        start_ticks: request.start_ticks,
-        uid: request.uid,
-    });
+    let (who, polkit, credential) =
+        match protected_parts(shared, request, (0, Answer::Always, polkit), fd) {
+            Ok(parts) => parts,
+            Err(refusal) => return refusal,
+        };
     ask(shared, request.uid, |reply| {
         Cmd::AgentAdd(
             ApproveCmd {
@@ -1441,22 +1483,52 @@ fn agent_add_request(
     })
 }
 
-/// A review of an agent's changes, from a caller the front admitted; the passphrase, if that is
-/// how the user shows presence, is read from its pipe here, in the holder (A14).
-fn review_request(
+/// Takes back one standing approval, from a caller the front admitted. It needs no presence: it
+/// only removes a grant (A14), and the decider decides who may send it (M-26).
+fn revoke_request(
     shared: &Arc<Shared>,
     request: &HolderRequest,
-    polkit: bool,
-    fd: Option<OwnedFd>,
+    rule: u32,
+    policy: [u8; 32],
 ) -> HolderReply {
+    let (who, ..) = match protected_parts(shared, request, (0, Answer::Always, false), None) {
+        Ok(parts) => parts,
+        Err(refusal) => return refusal,
+    };
+    ask(shared, request.uid, |reply| {
+        Cmd::Revoke(RevokeCmd {
+            who,
+            rule,
+            policy,
+            reply,
+        })
+    })
+}
+
+/// A review of an agent's changes, from a caller the front admitted; the passphrase, if that is
+/// how the user shows presence, is read from its pipe here, in the holder (A14).
+/// What a protected action's command needs from the request: who asks (the process the kernel
+/// reported), the process polkit is asked about (with the start time the front read while its
+/// pidfd showed the process alive; a caller whose start time is not known, zero, is never
+/// authorised by polkit, CVE-2013-4288) and the passphrase, read here in the holder from the pipe
+/// the caller filled, if that is how presence is shown (A14).
+fn protected_parts(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    (id, answer, polkit): (u64, Answer, bool),
+    fd: Option<OwnedFd>,
+) -> Result<(Who, Option<PolkitSubject>, Option<Secret>), HolderReply> {
     let credential = match fd {
         Some(fd) => {
             if !is_pipe(&fd) {
-                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+                return Err(fail(
+                    ErrorCode::Usage,
+                    "the credential descriptor is not a pipe",
+                ));
             }
             match read_credential(fd, false) {
                 Ok(secret) => Some(secret),
-                Err(message) => return fail(ErrorCode::Usage, message),
+                Err(message) => return Err(fail(ErrorCode::Usage, message)),
             }
         }
         None => None,
@@ -1464,8 +1536,8 @@ fn review_request(
     let who = Who {
         uid: request.uid,
         pid: request.pid,
-        id: 0,
-        answer: Answer::Always,
+        id,
+        answer,
         now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
     let polkit = polkit.then_some(PolkitSubject {
@@ -1473,6 +1545,20 @@ fn review_request(
         start_ticks: request.start_ticks,
         uid: request.uid,
     });
+    Ok((who, polkit, credential))
+}
+
+fn review_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let (who, polkit, credential) =
+        match protected_parts(shared, request, (0, Answer::Always, polkit), fd) {
+            Ok(parts) => parts,
+            Err(refusal) => return refusal,
+        };
     ask(shared, request.uid, |reply| {
         Cmd::Review(ApproveCmd {
             who,
@@ -1493,33 +1579,11 @@ fn approve_request(
     polkit: bool,
     fd: Option<OwnedFd>,
 ) -> HolderReply {
-    let credential = match fd {
-        Some(fd) => {
-            if !is_pipe(&fd) {
-                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
-            }
-            match read_credential(fd, false) {
-                Ok(secret) => Some(secret),
-                Err(message) => return fail(ErrorCode::Usage, message),
-            }
-        }
-        None => None,
+    let (who, polkit, credential) = match protected_parts(shared, request, (id, answer, polkit), fd)
+    {
+        Ok(parts) => parts,
+        Err(refusal) => return refusal,
     };
-    let who = Who {
-        uid: request.uid,
-        pid: request.pid,
-        id,
-        answer,
-        now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    };
-    // The process polkit is asked about: the kernel's record of the caller and the start time
-    // the front read while its pidfd showed the process alive. A caller whose start time is
-    // not known (zero) is never authorised by polkit (CVE-2013-4288).
-    let polkit = polkit.then_some(PolkitSubject {
-        pid: request.pid,
-        start_ticks: request.start_ticks,
-        uid: request.uid,
-    });
     ask(shared, request.uid, |reply| {
         Cmd::Approve(ApproveCmd {
             who,

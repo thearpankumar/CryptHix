@@ -5,14 +5,35 @@
 //! examined through the open descriptor, and bounded to what one API message holds. The daemon
 //! checks the text again; this is what the user is shown before presence is asked.
 
-use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crypthix_api::request::MAX_PATH;
 
 use crate::error::CliError;
+
+/// The most lines a proposal may have: what a person reads on one screen. A file of blank lines
+/// would scroll the real change out of sight before the passphrase is asked for.
+pub const MAX_LINES: usize = 60;
+
+/// Whether `c` can hide or reorder what a person reads: a control character other than a line
+/// feed or a tab, or one of the Unicode format characters that make no mark (zero-width and
+/// joiners, the Arabic letter mark, the bidirectional overrides and isolates, the byte order
+/// mark, the soft hyphen) or a line or paragraph separator.
+fn hides(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+        )
+}
 
 /// Reads the proposal at `path`.
 ///
@@ -24,14 +45,8 @@ use crate::error::CliError;
 pub fn read_proposal(path: &Path) -> Result<String, CliError> {
     let refuse = |why: &str| CliError::Usage(format!("the proposal is refused: {why}"));
     // No link at the last name and no wait for a writer of a FIFO (T-119).
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
-        .bits()
-        .cast_signed();
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| CliError::failed("the proposal", &e.kind()))?;
+    let mut file = crate::secrets_import::open_plain(path, rustix::fs::OFlags::RDONLY)
+        .map_err(|e| CliError::failed("the proposal", &std::io::Error::from(e).kind()))?;
     let meta = file
         .metadata()
         .map_err(|e| CliError::failed("the proposal", &e.kind()))?;
@@ -54,11 +69,11 @@ pub fn read_proposal(path: &Path) -> Result<String, CliError> {
     if text.trim().is_empty() {
         return Err(refuse("empty"));
     }
-    if text
-        .chars()
-        .any(|c| c.is_control() && c != '\n' && c != '\t')
-    {
-        return Err(refuse("a control character"));
+    if text.chars().any(hides) {
+        return Err(refuse("a control or invisible character"));
+    }
+    if text.lines().count() > MAX_LINES {
+        return Err(refuse("more lines than one screen shows"));
     }
     Ok(text)
 }
@@ -93,6 +108,28 @@ mod tests {
         assert_eq!(read_proposal(&file).expect("read"), GOOD);
         std::fs::write(&file, "a\tb\n").expect("write");
         assert!(read_proposal(&file).is_ok(), "tabs and line feeds are text");
+    }
+
+    #[test]
+    fn characters_that_hide_or_reorder_text_and_too_many_lines_are_refused() {
+        // T-11: what is shown before presence must be what is sent.
+        let dir = dir("hidden");
+        let file = dir.join("p.toml");
+        for c in [
+            '\u{202e}', '\u{202a}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200d}', '\u{200f}',
+            '\u{2060}', '\u{feff}', '\u{61c}', '\u{ad}', '\u{2028}', '\u{2029}', '\u{85}',
+        ] {
+            std::fs::write(&file, format!("{GOOD}# a{c}b\n")).expect("write");
+            assert!(read_proposal(&file).is_err(), "{c:?}");
+        }
+        // Letters of other scripts, and a joiner-free emoji, are text.
+        std::fs::write(&file, format!("{GOOD}# é ü 日本 \u{1f512}\n")).expect("write");
+        assert!(read_proposal(&file).is_ok());
+        let lines = |n: usize| format!("{}{}", GOOD, "#\n".repeat(n - GOOD.lines().count()));
+        std::fs::write(&file, lines(MAX_LINES)).expect("write");
+        assert!(read_proposal(&file).is_ok(), "exactly the most lines");
+        std::fs::write(&file, lines(MAX_LINES + 1)).expect("write");
+        assert!(read_proposal(&file).is_err(), "one line more");
     }
 
     #[test]

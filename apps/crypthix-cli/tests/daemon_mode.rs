@@ -166,6 +166,24 @@ fn agent_add_is_refused_for_a_process_that_is_no_approver(
     assert_eq!(bad.code, 2, "{}", bad.err);
 }
 
+/// A5: with no policy loaded there is nothing to take back, a number that names nothing is a
+/// usage error, and a prompt that is not there is told before anything is asked or sent.
+fn revoke_and_approve_say_what_is_there_before_they_send(store: &Path, socket: &Path) {
+    let listed = cli(store, socket, &["revoke"], "");
+    assert_eq!(listed.code, 0, "{}", listed.err);
+    assert!(
+        text(&listed).contains("no standing approval"),
+        "{}",
+        text(&listed)
+    );
+    let missing = cli(store, socket, &["revoke", "0"], "");
+    assert_eq!(missing.code, 2, "{}", missing.err);
+    assert!(missing.err.contains("no standing approval of that number"));
+    let none = cli(store, socket, &["approve", "99", "once"], "y\n");
+    assert_eq!(none.code, 1, "{}", none.err);
+    assert!(none.err.contains("no such prompt"), "{}", none.err);
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -235,6 +253,7 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
     );
     assert_eq!(absent.code, 1, "{}", absent.err);
     agent_add_is_refused_for_a_process_that_is_no_approver(&store, &daemon.socket, &work);
+    revoke_and_approve_say_what_is_there_before_they_send(&store, &daemon.socket);
     let out = work.join("out.txt");
     let out_path = out.to_str().expect("utf8");
     let got = cli(

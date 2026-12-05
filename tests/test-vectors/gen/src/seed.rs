@@ -191,7 +191,7 @@ const CLI_ARGS: [(&str, &str); 15] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 39] = [
+const API_MESSAGES: [(&str, &str); 45] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -279,6 +279,24 @@ const API_MESSAGES: [(&str, &str); 39] = [
     (
         "agent-add-names-approver",
         r#"{"id":42,"method":"agent_add","section":"x","uid":0}"#,
+    ),
+    ("rules", r#"{"id":43,"method":"rules"}"#),
+    ("rules-extra-key", r#"{"id":44,"method":"rules","rule":1}"#),
+    (
+        "revoke",
+        r#"{"id":45,"method":"revoke","rule":3,"policy":"abababababababababababababababababababababababababababababababab"}"#,
+    ),
+    (
+        "revoke-short-hash",
+        r#"{"id":46,"method":"revoke","rule":3,"policy":"abab"}"#,
+    ),
+    (
+        "revoke-negative-rule",
+        r#"{"id":47,"method":"revoke","rule":-1,"policy":"abababababababababababababababababababababababababababababababab"}"#,
+    ),
+    (
+        "revoke-names-approver",
+        r#"{"id":48,"method":"revoke","rule":3,"policy":"abababababababababababababababababababababababababababababababab","uid":0}"#,
     ),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
@@ -849,16 +867,9 @@ fn admin_seeds(out: &mut Vec<Seed>) {
     }
 }
 
-/// The seeds of the API target: the requests, the answers a caller reads and the messages between
-/// the daemon's two processes.
-fn api_seeds(out: &mut Vec<Seed>) {
-    for (name, text) in API_MESSAGES {
-        out.push(Seed {
-            target: SeedTarget::ApiMessage,
-            name: format!("api-{name}"),
-            bytes: text.as_bytes().to_vec(),
-        });
-    }
+/// The binary messages of the admin channel between the daemon's two processes, each valid and
+/// cut or padded by a byte.
+fn admin_channel_seeds(out: &mut Vec<Seed>) {
     // The messages of the admin channel between the daemon's two processes are binary: the four
     // that carry an agent's taint, a review and the feed, each valid and cut or padded by a byte.
     let be32 = |n: u32| n.to_be_bytes().to_vec();
@@ -878,6 +889,13 @@ fn api_seeds(out: &mut Vec<Seed>) {
     prepare_policy.extend_from_slice(b"[[agent]]");
     let mut commit_policy = vec![13];
     commit_policy.extend(be32(1000));
+    let mut rules = vec![14];
+    rules.extend(be32(1000));
+    let mut prepare_revoke = vec![15];
+    prepare_revoke.extend(be32(1000));
+    prepare_revoke.extend(be32(4242));
+    prepare_revoke.extend(be32(3));
+    prepare_revoke.extend_from_slice(&[0xab; 32]);
     let mut restore = vec![9];
     restore.extend(be32(1000));
     restore.extend_from_slice(&[0, 4, 1, 2, 3, 4]);
@@ -888,6 +906,8 @@ fn api_seeds(out: &mut Vec<Seed>) {
         ("review", review),
         ("prepare-policy", prepare_policy),
         ("commit-policy", commit_policy),
+        ("rules", rules),
+        ("prepare-revoke", prepare_revoke),
         ("restore", restore),
         ("taint", taint),
     ] {
@@ -902,9 +922,28 @@ fn api_seeds(out: &mut Vec<Seed>) {
             });
         }
     }
+}
+
+/// The seeds of the API target: the requests, the answers a caller reads and the messages between
+/// the daemon's two processes.
+fn api_seeds(out: &mut Vec<Seed>) {
+    for (name, text) in API_MESSAGES {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    admin_channel_seeds(out);
     // Each limit of the API reader at its value and one above (depth 4 and 5, 16 and 17 members,
     // strings of 4,096 and 4,097 bytes): random fuzzing rarely lands on an exact length.
     let path = |n: usize| format!(r#"{{"id":1,"method":"get","path":"{}"}}"#, "a".repeat(n));
+    let section = |n: usize| {
+        format!(
+            r#"{{"id":1,"method":"agent_add","section":"{}"}}"#,
+            "a".repeat(n)
+        )
+    };
     let members = |n: usize| {
         let extra: Vec<String> = (0..n - 2).map(|i| format!(r#""k{i}":1"#)).collect();
         format!(r#"{{"id":1,"method":"status",{}}}"#, extra.join(","))
@@ -918,6 +957,8 @@ fn api_seeds(out: &mut Vec<Seed>) {
         ("members-17", members(17)),
         ("string-4096", path(4096)),
         ("string-4097", path(4097)),
+        ("section-4096", section(4096)),
+        ("section-4097", section(4097)),
     ] {
         out.push(Seed {
             target: SeedTarget::ApiMessage,
@@ -1003,6 +1044,9 @@ fn internal_seeds(out: &mut Vec<Seed>) {
         ("internal-approve-unknown-answer", approve(4, 7)),
         ("internal-agent-add", request(16, 1, "[[agent]]")),
         ("internal-agent-add-no-section", request(16, 0, "")),
+        ("internal-rules", request(17, 0, "")),
+        ("internal-revoke", request(18, 0, &"ab".repeat(32))),
+        ("internal-revoke-short-hash", request(18, 0, "abab")),
         ("internal-path-4096", request(5, 0, &"p".repeat(4096))),
         ("internal-path-4097", request(5, 0, &"p".repeat(4097))),
         ("internal-reply-ok", success),

@@ -130,6 +130,26 @@ pub enum AdminAsk {
         /// The user.
         uid: u32,
     },
+    /// The standing approvals of the user's policy (A5, A14): the answer is
+    /// [`AdminReply::Summaries`], the hash of the policy text first (32 bytes), then one entry
+    /// for each rule that only grants: its number (4 bytes) and a line of text.
+    Rules {
+        /// The user.
+        uid: u32,
+    },
+    /// Check who asks and work out what taking back the rule `rule` of the policy `policy`
+    /// would write (A5, A14): a tightening, so the answer is [`AdminReply::Prepared`] and the
+    /// change is written by [`AdminAsk::CommitPolicy`] once the key holder has logged it.
+    PrepareRevoke {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The rule's number, from [`AdminAsk::Rules`].
+        rule: u32,
+        /// The hash of the policy the number is for; another policy in force is refused.
+        policy: [u8; 32],
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -241,6 +261,15 @@ fn put_name(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), InternalError> {
     put_bytes(out, bytes, MAX_NAME)
 }
 
+/// The bytes of a `PrepareRevoke`: its code, the user, the process and the rule, and the hash.
+fn put_revoke(out: &mut Vec<u8>, numbers: [u32; 3], policy: &[u8; 32]) {
+    out.push(15);
+    for number in numbers {
+        out.extend_from_slice(&number.to_be_bytes());
+    }
+    out.extend_from_slice(policy);
+}
+
 fn array(r: &mut Reader<'_>) -> Result<[u8; 32], InternalError> {
     r.take(32)?.try_into().map_err(|_| InternalError)
 }
@@ -328,6 +357,16 @@ impl AdminAsk {
                 out.push(13);
                 out.extend_from_slice(&uid.to_be_bytes());
             }
+            AdminAsk::Rules { uid } => {
+                out.push(14);
+                out.extend_from_slice(&uid.to_be_bytes());
+            }
+            AdminAsk::PrepareRevoke {
+                uid,
+                approver_pid,
+                rule,
+                policy,
+            } => put_revoke(&mut out, [*uid, *approver_pid, *rule], policy),
             AdminAsk::PolkitStart { subject, action } => {
                 out.push(6);
                 put_subject(&mut out, subject, action);
@@ -394,6 +433,13 @@ impl AdminAsk {
                 section: r.bytes(MAX_NAME)?,
             },
             13 => AdminAsk::CommitPolicy { uid: r.u32()? },
+            14 => AdminAsk::Rules { uid: r.u32()? },
+            15 => AdminAsk::PrepareRevoke {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                rule: r.u32()?,
+                policy: array(&mut r)?,
+            },
             6 => {
                 let (subject, action) = subject(&mut r)?;
                 AdminAsk::PolkitStart { subject, action }
@@ -642,6 +688,13 @@ mod tests {
                 section: b"[[agent]]\nname = \"mine\"\n".to_vec(),
             },
             AdminAsk::CommitPolicy { uid: 3 },
+            AdminAsk::Rules { uid: 3 },
+            AdminAsk::PrepareRevoke {
+                uid: 3,
+                approver_pid: 31,
+                rule: u32::MAX,
+                policy: [7; 32],
+            },
             AdminAsk::PolkitStart {
                 subject: PolkitSubject {
                     pid: 4242,

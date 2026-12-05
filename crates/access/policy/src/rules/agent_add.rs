@@ -16,6 +16,20 @@ pub enum AgentAddError {
     Policy(PolicyError),
 }
 
+impl std::fmt::Display for AgentAddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentAddError::NotAgentTables => {
+                f.write_str("the proposal must be [[agent]] tables and nothing else")
+            }
+            AgentAddError::Duplicate => {
+                f.write_str("the policy has an agent profile of that name already")
+            }
+            AgentAddError::Policy(error) => write!(f, "the proposal is refused: {error}"),
+        }
+    }
+}
+
 /// The text of `old` with the `[[agent]]` tables of `section` after it. An empty `old` is the
 /// defaults. The section is read on its own first, so that nothing in it can be taken as a key
 /// of the last table of `old`, and it may hold nothing but agent tables.
@@ -119,6 +133,26 @@ mod tests {
             add_agent_profiles("", &bad),
             Err(AgentAddError::Policy(_))
         ));
+    }
+
+    #[test]
+    fn the_error_reads_as_a_sentence_and_never_as_a_debug_dump() {
+        for error in [
+            AgentAddError::NotAgentTables,
+            AgentAddError::Duplicate,
+            AgentAddError::Policy(PolicyError::Syntax),
+        ] {
+            let shown = error.to_string();
+            assert!(
+                !shown.contains("Policy(") && !shown.contains('{'),
+                "{shown}"
+            );
+        }
+        assert!(
+            AgentAddError::Policy(PolicyError::Syntax)
+                .to_string()
+                .contains("syntax")
+        );
     }
 
     #[test]

@@ -19,8 +19,8 @@ use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
 use crypthix_policy::rules::{
-    AgentAddError, ChangeKind, Policy, ProgramKind, add_agent_profiles, add_always_rule,
-    classify_change, launch_is_untrusted, policy_hash,
+    ChangeKind, Policy, ProgramKind, add_agent_profiles, add_always_rule, classify_change,
+    launch_is_untrusted, policy_hash, revoke_rule, standing_rules,
 };
 
 use crate::policy::PolicyDecision;
@@ -340,6 +340,13 @@ impl Admin {
                 ref section,
             } => self.prepare_policy(uid, approver_pid, section),
             AdminAsk::CommitPolicy { uid } => self.commit_policy(uid),
+            AdminAsk::Rules { uid } => self.rules(uid),
+            AdminAsk::PrepareRevoke {
+                uid,
+                approver_pid,
+                rule,
+                policy,
+            } => self.prepare_revoke(uid, approver_pid, rule, policy),
             AdminAsk::PolkitStart { subject, action } => match self.polkit.start(&subject, &action)
             {
                 Ok(()) => AdminReply::Polkit {
@@ -451,7 +458,8 @@ impl Admin {
     }
 
     /// The names of the agents with accesses, or the last accesses of one: eight bytes of Unix
-    /// seconds, the operation's code, 1 if it was allowed and else 0, and the path.
+    /// seconds, the operation's code, 1 if it was allowed and else 0, the length of the name of
+    /// the program that asked (one byte), that name and the path.
     fn feed(&self, uid: u32, agent: &str) -> Vec<Vec<u8>> {
         let prompts = &self.user(uid).prompts;
         if agent.is_empty() {
@@ -468,6 +476,9 @@ impl Admin {
                 let mut line = entry.at.to_be_bytes().to_vec();
                 line.push(entry.operation);
                 line.push(u8::from(entry.allowed));
+                // The name is at most `MAX_FEED_PROGRAM` bytes, so its length fits a byte.
+                line.push(u8::try_from(entry.program.len()).unwrap_or(0));
+                line.extend_from_slice(&entry.program);
                 line.extend_from_slice(&entry.path);
                 line
             })
@@ -583,47 +594,78 @@ impl Admin {
     /// works out the policy text and hash that adding them would give. Nothing is written until
     /// [`Self::commit_policy`], after the key holder has seen presence and logged the change.
     fn prepare_policy(&self, uid: u32, approver_pid: u32, section: &[u8]) -> AdminReply {
+        self.prepare_edit(uid, approver_pid, |old_text, _| {
+            let (Ok(section), Ok(old)) =
+                (std::str::from_utf8(section), String::from_utf8(old_text))
+            else {
+                return Err("the proposal is not text".to_owned());
+            };
+            add_agent_profiles(&old, section).map_err(|error| error.to_string())
+        })
+    }
+
+    /// Checks who asks to take back the rule `rule` of the policy `policy` and works out the
+    /// text without it (A5, A14). A tightening: [`revoke_rule`] returns nothing that is not one.
+    /// A policy that is not the one the number was listed from is refused, so that no other rule
+    /// is cut.
+    fn prepare_revoke(
+        &self,
+        uid: u32,
+        approver_pid: u32,
+        rule: u32,
+        policy: [u8; 32],
+    ) -> AdminReply {
+        self.prepare_edit(uid, approver_pid, |old_text, old_hash| {
+            if old_hash != policy {
+                return Err(
+                    "the policy changed since the list was made: list the approvals again"
+                        .to_owned(),
+                );
+            }
+            let old =
+                String::from_utf8(old_text).map_err(|_| "the policy is not text".to_owned())?;
+            revoke_rule(&old, rule).map_err(|error| error.to_string())
+        })
+    }
+
+    /// The common part of a change of the policy: the sender is an approver outside every agent's
+    /// tree, the user's policy is loaded, `edit` makes the new text from the old text and hash,
+    /// and the result is kept, with its hash, for [`Self::commit_policy`].
+    fn prepare_edit(
+        &self,
+        uid: u32,
+        approver_pid: u32,
+        edit: impl FnOnce(Vec<u8>, [u8; 32]) -> Result<String, String>,
+    ) -> AdminReply {
         let approver = match self.approvers.check(approver_pid, uid) {
             Ok(approver) => approver,
             Err(why) => return AdminReply::Refused(why),
         };
         let user = self.user(uid);
-        let in_agent_tree = user
+        let mut pending = user.pending.lock().expect("pending is not poisoned");
+        *pending = None;
+        // One look at the policy gives both the verdict on the sender and the base text, so
+        // they cannot come from two versions.
+        let looked = user
             .decision
             .lock()
             .expect("decision is not poisoned")
             .as_ref()
-            .map_or_else(
-                || Policy::default().in_agent_tree(&approver.identity),
-                |d| d.in_agent_tree(&approver.identity),
+            .map(|d| (d.in_agent_tree(&approver.identity), d.text()));
+        // A user whose policy was never loaded (no mount yet) has no file that is known, and the
+        // log must not name a policy that cannot be written: the next load would drop every rule
+        // (M-7, R-52).
+        let Some((in_agent_tree, (old_text, old_hash))) = looked else {
+            return AdminReply::Refused(
+                "no policy is loaded for this user: mount the vault first".to_owned(),
             );
-        let mut pending = user.pending.lock().expect("pending is not poisoned");
-        *pending = None;
+        };
         if in_agent_tree {
             return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
         }
-        let (old_text, old_hash) = user
-            .decision
-            .lock()
-            .expect("decision is not poisoned")
-            .as_ref()
-            .map_or((Vec::new(), [0; 32]), |d| d.text());
-        let refused = |why: &str| AdminReply::Refused(why.to_owned());
-        let (Ok(section), Ok(old)) = (std::str::from_utf8(section), String::from_utf8(old_text))
-        else {
-            return refused("the proposal is not text");
-        };
-        let text = match add_agent_profiles(&old, section) {
+        let text = match edit(old_text, old_hash) {
             Ok(text) => text,
-            Err(AgentAddError::Duplicate) => {
-                return refused("the policy has an agent profile of that name already");
-            }
-            Err(AgentAddError::NotAgentTables) => {
-                return refused("the proposal must be [[agent]] tables and nothing else");
-            }
-            Err(error) => {
-                return AdminReply::Refused(format!("the proposal is refused: {error:?}"));
-            }
+            Err(why) => return AdminReply::Refused(why),
         };
         let new_hash = policy_hash(text.as_bytes());
         *pending = Some(Pending {
@@ -639,6 +681,58 @@ impl Admin {
             old_policy: old_hash,
             new_policy: new_hash,
         })
+    }
+
+    /// The standing approvals of the user's policy: its hash, then each rule that only grants as
+    /// its number and a line of text (A5). The policy and its paths are the user's own and show
+    /// to any process of the user that the front admits, as prompts do (W15).
+    fn rules(&self, uid: u32) -> AdminReply {
+        let user = self.user(uid);
+        let looked = user
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .as_ref()
+            .map(|d| d.text());
+        let Some((text, hash)) = looked else {
+            return AdminReply::Summaries(vec![[0_u8; 32].to_vec()]);
+        };
+        let Ok(text) = String::from_utf8(text) else {
+            return AdminReply::Refused("the policy is not text".to_owned());
+        };
+        let Ok(rules) = standing_rules(&text) else {
+            return AdminReply::Refused("the policy cannot be read".to_owned());
+        };
+        let mut list = vec![hash.to_vec()];
+        for rule in rules
+            .iter()
+            .take(crypthix_api::admin_channel::MAX_SUMMARIES - 1)
+        {
+            let programs: Vec<String> = rule
+                .allow
+                .iter()
+                .map(|p| {
+                    p.strip_prefix("hash:").map_or_else(
+                        || p.clone(),
+                        |h| format!("hash:{}", h.chars().take(16).collect::<String>()),
+                    )
+                })
+                .collect();
+            let mut line = rule.index.to_be_bytes().to_vec();
+            line.extend_from_slice(
+                format!(
+                    "{} for {}{}",
+                    rule.path,
+                    programs.join(" "),
+                    if rule.read_only { " (reads only)" } else { "" }
+                )
+                .as_bytes(),
+            );
+            line.truncate(crypthix_api::admin_channel::MAX_SUMMARY);
+            // A cut can leave half a character: the key holder reads the text lossy.
+            list.push(line);
+        }
+        AdminReply::Summaries(list)
     }
 
     /// Writes the proposal [`Self::prepare_policy`] made and puts it in force.
@@ -791,6 +885,7 @@ mod tests {
                     operation: 6,
                     allowed: true,
                     path: vec![b'a' + n],
+                    program: b"cat".to_vec(),
                 },
                 Some(&NormalPath::parse(&[b'p', b'/', b'a' + n, b'/', b'f']).expect("path")),
             );
@@ -930,6 +1025,7 @@ mod tests {
                 operation: 6,
                 allowed: true,
                 path: b"n".to_vec(),
+                program: b"cat".to_vec(),
             },
             Some(&NormalPath::parse(b"new/proj/f").expect("path")),
         );
@@ -1004,7 +1100,9 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(&lines[0][..8], &7_u64.to_be_bytes());
         assert_eq!(&lines[0][8..10], &[6, 1]);
-        assert_eq!(&lines[0][10..], b"a");
+        // The program that asked (its name's length, then the name), then the path.
+        assert_eq!(&lines[0][10..14], b"\x03cat");
+        assert_eq!(&lines[0][14..], b"a");
         assert_eq!(ask("codex").len(), 0);
     }
 
@@ -1338,6 +1436,156 @@ mod tests {
             rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
             AdminReply::Refused(_)
         ));
+    }
+
+    #[test]
+    fn agent_tables_before_any_policy_was_loaded_are_refused_before_anything_can_be_logged() {
+        // M-7, R-52: with no mount there is no policy file that is known, so a change the log
+        // named could never be written and the next load would drop the user's rules.
+        let admin =
+            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
+                true
+            });
+        let reply = admin.handle(&AdminAsk::PreparePolicy {
+            uid: me().uid,
+            approver_pid: 4242,
+            section: MINE.as_bytes().to_vec(),
+        });
+        let AdminReply::Refused(why) = reply else {
+            panic!("refused, not prepared");
+        };
+        assert!(why.contains("mount the vault first"), "{why}");
+        assert!(matches!(
+            admin.handle(&AdminAsk::CommitPolicy { uid: me().uid }),
+            AdminReply::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_proposal_the_policy_refuses_says_why_in_words() {
+        let rig = rig("agentadd-words", Ok([5; 32]));
+        let AdminReply::Refused(why) = propose(&rig, 4242, "[[agent]]\nname = \"Bad Name\"\n")
+        else {
+            panic!("refused");
+        };
+        assert!(!why.contains("Policy("), "{why}");
+        assert!(why.contains("agent profile"), "{why}");
+    }
+
+    /// A rig whose policy holds two rules that an always answer wrote, and the hash it has.
+    fn with_two_rules(name: &str, approver: Result<[u8; 32], String>) -> (Rig, [u8; 32]) {
+        use crypthix_policy::identity::ExeHash;
+        let rig = rig(name, approver);
+        let hash = |byte: u8| ExeHash::from_hex(&format!("{byte:02x}").repeat(32)).expect("hex");
+        let one = add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", true).expect("one");
+        let text =
+            add_always_rule(&one, &hash(2), ProgramKind::Tool, b"src/b.rs", false).expect("two");
+        let digest = policy_hash(text.as_bytes());
+        rig.decision
+            .replace_policy(Policy::parse(text.as_bytes()).expect("parses"));
+        rig.decision.set_text(text.into_bytes(), digest);
+        (rig, digest)
+    }
+
+    fn revoke(rig: &Rig, pid: u32, rule: u32, policy: [u8; 32]) -> AdminReply {
+        rig.admin.handle(&AdminAsk::PrepareRevoke {
+            uid: rig.uid,
+            approver_pid: pid,
+            rule,
+            policy,
+        })
+    }
+
+    #[test]
+    fn the_rules_are_listed_with_the_hash_of_the_policy_they_are_numbered_in() {
+        let (rig, digest) = with_two_rules("rules", Ok([5; 32]));
+        let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Rules { uid: rig.uid })
+        else {
+            panic!("a list");
+        };
+        assert_eq!(list[0], digest.to_vec());
+        assert_eq!(list.len(), 3);
+        assert_eq!(&list[1][..4], &0_u32.to_be_bytes());
+        let line = String::from_utf8_lossy(&list[2][4..]).into_owned();
+        assert!(
+            line.starts_with("src/b.rs for hash:0202020202020202"),
+            "{line}"
+        );
+        assert!(String::from_utf8_lossy(&list[1][4..]).contains("(reads only)"));
+        // Before any policy is loaded the list is empty and the hash is zero.
+        let empty =
+            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
+                true
+            });
+        assert_eq!(
+            empty.handle(&AdminAsk::Rules { uid: me().uid }),
+            AdminReply::Summaries(vec![vec![0; 32]])
+        );
+    }
+
+    #[test]
+    fn a_revoke_is_written_only_after_a_prepare_for_the_policy_in_force_and_a_commit() {
+        // A5, A14: a tightening, from an approver, for the policy the list was made from.
+        let (rig, digest) = with_two_rules("revoke", Ok([5; 32]));
+        let AdminReply::Prepared(p) = revoke(&rig, 4242, 0, digest) else {
+            panic!("prepared");
+        };
+        assert_eq!(p.old_policy, digest);
+        assert_ne!(p.new_policy, digest);
+        assert!(!rig.file.exists(), "prepare changes nothing");
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Done
+        );
+        let text = std::fs::read(&rig.file).expect("written");
+        assert_eq!(policy_hash(&text), p.new_policy);
+        let text = String::from_utf8(text).expect("text");
+        assert!(!text.contains("src/a.rs") && text.contains("src/b.rs"));
+        assert_eq!(rig.decision.text().1, p.new_policy);
+        // The list is made again and the next revoke needs the new hash.
+        assert!(matches!(
+            revoke(&rig, 4242, 0, digest),
+            AdminReply::Refused(why) if why.contains("list the approvals again")
+        ));
+    }
+
+    #[test]
+    fn a_revoke_from_a_non_approver_for_a_missing_rule_or_before_a_policy_is_refused_and_changes_nothing()
+     {
+        let (rig, digest) = with_two_rules("revoke-refused", Ok([5; 32]));
+        assert_eq!(
+            revoke(&rig, 4242, 2, digest),
+            AdminReply::Refused("there is no standing approval of that number".to_owned())
+        );
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Refused(_)
+        ));
+        let (other, other_digest) =
+            with_two_rules("revoke-editor", Err(NOT_AN_APPROVER.to_owned()));
+        assert_eq!(
+            revoke(&other, 4242, 0, other_digest),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        let tree = rig_with("revoke-tree", Ok([5; 32]), Vec::new(), Vec::new(), |_| true);
+        assert!(matches!(
+            revoke(&tree, IN_AGENT_TREE, 0, [0; 32]),
+            AdminReply::Refused(_)
+        ));
+        assert!(!other.file.exists() && !tree.file.exists() && !rig.file.exists());
+        let bare =
+            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
+                true
+            });
+        let AdminReply::Refused(why) = bare.handle(&AdminAsk::PrepareRevoke {
+            uid: me().uid,
+            approver_pid: 4242,
+            rule: 0,
+            policy: [0; 32],
+        }) else {
+            panic!("refused");
+        };
+        assert!(why.contains("mount the vault first"), "{why}");
     }
 
     #[test]

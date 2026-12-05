@@ -369,3 +369,136 @@ fn agent_tables_reach_the_policy_only_through_the_sender_check_presence_the_log_
     assert_eq!(refused.text().1, [0; 32]);
     assert_ne!(refused.notice(), "");
 }
+
+#[test]
+fn agent_tables_before_any_policy_was_loaded_change_nothing_and_log_nothing() {
+    // M-7, R-52: no mount means no policy file that is known; a logged change could never be
+    // written and the next load would drop every rule the user had.
+    use crypthixd::approve::add_agent_tables;
+    let (path, id) = make_vault("agentadd-nomount");
+    let vault = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let shared: SharedVault = Arc::new(Mutex::new(Some(vault)));
+    let admin = Admin::new(Box::new(Cli));
+    let gate = Mutex::new(PresenceGate::new());
+    let right = || true;
+    let mut ledger = VaultLedger {
+        vault: &shared,
+        now: 1_700_000_100,
+    };
+    let who = Who {
+        uid: me().uid,
+        pid: 4242,
+        id: 0,
+        answer: Answer::Always,
+        now_ms: 1_000_000,
+    };
+    let failure = add_agent_tables(
+        &Direct(&admin),
+        &mut ledger,
+        &gate,
+        &Never,
+        &who,
+        &Offer::Passphrase(&right),
+        b"[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\n",
+    )
+    .expect_err("refused");
+    assert!(
+        failure.message.contains("mount the vault first"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        !the_log(&shared)
+            .iter()
+            .any(|line| line.starts_with("PolicyChange")),
+        "nothing was logged"
+    );
+}
+
+#[test]
+fn a_standing_approval_is_taken_back_through_the_sender_check_the_log_and_the_hash_with_no_presence()
+ {
+    // A5, A14: the first request that tightens a policy. The editor's process changes nothing;
+    // the command line's does, as a signed policy change that names no presence, and the file
+    // that is written is the one the log names.
+    use crypthix_policy::identity::ExeHash;
+    use crypthix_policy::rules::{ProgramKind, add_always_rule, policy_hash, standing_rules};
+    use crypthixd::approve::revoke_standing_rule;
+    let (path, id) = make_vault("revoke");
+    let vault = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let shared: SharedVault = Arc::new(Mutex::new(Some(vault)));
+    let admin = Admin::new(Box::new(Cli));
+    let uid = me().uid;
+    let user = admin.user(uid);
+    let decision = Arc::new(
+        PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+            .expect("resolver"),
+    );
+    let file = path.join("policy.toml");
+    user.register(Arc::clone(&decision), file.clone());
+    let hash = |byte: u8| ExeHash::from_hex(&format!("{byte:02x}").repeat(32)).expect("hex");
+    let one = add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", false).expect("one");
+    let text = add_always_rule(&one, &hash(2), ProgramKind::Tool, b"src/b.rs", false).expect("two");
+    let digest = policy_hash(text.as_bytes());
+    decision.replace_policy(Policy::parse(text.as_bytes()).expect("parses"));
+    decision.set_text(text.clone().into_bytes(), digest);
+    let gate = Mutex::new(PresenceGate::new());
+    let revoke = |pid: u32, rule: u32, policy: [u8; 32]| {
+        let mut ledger = VaultLedger {
+            vault: &shared,
+            now: 1_700_000_100,
+        };
+        let who = Who {
+            uid,
+            pid,
+            id: 0,
+            answer: Answer::Always,
+            now_ms: 1_000_000,
+        };
+        revoke_standing_rule(&Direct(&admin), &mut ledger, &gate, &who, rule, policy)
+    };
+    let tightenings = || {
+        the_log(&shared)
+            .iter()
+            .filter(|l| l.starts_with("PolicyChange") && l.contains("policy-tighten"))
+            .count()
+    };
+
+    assert!(revoke(99, 0, digest).is_err(), "not an approver");
+    assert!(revoke(4242, 9, digest).is_err(), "no such rule");
+    assert!(revoke(4242, 0, [0; 32]).is_err(), "another policy");
+    assert!(!file.exists());
+    assert_eq!(tightenings(), 0);
+
+    revoke(4242, 0, digest).expect("revoked");
+    assert_eq!(tightenings(), 1, "{:?}", the_log(&shared));
+    let written = std::fs::read(&file).expect("written");
+    let written = String::from_utf8(written).expect("text");
+    assert!(!written.contains("src/a.rs") && written.contains("src/b.rs"));
+    let named = shared
+        .lock()
+        .expect("vault")
+        .as_ref()
+        .expect("held")
+        .latest_policy()
+        .expect("log")
+        .expect("a hash");
+    assert_eq!(named, policy_hash(written.as_bytes()));
+    assert_eq!(standing_rules(&written).expect("list").len(), 1);
+    // The number is for the policy it was listed from: the same number now would cut b.rs.
+    assert!(revoke(4242, 0, digest).is_err(), "the old hash is refused");
+    revoke(4242, 0, named).expect("the last one");
+    assert_eq!(tightenings(), 2);
+}

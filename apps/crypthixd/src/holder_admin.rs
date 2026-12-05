@@ -411,8 +411,24 @@ const fn operation_name(code: u8) -> &'static str {
     }
 }
 
-/// One prompt as a line: the program (path and hash), its process tree, the path and the
-/// operation (A3).
+/// The characters of a program's path that start a prompt line: its end, which is the file's
+/// name.
+const LEAD_PATH: usize = 40;
+
+/// The end of `path` that fits [`LEAD_PATH`], with `…` before it when it was cut.
+fn path_tail(path: &[u8]) -> String {
+    let text = plain(path);
+    if text.len() <= LEAD_PATH {
+        return text;
+    }
+    format!("…{}", &text[text.len() - LEAD_PATH..])
+}
+
+/// One prompt as a line: what is asked for first (the operation, the path and the start of the
+/// program's hash, with the end of its path), then the full path, hash and tree (A3). The
+/// program's path is chosen by the program (ADV-6) and is up to 4,096 bytes, so a long one must
+/// not push the operation and the hash out of sight of a user or of a view that cuts the line
+/// (T-11, T-141).
 #[must_use]
 pub fn prompt_line(p: &PromptRecord) -> String {
     let tree: Vec<String> = p.tree.iter().map(|h| hex(&h[..4])).collect();
@@ -422,9 +438,10 @@ pub fn prompt_line(p: &PromptRecord) -> String {
         format!(", unreviewed agent changes: {}", plain(&p.changed))
     };
     format!(
-        "{}: {} wants to {} {} (program {} {}, pid {}, tree {}, {} s ago{changed})",
+        "{}: program {} ({}) wants to {} {} (program {} {}, pid {}, tree {}, {} s ago{changed})",
         p.id,
-        plain(&p.exe_path),
+        hex(&p.program[..8]),
+        path_tail(&p.exe_path),
         operation_name(p.operation),
         plain(&p.path),
         plain(&p.exe_path),
@@ -471,6 +488,56 @@ pub fn prompts_reply(reply: &AdminReply) -> HolderReply {
     }
 }
 
+/// The reply to a `rules` request: the hash of the policy the numbers are for as `policy` (hex)
+/// and a line of text, `<number>: <path> for <programs>`, for each standing approval, with no
+/// byte a terminal would act on.
+#[must_use]
+pub fn rules_reply(reply: &AdminReply) -> HolderReply {
+    let AdminReply::Summaries(list) = reply else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not a list");
+    };
+    let Some((hash, rest)) = list.split_first() else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is empty");
+    };
+    let Ok(hash) = <[u8; 32]>::try_from(hash.as_slice()) else {
+        return HolderReply::failure(
+            ErrorCode::Internal,
+            "the decider's answer has no policy hash",
+        );
+    };
+    let mut text = String::new();
+    let mut shown = 0_u64;
+    for item in rest {
+        let (Some(number), Some(line)) = (
+            item.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()),
+            item.get(4..),
+        ) else {
+            continue;
+        };
+        let line = format!("{}: {}", u32::from_be_bytes(number), plain(line));
+        if text.len() + line.len() + 1 > MAX_LIST_TEXT {
+            break;
+        }
+        text.push_str(&line);
+        text.push('\n');
+        shown += 1;
+    }
+    HolderReply {
+        ok: true,
+        code: None,
+        message: String::new(),
+        fields: vec![
+            ("count".to_owned(), Field::Int(rest.len() as u64)),
+            ("shown".to_owned(), Field::Int(shown)),
+            (
+                "policy".to_owned(),
+                Field::Str(crypthix_api::request::hash_hex(&hash)),
+            ),
+            ("lines".to_owned(), Field::Str(text)),
+        ],
+    }
+}
+
 /// The reply to an `agent_feed` request: the names of the agents (`names`) or one line for each
 /// access of one agent, as many as a field holds, newest last, with no byte a terminal would act
 /// on.
@@ -487,19 +554,31 @@ pub fn feed_reply(reply: &AdminReply, names: bool) -> HolderReply {
         let line = if names {
             plain(item)
         } else {
-            let (Some(at), Some(op), Some(allowed), Some(path)) = (
+            let (Some(at), Some(op), Some(allowed), Some(name_len)) = (
                 item.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()),
                 item.get(8),
                 item.get(9),
-                item.get(10..),
+                item.get(10),
             ) else {
                 continue;
             };
+            let name_end = 11 + usize::from(*name_len);
+            let (Some(program), Some(path)) = (item.get(11..name_end), item.get(name_end..)) else {
+                continue;
+            };
+            // The program's name is one word of the line: no space, so a line is read back as
+            // time, operation, verdict, program and then the path.
+            let program = if program.is_empty() {
+                "?".to_owned()
+            } else {
+                plain(program).replace(' ', "_")
+            };
             format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 u64::from_be_bytes(at),
                 operation_name(*op),
                 if *allowed == 1 { "allowed" } else { "denied" },
+                program,
                 plain(path)
             )
         };
@@ -565,6 +644,63 @@ mod tests {
     }
 
     #[test]
+    fn a_long_program_path_does_not_push_the_operation_and_the_hash_out_of_the_start_of_the_line() {
+        // T-11, T-141: the program chooses its path, up to 4,096 bytes.
+        let mut p = record(9, b"secrets/.env");
+        p.exe_path = vec![b'x'; 4000];
+        let line = prompt_line(&p);
+        let start: String = line.chars().take(120).collect();
+        for part in ["9: program abababababababab", "wants to read secrets/.env"] {
+            assert!(
+                start.contains(part),
+                "{part} in the first 120 characters of {line}"
+            );
+        }
+        assert!(
+            line.contains(&"x".repeat(4000)),
+            "the full path stays in the line"
+        );
+    }
+
+    #[test]
+    fn a_rules_reply_numbers_each_standing_approval_and_carries_the_policy_hash() {
+        let mut one = 3_u32.to_be_bytes().to_vec();
+        one.extend_from_slice(b"src/a\x1b.rs for hash:0101");
+        let reply = rules_reply(&AdminReply::Summaries(vec![
+            vec![0xab; 32],
+            one,
+            vec![1, 2],
+        ]));
+        assert!(reply.ok);
+        let field = |name: &str| {
+            reply
+                .fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(field("policy"), Some(Field::Str("ab".repeat(32))));
+        assert_eq!(field("count"), Some(Field::Int(2)));
+        assert_eq!(
+            field("shown"),
+            Some(Field::Int(1)),
+            "a short entry is skipped"
+        );
+        assert_eq!(
+            field("lines"),
+            Some(Field::Str("3: src/a?.rs for hash:0101\n".to_owned()))
+        );
+        for bad in [
+            AdminReply::Done,
+            AdminReply::Summaries(Vec::new()),
+            AdminReply::Summaries(vec![vec![1; 31]]),
+        ] {
+            assert!(!rules_reply(&bad).ok);
+        }
+        assert!(reply.encode().is_ok());
+    }
+
+    #[test]
     fn a_feed_reply_names_the_agents_or_lists_accesses_and_never_a_control_byte() {
         let names = feed_reply(
             &AdminReply::Summaries(vec![b"claude-code".to_vec(), b"x\x1by".to_vec()]),
@@ -577,16 +713,27 @@ mod tests {
         };
         assert_eq!(lines(&names), "claude-code\nx?y\n");
         let mut one = 1_800_000_000_u64.to_be_bytes().to_vec();
-        one.extend_from_slice(&[6, 1]);
+        one.extend_from_slice(&[6, 1, 3]);
+        one.extend_from_slice(b"vim");
         one.extend_from_slice(b"app/\x1b.rs");
         let mut denied = 5_u64.to_be_bytes().to_vec();
-        denied.extend_from_slice(&[5, 0]);
+        denied.extend_from_slice(&[5, 0, 6]);
+        denied.extend_from_slice(b"my cat");
         denied.extend_from_slice(b"app/.env");
-        let reply = feed_reply(&AdminReply::Summaries(vec![one, denied, vec![1, 2]]), false);
+        let mut nameless = 6_u64.to_be_bytes().to_vec();
+        nameless.extend_from_slice(&[5, 0, 0]);
+        nameless.extend_from_slice(b"x");
+        let mut cut = 7_u64.to_be_bytes().to_vec();
+        cut.extend_from_slice(&[5, 0, 9, b'a']);
+        let reply = feed_reply(
+            &AdminReply::Summaries(vec![one, denied, nameless, cut, vec![1, 2]]),
+            false,
+        );
         assert!(reply.ok);
         assert_eq!(
             lines(&reply),
-            "1800000000 write allowed app/?.rs\n5 read denied app/.env\n"
+            "1800000000 write allowed vim app/?.rs\n5 read denied my_cat app/.env\n6 read denied ? x\n",
+            "the program is a word of its own; a name longer than the entry is skipped"
         );
         assert!(!feed_reply(&AdminReply::Done, false).ok);
     }
@@ -1070,6 +1217,7 @@ mod tests {
             let mut item = at.to_be_bytes().to_vec();
             item.push(5);
             item.push(allowed);
+            item.extend_from_slice(&[3, b'c', b'a', b't']);
             item.extend_from_slice(path.as_bytes());
             item
         };
@@ -1088,7 +1236,7 @@ mod tests {
         assert!(*shown < list.len() as u64, "the text is full");
         assert!(text.len() <= MAX_LIST_TEXT);
         let newest = text.lines().last().expect("a line");
-        assert!(newest.ends_with("denied app/.env"), "{newest}");
+        assert!(newest.ends_with("denied cat app/.env"), "{newest}");
         assert!(
             !text.contains(&format!("{long}0\n")),
             "the oldest is the one dropped"

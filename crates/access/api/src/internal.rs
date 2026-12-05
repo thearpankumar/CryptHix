@@ -95,6 +95,12 @@ impl HolderRequest {
     /// [`InternalError`] for a path over [`MAX_PATH`]: nothing is written with a length that
     /// does not match its body.
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        // A revocation names the policy it is for as hex in the text field, and its rule in the
+        // number field.
+        let revoke_text = match &self.request {
+            Request::Revoke { policy, .. } => crate::request::hash_hex(policy),
+            _ => String::new(),
+        };
         let (op, flag, path, decision, id) = match &self.request {
             Request::Status => (1_u8, false, "", 0, 0),
             Request::Unlock { recovery } => (2, *recovery, "", 0, 0),
@@ -116,6 +122,8 @@ impl HolderRequest {
             Request::AgentFeed { agent } => (14, false, agent.as_str(), 0, 0),
             Request::Review { polkit } => (15, *polkit, "", 0, 0),
             Request::AgentAdd { section, polkit } => (16, *polkit, section.as_str(), 0, 0),
+            Request::Rules => (17, false, "", 0, 0),
+            Request::Revoke { rule, .. } => (18, false, revoke_text.as_str(), 0, u64::from(*rule)),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -169,7 +177,7 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if op != 13 && (decision != 0 || id != 0) {
+        if op != 13 && op != 18 && (decision != 0 || id != 0) {
             return Err(InternalError);
         }
         let request = match (op, flag, path.is_empty()) {
@@ -201,6 +209,11 @@ impl HolderRequest {
             (16, polkit, _) => Request::AgentAdd {
                 section: path,
                 polkit,
+            },
+            (17, false, true) => Request::Rules,
+            (18, false, false) => Request::Revoke {
+                rule: u32::try_from(id).map_err(|_| InternalError)?,
+                policy: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
             },
             _ => return Err(InternalError),
         };
@@ -382,6 +395,15 @@ mod tests {
             },
             Request::Review { polkit: true },
             Request::Review { polkit: false },
+            Request::Rules,
+            Request::Revoke {
+                rule: 3,
+                policy: [0xab; 32],
+            },
+            Request::Revoke {
+                rule: u32::MAX,
+                policy: [0; 32],
+            },
             Request::AgentAdd {
                 section: "[[agent]]\nname = \"mine\"\n".into(),
                 polkit: true,

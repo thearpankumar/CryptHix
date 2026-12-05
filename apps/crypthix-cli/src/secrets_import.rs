@@ -128,7 +128,7 @@ impl Write for Compare<'_> {
     }
 }
 
-fn open_plain(path: &Path, flags: OFlags) -> Result<File, rustix::io::Errno> {
+pub(crate) fn open_plain(path: &Path, flags: OFlags) -> Result<File, rustix::io::Errno> {
     // No link is followed at the last component, and a FIFO or a device is looked at, not waited
     // for.
     rustix::fs::open(

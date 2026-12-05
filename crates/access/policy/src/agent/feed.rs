@@ -10,6 +10,8 @@ pub const MAX_FEED_AGENTS: usize = 32;
 pub const MAX_FEED_ENTRIES: usize = 128;
 /// The longest path kept in an entry, in bytes; a longer one is cut.
 pub const MAX_FEED_PATH: usize = 256;
+/// The longest program name a feed entry keeps.
+pub const MAX_FEED_PROGRAM: usize = 32;
 
 /// One access of an agent tree.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -22,6 +24,9 @@ pub struct FeedEntry {
     pub allowed: bool,
     /// The path, cut to [`MAX_FEED_PATH`] bytes.
     pub path: Vec<u8>,
+    /// The file name of the program that made the access (`cat`, not its folder), cut to
+    /// [`MAX_FEED_PROGRAM`] bytes: the feed says which program of the agent's tree asked.
+    pub program: Vec<u8>,
 }
 
 /// The feeds of every agent.
@@ -41,6 +46,7 @@ impl Feed {
     /// Notes an access of `agent`.
     pub fn record(&mut self, agent: &str, mut entry: FeedEntry) {
         entry.path.truncate(MAX_FEED_PATH);
+        entry.program.truncate(MAX_FEED_PROGRAM);
         self.tick += 1;
         if !self.agents.contains_key(agent) && self.agents.len() >= MAX_FEED_AGENTS {
             let idle = self
@@ -93,6 +99,7 @@ mod tests {
             operation: 5,
             allowed: n.is_multiple_of(2),
             path: path.to_vec(),
+            program: b"cat".to_vec(),
         }
     }
 
@@ -126,6 +133,7 @@ mod tests {
             operation: 5,
             allowed: false,
             path: b"app/.env".to_vec(),
+            program: b"cat".to_vec(),
         };
         feed.record("claude-code", refused.clone());
         for n in 0..(3 * MAX_FEED_ENTRIES as u64) {
@@ -136,6 +144,7 @@ mod tests {
                     operation: 3,
                     allowed: true,
                     path: b"src/x.rs".to_vec(),
+                    program: b"cat".to_vec(),
                 },
             );
         }

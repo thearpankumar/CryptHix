@@ -237,6 +237,42 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// The standing approvals of the user's policy: the rules that only grant, which
+    /// [`Request::Revoke`] takes back (A5, A14).
+    Rules,
+    /// Takes back one standing approval, named by its number in [`Request::Rules`] and the hash
+    /// of the policy that list was made from, so that a policy that changed meanwhile is not
+    /// cut at the wrong place. A tightening: it needs no presence, only a sender that is the
+    /// installed command line on a terminal (M-26), and it is a signed entry of the log (A14).
+    Revoke {
+        /// The rule's number.
+        rule: u32,
+        /// The hash of the policy text the number is for.
+        policy: [u8; 32],
+    },
+}
+
+/// A hash as 64 lowercase hex digits.
+#[must_use]
+pub fn hash_hex(hash: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    hash.iter().fold(String::with_capacity(64), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
+}
+
+/// The hash of 64 hex digits, `None` for anything else.
+#[must_use]
+pub fn hash_from_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 impl Request {
@@ -263,6 +299,8 @@ impl Request {
             | Request::Unmount { .. }
             | Request::MountStatus
             | Request::Prompts
+            | Request::Rules
+            | Request::Revoke { .. }
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
             | Request::AgentAdd { polkit: true, .. }
@@ -319,7 +357,10 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     let method = text(&value, "method")?;
     // Each method names the keys it takes besides `id` and `method`; any other key is refused.
     let allowed: &[&str] = match method {
-        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" => &[],
+        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules" => {
+            &[]
+        }
+        "revoke" => &["rule", "policy"],
         "approve" => &["prompt", "answer", "polkit"],
         "agent_feed" => &["agent"],
         "review" => &["polkit"],
@@ -350,6 +391,15 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "rotate" => Request::Rotate,
         "mount_status" => Request::MountStatus,
         "prompts" => Request::Prompts,
+        "rules" => Request::Rules,
+        "revoke" => {
+            let rule = match members.get("rule") {
+                Some(Value::Int(n)) => u32::try_from(*n).map_err(|_| RequestError::Schema)?,
+                _ => return Err(RequestError::Schema),
+            };
+            let policy = hash_from_hex(text(&value, "policy")?).ok_or(RequestError::Schema)?;
+            Request::Revoke { rule, policy }
+        }
         "approve" => {
             let prompt = match members.get("prompt") {
                 Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
@@ -415,6 +465,14 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Unmount { path } => ("unmount", vec![("path", Field::Str(path.clone()))]),
         Request::MountStatus => ("mount_status", vec![]),
         Request::Prompts => ("prompts", vec![]),
+        Request::Rules => ("rules", vec![]),
+        Request::Revoke { rule, policy } => (
+            "revoke",
+            vec![
+                ("rule", Field::Int(u64::from(*rule))),
+                ("policy", Field::Str(hash_hex(policy))),
+            ],
+        ),
         Request::AgentFeed { agent } => ("agent_feed", vec![("agent", Field::Str(agent.clone()))]),
         Request::Review { polkit } => ("review", vec![("polkit", Field::Bool(*polkit))]),
         Request::AgentAdd { section, polkit } => (
@@ -742,6 +800,89 @@ mod tests {
             let wire = render_request(9, &request);
             assert_eq!(parse_request(&wire), Ok((9, request)));
         }
+    }
+
+    #[test]
+    fn the_section_of_an_agent_add_is_taken_at_one_message_and_refused_one_byte_above() {
+        // The limit of a string of the API, at its value and one above.
+        let message = |n: usize| {
+            format!(
+                r#"{{"id":4,"method":"agent_add","section":"{}"}}"#,
+                "a".repeat(n)
+            )
+        };
+        assert!(matches!(
+            parse(&message(MAX_PATH)),
+            Ok((4, Request::AgentAdd { section, .. })) if section.len() == MAX_PATH
+        ));
+        assert!(matches!(
+            parse(&message(MAX_PATH + 1)),
+            Err(RequestError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn rules_and_revoke_take_their_keys_and_no_others() {
+        let hash = "ab".repeat(32);
+        assert_eq!(
+            parse(r#"{"id":2,"method":"rules"}"#),
+            Ok((2, Request::Rules))
+        );
+        let ok = format!(r#"{{"id":3,"method":"revoke","rule":4,"policy":"{hash}"}}"#);
+        assert_eq!(
+            parse(&ok),
+            Ok((
+                3,
+                Request::Revoke {
+                    rule: 4,
+                    policy: [0xab; 32]
+                }
+            ))
+        );
+        for bad in [
+            r#"{"id":2,"method":"rules","rule":1}"#.to_owned(),
+            r#"{"id":3,"method":"revoke"}"#.to_owned(),
+            r#"{"id":3,"method":"revoke","rule":4}"#.to_owned(),
+            format!(r#"{{"id":3,"method":"revoke","policy":"{hash}"}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":-1,"policy":"{hash}"}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":4294967296,"policy":"{hash}"}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":"4","policy":"{hash}"}}"#),
+            format!(
+                r#"{{"id":3,"method":"revoke","rule":4,"policy":"{}"}}"#,
+                "ab".repeat(31)
+            ),
+            format!(
+                r#"{{"id":3,"method":"revoke","rule":4,"policy":"{}"}}"#,
+                "zz".repeat(32)
+            ),
+            format!(r#"{{"id":3,"method":"revoke","rule":4,"policy":"{hash}","uid":0}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":4,"policy":"{hash}","approver":"x"}}"#),
+        ] {
+            assert_eq!(parse(&bad), Err(RequestError::Schema), "{bad}");
+        }
+        let max = format!(r#"{{"id":3,"method":"revoke","rule":4294967295,"policy":"{hash}"}}"#);
+        assert!(parse(&max).is_ok(), "the largest number a rule has");
+        for request in [
+            Request::Rules,
+            Request::Revoke {
+                rule: u32::MAX,
+                policy: [7; 32],
+            },
+        ] {
+            assert_eq!(
+                request.descriptors(),
+                0,
+                "a tightening brings no passphrase"
+            );
+            let wire = render_request(9, &request);
+            assert_eq!(parse_request(&wire), Ok((9, request)));
+        }
+        assert_eq!(hash_from_hex(&hash_hex(&[9; 32])), Some([9; 32]));
+        assert_eq!(
+            hash_from_hex(&"AB".repeat(32)),
+            Some([0xab; 32]),
+            "either case"
+        );
     }
 
     #[test]

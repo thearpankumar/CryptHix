@@ -128,6 +128,7 @@ pub fn run(
         Command::AgentFeed { agent } => agent_feed(client, agent.as_deref(), out),
         Command::AgentAdd { file, polkit } => agent_add(client, file, *polkit, out),
         Command::Review { polkit } => review(client, *polkit, out),
+        Command::Revoke { rule } => revoke(client, *rule, out),
         Command::AgentRun { .. } => Err(CliError::Failed(
             "agent run starts a program here and does not go through the daemon".to_owned(),
         )),
@@ -357,10 +358,16 @@ fn agent_add(
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     let section = crate::agent_add::read_proposal(file)?;
+    // The count comes after the text, so that nothing above it can say otherwise.
+    let tables = section
+        .lines()
+        .filter(|line| line.trim_start().starts_with("[[agent]]"))
+        .count();
     say(
         out,
         &format!(
-            "proposed for your policy (agent profiles give a tree the paths in allow):\n{section}\n"
+            "proposed for your policy (agent profiles give a tree the paths in allow):\n{section}\n{tables} agent table(s) in {} line(s): read all of them before you give your passphrase\n",
+            section.lines().count()
         ),
     )?;
     let request = Request::AgentAdd { section, polkit };
@@ -399,6 +406,25 @@ fn approve(
     polkit: bool,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    // The user sees what is being answered, from the daemon, before anything is sent: the ID is
+    // all the typed command holds, and the line is the program, the operation and the path
+    // (T-11, T-141, M-91).
+    let waiting = call(client, &Request::Prompts, &[])?;
+    let wanted = format!("{id}: ");
+    let Some(line) = text(&waiting, "lines")
+        .lines()
+        .find(|line| line.starts_with(&wanted))
+    else {
+        return Err(CliError::Failed(
+            "no such prompt: it may have ended, see `crypthix prompts`".to_owned(),
+        ));
+    };
+    say(out, &format!("{line}\n"))?;
+    if decision != Decision::Deny && !confirmed(out, decision)? {
+        return Err(CliError::Usage(
+            "not confirmed: nothing was answered".to_owned(),
+        ));
+    }
     let request = Request::Approve {
         id,
         decision,
@@ -419,6 +445,68 @@ fn approve(
             Decision::Always => "allowed always: the rule is in the policy and the log\n",
             _ => "denied\n",
         },
+    )
+}
+
+/// Asks whether to give `decision` to the prompt that was just shown, and reads one line from
+/// standard input; only `y` or `yes` is a yes.
+fn confirmed(out: &mut dyn Write, decision: Decision) -> Result<bool, CliError> {
+    confirm_from(&mut std::io::stdin().lock(), out, decision)
+}
+
+fn confirm_from(
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn Write,
+    decision: Decision,
+) -> Result<bool, CliError> {
+    use std::io::{BufRead, Read};
+    say(
+        out,
+        &format!(
+            "answer {} for the line above? Type y to confirm: ",
+            decision.as_str()
+        ),
+    )?;
+    let mut line = String::new();
+    input
+        .take(16)
+        .read_line(&mut line)
+        .map_err(|e| io_failed("the confirmation", &e))?;
+    Ok(matches!(line.trim(), "y" | "yes"))
+}
+
+/// Lists the standing approvals, or takes back the one with number `rule` (A5, A14): a
+/// tightening, so no presence is asked; the daemon takes it only from the installed command line
+/// on a terminal. The approval is shown before it is taken back.
+fn revoke(client: &mut Client, rule: Option<u32>, out: &mut dyn Write) -> Result<(), CliError> {
+    let listed = call(client, &Request::Rules, &[])?;
+    let (count, shown) = (number(&listed, "count"), number(&listed, "shown"));
+    let Some(rule) = rule else {
+        if count == 0 {
+            return say(out, "no standing approval is in the policy\n");
+        }
+        say(out, text(&listed, "lines"))?;
+        if shown < count {
+            say(out, &format!("{} more are not shown\n", count - shown))?;
+        }
+        return say(out, "take one back with `crypthix revoke <number>`\n");
+    };
+    let wanted = format!("{rule}: ");
+    let Some(line) = text(&listed, "lines")
+        .lines()
+        .find(|line| line.starts_with(&wanted))
+    else {
+        return Err(CliError::Usage(
+            "no standing approval of that number: see `crypthix revoke`".to_owned(),
+        ));
+    };
+    let policy = crypthix_api::request::hash_from_hex(text(&listed, "policy"))
+        .ok_or_else(|| CliError::Failed("the daemon sent no policy hash".to_owned()))?;
+    say(out, &format!("taking back {line}\n"))?;
+    call(client, &Request::Revoke { rule, policy }, &[])?;
+    say(
+        out,
+        "revoked: the rule is out of the policy and the log, and out of force now\n",
     )
 }
 
@@ -533,4 +621,34 @@ fn get(
     temporary.placed = result.is_ok();
     drop(temporary);
     say(out, &format!("wrote {} bytes\n", result?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(input: &[u8]) -> (bool, String) {
+        let mut out = Vec::new();
+        let yes = confirm_from(&mut &input[..], &mut out, Decision::Always).expect("read");
+        (yes, String::from_utf8(out).expect("text"))
+    }
+
+    #[test]
+    fn only_y_or_yes_confirms_an_answer_and_anything_else_or_nothing_does_not() {
+        for yes in [&b"y\n"[..], b"yes\n", b"  y \n", b"y"] {
+            assert!(asked(yes).0, "{yes:?}");
+        }
+        for no in [
+            &b"\n"[..],
+            b"",
+            b"n\n",
+            b"Y\n",
+            b"yess\n",
+            b"yes please\n",
+            &[b'y'; 64][..],
+        ] {
+            assert!(!asked(no).0, "{no:?}");
+        }
+        assert!(asked(b"y\n").1.contains("answer always for the line above"));
+    }
 }

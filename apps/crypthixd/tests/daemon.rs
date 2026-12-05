@@ -200,6 +200,10 @@ fn the_daemon_refuses_every_answer_and_change_from_a_caller_that_is_not_the_inst
             section: "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\n".to_owned(),
             polkit: true,
         },
+        Request::Revoke {
+            rule: 0,
+            policy: [0; 32],
+        },
     ];
     for request in refused {
         let answer = client.call(&request, &[]).expect("answers");

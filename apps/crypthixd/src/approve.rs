@@ -382,22 +382,55 @@ pub fn add_agent_tables(
             section: section.to_vec(),
         })
         .map_err(unanswered)?;
-    let prepared = match asked {
-        AdminReply::Prepared(prepared) => prepared,
+    let prepared = prepared_or_refused(asked, ledger, gate, who)?;
+    let presence = show_presence(ledger, gate, polkit, who, offer, &prepared.new_policy)?;
+    log_and_write_policy(
+        decider,
+        ledger,
+        who,
+        &prepared,
+        ProtectedAction::PolicyLoosen,
+        presence,
+    )
+}
+
+/// The decider's answer to a prepared change of the policy: what it would change, or the failure
+/// to show. A sender that is no approver is counted and logged as an attempt, whatever it asked
+/// (T-124); any other refusal is a usage error and changes nothing.
+fn prepared_or_refused(
+    asked: AdminReply,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    who: &Who,
+) -> Result<Prepared, Failure> {
+    match asked {
+        AdminReply::Prepared(prepared) => Ok(prepared),
         AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
             let refusals = gate
                 .lock()
                 .expect("the presence gate is not poisoned")
                 .count_refusal(who.uid);
             log_attempt(ledger, who, refusals);
-            return Err(fail(ErrorCode::Refused, why));
+            Err(fail(ErrorCode::Refused, why))
         }
-        AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
-        _ => return Err(protocol()),
-    };
-    let presence = show_presence(ledger, gate, polkit, who, offer, &prepared.new_policy)?;
+        AdminReply::Refused(why) => Err(fail(ErrorCode::Usage, why)),
+        _ => Err(protocol()),
+    }
+}
+
+/// Logs the change of the policy as a signed entry, tells the decider the hash to expect, and
+/// only then has it write the file: a failure before the log leaves the policy as it was, and a
+/// failure after it is said to leave a file the next load does not accept (R-52).
+fn log_and_write_policy(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    who: &Who,
+    prepared: &Prepared,
+    action: ProtectedAction,
+    presence: Presence,
+) -> Result<(), Failure> {
     let change = AdminRecord {
-        action: ProtectedAction::PolicyLoosen,
+        action,
         answer: None,
         presence,
         approver_uid: who.uid,
@@ -439,6 +472,47 @@ pub fn add_agent_tables(
         AdminReply::Refused(why) => Err(fail(ErrorCode::Failed, format!("{why}.{logged}"))),
         _ => Err(protocol()),
     }
+}
+
+/// Takes back one standing approval (A5, A14): the decider checks who asks and cuts the rule out
+/// of the policy it has in force, the log gets a signed policy change, the decider is told the
+/// hash to expect, and only then does it write the file. A tightening needs no presence (A14);
+/// the sender is the installed command line on a terminal or nothing (M-26), and the log entry
+/// names the approver and says no presence was shown.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the policy is as it was before unless the text says the
+/// change is logged.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+pub fn revoke_standing_rule(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    who: &Who,
+    rule: u32,
+    policy: [u8; 32],
+) -> Result<(), Failure> {
+    let asked = decider
+        .call(&AdminAsk::PrepareRevoke {
+            uid: who.uid,
+            approver_pid: who.pid,
+            rule,
+            policy,
+        })
+        .map_err(unanswered)?;
+    let prepared = prepared_or_refused(asked, ledger, gate, who)?;
+    log_and_write_policy(
+        decider,
+        ledger,
+        who,
+        &prepared,
+        ProtectedAction::PolicyTighten,
+        Presence::None,
+    )
 }
 
 /// Takes a review of an agent's changes (M-24): the decider checks who asks, presence is shown,
@@ -547,6 +621,7 @@ mod tests {
                 ),
                 AdminAsk::Review { commit: true, .. } => ("clear", self.commit.clone()),
                 AdminAsk::PreparePolicy { .. } => ("prepare-policy", self.prepare.clone()),
+                AdminAsk::PrepareRevoke { .. } => ("prepare-revoke", self.prepare.clone()),
                 AdminAsk::CommitPolicy { .. } => ("commit-policy", self.commit.clone()),
                 _ => ("other", AdminReply::Done),
             };
@@ -807,6 +882,78 @@ mod tests {
         let failure = result.expect_err("failed");
         assert_eq!(failure.code, ErrorCode::Failed);
         assert!(failure.message.contains("is logged"), "{}", failure.message);
+    }
+
+    fn revoke_run(
+        prepare: AdminReply,
+        commit: AdminReply,
+        ledger_fails: bool,
+    ) -> (Result<(), Failure>, Vec<String>, Vec<u64>) {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare,
+            commit,
+        };
+        let mut ledger = FakeLedger {
+            log: &log,
+            kinds: Vec::new(),
+            fails: ledger_fails,
+        };
+        let result = revoke_standing_rule(
+            &decider,
+            &mut ledger,
+            &gate(),
+            &who(Answer::Always),
+            0,
+            [3; 32],
+        );
+        let kinds = ledger.kinds;
+        (result, log.into_inner(), kinds)
+    }
+
+    #[test]
+    fn a_revoke_checks_the_sender_logs_a_tightening_without_presence_and_only_then_writes() {
+        let (result, calls, kinds) = revoke_run(good(), AdminReply::Done, false);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            ["prepare-revoke", "append", "expect", "commit-policy"],
+            "no presence is asked for a tightening"
+        );
+        assert_eq!(kinds, [KIND_POLICY_CHANGE], "a protected entry (M-31)");
+    }
+
+    #[test]
+    fn a_revoke_from_a_non_approver_that_the_log_refuses_or_that_cannot_be_written_says_so() {
+        let (result, calls, kinds) = revoke_run(
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert_eq!(
+            calls,
+            ["prepare-revoke", "append"],
+            "only the attempt is logged"
+        );
+        assert_eq!(kinds, [KIND_GUARD_ALERT]);
+        let (result, calls, _) = revoke_run(good(), AdminReply::Done, true);
+        assert_eq!(result.expect_err("log").code, ErrorCode::Failed);
+        assert_eq!(calls, ["prepare-revoke"], "no expect and no commit");
+        let (result, calls, _) = revoke_run(
+            AdminReply::Refused("no such rule".to_owned()),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result.expect_err("usage").code, ErrorCode::Usage);
+        assert_eq!(calls, ["prepare-revoke"]);
+        let (result, ..) = revoke_run(
+            good(),
+            AdminReply::Refused("the policy folder: PermissionDenied".to_owned()),
+            false,
+        );
+        assert!(result.expect_err("failed").message.contains("is logged"));
     }
 
     #[test]

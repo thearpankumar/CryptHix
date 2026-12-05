@@ -85,7 +85,11 @@ fn only_tightens(old: &RawPolicy, new: &RawPolicy) -> bool {
             // A rule that goes may only have granted: a denial, an ask or a class that goes
             // loosens.
             None => {
-                if !was.deny.is_empty() || !was.ask.is_empty() || was.class.is_some() {
+                if !was.deny.is_empty()
+                    || !was.ask.is_empty()
+                    || was.class.is_some()
+                    || was.deny_under_agents
+                {
                     return false;
                 }
             }
@@ -93,6 +97,7 @@ fn only_tightens(old: &RawPolicy, new: &RawPolicy) -> bool {
                 let class_ok = now.class == was.class || secret(now.class.as_deref());
                 let ok = class_ok
                     && now.project == was.project
+                    && (now.deny_under_agents || !was.deny_under_agents)
                     && (!now.editor_secrets || was.editor_secrets)
                     && (now.read_only || !was.read_only)
                     && subset(&now.allow, &was.allow)
@@ -274,5 +279,16 @@ mod tests {
         assert_eq!(kind(&text(agent), &text(deny_only)), ChangeKind::Loosening);
         assert_eq!(kind(&text(agent), &text("")), ChangeKind::Loosening);
         assert_eq!(kind(&text(agent), &text(agent)), ChangeKind::Unchanged);
+    }
+
+    #[test]
+    fn an_agent_denial_that_goes_or_is_dropped_from_a_rule_is_a_loosening() {
+        // `deny_under_agents` keeps agents out of a rule's paths (M-4), so the comparison must
+        // look at it as it looks at `deny`.
+        let with = "[[rule]]\npath = \"a/**\"\nallow = [\"hash:1111111111111111111111111111111111111111111111111111111111111111\"]\ndeny_under_agents = true\n";
+        let without = "[[rule]]\npath = \"a/**\"\nallow = [\"hash:1111111111111111111111111111111111111111111111111111111111111111\"]\n";
+        assert_eq!(kind(&text(with), &text(without)), ChangeKind::Loosening);
+        assert_eq!(kind(&text(with), &text("")), ChangeKind::Loosening);
+        assert_eq!(kind(&text(without), &text(with)), ChangeKind::Tightening);
     }
 }
