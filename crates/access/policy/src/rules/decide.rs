@@ -330,6 +330,12 @@ impl Policy {
                 Reason::UnprotectedProgram
             });
         }
+        // The rule asks for evidence about the program's file that the kernel gave (O5, M-3).
+        if let Some(requirement) = rule.integrity
+            && !caller.integrity.satisfies(requirement)
+        {
+            return Err(Reason::UnverifiedBinary);
+        }
         let launch = caller.launch;
         // An interpreter the check cannot read the arguments of may run code it was given.
         if grant.kind == ProgramKind::Interpreter && launch.contains(LaunchFlag::UnparsedArguments)
@@ -420,6 +426,93 @@ mod tests {
 
     const SSH_RULE: &str =
         "version = 1\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\", \"/usr/bin/git\"]\n";
+
+    /// A caller whose file has fs-verity enabled, with a digest the kernel measured.
+    fn with_verity(mut caller: ProcessIdentity) -> ProcessIdentity {
+        use crypthix_hardening::verity::{Algorithm, Digest};
+        caller.integrity.verity = Some(Digest {
+            algorithm: Algorithm::Sha256,
+            bytes: vec![9; 32],
+        });
+        caller
+    }
+
+    const VERITY_RULE: &str = "version = 1\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\"]\nintegrity = \"verity\"\n";
+    const IMA_RULE: &str = "version = 1\n[[rule]]\npath = \"src/**\"\nallow = [\"/usr/bin/cc\"]\nintegrity = \"ima\"\n";
+
+    #[test]
+    fn a_rule_that_requires_verity_withholds_the_grant_from_a_file_without_it() {
+        let policy = policy(VERITY_RULE);
+        let plain = identity("/usr/bin/ssh", 1);
+        assert_eq!(
+            read(&policy, &plain, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary),
+            "a secret grant to a program with no verity"
+        );
+        assert_eq!(
+            read(&policy, &with_verity(plain.clone()), ".ssh/id_rsa"),
+            (Verdict::Allow, Reason::RuleAllow)
+        );
+        // IMA evidence does not stand in for verity.
+        let mut ima = plain;
+        ima.integrity.ima_appraised = true;
+        assert_eq!(
+            read(&policy, &ima, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary)
+        );
+        // The withheld grant is the default at its rule's rank: a less specific allow does not
+        // override it.
+        let both = policy_with_broad_allow();
+        assert_eq!(
+            read(&both, &identity("/usr/bin/ssh", 1), ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary)
+        );
+    }
+
+    fn policy_with_broad_allow() -> Policy {
+        policy(&format!(
+            "{VERITY_RULE}[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n"
+        ))
+    }
+
+    #[test]
+    fn a_rule_that_requires_ima_needs_an_appraised_file_and_an_ordinary_path_is_asked_about() {
+        let policy = policy(IMA_RULE);
+        let plain = identity("/usr/bin/cc", 2);
+        assert_eq!(
+            read(&policy, &plain, "src/a.c"),
+            (Verdict::Ask, Reason::UnverifiedBinary)
+        );
+        assert_eq!(
+            read(&policy, &with_verity(plain.clone()), "src/a.c"),
+            (Verdict::Ask, Reason::UnverifiedBinary),
+            "verity does not stand in for IMA"
+        );
+        let mut ima = plain;
+        ima.integrity.ima_appraised = true;
+        assert_eq!(
+            read(&policy, &ima, "src/a.c"),
+            (Verdict::Allow, Reason::RuleAllow)
+        );
+    }
+
+    #[test]
+    fn a_rule_with_no_requirement_ignores_the_evidence_and_an_unknown_requirement_is_refused() {
+        let policy = policy(SSH_RULE);
+        assert_eq!(
+            read(&policy, &identity("/usr/bin/ssh", 1), ".ssh/id_rsa"),
+            (Verdict::Allow, Reason::RuleAllow)
+        );
+        for bad in ["sha256", "VERITY", "", "verity,ima"] {
+            let text = format!(
+                "version = 1\n[[rule]]\npath = \"a\"\nallow = [\"/usr/bin/ssh\"]\nintegrity = \"{bad}\"\n"
+            );
+            assert!(
+                Policy::parse(text.as_bytes()).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
+    }
 
     #[test]
     fn the_defaults_deny_secrets_and_ask_about_the_rest() {

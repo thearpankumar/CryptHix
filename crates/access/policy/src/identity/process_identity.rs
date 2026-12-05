@@ -1,6 +1,6 @@
 //! The result of resolving a caller.
 
-use crate::identity::{AgentEvidence, LaunchFlags, Placement, ProgramId};
+use crate::identity::{AgentEvidence, BinaryIntegrity, LaunchFlags, Placement, ProgramId};
 
 /// How much the daemon can vouch for an identity (M-13, M-20).
 ///
@@ -92,6 +92,9 @@ pub struct ProcessIdentity {
     /// kernel keeps itself, which a rule by path needs (M-3: a binary in a user-writable place can
     /// be replaced, and a FUSE or network file system can show any owner).
     pub exe_protected: bool,
+    /// What the kernel says about the executable's file: fs-verity and IMA (O5). No evidence
+    /// for a file on a file system the kernel does not keep itself.
+    pub integrity: BinaryIntegrity,
     /// Real, effective, saved and file-system user IDs.
     pub uids: [u32; 4],
     /// The cgroup (v2) path, if the process has one.
@@ -125,6 +128,7 @@ impl ProcessIdentity {
             program,
             exe_path,
             exe_protected: false,
+            integrity: BinaryIntegrity::NONE,
             uids: [1000; 4],
             cgroup: None,
             ancestors: Vec::new(),

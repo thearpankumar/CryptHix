@@ -7,26 +7,30 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// A child process's main: the store root and whether Landlock is required.
 #[cfg(target_os = "linux")]
-type ChildMain = fn(PathBuf, bool) -> Result<(), String>;
+use crypthixd::sandbox::Require;
+
+/// A child process's main: the store root and what is required.
+#[cfg(target_os = "linux")]
+type ChildMain = fn(PathBuf, Require) -> Result<(), String>;
 
 #[cfg(target_os = "linux")]
-fn parse(args: &[String], takes_socket: bool) -> Result<(PathBuf, PathBuf, bool), String> {
+fn parse(args: &[String], takes_socket: bool) -> Result<(PathBuf, PathBuf, Require), String> {
     let mut store_root = PathBuf::from("/var/lib/crypthix");
     let mut socket = PathBuf::from("/run/crypthix/api.sock");
-    let mut require_landlock = false;
+    let mut require = Require::default();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = |name: &str| words.next().ok_or_else(|| format!("{name} needs a value"));
         match word.as_str() {
             "--store-root" => store_root = PathBuf::from(value("--store-root")?),
             "--socket" if takes_socket => socket = PathBuf::from(value("--socket")?),
-            crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT => require_landlock = true,
+            crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT => require.landlock = true,
+            crypthixd::binary::REQUIRE_BINARY_ARGUMENT => require.binary = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    Ok((store_root, socket, require_landlock))
+    Ok((store_root, socket, require))
 }
 
 #[cfg(target_os = "linux")]
@@ -41,15 +45,15 @@ fn main() -> ExitCode {
     };
     let result = if let Some(run) = child {
         match parse(&args[1..], false) {
-            Ok((root, _, require_landlock)) => run(root, require_landlock),
+            Ok((root, _, require)) => run(root, require),
             Err(e) => Err(e),
         }
     } else {
         match parse(&args, true) {
-            Ok((store_root, socket, require_landlock)) => front::run(&front::Config {
+            Ok((store_root, socket, require)) => front::run(&front::Config {
                 store_root,
                 socket,
-                require_landlock,
+                require,
             }),
             Err(e) => Err(e),
         }

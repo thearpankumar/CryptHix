@@ -11,6 +11,8 @@ pub mod admin;
 #[cfg(target_os = "linux")]
 pub mod approve;
 #[cfg(target_os = "linux")]
+pub mod binary;
+#[cfg(target_os = "linux")]
 pub mod decider;
 #[cfg(target_os = "linux")]
 pub mod front;

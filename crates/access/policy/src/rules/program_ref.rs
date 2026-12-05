@@ -407,6 +407,7 @@ pub(crate) mod test_support {
             },
             exe_path: path.as_bytes().to_vec(),
             exe_protected: true,
+            integrity: crate::identity::BinaryIntegrity::NONE,
             uids: [1000; 4],
             cgroup: None,
             ancestors: Vec::new(),

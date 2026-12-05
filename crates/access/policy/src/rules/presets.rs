@@ -101,6 +101,7 @@ pub(super) fn rules() -> Vec<Rule> {
                 class: None,
                 project: None,
                 editor_secrets: false,
+                integrity: None,
             });
         }
     }

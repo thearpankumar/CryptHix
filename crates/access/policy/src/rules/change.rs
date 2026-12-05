@@ -100,6 +100,7 @@ fn only_tightens(old: &RawPolicy, new: &RawPolicy) -> bool {
                     && (now.deny_under_agents || !was.deny_under_agents)
                     && (!now.editor_secrets || was.editor_secrets)
                     && (now.read_only || !was.read_only)
+                    && (was.integrity.is_none() || now.integrity == was.integrity)
                     && subset(&now.allow, &was.allow)
                     && subset(&now.steering_write, &was.steering_write)
                     && subset(&was.deny, &now.deny)
@@ -290,5 +291,15 @@ mod tests {
         assert_eq!(kind(&text(with), &text(without)), ChangeKind::Loosening);
         assert_eq!(kind(&text(with), &text("")), ChangeKind::Loosening);
         assert_eq!(kind(&text(without), &text(with)), ChangeKind::Tightening);
+    }
+
+    #[test]
+    fn requiring_integrity_tightens_and_dropping_or_changing_it_loosens() {
+        let plain = text(A1);
+        let verity = text(&format!("{A1}integrity = \"verity\"\n"));
+        let ima = text(&format!("{A1}integrity = \"ima\"\n"));
+        assert_eq!(kind(&plain, &verity), ChangeKind::Tightening);
+        assert_eq!(kind(&verity, &plain), ChangeKind::Loosening);
+        assert_eq!(kind(&verity, &ima), ChangeKind::Loosening);
     }
 }

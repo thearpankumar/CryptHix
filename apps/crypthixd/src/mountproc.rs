@@ -145,7 +145,7 @@ fn serve(
     clippy::needless_pass_by_value,
     reason = "the same signature as the other processes' mains"
 )]
-pub fn run(store_root: PathBuf, require_landlock: bool) -> Result<(), String> {
+pub fn run(store_root: PathBuf, require: crate::sandbox::Require) -> Result<(), String> {
     let control = UnixStream::from(
         std::io::stdin()
             .as_fd()
@@ -157,16 +157,10 @@ pub fn run(store_root: PathBuf, require_landlock: bool) -> Result<(), String> {
     let started = crypthix_hardening::process::drop_all_capabilities()
         .and_then(|()| crypthix_hardening::process::harden())
         .and_then(|()| {
-            let profile = crate::sandbox::profile(
-                crate::sandbox::Role::MountProcess,
-                &store_root,
-                None,
-                require_landlock,
-            );
-            crate::sandbox::apply(&profile)
+            crate::sandbox::settle(crate::sandbox::Role::MountProcess, &store_root, require)
         });
     let ready = match &started {
-        Ok(applied) => success(crate::sandbox::ready_fields("the mount process", applied)),
+        Ok(fields) => success(fields.clone()),
         Err(reason) => fail(ErrorCode::Startup, reason),
     };
     send_reply(&control, &ready).map_err(|e| format!("channel: {}", e.kind()))?;

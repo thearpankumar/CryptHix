@@ -64,6 +64,23 @@ pub struct Observed {
     pub seccomp_mode: u32,
 }
 
+/// Whether a kernel with Landlock ABI `abi` (`None`: no Landlock) meets a requirement for the
+/// newest ABI this code uses.
+///
+/// # Errors
+///
+/// A sentence naming `name` and what is missing.
+pub fn landlock_requirement(name: &str, abi: Option<u32>) -> Result<(), String> {
+    match abi {
+        Some(abi) if abi >= landlock::NEWEST_USED => Ok(()),
+        Some(abi) => Err(format!(
+            "{name}: Landlock is required and the kernel's ABI is {abi}, below {}",
+            landlock::NEWEST_USED
+        )),
+        None => Err(format!("{name}: Landlock is required and not available")),
+    }
+}
+
 /// Sets the sandbox on the calling thread, for it and everything it starts after: no new
 /// privileges, then the Landlock rules, then the seccomp allowlist. Call it after the setup that
 /// needs more (opening, binding, starting other processes) and before the first byte of
@@ -74,22 +91,7 @@ pub struct Observed {
 /// The system's error text, or Landlock missing where `require_landlock` says it is needed.
 pub fn apply(profile: &Profile) -> Result<Applied, String> {
     if profile.require_landlock && profile.disk.is_some() {
-        match landlock::abi_version() {
-            Some(abi) if abi >= landlock::NEWEST_USED => {}
-            Some(abi) => {
-                return Err(format!(
-                    "{}: Landlock is required and the kernel's ABI is {abi}, below {}",
-                    profile.name,
-                    landlock::NEWEST_USED
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "{}: Landlock is required and not available",
-                    profile.name
-                ));
-            }
-        }
+        landlock_requirement(profile.name, landlock::abi_version())?;
     }
     let landlock = match &profile.disk {
         Some(rules) => {
@@ -278,5 +280,22 @@ mod tests {
         })
         .join()
         .expect("thread");
+    }
+
+    #[test]
+    fn the_requirement_passes_only_for_the_newest_abi_this_code_uses_or_later() {
+        assert!(landlock_requirement("the key holder", Some(6)).is_ok());
+        assert!(landlock_requirement("the key holder", Some(10)).is_ok());
+        let partial = landlock_requirement("the key holder", Some(5)).expect_err("partial");
+        assert!(
+            partial.contains("key holder") && partial.contains("ABI is 5"),
+            "{partial}"
+        );
+        assert!(landlock_requirement("the key holder", Some(1)).is_err());
+        let none = landlock_requirement("the decider", None).expect_err("missing");
+        assert!(
+            none.contains("decider") && none.contains("not available"),
+            "{none}"
+        );
     }
 }

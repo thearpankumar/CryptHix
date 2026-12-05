@@ -231,6 +231,17 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() 
             "{name}: {text}"
         );
     }
+    // O5: each process says what its own executable is, and so does the helper's.
+    let Some(crypthix_api::json::Value::Str(binaries)) = status.fields.get("binaries") else {
+        panic!("no binaries in the status: {:?}", status.fields);
+    };
+    for name in ["front", "key_holder", "mount_process", "decider", "helper"] {
+        assert!(
+            binaries.contains(&format!("{name}: ")),
+            "{name}: {binaries}"
+        );
+    }
+    assert!(binaries.contains("owned by root"), "{binaries}");
     let mount_process = child_as(daemon.child.id(), "mount-server");
     for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
         assert_eq!(
@@ -253,16 +264,16 @@ fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threa
     };
     let holder = include_str!("../src/holder.rs");
     let run = holder.split("pub fn run_with").nth(1).expect("run_with");
-    before(run, "startup::begin", "crate::sandbox::apply");
-    before(run, "crate::sandbox::apply", "recv_frame");
-    before(run, "crate::sandbox::apply", "thread::Builder");
+    before(run, "startup::begin", "crate::sandbox::settle");
+    before(run, "crate::sandbox::settle", "recv_frame");
+    before(run, "crate::sandbox::settle", "thread::Builder");
     let mount = include_str!("../src/mountproc.rs");
     let run = mount.split("pub fn run(").nth(1).expect("run");
-    before(run, "drop_all_capabilities", "crate::sandbox::apply");
-    before(run, "crate::sandbox::apply", "recv_frame");
+    before(run, "drop_all_capabilities", "crate::sandbox::settle");
+    before(run, "crate::sandbox::settle", "recv_frame");
     let decider = include_str!("../src/decider.rs");
     let run = decider.split("pub fn run(").nth(1).expect("run");
-    before(run, "crate::sandbox::apply", "recv_frame");
+    before(run, "crate::sandbox::settle", "recv_frame");
     let front = include_str!("../src/front.rs");
     let run = front.split("pub fn run(").nth(1).expect("run");
     before(run, "start_child(\"key-holder\"", "front_sandbox(config)");
@@ -641,4 +652,62 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     assert!(status.success(), "{status:?}");
     let status = decider.wait().expect("exits");
     assert!(status.success(), "{status:?}");
+}
+
+/// O5: a daemon told to require a sound binary refuses to start from one the user built (the
+/// test binary is owned by whoever runs the tests), and makes no socket.
+#[test]
+fn a_binary_the_user_owns_is_refused_where_binary_integrity_is_required() {
+    if rustix::process::geteuid().is_root() {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped: running as root\n");
+        return;
+    }
+    let env = make_store("binreq", me());
+    let output = Command::new(BIN)
+        .args([crypthixd::binary::REQUIRE_BINARY_ARGUMENT, "--store-root"])
+        .arg(&env.root)
+        .arg("--socket")
+        .arg(&env.socket)
+        .output()
+        .expect("runs");
+    assert!(
+        !output.status.success(),
+        "started from a binary the user owns"
+    );
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("not owned by root"), "{text}");
+    assert!(!env.socket.exists(), "a socket was made");
+}
+
+/// O2: where the kernel has the newest Landlock ABI, a daemon told to require it starts, and its
+/// status says Landlock is full for every process.
+#[test]
+fn a_daemon_that_requires_landlock_starts_where_the_kernel_has_it() {
+    let abi = crypthix_hardening::landlock::abi_version();
+    if abi.is_none_or(|abi| abi < crypthix_hardening::landlock::NEWEST_USED) {
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"skipped: the kernel's Landlock is older\n",
+        );
+        return;
+    }
+    let env = make_store("llreq", me());
+    let daemon = common::spawn_with(&env, &[crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT]);
+    let mut client = connect(&daemon);
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        let Some(crypthix_api::json::Value::Str(text)) =
+            status.fields.get(&format!("sandbox_{name}"))
+        else {
+            panic!("no sandbox_{name}");
+        };
+        assert!(text.contains("landlock full"), "{name}: {text}");
+    }
+    let Some(crypthix_api::json::Value::Str(why)) = status.fields.get("mode_why") else {
+        panic!("no mode_why")
+    };
+    assert!(
+        !why.contains("Landlock"),
+        "a full Landlock was named as a gap: {why}"
+    );
 }

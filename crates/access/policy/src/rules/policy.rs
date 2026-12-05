@@ -6,6 +6,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{Deserializer, SeqAccess, Visitor};
 
+use crate::identity::Requirement;
 use crypthix_types::config::{ConfigErrorKind, parse_toml};
 
 use crate::agent::{AgentProfile, MAX_AGENT_PROFILES, RawAgent, builtin_profiles};
@@ -47,6 +48,8 @@ pub(super) struct Rule {
     /// The project root, folded, that an interpreter's grant is bound to.
     pub(super) project: Option<Vec<u8>>,
     pub(super) editor_secrets: bool,
+    /// What the program's file must show for an allow of this rule to hold (O5).
+    pub(super) integrity: Option<Requirement>,
 }
 
 /// What a policy is made of: the user's rules and the built-in patterns, each with an index.
@@ -134,6 +137,7 @@ pub(super) struct RawRule {
     pub(super) read_only: bool,
     #[serde(default)]
     pub(super) deny_under_agents: bool,
+    pub(super) integrity: Option<String>,
 }
 
 /// Reads a sequence and stops, before it keeps more, at `max` items.
@@ -417,6 +421,12 @@ impl Policy {
             class,
             project,
             editor_secrets: raw.editor_secrets,
+            integrity: match raw.integrity.as_deref() {
+                None => None,
+                Some("verity") => Some(Requirement::Verity),
+                Some("ima") => Some(Requirement::Ima),
+                Some(_) => return Err(PolicyError::Schema),
+            },
         })
     }
 

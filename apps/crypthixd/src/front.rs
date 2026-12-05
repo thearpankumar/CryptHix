@@ -58,8 +58,8 @@ pub struct Config {
     pub store_root: PathBuf,
     /// The socket (`/run/crypthix/api.sock`).
     pub socket: PathBuf,
-    /// Refuse to start where Landlock is not fully available, in any process (O2).
-    pub require_landlock: bool,
+    /// What the unit or command line requires of every process (O2, O5).
+    pub require: crate::sandbox::Require,
 }
 
 /// Who holds the connection slots: one pool for all connections and a share of it for each user.
@@ -145,6 +145,8 @@ struct Front {
     slots: Mutex<Slots>,
     /// What each process's sandbox is and lacks, for `status`: (name, what, gap).
     sandboxes: Vec<(&'static str, String, String)>,
+    /// What each executable is, for `status`: (name, what, gap); the helper's is the last.
+    binaries: Vec<(&'static str, String, String)>,
 }
 
 impl Front {
@@ -207,9 +209,16 @@ fn bind(socket: &Path, daemon_uid: u32) -> Result<UnixListener, String> {
 /// Starts the key holder (`role` `key-holder`), the mount process (`mount-server`) or the
 /// decider (`decider`), each with `exec`, and waits for it to report that it is ready.
 /// A started process: the child, the front's end of its channel and what its sandbox is.
-type Started = (std::process::Child, UnixStream, (String, String));
+type Started = (std::process::Child, UnixStream, Report);
 
-fn start_child(role: &str, root: &Path, require_landlock: bool) -> Result<Started, String> {
+/// What a process said of its sandbox and of its executable: (what, gap) each.
+type Report = ((String, String), (String, String));
+
+fn start_child(
+    role: &str,
+    root: &Path,
+    require: crate::sandbox::Require,
+) -> Result<Started, String> {
     let name = match role {
         "key-holder" => "the key holder",
         "decider" => "the decider",
@@ -219,8 +228,11 @@ fn start_child(role: &str, root: &Path, require_landlock: bool) -> Result<Starte
     let exe = std::env::current_exe().map_err(|e| format!("own path: {}", e.kind()))?;
     let mut command = Command::new(exe);
     command.arg(role).arg("--store-root").arg(root);
-    if require_landlock {
+    if require.landlock {
         command.arg(crate::sandbox::REQUIRE_LANDLOCK_ARGUMENT);
+    }
+    if require.binary {
+        command.arg(crate::binary::REQUIRE_BINARY_ARGUMENT);
     }
     let mut child = command
         .env_clear()
@@ -248,7 +260,11 @@ fn start_child(role: &str, root: &Path, require_landlock: bool) -> Result<Starte
                 text("sandbox").unwrap_or_default(),
                 text("sandbox_gap").unwrap_or_default(),
             );
-            Ok((child, mine, sandbox))
+            let binary = (
+                text("binary").unwrap_or_default(),
+                text("binary_gap").unwrap_or_default(),
+            );
+            Ok((child, mine, (sandbox, binary)))
         }
         Some(reply) => {
             let _ = child.wait();
@@ -333,6 +349,7 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
     let gaps: Vec<String> = front
         .sandboxes
         .iter()
+        .chain(&front.binaries)
         .filter(|(_, _, gap)| !gap.is_empty())
         .map(|(_, _, gap)| gap.clone())
         .collect();
@@ -370,6 +387,14 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
     for (name, what, _) in &front.sandboxes {
         fields.push((format!("sandbox_{name}"), Field::Str(what.clone())));
     }
+    // What each executable is (O5).
+    // One field: the answer holds at most 32.
+    let binaries: Vec<String> = front
+        .binaries
+        .iter()
+        .map(|(name, what, _)| format!("{name}: {what}"))
+        .collect();
+    fields.push(("binaries".to_owned(), Field::Str(binaries.join("; "))));
     fields
 }
 
@@ -570,17 +595,21 @@ fn start_watchers(
 }
 
 /// Sets the front's own sandbox and says what it is and lacks.
-fn front_sandbox(config: &Config) -> Result<(String, String), String> {
+fn front_sandbox(config: &Config) -> Result<Report, String> {
+    let finding = crate::binary::own("the front", config.require.binary)?;
     let profile = crate::sandbox::profile(
         crate::sandbox::Role::Front,
         &config.store_root,
         Some(&config.socket),
-        config.require_landlock,
+        config.require.landlock,
     );
     let applied = crate::sandbox::apply(&profile)?;
     Ok((
-        crate::sandbox::describe(&applied),
-        crate::sandbox::gap("the front", &applied).unwrap_or_default(),
+        (
+            crate::sandbox::describe(&applied),
+            crate::sandbox::gap("the front", &applied).unwrap_or_default(),
+        ),
+        (finding.what, finding.problems.join("; ")),
     ))
 }
 
@@ -636,7 +665,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     // keeps the grant; the front then drops it before it starts a thread or another process
     // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
     // and the key holder are started without it.
-    let require = config.require_landlock;
+    let require = config.require;
     let (mut decider, decider_channel, decider_box) =
         start_child("decider", &config.store_root, require)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
@@ -709,11 +738,29 @@ pub fn run(config: &Config) -> Result<(), String> {
             return Err(reason);
         }
     };
+    let helper = match crate::binary::helper(
+        std::path::Path::new(crate::binary::HELPER_EXE),
+        config.require.binary,
+    ) {
+        Ok(found) => found,
+        Err(reason) => {
+            stop_all(&mut [&mut decider, &mut mounter, &mut child]);
+            let _ = std::fs::remove_file(&config.socket);
+            return Err(reason);
+        }
+    };
     let sandboxes = vec![
-        ("front", front_box.0, front_box.1),
-        ("key_holder", holder_box.0, holder_box.1),
-        ("mount_process", mount_box.0, mount_box.1),
-        ("decider", decider_box.0, decider_box.1),
+        ("front", (front_box.0).0, (front_box.0).1),
+        ("key_holder", (holder_box.0).0, (holder_box.0).1),
+        ("mount_process", (mount_box.0).0, (mount_box.0).1),
+        ("decider", (decider_box.0).0, (decider_box.0).1),
+    ];
+    let binaries = vec![
+        ("front", (front_box.1).0, (front_box.1).1),
+        ("key_holder", (holder_box.1).0, (holder_box.1).1),
+        ("mount_process", (mount_box.1).0, (mount_box.1).1),
+        ("decider", (decider_box.1).0, (decider_box.1).1),
+        ("helper", helper.what, helper.problems.join("; ")),
     ];
     let front = Arc::new(Front {
         root,
@@ -721,6 +768,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         control: Mutex::new(control),
         slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
         sandboxes,
+        binaries,
     });
     start_watchers(
         &front,
@@ -812,6 +860,7 @@ mod tests {
             control: Mutex::new(control),
             slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
             sandboxes: Vec::new(),
+            binaries: Vec::new(),
         });
         let (client, served) = UnixStream::pair().expect("pair");
         client

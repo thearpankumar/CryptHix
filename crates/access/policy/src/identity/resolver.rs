@@ -13,7 +13,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,10 +25,10 @@ use crypthix_crypto::hash::Hasher;
 use crypthix_crypto::label::HashLabel;
 
 use crate::identity::{
-    AgentEvidence, Ancestor, Ancestry, ExeHash, ExeStat, FileId, HardeningMode, HashCache,
-    IdentityError, LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN,
-    MAX_STAT_LEN, MAX_STATUS_LEN, NamespaceIds, Placement, ProcStat, ProcStatus, ProcessIdentity,
-    ProgramId, env_markers, parse_cgroup, script_args,
+    AgentEvidence, Ancestor, Ancestry, BinaryIntegrity, ExeHash, ExeStat, FileId, HardeningMode,
+    HashCache, IdentityError, LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN,
+    MAX_ENVIRON_LEN, MAX_STAT_LEN, MAX_STATUS_LEN, NamespaceIds, Placement, ProcStat, ProcStatus,
+    ProcessIdentity, ProgramId, env_markers, parse_cgroup, script_args,
 };
 
 /// The longest chain of parents followed.
@@ -52,6 +52,17 @@ pub struct ResolverStats {
     pub cache_hits: u64,
 }
 
+/// What the kernel's IMA does: the LSM list, the policy where it can be read (root only) and the
+/// command line.
+fn read_ima() -> crypthix_hardening::verity::Ima {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    crypthix_hardening::verity::ima_state(
+        &read("/sys/kernel/security/lsm").unwrap_or_default(),
+        read("/sys/kernel/security/ima/policy").as_deref(),
+        &read("/proc/cmdline").unwrap_or_default(),
+    )
+}
+
 /// Resolves callers. It holds the daemon's own namespaces and the cache of executable hashes.
 #[derive(Debug)]
 pub struct Resolver {
@@ -60,6 +71,8 @@ pub struct Resolver {
     search: SearchCache,
     stats: ResolverStats,
     own: NamespaceIds,
+    /// What the kernel's IMA does, read when the resolver is made.
+    ima: crypthix_hardening::verity::Ima,
     /// What one resolution may hash, and what is left of it in the one that runs.
     allowance: u64,
     remaining: u64,
@@ -152,6 +165,7 @@ struct Inspected {
     program: ProgramId,
     exe_path: Vec<u8>,
     exe_protected: bool,
+    integrity: BinaryIntegrity,
     launch: LaunchFlags,
     placement: Placement,
     evidence: AgentEvidence,
@@ -442,6 +456,7 @@ impl Resolver {
             search: SearchCache::default(),
             stats: ResolverStats::default(),
             own,
+            ima: read_ima(),
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
             remaining: MAX_HASH_BYTES_PER_RESOLVE,
         })
@@ -516,6 +531,7 @@ impl Resolver {
             program,
             exe_path,
             exe_protected,
+            integrity,
             launch,
             placement,
             evidence,
@@ -540,6 +556,7 @@ impl Resolver {
             program,
             exe_path,
             exe_protected,
+            integrity,
             uids,
             cgroup: evidence.cgroup.clone(),
             ancestors,
@@ -568,6 +585,13 @@ impl Resolver {
             .map_err(|e| io_error(e.raw_os_error()))?
             .into_bytes();
         let exe_stat = stat_of(&exe_file)?;
+        // Through the descriptor the hash is read from, and only where the kernel keeps the file
+        // system itself: a FUSE or network file system answers any `ioctl` (O5, R-34 (12)).
+        let integrity = if trusted_fs {
+            BinaryIntegrity::read(exe_file.as_fd(), &self.ima)
+        } else {
+            BinaryIntegrity::NONE
+        };
         let (hash, cached) = self.exe_hash(exe_file, exe_stat, trusted_fs)?;
 
         let mut launch = LaunchFlags::none();
@@ -626,6 +650,7 @@ impl Resolver {
             program: ProgramId { file: exe_id, hash },
             exe_path,
             exe_protected: trusted_fs && exe_meta.uid() == 0 && mode_bits & 0o022 == 0,
+            integrity,
             launch,
             placement,
             evidence,
@@ -857,6 +882,70 @@ mod tests {
         let mut operands = LaunchFlags::none();
         operands.insert(LaunchFlag::UnparsedArguments);
         assert_eq!(identity.launch, operands);
+    }
+
+    #[test]
+    fn the_identity_records_the_verity_state_of_the_file_the_kernel_runs() {
+        use std::os::fd::AsFd;
+        let child = sleeper();
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(child.0.id()).expect("resolves");
+        // The same question asked of the file itself, by another descriptor: the answer is the
+        // file's, whatever its path.
+        let file = File::open(sleep_path()).expect("opens");
+        let direct = crypthix_hardening::verity::measure(file.as_fd()).expect("measures");
+        assert_eq!(identity.integrity.verity_protected(), direct.protected());
+        if let crypthix_hardening::verity::VerityState::Enabled(digest) = direct {
+            assert_eq!(identity.integrity.verity, Some(digest));
+        } else {
+            assert_eq!(identity.integrity.verity, None);
+        }
+    }
+
+    /// A copy of `sleep` with fs-verity on, in the folder `CRYPTHIX_VERITY_DIR` names (ext4 or
+    /// btrfs with the feature, in the virtual machine at phase end; the `fsverity` tool enables
+    /// it), is recorded as verity-protected with the digest the kernel measures, and the same
+    /// bytes in another file are not.
+    #[test]
+    #[ignore = "slow: run at phase end; needs a verity file system"]
+    fn a_verity_executable_is_recorded_with_its_digest_and_a_plain_copy_is_not() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::PathBuf::from(
+            std::env::var("CRYPTHIX_VERITY_DIR")
+                .expect("CRYPTHIX_VERITY_DIR names a verity file system"),
+        );
+        let sealed = dir.join(format!("sleep-verity-{}", std::process::id()));
+        let plain = dir.join(format!("sleep-plain-{}", std::process::id()));
+        for path in [&sealed, &plain] {
+            std::fs::copy(sleep_path(), path).expect("copies");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let status = Command::new("fsverity")
+            .arg("enable")
+            .arg(&sealed)
+            .status()
+            .expect("fsverity tool");
+        assert!(status.success(), "fsverity enable failed");
+        let mut resolver = Resolver::new().expect("resolver");
+        for (path, protected) in [(&sealed, true), (&plain, false)] {
+            let child = start(command(path).arg("30"));
+            let identity = resolver.resolve(child.0.id()).expect("resolves");
+            assert_eq!(identity.integrity.verity_protected(), protected, "{path:?}");
+            let file = File::open(path).expect("opens");
+            let direct = crypthix_hardening::verity::measure(file.as_fd()).expect("measures");
+            if protected {
+                assert_eq!(
+                    Some(direct),
+                    identity
+                        .integrity
+                        .verity
+                        .map(crypthix_hardening::verity::VerityState::Enabled)
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&plain);
+        let _ = std::fs::remove_file(&sealed);
     }
 
     #[test]

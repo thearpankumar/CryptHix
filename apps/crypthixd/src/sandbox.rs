@@ -16,6 +16,16 @@ use crypthix_hardening::sandbox::{Applied, Extra, Profile};
 /// there, instead of running in Degraded mode with a note (decided 2026-12-05).
 pub const REQUIRE_LANDLOCK_ARGUMENT: &str = "--require-landlock";
 
+/// What the unit or the command line requires: a process refuses to start where it is not met.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Require {
+    /// Landlock at the newest ABI in use (`--require-landlock`).
+    pub landlock: bool,
+    /// A root-owned executable that nobody else can write, with fs-verity
+    /// (`--require-binary-integrity`).
+    pub binary: bool,
+}
+
 /// The processes of the daemon.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -35,6 +45,37 @@ const DECIDER_CALLS: &[Extra] = &[Extra::DescriptorAttributes];
 
 /// The calls the front adds: it waits for the processes it started.
 const FRONT_CALLS: &[Extra] = &[Extra::WaitForChildren];
+
+impl Role {
+    /// The name a process is called in sentences.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Role::Front => "the front",
+            Role::KeyHolder => "the key holder",
+            Role::MountProcess => "the mount process",
+            Role::Decider => "the decider",
+        }
+    }
+}
+
+/// What a child process does once its other setup is done and before it reads a byte: checks its
+/// own executable (O5), then sets its sandbox (O2). Returns the fields of its start reply.
+///
+/// # Errors
+///
+/// What is required and not met, or the system's error text.
+pub fn settle(
+    role: Role,
+    store_root: &Path,
+    require: Require,
+) -> Result<Vec<(String, Field)>, String> {
+    let finding = crate::binary::own(role.name(), require.binary)?;
+    let applied = apply(&profile(role, store_root, None, require.landlock))?;
+    let mut fields = ready_fields(role.name(), &applied);
+    fields.extend(crate::binary::ready_fields(&finding));
+    Ok(fields)
+}
 
 /// The profile of `role`. `store_root` is the daemon's store; `socket` is the API socket (the
 /// front only).

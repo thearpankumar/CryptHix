@@ -141,7 +141,13 @@ impl Drop for Daemon {
 }
 
 pub(crate) fn spawn(env: &Env) -> Daemon {
+    spawn_with(env, &[])
+}
+
+/// [`spawn`] with more arguments for the daemon.
+pub(crate) fn spawn_with(env: &Env, extra: &[&str]) -> Daemon {
     let mut child = Command::new(BIN)
+        .args(extra)
         .arg("--store-root")
         .arg(&env.root)
         .arg("--socket")
