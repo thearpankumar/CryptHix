@@ -101,13 +101,14 @@ Every write goes through a fixed pipeline: **chunk (FastCDC) → compress (zstd)
 ```toml
 [[rule]]
 path = "~/vault/.ssh/**"
-allow = ["/usr/bin/ssh", "/usr/bin/git"]
+allow = ["/usr/bin/ssh", "/usr/bin/git"]   # git reads them only for fetch, push and clone
 
 [[rule]]
 path = "~/vault/**/.env*"
 allow = ["/usr/bin/python3", "/usr/bin/node"]
 deny_under_agents = true
 
+# An [[agent]] table grants code only to a tree the launcher's scope or a `hash:` proves.
 [[agent]]
 name = "claude-code"
 match_ancestor = ["claude"]

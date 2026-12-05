@@ -3,8 +3,11 @@
 //!
 //! All of it is read from `/proc` like the rest of an identity and all of it is forgeable by the
 //! process itself (a command line can be rewritten, a variable removed, a cgroup moved when the
-//! user manager delegates one), so it is used only to *deny*: a false match costs a program its
-//! secrets, a false miss is the best-effort limit of R-65.
+//! user manager delegates one), so every kind of it may *deny* (a false match costs a program its
+//! secrets, a false miss is the best-effort limit of R-65) and only the launcher's control group
+//! may *grant* (with a pinned hash, which is not evidence read from `/proc` but the program's
+//! content): a name, a path, a script argument or a variable that a program can show gives it
+//! nothing.
 
 use crate::identity::MAX_CMDLINE_LEN;
 use crate::rules::ProgramKind;

@@ -287,7 +287,7 @@ Example policy file (`/var/lib/crypthix/<vault-id>/config/policy.toml`, changed 
 ```toml
 [[rule]]
 path = "~/vault/.ssh/**"
-allow = ["/usr/bin/ssh", "/usr/bin/git"]
+allow = ["/usr/bin/ssh", "/usr/bin/git"]   # git only for its network commands (fetch, push, clone)
 
 [[rule]]
 path = "~/vault/**/.env*"
