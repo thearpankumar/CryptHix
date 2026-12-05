@@ -1102,25 +1102,27 @@ mod tests {
 
     #[test]
     fn an_answer_worked_out_under_an_older_policy_is_not_kept() {
-        let d = agents_on("version = 1\n");
-        let plain = wrapped(identity("/usr/bin/cat", 2, false));
         let allow_cat = "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/cat\"]\n";
-        // A change lands while an answer is being worked out: the hook runs between the
-        // generation read at the start and the insert at the end.
+        let d = agents_on(allow_cat);
+        let plain = wrapped(identity("/usr/bin/cat", 2, false));
+        // The rule is taken back while an answer is being worked out: the hook runs between
+        // the generation read at the start and the insert at the end.
         let once = std::sync::atomic::AtomicBool::new(true);
         d.set_test_hook(Box::new(move |d| {
             if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                d.replace_policy(Policy::parse(allow_cat.as_bytes()).expect("policy"));
+                d.replace_policy(Policy::parse(b"version = 1\n").expect("policy"));
             }
         }));
+        // The answer of the policy that was in force when the work began.
         assert_eq!(
             cached(&d, &plain, b"app/src/a.rs", Operation::Read),
-            Verdict::Ask
+            Verdict::Allow
         );
         assert_eq!(d.cache_stats().entries, 0, "the late answer was kept");
         assert_eq!(
             cached(&d, &plain, b"app/src/a.rs", Operation::Read),
-            Verdict::Allow
+            Verdict::Ask,
+            "a stale Allow was served"
         );
     }
 
