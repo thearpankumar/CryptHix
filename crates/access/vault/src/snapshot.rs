@@ -738,7 +738,7 @@ impl crate::held::HeldVault {
     ///
     /// # Errors
     ///
-    /// As [`HeldVault::snapshot_create`].
+    /// As [`crate::held::HeldVault::snapshot_create`].
     pub fn snapshot_pin(&mut self, now: u64) -> Result<SnapshotInfo, VaultError> {
         self.snapshot_create(now, true)
     }
