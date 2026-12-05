@@ -93,6 +93,16 @@ impl RootSource for VaultRootSource<'_> {
                     "a snapshot names a root from the future".into(),
                 ));
             }
+            // The root file at that number must be the one the signed record commits to: the
+            // walks read a root by number alone, so another validly signed root at that number
+            // (a second history) would keep the wrong shards.
+            read_root(
+                self.backend,
+                &self.opened.ctx,
+                named,
+                Some(&record.root_hash),
+            )
+            .map_err(|e| source_error("the root a snapshot names", &e))?;
             roots.push(named);
         }
         Ok(roots)

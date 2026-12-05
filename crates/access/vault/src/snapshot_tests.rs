@@ -29,6 +29,7 @@ use crypthix_types::backend::{
 };
 use crypthix_types::id::{DeviceSetSeq, RootSeq, SnapshotSeq};
 use crypthix_types::registry::Features;
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 use sim_fs::SimFs;
 
@@ -103,13 +104,17 @@ fn commit(rig: &Rig, opened: &mut Opened, changes: Vec<Change<'static>>, now: u6
 }
 
 fn snap(rig: &Rig, opened: &mut Opened, now: u64) -> SnapshotInfo {
+    snap_as(rig, opened, now, SnapshotOrigin::Timer)
+}
+
+fn snap_as(rig: &Rig, opened: &mut Opened, now: u64, origin: SnapshotOrigin) -> SnapshotInfo {
     create(
         opened,
         &rig.lock,
         &rig.backend,
         rig.backend.fs(),
         now,
-        false,
+        origin,
     )
     .unwrap_or_else(|e| panic!("{e}"))
 }
@@ -122,7 +127,7 @@ fn record(opened: &Opened, seq: u64, root_seq: u64, root_hash: Hash32) -> Snapsh
         root_hash,
         created_at: NOW + 50,
         device_id: opened.ctx.device_id,
-        pinned: false,
+        origin: SnapshotOrigin::Hand,
     }
 }
 
@@ -138,12 +143,12 @@ fn plant(rig: &Rig, opened: &mut Opened, record: &SnapshotRecord) {
         seq: record.seq,
         record_hash: record_hash(&file),
         created_at: record.created_at,
-        pinned: record.pinned,
+        origin: record.origin,
     });
     let log = draft(snapshot_create_details(
         record.seq.get(),
         record.root_seq,
-        false,
+        SnapshotOrigin::Hand,
     ))
     .unwrap();
     let landed = flow::commit_extras(
@@ -227,6 +232,23 @@ fn a_record_that_names_a_root_from_the_future_is_refused_by_list_restore_and_the
     };
     let error = source.pinned(opened.root.root_seq()).unwrap_err();
     assert!(format!("{error:?}").contains("future"), "{error:?}");
+}
+
+#[test]
+fn the_collector_keeps_a_root_only_if_the_record_names_its_exact_file() {
+    // The record names root 1 but with the hash of another root: restore refuses it (Binding),
+    // and so must the collector, which reads roots by number alone.
+    let (rig, mut opened) = rig("gc-hash");
+    commit(&rig, &mut opened, vec![put("a", 100)], NOW + 1);
+    commit(&rig, &mut opened, vec![put("a", 200)], NOW + 2);
+    let wrong = record(&opened, 1, 1, *opened.root.root_hash());
+    plant(&rig, &mut opened, &wrong);
+    let source = crate::gc::VaultRootSource {
+        backend: &rig.backend,
+        opened: &opened,
+    };
+    let error = source.pinned(opened.root.root_seq()).unwrap_err();
+    assert!(format!("{error:?}").contains("Binding"), "{error:?}");
 }
 
 /// A device set, signed by the vault's master key, in which the one device is revoked at root
@@ -339,36 +361,28 @@ impl Backend for HidesSnapshots<'_> {
 }
 
 #[test]
-fn a_record_name_that_is_taken_by_another_file_is_a_refusal_and_not_a_snapshot() {
+fn a_name_taken_by_another_file_is_skipped_and_a_planted_huge_name_stops_nothing() {
     let (rig, mut opened) = rig("taken");
     commit(&rig, &mut opened, vec![put("a", 100)], NOW + 1);
-    // A foreign file holds the name the next snapshot would take.
-    let _ = rig
-        .backend
-        .put(
-            &StoreKey::Snapshot(SnapshotSeq::try_new(1).unwrap()),
-            b"someone else's bytes",
-            PutMode::IfAbsent,
-        )
-        .unwrap();
-    let blind = HidesSnapshots(&rig.backend, None);
-    let roots = opened.root.root_seq();
-    let error = create(
-        &mut opened,
-        &rig.lock,
-        &blind,
-        rig.backend.fs(),
-        NOW + 2,
-        false,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("name is taken"), "{error}");
-    assert_eq!(opened.root.root_seq(), roots, "no root was written");
-    assert_eq!(read_set(&rig.backend, &opened).unwrap().len(), 0);
-    // With the folder in view the same create takes the next number and works.
-    let made = snap(&rig, &mut opened, NOW + 3);
-    assert_eq!(made.seq, 2);
+    // Foreign files hold the next name and a name near the top of the number range (security-6:
+    // a name planted in a store the user owns must not push the numbers or stop creates).
+    for number in [1, 18_446_744_073_709_551_615] {
+        let _ = rig
+            .backend
+            .put(
+                &StoreKey::Snapshot(SnapshotSeq::try_new(number).unwrap()),
+                b"someone else's bytes",
+                PutMode::IfAbsent,
+            )
+            .unwrap();
+    }
+    let made = snap(&rig, &mut opened, NOW + 2);
+    assert_eq!(
+        made.seq, 2,
+        "the taken name is skipped, the huge one ignored"
+    );
+    assert_eq!(snap(&rig, &mut opened, NOW + 3).seq, 3);
+    assert_eq!(read_set(&rig.backend, &opened).unwrap().len(), 2);
 }
 
 #[test]
@@ -382,10 +396,10 @@ fn the_set_takes_4096_snapshots_and_a_4097th_is_refused_by_create_and_by_a_whole
             seq: SnapshotSeq::try_new(n).unwrap(),
             record_hash: Hash32::try_from_bytes([u8::try_from(n % 250).unwrap() + 1; 32]).unwrap(),
             created_at: NOW + n,
-            pinned: false,
+            origin: SnapshotOrigin::Hand,
         })
         .collect();
-    let log = draft(snapshot_create_details(1, 1, false)).unwrap();
+    let log = draft(snapshot_create_details(1, 1, SnapshotOrigin::Hand)).unwrap();
     let landed = flow::commit_extras(
         &opened,
         &rig.lock,
@@ -409,14 +423,11 @@ fn the_set_takes_4096_snapshots_and_a_4097th_is_refused_by_create_and_by_a_whole
         &rig.backend,
         rig.backend.fs(),
         NOW + 4,
-        false,
+        SnapshotOrigin::Hand,
     )
     .unwrap_err()
     .to_string();
-    assert!(
-        error.contains("most snapshots") && error.contains("pinned"),
-        "{error}"
-    );
+    assert!(error.contains("most snapshots"), "{error}");
     // A whole-vault restore needs a place for the pinned snapshot of the current tree.
     commit(&rig, &mut opened, vec![put("a", 300)], NOW + 5);
     let roots_then = opened.root.root_seq();
@@ -442,6 +453,157 @@ fn the_set_takes_4096_snapshots_and_a_4097th_is_refused_by_create_and_by_a_whole
     )
     .unwrap();
     assert_eq!((one.changes, one.pre_snapshot), (1, None));
+}
+
+/// Commits a set of invented entries (the writer's to give; only a reader of records would find
+/// the hashes are not any file's), through the production commit.
+fn commit_set(rig: &Rig, opened: &mut Opened, entries: &[SnapshotEntry], now: u64) {
+    let log = draft(snapshot_create_details(1, 1, SnapshotOrigin::Hand)).unwrap();
+    let landed = flow::commit_extras(
+        opened,
+        &rig.lock,
+        &rig.backend,
+        rig.backend.fs(),
+        Vec::<Change<'static>>::new(),
+        now,
+        vec![log],
+        Extras::Snapshots(entries),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    flow::advance(opened, landed);
+}
+
+fn invented(n: u64, created_at: u64, origin: SnapshotOrigin) -> SnapshotEntry {
+    SnapshotEntry {
+        seq: SnapshotSeq::try_new(n).unwrap(),
+        record_hash: Hash32::try_from_bytes([u8::try_from(n % 250).unwrap() + 1; 32]).unwrap(),
+        created_at,
+        origin,
+    }
+}
+
+#[test]
+fn the_hourly_call_recovers_a_full_set_by_pruning_before_it_creates() {
+    // T-49: a flood of creates fills the 4,096; the hourly call must free room first.
+    let (rig, mut opened) = rig("hourly-full");
+    commit(&rig, &mut opened, vec![put("a", 100)], NOW + 1);
+    let fake: Vec<SnapshotEntry> = (1..=4_096_u64)
+        .map(|n| invented(n, NOW + n, SnapshotOrigin::Hand))
+        .collect();
+    commit_set(&rig, &mut opened, &fake, NOW + 2);
+    assert_eq!(read_set(&rig.backend, &opened).unwrap().len(), 4_096);
+    let now = NOW + 4_096 + 2 * HOURLY_GAP;
+    let done = hourly(&mut opened, &rig.lock, &rig.backend, rig.backend.fs(), now)
+        .unwrap()
+        .expect("something was due");
+    assert_eq!(
+        done.pruned.len(),
+        4_096 - 20,
+        "the hand-made ones beyond 20"
+    );
+    let made = done.created.expect("the timer snapshot was taken");
+    assert_eq!(made.seq, 4_097, "numbers are never reused");
+    assert_eq!(read_set(&rig.backend, &opened).unwrap().len(), 21);
+}
+
+#[test]
+fn the_hourly_snapshot_is_due_at_exactly_one_hour_and_a_hand_made_one_never_delays_it() {
+    let (rig, mut opened) = rig("hourly-edge");
+    commit(&rig, &mut opened, vec![put("a", 100)], NOW + 1);
+    let run = |opened: &mut Opened, now| {
+        hourly(opened, &rig.lock, &rig.backend, rig.backend.fs(), now).unwrap()
+    };
+    let first = run(&mut opened, NOW + 10).expect("due").created.unwrap();
+    assert_eq!(first.created_at, NOW + 10);
+    // A snapshot by hand just before the hour is over must not delay the timer.
+    snap_as(
+        &rig,
+        &mut opened,
+        NOW + 10 + HOURLY_GAP - 1,
+        SnapshotOrigin::Hand,
+    );
+    assert!(
+        run(&mut opened, NOW + 10 + HOURLY_GAP - 1).is_none(),
+        "one second short"
+    );
+    let second = run(&mut opened, NOW + 10 + HOURLY_GAP).expect("due at exactly an hour");
+    assert_eq!(second.created.unwrap().origin, SnapshotOrigin::Timer);
+}
+
+#[test]
+fn a_65th_pin_is_refused_retention_never_removes_a_pin_and_a_flood_keeps_the_timer_snapshot() {
+    let (rig, mut opened) = rig("pins");
+    commit(&rig, &mut opened, vec![put("a", 100)], NOW + 1);
+    // A real snapshot by hand (a restore needs a record to read), 64 pins, a timer snapshot and
+    // a flood of 30 hand-made ones.
+    let real = snap_as(&rig, &mut opened, NOW + 2, SnapshotOrigin::Hand);
+    let mut set = read_set(&rig.backend, &opened).unwrap();
+    set.extend((100..164_u64).map(|n| invented(n, NOW + n, SnapshotOrigin::Pin)));
+    set.push(invented(200, NOW + 100, SnapshotOrigin::Timer));
+    for n in 201..=230_u64 {
+        set.push(invented(n, NOW + 100 + n, SnapshotOrigin::Hand));
+    }
+    commit_set(&rig, &mut opened, &set, NOW + 3);
+    let create_pin = |opened: &mut Opened, now| {
+        create(
+            opened,
+            &rig.lock,
+            &rig.backend,
+            rig.backend.fs(),
+            now,
+            SnapshotOrigin::Pin,
+        )
+    };
+    let error = create_pin(&mut opened, NOW + 4).unwrap_err().to_string();
+    assert!(error.contains("64 pinned"), "{error}");
+    // A whole-vault restore takes a pin too, so it is refused the same way and writes no root.
+    commit(&rig, &mut opened, vec![put("a", 300)], NOW + 5);
+    let roots = opened.root.root_seq();
+    let error = restore_all(&rig, &mut opened, real.seq)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("64 pinned"), "{error}");
+    assert_eq!(opened.root.root_seq(), roots);
+    // Retention far in the future prunes the oldest hand-made ones and the timer snapshot's
+    // bucket, and never a pin.
+    let gone = prune(
+        &mut opened,
+        &rig.lock,
+        &rig.backend,
+        rig.backend.fs(),
+        NOW + 400 * 86_400,
+        Policy::DEFAULT,
+    )
+    .unwrap();
+    assert!(
+        gone.iter().all(|n| !(100..164).contains(n)),
+        "no pin was pruned: {gone:?}"
+    );
+    assert_eq!(
+        gone.len(),
+        31 - 20 + 1,
+        "the old timer one and 11 hand-made ones"
+    );
+    // The flood of hand-made ones evicts no timer snapshot that retention keeps: within the
+    // window the timer snapshot stays.
+    let (rig2, mut opened2) = self::rig("flood");
+    commit(&rig2, &mut opened2, vec![put("a", 100)], NOW + 1);
+    let mut set2 = vec![invented(1, NOW + 100, SnapshotOrigin::Timer)];
+    for n in 2..=40_u64 {
+        set2.push(invented(n, NOW + 200 + n, SnapshotOrigin::Hand));
+    }
+    commit_set(&rig2, &mut opened2, &set2, NOW + 2);
+    let gone = prune(
+        &mut opened2,
+        &rig2.lock,
+        &rig2.backend,
+        rig2.backend.fs(),
+        NOW + 400,
+        Policy::DEFAULT,
+    )
+    .unwrap();
+    assert!(!gone.contains(&1), "the timer snapshot stays: {gone:?}");
+    assert_eq!(gone.len(), 39 - 20);
 }
 
 #[test]
@@ -471,11 +633,15 @@ fn a_prune_needs_no_record_so_a_lost_one_cannot_stop_retention() {
 
 #[test]
 fn a_snapshot_is_shown_as_one_line_with_its_number_root_and_utc_time() {
-    let info = |seq, created_at, pinned| SnapshotInfo {
+    let info = |seq, created_at, pinned: bool| SnapshotInfo {
         seq,
         root_seq: 12,
         created_at,
-        pinned,
+        origin: if pinned {
+            SnapshotOrigin::Pin
+        } else {
+            SnapshotOrigin::Timer
+        },
     };
     assert_eq!(
         info(3, 1_796_601_600, false).to_string(),

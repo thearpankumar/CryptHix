@@ -400,8 +400,8 @@ fn a_daemon_that_does_not_keep_a_vault_for_the_user_is_an_error_and_never_a_sile
 }
 
 #[test]
-fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_does_not() {
-    if !can_run("snapshots_go_through_the_daemon_and_a_whole_vault_restore_does_not") {
+fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_needs_the_passphrase() {
+    if !can_run("snapshots_go_through_the_daemon_and_a_whole_vault_restore_needs_the_passphrase") {
         return;
     }
     let (root, socket) = daemon_store("cli-daemon-snap");
@@ -441,14 +441,40 @@ fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_does_not() {
     );
     assert_eq!(got.code, 0, "{}", got.err);
     assert_eq!(std::fs::read(&out).expect("read"), b"one");
-    // A whole-vault restore never goes through the daemon: with no vault in this store folder
-    // the command opens the vault itself and finds none.
+    // A whole-vault restore goes through the daemon with presence: a wrong passphrase is
+    // refused and changes nothing; the right one restores and keeps the tree as a pin.
+    std::fs::write(&source, b"two").expect("source");
+    assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
+    let denied = cli(
+        &store,
+        &daemon.socket,
+        &["restore", "--all", "--at", "2"],
+        "not the passphrase at all",
+    );
+    assert_eq!(denied.code, 1, "{}", denied.err);
     let whole = cli(
         &store,
         &daemon.socket,
-        &["restore", "--all", "--at", "1"],
+        &["restore", "--all", "--at", "2"],
+        &common::pass(),
+    );
+    assert_eq!(whole.code, 0, "{}", whole.err);
+    assert!(
+        text(&whole).starts_with("restored the whole vault from snapshot 2: 1 change"),
+        "{}",
+        text(&whole)
+    );
+    assert!(
+        text(&whole).contains("kept as pinned snapshot"),
+        "{}",
+        text(&whole)
+    );
+    let got = cli(
+        &store,
+        &daemon.socket,
+        &["get", "a", out.to_str().expect("utf8"), "--force"],
         "",
     );
-    assert_eq!(whole.code, 1, "{}", whole.err);
-    assert!(whole.err.contains("no vault"), "{}", whole.err);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert_eq!(std::fs::read(&out).expect("read"), b"one");
 }

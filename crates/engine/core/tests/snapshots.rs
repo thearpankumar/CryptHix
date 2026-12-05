@@ -17,7 +17,7 @@ use crypthix_testkit::MemoryBackend;
 use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{ShardId, SnapshotSeq};
-use crypthix_types::registry::Features;
+use crypthix_types::registry::{Features, SnapshotOrigin};
 use crypthix_types::store_key::StoreKey;
 use vault::{TestVault, committed, noise, put_owned, shard_count};
 
@@ -29,7 +29,7 @@ fn entry(n: u64) -> SnapshotEntry {
         seq: SnapshotSeq::try_new(n).expect("non-zero"),
         record_hash: Hash32::try_from_bytes([byte; 32]).expect("non-zero"),
         created_at: 1_700_000_000 + n,
-        pinned: n.is_multiple_of(5),
+        origin: SnapshotOrigin::from_code(n % 3).expect("a code"),
     }
 }
 

@@ -6,11 +6,12 @@ use crypthix_crypto::hash::Hash32;
 use crypthix_types::cbor::{Decoder, Encoder};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::SnapshotSeq;
+use crypthix_types::registry::SnapshotOrigin;
 
 use crate::blob::MetaKind;
 use crate::tree::TreeEntry;
 
-/// `[snapshot_seq, record_hash, created_at, pinned]`: one live snapshot. The tree is sorted by
+/// `[snapshot_seq, record_hash, created_at, origin]`: one live snapshot. The tree is sorted by
 /// the 8 big-endian bytes of the sequence number, so a number appears once and a reader needs
 /// no other order rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,8 +23,9 @@ pub struct SnapshotEntry {
     /// Unix seconds the record states; retention decides by it, so the record must say the same
     /// (`Binding`, checked by whoever opens the record).
     pub created_at: u64,
-    /// A pinned snapshot (one a freeze made) is never pruned by retention.
-    pub pinned: bool,
+    /// Who made it (0 timer, 1 pin, 2 hand); retention decides by it, so the record must say the
+    /// same (`Binding`).
+    pub origin: SnapshotOrigin,
 }
 
 impl SnapshotEntry {
@@ -46,14 +48,14 @@ impl TreeEntry for SnapshotEntry {
             items.uint(self.seq.get());
             items.bytes(self.record_hash.as_bytes());
             items.uint(self.created_at);
-            items.uint(u64::from(self.pinned));
+            items.uint(self.origin.code());
             Ok(())
         })
     }
 
     fn read(item: Decoder<'_>) -> Result<Self, FormatError> {
         let mut fields = item.array()?;
-        let (Some(seq), Some(hash), Some(time), Some(pinned), None) = (
+        let (Some(seq), Some(hash), Some(time), Some(origin), None) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -65,16 +67,12 @@ impl TreeEntry for SnapshotEntry {
         let seq = SnapshotSeq::try_new(seq?.uint()?)?;
         let record_hash = Hash32::try_from_bytes(hash?.bytes_exact()?)?;
         let created_at = time?.uint()?;
-        let pinned = match pinned?.uint()? {
-            0 => false,
-            1 => true,
-            _ => return Err(FormatError::Schema),
-        };
+        let origin = SnapshotOrigin::from_code(origin?.uint()?)?;
         Ok(Self {
             seq,
             record_hash,
             created_at,
-            pinned,
+            origin,
         })
     }
 }
@@ -91,7 +89,7 @@ mod tests {
             seq: SnapshotSeq::try_new(7).expect("non-zero"),
             record_hash: Hash32::try_from_bytes([9; 32]).expect("non-zero"),
             created_at: 1_700_000_000,
-            pinned: true,
+            origin: SnapshotOrigin::Pin,
         }
     }
 
@@ -116,9 +114,10 @@ mod tests {
     fn every_field_is_checked_in_item_order() {
         let ok = |seq: u64, pin: u64| read(&[uint(seq), bstr(&[9; 32]), uint(5), uint(pin)]);
         assert!(ok(1, 0).is_ok());
+        assert!(ok(1, 2).is_ok());
         assert!(ok(u64::MAX, 1).is_ok());
         assert_eq!(ok(0, 0), Err(FormatError::ZeroValue));
-        assert_eq!(ok(1, 2), Err(FormatError::Schema));
+        assert_eq!(ok(1, 3), Err(FormatError::Schema));
         let schema = Err(FormatError::Schema);
         assert_eq!(read(&[uint(1), bstr(&[9; 31]), uint(5), uint(0)]), schema);
         assert_eq!(

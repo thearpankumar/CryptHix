@@ -122,6 +122,21 @@ pub fn check(
         Request::SnapshotList => assert_eq!(method, "snapshot_list"),
         Request::SnapshotCreate => assert_eq!(method, "snapshot_create"),
         Request::SnapshotRestore { path: p, at } => check_restore(object, method, p, at),
+        Request::SnapshotRestoreAll { at, polkit } => {
+            assert_eq!(method, "snapshot_restore_all");
+            let number = |key: &str| object.get(key).and_then(serde_json::Value::as_u64);
+            match at {
+                SnapshotAt::Seq(n) => assert_eq!((Some(*n), *n >= 1), (number("seq"), true)),
+                SnapshotAt::Time(t) => assert_eq!(Some(*t), number("time")),
+            }
+            assert_eq!(
+                object
+                    .get("polkit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                *polkit
+            );
+        }
         _ => panic!("a request the harness does not know"),
     }
 }
@@ -167,6 +182,10 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
             SnapshotAt::Time(_) => (&["path", "time"], &["path", "time"]),
         },
         Request::Revoke { .. } => (&["rule", "policy"], &["rule", "policy"]),
+        Request::SnapshotRestoreAll { at, .. } => match at {
+            SnapshotAt::Seq(_) => (&["seq", "polkit"], &["seq"]),
+            SnapshotAt::Time(_) => (&["time", "polkit"], &["time"]),
+        },
         Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
         Request::AgentFeed { .. } => (&["agent"], &[]),
         Request::Review { .. } => (&["polkit"], &[]),
@@ -442,6 +461,10 @@ mod tests {
         for snapshot in [
             Request::SnapshotList,
             Request::SnapshotCreate,
+            Request::SnapshotRestoreAll {
+                at: SnapshotAt::Seq(3),
+                polkit: true,
+            },
             Request::SnapshotRestore {
                 path: "a/b".into(),
                 at: SnapshotAt::Seq(3),

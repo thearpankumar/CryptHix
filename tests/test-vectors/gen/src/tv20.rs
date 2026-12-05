@@ -363,6 +363,20 @@ fn snapshot_name_tests() -> Vec<TestCase> {
             "ignored",
         ),
         name_case(
+            "a snapshot in another directory under snapshots/ is ignored",
+            &ok,
+            "Ok",
+            "snapshots/extra/00000000000000000007.chx",
+            "ignored",
+        ),
+        name_case(
+            "a snapshot name outside snapshots/ is no snapshot",
+            &ok,
+            "Ok",
+            "keys/00000000000000000007.chx",
+            "ignored",
+        ),
+        name_case(
             "a name under snapshots/ that fits no pattern is ignored",
             &ok,
             "Ok",

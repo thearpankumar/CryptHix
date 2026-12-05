@@ -40,7 +40,8 @@ fn snapshot_create_list_and_restore_a_file_a_folder_and_the_whole_vault() {
     assert_eq!(text(&made), "snapshot 1 of root 3\n");
     let listed = text(&run(&store, &["snapshot", "list"], &pass()));
     assert!(
-        listed.starts_with("snapshot 1  root 3  20") && listed.trim_end().ends_with(" UTC"),
+        listed.starts_with("snapshot 1  root 3  20")
+            && listed.trim_end().ends_with(" UTC  by hand"),
         "{listed}"
     );
     put(&store, "d/a", b"two");

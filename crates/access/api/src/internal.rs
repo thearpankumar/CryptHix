@@ -119,6 +119,10 @@ impl HolderRequest {
                 SnapshotAt::Seq(n) => (21, false, path.as_str(), 1, *n),
                 SnapshotAt::Time(n) => (21, false, path.as_str(), 2, *n),
             },
+            Request::SnapshotRestoreAll { at, polkit } => match at {
+                SnapshotAt::Seq(n) => (22, *polkit, "", 1, *n),
+                SnapshotAt::Time(n) => (22, *polkit, "", 2, *n),
+            },
             Request::Prompts => (12, false, "", 0, 0),
             Request::Approve {
                 id,
@@ -183,7 +187,7 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if !matches!(op, 13 | 18 | 21) && (decision != 0 || id != 0) {
+        if !matches!(op, 13 | 18 | 21 | 22) && (decision != 0 || id != 0) {
             return Err(InternalError);
         }
         let request = match (op, flag, path.is_empty()) {
@@ -211,6 +215,17 @@ impl HolderRequest {
                     _ => return Err(InternalError),
                 };
                 Request::SnapshotRestore { path, at }
+            }
+            (22, polkit, true) => {
+                if id > crate::request::MAX_ID {
+                    return Err(InternalError);
+                }
+                let at = match (decision, id) {
+                    (1, seq) if seq >= 1 => SnapshotAt::Seq(seq),
+                    (2, time) => SnapshotAt::Time(time),
+                    _ => return Err(InternalError),
+                };
+                Request::SnapshotRestoreAll { at, polkit }
             }
             (13, polkit, true) => {
                 let decision = Decision::from_code(decision).ok_or(InternalError)?;
@@ -404,6 +419,14 @@ mod tests {
             Request::SnapshotRestore {
                 path: "é".repeat(MAX_PATH / 2),
                 at: SnapshotAt::Time(1_700_000_000),
+            },
+            Request::SnapshotRestoreAll {
+                at: SnapshotAt::Seq(9),
+                polkit: false,
+            },
+            Request::SnapshotRestoreAll {
+                at: SnapshotAt::Time(1_700_000_000),
+                polkit: true,
             },
             Request::Prompts,
             Request::Approve {

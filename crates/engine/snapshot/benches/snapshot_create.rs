@@ -14,6 +14,7 @@ mod common;
 use std::fs;
 use std::time::{Duration, Instant};
 
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::snapshot::create;
 
 use common::{Made, NOW, Session, fill, make, scratch};
@@ -44,7 +45,7 @@ fn measure(name: &str, files: usize) -> (Duration, u64) {
             &session.backend,
             &session.fs,
             NOW + 1 + round,
-            false,
+            SnapshotOrigin::Hand,
         )
         .expect("a snapshot");
         times.push(start.elapsed());

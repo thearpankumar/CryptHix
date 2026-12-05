@@ -1568,6 +1568,30 @@
         },
         {
           "tcId": 78,
+          "comment": "a snapshot in another directory under snapshots/ is ignored",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/extra/00000000000000000007.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 79,
+          "comment": "a snapshot name outside snapshots/ is no snapshot",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "keys/00000000000000000007.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 80,
           "comment": "a name under snapshots/ that fits no pattern is ignored",
           "flags": [
             "SnapshotName"
@@ -1581,5 +1605,5 @@
       ]
     }
   ],
-  "numberOfTests": 78
+  "numberOfTests": 80
 }

@@ -19,6 +19,7 @@ use crypthix_snapshot::Policy;
 use crypthix_store::{GcPolicy, LocalBackend, VaultDir, WriterLock};
 use crypthix_testkit::for_each_case;
 use crypthix_types::id::VaultId;
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::error::VaultError;
 use crypthix_vault::flow;
 use crypthix_vault::gc::{mark, sweep_due};
@@ -105,7 +106,7 @@ fn story(
     let fs = backend.fs();
     let gc = GcPolicy::DEFAULT;
     commit(opened, lock, backend, vec![put("big", big.to_vec())], NOW)?;
-    create(opened, lock, backend, fs, NOW + 1, false)?;
+    create(opened, lock, backend, fs, NOW + 1, SnapshotOrigin::Hand)?;
     commit(
         opened,
         lock,
@@ -114,7 +115,7 @@ fn story(
         NOW + 2,
     )?;
     // A pinned one of the tree without `big`: retention never prunes it.
-    create(opened, lock, backend, fs, NOW + 3, true)?;
+    create(opened, lock, backend, fs, NOW + 3, SnapshotOrigin::Pin)?;
     // Out of retention but for the newest root: only the snapshot keeps `big`.
     mark(opened, lock, dir, backend, fs, LATER, gc)?;
     sweep_due(opened, lock, dir, backend, fs, LATER + 2 * DAY, gc)?;
@@ -279,7 +280,15 @@ fn run_until_second_collection(
         NOW,
     )
     .expect("put");
-    create(&mut opened, lock, &backend, fs, NOW + 1, false).expect("snapshot");
+    create(
+        &mut opened,
+        lock,
+        &backend,
+        fs,
+        NOW + 1,
+        SnapshotOrigin::Hand,
+    )
+    .expect("snapshot");
     commit(
         &mut opened,
         lock,
@@ -288,7 +297,15 @@ fn run_until_second_collection(
         NOW + 2,
     )
     .expect("change");
-    create(&mut opened, lock, &backend, fs, NOW + 3, true).expect("pinned");
+    create(
+        &mut opened,
+        lock,
+        &backend,
+        fs,
+        NOW + 3,
+        SnapshotOrigin::Pin,
+    )
+    .expect("pinned");
     mark(&mut opened, lock, dir, &backend, fs, LATER, gc).expect("mark");
     sweep_due(&mut opened, lock, dir, &backend, fs, LATER + 2 * DAY, gc).expect("sweep");
     (backend,)

@@ -30,7 +30,7 @@ fn counts() -> [(&'static str, usize); 9] {
         ("Sweep", 10),
         ("VaultFile", 1),
         ("LogNames", 14),
-        ("SnapshotNames", 11),
+        ("SnapshotNames", 13),
     ]
 }
 

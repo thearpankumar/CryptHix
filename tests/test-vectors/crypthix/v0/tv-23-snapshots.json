@@ -110,7 +110,7 @@
         "M-81",
         "T-131"
       ],
-      "description": "A node of the snapshot tree: entries [seq, record hash, time, pinned] strictly increasing by the 8 big-endian bytes of the number, at most 4,096, at the level the parent says."
+      "description": "A node of the snapshot tree: entries [seq, record hash, time, origin: 0 timer, 1 pin, 2 by hand] strictly increasing by the 8 big-endian bytes of the number, at most 4,096, at the level the parent says."
     },
     "Cap": {
       "cites": [
@@ -150,7 +150,7 @@
           "rootSeq": "12",
           "rootHash": "2727272727272727272727272727272727272727272727272727272727272727",
           "createdAt": "1700000000",
-          "pinned": 0
+          "origin": 0
         },
         {
           "tcId": 2,
@@ -170,10 +170,30 @@
           "rootSeq": "12",
           "rootHash": "2727272727272727272727272727272727272727272727272727272727272727",
           "createdAt": "1700000000",
-          "pinned": 1
+          "origin": 1
         },
         {
           "tcId": 3,
+          "comment": "a snapshot made by hand",
+          "flags": [
+            "Valid"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a000000010c010000000000bb835854a72050232323232323232323232323232323232107220c2358202727272727272727272727272727272727272727272727272727272727272727241a6553f100255024242424242424242424242424242424260258202585e999c7ca5678313f9f639b2db3eb9b135a6bb19818f6fd7a88bfc054d9725840c0eac90273a993210e6edffa1fda1678e1042c1c62bc82901d2f78f3efa258b5f4574f860da0140d13fb6434d2d1612cc324da5419cf844a9569c07a2bc67907",
+            "vaultId": "23232323232323232323232323232323",
+            "signerKey": "bed7d2ab668da3efad613998f06f7abf7875f3a6b7677a9f3ce947d77d7760a6",
+            "deviceId": "24242424242424242424242424242424",
+            "lookup": "certified"
+          },
+          "expect": "Ok",
+          "seq": "7",
+          "rootSeq": "12",
+          "rootHash": "2727272727272727272727272727272727272727272727272727272727272727",
+          "createdAt": "1700000000",
+          "origin": 2
+        },
+        {
+          "tcId": 4,
           "comment": "the largest numbers, 2^64 - 1, and time 0",
           "flags": [
             "Valid"
@@ -190,10 +210,10 @@
           "rootSeq": "18446744073709551615",
           "rootHash": "2727272727272727272727272727272727272727272727272727272727272727",
           "createdAt": "0",
-          "pinned": 0
+          "origin": 0
         },
         {
-          "tcId": 4,
+          "tcId": 5,
           "comment": "an unknown non-critical key in the signed map",
           "flags": [
             "Critical"
@@ -210,10 +230,10 @@
           "rootSeq": "12",
           "rootHash": "2727272727272727272727272727272727272727272727272727272727272727",
           "createdAt": "1700000000",
-          "pinned": 0
+          "origin": 0
         },
         {
-          "tcId": 5,
+          "tcId": 6,
           "comment": "an unknown critical key in the signed map",
           "flags": [
             "Critical"
@@ -228,7 +248,7 @@
           "expect": "UnknownCritical"
         },
         {
-          "tcId": 6,
+          "tcId": 7,
           "comment": "a file of 4,097 bytes",
           "flags": [
             "Size"
@@ -243,7 +263,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 7,
+          "tcId": 8,
           "comment": "a wrong magic",
           "flags": [
             "Preamble"
@@ -258,7 +278,7 @@
           "expect": "Magic"
         },
         {
-          "tcId": 8,
+          "tcId": 9,
           "comment": "a log segment's type, 0x0B",
           "flags": [
             "Preamble"
@@ -273,7 +293,7 @@
           "expect": "NameMismatch"
         },
         {
-          "tcId": 9,
+          "tcId": 10,
           "comment": "a root file's type, 0x09",
           "flags": [
             "Preamble"
@@ -288,7 +308,52 @@
           "expect": "NameMismatch"
         },
         {
-          "tcId": 10,
+          "tcId": 11,
+          "comment": "a format version the reader does not know",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a000100010c010000000000bb835854a72050232323232323232323232323232323232107220c2358202727272727272727272727272727272727272727272727272727272727272727241a6553f100255024242424242424242424242424242424260058202585e999c7ca5678313f9f639b2db3eb9b135a6bb19818f6fd7a88bfc054d97258401dea8ec50520e3b8086603d5fcabfb451906c5ef745f09a7d4182b78e3f940b7daff115c0a551c9d44e21a33d3b5e209e4da4ba583e150a7122b2f34df385102",
+            "vaultId": "23232323232323232323232323232323",
+            "signerKey": "bed7d2ab668da3efad613998f06f7abf7875f3a6b7677a9f3ce947d77d7760a6",
+            "deviceId": "24242424242424242424242424242424",
+            "lookup": "certified"
+          },
+          "expect": "UnsupportedFormat"
+        },
+        {
+          "tcId": 12,
+          "comment": "a suite other than the pinned one",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a000000020c010000000000bb835854a72050232323232323232323232323232323232107220c2358202727272727272727272727272727272727272727272727272727272727272727241a6553f100255024242424242424242424242424242424260058202585e999c7ca5678313f9f639b2db3eb9b135a6bb19818f6fd7a88bfc054d97258401dea8ec50520e3b8086603d5fcabfb451906c5ef745f09a7d4182b78e3f940b7daff115c0a551c9d44e21a33d3b5e209e4da4ba583e150a7122b2f34df385102",
+            "vaultId": "23232323232323232323232323232323",
+            "signerKey": "bed7d2ab668da3efad613998f06f7abf7875f3a6b7677a9f3ce947d77d7760a6",
+            "deviceId": "24242424242424242424242424242424",
+            "lookup": "certified"
+          },
+          "expect": "UnsupportedSuite"
+        },
+        {
+          "tcId": 13,
+          "comment": "a struct version the reader does not know",
+          "flags": [
+            "Preamble"
+          ],
+          "inputs": {
+            "file": "894348580d0a1a0a000000010c020000000000bb835854a72050232323232323232323232323232323232107220c2358202727272727272727272727272727272727272727272727272727272727272727241a6553f100255024242424242424242424242424242424260058202585e999c7ca5678313f9f639b2db3eb9b135a6bb19818f6fd7a88bfc054d97258401dea8ec50520e3b8086603d5fcabfb451906c5ef745f09a7d4182b78e3f940b7daff115c0a551c9d44e21a33d3b5e209e4da4ba583e150a7122b2f34df385102",
+            "vaultId": "23232323232323232323232323232323",
+            "signerKey": "bed7d2ab668da3efad613998f06f7abf7875f3a6b7677a9f3ce947d77d7760a6",
+            "deviceId": "24242424242424242424242424242424",
+            "lookup": "certified"
+          },
+          "expect": "UnsupportedStruct"
+        },
+        {
+          "tcId": 14,
           "comment": "non-zero flags",
           "flags": [
             "Preamble"
@@ -303,7 +368,7 @@
           "expect": "Flags"
         },
         {
-          "tcId": 11,
+          "tcId": 15,
           "comment": "a byte too many after the body",
           "flags": [
             "Preamble"
@@ -318,7 +383,7 @@
           "expect": "TrailingBytes"
         },
         {
-          "tcId": 12,
+          "tcId": 16,
           "comment": "a file one byte short",
           "flags": [
             "Preamble"
@@ -333,7 +398,7 @@
           "expect": "Truncated"
         },
         {
-          "tcId": 13,
+          "tcId": 17,
           "comment": "an envelope of two items",
           "flags": [
             "Envelope"
@@ -348,7 +413,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 14,
+          "tcId": 18,
           "comment": "an envelope of four items",
           "flags": [
             "Envelope"
@@ -363,7 +428,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 15,
+          "tcId": 19,
           "comment": "an envelope whose first item is a number",
           "flags": [
             "Envelope"
@@ -378,7 +443,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 16,
+          "tcId": 20,
           "comment": "a signer the lookup does not know",
           "flags": [
             "Signer"
@@ -393,7 +458,7 @@
           "expect": "CertChain"
         },
         {
-          "tcId": 17,
+          "tcId": 21,
           "comment": "no certified key at all",
           "flags": [
             "Signer"
@@ -408,7 +473,7 @@
           "expect": "CertChain"
         },
         {
-          "tcId": 18,
+          "tcId": 22,
           "comment": "a bit of the body changed",
           "flags": [
             "Signature"
@@ -423,7 +488,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 19,
+          "tcId": 23,
           "comment": "a bit of the signature changed",
           "flags": [
             "Signature"
@@ -438,7 +503,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 20,
+          "tcId": 24,
           "comment": "signed under the manifest label",
           "flags": [
             "Signature",
@@ -454,7 +519,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 21,
+          "tcId": 25,
           "comment": "signed with the context of a root file",
           "flags": [
             "Signature",
@@ -470,7 +535,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 22,
+          "tcId": 26,
           "comment": "another key's signature under the certified key's ID",
           "flags": [
             "Signature"
@@ -485,7 +550,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 23,
+          "tcId": 27,
           "comment": "a signed body whose keys are not in order",
           "flags": [
             "Body"
@@ -500,7 +565,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 24,
+          "tcId": 28,
           "comment": "a signed body with no vault",
           "flags": [
             "Body"
@@ -515,7 +580,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 25,
+          "tcId": 29,
           "comment": "a signed body with no sequence number",
           "flags": [
             "Body"
@@ -530,7 +595,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 26,
+          "tcId": 30,
           "comment": "a signed body with no root sequence number",
           "flags": [
             "Body"
@@ -545,7 +610,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 27,
+          "tcId": 31,
           "comment": "a signed body with no root hash",
           "flags": [
             "Body"
@@ -560,7 +625,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 28,
+          "tcId": 32,
           "comment": "a signed body with no time",
           "flags": [
             "Body"
@@ -575,7 +640,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 29,
+          "tcId": 33,
           "comment": "a signed body with no device",
           "flags": [
             "Body"
@@ -590,8 +655,8 @@
           "expect": "Schema"
         },
         {
-          "tcId": 30,
-          "comment": "a signed body with no pinned flag",
+          "tcId": 34,
+          "comment": "a signed body with no origin",
           "flags": [
             "Body"
           ],
@@ -605,13 +670,13 @@
           "expect": "Schema"
         },
         {
-          "tcId": 31,
-          "comment": "a pinned flag of 2",
+          "tcId": 35,
+          "comment": "an origin of 3",
           "flags": [
             "Body"
           ],
           "inputs": {
-            "file": "894348580d0a1a0a000000010c010000000000bb835854a72050232323232323232323232323232323232107220c2358202727272727272727272727272727272727272727272727272727272727272727241a6553f100255024242424242424242424242424242424260258202585e999c7ca5678313f9f639b2db3eb9b135a6bb19818f6fd7a88bfc054d9725840c0eac90273a993210e6edffa1fda1678e1042c1c62bc82901d2f78f3efa258b5f4574f860da0140d13fb6434d2d1612cc324da5419cf844a9569c07a2bc67907",
+            "file": "894348580d0a1a0a000000010c010000000000bb835854a72050232323232323232323232323232323232107220c2358202727272727272727272727272727272727272727272727272727272727272727241a6553f100255024242424242424242424242424242424260358202585e999c7ca5678313f9f639b2db3eb9b135a6bb19818f6fd7a88bfc054d972584059d3de88864cbfa4e7424d75e011154439ac11c45806c1809c46229d35de00c5a1f026717463842e623218639f9120088f9efb7132def51dc7bae7fd983f840d",
             "vaultId": "23232323232323232323232323232323",
             "signerKey": "bed7d2ab668da3efad613998f06f7abf7875f3a6b7677a9f3ce947d77d7760a6",
             "deviceId": "24242424242424242424242424242424",
@@ -620,7 +685,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 32,
+          "tcId": 36,
           "comment": "a vault ID of 15 bytes",
           "flags": [
             "Body"
@@ -635,7 +700,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 33,
+          "tcId": 37,
           "comment": "a root hash of 31 bytes",
           "flags": [
             "Body"
@@ -650,7 +715,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 34,
+          "tcId": 38,
           "comment": "a sequence number that is a byte string",
           "flags": [
             "Body"
@@ -665,7 +730,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 35,
+          "tcId": 39,
           "comment": "a body that is an array",
           "flags": [
             "Body"
@@ -680,7 +745,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 36,
+          "tcId": 40,
           "comment": "sequence number 0",
           "flags": [
             "Body",
@@ -696,7 +761,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 37,
+          "tcId": 41,
           "comment": "root sequence number 0",
           "flags": [
             "Body",
@@ -712,7 +777,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 38,
+          "tcId": 42,
           "comment": "a root hash of zeros",
           "flags": [
             "Body",
@@ -728,7 +793,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 39,
+          "tcId": 43,
           "comment": "a device of zeros",
           "flags": [
             "Body",
@@ -744,7 +809,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 40,
+          "tcId": 44,
           "comment": "a vault of zeros",
           "flags": [
             "Body",
@@ -760,7 +825,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 41,
+          "tcId": 45,
           "comment": "a record of another vault",
           "flags": [
             "Binding"
@@ -775,7 +840,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 42,
+          "tcId": 46,
           "comment": "a record whose signer certifies another device",
           "flags": [
             "Binding"
@@ -795,7 +860,7 @@
       "type": "SnapshotNode",
       "tests": [
         {
-          "tcId": 43,
+          "tcId": 47,
           "comment": "a leaf of one",
           "flags": [
             "Node"
@@ -808,7 +873,7 @@
           "count": 1
         },
         {
-          "tcId": 44,
+          "tcId": 48,
           "comment": "a leaf of three",
           "flags": [
             "Node"
@@ -821,7 +886,7 @@
           "count": 3
         },
         {
-          "tcId": 45,
+          "tcId": 49,
           "comment": "the largest number, 2^64 - 1, pinned",
           "flags": [
             "Node"
@@ -834,7 +899,7 @@
           "count": 1
         },
         {
-          "tcId": 46,
+          "tcId": 50,
           "comment": "numbers 1 and 2^63, in order of their 8 big-endian bytes",
           "flags": [
             "Node"
@@ -847,7 +912,7 @@
           "count": 2
         },
         {
-          "tcId": 47,
+          "tcId": 51,
           "comment": "an inner node of two children, counted by theirs",
           "flags": [
             "Node"
@@ -860,7 +925,7 @@
           "count": 12
         },
         {
-          "tcId": 48,
+          "tcId": 52,
           "comment": "a node of exactly 4,096 snapshots",
           "flags": [
             "Node",
@@ -875,7 +940,7 @@
           "count": 4096
         },
         {
-          "tcId": 49,
+          "tcId": 53,
           "comment": "a node of 4,097 snapshots",
           "flags": [
             "Node",
@@ -889,7 +954,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 50,
+          "tcId": 54,
           "comment": "a number that is not above the one before",
           "flags": [
             "Node"
@@ -901,7 +966,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 51,
+          "tcId": 55,
           "comment": "the same number twice",
           "flags": [
             "Node"
@@ -913,7 +978,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 52,
+          "tcId": 56,
           "comment": "children whose first numbers are not increasing",
           "flags": [
             "Node"
@@ -925,7 +990,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 53,
+          "tcId": 57,
           "comment": "a node that says level 1 where level 0 is expected",
           "flags": [
             "Node"
@@ -937,7 +1002,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 54,
+          "tcId": 58,
           "comment": "a leaf read as level 1",
           "flags": [
             "Node"
@@ -949,7 +1014,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 55,
+          "tcId": 59,
           "comment": "number 0",
           "flags": [
             "Node"
@@ -961,7 +1026,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 56,
+          "tcId": 60,
           "comment": "a record hash of zeros",
           "flags": [
             "Node"
@@ -973,8 +1038,8 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 57,
-          "comment": "a pinned flag of 2",
+          "tcId": 61,
+          "comment": "an origin of 2, by hand",
           "flags": [
             "Node"
           ],
@@ -982,10 +1047,23 @@
             "level": 0,
             "cbor": "a2200021818401582009090909090909090909090909090909090909090909090909090909090909090502"
           },
+          "expect": "Ok",
+          "count": 1
+        },
+        {
+          "tcId": 62,
+          "comment": "an origin of 3",
+          "flags": [
+            "Node"
+          ],
+          "inputs": {
+            "level": 0,
+            "cbor": "a2200021818401582009090909090909090909090909090909090909090909090909090909090909090503"
+          },
           "expect": "Schema"
         },
         {
-          "tcId": 58,
+          "tcId": 63,
           "comment": "a record hash of 31 bytes",
           "flags": [
             "Node"
@@ -997,7 +1075,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 59,
+          "tcId": 64,
           "comment": "an entry of three items",
           "flags": [
             "Node"
@@ -1009,7 +1087,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 60,
+          "tcId": 65,
           "comment": "an entry of five items",
           "flags": [
             "Node"
@@ -1021,7 +1099,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 61,
+          "tcId": 66,
           "comment": "an entry that is a map",
           "flags": [
             "Node"
@@ -1033,7 +1111,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 62,
+          "tcId": 67,
           "comment": "a number that is a byte string",
           "flags": [
             "Node"
@@ -1045,14 +1123,14 @@
           "expect": "Schema"
         },
         {
-          "tcId": 63,
-          "comment": "the first bad entry decides: a zero number before a bad pinned flag",
+          "tcId": 68,
+          "comment": "the first bad entry decides: a zero number before a bad origin",
           "flags": [
             "Node"
           ],
           "inputs": {
             "level": 0,
-            "cbor": "a22000218284005820090909090909090909090909090909090909090909090909090909090909090905008401582009090909090909090909090909090909090909090909090909090909090909090502"
+            "cbor": "a22000218284005820090909090909090909090909090909090909090909090909090909090909090905008401582009090909090909090909090909090909090909090909090909090909090909090503"
           },
           "expect": "ZeroValue"
         }
@@ -1062,7 +1140,7 @@
       "type": "SnapshotSet",
       "tests": [
         {
-          "tcId": 64,
+          "tcId": 69,
           "comment": "a count that is the entries'",
           "flags": [
             "Set"
@@ -1075,7 +1153,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 65,
+          "tcId": 70,
           "comment": "a count one above the entries'",
           "flags": [
             "Set"
@@ -1088,7 +1166,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 66,
+          "tcId": 71,
           "comment": "a count one below the entries'",
           "flags": [
             "Set"
@@ -1101,7 +1179,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 67,
+          "tcId": 72,
           "comment": "a count of zero",
           "flags": [
             "Set"
@@ -1114,7 +1192,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 68,
+          "tcId": 73,
           "comment": "a count of 4,097",
           "flags": [
             "Set"
@@ -1127,7 +1205,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 69,
+          "tcId": 74,
           "comment": "a count of 2^64 - 1",
           "flags": [
             "Set"
@@ -1140,7 +1218,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 70,
+          "tcId": 75,
           "comment": "a count of 4,096 for three entries",
           "flags": [
             "Set"
@@ -1155,5 +1233,5 @@
       ]
     }
   ],
-  "numberOfTests": 70
+  "numberOfTests": 75
 }

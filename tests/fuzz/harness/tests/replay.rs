@@ -31,7 +31,7 @@ const MIN_SEEDS: [(&str, usize); 42] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
-    ("store_key", 44),
+    ("store_key", 64),
     ("config_toml", 5),
     ("id_text", 30),
     ("cli_args", 21),
@@ -81,10 +81,10 @@ const MIN_SEEDS: [(&str, usize); 42] = [
     ("job_open", 89),
     // TV-19: every segment file of the set, each rule of an entry and of a segment broken once.
     ("log_segment", 115),
-    ("snapshot_open", 89),
+    ("snapshot_open", 98),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
-    ("api_message", 98),
+    ("api_message", 101),
     // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
     // their own inputs, at their limits and one over.
     ("policy_toml", 0),
@@ -730,9 +730,11 @@ fn snapshot_open_on_inputs_that_open() {
         "tv-23-0002-record",
         "tv-23-0003-record",
         "tv-23-0004-record",
-        "tv-23-0004-signed",
+        "tv-23-0005-record",
+        "tv-23-0005-signed",
         "tv-23-entry-entry",
         "tv-23-entry-pinned",
+        "tv-23-entry-origin-2",
         "tv-23-entry-largest",
     ] {
         assert!(accepted(name), "{name} should open");
@@ -740,14 +742,14 @@ fn snapshot_open_on_inputs_that_open() {
     // And each rule broken once: an unknown critical key, a file over the limit, a changed bit of
     // the body or the signature, and entries with a zero, a short hash and a wrong shape.
     for name in [
-        "tv-23-0005-record",
-        "tv-23-0005-signed",
         "tv-23-0006-record",
-        "tv-23-0018-record",
-        "tv-23-0019-record",
+        "tv-23-0006-signed",
+        "tv-23-0007-record",
+        "tv-23-0022-record",
+        "tv-23-0023-record",
         "tv-23-entry-zero-number",
         "tv-23-entry-zero-hash",
-        "tv-23-entry-pinned-2",
+        "tv-23-entry-origin-3",
         "tv-23-entry-short-hash",
         "tv-23-entry-three-items",
         "tv-23-entry-five-items",

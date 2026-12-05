@@ -205,7 +205,7 @@ const CLI_ARGS: [(&str, &str); 21] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 51] = [
+const API_MESSAGES: [(&str, &str); 54] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -329,6 +329,18 @@ const API_MESSAGES: [(&str, &str); 51] = [
     (
         "snapshot-restore-empty-path",
         r#"{"id":36,"method":"snapshot_restore","path":"","seq":1}"#,
+    ),
+    (
+        "snapshot-restore-all-seq",
+        r#"{"id":37,"method":"snapshot_restore_all","seq":7}"#,
+    ),
+    (
+        "snapshot-restore-all-polkit",
+        r#"{"id":38,"method":"snapshot_restore_all","time":1700000000,"polkit":true}"#,
+    ),
+    (
+        "snapshot-restore-all-bad",
+        r#"{"id":39,"method":"snapshot_restore_all","seq":0}"#,
     ),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),

@@ -24,6 +24,7 @@ use crate::hardening;
 use crate::init::{InitParams, init_into};
 use crate::secret_input::{self, MIN_BITS};
 use crate::session::{Opened, Trust, hex, open_vault, parse_hex16};
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::read;
 use crypthix_vault::snapshot::{At, RestoreScope};
 
@@ -38,7 +39,8 @@ pub(crate) fn now() -> u64 {
 
 /// Whether a daemon that answers takes the command: everything but the usage text, `init`, which
 /// makes the vault, and `secrets import`, which needs the vault's writer lock and the passphrase
-/// in this process (R-45).
+/// in this process (R-45). A whole-vault restore goes through it too, with presence: the
+/// passphrase travels as a pipe, as for an `always` answer (E11, A14).
 fn goes_through_daemon(command: &Command) -> bool {
     !matches!(
         command,
@@ -46,8 +48,6 @@ fn goes_through_daemon(command: &Command) -> bool {
             | Command::Init { .. }
             | Command::SecretsImport { .. }
             | Command::AgentRun { .. }
-            // A whole-vault restore removes files; it is no request of the daemon (E11, A14).
-            | Command::Restore { path: None, .. }
     )
 }
 
@@ -741,7 +741,7 @@ fn snapshot_create(global: &Global, out: &mut dyn Write) -> Result<(), CliError>
         &session.backend,
         &session.fs,
         now(),
-        /* pinned */ false,
+        SnapshotOrigin::Hand,
     )?;
     say(out, &snapshot_made_text(made.seq, made.root_seq))
 }
@@ -781,7 +781,7 @@ fn restore(
     )?;
     say(
         out,
-        &restored_text(path, at, done.root_seq, done.changes, done.pre_snapshot),
+        &restored_text(path, at, done.root_seq, done.changes, done.pre_snapshot, 0),
     )
 }
 
@@ -792,6 +792,7 @@ pub(crate) fn restored_text(
     root: Option<u64>,
     changes: u64,
     pre_snapshot: Option<u64>,
+    left: u64,
 ) -> String {
     let what = path.unwrap_or("the whole vault");
     let from = match at {
@@ -805,7 +806,17 @@ pub(crate) fn restored_text(
     let kept = pre_snapshot.map_or_else(String::new, |n| {
         format!("; the tree as it was is kept as pinned snapshot {n}")
     });
-    format!("restored {what} from {from}: {changes} change{plural} (root {root}){kept}\n")
+    let left = if left == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {left} entr{} the snapshot lacks {} left in place (the daemon deletes nothing: \
+             use --direct to remove them)",
+            if left == 1 { "y" } else { "ies" },
+            if left == 1 { "was" } else { "were" },
+        )
+    };
+    format!("restored {what} from {from}: {changes} change{plural} (root {root}){kept}{left}\n")
 }
 
 fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliError> {

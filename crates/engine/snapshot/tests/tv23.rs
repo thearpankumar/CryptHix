@@ -27,8 +27,8 @@ struct Group {
 
 /// The groups of TV-23 and their sizes; the other two are run by `crypthix-core`.
 const GROUPS: [(&str, usize); 3] = [
-    ("SnapshotRecord", 42),
-    ("SnapshotNode", 21),
+    ("SnapshotRecord", 46),
+    ("SnapshotNode", 22),
     ("SnapshotSet", 7),
 ];
 
@@ -120,8 +120,8 @@ fn every_record_opens_or_fails_as_the_vector_says() {
                     "tc {id}: {comment}"
                 );
                 assert_eq!(
-                    u64::from(record.pinned),
-                    test["pinned"].as_u64().expect("pinned"),
+                    record.origin.code(),
+                    test["origin"].as_u64().expect("origin"),
                     "tc {id}: {comment}"
                 );
             }

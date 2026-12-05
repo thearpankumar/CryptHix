@@ -270,6 +270,20 @@ fn the_key_holder_takes_snapshots_on_its_own_and_on_request_and_restores_a_path(
         Value::Int(n) => u64::try_from(n).unwrap(),
         ref other => panic!("{other:?}"),
     };
+    // A second one by hand within the minute is refused, and a whole-vault restore without
+    // presence is refused too and changes nothing.
+    let again = client.call(&Request::SnapshotCreate, &[]).expect("answers");
+    assert!(!again.ok && again.code == "refused", "{again:?}");
+    let all = client
+        .call(
+            &Request::SnapshotRestoreAll {
+                at: SnapshotAt::Seq(seq),
+                polkit: true,
+            },
+            &[],
+        )
+        .expect("answers");
+    assert!(!all.ok && all.code == "refused", "{all:?}");
     assert!(put(&mut client, &work, "a.txt", b"two").ok);
     let restored = client
         .call(

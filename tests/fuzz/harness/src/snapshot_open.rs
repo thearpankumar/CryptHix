@@ -136,6 +136,12 @@ fn signed_body(body: &[u8]) {
     };
     match open(&file) {
         Ok(record) => {
+            // The signed body is a document a second reader accepts, with the record's own
+            // numbers in it (the oracle reads the same CBOR as the code does).
+            assert!(
+                accepts(body, &OracleLimits::FS_11),
+                "a record read from a body the oracle refuses"
+            );
             let written = seal_record(&record, &signer()).expect("a record can be written");
             assert!(written.len() <= file.len(), "a written record grew");
             assert_eq!(

@@ -2,14 +2,16 @@
 //!
 //! The buckets are natural periods of the Unix clock, as restic's `forget` uses them: a snapshot
 //! stays if it is the newest of its hour, day or week and the period is inside the policy's
-//! window. A pinned snapshot (one a freeze made) stays whatever the clock says, and a snapshot
-//! dated after `now` is never pruned and never wins a bucket, since its date is a claim of the
+//! window. Only the key holder's timer fills them. A pinned snapshot (one a freeze made) stays
+//! whatever the clock says, a snapshot made by hand is kept by count in a bucket of its own, and
+//! a snapshot dated after `now` is never pruned and never wins a bucket, since its date is a claim of the
 //! signer's clock (AS-8) and must not push out one that is real.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crypthix_types::id::SnapshotSeq;
+use crypthix_types::registry::SnapshotOrigin;
 
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
@@ -69,28 +71,34 @@ impl Policy {
     }
 }
 
-/// The most pinned snapshots retention keeps: the newest ones. Older pins are pruned, so pins
-/// (which age never prunes) cannot fill the set of 4,096 and stop the hourly snapshot (T-49).
+/// The most pinned snapshots a vault holds. A pin is never pruned, so the cap is what keeps pins
+/// from filling the set of 4,096 and stopping the hourly snapshot (T-49): a create of a 65th pin
+/// is refused with a clear error, and removing a pin is E17's protected action.
 pub const MAX_PINNED: u64 = 64;
 
-/// A snapshot as retention sees it.
-type Item = (SnapshotSeq, u64, bool);
+/// The most snapshots made by hand that retention keeps: the newest, by count, whatever their age,
+/// outside the hourly, daily and weekly buckets that only the timer fills.
+pub const MAX_HAND: u64 = 20;
 
-/// The snapshots to prune at `now`: every one that is not pinned, not dated after `now` and not
-/// the newest of an hour, day or week that the policy still keeps, and every pin beyond the
-/// newest [`MAX_PINNED`]. `snapshots` are
-/// `(sequence number, created_at, pinned)`; their order does not matter. Equal times are
-/// decided by the higher sequence number, so the answer never depends on the input order.
+/// A snapshot as retention sees it.
+type Item = (SnapshotSeq, u64, SnapshotOrigin);
+
+/// The snapshots to prune at `now`: a snapshot of the timer that is not the newest of an hour,
+/// day or week that the policy still keeps, and a snapshot made by hand beyond the newest
+/// [`MAX_HAND`]. A pin is never pruned, and a snapshot dated after `now` is left alone.
+/// `snapshots` are `(sequence number, created_at, origin)`; their order does not matter. Equal
+/// times are decided by the higher sequence number, so the answer never depends on the input
+/// order.
 #[must_use]
 pub fn plan_prune(
-    snapshots: &[(SnapshotSeq, u64, bool)],
+    snapshots: &[(SnapshotSeq, u64, SnapshotOrigin)],
     now: u64,
     policy: Policy,
 ) -> Vec<SnapshotSeq> {
-    let past: Vec<Item> = snapshots
+    let timer: Vec<Item> = snapshots
         .iter()
         .copied()
-        .filter(|(_, created, _)| *created <= now)
+        .filter(|(_, created, origin)| *created <= now && *origin == SnapshotOrigin::Timer)
         .collect();
     let mut keep: BTreeSet<SnapshotSeq> = BTreeSet::new();
     let rules: [(u64, u64); 3] = [
@@ -99,28 +107,28 @@ pub fn plan_prune(
         (7 * DAY, policy.weekly_weeks),
     ];
     for (period, count) in rules {
-        keep.extend(newest_per_bucket(&past, now, period, count));
+        keep.extend(newest_per_bucket(&timer, now, period, count));
     }
-    // The newest pins stay; a pin dated after `now` is left alone like any future-dated one.
-    let mut pins: Vec<(u64, SnapshotSeq)> = past
+    // The newest hand-made ones stay, by count; they never count in a time bucket.
+    let mut hand: Vec<(u64, SnapshotSeq)> = snapshots
         .iter()
-        .filter(|(_, _, pinned)| *pinned)
+        .filter(|(_, created, origin)| *created <= now && *origin == SnapshotOrigin::Hand)
         .map(|(seq, created, _)| (*created, *seq))
         .collect();
-    pins.sort_unstable_by(|a, b| b.cmp(a));
-    let old_pins: BTreeSet<SnapshotSeq> = pins
+    hand.sort_unstable_by(|a, b| b.cmp(a));
+    let old_hand: BTreeSet<SnapshotSeq> = hand
         .iter()
-        .skip(usize::try_from(MAX_PINNED).unwrap_or(usize::MAX))
+        .skip(usize::try_from(MAX_HAND).unwrap_or(usize::MAX))
         .map(|(_, seq)| *seq)
         .collect();
     snapshots
         .iter()
-        .filter(|(seq, created, pinned)| {
+        .filter(|(seq, created, origin)| {
             *created <= now
-                && if *pinned {
-                    old_pins.contains(seq)
-                } else {
-                    !keep.contains(seq)
+                && match origin {
+                    SnapshotOrigin::Timer => !keep.contains(seq),
+                    SnapshotOrigin::Hand => old_hand.contains(seq),
+                    _ => false,
                 }
         })
         .map(|(seq, _, _)| *seq)
@@ -173,7 +181,17 @@ mod tests {
     }
 
     fn pruned(list: &[(u64, u64, bool)], now: u64, policy: Policy) -> Vec<u64> {
-        let items: Vec<_> = list.iter().map(|(s, t, p)| (seq(*s), *t, *p)).collect();
+        let items: Vec<_> = list
+            .iter()
+            .map(|(s, t, pin)| {
+                let origin = if *pin {
+                    SnapshotOrigin::Pin
+                } else {
+                    SnapshotOrigin::Timer
+                };
+                (seq(*s), *t, origin)
+            })
+            .collect();
         let mut out: Vec<u64> = plan_prune(&items, now, policy)
             .iter()
             .map(|s| s.get())
@@ -249,19 +267,44 @@ mod tests {
     }
 
     #[test]
-    fn pins_beyond_the_newest_cap_are_pruned_so_they_cannot_fill_the_set() {
-        // T-49: a pinned snapshot is never pruned by age, but a flood of pins must not fill the
-        // 4,096 places: the oldest pins past the cap go, the newest `MAX_PINNED` stay.
+    fn a_pin_is_never_pruned_however_many_there_are() {
+        // T-49: pins are capped when they are made (`MAX_PINNED`, refused by the vault), and
+        // retention never removes one: a flood of newer pins must not evict an older clean pin.
         let list: Vec<(u64, u64, bool)> = (1..=MAX_PINNED + 3)
             .map(|n| (n, NOW - 1000 + n, true))
             .collect();
-        assert_eq!(pruned(&list, NOW, Policy::DEFAULT), vec![1, 2, 3]);
-        let few: Vec<(u64, u64, bool)> =
-            (1..=MAX_PINNED).map(|n| (n, at(24 * 400), true)).collect();
-        assert!(
-            pruned(&few, NOW, Policy::DEFAULT).is_empty(),
-            "the cap itself stays"
-        );
+        assert_eq!(pruned(&list, NOW, Policy::DEFAULT), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn hand_made_snapshots_are_kept_by_count_outside_the_buckets() {
+        let hand = |n: u64, when: u64| (seq(n), when, SnapshotOrigin::Hand);
+        let timer = |n: u64, when: u64| (seq(n), when, SnapshotOrigin::Timer);
+        let gone = |list: &[Item]| {
+            let mut out: Vec<u64> = plan_prune(list, NOW, Policy::DEFAULT)
+                .iter()
+                .map(|s| s.get())
+                .collect();
+            out.sort_unstable();
+            out
+        };
+        // A flood of 30 hand-made snapshots in the last hour and a timer snapshot of the same
+        // hour: the timer one stays whatever the flood does (p2: a create never evicts one that
+        // retention keeps), and the oldest 10 hand-made ones go.
+        let mut list: Vec<Item> = (1..=30).map(|n| hand(n, NOW - 100 + n)).collect();
+        list.push(timer(31, NOW - 200));
+        assert_eq!(gone(&list), (1..=10).collect::<Vec<u64>>());
+        // Exactly the cap stays, however old.
+        let exact: Vec<Item> = (1..=MAX_HAND).map(|n| hand(n, at(24 * 400))).collect();
+        assert_eq!(gone(&exact), Vec::<u64>::new());
+        // Hand-made ones never count in a bucket: the timer snapshot is not the newest of its
+        // hour when a hand-made one is newer, and still stays.
+        let both = [timer(1, NOW - 3000), hand(2, NOW - 10)];
+        assert_eq!(gone(&both), Vec::<u64>::new());
+        // A hand-made snapshot dated after `now` is left alone and does not count.
+        let mut future: Vec<Item> = (1..=MAX_HAND).map(|n| hand(n, NOW - 100 + n)).collect();
+        future.push(hand(99, NOW + 10 * DAY));
+        assert_eq!(gone(&future), Vec::<u64>::new());
     }
 
     #[test]

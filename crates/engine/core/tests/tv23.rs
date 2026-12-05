@@ -12,19 +12,21 @@
 mod common;
 
 use common::{VectorSet, comment, expect};
-use crypthix_core::root::MAX_SNAPSHOTS;
+use crypthix_core::error::ReadError;
+use crypthix_core::read::checked_snapshot_count;
 use crypthix_core::table::{BlobRef, SnapshotEntry};
 use crypthix_core::tree::{TreeEntry, node_count};
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::cbor::{Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::SnapshotSeq;
+use crypthix_types::registry::SnapshotOrigin;
 use serde_json::Value;
 
 const FILE: &str = "crypthix/v0/tv-23-snapshots.json";
 const GROUPS: [(&str, usize); 3] = [
-    ("SnapshotRecord", 42),
-    ("SnapshotNode", 21),
+    ("SnapshotRecord", 46),
+    ("SnapshotNode", 22),
     ("SnapshotSet", 7),
 ];
 
@@ -45,7 +47,7 @@ fn sequence(count: usize) -> Vec<u8> {
                             seq: SnapshotSeq::try_new(i)?,
                             record_hash: Hash32::try_from_bytes([byte; 32])?,
                             created_at: 1_700_000_000 + i,
-                            pinned: i % 5 == 0,
+                            origin: SnapshotOrigin::from_code(i % 3)?,
                         }
                         .write(e)?;
                     }
@@ -68,22 +70,17 @@ fn node(test: &Value) -> Result<u64, FormatError> {
     node_count::<SnapshotEntry, BlobRef>(&bytes, level, None)
 }
 
+/// The set's count rules are the reader's own function, so the vectors fail when it changes.
 fn set(test: &Value) -> Result<u64, FormatError> {
     let count: u64 = common::text(test, "rootCount")
         .parse()
         .expect("a decimal text");
-    if usize::try_from(count).map_or(true, |count| count > MAX_SNAPSHOTS) {
-        return Err(FormatError::Limit);
-    }
-    if count == 0 {
-        return Err(FormatError::ZeroValue);
-    }
-    let found = node(test)?;
-    if found == count {
-        Ok(found)
-    } else {
-        Err(FormatError::Merkle)
-    }
+    checked_snapshot_count(count, || node(test).map_err(ReadError::from)).map_err(|error| {
+        match error {
+            ReadError::Format(format) => format,
+            other => panic!("not a format error: {other:?}"),
+        }
+    })
 }
 
 fn check(test: &Value, result: Result<u64, FormatError>) {

@@ -9,5 +9,5 @@
 mod policy;
 mod record;
 
-pub use policy::{MAX_PINNED, Policy, PolicyError, plan_prune};
+pub use policy::{MAX_HAND, MAX_PINNED, Policy, PolicyError, plan_prune};
 pub use record::{CertifiedKey, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record};

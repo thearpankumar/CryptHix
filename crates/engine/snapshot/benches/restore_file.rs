@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_core::write::Change;
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::flow;
 use crypthix_vault::read::read_file;
 use crypthix_vault::snapshot::{At, RestoreScope, create, restore};
@@ -69,7 +70,7 @@ fn main() {
             &session.backend,
             &session.fs,
             now + 2,
-            false,
+            SnapshotOrigin::Hand,
         )
         .expect("a snapshot");
         drop(session);

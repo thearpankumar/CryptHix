@@ -8,7 +8,7 @@ use crypthix_types::cbor::{Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{DeviceId, KeyId, SnapshotSeq, VaultId};
 use crypthix_types::preamble::Preamble;
-use crypthix_types::registry::FileType;
+use crypthix_types::registry::{FileType, SnapshotOrigin};
 
 /// The most bytes a record file may have: the body is a few hundred bytes, so a file longer
 /// than this is refused before anything is decoded (`Limit`, FS-11).
@@ -29,8 +29,8 @@ pub struct SnapshotRecord {
     pub created_at: u64,
     /// The device that signed it.
     pub device_id: DeviceId,
-    /// A snapshot a freeze made, which retention never prunes.
-    pub pinned: bool,
+    /// Who made it: the timer, a freeze or a restore (a pin, never pruned) or a user (v0.53).
+    pub origin: SnapshotOrigin,
 }
 
 /// The key that may sign a record, as the access layer found it from the verified certificates
@@ -83,7 +83,7 @@ pub fn seal_record(record: &SnapshotRecord, signer: &SigningKey) -> Result<Vec<u
             Ok(())
         })?;
         map.entry(-7, |e| {
-            e.uint(u64::from(record.pinned));
+            e.uint(record.origin.code());
             Ok(())
         })
     })?;
@@ -171,11 +171,7 @@ impl SnapshotRecord {
         let root_hash = Hash32::try_from_bytes(map.required(-4)?.bytes_exact()?)?;
         let created_at = map.required(-5)?.uint()?;
         let device_id = DeviceId::try_from_bytes(map.required(-6)?.bytes_exact()?)?;
-        let pinned = match map.required(-7)?.uint()? {
-            0 => false,
-            1 => true,
-            _ => return Err(FormatError::Schema),
-        };
+        let origin = SnapshotOrigin::from_code(map.required(-7)?.uint()?)?;
         map.finish()?;
         Ok(Self {
             vault_id,
@@ -184,7 +180,7 @@ impl SnapshotRecord {
             root_hash,
             created_at,
             device_id,
-            pinned,
+            origin,
         })
     }
 }
@@ -201,7 +197,7 @@ mod tests {
             root_hash: Hash32::try_from_bytes([7; 32]).expect("non-zero"),
             created_at: 1_700_000_000,
             device_id: DeviceId::try_from_bytes([2; 16]).expect("non-zero"),
-            pinned: false,
+            origin: SnapshotOrigin::Timer,
         }
     }
 
@@ -232,8 +228,10 @@ mod tests {
     #[test]
     fn a_sealed_record_opens_to_what_was_sealed() {
         let mut pinned = record(3);
-        pinned.pinned = true;
-        for want in [record(1), pinned] {
+        pinned.origin = SnapshotOrigin::Pin;
+        let mut hand = record(4);
+        hand.origin = SnapshotOrigin::Hand;
+        for want in [record(1), pinned, hand] {
             let file = seal_record(&want, &key()).expect("seals");
             assert_eq!(open(&file), Ok(want));
         }

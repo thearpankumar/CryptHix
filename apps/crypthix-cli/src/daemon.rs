@@ -166,6 +166,7 @@ pub fn run(
             path: Some(path),
             at,
         } => snapshot_restore(client, path, *at, out),
+        Command::Restore { path: None, at } => snapshot_restore_all(client, *at, out),
         Command::Verify => {
             let answer = call(client, &Request::Verify, &[])?;
             say(out, &format!("{}\n", text(&answer, "summary")))
@@ -202,12 +203,9 @@ pub fn run(
                 ),
             )
         }
-        Command::Init { .. }
-        | Command::SecretsImport { .. }
-        | Command::Restore { path: None, .. }
-        | Command::Help => Err(CliError::Failed(
-            "this command does not go through the daemon".to_owned(),
-        )),
+        Command::Init { .. } | Command::SecretsImport { .. } | Command::Help => Err(
+            CliError::Failed("this command does not go through the daemon".to_owned()),
+        ),
     }
 }
 
@@ -237,7 +235,34 @@ fn snapshot_restore(
     let root = Some(number(&a, "root")).filter(|r| *r != 0);
     say(
         out,
-        &restored_text(Some(path), at, root, number(&a, "changes"), None),
+        &restored_text(
+            Some(path),
+            at,
+            root,
+            number(&a, "changes"),
+            None,
+            number(&a, "left"),
+        ),
+    )
+}
+
+/// The whole vault, with presence: the passphrase goes to the daemon as a pipe (A14).
+fn snapshot_restore_all(client: &mut Client, at: At, out: &mut dyn Write) -> Result<(), CliError> {
+    let wanted = match at {
+        At::Seq(n) => SnapshotAt::Seq(n),
+        At::Time(t) => SnapshotAt::Time(t),
+    };
+    let request = Request::SnapshotRestoreAll {
+        at: wanted,
+        polkit: false,
+    };
+    let pipe = credential_pipe("Passphrase: ")?;
+    let a = call(client, &request, &[pipe.as_fd()])?;
+    let root = Some(number(&a, "root")).filter(|r| *r != 0);
+    let kept = Some(number(&a, "kept")).filter(|k| *k != 0);
+    say(
+        out,
+        &restored_text(None, at, root, number(&a, "changes"), kept, 0),
     )
 }
 

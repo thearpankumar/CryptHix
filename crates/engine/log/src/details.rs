@@ -5,6 +5,7 @@ use std::fmt::Write;
 use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::ObjectId;
+use crypthix_types::registry::SnapshotOrigin;
 
 use crate::kind::{KIND_COMMIT, KIND_PUT, KIND_ROTATE, KIND_SNAPSHOT, is_grease, name};
 
@@ -65,7 +66,7 @@ pub fn commit_details(changes: u64) -> Result<Vec<u8>, FormatError> {
 }
 
 /// The details of a Snapshot entry for a create: `{-1 1, -2 snapshot_seq, -3 root_seq,
-/// -4 pinned}`.
+/// -4 origin}`, the origin's code (0 timer, 1 pin, 2 hand).
 ///
 /// # Errors
 ///
@@ -73,7 +74,7 @@ pub fn commit_details(changes: u64) -> Result<Vec<u8>, FormatError> {
 pub fn snapshot_create_details(
     seq: u64,
     root_seq: u64,
-    pinned: bool,
+    origin: SnapshotOrigin,
 ) -> Result<Vec<u8>, FormatError> {
     let mut encoder = Encoder::new();
     encoder.map(|map| {
@@ -90,7 +91,7 @@ pub fn snapshot_create_details(
             Ok(())
         })?;
         map.entry(-4, |e| {
-            e.uint(u64::from(pinned));
+            e.uint(origin.code());
             Ok(())
         })
     })?;
@@ -218,8 +219,11 @@ fn said_snapshot(map: &mut crypthix_types::cbor::MapReader<'_>) -> Option<String
         SNAPSHOT_CREATE => {
             let seq = map.required(-2).ok()?.uint().ok()?;
             let root = map.required(-3).ok()?.uint().ok()?;
-            let pinned = map.required(-4).ok()?.uint().ok()? == 1;
-            let tail = if pinned { ", pinned" } else { "" };
+            let tail = match SnapshotOrigin::from_code(map.required(-4).ok()?.uint().ok()?).ok()? {
+                SnapshotOrigin::Pin => ", pinned",
+                SnapshotOrigin::Hand => ", by hand",
+                _ => "",
+            };
             Some(format!("Snapshot {seq} created of root {root}{tail}"))
         }
         SNAPSHOT_PRUNE => {
@@ -272,15 +276,20 @@ mod tests {
     #[test]
     fn a_snapshot_entry_says_what_was_done_and_never_names_a_path() {
         // E11 (v0.53): kind 6 for a create, a prune and a restore, with numbers only.
-        let create = snapshot_create_details(7, 12, true).expect("encodes");
+        let create = snapshot_create_details(7, 12, SnapshotOrigin::Pin).expect("encodes");
         assert_eq!(
             describe(KIND_SNAPSHOT, &create),
             "Snapshot 7 created of root 12, pinned"
         );
-        let plain = snapshot_create_details(8, 13, false).expect("encodes");
+        let plain = snapshot_create_details(8, 13, SnapshotOrigin::Timer).expect("encodes");
         assert_eq!(
             describe(KIND_SNAPSHOT, &plain),
             "Snapshot 8 created of root 13"
+        );
+        let hand = snapshot_create_details(9, 14, SnapshotOrigin::Hand).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &hand),
+            "Snapshot 9 created of root 14, by hand"
         );
         let prune = snapshot_prune_details(&[1, 2, 3]).expect("encodes");
         assert_eq!(describe(KIND_SNAPSHOT, &prune), "Snapshots 1, 2, 3 pruned");

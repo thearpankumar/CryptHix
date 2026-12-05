@@ -23,8 +23,8 @@ use crypthix_api::admin_channel::AdminAsk;
 use crypthix_api::admin_channel::Answer;
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
-use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
-use crypthix_api::presence::{PolkitSubject, PresenceGate};
+use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME, MAX_TEXT};
+use crypthix_api::presence::{Attempt, PolkitSubject, PresenceGate, run_attempt};
 use crypthix_api::request::{ErrorCode, Field, Request, SnapshotAt};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
@@ -34,10 +34,11 @@ use crypthix_crypto::wipe::{wipe, wipe_string};
 use crypthix_keys::Credential;
 use crypthix_log::TaintSet;
 use crypthix_types::id::VaultId;
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::error::VaultError;
 use crypthix_vault::held::{HeldVault, PutJob, Rotated, Summary};
 use crypthix_vault::session::parse_hex16;
-use crypthix_vault::snapshot::{At, RestoreScope};
+use crypthix_vault::snapshot::{At, RestoreScope, SnapshotInfo};
 
 use crate::layout::{LayoutError, StoreRoot};
 use crypthix_fs::vault_backend::SharedVault;
@@ -93,18 +94,61 @@ enum Cmd {
     Rotate(Sender<HolderReply>),
     // A snapshot request (E11): list, create, or restore a file or folder.
     Snapshot(SnapshotJob, Sender<HolderReply>),
+    // A restore of the whole vault, which needs presence (E11, A14).
+    RestoreAll(RestoreAllCmd),
     Lock(Sender<HolderReply>),
     // The vault itself, for the thread that serves a mount: the owner thread and that thread
     // take turns on it through the lock.
     Vault(Sender<SharedVault>),
 }
 
-/// What a snapshot request asks the owner thread to do. There is no whole-vault restore, no pin
-/// and no prune here: they are not requests (E11, A14, E17).
+/// What a snapshot request asks the owner thread to do. There is no pin and no prune here: they
+/// are not requests (E11, A14, E17), and a whole-vault restore is [`RestoreAllCmd`].
 enum SnapshotJob {
     List,
     Create,
     Restore { path: String, at: SnapshotAt },
+}
+
+/// A whole-vault restore with the presence that goes with it (A14): the passphrase from a pipe,
+/// or the calling process for polkit.
+struct RestoreAllCmd {
+    uid: u32,
+    now_ms: u64,
+    at: SnapshotAt,
+    polkit: Option<PolkitSubject>,
+    credential: Option<Secret>,
+    reply: Sender<HolderReply>,
+}
+
+/// The one change polkit is asked about for a whole-vault restore: it names the action and
+/// nothing else, since the process and its start time are what polkit judges.
+const RESTORE_ALL_ACTION: [u8; 32] = *b"crypthix/snapshot/restore-all\0\0\0";
+
+/// The least time between two snapshots made by hand through the API (p2: the key holder's own
+/// timer fills the hourly, daily and weekly buckets, and a caller must not flood the set).
+const HAND_GAP: Duration = Duration::from_secs(60);
+
+/// Spaces the snapshots a caller makes by hand.
+#[derive(Default)]
+struct HandLimit {
+    last: Option<Instant>,
+}
+
+impl HandLimit {
+    /// Whether a create is allowed at `now`; the seconds to wait when it is not.
+    fn check(&self, now: Instant) -> Result<(), u64> {
+        let since = self.last.map(|last| now.saturating_duration_since(last));
+        match since {
+            Some(since) if since < HAND_GAP => Err(HAND_GAP.saturating_sub(since).as_secs() + 1),
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts a create that landed.
+    fn made(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
 }
 
 type SharedSummary = Arc<Mutex<Option<Summary>>>;
@@ -148,9 +192,24 @@ const TAINT_EVERY: Duration = Duration::from_secs(2);
 /// a suspend of days makes one snapshot when the machine wakes.
 const SNAPSHOT_POLL: Duration = Duration::from_secs(300);
 
-/// The most snapshots a `snapshot_list` answer shows, newest last: a text answer holds 4,096
-/// bytes.
-const SNAPSHOT_LINES: usize = 64;
+/// The lines of a `snapshot_list` answer: the newest snapshots whose lines fit one text of an
+/// answer ([`MAX_TEXT`] bytes), oldest first. The count is by bytes, since a line with large
+/// numbers is longer than one with small ones and an answer that does not encode is no answer.
+fn list_lines(all: &[SnapshotInfo]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0_usize;
+    for info in all.iter().rev() {
+        let line = info.to_string();
+        let cost = line.len() + usize::from(!lines.is_empty());
+        if used + cost > MAX_TEXT {
+            break;
+        }
+        used += cost;
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.join("\n")
+}
 
 /// A user's entry in the mounts table. An entry of either kind counts as mounted: a lock, a
 /// second mount and another unmount are refused while it is there.
@@ -280,6 +339,10 @@ fn summary_fields(summary: &Summary) -> Vec<(String, Field)> {
 /// The owner of one open vault: it opens it, then does what the sessions ask, one thing at a
 /// time. Puts that wait together are one commit (FS-59): the files share packs, and the commit
 /// is read back and checked whole (FS-88) as any commit is.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one loop that answers each kind of request"
+)]
 fn owner_thread(
     duty: &Duty,
     path: &Path,
@@ -306,6 +369,7 @@ fn owner_thread(
     // The first snapshot question is asked at once: a vault unlocked after an hour or more gets
     // its snapshot of that moment.
     let mut snapshot_at = Instant::now();
+    let mut hand = HandLimit::default();
     loop {
         flushes.when_due(duty, &vault, summary);
         if !poll_snapshot(&vault, summary, &mut snapshot_at) {
@@ -379,7 +443,12 @@ fn owner_thread(
                 }
             }
             Cmd::Snapshot(job, reply) => {
-                if !serve_snapshot(&vault, summary, job, &reply) {
+                if !serve_snapshot(&vault, summary, &mut hand, job, &reply) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::RestoreAll(given) => {
+                if !serve_restore_all(duty, &vault, summary, given) {
                     return give_up(summary, &vault);
                 }
             }
@@ -513,20 +582,29 @@ fn serve_hourly(vault: &SharedVault, summary: &Arc<Mutex<Option<Summary>>>) -> b
 fn serve_snapshot(
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
+    hand: &mut HandLimit,
     job: SnapshotJob,
     reply: &Sender<HolderReply>,
 ) -> bool {
+    if matches!(job, SnapshotJob::Create)
+        && let Err(wait) = hand.check(Instant::now())
+    {
+        let _ = reply.send(fail(
+            ErrorCode::Refused,
+            format!("snapshots by hand are limited to one a minute; try again in {wait} seconds"),
+        ));
+        return true;
+    }
     let Some((answer, summed, behind)) = with_vault(vault, |v| {
         let answer = match job {
             SnapshotJob::List => v.snapshot_list().map(|all| {
-                let shown = all.len().saturating_sub(SNAPSHOT_LINES);
-                let lines: Vec<String> = all[shown..].iter().map(ToString::to_string).collect();
                 success(vec![
                     field("count", Field::Int(all.len() as u64)),
-                    field("lines", Field::Str(lines.join("\n"))),
+                    field("lines", Field::Str(list_lines(&all))),
                 ])
             }),
-            SnapshotJob::Create => v.snapshot_create(now(), false).map(|made| {
+            SnapshotJob::Create => v.snapshot_create(now(), SnapshotOrigin::Hand).map(|made| {
+                hand.made(Instant::now());
                 success(vec![
                     field("snapshot", Field::Int(made.seq)),
                     field("root", Field::Int(made.root_seq)),
@@ -537,11 +615,14 @@ fn serve_snapshot(
                     SnapshotAt::Seq(n) => At::Seq(n),
                     SnapshotAt::Time(t) => At::Time(t),
                 };
-                v.snapshot_restore(now(), at, RestoreScope::Path(&path))
+                // The API has no delete (M-84): a path restore puts back what the snapshot has
+                // and leaves what it lacks, and says how many entries it left.
+                v.snapshot_restore(now(), at, RestoreScope::AddOnly(&path))
                     .map(|done| {
                         success(vec![
                             field("root", Field::Int(done.root_seq.unwrap_or(0))),
                             field("changes", Field::Int(done.changes)),
+                            field("left", Field::Int(done.left)),
                         ])
                     })
             }
@@ -553,6 +634,84 @@ fn serve_snapshot(
     };
     set_summary(summary, Some(summed));
     let _ = reply.send(answer.unwrap_or_else(|error| from_vault_error(&error)));
+    !behind
+}
+
+/// A whole-vault restore (A14): presence first, by the passphrase from the caller's pipe or by
+/// polkit, through the same gate and limiter as an approval; only then the restore, which keeps
+/// the tree it replaces as a pinned snapshot in the same commit. A refusal of presence changes
+/// nothing. No lock of the vault is held while polkit waits for the user.
+fn serve_restore_all(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: RestoreAllCmd,
+) -> bool {
+    let RestoreAllCmd {
+        uid,
+        now_ms,
+        at,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let check = || {
+        credential.as_ref().is_some_and(|secret| {
+            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
+        })
+    };
+    let attempt = polkit.map_or(Attempt::Passphrase(&check), Attempt::Polkit);
+    let gate = &duty.shared.presence;
+    let shown = {
+        let begun = gate
+            .lock()
+            .expect("the presence gate is not poisoned")
+            .begin(now_ms, uid);
+        if let Err(wait) = begun {
+            Err(wait.to_string())
+        } else {
+            let method = run_attempt(
+                &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+                uid,
+                &attempt,
+                &RESTORE_ALL_ACTION,
+            );
+            gate.lock()
+                .expect("the presence gate is not poisoned")
+                .finish(now_ms, uid, method)
+                .map(|_| ())
+                .map_err(|refused| refused.to_string())
+        }
+    };
+    drop(credential);
+    if let Err(why) = shown {
+        let _ = reply.send(fail(ErrorCode::Refused, why));
+        return true;
+    }
+    let at = match at {
+        SnapshotAt::Seq(n) => At::Seq(n),
+        SnapshotAt::Time(t) => At::Time(t),
+    };
+    let Some((answer, summed, behind)) = with_vault(vault, |v| {
+        let answer = v
+            .snapshot_restore(now(), at, RestoreScope::All)
+            .map_or_else(
+                |error| from_vault_error(&error),
+                |done| {
+                    success(vec![
+                        field("root", Field::Int(done.root_seq.unwrap_or(0))),
+                        field("changes", Field::Int(done.changes)),
+                        field("kept", Field::Int(done.pre_snapshot.unwrap_or(0))),
+                    ])
+                },
+            );
+        (answer, v.summary(), v.is_behind())
+    }) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer);
     !behind
 }
 
@@ -1549,6 +1708,9 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         snapshot @ (Request::SnapshotList
         | Request::SnapshotCreate
         | Request::SnapshotRestore { .. }) => snapshot_request(shared, uid, snapshot),
+        Request::SnapshotRestoreAll { at, polkit } => {
+            restore_all_request(shared, &request, at, polkit, fds.pop())
+        }
         Request::Mount { path } => mount_vault(shared, uid, request.gid, &path),
         Request::Unmount { path } => unmount_vault(shared, uid, request.gid, &path),
         Request::MountStatus => mount_status(shared, uid),
@@ -1721,6 +1883,45 @@ fn snapshot_request(shared: &Arc<Shared>, uid: u32, request: Request) -> HolderR
         _ => return fail(ErrorCode::Usage, "unknown request"),
     };
     ask(shared, uid, |reply| Cmd::Snapshot(job, reply))
+}
+
+/// A whole-vault restore of a caller the front admitted: its presence is the passphrase from a
+/// pipe, read here in the holder, or polkit for the calling process (A14).
+fn restore_all_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    at: SnapshotAt,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let credential = match fd {
+        Some(fd) => {
+            if !is_pipe(&fd) {
+                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+            }
+            match read_credential(fd, false) {
+                Ok(secret) => Some(secret),
+                Err(message) => return fail(ErrorCode::Usage, message),
+            }
+        }
+        None => None,
+    };
+    let polkit = polkit.then_some(PolkitSubject {
+        pid: request.pid,
+        start_ticks: request.start_ticks,
+        uid: request.uid,
+    });
+    let now_ms = u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    ask(shared, request.uid, |reply| {
+        Cmd::RestoreAll(RestoreAllCmd {
+            uid: request.uid,
+            now_ms,
+            at,
+            polkit,
+            credential,
+            reply,
+        })
+    })
 }
 
 /// An answer to a prompt, from a caller the front admitted: the passphrase, if that is how the

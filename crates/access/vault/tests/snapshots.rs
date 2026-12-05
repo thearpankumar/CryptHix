@@ -16,6 +16,7 @@ use crypthix_keys::Credential;
 use crypthix_snapshot::Policy;
 use crypthix_store::{LocalBackend, RealFs};
 use crypthix_types::id::VaultId;
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::fs::{FsChange, FsKind};
 use crypthix_vault::held::HeldVault;
 use crypthix_vault::init::{InitParams, init_into};
@@ -174,10 +175,12 @@ fn a_snapshot_names_the_root_it_was_taken_at_and_costs_the_same_for_any_vault_si
         commit(&mut vault, NOW, changes);
         let before_root = vault.summary().root_seq;
         let before = shard_count(&path);
-        let made = vault.snapshot_create(NOW + 10, false).unwrap();
+        let made = vault
+            .snapshot_create(NOW + 10, SnapshotOrigin::Hand)
+            .unwrap();
         assert_eq!(
-            (made.seq, made.root_seq, made.pinned),
-            (1, before_root, false)
+            (made.seq, made.root_seq, made.origin),
+            (1, before_root, SnapshotOrigin::Hand)
         );
         assert_eq!(vault.summary().root_seq, before_root + 1);
         added.push(shard_count(&path) - before);
@@ -199,7 +202,9 @@ fn every_create_prune_and_restore_is_a_snapshot_entry_of_the_log_in_the_same_com
             .filter(|t| t.starts_with("Snapshot") && t.contains(what))
             .count()
     };
-    vault.snapshot_create(NOW + 1, false).unwrap();
+    vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Timer)
+        .unwrap();
     assert_eq!(snapshots(&vault, "created"), 1, "{:?}", log_text(&vault));
     // The entry is in the commit of the snapshot's own root: the log of that root names it.
     commit(&mut vault, NOW + 2, vec![put("a", noise(500, 2))]);
@@ -211,7 +216,9 @@ fn every_create_prune_and_restore_is_a_snapshot_entry_of_the_log_in_the_same_com
         .filter(|t| t.starts_with("Restore"))
         .count();
     assert_eq!(restores, 1, "{:?}", log_text(&vault));
-    vault.snapshot_create(NOW + 4, false).unwrap();
+    vault
+        .snapshot_create(NOW + 4, SnapshotOrigin::Timer)
+        .unwrap();
     let pruned = vault
         .snapshot_prune(NOW + 400 * DAY, Policy::new(0, 0, 1).unwrap())
         .unwrap();
@@ -231,7 +238,9 @@ fn restoring_a_file_puts_the_old_content_back_in_a_new_root_and_history_stays() 
         NOW,
         vec![put("docs/a.txt", v1.clone()), put("b", noise(30, 3))],
     );
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     commit(
         &mut vault,
         NOW + 2,
@@ -268,6 +277,41 @@ fn restoring_a_file_puts_the_old_content_back_in_a_new_root_and_history_stays() 
 }
 
 #[test]
+fn an_add_only_restore_puts_back_and_replaces_but_removes_nothing_and_counts_what_it_left() {
+    // The daemon's path restore: the API has no delete (M-84).
+    let (path, id) = make("addonly");
+    let mut vault = held(&path, &id);
+    commit(
+        &mut vault,
+        NOW,
+        vec![put("p/change", noise(100, 2)), put("p/gone", noise(100, 3))],
+    );
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
+    commit(
+        &mut vault,
+        NOW + 2,
+        vec![
+            put("p/change", noise(100, 12)),
+            FsChange::Remove(b"p/gone".to_vec()),
+            put("p/new", noise(100, 13)),
+            put("p/new2", noise(100, 14)),
+        ],
+    );
+    let done = vault
+        .snapshot_restore(NOW + 3, At::Seq(snap.seq), RestoreScope::AddOnly("p"))
+        .unwrap();
+    assert_eq!(done.left, 2, "the two entries the snapshot lacks stay");
+    assert_eq!(done.pre_snapshot, None);
+    let got = tree(&vault);
+    assert_eq!(got["p/change"], Some(noise(100, 2)));
+    assert_eq!(got["p/gone"], Some(noise(100, 3)));
+    assert_eq!(got["p/new"], Some(noise(100, 13)));
+    assert_eq!(got["p/new2"], Some(noise(100, 14)));
+}
+
+#[test]
 fn restoring_a_folder_makes_it_what_it_was_and_leaves_its_neighbours() {
     let (path, id) = make("folder");
     let mut vault = held(&path, &id);
@@ -283,7 +327,9 @@ fn restoring_a_folder_makes_it_what_it_was_and_leaves_its_neighbours() {
         ],
     );
     let wanted = tree(&vault);
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     commit(
         &mut vault,
         NOW + 2,
@@ -329,7 +375,9 @@ fn restoring_the_whole_vault_keeps_the_current_tree_as_a_pinned_snapshot_first()
         vec![put("a", noise(200, 1)), put("d/b", noise(200, 2))],
     );
     let wanted = tree(&vault);
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     commit(
         &mut vault,
         NOW + 2,
@@ -360,7 +408,7 @@ fn restoring_the_whole_vault_keeps_the_current_tree_as_a_pinned_snapshot_first()
     let list = vault.snapshot_list().unwrap();
     let kept = list.iter().find(|s| s.seq == pre).expect("listed");
     assert!(
-        kept.pinned,
+        kept.origin.is_pinned(),
         "a restore's safety snapshot is never pruned by retention"
     );
     // Going back to the safety snapshot recovers what the restore replaced.
@@ -378,9 +426,13 @@ fn at_a_time_picks_the_newest_snapshot_made_at_or_before_it() {
     let (path, id) = make("time");
     let mut vault = held(&path, &id);
     commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
-    let s1 = vault.snapshot_create(NOW + 100, false).unwrap();
+    let s1 = vault
+        .snapshot_create(NOW + 100, SnapshotOrigin::Hand)
+        .unwrap();
     commit(&mut vault, NOW + 150, vec![put("a", noise(50, 2))]);
-    let s2 = vault.snapshot_create(NOW + 200, false).unwrap();
+    let s2 = vault
+        .snapshot_create(NOW + 200, SnapshotOrigin::Hand)
+        .unwrap();
     commit(&mut vault, NOW + 250, vec![put("a", noise(50, 3))]);
     vault
         .snapshot_restore(NOW + 300, At::Time(NOW + 199), RestoreScope::Path("a"))
@@ -405,10 +457,14 @@ fn prune_follows_the_policy_keeps_pins_and_never_reuses_a_number() {
     // One snapshot every 25 hours for ten days, and a pinned one in the middle.
     let mut seqs = Vec::new();
     for i in 0..10u64 {
-        let pinned = i == 3;
+        let origin = if i == 3 {
+            SnapshotOrigin::Pin
+        } else {
+            SnapshotOrigin::Timer
+        };
         seqs.push(
             vault
-                .snapshot_create(NOW + i * 25 * HOUR, pinned)
+                .snapshot_create(NOW + i * 25 * HOUR, origin)
                 .unwrap()
                 .seq,
         );
@@ -441,7 +497,9 @@ fn prune_follows_the_policy_keeps_pins_and_never_reuses_a_number() {
     );
     assert_eq!(vault.summary().root_seq, root);
     // The record files stay; a new snapshot gets a number above every earlier one.
-    let next = vault.snapshot_create(now + 1, false).unwrap();
+    let next = vault
+        .snapshot_create(now + 1, SnapshotOrigin::Hand)
+        .unwrap();
     assert_eq!(next.seq, 11);
     assert_eq!(files(&path, "store/snapshots").len(), 11);
 }
@@ -451,9 +509,13 @@ fn a_changed_record_is_refused_before_anything_in_it_is_trusted() {
     let (path, id) = make("forged");
     let mut vault = held(&path, &id);
     commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
-    vault.snapshot_create(NOW + 1, false).unwrap();
+    vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     commit(&mut vault, NOW + 2, vec![put("a", noise(50, 2))]);
-    vault.snapshot_create(NOW + 3, false).unwrap();
+    vault
+        .snapshot_create(NOW + 3, SnapshotOrigin::Hand)
+        .unwrap();
     assert_eq!(vault.snapshot_list().unwrap().len(), 2);
     let records = files(&path, "store/snapshots");
     // A bit of the first record: its hash no longer matches the set's entry.
@@ -477,7 +539,9 @@ fn collection_keeps_every_shard_a_kept_snapshot_needs_and_prune_lets_them_go() {
     commit(&mut vault, NOW, vec![put("big", big.clone())]);
     let big_shards: BTreeSet<PathBuf> = shard_names(&path).difference(&empty).cloned().collect();
     assert!(!big_shards.is_empty());
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     commit(
         &mut vault,
         NOW + 2,
@@ -537,8 +601,10 @@ fn a_pin_is_a_snapshot_that_retention_never_prunes() {
     let mut vault = held(&path, &id);
     commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
     let pin = vault.snapshot_pin(NOW + 1).unwrap();
-    assert!(pin.pinned);
-    let plain = vault.snapshot_create(NOW + 2, false).unwrap();
+    assert!(pin.origin.is_pinned());
+    let plain = vault
+        .snapshot_create(NOW + 2, SnapshotOrigin::Timer)
+        .unwrap();
     let pruned = vault
         .snapshot_prune(NOW + 400 * DAY, Policy::new(1, 1, 1).unwrap())
         .unwrap();
@@ -551,8 +617,12 @@ fn a_number_a_prune_freed_is_never_given_again() {
     let (path, id) = make("reuse");
     let mut vault = held(&path, &id);
     commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
-    vault.snapshot_create(NOW + 1, false).unwrap();
-    vault.snapshot_create(NOW + 2, false).unwrap();
+    vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Timer)
+        .unwrap();
+    vault
+        .snapshot_create(NOW + 2, SnapshotOrigin::Timer)
+        .unwrap();
     // Everything is older than a week: both go, and the set is empty.
     let pruned = vault
         .snapshot_prune(NOW + 400 * DAY, Policy::new(0, 0, 1).unwrap())
@@ -560,7 +630,9 @@ fn a_number_a_prune_freed_is_never_given_again() {
     assert_eq!(pruned, vec![1, 2]);
     assert_eq!(vault.snapshot_list().unwrap(), Vec::new());
     // The record files stay in the store, so the next number is above them.
-    let next = vault.snapshot_create(NOW + 400 * DAY + 1, false).unwrap();
+    let next = vault
+        .snapshot_create(NOW + 400 * DAY + 1, SnapshotOrigin::Hand)
+        .unwrap();
     assert_eq!(next.seq, 3);
 }
 
@@ -659,7 +731,9 @@ fn a_whole_restore_puts_back_links_folders_secret_files_and_entries_that_changed
         wanted["keys/id"],
         Shape::File { secret: true, .. }
     ));
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     // Every kind of entry is replaced by another: a link by a file, a file by a folder, a folder
     // by a file, a secret file by an ordinary one and the reverse; an empty folder and a deep
     // chain are removed; the neighbour is changed.
@@ -711,7 +785,9 @@ fn a_file_written_again_with_the_same_bytes_and_mode_is_not_a_change_but_another
     let (path, id) = make("same");
     let mut vault = held(&path, &id);
     commit(&mut vault, NOW, vec![put("f", noise(300_000, 1))]);
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     // A new version with the same content and attributes: the entry differs, the bytes do not.
     commit(&mut vault, NOW + 2, vec![put("f", noise(300_000, 1))]);
     let same = vault
@@ -753,7 +829,9 @@ fn a_restore_of_many_files_and_a_big_one_puts_them_all_back() {
         .collect();
     commit(&mut vault, NOW, changes);
     let wanted = shape(&vault);
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     let rewrites: Vec<_> = (0..60_u64)
         .map(|i| put(&format!("d/f{i:02}"), noise(1_000, 500 + i)))
         .chain([FsChange::Remove(b"big".to_vec())])
@@ -771,11 +849,17 @@ fn a_damaged_record_of_one_snapshot_does_not_stop_a_restore_of_another() {
     let (path, id) = make("beside");
     let mut vault = held(&path, &id);
     commit(&mut vault, NOW, vec![put("a", noise(60, 1))]);
-    let s1 = vault.snapshot_create(NOW + 10, false).unwrap();
+    let s1 = vault
+        .snapshot_create(NOW + 10, SnapshotOrigin::Timer)
+        .unwrap();
     commit(&mut vault, NOW + 11, vec![put("a", noise(60, 2))]);
-    let s2 = vault.snapshot_create(NOW + 20, false).unwrap();
+    let s2 = vault
+        .snapshot_create(NOW + 20, SnapshotOrigin::Timer)
+        .unwrap();
     commit(&mut vault, NOW + 21, vec![put("a", noise(60, 3))]);
-    let s3 = vault.snapshot_create(NOW + 30, false).unwrap();
+    let s3 = vault
+        .snapshot_create(NOW + 30, SnapshotOrigin::Timer)
+        .unwrap();
     // The first record is gone, the third is changed by a bit.
     let records = files(&path, "store/snapshots");
     fs::remove_file(&records[0]).unwrap();
@@ -817,7 +901,9 @@ fn a_whole_restore_that_fails_leaves_no_safety_snapshot_and_no_root() {
     // `a` and `big` are put in commits of their own, so they do not share a data pack.
     commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
     commit(&mut vault, NOW, vec![put("big", noise(900_000, 5))]);
-    let snap = vault.snapshot_create(NOW + 1, false).unwrap();
+    let snap = vault
+        .snapshot_create(NOW + 1, SnapshotOrigin::Hand)
+        .unwrap();
     commit(
         &mut vault,
         NOW + 2,
@@ -861,7 +947,8 @@ fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the
         .snapshot_hourly(NOW + 5)
         .unwrap()
         .expect("none yet: due");
-    assert_eq!((first.created.seq, first.created.pinned), (1, false));
+    let created = first.created.expect("taken");
+    assert_eq!((created.seq, created.origin), (1, SnapshotOrigin::Timer));
     assert_eq!(first.pruned, Vec::<u64>::new());
     let root = vault.summary().root_seq;
     assert!(
@@ -876,25 +963,32 @@ fn the_hourly_snapshot_is_taken_when_the_newest_is_an_hour_old_and_prunes_by_the
     // A suspend of three days: one snapshot, not seventy-two.
     let late = NOW + 5 + 3 * DAY;
     let next = vault.snapshot_hourly(late).unwrap().expect("due");
-    assert_eq!(next.created.seq, 2);
+    assert_eq!(next.created.expect("taken").seq, 2);
     assert!(vault.snapshot_hourly(late + 1).unwrap().is_none());
     assert_eq!(
         vault.snapshot_list().unwrap().len(),
         2,
         "both inside the 30-day window"
     );
-    // A pin counts as a recent snapshot; a future-dated one does not.
+    // Only the timer's snapshots decide whether the hourly one is due: a pin and a snapshot by
+    // hand do not, and a future-dated one of the timer does not either.
     vault.snapshot_pin(late + 2 * HOUR).unwrap();
+    vault
+        .snapshot_create(late + 2 * HOUR + 1, SnapshotOrigin::Hand)
+        .unwrap();
     assert!(
         vault
-            .snapshot_hourly(late + 2 * HOUR + 1)
+            .snapshot_hourly(late + 2 * HOUR + 2)
             .unwrap()
-            .is_none()
+            .is_some(),
+        "a pin and a hand-made snapshot are not the timer's"
     );
-    vault.snapshot_create(late + 100 * DAY, false).unwrap();
+    vault
+        .snapshot_create(late + 100 * DAY, SnapshotOrigin::Timer)
+        .unwrap();
     assert!(
-        vault.snapshot_hourly(late + 3 * HOUR).unwrap().is_some(),
-        "the newest snapshot not dated after now decides, not a future-dated one"
+        vault.snapshot_hourly(late + 4 * HOUR).unwrap().is_some(),
+        "the newest timer snapshot not dated after now decides, not a future-dated one"
     );
     // The timer's snapshot is the daily/weekly bucket winner and old ones are pruned by it.
     let far = late + 200 * DAY;

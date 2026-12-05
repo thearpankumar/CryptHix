@@ -65,7 +65,8 @@ struct Fields {
     root_hash: Vec<u8>,
     created_at: u64,
     device: Vec<u8>,
-    pinned: u64,
+    /// The origin code: 0 timer, 1 pin, 2 hand-made.
+    origin: u64,
 }
 
 impl Fields {
@@ -77,7 +78,7 @@ impl Fields {
             root_hash: ROOT_HASH.to_vec(),
             created_at: 1_700_000_000,
             device: DEVICE.to_vec(),
-            pinned: 0,
+            origin: 0,
         }
     }
 
@@ -89,7 +90,7 @@ impl Fields {
             (-4, bstr(&self.root_hash)),
             (-5, uint(self.created_at)),
             (-6, bstr(&self.device)),
-            (-7, uint(self.pinned)),
+            (-7, uint(self.origin)),
         ]
     }
 }
@@ -119,6 +120,12 @@ enum Fault {
     Magic,
     Type(u8),
     Flags,
+    /// A format version the reader does not know.
+    Format,
+    /// A suite other than the pinned one.
+    Suite,
+    /// A struct version the reader does not know.
+    StructVersion,
 }
 
 /// A record: its fields, extra keys in the signed map, the map written in the given order, and
@@ -213,7 +220,13 @@ impl Record {
             },
             body_len: u32::try_from(envelope.len()).expect("small"),
             flags: u16::from(self.fault == Fault::Flags),
-            ..Pre::KEYRING
+            fmt: u16::from(self.fault == Fault::Format),
+            suite: if self.fault == Fault::Suite { 2 } else { 1 },
+            sv: if self.fault == Fault::StructVersion {
+                2
+            } else {
+                1
+            },
         }
         .bytes();
         if self.fault == Fault::Magic {
@@ -276,8 +289,8 @@ fn record_case_for(
         ("rootHash", Input::Bytes(f.root_hash.clone())),
         ("createdAt", Input::Text(f.created_at.to_string())),
         (
-            "pinned",
-            Input::Int(i64::try_from(f.pinned).expect("small")),
+            "origin",
+            Input::Int(i64::try_from(f.origin).expect("small")),
         ),
     ])
 }
@@ -320,7 +333,12 @@ fn record_tests() -> Vec<TestCase> {
         ok(
             "a pinned snapshot",
             &["Valid"],
-            &Record::edit(|f| f.pinned = 1),
+            &Record::edit(|f| f.origin = 1),
+        ),
+        ok(
+            "a snapshot made by hand",
+            &["Valid"],
+            &Record::edit(|f| f.origin = 2),
         ),
         ok(
             "the largest numbers, 2^64 - 1, and time 0",
@@ -366,6 +384,24 @@ fn record_tests() -> Vec<TestCase> {
             &["Preamble"],
             "NameMismatch",
             &Record::faulty(Fault::Type(0x09)),
+        ),
+        record_case(
+            "a format version the reader does not know",
+            &["Preamble"],
+            "UnsupportedFormat",
+            &Record::faulty(Fault::Format),
+        ),
+        record_case(
+            "a suite other than the pinned one",
+            &["Preamble"],
+            "UnsupportedSuite",
+            &Record::faulty(Fault::Suite),
+        ),
+        record_case(
+            "a struct version the reader does not know",
+            &["Preamble"],
+            "UnsupportedStruct",
+            &Record::faulty(Fault::StructVersion),
         ),
         record_case(
             "non-zero flags",
@@ -464,16 +500,16 @@ fn record_tests() -> Vec<TestCase> {
         ("a signed body with no root hash", -4),
         ("a signed body with no time", -5),
         ("a signed body with no device", -6),
-        ("a signed body with no pinned flag", -7),
+        ("a signed body with no origin", -7),
     ] {
         tests.push(record_case(comment, &["Body"], "Schema", &without(key)));
     }
     tests.extend([
         record_case(
-            "a pinned flag of 2",
+            "an origin of 3",
             &["Body"],
             "Schema",
-            &Record::edit(|f| f.pinned = 2),
+            &Record::edit(|f| f.origin = 3),
         ),
         record_case(
             "a vault ID of 15 bytes",
@@ -548,9 +584,9 @@ fn record_tests() -> Vec<TestCase> {
     tests
 }
 
-/// `[seq, record_hash, created_at, pinned]`.
-fn entry(seq: u64, hash: &[u8], created_at: u64, pinned: u64) -> Vec<u8> {
-    array(&[uint(seq), bstr(hash), uint(created_at), uint(pinned)])
+/// `[seq, record_hash, created_at, origin]`.
+fn entry(seq: u64, hash: &[u8], created_at: u64, origin: u64) -> Vec<u8> {
+    array(&[uint(seq), bstr(hash), uint(created_at), uint(origin)])
 }
 
 fn good_entry(seq: u64) -> Vec<u8> {
@@ -711,7 +747,14 @@ fn node_tests() -> Vec<TestCase> {
             leaf(&[entry(1, &[0; 32], 5, 0)]),
             None,
         ),
-        schema("a pinned flag of 2", &[entry(1, &hash, 5, 2)]),
+        node_case(
+            "an origin of 2, by hand",
+            "Ok",
+            0,
+            leaf(&[entry(1, &hash, 5, 2)]),
+            Some(1),
+        ),
+        schema("an origin of 3", &[entry(1, &hash, 5, 3)]),
         schema("a record hash of 31 bytes", &[entry(1, &[9; 31], 5, 0)]),
         schema(
             "an entry of three items",
@@ -730,10 +773,10 @@ fn node_tests() -> Vec<TestCase> {
             &[array(&[bstr(&[1]), bstr(&hash), uint(5), uint(0)])],
         ),
         node_case(
-            "the first bad entry decides: a zero number before a bad pinned flag",
+            "the first bad entry decides: a zero number before a bad origin",
             "ZeroValue",
             0,
-            leaf(&[entry(0, &hash, 5, 0), entry(1, &hash, 5, 2)]),
+            leaf(&[entry(0, &hash, 5, 0), entry(1, &hash, 5, 3)]),
             None,
         ),
     ]
@@ -841,7 +884,7 @@ pub(crate) fn set() -> VectorSet {
             (
                 "Node",
                 &["FS-58", "FS-72", "T-86", "M-81", "T-131"],
-                "A node of the snapshot tree: entries [seq, record hash, time, pinned] strictly increasing by the 8 big-endian bytes of the number, at most 4,096, at the level the parent says.",
+                "A node of the snapshot tree: entries [seq, record hash, time, origin: 0 timer, 1 pin, 2 by hand] strictly increasing by the 8 big-endian bytes of the number, at most 4,096, at the level the parent says.",
             ),
             (
                 "Cap",
@@ -923,7 +966,8 @@ pub(crate) fn seeds() -> Vec<Seed> {
         ("largest", entry(u64::MAX, &hash, u64::MAX, 1)),
         ("zero-number", entry(0, &hash, 5, 0)),
         ("zero-hash", entry(1, &[0; 32], 5, 0)),
-        ("pinned-2", entry(1, &hash, 5, 2)),
+        ("origin-2", entry(1, &hash, 5, 2)),
+        ("origin-3", entry(1, &hash, 5, 3)),
         ("short-hash", entry(1, &[9; 31], 5, 0)),
         ("three-items", array(&[uint(1), bstr(&hash), uint(5)])),
         (

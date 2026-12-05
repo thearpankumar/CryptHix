@@ -244,7 +244,8 @@ const FUZZ_TARGETS: [FuzzTarget; 43] = [
     FuzzTarget {
         name: "snapshot_open",
         dictionary: None,
-        max_len: DEFAULT_MAX_LEN,
+        // A record file over its 4,096-byte limit is a seed, with the mode byte in front.
+        max_len: 8 * 1024,
     },
     FuzzTarget {
         name: "policy_toml",

@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
-use std::ops::ControlFlow;
 
 use crypthix_core::index::{EntryKind, FileEntry, IndexPath};
 use crypthix_core::manifest::{FsAttrs, ManifestSigner};
@@ -23,14 +22,15 @@ use crypthix_log::{
     snapshot_restore_details,
 };
 use crypthix_snapshot::{
-    CertifiedKey, Policy, RECORD_FILE_LIMIT, SnapshotRecord, plan_prune, record_hash, seal_record,
+    CertifiedKey, MAX_PINNED, Policy, RECORD_FILE_LIMIT, SnapshotRecord, plan_prune, record_hash,
+    seal_record,
 };
 use crypthix_store::{Fs, WriterLock};
-use crypthix_types::backend::{Backend, ByteRange, ListEntry, PutMode, PutOutcome, ReadMode};
+use crypthix_types::backend::{Backend, ByteRange, PutMode, PutOutcome, ReadMode};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{KeyId, RootSeq, SnapshotSeq};
-use crypthix_types::registry::Features;
-use crypthix_types::store_key::{StoreKey, StorePrefix};
+use crypthix_types::registry::{Features, SnapshotOrigin};
+use crypthix_types::store_key::StoreKey;
 
 use crate::error::VaultError;
 use crate::flow::{self, Extras};
@@ -54,8 +54,8 @@ pub struct SnapshotInfo {
     pub root_seq: u64,
     /// Unix seconds, from the signer's clock.
     pub created_at: u64,
-    /// Made by a freeze: retention never prunes it.
-    pub pinned: bool,
+    /// Who made it: the timer, a pin (never pruned) or a user.
+    pub origin: SnapshotOrigin,
 }
 
 impl std::fmt::Display for SnapshotInfo {
@@ -81,10 +81,11 @@ impl std::fmt::Display for SnapshotInfo {
             rest % 3600 / 60,
             rest % 60
         )?;
-        if self.pinned {
-            f.write_str("  pinned")?;
+        match self.origin {
+            SnapshotOrigin::Pin => f.write_str("  pinned"),
+            SnapshotOrigin::Hand => f.write_str("  by hand"),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -100,8 +101,12 @@ pub enum At {
 /// What a restore puts back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RestoreScope<'a> {
-    /// A file, or a folder and everything below it.
+    /// A file, or a folder and everything below it, made exactly what the snapshot had: what the
+    /// snapshot lacks inside it is removed.
     Path(&'a str),
+    /// As [`RestoreScope::Path`], but nothing is removed that the snapshot lacks: only what it
+    /// has is put back. The daemon offers this one (the API has no delete, M-84).
+    AddOnly(&'a str),
     /// The whole vault; the current tree is kept as a pinned snapshot first.
     All,
 }
@@ -109,8 +114,8 @@ pub enum RestoreScope<'a> {
 /// What the hourly call did: the snapshot it took and the numbers it pruned.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Hourly {
-    /// The snapshot taken.
-    pub created: SnapshotInfo,
+    /// The snapshot taken, when one was due.
+    pub created: Option<SnapshotInfo>,
     /// The numbers pruned by the default policy in the same call.
     pub pruned: Vec<u64>,
 }
@@ -122,6 +127,8 @@ pub struct Restored {
     pub root_seq: Option<u64>,
     /// How many changes the commit made.
     pub changes: u64,
+    /// Entries the tree has and the snapshot lacks, left in place by [`RestoreScope::AddOnly`].
+    pub left: u64,
     /// The snapshot of the current tree taken first (whole-vault restore only).
     pub pre_snapshot: Option<u64>,
 }
@@ -193,7 +200,7 @@ fn certified(ctx: &Ctx, signer: &KeyId) -> Result<CertifiedKey, FormatError> {
 }
 
 /// A record read from the store and checked against the entry that lists it: its hash (before
-/// anything is decoded), then its signature and body (FS-93), then that its number, time and pin
+/// anything is decoded), then its signature and body (FS-93), then that its number, time and origin
 /// are the entry's, then that its signer was still a signer at the root it names.
 pub(crate) fn record_of(
     backend: &dyn Backend,
@@ -215,7 +222,7 @@ pub(crate) fn record_of(
         .map_err(|e| VaultError::damage("snapshot record", &e))?;
     if record.seq != entry.seq
         || record.created_at != entry.created_at
-        || record.pinned != entry.pinned
+        || record.origin != entry.origin
     {
         return Err(VaultError::damage("snapshot record", &FormatError::Binding));
     }
@@ -241,7 +248,7 @@ fn info_of(record: &SnapshotRecord) -> SnapshotInfo {
         seq: record.seq.get(),
         root_seq: record.root_seq,
         created_at: record.created_at,
-        pinned: record.pinned,
+        origin: record.origin,
     }
 }
 
@@ -274,31 +281,17 @@ pub fn list(backend: &dyn Backend, opened: &Opened) -> Result<Vec<SnapshotInfo>,
         .collect()
 }
 
-/// The highest snapshot number any record file of the store has: record files are never
-/// deleted, so a pruned number is not given again (FS-92, v0.53).
-fn highest_stored(backend: &dyn Backend) -> Result<u64, VaultError> {
-    let mut highest = 0;
-    backend
-        .list(StorePrefix::Snapshots, &mut |entry| {
-            if let ListEntry::File {
-                key: StoreKey::Snapshot(seq),
-                ..
-            } = entry
-            {
-                highest = highest.max(seq.get());
-            }
-            ControlFlow::Continue(())
-        })
-        .map_err(|e| VaultError::failed("listing snapshots", &e))?;
-    Ok(highest)
-}
-
 fn draft(details: Result<Vec<u8>, FormatError>) -> Result<Draft, VaultError> {
     Ok(Draft {
         kind: KIND_SNAPSHOT,
         details: details.map_err(|e| VaultError::failed("log details", &e))?,
     })
 }
+
+/// The most numbers one create skips: a name that is taken (the number of a pruned snapshot,
+/// whose record file stays, or a file a hostile store planted) is skipped, so that a number is
+/// never given twice and one planted name cannot stop every later create.
+const MAX_TAKEN_NAMES: usize = crypthix_core::root::MAX_SNAPSHOTS + 1;
 
 /// Writes the record of a snapshot of the current root and reads it back; the caller puts the
 /// returned entry in the set it commits. `entries` is the set as it is now.
@@ -307,68 +300,74 @@ fn write_record(
     backend: &dyn Backend,
     entries: &[SnapshotEntry],
     now: u64,
-    pinned: bool,
+    origin: SnapshotOrigin,
 ) -> Result<(SnapshotRecord, SnapshotEntry), VaultError> {
     if entries.len() >= crypthix_core::root::MAX_SNAPSHOTS {
         return Err(VaultError::Failed(format!(
-            "the vault lists the most snapshots it may ({}); prune some first (a pinned snapshot \
-             is never pruned)",
+            "the vault lists the most snapshots it may ({}); retention prunes the oldest ones",
             crypthix_core::root::MAX_SNAPSHOTS
         )));
     }
-    let highest = entries
-        .iter()
-        .map(|e| e.seq.get())
-        .max()
-        .unwrap_or(0)
-        .max(highest_stored(backend)?);
-    let seq = highest
-        .checked_add(1)
-        .and_then(|n| SnapshotSeq::try_new(n).ok())
-        .ok_or_else(|| VaultError::Failed("snapshot numbers are used up".to_owned()))?;
-    let record = SnapshotRecord {
-        vault_id: opened.ctx.vault_id,
-        seq,
-        root_seq: opened.root.root_seq().get(),
-        root_hash: *opened.root.root_hash(),
-        created_at: now,
-        device_id: opened.ctx.device_id,
-        pinned,
-    };
-    let file = seal_record(&record, &opened.ctx.signer)
-        .map_err(|e| VaultError::failed("snapshot record", &e))?;
-    let key = StoreKey::Snapshot(seq);
-    let put = backend
-        .put(&key, &file, PutMode::IfAbsent)
-        .map_err(|e| VaultError::failed("writing the snapshot record", &e))?;
-    // Read back what the store holds: a name already taken, or a store that lost the file, is a
-    // refusal, never a snapshot that names nothing.
-    let back = backend
-        .get(
-            &key,
-            ByteRange::prefix(RECORD_FILE_LIMIT as u64 + 1),
-            ReadMode::Uncached,
-        )
-        .map_err(|e| VaultError::failed("reading the snapshot record back", &e))?;
-    if back != file {
-        let why = if put == PutOutcome::AlreadyExists {
-            "the record's name is taken by another file"
-        } else {
-            "the record read back is not the record written"
-        };
-        return Err(VaultError::Failed(why.to_owned()));
+    let pins = entries.iter().filter(|e| e.origin.is_pinned()).count();
+    if origin.is_pinned() && pins as u64 >= MAX_PINNED {
+        return Err(VaultError::Refused(format!(
+            "the vault holds {MAX_PINNED} pinned snapshots, the most it keeps; retention never              removes a pin, and removing one is a protected action (E17)"
+        )));
     }
-    let entry = SnapshotEntry {
-        seq,
-        record_hash: record_hash(&file),
-        created_at: now,
-        pinned,
-    };
-    Ok((record, entry))
+    let mut number = entries.iter().map(|e| e.seq.get()).max().unwrap_or(0);
+    for _ in 0..MAX_TAKEN_NAMES {
+        number = number
+            .checked_add(1)
+            .ok_or_else(|| VaultError::Failed("snapshot numbers are used up".to_owned()))?;
+        let seq = SnapshotSeq::try_new(number)
+            .map_err(|_| VaultError::Failed("snapshot numbers are used up".to_owned()))?;
+        let record = SnapshotRecord {
+            vault_id: opened.ctx.vault_id,
+            seq,
+            root_seq: opened.root.root_seq().get(),
+            root_hash: *opened.root.root_hash(),
+            created_at: now,
+            device_id: opened.ctx.device_id,
+            origin,
+        };
+        let file = seal_record(&record, &opened.ctx.signer)
+            .map_err(|e| VaultError::failed("snapshot record", &e))?;
+        let key = StoreKey::Snapshot(seq);
+        let put = backend
+            .put(&key, &file, PutMode::IfAbsent)
+            .map_err(|e| VaultError::failed("writing the snapshot record", &e))?;
+        if put == PutOutcome::AlreadyExists {
+            continue;
+        }
+        // Read back what the store holds: a store that lost the file is a refusal, never a
+        // snapshot that names nothing.
+        let back = backend
+            .get(
+                &key,
+                ByteRange::prefix(RECORD_FILE_LIMIT as u64 + 1),
+                ReadMode::Uncached,
+            )
+            .map_err(|e| VaultError::failed("reading the snapshot record back", &e))?;
+        if back != file {
+            return Err(VaultError::Failed(
+                "the record read back is not the record written".to_owned(),
+            ));
+        }
+        let entry = SnapshotEntry {
+            seq,
+            record_hash: record_hash(&file),
+            created_at: now,
+            origin,
+        };
+        return Ok((record, entry));
+    }
+    Err(VaultError::Failed(
+        "too many snapshot names are taken by files that no snapshot lists".to_owned(),
+    ))
 }
 
-/// Takes a snapshot of the current root, and logs it in the same commit. `pinned` is a freeze's:
-/// retention never prunes it.
+/// Takes a snapshot of the current root, and logs it in the same commit. `origin` says who made
+/// it: a pin (a freeze's) is never pruned, and at most [`MAX_PINNED`] are held.
 ///
 /// Creating, pruning and pinning are protected actions once the lock of E17 and the presence
 /// checks of A14 exist; this function has no guard of its own, and a caller must not offer it
@@ -384,16 +383,16 @@ pub fn create(
     backend: &dyn Backend,
     fs: &dyn Fs,
     now: u64,
-    pinned: bool,
+    origin: SnapshotOrigin,
 ) -> Result<SnapshotInfo, VaultError> {
     need_snapshots(&opened.ctx)?;
     let mut entries = read_set(backend, opened)?;
-    let (record, entry) = write_record(opened, backend, &entries, now, pinned)?;
+    let (record, entry) = write_record(opened, backend, &entries, now, origin)?;
     entries.push(entry);
     let log = draft(snapshot_create_details(
         record.seq.get(),
         record.root_seq,
-        pinned,
+        origin,
     ))?;
     let landed = flow::commit_extras(
         opened,
@@ -419,7 +418,7 @@ pub(crate) fn prune_drafts(numbers: &[u64]) -> Result<Vec<Draft>, VaultError> {
 }
 
 /// Prunes the snapshots the policy no longer keeps (never a pinned one, never one dated after
-/// `now`) and logs it in the same commit. No commit is made when nothing is to be pruned.
+/// `now`; a hand-made one only beyond the newest 20) and logs it in the same commit. No commit is made when nothing is to be pruned.
 /// Returns the numbers pruned; their record files stay in the store.
 ///
 /// Retention decides by the set's own entries, which the signed root commits to, and reads no
@@ -442,7 +441,7 @@ pub fn prune(
     let entries = read_set(backend, opened)?;
     let facts: Vec<_> = entries
         .iter()
-        .map(|entry| (entry.seq, entry.created_at, entry.pinned))
+        .map(|entry| (entry.seq, entry.created_at, entry.origin))
         .collect();
     let gone = plan_prune(&facts, now, policy);
     if gone.is_empty() {
@@ -465,6 +464,54 @@ pub fn prune(
     )?;
     flow::advance(opened, landed);
     Ok(numbers)
+}
+
+/// The key holder's hourly work: the prune of the default policy first, then one snapshot when
+/// no timer snapshot dated at or before `now` is less than an hour old. The prune comes first so
+/// that a full set is freed before a create is refused for it, and the due check reads only the
+/// timer's own snapshots, so one made by hand never delays the timer. One snapshot per gap, so a
+/// suspend of days makes one, not one for each missed hour. `None` when nothing was due, and for
+/// a vault made before snapshots.
+///
+/// # Errors
+///
+/// [`VaultError`].
+pub fn hourly(
+    opened: &mut Opened,
+    lock: &WriterLock,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    now: u64,
+) -> Result<Option<Hourly>, VaultError> {
+    // A vault made before snapshots has none to take: nothing is due, and it is no error.
+    if need_snapshots(&opened.ctx).is_err() {
+        return Ok(None);
+    }
+    let pruned = prune(opened, lock, backend, fs, now, Policy::DEFAULT)?;
+    // The set's own entries decide (the signed root commits to them); no record is read.
+    let newest = read_set(backend, opened)?
+        .iter()
+        .filter(|entry| entry.origin == SnapshotOrigin::Timer)
+        .map(|entry| entry.created_at)
+        .filter(|created| *created <= now)
+        .max();
+    let due = newest.is_none_or(|created| now - created >= HOURLY_GAP);
+    let created = if due {
+        Some(create(
+            opened,
+            lock,
+            backend,
+            fs,
+            now,
+            SnapshotOrigin::Timer,
+        )?)
+    } else {
+        None
+    };
+    if created.is_none() && pruned.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Hourly { created, pruned }))
 }
 
 /// The entry a restore reads, from a number or a time. Only the chosen entry's record is read
@@ -525,9 +572,14 @@ fn entries_in(reader: &VaultReader<'_>, scope: &[u8]) -> Result<Entries, VaultEr
 /// The changes that make `current` what `snapshot` is, inside one scope: removals first, deepest
 /// path first, then what the snapshot has that the tree lacks or has otherwise, shallowest
 /// first. An entry that is the same in both (the same object, version and manifest) is left.
-fn plan(snapshot: &Entries, current: &Entries) -> Vec<Op> {
+fn plan(snapshot: &Entries, current: &Entries, remove_extras: bool) -> Vec<Op> {
     let mut ops = Vec::new();
     for (path, now) in current.iter().rev() {
+        // Add-only: an entry the snapshot has no entry for stays; one it has differently is
+        // still replaced.
+        if !remove_extras && !snapshot.contains_key(path) {
+            continue;
+        }
         let keep = match (snapshot.get(path), now) {
             (Some(EntryKind::Directory), EntryKind::Directory) => true,
             (Some(EntryKind::File(then)), EntryKind::File(is)) => then.class == is.class,
@@ -652,7 +704,8 @@ fn restore_ops(
     opened: &Opened,
     old: &VaultReader<'_>,
     scope: &[u8],
-) -> Result<Vec<Op>, VaultError> {
+    remove_extras: bool,
+) -> Result<(Vec<Op>, u64), VaultError> {
     let cache = PackCache::new(RESTORE_CACHE_BYTES);
     let current = VaultReader::open(
         backend,
@@ -671,7 +724,7 @@ fn restore_ops(
     }
     let signers = signers_of(opened)?;
     let mut kept = Vec::new();
-    for op in plan(&then, &is) {
+    for op in plan(&then, &is, remove_extras) {
         let op = match op {
             Op::File(path, file, _) => {
                 // A file the tree holds again as a newer version is not a change when its bytes
@@ -694,7 +747,12 @@ fn restore_ops(
         };
         kept.push(op);
     }
-    Ok(kept)
+    let left = if remove_extras {
+        0
+    } else {
+        is.keys().filter(|path| !then.contains_key(*path)).count() as u64
+    };
+    Ok((kept, left))
 }
 
 /// Restores a file, a folder or the whole vault from a snapshot, in one new commit on top of the
@@ -725,11 +783,12 @@ pub fn restore(
     need_snapshots(&opened.ctx)?;
     let scope_bytes: Vec<u8> = match scope {
         RestoreScope::All => Vec::new(),
-        RestoreScope::Path(path) => {
+        RestoreScope::Path(path) | RestoreScope::AddOnly(path) => {
             to_path(path.as_bytes())?;
             path.as_bytes().to_vec()
         }
     };
+    let remove_extras = !matches!(scope, RestoreScope::AddOnly(_));
     let mut entries = read_set(backend, opened)?;
     let wanted = pick(&entries, at)?;
     let record = verified(backend, opened, &wanted)?;
@@ -743,11 +802,12 @@ pub fn restore(
         Some(&cache),
     )
     .map_err(|e| VaultError::damage("opening the snapshot's trees", &e))?;
-    let ops = restore_ops(backend, opened, &old, &scope_bytes)?;
+    let (ops, left) = restore_ops(backend, opened, &old, &scope_bytes, remove_extras)?;
     if ops.is_empty() {
         return Ok(Restored {
             root_seq: None,
             changes: 0,
+            left,
             pre_snapshot: None,
         });
     }
@@ -764,12 +824,12 @@ pub fn restore(
     // The tree about to be replaced is kept in the same commit, pinned, so retention never
     // takes it: the data a mistaken restore replaced stays until a protected deletion (E17).
     let pre_snapshot = if scope == RestoreScope::All {
-        let (kept, entry) = write_record(opened, backend, &entries, now, true)?;
+        let (kept, entry) = write_record(opened, backend, &entries, now, SnapshotOrigin::Pin)?;
         entries.push(entry);
         logs.push(draft(snapshot_create_details(
             kept.seq.get(),
             kept.root_seq,
-            true,
+            SnapshotOrigin::Pin,
         ))?);
         Some(kept.seq.get())
     } else {
@@ -818,6 +878,7 @@ pub fn restore(
     Ok(Restored {
         root_seq: Some(root_seq),
         changes,
+        left,
         pre_snapshot,
     })
 }
@@ -833,12 +894,16 @@ impl crate::held::HeldVault {
         list(&self.backend, &self.opened)
     }
 
-    /// Takes a snapshot of the current root; `pinned` for a freeze's.
+    /// Takes a snapshot of the current root: `Hand` for a user's, `Pin` for a freeze's.
     ///
     /// # Errors
     ///
     /// [`VaultError`]; the vault stays as it was when it fails.
-    pub fn snapshot_create(&mut self, now: u64, pinned: bool) -> Result<SnapshotInfo, VaultError> {
+    pub fn snapshot_create(
+        &mut self,
+        now: u64,
+        origin: SnapshotOrigin,
+    ) -> Result<SnapshotInfo, VaultError> {
         self.check_current()?;
         let result = create(
             &mut self.opened,
@@ -846,7 +911,7 @@ impl crate::held::HeldVault {
             &self.backend,
             &self.fs,
             now,
-            pinned,
+            origin,
         );
         if let Err(error) = &result {
             self.note(error);
@@ -854,41 +919,28 @@ impl crate::held::HeldVault {
         result
     }
 
-    /// The key holder's hourly snapshot: takes one when no snapshot dated at or before `now`
-    /// is less than an hour old, then prunes by the default policy. One snapshot per gap, so a
-    /// suspend of days makes one, not one for each missed hour. `None` when it is not due, and for a vault made before snapshots.
+    /// The key holder's hourly work, see [`hourly`].
     ///
     /// # Errors
     ///
     /// As [`crate::held::HeldVault::snapshot_create`].
     pub fn snapshot_hourly(&mut self, now: u64) -> Result<Option<Hourly>, VaultError> {
         self.check_current()?;
-        // A vault made before snapshots has none to take: nothing is due, and it is no error.
-        if need_snapshots(&self.opened.ctx).is_err() {
-            return Ok(None);
+        let result = hourly(&mut self.opened, &self.lock, &self.backend, &self.fs, now);
+        if let Err(error) = &result {
+            self.note(error);
         }
-        // The set's own entries decide (the signed root commits to them); no record is read.
-        let newest = read_set(&self.backend, &self.opened)?
-            .iter()
-            .map(|entry| entry.created_at)
-            .filter(|created| *created <= now)
-            .max();
-        if newest.is_some_and(|created| now - created < HOURLY_GAP) {
-            return Ok(None);
-        }
-        let created = self.snapshot_create(now, false)?;
-        let pruned = self.snapshot_prune(now, Policy::DEFAULT)?;
-        Ok(Some(Hourly { created, pruned }))
+        result
     }
 
     /// Takes a pinned snapshot, which retention never prunes: the snapshot of a freeze (E17).
-    /// Nothing calls it yet.
+    /// Nothing calls it yet. At most [`MAX_PINNED`] are held; the next is refused.
     ///
     /// # Errors
     ///
     /// As [`crate::held::HeldVault::snapshot_create`].
     pub fn snapshot_pin(&mut self, now: u64) -> Result<SnapshotInfo, VaultError> {
-        self.snapshot_create(now, true)
+        self.snapshot_create(now, SnapshotOrigin::Pin)
     }
 
     /// Prunes the snapshots `policy` no longer keeps; returns their numbers.
