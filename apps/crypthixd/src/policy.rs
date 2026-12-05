@@ -940,6 +940,35 @@ mod tests {
     }
 
     #[test]
+    fn learning_mode_and_its_end_leave_every_verdict_as_the_policy_gave_it() {
+        let (decision, prompts) = with_prompts();
+        prompts.guard_set(&[tagged_hash("path", b"app/.env")]);
+        let paths: [&[u8]; 3] = [b"app/.env", b"src/main.rs", b"app/x/.pem"];
+        let ops = [Operation::Read, Operation::Write, Operation::List];
+        let verdicts = |decision: &PolicyDecision| -> Vec<Verdict> {
+            paths
+                .iter()
+                .flat_map(|p| ops.iter().map(move |op| (*p, *op)))
+                .map(|(p, op)| decision.decide(&me(), p, op))
+                .collect()
+        };
+        // Never told: learning. Then a start of now: learning. Then a start a month ago: over.
+        let never = verdicts(&decision);
+        let now = prompts.wall_seconds();
+        prompts.guard_state(now, &[]);
+        assert!(prompts.guard_learning().1);
+        let during = verdicts(&decision);
+        prompts.guard_state(now.saturating_sub(30 * 86_400), &[]);
+        assert!(!prompts.guard_learning().1);
+        let after = verdicts(&decision);
+        assert_eq!(never, during);
+        assert_eq!(never, after);
+        // An exception changes no verdict either.
+        prompts.guard_state(now, &[[1; 32]]);
+        assert_eq!(never, verdicts(&decision));
+    }
+
+    #[test]
     fn many_denials_to_one_program_add_up_in_the_guard_and_change_no_verdict() {
         let (decision, prompts) = with_prompts();
         let other = crypthix_guard::Signal::RepeatedDenials.alert_code();
