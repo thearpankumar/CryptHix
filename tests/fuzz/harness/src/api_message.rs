@@ -2,8 +2,8 @@
 //! what the request parser accepts is exactly what an independent reading (`serde_json`) accepts
 //! and means (with exactly the keys of its method), what the answer reader accepts is what that
 //! reading gives, the messages between the daemon's processes (the front and the key holder, the
-//! mount process and the key holder) decode only to what they encode back to byte for byte, and
-//! an answer the daemon renders is JSON that reads back to the
+//! mount process and the key holder, the mount process and the decider) decode only to what they
+//! encode back to byte for byte, and an answer the daemon renders is JSON that reads back to the
 //! text it was given.
 
 use crypthix_api::frame::{FrameError, read_frame};
@@ -12,7 +12,7 @@ use crypthix_api::request::{
     ErrorCode, Field, Request, RequestError, error_response, ok_response, parse_answer,
     parse_request,
 };
-use crypthix_api::vault_channel::{self, Answer, Ask};
+use crypthix_api::vault_channel::{self, Answer, Ask, Question, Ruling};
 
 /// Checks one parse against the independent reading. Split out so a test can show that a
 /// disagreement is caught.
@@ -189,6 +189,23 @@ fn check_internal(data: &[u8]) {
             assert!((1..=4095).contains(&code));
         }
     }
+    // The decider's channel: one reading, within its limits.
+    if let Ok(question) = Question::decode(data) {
+        assert_eq!(
+            question.encode().as_deref(),
+            Ok(data),
+            "a question has two readings"
+        );
+        assert!(data.len() <= vault_channel::MAX_QUESTION);
+    }
+    if let Ok(ruling) = Ruling::decode(data) {
+        assert_eq!(
+            ruling.encode().as_deref(),
+            Ok(data),
+            "a ruling has two readings"
+        );
+        assert!(data.len() <= vault_channel::MAX_RULING);
+    }
 }
 
 /// Runs the properties on `data`.
@@ -303,6 +320,8 @@ mod tests {
         check_internal(&ask.encode().expect("encodes"));
         check_internal(&Answer::Failed(2).encode().expect("encodes"));
         check_internal(&[vault_channel::DATA, 1]);
+        check_internal(&Question::Classify(b"a".to_vec()).encode().expect("encodes"));
+        check_internal(&Ruling::Refused("x".into()).encode().expect("encodes"));
     }
 
     #[test]

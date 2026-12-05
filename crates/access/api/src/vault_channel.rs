@@ -579,6 +579,186 @@ impl Answer {
     }
 }
 
+/// The most bytes of a [`Question`].
+pub const MAX_QUESTION: usize = 1 + 4 + 4 + 4 + 1 + 2 + MAX_PATH;
+/// The most bytes of the reason in a [`Ruling::Refused`].
+pub const MAX_REASON: usize = 1024;
+/// The most bytes of a [`Ruling`].
+pub const MAX_RULING: usize = 1 + 2 + MAX_REASON;
+/// The highest operation code of a [`Question::Decide`].
+pub const MAX_OP: u8 = 9;
+
+/// What the mount process asks the decider, the one process that reads a caller's identity
+/// from `/proc` (it holds `CAP_SYS_PTRACE` for that in Degraded mode, and parses nothing of the
+/// kernel's protocol). A mount has a channel of its own to the decider, opened with
+/// [`Question::Load`]; the other two questions are asked on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Question {
+    /// Load the policy of `owner`'s vault for the channel that comes with this message.
+    Load {
+        /// The vault's owner.
+        owner: u32,
+    },
+    /// May the process `pid`, of file-system user `uid` and group `gid`, do `op` to `path`?
+    Decide {
+        /// The calling process (thread) ID the kernel named.
+        pid: u32,
+        /// The user the kernel named.
+        uid: u32,
+        /// The group the kernel named.
+        gid: u32,
+        /// The operation, at most [`MAX_OP`].
+        op: u8,
+        /// The path in the vault.
+        path: Vec<u8>,
+    },
+    /// The class of `path`.
+    Classify(Vec<u8>),
+}
+
+/// The decider's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ruling {
+    /// The policy is loaded.
+    Loaded,
+    /// The policy cannot be loaded, and why.
+    Refused(String),
+    /// Allowed.
+    Allow,
+    /// To be asked about.
+    Ask,
+    /// Denied.
+    Deny,
+    /// An ordinary path.
+    Ordinary,
+    /// A secret path.
+    Secret,
+}
+
+impl Question {
+    /// The tag and the body.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for a value over a limit.
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let mut out = Vec::new();
+        match self {
+            Question::Load { owner } => {
+                out.push(1);
+                out.extend_from_slice(&owner.to_be_bytes());
+            }
+            Question::Decide {
+                pid,
+                uid,
+                gid,
+                op,
+                path,
+            } => {
+                if *op > MAX_OP {
+                    return Err(InternalError);
+                }
+                out.push(2);
+                out.extend_from_slice(&pid.to_be_bytes());
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&gid.to_be_bytes());
+                out.push(*op);
+                put_bytes(&mut out, path, MAX_PATH)?;
+            }
+            Question::Classify(path) => {
+                out.push(3);
+                put_bytes(&mut out, path, MAX_PATH)?;
+            }
+        }
+        finish(out, MAX_QUESTION)
+    }
+
+    /// Reads a message back.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
+        if bytes.len() > MAX_QUESTION {
+            return Err(InternalError);
+        }
+        let mut r = Reader(bytes);
+        let question = match r.u8()? {
+            1 => Question::Load { owner: r.u32()? },
+            2 => {
+                let pid = r.u32()?;
+                let uid = r.u32()?;
+                let gid = r.u32()?;
+                let op = r.u8()?;
+                if op > MAX_OP {
+                    return Err(InternalError);
+                }
+                Question::Decide {
+                    pid,
+                    uid,
+                    gid,
+                    op,
+                    path: r.bytes(MAX_PATH)?,
+                }
+            }
+            3 => Question::Classify(r.bytes(MAX_PATH)?),
+            _ => return Err(InternalError),
+        };
+        r.end()?;
+        Ok(question)
+    }
+}
+
+impl Ruling {
+    /// The tag and the body.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for a reason over [`MAX_REASON`].
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let mut out = Vec::new();
+        match self {
+            Ruling::Loaded => out.push(1),
+            Ruling::Refused(why) => {
+                out.push(2);
+                put_bytes(&mut out, why.as_bytes(), MAX_REASON)?;
+            }
+            Ruling::Allow => out.push(3),
+            Ruling::Ask => out.push(4),
+            Ruling::Deny => out.push(5),
+            Ruling::Ordinary => out.push(6),
+            Ruling::Secret => out.push(7),
+        }
+        finish(out, MAX_RULING)
+    }
+
+    /// Reads a message back.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
+        if bytes.len() > MAX_RULING {
+            return Err(InternalError);
+        }
+        let mut r = Reader(bytes);
+        let ruling = match r.u8()? {
+            1 => Ruling::Loaded,
+            2 => {
+                Ruling::Refused(String::from_utf8(r.bytes(MAX_REASON)?).map_err(|_| InternalError)?)
+            }
+            3 => Ruling::Allow,
+            4 => Ruling::Ask,
+            5 => Ruling::Deny,
+            6 => Ruling::Ordinary,
+            7 => Ruling::Secret,
+            _ => return Err(InternalError),
+        };
+        r.end()?;
+        Ok(ruling)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,5 +963,77 @@ mod tests {
         .expect("fits");
         stat[2] = 3;
         assert!(Answer::decode(&stat).is_err());
+    }
+
+    #[test]
+    fn the_decider_messages_have_one_reading_and_their_limits() {
+        let questions = [
+            Question::Load { owner: 1000 },
+            Question::Decide {
+                pid: 7,
+                uid: 1000,
+                gid: 100,
+                op: MAX_OP,
+                path: vec![b'a'; MAX_PATH],
+            },
+            Question::Classify(Vec::new()),
+        ];
+        for question in questions {
+            let good = question.encode().expect("fits");
+            assert_eq!(Question::decode(&good).as_ref(), Ok(&question));
+            for n in 0..good.len().min(64) {
+                assert!(
+                    Question::decode(&good[..n]).is_err(),
+                    "{question:?} prefix {n}"
+                );
+            }
+            let mut long = good.clone();
+            long.push(0);
+            assert!(
+                Question::decode(&long).is_err(),
+                "{question:?} trailing byte"
+            );
+        }
+        let rulings = [
+            Ruling::Loaded,
+            Ruling::Refused("x".repeat(MAX_REASON)),
+            Ruling::Allow,
+            Ruling::Ask,
+            Ruling::Deny,
+            Ruling::Ordinary,
+            Ruling::Secret,
+        ];
+        for ruling in rulings {
+            let good = ruling.encode().expect("fits");
+            assert_eq!(Ruling::decode(&good).as_ref(), Ok(&ruling));
+            let mut long = good.clone();
+            long.push(0);
+            assert!(Ruling::decode(&long).is_err(), "{ruling:?} trailing byte");
+        }
+        let decide = |op| Question::Decide {
+            pid: 1,
+            uid: 1,
+            gid: 1,
+            op,
+            path: Vec::new(),
+        };
+        assert_eq!(decide(MAX_OP + 1).encode(), Err(InternalError));
+        let mut over = decide(0).encode().expect("fits");
+        over[13] = MAX_OP + 1;
+        assert!(Question::decode(&over).is_err());
+        assert_eq!(
+            Question::Classify(vec![b'a'; MAX_PATH + 1]).encode(),
+            Err(InternalError)
+        );
+        assert_eq!(
+            Ruling::Refused("x".repeat(MAX_REASON + 1)).encode(),
+            Err(InternalError)
+        );
+        assert!(
+            Ruling::decode(&[2, 0, 1, 0xff]).is_err(),
+            "a reason that is not UTF-8"
+        );
+        assert!(Ruling::decode(&[0]).is_err() && Ruling::decode(&[8]).is_err());
+        assert!(Question::decode(&[0]).is_err() && Question::decode(&[4]).is_err());
     }
 }
