@@ -340,6 +340,7 @@ dependencies = [
  "crypthix-keys",
  "crypthix-log",
  "crypthix-policy",
+ "crypthix-snapshot",
  "crypthix-store",
  "crypthix-types",
  "crypthix-vector-gen",

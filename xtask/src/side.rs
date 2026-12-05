@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 42] = [
+const FUZZ_TARGETS: [FuzzTarget; 43] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -240,6 +240,11 @@ const FUZZ_TARGETS: [FuzzTarget; 42] = [
         dictionary: None,
         // An entry may be 8,192 bytes, and the seeds of its cap are a little more than that.
         max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "snapshot_open",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
     },
     FuzzTarget {
         name: "policy_toml",

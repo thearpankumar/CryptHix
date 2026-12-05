@@ -92,6 +92,10 @@ pub enum SeedTarget {
     /// body of an entry (mode 1) or the plaintext of its sealed body (mode 2), which the target signs
     /// and seals itself.
     LogSegment,
+    /// The `snapshot_open` target's input: a mode byte, then a whole record file (mode 0), the
+    /// signed body of a record (mode 1), which the target signs itself, or the CBOR of one entry
+    /// of the snapshot tree (mode 2).
+    SnapshotOpen,
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
     /// key, a vault ID and a certificate or a device set.
     TrustFile,
@@ -138,6 +142,7 @@ impl SeedTarget {
             SeedTarget::RecoveryText => &["recovery_decode"],
             SeedTarget::TrustFile => &["trust_open"],
             SeedTarget::LogSegment => &["log_segment"],
+            SeedTarget::SnapshotOpen => &["snapshot_open"],
         }
     }
 }
@@ -473,6 +478,7 @@ fn table_seeds(prefix: &str, index: usize, test: &TestCase, cbor: &[u8]) -> Opti
         "pack-table",
         "index",
         "gc-candidate",
+        "snapshot",
     ]
     .iter()
     .position(|name| Some(*name) == named("kind"))?;
@@ -1205,6 +1211,7 @@ pub fn seeds() -> Vec<Seed> {
     out.extend(key_file_seeds());
     out.extend(fixed_seeds());
     out.extend(crate::root_seeds::seeds());
+    out.extend(crate::tv23::seeds());
     out.extend(vault_read_seeds());
     out
 }

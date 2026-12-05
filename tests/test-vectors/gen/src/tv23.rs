@@ -13,6 +13,7 @@ use crate::cbor::{array, bstr, map, map_in_order, uint};
 use crate::cx;
 use crate::labels::full;
 use crate::pre::Pre;
+use crate::seed::{Seed, SeedTarget};
 use crate::test_case::{Input, TestCase};
 use crate::tv10::{child, inner_of, leaf_of};
 use crate::vector_set::VectorSet;
@@ -859,4 +860,83 @@ pub(crate) fn set() -> VectorSet {
             ("SnapshotSet", set_tests()),
         ],
     }
+}
+
+/// The body of a record file: the first item of its envelope.
+fn body_of(file: &[u8]) -> Option<&[u8]> {
+    let envelope = file.get(20..)?;
+    let (head, rest) = envelope.split_first()?;
+    if *head != 0x83 {
+        return None;
+    }
+    match rest {
+        [0x58, len, tail @ ..] => tail.get(..usize::from(*len)),
+        [0x59, hi, lo, tail @ ..] => tail.get(..usize::from(u16::from_be_bytes([*hi, *lo]))),
+        _ => None,
+    }
+}
+
+/// The fuzz seeds of the snapshot parsers: every record file of the set (mode 0) and its signed
+/// body (mode 1), every node of the set for `tree_node` (kind 5), and a few entries (mode 2).
+pub(crate) fn seeds() -> Vec<Seed> {
+    let set = set();
+    let mut out = Vec::new();
+    for (index, (group, test)) in set.tests().enumerate() {
+        for (key, input) in &test.inputs {
+            let Input::Bytes(bytes) = input else {
+                continue;
+            };
+            match (group, *key) {
+                ("SnapshotRecord", "file") => {
+                    out.push(Seed {
+                        target: SeedTarget::SnapshotOpen,
+                        name: format!("tv-23-{:04}-record", index + 1),
+                        bytes: [&[0u8][..], bytes].concat(),
+                    });
+                    if let Some(body) = body_of(bytes) {
+                        out.push(Seed {
+                            target: SeedTarget::SnapshotOpen,
+                            name: format!("tv-23-{:04}-signed", index + 1),
+                            bytes: [&[1u8][..], body].concat(),
+                        });
+                    }
+                }
+                ("SnapshotNode" | "SnapshotSet", "cbor") => {
+                    let level = test.inputs.iter().find_map(|(k, v)| match v {
+                        Input::Int(level) if *k == "level" => u8::try_from(*level).ok(),
+                        _ => None,
+                    });
+                    out.push(Seed {
+                        target: SeedTarget::TreeNode,
+                        name: format!("tv-23-{:04}-treenode", index + 1),
+                        bytes: [&[5u8, level.unwrap_or(0)][..], bytes].concat(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let hash = [9u8; 32];
+    let entries = [
+        ("entry", entry(1, &hash, 5, 0)),
+        ("pinned", entry(2, &hash, 1_700_000_000, 1)),
+        ("largest", entry(u64::MAX, &hash, u64::MAX, 1)),
+        ("zero-number", entry(0, &hash, 5, 0)),
+        ("zero-hash", entry(1, &[0; 32], 5, 0)),
+        ("pinned-2", entry(1, &hash, 5, 2)),
+        ("short-hash", entry(1, &[9; 31], 5, 0)),
+        ("three-items", array(&[uint(1), bstr(&hash), uint(5)])),
+        (
+            "five-items",
+            array(&[uint(1), bstr(&hash), uint(5), uint(0), uint(0)]),
+        ),
+    ];
+    for (name, entry) in entries {
+        out.push(Seed {
+            target: SeedTarget::SnapshotOpen,
+            name: format!("tv-23-entry-{name}"),
+            bytes: [&[2u8][..], &entry].concat(),
+        });
+    }
+    out
 }

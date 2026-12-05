@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 41] = [
+const MIN_SEEDS: [(&str, usize); 42] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -55,7 +55,7 @@ const MIN_SEEDS: [(&str, usize); 41] = [
     // candidate tree's and TV-21's index nodes too) and eight edits of a sealed tree and four of
     // a tree cut by size.
     ("table_structure", 190),
-    ("tree_node", 111),
+    ("tree_node", 137),
     ("tree_read", 12),
     // Eight edits of a pack table and a location tree: references, records and shards, and ten
     // of a location tree with short children in the pack of its node (part 7d1).
@@ -81,6 +81,7 @@ const MIN_SEEDS: [(&str, usize); 41] = [
     ("job_open", 89),
     // TV-19: every segment file of the set, each rule of an entry and of a segment broken once.
     ("log_segment", 115),
+    ("snapshot_open", 89),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
     ("api_message", 92),
@@ -708,6 +709,51 @@ fn index_entry_on_inputs_that_open() {
     let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
     // Every bit of an entry: most flips break a rule, some give another valid entry.
     base_and_flips("index entry", &bytes, 0..bytes.len() * 8, accepts_entry);
+}
+
+#[test]
+fn snapshot_open_on_inputs_that_open() {
+    use crypthix_fuzz_harness::snapshot_open_accepts;
+
+    let seeds = seeds();
+    let accepted = |name: &str| {
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        snapshot_open_accepts(&seed.bytes)
+    };
+    // Records and their signed bodies, one with a key a reader ignores, and the entries.
+    for name in [
+        "tv-23-0001-record",
+        "tv-23-0001-signed",
+        "tv-23-0002-record",
+        "tv-23-0003-record",
+        "tv-23-0004-record",
+        "tv-23-0004-signed",
+        "tv-23-entry-entry",
+        "tv-23-entry-pinned",
+        "tv-23-entry-largest",
+    ] {
+        assert!(accepted(name), "{name} should open");
+    }
+    // And each rule broken once: an unknown critical key, a file over the limit, a changed bit of
+    // the body or the signature, and entries with a zero, a short hash and a wrong shape.
+    for name in [
+        "tv-23-0005-record",
+        "tv-23-0005-signed",
+        "tv-23-0006-record",
+        "tv-23-0018-record",
+        "tv-23-0019-record",
+        "tv-23-entry-zero-number",
+        "tv-23-entry-zero-hash",
+        "tv-23-entry-pinned-2",
+        "tv-23-entry-short-hash",
+        "tv-23-entry-three-items",
+        "tv-23-entry-five-items",
+    ] {
+        assert!(!accepted(name), "{name} should not open");
+    }
 }
 
 #[test]

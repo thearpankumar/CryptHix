@@ -257,6 +257,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "snapshot_open"
+path = "fuzz_targets/snapshot_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "api_message"
 path = "fuzz_targets/api_message.rs"
 test = false

@@ -20,6 +20,7 @@ crypthix-hardening = { version = "0.0.0", path = "../../../crates/security/harde
 crypthix-fs = { version = "0.0.0", path = "../../../crates/access/fs" }
 crypthix-keys = { version = "0.0.0", path = "../../../crates/engine/keys" }
 crypthix-log = { version = "0.0.0", path = "../../../crates/engine/log" }
+crypthix-snapshot = { version = "0.0.0", path = "../../../crates/engine/snapshot" }
 crypthix-store = { version = "0.0.0", path = "../../../crates/engine/store" }
 crypthix-types = { version = "0.0.0", path = "../../../crates/foundation/types" }
 curve25519-dalek = { version = "5.1.0", default-features = false }
