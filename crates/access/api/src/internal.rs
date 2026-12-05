@@ -228,28 +228,14 @@ impl HolderRequest {
             (12, false, true) => Request::Prompts,
             (19, false, true) => Request::SnapshotList,
             (20, false, true) => Request::SnapshotCreate,
-            (21, false, false) => {
-                if id > crate::request::MAX_ID {
-                    return Err(InternalError);
-                }
-                let at = match (decision, id) {
-                    (1, seq) if seq >= 1 => SnapshotAt::Seq(seq),
-                    (2, time) => SnapshotAt::Time(time),
-                    _ => return Err(InternalError),
-                };
-                Request::SnapshotRestore { path, at }
-            }
-            (22, polkit, true) => {
-                if id > crate::request::MAX_ID {
-                    return Err(InternalError);
-                }
-                let at = match (decision, id) {
-                    (1, seq) if seq >= 1 => SnapshotAt::Seq(seq),
-                    (2, time) => SnapshotAt::Time(time),
-                    _ => return Err(InternalError),
-                };
-                Request::SnapshotRestoreAll { at, polkit }
-            }
+            (21, false, false) => Request::SnapshotRestore {
+                path,
+                at: snapshot_at(decision, id)?,
+            },
+            (22, polkit, true) => Request::SnapshotRestoreAll {
+                at: snapshot_at(decision, id)?,
+                polkit,
+            },
             (23..=27, ..) => lock_request(op, flag, &path, decision, id)?,
             (13, polkit, true) => {
                 let decision = Decision::from_code(decision).ok_or(InternalError)?;
@@ -425,6 +411,18 @@ impl HolderReply {
             message,
             fields,
         })
+    }
+}
+
+/// The snapshot a restore names: a number of 1 to `MAX_ID` (decision 1) or a time (decision 2).
+fn snapshot_at(decision: u8, id: u64) -> Result<SnapshotAt, InternalError> {
+    if id > crate::request::MAX_ID {
+        return Err(InternalError);
+    }
+    match (decision, id) {
+        (1, seq) if seq >= 1 => Ok(SnapshotAt::Seq(seq)),
+        (2, time) => Ok(SnapshotAt::Time(time)),
+        _ => Err(InternalError),
     }
 }
 

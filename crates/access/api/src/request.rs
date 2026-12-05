@@ -459,6 +459,54 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RequestError> {
     }
 }
 
+/// The keys a method takes besides `id` and `method`; `None` for a method there is not.
+fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
+    Some(match method {
+        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
+        | "snapshot_list" | "snapshot_create" | "snapshot_pending" => &[],
+        "revoke" => &["rule", "policy"],
+        "snapshot_delete" | "snapshot_unpin" => &["seq", "polkit"],
+        "retention_set" => &["hourly", "daily", "weekly", "presence"],
+        "snapshot_cancel" => &["pending"],
+        "approve" => &["prompt", "answer", "polkit"],
+        "agent_feed" => &["agent"],
+        "review" => &["polkit"],
+        "agent_add" => &["section", "polkit"],
+        "unlock" => &["recovery"],
+        "put" => &["path", "secret"],
+        "get" | "mount" | "unmount" => &["path"],
+        "snapshot_restore" => &["path", "seq", "time"],
+        "snapshot_restore_all" => &["seq", "time", "polkit"],
+        _ => return None,
+    })
+}
+
+/// A revocation: the rule's number and the policy's hash in hex.
+fn revoke_request(value: &Value) -> Result<Request, RequestError> {
+    let Value::Object(members) = value else {
+        return Err(RequestError::Schema);
+    };
+    let rule = match members.get("rule") {
+        Some(Value::Int(n)) => u32::try_from(*n).map_err(|_| RequestError::Schema)?,
+        _ => return Err(RequestError::Schema),
+    };
+    let policy = hash_from_hex(text(value, "policy")?).ok_or(RequestError::Schema)?;
+    Ok(Request::Revoke { rule, policy })
+}
+
+/// The feed of one agent, or of none (the names of the agents that have accesses).
+fn agent_feed_request(value: &Value) -> Result<Request, RequestError> {
+    let Value::Object(members) = value else {
+        return Err(RequestError::Schema);
+    };
+    let agent = match members.get("agent") {
+        None => String::new(),
+        Some(Value::Str(name)) => name.clone(),
+        Some(_) => return Err(RequestError::Schema),
+    };
+    Ok(Request::AgentFeed { agent })
+}
+
 /// The requests of the snapshot lock (E17), whose keys `parse_request` has checked.
 fn lock_request(method: &str, value: &Value) -> Result<Request, RequestError> {
     let Value::Object(members) = value else {
@@ -537,24 +585,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     };
     let method = text(&value, "method")?;
     // Each method names the keys it takes besides `id` and `method`; any other key is refused.
-    let allowed: &[&str] = match method {
-        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
-        | "snapshot_list" | "snapshot_create" | "snapshot_pending" => &[],
-        "revoke" => &["rule", "policy"],
-        "snapshot_delete" | "snapshot_unpin" => &["seq", "polkit"],
-        "retention_set" => &["hourly", "daily", "weekly", "presence"],
-        "snapshot_cancel" => &["pending"],
-        "approve" => &["prompt", "answer", "polkit"],
-        "agent_feed" => &["agent"],
-        "review" => &["polkit"],
-        "agent_add" => &["section", "polkit"],
-        "unlock" => &["recovery"],
-        "put" => &["path", "secret"],
-        "get" | "mount" | "unmount" => &["path"],
-        "snapshot_restore" => &["path", "seq", "time"],
-        "snapshot_restore_all" => &["seq", "time", "polkit"],
-        _ => return Err(RequestError::Schema),
-    };
+    let allowed = allowed_keys(method).ok_or(RequestError::Schema)?;
     if members
         .keys()
         .any(|k| !["id", "method"].contains(&k.as_str()) && !allowed.contains(&k.as_str()))
@@ -592,14 +623,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "mount_status" => Request::MountStatus,
         "prompts" => Request::Prompts,
         "rules" => Request::Rules,
-        "revoke" => {
-            let rule = match members.get("rule") {
-                Some(Value::Int(n)) => u32::try_from(*n).map_err(|_| RequestError::Schema)?,
-                _ => return Err(RequestError::Schema),
-            };
-            let policy = hash_from_hex(text(&value, "policy")?).ok_or(RequestError::Schema)?;
-            Request::Revoke { rule, policy }
-        }
+        "revoke" => revoke_request(&value)?,
         "approve" => {
             let prompt = match members.get("prompt") {
                 Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
@@ -612,13 +636,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
                 polkit: flag("polkit")?,
             }
         }
-        "agent_feed" => Request::AgentFeed {
-            agent: match members.get("agent") {
-                None => String::new(),
-                Some(Value::Str(name)) => name.clone(),
-                Some(_) => return Err(RequestError::Schema),
-            },
-        },
+        "agent_feed" => agent_feed_request(&value)?,
         "review" => Request::Review {
             polkit: flag("polkit")?,
         },
@@ -658,18 +676,9 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     Ok((id, request))
 }
 
-/// Renders a request as a caller sends it. An `id` above [`MAX_ID`] is sent as [`MAX_ID`], the
-/// largest the parser reads.
-#[must_use]
-pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
-    let id = id.min(MAX_ID);
-    let mut out = format!("{{\"id\":{id},\"method\":");
-    let (method, extra): (&str, Vec<(&str, Field)>) = match request {
-        Request::Status => ("status", vec![]),
-        Request::Lock => ("lock", vec![]),
-        Request::Verify => ("verify", vec![]),
-        Request::Log => ("log", vec![]),
-        Request::Rotate => ("rotate", vec![]),
+/// The method and the keys of a snapshot request (E11, E17); `render_request` sends the rest.
+fn snapshot_method(request: &Request) -> (&'static str, Vec<(&'static str, Field)>) {
+    match request {
         Request::SnapshotList => ("snapshot_list", vec![]),
         Request::SnapshotCreate => ("snapshot_create", vec![]),
         Request::SnapshotPending => ("snapshot_pending", vec![]),
@@ -722,6 +731,31 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
                 ("polkit", Field::Bool(*polkit)),
             ],
         ),
+        _ => unreachable!("render_request sends only snapshot requests here"),
+    }
+}
+
+/// Renders a request as a caller sends it. An `id` above [`MAX_ID`] is sent as [`MAX_ID`], the
+/// largest the parser reads.
+#[must_use]
+pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
+    let id = id.min(MAX_ID);
+    let mut out = format!("{{\"id\":{id},\"method\":");
+    let (method, extra): (&str, Vec<(&str, Field)>) = match request {
+        Request::Status => ("status", vec![]),
+        Request::Lock => ("lock", vec![]),
+        Request::Verify => ("verify", vec![]),
+        Request::Log => ("log", vec![]),
+        Request::Rotate => ("rotate", vec![]),
+        Request::SnapshotList
+        | Request::SnapshotCreate
+        | Request::SnapshotPending
+        | Request::SnapshotCancel { .. }
+        | Request::SnapshotDelete { .. }
+        | Request::SnapshotUnpin { .. }
+        | Request::RetentionSet { .. }
+        | Request::SnapshotRestore { .. }
+        | Request::SnapshotRestoreAll { .. } => snapshot_method(request),
         Request::Unlock { recovery } => ("unlock", vec![("recovery", Field::Bool(*recovery))]),
         Request::Put { path, secret } => (
             "put",
