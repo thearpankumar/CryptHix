@@ -389,6 +389,7 @@ fn entries_appended_alone_land_with_their_own_root_and_are_listed_with_what_they
         operation: Some(1),
         policy: Some([4; 32]),
         previous_policy: None,
+        taint: None,
     };
     let seq = vault
         .append_log(
@@ -444,6 +445,7 @@ fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confi
             operation: None,
             policy: Some([hash; 32]),
             previous_policy: None,
+            taint: None,
         };
         Draft {
             kind: KIND_POLICY_CHANGE,

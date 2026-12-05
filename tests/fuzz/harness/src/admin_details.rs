@@ -92,6 +92,7 @@ mod tests {
             operation: Some(5),
             policy: Some([4; 32]),
             previous_policy: None,
+            taint: None,
         };
         admin_details(&record.encode().expect("encodes"));
         let summary = DenySummary {

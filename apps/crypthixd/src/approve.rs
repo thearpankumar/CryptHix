@@ -121,6 +121,7 @@ fn record(
         operation: Some(prepared.operation),
         policy: nonzero(prepared.new_policy),
         previous_policy: nonzero(prepared.old_policy),
+        taint: None,
     }
 }
 
@@ -137,6 +138,7 @@ fn attempt(who: &Who) -> Option<Draft> {
         operation: None,
         policy: None,
         previous_policy: None,
+        taint: None,
     };
     record.encode().ok().map(|details| Draft {
         kind: KIND_GUARD_ALERT,

@@ -693,6 +693,7 @@ mod tests {
             operation: None,
             policy: None,
             previous_policy: None,
+            taint: None,
         }
         .encode()
         .expect("encodes");

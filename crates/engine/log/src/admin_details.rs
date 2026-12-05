@@ -10,6 +10,29 @@ use crate::kind::{KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE};
 
 /// The most process-tree members a deny summary names.
 pub const MAX_TREE: usize = 16;
+/// The most projects a taint record names; one more is recorded as the whole vault.
+pub const MAX_TAINT_PROJECTS: usize = 16;
+/// The most directory tags in the chain that names one project.
+pub const MAX_TAINT_DEPTH: usize = 4;
+
+/// The projects that hold changes an agent tree made and nobody reviewed (M-24): for each, the
+/// tagged hashes of its directory prefixes, shortest first, so that a path inside it or above it
+/// can be told from the hashes alone (FS-84: no path is stored).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct TaintSet {
+    /// Every project: the agent wrote more places than a record can name.
+    pub all: bool,
+    /// The chains of the named projects, at most [`MAX_TAINT_PROJECTS`] of at most
+    /// [`MAX_TAINT_DEPTH`] tags.
+    pub projects: Vec<Vec<[u8; 32]>>,
+}
+
+/// The operation code of a summary that counts an agent tree's writes to a lockfile (M-6)
+/// instead of denials: a guard signal.
+pub const OP_SIGNAL_LOCKFILE: u8 = 7;
+/// The operation code of a summary that counts an agent tree's writes to a dependency manifest
+/// (M-6).
+pub const OP_SIGNAL_MANIFEST: u8 = 8;
 
 /// An action that weakens protection or opens a way past a check (A14).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,11 +56,17 @@ pub enum ProtectedAction {
     DisableGuard,
     /// An "once" answer to a prompt: one access, no rule, no presence.
     OnceApproval,
+    /// A project became tainted by an agent tree's write, or the set of tainted projects grew
+    /// (M-24): a tightening, so no presence.
+    AgentTaint,
+    /// The user reviewed the agent's changes and cleared taint (M-24): it removes a check, so
+    /// it needs presence.
+    AgentReview,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -47,6 +76,8 @@ impl ProtectedAction {
         Self::AddDevice,
         Self::DisableGuard,
         Self::OnceApproval,
+        Self::AgentTaint,
+        Self::AgentReview,
     ];
 
     /// The code in a log entry and on the API.
@@ -62,6 +93,8 @@ impl ProtectedAction {
             Self::AddDevice => 7,
             Self::DisableGuard => 8,
             Self::OnceApproval => 9,
+            Self::AgentTaint => 10,
+            Self::AgentReview => 11,
         }
     }
 
@@ -71,11 +104,14 @@ impl ProtectedAction {
         Self::ALL.into_iter().find(|a| a.code() == code)
     }
 
-    /// Whether the action needs user presence: every action but a tightening and an answer of
-    /// "once", which loosens nothing that lasts.
+    /// Whether the action needs user presence: every action but a tightening, an answer of
+    /// "once", which loosens nothing that lasts, and a taint mark, which only adds a check.
     #[must_use]
     pub const fn requires_presence(self) -> bool {
-        !matches!(self, Self::PolicyTighten | Self::OnceApproval)
+        !matches!(
+            self,
+            Self::PolicyTighten | Self::OnceApproval | Self::AgentTaint
+        )
     }
 
     /// The name used in the log and on the command line.
@@ -91,6 +127,8 @@ impl ProtectedAction {
             Self::AddDevice => "add-device",
             Self::DisableGuard => "disable-guard",
             Self::OnceApproval => "once-approval",
+            Self::AgentTaint => "agent-taint",
+            Self::AgentReview => "agent-review",
         }
     }
 }
@@ -206,6 +244,9 @@ pub struct AdminRecord {
     pub policy: Option<[u8; 32]>,
     /// The hash of the policy text before it.
     pub previous_policy: Option<[u8; 32]>,
+    /// The tainted projects after the change; present for an agent taint or review record and
+    /// for no other.
+    pub taint: Option<TaintSet>,
 }
 
 fn put_bytes(map: &mut MapWriter, key: i32, value: Option<[u8; 32]>) -> Result<(), FormatError> {
@@ -227,12 +268,29 @@ fn put_uint(map: &mut MapWriter, key: i32, value: u64) -> Result<(), FormatError
 
 impl AdminRecord {
     /// The details: `{-1 action, -2 presence, -3 uid, -4 approver, [-5 answer, -6 program,
-    /// -7 path, -8 operation, -9 policy, -10 previous]}`.
+    /// -7 path, -8 operation, -9 policy, -10 previous, -11 taint chains, -12 taint all]}`.
     ///
     /// # Errors
     ///
-    /// `Limit` if the encoding fails (never for these values).
+    /// `Limit` for a taint set over its bounds; `Schema` for a taint set on an action that has
+    /// none or none on one that needs it.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        let taint_action = matches!(
+            self.action,
+            ProtectedAction::AgentTaint | ProtectedAction::AgentReview
+        );
+        if self.taint.is_some() != taint_action {
+            return Err(FormatError::Schema);
+        }
+        if let Some(set) = &self.taint
+            && (set.projects.len() > MAX_TAINT_PROJECTS
+                || set
+                    .projects
+                    .iter()
+                    .any(|chain| chain.len() > MAX_TAINT_DEPTH))
+        {
+            return Err(FormatError::Limit);
+        }
         let mut encoder = Encoder::new();
         encoder.map(|map| {
             put_uint(map, -1, u64::from(self.action.code()))?;
@@ -248,8 +306,28 @@ impl AdminRecord {
                 put_uint(map, -8, u64::from(op))?;
             }
             put_bytes(map, -9, self.policy)?;
-            put_bytes(map, -10, self.previous_policy)
+            put_bytes(map, -10, self.previous_policy)?;
+            if let Some(set) = &self.taint {
+                map.entry(-11, |e| {
+                    e.array(|items| {
+                        for chain in &set.projects {
+                            items.array(|tags| {
+                                for tag in chain {
+                                    tags.bytes(tag);
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        Ok(())
+                    })
+                })?;
+                if set.all {
+                    put_uint(map, -12, 1)?;
+                }
+            }
+            Ok(())
         })?;
+
         encoder.finish(&Limits::FORMAT_0)
     }
 
@@ -284,6 +362,39 @@ impl AdminRecord {
         let policy_after = hash(-9)?;
         let policy_before = hash(-10)?;
         let operation = map.optional(-8)?.map(small).transpose()?;
+        let taint = match map.optional(-11)? {
+            None => None,
+            Some(chains) => {
+                let mut projects = Vec::new();
+                for chain in chains.array()? {
+                    if projects.len() == MAX_TAINT_PROJECTS {
+                        return Err(FormatError::Limit);
+                    }
+                    let mut tags = Vec::new();
+                    for tag in chain?.array()? {
+                        if tags.len() == MAX_TAINT_DEPTH {
+                            return Err(FormatError::Limit);
+                        }
+                        tags.push(tag?.bytes_exact::<32>()?);
+                    }
+                    projects.push(tags);
+                }
+                let all = match map.optional(-12)? {
+                    None => false,
+                    Some(flag) if flag.uint()? == 1 => true,
+                    Some(_) => return Err(FormatError::Schema),
+                };
+                Some(TaintSet { all, projects })
+            }
+        };
+        if taint.is_some()
+            != matches!(
+                action,
+                ProtectedAction::AgentTaint | ProtectedAction::AgentReview
+            )
+        {
+            return Err(FormatError::Schema);
+        }
         // An unknown critical key is refused (FS-09, FS-20); an unknown non-critical one is not.
         let _ignored = map.finish()?;
         Ok(Self {
@@ -297,6 +408,7 @@ impl AdminRecord {
             operation,
             policy: policy_after,
             previous_policy: policy_before,
+            taint,
         })
     }
 }
@@ -412,8 +524,13 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
             if kind == KIND_GUARD_ALERT
                 && let Ok(d) = DenySummary::decode(details)
             {
+                let what = match d.operation {
+                    OP_SIGNAL_LOCKFILE => "lockfile writes by agent program",
+                    OP_SIGNAL_MANIFEST => "manifest writes by agent program",
+                    _ => "denials of program",
+                };
                 return Some(format!(
-                    "{} denials of program {} on path {} from {} to {}",
+                    "{} {what} {} on path {} from {} to {}",
                     d.count,
                     short(&d.program),
                     short(&d.path),
@@ -445,6 +562,14 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
             if let Some(p) = r.policy {
                 let _ = write!(line, " policy {}", short(&p));
             }
+            if let Some(set) = &r.taint {
+                let _ = write!(
+                    line,
+                    " {} tainted projects{}",
+                    set.projects.len(),
+                    if set.all { " and the whole vault" } else { "" }
+                );
+            }
             Some(line)
         }
         _ => None,
@@ -467,6 +592,7 @@ mod tests {
             operation: Some(3),
             policy: Some([4; 32]),
             previous_policy: None,
+            taint: None,
         }
     }
 
@@ -489,9 +615,9 @@ mod tests {
         let mut bad = record();
         bad.approver_uid = 1;
         let mut bytes = bad.encode().expect("encodes");
-        // Key -1 holds the action code at bytes[2]; 0x0a is no action.
+        // Key -1 holds the action code at bytes[2]; 0x0c is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 10;
+        bytes[2] = 12;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
@@ -504,17 +630,159 @@ mod tests {
                 action.requires_presence(),
                 !matches!(
                     action,
-                    ProtectedAction::PolicyTighten | ProtectedAction::OnceApproval
+                    ProtectedAction::PolicyTighten
+                        | ProtectedAction::OnceApproval
+                        | ProtectedAction::AgentTaint
                 )
             );
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(10), None);
+        assert_eq!(ProtectedAction::from_code(12), None);
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 9);
+        assert_eq!(codes.len(), 11);
+    }
+
+    fn taint_record(action: ProtectedAction, taint: TaintSet) -> AdminRecord {
+        AdminRecord {
+            action,
+            answer: None,
+            presence: if action.requires_presence() {
+                Presence::Passphrase
+            } else {
+                Presence::None
+            },
+            approver_uid: 0,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: None,
+            previous_policy: None,
+            taint: Some(taint),
+        }
+    }
+
+    #[test]
+    fn a_taint_record_round_trips_with_its_chains_and_flag() {
+        let set = TaintSet {
+            all: false,
+            projects: vec![vec![[1; 32]], vec![[1; 32], [2; 32]], Vec::new()],
+        };
+        for action in [ProtectedAction::AgentTaint, ProtectedAction::AgentReview] {
+            let record = taint_record(action, set.clone());
+            let bytes = record.encode().expect("encodes");
+            assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), record);
+        }
+        let all = taint_record(
+            ProtectedAction::AgentTaint,
+            TaintSet {
+                all: true,
+                projects: Vec::new(),
+            },
+        );
+        let bytes = all.encode().expect("encodes");
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), all);
+        let empty = taint_record(ProtectedAction::AgentReview, TaintSet::default());
+        let bytes = empty.encode().expect("encodes");
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), empty);
+        let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
+        assert!(
+            line.contains("agent-review") && line.contains("0 tainted projects"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_taint_record_holds_exactly_its_limits() {
+        let at_limit = TaintSet {
+            all: false,
+            projects: vec![vec![[9; 32]; MAX_TAINT_DEPTH]; MAX_TAINT_PROJECTS],
+        };
+        let record = taint_record(ProtectedAction::AgentTaint, at_limit);
+        let bytes = record.encode().expect("at the limit");
+        assert!(
+            bytes.len() <= crate::MAX_DETAILS_LEN,
+            "{} bytes",
+            bytes.len()
+        );
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), record);
+        let too_many = TaintSet {
+            all: false,
+            projects: vec![vec![[9; 32]]; MAX_TAINT_PROJECTS + 1],
+        };
+        assert_eq!(
+            taint_record(ProtectedAction::AgentTaint, too_many).encode(),
+            Err(FormatError::Limit)
+        );
+        let too_deep = TaintSet {
+            all: false,
+            projects: vec![vec![[9; 32]; MAX_TAINT_DEPTH + 1]],
+        };
+        assert_eq!(
+            taint_record(ProtectedAction::AgentTaint, too_deep).encode(),
+            Err(FormatError::Limit)
+        );
+    }
+
+    #[test]
+    fn a_taint_set_belongs_to_the_taint_actions_alone() {
+        // Neither side can be written, and a map that has one read is Schema.
+        let mut missing = taint_record(ProtectedAction::AgentTaint, TaintSet::default());
+        missing.taint = None;
+        assert_eq!(missing.encode(), Err(FormatError::Schema));
+        let mut stray = record();
+        stray.taint = Some(TaintSet::default());
+        assert_eq!(stray.encode(), Err(FormatError::Schema));
+        // Key -1 holds the action code at bytes[2].
+        let mut bytes = record().encode().expect("encodes");
+        bytes[2] = 10;
+        assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
+        let mut bytes = taint_record(ProtectedAction::AgentTaint, TaintSet::default())
+            .encode()
+            .expect("encodes");
+        bytes[2] = 3;
+        assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
+    }
+
+    #[test]
+    fn a_decoder_bounds_a_taint_record_it_reads() {
+        // A hand-made map with 17 projects, and one with a chain of 5, are refused as Limit.
+        let build = |projects: usize, depth: usize| {
+            let mut e = Encoder::new();
+            e.map(|map| {
+                put_uint(map, -1, 10)?;
+                put_uint(map, -2, 0)?;
+                put_uint(map, -3, 0)?;
+                put_bytes(map, -4, Some([1; 32]))?;
+                map.entry(-11, |e| {
+                    e.array(|items| {
+                        for _ in 0..projects {
+                            items.array(|chain| {
+                                for _ in 0..depth {
+                                    chain.bytes(&[7; 32]);
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        Ok(())
+                    })
+                })
+            })
+            .expect("builds");
+            e.finish(&Limits::FORMAT_0).expect("finishes")
+        };
+        assert!(AdminRecord::decode(&build(MAX_TAINT_PROJECTS, MAX_TAINT_DEPTH)).is_ok());
+        assert_eq!(
+            AdminRecord::decode(&build(MAX_TAINT_PROJECTS + 1, 1)),
+            Err(FormatError::Limit)
+        );
+        assert_eq!(
+            AdminRecord::decode(&build(1, MAX_TAINT_DEPTH + 1)),
+            Err(FormatError::Limit)
+        );
     }
 
     #[test]
@@ -591,6 +859,35 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_summary_says_what_it_counts() {
+        let make = |operation| {
+            DenySummary {
+                program: [5; 32],
+                path: [6; 32],
+                operation,
+                count: 2,
+                since: 1,
+                until: 2,
+                tree: Vec::new(),
+            }
+            .encode()
+            .expect("encodes")
+        };
+        let line = describe_admin(KIND_GUARD_ALERT, &make(OP_SIGNAL_LOCKFILE)).expect("described");
+        assert!(
+            line.starts_with("2 lockfile writes by agent program 0505"),
+            "{line}"
+        );
+        let line = describe_admin(KIND_GUARD_ALERT, &make(OP_SIGNAL_MANIFEST)).expect("described");
+        assert!(
+            line.starts_with("2 manifest writes by agent program"),
+            "{line}"
+        );
+        let line = describe_admin(KIND_GUARD_ALERT, &make(5)).expect("described");
+        assert!(line.starts_with("2 denials of program"), "{line}");
+    }
+
+    #[test]
     fn a_deny_summary_is_in_the_ordinary_class_and_approvals_in_the_protected_one() {
         use crate::kind::{Class, class_of};
         assert_eq!(class_of(KIND_GUARD_ALERT), Class::Ordinary);
@@ -618,14 +915,14 @@ mod tests {
 
     #[test]
     fn an_unknown_critical_key_is_refused_and_an_unknown_ordinary_one_is_ignored() {
-        // FS-09, FS-20: -11 is one past the last key of a record, -9 one past a summary's.
+        // FS-09, FS-20: -13 is one past the last key of a record, -9 one past a summary's.
         let bytes = record().encode().expect("encodes");
         assert_eq!(
-            AdminRecord::decode(&with_pair(&bytes, false, 0x2a, 1)),
+            AdminRecord::decode(&with_pair(&bytes, false, 0x2c, 1)),
             Err(FormatError::UnknownCritical)
         );
         assert_eq!(
-            AdminRecord::decode(&with_pair(&bytes, true, 0x0b, 1)).expect("ignored"),
+            AdminRecord::decode(&with_pair(&bytes, true, 0x0d, 1)).expect("ignored"),
             record()
         );
         let summary = DenySummary {
@@ -643,7 +940,7 @@ mod tests {
             Err(FormatError::UnknownCritical)
         );
         assert_eq!(
-            DenySummary::decode(&with_pair(&bytes, true, 0x0b, 1)).expect("ignored"),
+            DenySummary::decode(&with_pair(&bytes, true, 0x0d, 1)).expect("ignored"),
             summary
         );
         // A line of a list never shows what does not decode.
