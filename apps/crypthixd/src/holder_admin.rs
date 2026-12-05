@@ -14,7 +14,10 @@ use crypthix_api::internal::HolderReply;
 use crypthix_api::presence::{POLKIT_WAIT, PolkitAnswer, PolkitCheck, PolkitSubject};
 use crypthix_api::request::{ErrorCode, Field};
 use crypthix_fs::vault_backend::SharedVault;
-use crypthix_log::{DenySummary, Draft, KIND_GUARD_ALERT};
+use crypthix_log::{
+    AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, Presence, ProtectedAction,
+    TaintSet,
+};
 use crypthix_vault::held::HeldVault;
 
 use crate::approve::{Decider, Ledger};
@@ -258,6 +261,111 @@ pub fn flush_denials(
     changed
 }
 
+/// The record of a set of tainted projects, as the key holder writes it: the action, the user it
+/// serves and nothing else of what a decider might have put in (M-31, M-56).
+fn taint_record(
+    uid: u32,
+    action: ProtectedAction,
+    set: TaintSet,
+    presence: Presence,
+) -> AdminRecord {
+    AdminRecord {
+        action,
+        answer: None,
+        presence,
+        approver_uid: uid,
+        approver_program: [0; 32],
+        subject_program: None,
+        subject_path: None,
+        operation: None,
+        policy: None,
+        previous_policy: None,
+        taint: Some(set),
+    }
+}
+
+/// The record that says `set` is what is tainted now, or a review: for the log and for the
+/// decider's restore.
+///
+/// # Errors
+///
+/// `Limit` for a set over its bounds.
+pub fn taint_details(
+    uid: u32,
+    action: ProtectedAction,
+    set: TaintSet,
+    presence: Presence,
+) -> Result<Vec<u8>, crypthix_types::format_error::FormatError> {
+    taint_record(uid, action, set, presence).encode()
+}
+
+/// The set of tainted projects an agent's writes made, written to the log (M-24). A taint record
+/// is a tightening, so it needs no presence; it is a protected entry all the same, since the log
+/// must never lose it to the room the ordinary entries fill. The decider is a process that may be
+/// confused (M-56): only a record of this one action is taken, and it is written for the user the
+/// key holder serves, as the key holder encodes it. A set the log refuses stays for the next
+/// flush, and only the newest is kept, since each record holds the whole set. Returns whether the
+/// vault changed.
+pub fn flush_taint(
+    link: &AdminLink,
+    uid: u32,
+    vault: &SharedVault,
+    now: u64,
+    backlog: &mut Vec<Vec<u8>>,
+) -> bool {
+    if let Ok(AdminReply::Summaries(list)) = link.call(&AdminAsk::Taint { uid }) {
+        for bytes in list {
+            if let Ok(record) = AdminRecord::decode(&bytes)
+                && record.action == ProtectedAction::AgentTaint
+                && let Some(set) = record.taint
+                && let Ok(details) =
+                    taint_details(uid, ProtectedAction::AgentTaint, set, Presence::None)
+            {
+                backlog.clear();
+                backlog.push(details);
+            }
+        }
+    }
+    let Some(details) = backlog.last().cloned() else {
+        return false;
+    };
+    let written = vault
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            guard.as_mut().map(|v| {
+                v.append_log(
+                    vec![Draft {
+                        kind: KIND_APPROVAL,
+                        details,
+                    }],
+                    now,
+                )
+            })
+        })
+        .is_some_and(|result| result.is_ok());
+    if written {
+        backlog.clear();
+    }
+    written
+}
+
+/// Tells the decider which tainted projects the log holds for `uid`, after a restart (M-24).
+/// `None` (a log with neither a taint nor a review record) and an empty set tell it nothing.
+pub fn push_taint(link: &AdminLink, uid: u32, set: Option<&TaintSet>) {
+    let Some(set) = set.filter(|s| s.all || !s.projects.is_empty()) else {
+        return;
+    };
+    if let Ok(set) = taint_details(
+        uid,
+        ProtectedAction::AgentTaint,
+        set.clone(),
+        Presence::None,
+    ) {
+        let _ = link.call(&AdminAsk::Restore { uid, set });
+    }
+}
+
 /// The start time of process `pid` in clock ticks (field 22 of `/proc/PID/stat`), which with the
 /// process ID names one process for polkit (CVE-2013-4288).
 #[must_use]
@@ -363,6 +471,55 @@ pub fn prompts_reply(reply: &AdminReply) -> HolderReply {
     }
 }
 
+/// The reply to an `agent_feed` request: the names of the agents (`names`) or one line for each
+/// access of one agent, as many as a field holds, newest last, with no byte a terminal would act
+/// on.
+#[must_use]
+pub fn feed_reply(reply: &AdminReply, names: bool) -> HolderReply {
+    let AdminReply::Summaries(list) = reply else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not a list");
+    };
+    let mut text = String::new();
+    let mut shown = 0_u64;
+    for item in list {
+        let line = if names {
+            plain(item)
+        } else {
+            let (Some(at), Some(op), Some(allowed), Some(path)) = (
+                item.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()),
+                item.get(8),
+                item.get(9),
+                item.get(10..),
+            ) else {
+                continue;
+            };
+            format!(
+                "{} {} {} {}",
+                u64::from_be_bytes(at),
+                operation_name(*op),
+                if *allowed == 1 { "allowed" } else { "denied" },
+                plain(path)
+            )
+        };
+        if text.len() + line.len() + 1 > MAX_LIST_TEXT {
+            break;
+        }
+        text.push_str(&line);
+        text.push('\n');
+        shown += 1;
+    }
+    HolderReply {
+        ok: true,
+        code: None,
+        message: String::new(),
+        fields: vec![
+            ("count".to_owned(), Field::Int(list.len() as u64)),
+            ("shown".to_owned(), Field::Int(shown)),
+            ("lines".to_owned(), Field::Str(text)),
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +555,33 @@ mod tests {
             assert!(line.contains(part), "{part} in {line}");
         }
         assert!(!line.contains('\x1b'));
+    }
+
+    #[test]
+    fn a_feed_reply_names_the_agents_or_lists_accesses_and_never_a_control_byte() {
+        let names = feed_reply(
+            &AdminReply::Summaries(vec![b"claude-code".to_vec(), b"x\x1by".to_vec()]),
+            true,
+        );
+        assert!(names.ok);
+        let lines = |reply: &HolderReply| match reply.fields.iter().find(|(k, _)| k == "lines") {
+            Some((_, Field::Str(text))) => text.clone(),
+            other => panic!("lines: {other:?}"),
+        };
+        assert_eq!(lines(&names), "claude-code\nx?y\n");
+        let mut one = 1_800_000_000_u64.to_be_bytes().to_vec();
+        one.extend_from_slice(&[6, 1]);
+        one.extend_from_slice(b"app/\x1b.rs");
+        let mut denied = 5_u64.to_be_bytes().to_vec();
+        denied.extend_from_slice(&[5, 0]);
+        denied.extend_from_slice(b"app/.env");
+        let reply = feed_reply(&AdminReply::Summaries(vec![one, denied, vec![1, 2]]), false);
+        assert!(reply.ok);
+        assert_eq!(
+            lines(&reply),
+            "1800000000 write allowed app/?.rs\n5 read denied app/.env\n"
+        );
+        assert!(!feed_reply(&AdminReply::Done, false).ok);
     }
 
     #[test]
@@ -730,6 +914,100 @@ mod tests {
         assert!(!flush_denials(&link, 1, &vault, 5, &mut backlog));
         decider.join().expect("decider");
         assert_eq!(backlog, vec![summary(1)], "only the summary, as encoded");
+    }
+
+    fn taint_record(uid: u32, tag: u8, action: crypthix_log::ProtectedAction) -> Vec<u8> {
+        crypthix_log::AdminRecord {
+            action,
+            answer: None,
+            presence: crypthix_log::Presence::None,
+            approver_uid: uid,
+            approver_program: [0; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: None,
+            previous_policy: None,
+            taint: Some(crypthix_log::TaintSet {
+                all: false,
+                projects: vec![vec![[tag; 32]]],
+            }),
+        }
+        .encode()
+        .expect("encodes")
+    }
+
+    #[test]
+    fn only_a_taint_record_the_decider_sends_is_written_and_as_the_holder_encodes_it() {
+        use crypthix_log::ProtectedAction::{AgentReview, AgentTaint};
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        // A review the decider claims, garbage, and a taint record that names another user.
+        let sent = vec![
+            taint_record(1, 1, AgentReview),
+            vec![0xff],
+            taint_record(77, 2, AgentTaint),
+        ];
+        let decider = std::thread::spawn(move || {
+            let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+            let reply = AdminReply::Summaries(sent);
+            send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+        });
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let mut backlog = Vec::new();
+        assert!(!flush_taint(&link, 1000, &vault, 5, &mut backlog));
+        decider.join().expect("decider");
+        assert_eq!(
+            backlog,
+            vec![taint_record(1000, 2, AgentTaint)],
+            "no review without presence, and the user is the one the holder serves"
+        );
+    }
+
+    #[test]
+    fn a_taint_the_log_will_not_take_waits_and_only_the_newest_is_kept() {
+        use crypthix_log::ProtectedAction::AgentTaint;
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            for round in 1..=2_u8 {
+                let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+                let reply = AdminReply::Summaries(vec![taint_record(1, round, AgentTaint)]);
+                send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+            }
+        });
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let mut backlog = Vec::new();
+        assert!(!flush_taint(&link, 1, &vault, 5, &mut backlog));
+        assert!(!flush_taint(&link, 1, &vault, 6, &mut backlog));
+        decider.join().expect("decider");
+        assert_eq!(backlog, vec![taint_record(1, 2, AgentTaint)]);
+    }
+
+    #[test]
+    fn a_restore_names_the_newest_record_of_the_log_to_the_decider() {
+        use crypthix_log::ProtectedAction::AgentTaint;
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let set = crypthix_log::TaintSet {
+            all: true,
+            projects: Vec::new(),
+        };
+        let decider = std::thread::spawn(move || {
+            let (bytes, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+            send_frame(&theirs, &AdminReply::Done.encode().expect("reply"), &[]).expect("sent");
+            AdminAsk::decode(&bytes).expect("an ask")
+        });
+        push_taint(&link, 1000, Some(&set));
+        let AdminAsk::Restore { uid, set: bytes } = decider.join().expect("decider") else {
+            panic!("a restore");
+        };
+        assert_eq!(uid, 1000);
+        let record = crypthix_log::AdminRecord::decode(&bytes).expect("a record");
+        assert_eq!((record.action, record.taint), (AgentTaint, Some(set)));
     }
 
     #[test]

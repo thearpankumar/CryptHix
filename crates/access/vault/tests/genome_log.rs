@@ -425,6 +425,99 @@ fn entries_appended_alone_land_with_their_own_root_and_are_listed_with_what_they
 }
 
 #[test]
+fn the_newest_taint_record_is_the_set_of_tainted_projects_and_a_review_empties_it() {
+    use crypthix_log::{
+        AdminRecord, Draft, KIND_APPROVAL, KIND_POLICY_CHANGE, Presence, ProtectedAction, TaintSet,
+    };
+    let (path, id) = make("taint");
+    let mut vault = held(&path, &id);
+    assert_eq!(vault.latest_taint().unwrap_or_else(|e| panic!("{e}")), None);
+    let record = |action, presence, set: TaintSet, policy: Option<[u8; 32]>| AdminRecord {
+        action,
+        answer: None,
+        presence,
+        approver_uid: 1000,
+        approver_program: [1; 32],
+        subject_program: None,
+        subject_path: None,
+        operation: None,
+        policy,
+        previous_policy: None,
+        taint: Some(set),
+    };
+    let set = |tag: u8| TaintSet {
+        all: false,
+        projects: vec![vec![[tag; 32]]],
+    };
+    let taint = |tag: u8| Draft {
+        kind: KIND_APPROVAL,
+        details: record(ProtectedAction::AgentTaint, Presence::None, set(tag), None)
+            .encode()
+            .expect("encodes"),
+    };
+    vault
+        .append_log(vec![taint(1)], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    vault
+        .append_log(vec![taint(2)], NOW + 2)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault.latest_taint().unwrap_or_else(|e| panic!("{e}")),
+        Some(set(2)),
+        "the newest wins"
+    );
+    // A policy change, even one that carries a set, is not a taint record, and an unrelated
+    // approval is skipped.
+    let stray = Draft {
+        kind: KIND_POLICY_CHANGE,
+        details: record(
+            ProtectedAction::AgentTaint,
+            Presence::None,
+            set(9),
+            Some([4; 32]),
+        )
+        .encode()
+        .expect("encodes"),
+    };
+    vault
+        .append_log(vec![stray], NOW + 3)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault.latest_taint().unwrap_or_else(|e| panic!("{e}")),
+        Some(set(2))
+    );
+    let review = Draft {
+        kind: KIND_APPROVAL,
+        details: record(
+            ProtectedAction::AgentReview,
+            Presence::Passphrase,
+            TaintSet::default(),
+            None,
+        )
+        .encode()
+        .expect("encodes"),
+    };
+    vault
+        .append_log(vec![review], NOW + 4)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault.latest_taint().unwrap_or_else(|e| panic!("{e}")),
+        Some(TaintSet::default()),
+        "a review is the newest record"
+    );
+    // The set survives a reopen: it is in the signed log, nowhere else.
+    vault
+        .append_log(vec![taint(3)], NOW + 5)
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(vault);
+    let vault = held(&path, &id);
+    assert_eq!(
+        vault.latest_taint().unwrap_or_else(|e| panic!("{e}")),
+        Some(set(3))
+    );
+}
+
+#[test]
 fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confirmed() {
     use crypthix_log::{AdminRecord, Draft, KIND_POLICY_CHANGE, Presence, ProtectedAction};
     let (path, id) = make("policy");

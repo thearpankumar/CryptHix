@@ -171,7 +171,9 @@ fn a_program_the_policy_names_is_served_and_another_is_refused_in_the_answer() {
     let (mount_end, holder_end) = UnixStream::pair().expect("pair");
     let holder = std::thread::spawn(move || serve(&holder_end, &backend, &LIMITS));
     // The policy decides in the decider, over the mount's channel to it, as in the daemon.
-    let decision = PolicyDecision::new(policy).expect("decision");
+    // The test may itself run inside a coding agent, whose tree would make the sleeper an agent
+    // too: the plain rules are what this test is about (the agent tree has tests of its own).
+    let decision = PolicyDecision::new(policy.without_agents_for_tests()).expect("decision");
     let (asked, decider_end) = UnixStream::pair().expect("pair");
     std::thread::spawn(move || answer(&decider_end, &decision));
     let fs = FsCore::new(

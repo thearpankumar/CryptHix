@@ -338,6 +338,14 @@ impl Admin {
                 },
                 None => AdminReply::Refused("no such polkit check".to_owned()),
             },
+            AdminAsk::Taint { uid } => AdminReply::Summaries(self.taint_news(uid)),
+            AdminAsk::Restore { uid, ref set } => self.restore(uid, set),
+            AdminAsk::Review {
+                uid,
+                approver_pid,
+                commit,
+            } => self.review(uid, approver_pid, commit),
+            AdminAsk::Feed { uid, ref agent } => AdminReply::Summaries(self.feed(uid, agent)),
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
                     .prompts
@@ -347,6 +355,82 @@ impl Admin {
                     .collect(),
             ),
         }
+    }
+
+    /// The tainted projects the log does not hold yet, as the details of one taint record, or
+    /// nothing (M-24). The key holder checks them and writes the entry.
+    fn taint_news(&self, uid: u32) -> Vec<Vec<u8>> {
+        let Some(set) = self.user(uid).prompts.take_unsaved_taint() else {
+            return Vec::new();
+        };
+        let record = crypthix_log::AdminRecord {
+            action: crypthix_log::ProtectedAction::AgentTaint,
+            answer: None,
+            presence: crypthix_log::Presence::None,
+            approver_uid: uid,
+            approver_program: [0; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: None,
+            previous_policy: None,
+            taint: Some(set),
+        };
+        record.encode().into_iter().collect()
+    }
+
+    /// Puts back the set of a taint or review record the log holds.
+    fn restore(&self, uid: u32, details: &[u8]) -> AdminReply {
+        use crypthix_log::ProtectedAction;
+        match crypthix_log::AdminRecord::decode(details) {
+            Ok(record)
+                if matches!(
+                    record.action,
+                    ProtectedAction::AgentTaint | ProtectedAction::AgentReview
+                ) =>
+            {
+                if let Some(set) = &record.taint {
+                    self.user(uid).prompts.restore_taint(set);
+                }
+                AdminReply::Done
+            }
+            _ => AdminReply::Refused("not a record of tainted projects".to_owned()),
+        }
+    }
+
+    /// Checks who asks for a review, and with `commit` forgets every taint (M-24).
+    fn review(&self, uid: u32, approver_pid: u32, commit: bool) -> AdminReply {
+        if let Err(why) = self.approvers.check(approver_pid, uid) {
+            return AdminReply::Refused(why);
+        }
+        if commit {
+            self.user(uid).prompts.clear_taint();
+        }
+        AdminReply::Done
+    }
+
+    /// The names of the agents with accesses, or the last accesses of one: eight bytes of Unix
+    /// seconds, the operation's code, 1 if it was allowed and else 0, and the path.
+    fn feed(&self, uid: u32, agent: &str) -> Vec<Vec<u8>> {
+        let prompts = &self.user(uid).prompts;
+        if agent.is_empty() {
+            return prompts
+                .agent_names()
+                .into_iter()
+                .map(String::into_bytes)
+                .collect();
+        }
+        prompts
+            .agent_feed(agent, crypthix_api::admin_channel::MAX_SUMMARIES)
+            .into_iter()
+            .map(|entry| {
+                let mut line = entry.at.to_be_bytes().to_vec();
+                line.push(entry.operation);
+                line.push(u8::from(entry.allowed));
+                line.extend_from_slice(&entry.path);
+                line
+            })
+            .collect()
     }
 
     fn list(&self, uid: u32) -> AdminReply {
@@ -541,6 +625,7 @@ mod tests {
     use super::*;
     use crypthix_fs::decision::{Caller, Decision, Operation, Verdict};
     use crypthix_policy::prompts::TreeMember;
+    use crypthix_policy::rules::NormalPath;
 
     #[test]
     fn only_the_installed_crypthix_with_a_terminal_of_the_same_user_may_answer() {
@@ -573,6 +658,123 @@ mod tests {
         ] {
             assert!(!ok(7, 1000, true, path, true, false), "{path:?}");
         }
+    }
+
+    fn taint_for(rig: &Rig, projects: u8) {
+        for n in 0..projects {
+            rig.admin.user(rig.uid).prompts.agent_access(
+                "claude-code",
+                crypthix_policy::agent::FeedEntry {
+                    at: 7,
+                    operation: 6,
+                    allowed: true,
+                    path: vec![b'a' + n],
+                },
+                Some(&NormalPath::parse(&[b'p', b'/', b'a' + n, b'/', b'f']).expect("path")),
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_taint_is_handed_to_the_key_holder_once_as_a_taint_record() {
+        let rig = rig("taint-news", Ok([1; 32]));
+        taint_for(&rig, 2);
+        let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Taint { uid: rig.uid })
+        else {
+            panic!("a list");
+        };
+        assert_eq!(list.len(), 1);
+        let record = crypthix_log::AdminRecord::decode(&list[0]).expect("a record");
+        assert_eq!(record.action, crypthix_log::ProtectedAction::AgentTaint);
+        assert_eq!(record.taint.expect("a set").projects.len(), 2);
+        assert_eq!(record.approver_uid, rig.uid);
+        let AdminReply::Summaries(again) = rig.admin.handle(&AdminAsk::Taint { uid: rig.uid })
+        else {
+            panic!("a list");
+        };
+        assert_eq!(again.len(), 0, "once");
+    }
+
+    #[test]
+    fn a_restored_set_taints_without_news_and_only_a_taint_or_review_record_restores() {
+        let first = rig("taint-restore", Ok([1; 32]));
+        taint_for(&first, 1);
+        let AdminReply::Summaries(list) = first.admin.handle(&AdminAsk::Taint { uid: first.uid })
+        else {
+            panic!("a list");
+        };
+        let other = rig("taint-restore-2", Ok([1; 32]));
+        let restored = other.admin.handle(&AdminAsk::Restore {
+            uid: other.uid,
+            set: list[0].clone(),
+        });
+        assert_eq!(restored, AdminReply::Done);
+        let prompts = &other.admin.user(other.uid).prompts;
+        let path = NormalPath::parse(b"p/a/.env").expect("path");
+        assert!(prompts.tainted_changes(&path).is_some());
+        assert!(prompts.take_unsaved_taint().is_none());
+        // Bytes that are no record, and a record of another action, are refused.
+        for set in [vec![1, 2, 3], {
+            let mut record = crypthix_log::AdminRecord::decode(&list[0]).expect("record");
+            record.action = crypthix_log::ProtectedAction::PolicyTighten;
+            record.taint = None;
+            record.encode().expect("encodes")
+        }] {
+            assert!(matches!(
+                other.admin.handle(&AdminAsk::Restore {
+                    uid: other.uid,
+                    set
+                }),
+                AdminReply::Refused(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_review_is_checked_for_who_asks_and_only_the_commit_clears_the_taint() {
+        let rig = rig("taint-review", Ok([1; 32]));
+        taint_for(&rig, 1);
+        let prompts = &rig.admin.user(rig.uid).prompts;
+        let path = NormalPath::parse(b"p/a/.env").expect("path");
+        let review = |pid, commit| {
+            rig.admin.handle(&AdminAsk::Review {
+                uid: rig.uid,
+                approver_pid: pid,
+                commit,
+            })
+        };
+        // The process that is no approver is refused, and the taint stays.
+        assert!(matches!(review(0, true), AdminReply::Refused(_)));
+        assert!(prompts.tainted_changes(&path).is_some());
+        assert_eq!(review(4242, false), AdminReply::Done);
+        assert!(
+            prompts.tainted_changes(&path).is_some(),
+            "a check clears nothing"
+        );
+        assert_eq!(review(4242, true), AdminReply::Done);
+        assert!(prompts.tainted_changes(&path).is_none());
+    }
+
+    #[test]
+    fn the_feed_lists_the_agents_and_the_last_accesses_of_one() {
+        let rig = rig("agent-feed", Ok([1; 32]));
+        taint_for(&rig, 3);
+        let ask = |agent: &str| {
+            let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Feed {
+                uid: rig.uid,
+                agent: agent.to_owned(),
+            }) else {
+                panic!("a list");
+            };
+            list
+        };
+        assert_eq!(ask(""), [b"claude-code".to_vec()]);
+        let lines = ask("claude-code");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(&lines[0][..8], &7_u64.to_be_bytes());
+        assert_eq!(&lines[0][8..10], &[6, 1]);
+        assert_eq!(&lines[0][10..], b"a");
+        assert_eq!(ask("codex").len(), 0);
     }
 
     /// An answer for every process but 0, with the given parents; the processes with the IDs of

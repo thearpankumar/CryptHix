@@ -15,8 +15,9 @@ use crypthix_api::presence::{Attempt, Method, PolkitCheck, PresenceGate, run_att
 use crypthix_api::request::ErrorCode;
 use crypthix_log::{
     AdminRecord, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, Presence,
-    ProtectedAction,
+    ProtectedAction, TaintSet,
 };
+use crypthix_policy::denylog::tagged_hash;
 
 use crate::admin::NOT_AN_APPROVER;
 
@@ -338,6 +339,75 @@ pub fn approve(
     }
 }
 
+/// Takes a review of an agent's changes (M-24): the decider checks who asks, presence is shown,
+/// the log gets a signed review, and only then does the decider forget the taint. A review that
+/// is not in the log clears nothing, so a vault that cannot take the entry stays tainted.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the taint is as it was.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+pub fn review(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
+    who: &Who,
+    offer: &Offer<'_>,
+) -> Result<(), Failure> {
+    let ask = |commit| AdminAsk::Review {
+        uid: who.uid,
+        approver_pid: who.pid,
+        commit,
+    };
+    match decider.call(&ask(false)).map_err(unanswered)? {
+        AdminReply::Done => {}
+        AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
+            let refusals = gate
+                .lock()
+                .expect("the presence gate is not poisoned")
+                .count_refusal(who.uid);
+            log_attempt(ledger, who, refusals);
+            return Err(fail(ErrorCode::Refused, why));
+        }
+        AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
+        _ => return Err(protocol()),
+    }
+    let action = tagged_hash("review", b"agent changes");
+    let presence = show_presence(ledger, gate, polkit, who, offer, &action)?;
+    let details = crate::holder_admin::taint_details(
+        who.uid,
+        ProtectedAction::AgentReview,
+        TaintSet::default(),
+        presence,
+    )
+    .map_err(|_| fail(ErrorCode::Internal, "the review cannot be written"))?;
+    ledger
+        .append(vec![Draft {
+            kind: KIND_APPROVAL,
+            details,
+        }])
+        .map_err(|why| {
+            fail(
+                ErrorCode::Failed,
+                format!("the review could not be logged, so nothing was cleared: {why}"),
+            )
+        })?;
+    match decider.call(&ask(true)).map_err(|why| {
+        fail(
+            ErrorCode::Failed,
+            format!("{why}. The review is logged, but the decider kept the taint."),
+        )
+    })? {
+        AdminReply::Done => Ok(()),
+        AdminReply::Refused(why) => Err(fail(ErrorCode::Failed, why)),
+        _ => Err(protocol()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -358,6 +428,8 @@ mod tests {
                 AdminAsk::Prepare { .. } => ("prepare", self.prepare.clone()),
                 AdminAsk::Expect { .. } => ("expect", AdminReply::Done),
                 AdminAsk::Commit { .. } => ("commit", self.commit.clone()),
+                AdminAsk::Review { commit: false, .. } => ("check", self.commit.clone()),
+                AdminAsk::Review { commit: true, .. } => ("clear", self.commit.clone()),
                 _ => ("other", AdminReply::Done),
             };
             self.log.borrow_mut().push(name.to_owned());
@@ -471,6 +543,70 @@ mod tests {
 
     fn good() -> AdminReply {
         AdminReply::Prepared(prepared())
+    }
+
+    fn review_run(
+        offer: &Offer<'_>,
+        check: AdminReply,
+        ledger_fails: bool,
+    ) -> (Result<(), Failure>, Vec<String>, Vec<u64>) {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare: good(),
+            commit: check,
+        };
+        let mut ledger = FakeLedger {
+            log: &log,
+            kinds: Vec::new(),
+            fails: ledger_fails,
+        };
+        let result = review(
+            &decider,
+            &mut ledger,
+            &gate(),
+            &Mock(PolkitAnswer::Refused),
+            &who(Answer::Always),
+            offer,
+        );
+        let kinds = ledger.kinds;
+        (result, log.into_inner(), kinds)
+    }
+
+    #[test]
+    fn a_review_checks_the_asker_shows_presence_logs_and_only_then_clears() {
+        let (result, calls, kinds) =
+            review_run(&Offer::Passphrase(&|| true), AdminReply::Done, false);
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, ["check", "append", "clear"]);
+        assert_eq!(kinds, [KIND_APPROVAL], "a protected entry");
+    }
+
+    #[test]
+    fn a_review_without_presence_or_with_a_wrong_passphrase_clears_nothing() {
+        let (result, calls, kinds) = review_run(&Offer::Nothing, AdminReply::Done, false);
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Usage);
+        assert_eq!(
+            (calls.as_slice(), kinds.len()),
+            (&["check".to_owned()][..], 0)
+        );
+        let (result, calls, _) = review_run(&Offer::Passphrase(&|| false), AdminReply::Done, false);
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert!(!calls.contains(&"clear".to_owned()), "{calls:?}");
+    }
+
+    #[test]
+    fn a_review_from_what_is_not_an_approver_or_that_the_log_refuses_clears_nothing() {
+        let (result, calls, _) = review_run(
+            &Offer::Passphrase(&|| true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert!(!calls.contains(&"clear".to_owned()), "{calls:?}");
+        let (result, calls, _) = review_run(&Offer::Passphrase(&|| true), AdminReply::Done, true);
+        assert_eq!(result.expect_err("failed").code, ErrorCode::Failed);
+        assert!(!calls.contains(&"clear".to_owned()), "{calls:?}");
     }
 
     #[test]

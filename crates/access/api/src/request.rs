@@ -215,6 +215,19 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// The accesses of an AI coding agent's process tree, newest last, or with no name the names
+    /// of the agents that have any (U1).
+    AgentFeed {
+        /// The agent's profile name, or empty.
+        agent: String,
+    },
+    /// Says the user reviewed what an agent changed, which clears the taint of its writes
+    /// (M-24). A protected action: it comes with presence, either one descriptor (the read end
+    /// of a pipe that holds the vault passphrase) or `polkit`.
+    Review {
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
 }
 
 impl Request {
@@ -229,7 +242,8 @@ impl Request {
                 decision: Decision::Always,
                 polkit: false,
                 ..
-            } => 1,
+            }
+            | Request::Review { polkit: false } => 1,
             Request::Status
             | Request::Lock
             | Request::Verify
@@ -239,6 +253,8 @@ impl Request {
             | Request::Unmount { .. }
             | Request::MountStatus
             | Request::Prompts
+            | Request::AgentFeed { .. }
+            | Request::Review { polkit: true }
             | Request::Approve { .. } => 0,
         }
     }
@@ -294,6 +310,8 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     let allowed: &[&str] = match method {
         "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" => &[],
         "approve" => &["prompt", "answer", "polkit"],
+        "agent_feed" => &["agent"],
+        "review" => &["polkit"],
         "unlock" => &["recovery"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
@@ -332,6 +350,16 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
                 polkit: flag("polkit")?,
             }
         }
+        "agent_feed" => Request::AgentFeed {
+            agent: match members.get("agent") {
+                None => String::new(),
+                Some(Value::Str(name)) => name.clone(),
+                Some(_) => return Err(RequestError::Schema),
+            },
+        },
+        "review" => Request::Review {
+            polkit: flag("polkit")?,
+        },
         "mount" => Request::Mount { path: path()? },
         "unmount" => Request::Unmount { path: path()? },
         "unlock" => Request::Unlock {
@@ -371,6 +399,8 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Unmount { path } => ("unmount", vec![("path", Field::Str(path.clone()))]),
         Request::MountStatus => ("mount_status", vec![]),
         Request::Prompts => ("prompts", vec![]),
+        Request::AgentFeed { agent } => ("agent_feed", vec![("agent", Field::Str(agent.clone()))]),
+        Request::Review { polkit } => ("review", vec![("polkit", Field::Bool(*polkit))]),
         Request::Approve {
             id,
             decision,
@@ -623,6 +653,34 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_methods_take_their_own_keys_and_a_review_brings_a_passphrase_unless_polkit() {
+        assert_eq!(
+            parse(r#"{"id":1,"method":"agent_feed"}"#),
+            Ok((
+                1,
+                Request::AgentFeed {
+                    agent: String::new()
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"review"}"#),
+            Ok((1, Request::Review { polkit: false }))
+        );
+        for bad in [
+            r#"{"id":1,"method":"agent_feed","agent":3}"#,
+            r#"{"id":1,"method":"agent_feed","path":"x"}"#,
+            r#"{"id":1,"method":"review","polkit":1}"#,
+            r#"{"id":1,"method":"review","agent":"x"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+        assert_eq!(Request::Review { polkit: false }.descriptors(), 1);
+        assert_eq!(Request::Review { polkit: true }.descriptors(), 0);
+        assert_eq!(Request::AgentFeed { agent: "x".into() }.descriptors(), 0);
+    }
+
+    #[test]
     fn the_mount_methods_parse_with_their_keys_and_no_others() {
         assert_eq!(
             parse(r#"{"id":5,"method":"mount","path":"/home/u/vault"}"#),
@@ -830,6 +888,14 @@ mod tests {
                 decision: Decision::Deny,
                 polkit: false,
             },
+            Request::AgentFeed {
+                agent: "claude-code".into(),
+            },
+            Request::AgentFeed {
+                agent: String::new(),
+            },
+            Request::Review { polkit: true },
+            Request::Review { polkit: false },
         ] {
             let bytes = render_request(77, &request);
             assert_eq!(parse_request(&bytes), Ok((77, request)));

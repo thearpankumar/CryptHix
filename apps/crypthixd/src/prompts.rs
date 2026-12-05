@@ -3,15 +3,30 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crypthix_log::DenySummary;
+use std::sync::Mutex;
+
+use crypthix_log::{DenySummary, TaintSet};
+use crypthix_policy::agent::{Feed, FeedEntry};
 use crypthix_policy::denylog::{Denial, DenyAggregator};
 use crypthix_policy::prompts::PromptQueue;
+use crypthix_policy::rules::NormalPath;
+use crypthix_policy::taint::{Changed, DEFAULT_PROJECT_DEPTH, Marked, TaintBook};
+
+/// What the decider keeps of the agent trees of one user: the feed the user reads, and the
+/// projects that hold their unreviewed changes (U1, M-24).
+struct AgentState {
+    feed: Feed,
+    taint: TaintBook,
+    // The set the log does not hold yet; the key holder takes it and writes it.
+    unsaved: Option<TaintSet>,
+}
 
 /// The decider's prompts and denials.
 pub struct PromptState {
     /// The pending prompts and the answers they got.
     pub queue: PromptQueue,
     denials: DenyAggregator,
+    agent: Mutex<AgentState>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     wall: Box<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -56,9 +71,73 @@ impl PromptState {
         Self {
             queue: PromptQueue::new(),
             denials: DenyAggregator::new(),
+            agent: Mutex::new(AgentState {
+                feed: Feed::new(),
+                taint: TaintBook::new(DEFAULT_PROJECT_DEPTH),
+                unsaved: None,
+            }),
             clock,
             wall,
         }
+    }
+
+    fn agent(&self) -> std::sync::MutexGuard<'_, AgentState> {
+        self.agent.lock().expect("the agent state is not poisoned")
+    }
+
+    /// Feeds an access of the agent `name`; for a write that was allowed, `written` is its path
+    /// and the project of it is marked as holding an unreviewed change (M-24).
+    pub fn agent_access(&self, name: &str, entry: FeedEntry, written: Option<&NormalPath>) {
+        let mut state = self.agent();
+        state.feed.record(name, entry);
+        if let Some(path) = written
+            && state.taint.mark(path) == Marked::NewProject
+        {
+            state.unsaved = Some(state.taint.set());
+        }
+    }
+
+    /// The changes of the projects related to `path`, if a secret read there meets unreviewed
+    /// changes of an agent tree.
+    #[must_use]
+    pub fn tainted_changes(&self, path: &NormalPath) -> Option<Changed> {
+        let state = self.agent();
+        state
+            .taint
+            .is_tainted(path)
+            .then(|| state.taint.changed(path))
+    }
+
+    /// The last `limit` accesses of `agent`, oldest first.
+    #[must_use]
+    pub fn agent_feed(&self, agent: &str, limit: usize) -> Vec<FeedEntry> {
+        self.agent().feed.entries(agent, limit)
+    }
+
+    /// The agents that have accesses in the feed.
+    #[must_use]
+    pub fn agent_names(&self) -> Vec<String> {
+        self.agent().feed.names()
+    }
+
+    /// The tainted projects the log does not hold yet, once.
+    #[must_use]
+    pub fn take_unsaved_taint(&self) -> Option<TaintSet> {
+        self.agent().unsaved.take()
+    }
+
+    /// Puts back the tainted projects the log holds (after a restart): they are not news.
+    pub fn restore_taint(&self, set: &TaintSet) {
+        let mut state = self.agent();
+        state.taint = TaintBook::from_set(DEFAULT_PROJECT_DEPTH, set);
+        state.unsaved = None;
+    }
+
+    /// Forgets every taint: the user reviewed the agent's changes with presence.
+    pub fn clear_taint(&self) {
+        let mut state = self.agent();
+        state.taint.clear();
+        state.unsaved = None;
     }
 
     /// The queue's clock: milliseconds since this state was made.

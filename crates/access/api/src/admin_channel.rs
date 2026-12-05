@@ -22,6 +22,8 @@ pub const MAX_ANCESTORS: usize = 16;
 pub const MAX_NAME: usize = 4096;
 /// The most bytes of the changed-files line of a prompt.
 pub const MAX_CHANGED: usize = 1024;
+/// The longest agent name in a request for a feed.
+pub const MAX_AGENT_NAME: usize = 64;
 /// The longest text of a refusal.
 pub const MAX_WHY: usize = 1024;
 /// The most denial summaries one answer carries.
@@ -72,6 +74,39 @@ pub enum AdminAsk {
     Summaries {
         /// The user.
         uid: u32,
+    },
+    /// The tainted projects of `uid` that the log does not hold yet, as the details of a taint
+    /// record; the answer is a list of at most one entry (M-24).
+    Taint {
+        /// The user.
+        uid: u32,
+    },
+    /// The tainted projects the log holds for `uid`, as the details of a taint or review
+    /// record, put back after a restart (M-24).
+    Restore {
+        /// The user.
+        uid: u32,
+        /// The details.
+        set: Vec<u8>,
+    },
+    /// The review of the agent's changes (M-24). The decider checks that the process
+    /// `approver_pid` may answer for the user, as it does for a prompt; with `commit` it also
+    /// forgets every taint, after the key holder saw presence and logged the review.
+    Review {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record.
+        approver_pid: u32,
+        /// Whether to forget the taint, not only to check.
+        commit: bool,
+    },
+    /// The last accesses of the agent `agent` as lines of text, oldest first, or the names of the
+    /// agents with accesses if `agent` is empty.
+    Feed {
+        /// The user.
+        uid: u32,
+        /// The agent's name, at most [`MAX_AGENT_NAME`] bytes.
+        agent: String,
     },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
@@ -231,6 +266,30 @@ impl AdminAsk {
                 out.push(5);
                 out.extend_from_slice(&uid.to_be_bytes());
             }
+            AdminAsk::Taint { uid } => {
+                out.push(8);
+                out.extend_from_slice(&uid.to_be_bytes());
+            }
+            AdminAsk::Restore { uid, set } => {
+                out.push(9);
+                out.extend_from_slice(&uid.to_be_bytes());
+                put_name(&mut out, set)?;
+            }
+            AdminAsk::Review {
+                uid,
+                approver_pid,
+                commit,
+            } => {
+                out.push(10);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+                out.push(u8::from(*commit));
+            }
+            AdminAsk::Feed { uid, agent } => {
+                out.push(11);
+                out.extend_from_slice(&uid.to_be_bytes());
+                put_bytes(&mut out, agent.as_bytes(), MAX_AGENT_NAME)?;
+            }
             AdminAsk::PolkitStart { subject, action } => {
                 out.push(6);
                 put_subject(&mut out, subject, action);
@@ -276,6 +335,20 @@ impl AdminAsk {
                 AdminAsk::Expect { uid, policy }
             }
             5 => AdminAsk::Summaries { uid: r.u32()? },
+            8 => AdminAsk::Taint { uid: r.u32()? },
+            9 => AdminAsk::Restore {
+                uid: r.u32()?,
+                set: r.bytes(MAX_NAME)?,
+            },
+            10 => AdminAsk::Review {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                commit: r.flag()?,
+            },
+            11 => AdminAsk::Feed {
+                uid: r.u32()?,
+                agent: String::from_utf8(r.bytes(MAX_AGENT_NAME)?).map_err(|_| InternalError)?,
+            },
             6 => {
                 let (subject, action) = subject(&mut r)?;
                 AdminAsk::PolkitStart { subject, action }
@@ -503,6 +576,20 @@ mod tests {
                 policy: None,
             },
             AdminAsk::Summaries { uid: 3 },
+            AdminAsk::Taint { uid: 3 },
+            AdminAsk::Restore {
+                uid: 3,
+                set: vec![1, 2, 3],
+            },
+            AdminAsk::Review {
+                uid: 3,
+                approver_pid: 31,
+                commit: true,
+            },
+            AdminAsk::Feed {
+                uid: 3,
+                agent: "claude-code".to_owned(),
+            },
             AdminAsk::PolkitStart {
                 subject: PolkitSubject {
                     pid: 4242,
@@ -621,6 +708,22 @@ mod tests {
             bytes[last] = code;
             assert!(AdminReply::decode(&bytes).is_err(), "{code}");
         }
+    }
+
+    #[test]
+    fn an_agent_name_and_a_taint_set_are_bounded() {
+        let feed = |agent: String| AdminAsk::Feed { uid: 1, agent };
+        assert!(feed("a".repeat(MAX_AGENT_NAME)).encode().is_ok());
+        assert!(feed("a".repeat(MAX_AGENT_NAME + 1)).encode().is_err());
+        let restore = |n: usize| AdminAsk::Restore {
+            uid: 1,
+            set: vec![0; n],
+        };
+        assert!(restore(MAX_NAME).encode().is_ok());
+        assert!(restore(MAX_NAME + 1).encode().is_err());
+        let mut bytes = feed("a".to_owned()).encode().expect("fits");
+        *bytes.last_mut().expect("a byte") = 0xff;
+        assert!(AdminAsk::decode(&bytes).is_err(), "not text");
     }
 
     #[test]

@@ -19,25 +19,16 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crypthix_api::admin_channel::MAX_CHANGED;
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
-use crypthix_log::{OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, TaintSet};
-use crypthix_policy::agent::{Feed, FeedEntry};
+use crypthix_log::{OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST};
+use crypthix_policy::agent::FeedEntry;
 use crypthix_policy::denylog::{Denial, tagged_hash};
 use crypthix_policy::identity::{ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{MAX_TREE, Request as PromptRequest, Subject, TreeMember};
 use crypthix_policy::rules::{
     self, NormalPath, Policy, PolicyError, Signal, Verdict as RuleVerdict, dependency_file,
 };
-use crypthix_policy::taint::{DEFAULT_PROJECT_DEPTH, Marked, TaintBook};
 
 use crate::prompts::PromptState;
-
-/// What the decider keeps of the agent trees.
-struct AgentState {
-    feed: Feed,
-    taint: TaintBook,
-    // The set the log does not hold yet; the key holder takes it and writes it.
-    unsaved: Option<TaintSet>,
-}
 
 /// The policy of one user's mount, with the resolver of its callers.
 pub struct PolicyDecision {
@@ -48,9 +39,6 @@ pub struct PolicyDecision {
     // file was not used, if it was not.
     text: Mutex<(Vec<u8>, [u8; 32])>,
     notice: Mutex<String>,
-    // What the agent trees did (U1): the feed the user reads, and the projects that hold their
-    // unreviewed changes (M-24).
-    agent: Mutex<AgentState>,
     // Tests run inside the developer's own coding agent, whose process tree would make every
     // caller an agent: unless a test asks for agents, the rules are plain.
     #[cfg(test)]
@@ -83,11 +71,6 @@ impl PolicyDecision {
             prompts,
             text: Mutex::new((Vec::new(), [0; 32])),
             notice: Mutex::new(String::new()),
-            agent: Mutex::new(AgentState {
-                feed: Feed::new(),
-                taint: TaintBook::new(DEFAULT_PROJECT_DEPTH),
-                unsaved: None,
-            }),
             #[cfg(test)]
             agents: std::sync::atomic::AtomicBool::new(false),
         })
@@ -312,10 +295,9 @@ impl PolicyDecision {
         {
             // A secret read in a project that holds an agent's unreviewed changes is asked
             // about, whatever the rules say (M-24).
-            let state = self.agent.lock().expect("the agent state is not poisoned");
-            if state.taint.is_tainted(normal) {
+            if let Some(list) = self.prompts.tainted_changes(normal) {
                 verdict = RuleVerdict::Ask;
-                changed = changed_line(&state.taint.changed(normal));
+                changed = changed_line(&list);
             }
         }
         match verdict {
@@ -340,24 +322,20 @@ impl PolicyDecision {
         verdict: RuleVerdict,
     ) {
         let allowed = verdict == RuleVerdict::Allow;
-        let at = self.prompts.wall_seconds();
-        let mut state = self.agent.lock().expect("the agent state is not poisoned");
-        state.feed.record(
+        let write = allowed && op == rules::Operation::Write;
+        self.prompts.agent_access(
             name,
             FeedEntry {
-                at,
+                at: self.prompts.wall_seconds(),
                 operation: operation_code(op),
                 allowed,
                 path: path.to_vec(),
             },
+            write.then_some(normal),
         );
-        if !(allowed && op == rules::Operation::Write) {
+        if !write {
             return;
         }
-        if state.taint.mark(normal) == Marked::NewProject {
-            state.unsaved = Some(state.taint.set());
-        }
-        drop(state);
         let kind = match dependency_file(path) {
             Some(Signal::Lockfile) => OP_SIGNAL_LOCKFILE,
             Some(Signal::Manifest) => OP_SIGNAL_MANIFEST,
@@ -369,64 +347,6 @@ impl PolicyDecision {
             operation: kind,
             tree: &[],
         });
-    }
-
-    /// The last `limit` accesses of `agent`, oldest first.
-    ///
-    /// # Panics
-    ///
-    /// If a thread panicked while it held the agent state, which is a bug.
-    #[must_use]
-    pub fn agent_feed(&self, agent: &str, limit: usize) -> Vec<FeedEntry> {
-        let state = self.agent.lock().expect("the agent state is not poisoned");
-        state.feed.entries(agent, limit)
-    }
-
-    /// The agents that have accesses in the feed.
-    ///
-    /// # Panics
-    ///
-    /// If a thread panicked while it held the agent state, which is a bug.
-    #[must_use]
-    pub fn agent_names(&self) -> Vec<String> {
-        let state = self.agent.lock().expect("the agent state is not poisoned");
-        state.feed.names()
-    }
-
-    /// The tainted projects the log does not hold yet, once.
-    ///
-    /// # Panics
-    ///
-    /// If a thread panicked while it held the agent state, which is a bug.
-    #[must_use]
-    pub fn take_unsaved_taint(&self) -> Option<TaintSet> {
-        self.agent
-            .lock()
-            .expect("the agent state is not poisoned")
-            .unsaved
-            .take()
-    }
-
-    /// Puts back the tainted projects the log holds (after a restart): they are not news.
-    ///
-    /// # Panics
-    ///
-    /// If a thread panicked while it held the agent state, which is a bug.
-    pub fn restore_taint(&self, set: &TaintSet) {
-        let mut state = self.agent.lock().expect("the agent state is not poisoned");
-        state.taint = TaintBook::from_set(DEFAULT_PROJECT_DEPTH, set);
-        state.unsaved = None;
-    }
-
-    /// Forgets every taint: the user reviewed the agent's changes with presence (M-24).
-    ///
-    /// # Panics
-    ///
-    /// If a thread panicked while it held the agent state, which is a bug.
-    pub fn clear_taint(&self) {
-        let mut state = self.agent.lock().expect("the agent state is not poisoned");
-        state.taint.clear();
-        state.unsaved = None;
     }
 
     /// An `ask` of the policy: a metadata call is refused (a prompt for a listing would only
@@ -650,15 +570,15 @@ mod tests {
             judge(&d, &agent, b"app/src/a.rs", Operation::Write),
             Verdict::Allow
         );
-        assert_eq!(d.agent_names(), ["claude-code"]);
-        let feed = d.agent_feed("claude-code", 10);
+        assert_eq!(d.prompts.agent_names(), ["claude-code"]);
+        let feed = d.prompts.agent_feed("claude-code", 10);
         assert_eq!(feed.len(), 3);
         assert_eq!(feed[0].path, b"app/src/a.rs");
         assert!(feed[0].allowed && !feed[1].allowed && feed[2].operation == 6);
         // A caller that is no agent is not in any feed.
         let plain = identity("/usr/bin/cat", 2, false);
         let _ = judge(&d, &plain, b"app/src/a.rs", Operation::Read);
-        assert_eq!(d.agent_feed("claude-code", 10).len(), 3);
+        assert_eq!(d.prompts.agent_feed("claude-code", 10).len(), 3);
     }
 
     #[test]
@@ -694,7 +614,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].subject.changed, b"app/src/a.rs");
         // A review forgets the changes; a later write taints again.
-        d.clear_taint();
+        d.prompts.clear_taint();
         assert_eq!(
             judge(&d, &cat, b"app/.env", Operation::Read),
             Verdict::Allow
@@ -715,29 +635,29 @@ mod tests {
             judge(&d, &agent, b"app/.cursorrules", Operation::Write),
             Verdict::Deny
         );
-        assert!(d.take_unsaved_taint().is_none());
+        assert!(d.prompts.take_unsaved_taint().is_none());
         assert_eq!(
             judge(&d, &agent, b"app/src/a.rs", Operation::Write),
             Verdict::Allow
         );
-        let set = d.take_unsaved_taint().expect("a new project");
+        let set = d.prompts.take_unsaved_taint().expect("a new project");
         assert_eq!(set.projects.len(), 1);
-        assert!(d.take_unsaved_taint().is_none(), "taken once");
+        assert!(d.prompts.take_unsaved_taint().is_none(), "taken once");
         assert_eq!(
             judge(&d, &agent, b"app/src/b.rs", Operation::Write),
             Verdict::Allow
         );
-        assert!(d.take_unsaved_taint().is_none(), "the same project");
+        assert!(d.prompts.take_unsaved_taint().is_none(), "the same project");
         // A restart restores the set: the secret is asked about without a list.
         let again = agents_on(CAT_SECRET);
-        again.restore_taint(&set);
+        again.prompts.restore_taint(&set);
         let cat = identity("/usr/bin/cat", 2, false);
         assert_eq!(
             judge(&again, &cat, b"app/.env", Operation::Read),
             Verdict::Ask
         );
         assert!(
-            again.take_unsaved_taint().is_none(),
+            again.prompts.take_unsaved_taint().is_none(),
             "restoring is not news"
         );
     }

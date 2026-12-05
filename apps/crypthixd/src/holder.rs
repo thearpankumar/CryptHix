@@ -79,12 +79,10 @@ enum Cmd {
     Verify(Sender<HolderReply>),
     // An answer to a prompt: a protected action the owner thread takes, since it holds the vault
     // that the passphrase is checked against and the log is written to (A3, A14).
-    Approve {
-        who: Who,
-        polkit: Option<PolkitSubject>,
-        credential: Option<Secret>,
-        reply: Sender<HolderReply>,
-    },
+    Approve(ApproveCmd),
+    // A review of an agent's changes: presence, then a signed entry, then the taint is cleared
+    // (M-24).
+    Review(ApproveCmd),
     Log(Sender<HolderReply>),
     Rotate(Sender<HolderReply>),
     Lock(Sender<HolderReply>),
@@ -126,6 +124,8 @@ struct Shared {
 
 /// How often the owner thread hands the decider's denial summaries to the log.
 const DENIAL_EVERY: Duration = Duration::from_secs(60);
+/// How often the tainted projects an agent's writes made go to the log (M-24).
+const TAINT_EVERY: Duration = Duration::from_secs(2);
 
 /// A user's entry in the mounts table. An entry of either kind counts as mounted: a lock, a
 /// second mount and another unmount are refused while it is there.
@@ -275,22 +275,15 @@ fn owner_thread(
     set_summary(summary, Some(opened_vault.summary()));
     let _ = opened.send(Ok(opened_vault.summary()));
     let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
-    // The decider holds a policy file to the hash the log names (M-7): say which, before any
-    // mount can ask for the policy.
-    holder_admin::push_expected(&duty.shared.admin, duty.uid, &vault);
+    tell_decider(duty, &vault);
     let mut pending: VecDeque<Cmd> = VecDeque::new();
-    let mut backlog: Vec<Vec<u8>> = Vec::new();
-    let mut flush_at = Instant::now() + DENIAL_EVERY;
+    let mut flushes = Flushes::new();
     loop {
-        // The denials of the last minutes go to the log as a few summaries (A4), at least every
-        // `DENIAL_EVERY` whatever else arrives: a vault that is never idle must not hide them.
-        if Instant::now() >= flush_at {
-            flush_denials(duty, &vault, summary, &mut backlog);
-            flush_at = Instant::now() + DENIAL_EVERY;
-        }
+        flushes.when_due(duty, &vault, summary);
+        let wake = flushes.wake();
         let next = match pending.pop_front() {
             Some(cmd) => Ok(cmd),
-            None => rx.recv_timeout(flush_at.saturating_duration_since(Instant::now())),
+            None => rx.recv_timeout(wake),
         };
         let cmd = match next {
             Ok(cmd) => cmd,
@@ -298,7 +291,7 @@ fn owner_thread(
             // Every session and the map let go of this vault: the lock goes with `vault`.
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // What is still counted gets one last try.
-                flush_denials(duty, &vault, summary, &mut backlog);
+                flush_denials(duty, &vault, summary, &mut flushes.denials);
                 set_summary(summary, None);
                 return;
             }
@@ -334,21 +327,16 @@ fn owner_thread(
                     Err(error) => from_vault_error(&error),
                 });
             }
-            Cmd::Approve {
-                who,
-                polkit,
-                credential,
-                reply,
-            } => {
-                let given = ApproveCmd {
-                    who,
-                    polkit,
-                    credential,
-                    reply,
-                };
+            Cmd::Approve(given) => {
                 if !serve_approve(duty, &vault, summary, given) {
                     return give_up(summary, &vault);
                 }
+            }
+            Cmd::Review(given) => {
+                if !serve_review(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+                flush_taint(duty, &vault, summary, &mut flushes.taint);
             }
             Cmd::Log(reply) => {
                 if !serve_log(&vault, &reply) {
@@ -436,6 +424,73 @@ fn flush_denials(
     }
 }
 
+/// What the owner thread hands the log on a schedule: the denial summaries of the last minutes
+/// (A4) and the tainted projects of an agent's writes (M-24), each with what the log refused.
+struct Flushes {
+    denials: Vec<Vec<u8>>,
+    taint: Vec<Vec<u8>>,
+    denials_at: Instant,
+    taint_at: Instant,
+}
+
+impl Flushes {
+    fn new() -> Self {
+        Self {
+            denials: Vec::new(),
+            taint: Vec::new(),
+            denials_at: Instant::now() + DENIAL_EVERY,
+            taint_at: Instant::now() + TAINT_EVERY,
+        }
+    }
+
+    /// Runs what is due, whatever else arrives: a vault that is never idle must not hide denials,
+    /// and a new tainted project goes to the log within seconds, since a crash must not forget
+    /// what an agent wrote.
+    fn when_due(&mut self, duty: &Duty, vault: &SharedVault, summary: &SharedSummary) {
+        if Instant::now() >= self.taint_at {
+            flush_taint(duty, vault, summary, &mut self.taint);
+            self.taint_at = Instant::now() + TAINT_EVERY;
+        }
+        if Instant::now() >= self.denials_at {
+            flush_denials(duty, vault, summary, &mut self.denials);
+            self.denials_at = Instant::now() + DENIAL_EVERY;
+        }
+    }
+
+    /// How long until the next thing is due.
+    fn wake(&self) -> Duration {
+        self.denials_at
+            .min(self.taint_at)
+            .saturating_duration_since(Instant::now())
+    }
+}
+
+/// What the decider is told when a vault opens: the hash of the policy the log names, which it
+/// holds a policy file to before any mount can ask for it (M-7), and the projects that hold an
+/// agent's unreviewed changes, which survive a restart in the log (M-24).
+fn tell_decider(duty: &Duty, vault: &SharedVault) {
+    holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
+    let taint = with_vault(vault, |v| v.latest_taint())
+        .and_then(Result::ok)
+        .flatten();
+    holder_admin::push_taint(&duty.shared.admin, duty.uid, taint.as_ref());
+}
+
+/// The tainted projects an agent's writes made, written to the log (M-24).
+fn flush_taint(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    backlog: &mut Vec<Vec<u8>>,
+) {
+    if !holder_admin::flush_taint(&duty.shared.admin, duty.uid, vault, now(), backlog) {
+        return;
+    }
+    if let Some(summed) = with_vault(vault, |v| v.summary()) {
+        set_summary(summary, Some(summed));
+    }
+}
+
 /// An answer to a prompt, with where its reply goes.
 struct ApproveCmd {
     who: Who,
@@ -461,6 +516,50 @@ fn serve_approve(
     // decider and the log each take it for their own step, so a polkit dialog that nobody
     // answers stops no mount and no other request that needs the vault (A14).
     let answer = approve_answer(duty, vault, &who, polkit, credential.as_ref());
+    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    drop(credential);
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer);
+    !behind
+}
+
+/// Takes a review of an agent's changes and replies; false when the vault must be given up.
+fn serve_review(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let check = || {
+        credential.as_ref().is_some_and(|secret| {
+            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
+        })
+    };
+    let offer = match polkit {
+        Some(subject) => Offer::Polkit(subject),
+        None => Offer::Passphrase(&check),
+    };
+    let answer = match approve::review(
+        &duty.shared.admin,
+        &mut ledger,
+        &duty.shared.presence,
+        &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+        &who,
+        &offer,
+    ) {
+        Ok(()) => success(Vec::new()),
+        Err(failure) => fail(failure.code, failure.message),
+    };
     let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
         let _ = reply.send(unusable());
         return false;
@@ -1204,8 +1303,64 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             decision,
             polkit,
         } => approve_request(shared, &request, id, decision, polkit, fds.pop()),
+        Request::AgentFeed { agent } => agent_feed(shared, uid, agent),
+        Request::Review { polkit } => review_request(shared, &request, polkit, fds.pop()),
         _ => fail(ErrorCode::Usage, "unknown request"),
     }
+}
+
+/// The accesses of an agent, or the names of the agents that have any.
+fn agent_feed(shared: &Arc<Shared>, uid: u32, agent: String) -> HolderReply {
+    if agent.len() > crypthix_api::admin_channel::MAX_AGENT_NAME {
+        return fail(ErrorCode::Usage, "the agent name is too long");
+    }
+    let names = agent.is_empty();
+    match shared.admin.call(&AdminAsk::Feed { uid, agent }) {
+        Ok(reply) => holder_admin::feed_reply(&reply, names),
+        Err(why) => fail(ErrorCode::Failed, why),
+    }
+}
+
+/// A review of an agent's changes, from a caller the front admitted; the passphrase, if that is
+/// how the user shows presence, is read from its pipe here, in the holder (A14).
+fn review_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let credential = match fd {
+        Some(fd) => {
+            if !is_pipe(&fd) {
+                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+            }
+            match read_credential(fd, false) {
+                Ok(secret) => Some(secret),
+                Err(message) => return fail(ErrorCode::Usage, message),
+            }
+        }
+        None => None,
+    };
+    let who = Who {
+        uid: request.uid,
+        pid: request.pid,
+        id: 0,
+        answer: Answer::Always,
+        now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    let polkit = polkit.then_some(PolkitSubject {
+        pid: request.pid,
+        start_ticks: request.start_ticks,
+        uid: request.uid,
+    });
+    ask(shared, request.uid, |reply| {
+        Cmd::Review(ApproveCmd {
+            who,
+            polkit,
+            credential,
+            reply,
+        })
+    })
 }
 
 /// An answer to a prompt, from a caller the front admitted: the passphrase, if that is how the
@@ -1245,11 +1400,13 @@ fn approve_request(
         start_ticks: request.start_ticks,
         uid: request.uid,
     });
-    ask(shared, request.uid, |reply| Cmd::Approve {
-        who,
-        polkit,
-        credential,
-        reply,
+    ask(shared, request.uid, |reply| {
+        Cmd::Approve(ApproveCmd {
+            who,
+            polkit,
+            credential,
+            reply,
+        })
     })
 }
 

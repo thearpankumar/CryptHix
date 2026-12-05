@@ -316,6 +316,16 @@ impl HeldVault {
         crate::log::latest_policy(&self.backend, &self.opened)
     }
 
+    /// The tainted projects the log names (M-24), after a check of the whole chain.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]: damage naming the entry, or a vault with no log.
+    pub fn latest_taint(&self) -> Result<Option<crypthix_log::TaintSet>, VaultError> {
+        self.check_current()?;
+        crate::log::latest_taint(&self.backend, &self.opened)
+    }
+
     /// Whether `credential` opens this vault: the same derivation as an unlock, with nothing
     /// kept. It is how a protected action checks the passphrase (A14).
     ///

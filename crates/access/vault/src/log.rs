@@ -431,6 +431,37 @@ pub fn latest_policy(
     }
 }
 
+/// The tainted projects the log names (M-24): the set of the newest taint or review record, an
+/// approval-kind entry whose action is one of the two, after a check of the whole chain. `None`
+/// when the log holds neither. An entry of another kind is never read, whatever it holds, and a
+/// record that does not decode is skipped for the next older one, which only ever leaves more
+/// projects tainted than the user cleared.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_taint(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<crypthix_log::TaintSet>, VaultError> {
+    use crypthix_log::ProtectedAction;
+    let mut newest: Option<crypthix_log::TaintSet> = None;
+    walk_chain(backend, opened, &mut |entry| {
+        if newest.is_some() || entry.kind != crypthix_log::KIND_APPROVAL {
+            return;
+        }
+        if let Ok(record) = crypthix_log::AdminRecord::decode(&entry.details)
+            && matches!(
+                record.action,
+                ProtectedAction::AgentTaint | ProtectedAction::AgentReview
+            )
+        {
+            newest = record.taint;
+        }
+    })?;
+    Ok(newest)
+}
+
 #[cfg(test)]
 mod tests {
     use crypthix_core::write::{CommitFacts, MadeObject, Rotation};
