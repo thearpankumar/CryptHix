@@ -29,3 +29,7 @@ cargo build --release -p crypthixd --example seed_policy
 The same workload on plain disk (a folder on the guest's tmpfs, so the baseline is memory speed) and on the mounted vault (its store on the same tmpfs): unpack a copy of the repository's sources made with `git archive HEAD` (`--size small` takes `crates/foundation/types` only; `--size full` the whole tree), stat and read every file, an **offline build** (a stand-in for a compiler: read each source file, compress it, write an object file, then one archive of them all; chosen because it needs no toolchain, network or registry and has the read-many, write-many shape of a build), sequential write and read of a file (`dd`), the same for a secret-class file (`big.env`: direct I/O, no page cache), and `git init`, `add`, `commit` and `status`. gocryptfs is measured only if it is installed; otherwise the run prints `gocryptfs: not measured (not installed)` and the comparison is not counted as met.
 
 The runner exits 1 when the target is missed: **a build at most 25 % slower than plain disk**. A full run (`--size full`) is measured at phase end; its numbers are in the threat model and the backlog only when it has been done.
+
+## Checks that need no virtual machine
+
+`python3 tests/bench/test_report.py` checks that the benchmark exits 1 and says `target MISSED` over the 25 % target, that it says `gocryptfs: not measured (not installed)` when gocryptfs is missing, and that the demo exits 1 when a check failed.

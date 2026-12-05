@@ -189,10 +189,16 @@ def main():
     check(4, re.search(r"deni|denied", summary, re.I) is not None, "the denials of node and the agent are in the log")
 
     stack.stop()
+    finish()
+
+
+def finish():
+    """The demo's verdict: exit 1 when any check failed."""
     if failures:
         v.say("demo FAILED: checks %s" % sorted(set(failures)))
         sys.exit(1)
     v.say("demo ok: every check passed")
 
 
-main()
+if __name__ == "__main__":
+    main()

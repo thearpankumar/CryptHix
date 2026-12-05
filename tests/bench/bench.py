@@ -121,4 +121,5 @@ def report(size, cfg, runs):
     v.say("target met: build on the mounted vault")
 
 
-main()
+if __name__ == "__main__":
+    main()
