@@ -621,9 +621,13 @@ mod tests {
             Verdict::Allow
         );
         assert_eq!(judge(&d, &cat, b"app/.env", Operation::Read), Verdict::Ask);
-        // Another project and an ordinary read are not asked about.
+        // Another project is not asked about, and neither is an ordinary read in this one.
         assert_eq!(
             judge(&d, &cat, b"other/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
+        assert_eq!(
+            judge(&d, &cat, b"app/src/b.rs", Operation::Read),
             Verdict::Allow
         );
         // The prompt of a waiting read names the changed file.

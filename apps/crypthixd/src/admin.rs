@@ -704,6 +704,9 @@ mod tests {
             panic!("a list");
         };
         let other = rig("taint-restore-2", Ok([1; 32]));
+        // A write that is not in the log yet is not what a restore brings: the restore replaces
+        // the set and leaves nothing to write.
+        taint_for(&other, 1);
         let restored = other.admin.handle(&AdminAsk::Restore {
             uid: other.uid,
             set: list[0].clone(),

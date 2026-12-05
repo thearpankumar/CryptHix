@@ -945,9 +945,9 @@ mod tests {
         assert!(link.attach(ours));
         // A review the decider claims, garbage, and a taint record that names another user.
         let sent = vec![
-            taint_record(1, 1, AgentReview),
-            vec![0xff],
             taint_record(77, 2, AgentTaint),
+            vec![0xff],
+            taint_record(1, 1, AgentReview),
         ];
         let decider = std::thread::spawn(move || {
             let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
