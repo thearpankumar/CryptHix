@@ -5,8 +5,14 @@
 //!
 //! A canary is a real file of the vault, so the vault answers for it with the same code as for
 //! any file. The bench puts a real twin (same size, same folder) beside each canary and times the
-//! two in turn. The second part times the guard's path: the hash and lookup that every touch
-//! costs, and the score and limiter work a touch of a canary adds.
+//! two in turn; the twin is made with the canary's own bytes, mode and time, so this part checks
+//! that the vault's code does not treat a canary differently (a lookup, which the mount answers
+//! with `fs_stat` as it does a `getattr`, is the same call), not that a canary's attributes
+//! look like a real file's: the planner's tests do that. The second part times the guard alone,
+//! not the daemon's decider, which a benchmark of this crate cannot reach: the hash every touch
+//! costs, the suppressed path of a touch that a cool-down holds back, and the admitted path of a
+//! first alert (a new program each time, so the score, the limiter's bucket and the alert are
+//! made) against a read of another path through the same steps.
 #![cfg(target_os = "linux")]
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
 
@@ -106,7 +112,28 @@ fn subject() -> Subject {
     }
 }
 
-/// Nanoseconds per call of `touch` on `hash`, as the median of several runs.
+/// Nanoseconds for a new guard's first touch by a new program of `hash`: for a canary this is
+/// the admitted path (score, bucket, alert), for another path it is the lookup alone.
+fn first_touch(canary: &[u8; 32], hash: &[u8; 32]) -> f64 {
+    const GUARDS: u32 = 20_000;
+    let runs: Vec<Duration> = (0..9_u32)
+        .map(|_| {
+            time(|| {
+                for n in 0..GUARDS {
+                    let mut guard = Guard::new();
+                    guard.set_canaries(&[*canary]);
+                    let mut who = subject();
+                    who.inode = u64::from(n);
+                    std::hint::black_box(guard.touch(who, hash, Touch::Read, NOW));
+                }
+            })
+        })
+        .collect();
+    median(runs).as_secs_f64() * 1e9 / f64::from(GUARDS)
+}
+
+/// Nanoseconds per call of `touch` on `hash`, as the median of several runs. One program makes
+/// every touch, so after the first the limiter's cool-down holds the alert back.
 fn per_touch(hash: &[u8; 32], touch: Touch, guard: &mut Guard) -> f64 {
     let runs: Vec<Duration> = (0..9_u32)
         .map(|run| {
@@ -212,9 +239,10 @@ fn vault_part() -> ([Duration; 4], usize, PathBuf) {
     (medians, pairs.len(), root)
 }
 
-/// Nanoseconds per touch: the hash every touch pays, a read of another path, a lookup of a canary
-/// and a read of a canary.
-fn guard_part() -> [f64; 4] {
+/// Nanoseconds per touch: the hash every touch pays, a read of another path, a lookup of a canary,
+/// a suppressed read of a canary, and the first alert of a canary against the same steps for
+/// another path.
+fn guard_part() -> [f64; 6] {
     let mut guard = Guard::new();
     let canary_hash = Guard::hash_of(b"proj0/.env");
     guard.set_canaries(&[canary_hash]);
@@ -234,7 +262,9 @@ fn guard_part() -> [f64; 4] {
             .collect();
         median(runs).as_secs_f64() * 1e9 / f64::from(TOUCHES)
     };
-    [hashing, plain, looked, hit]
+    let first_other = first_touch(&canary_hash, &other);
+    let first_canary = first_touch(&canary_hash, &canary_hash);
+    [hashing, plain, looked, hit, first_other, first_canary]
 }
 
 fn main() -> ExitCode {
@@ -248,19 +278,25 @@ fn main() -> ExitCode {
         "read     canary {rc:?}  twin {rt:?}  differ {:.1} %",
         percent(rc, rt)
     );
-    let [hashing, plain, looked, hit] = guard_part();
+    let [hashing, plain, looked, hit, first_other, first_canary] = guard_part();
     println!("guard    hash of a path {hashing:.0} ns (paid by every touch)");
     println!(
         "guard    read of another path {plain:.0} ns, lookup of a canary {looked:.0} ns, read of a canary {hit:.0} ns"
     );
     println!(
-        "guard    a read of a canary adds {:.0} ns over another path",
+        "guard    a suppressed read of a canary adds {:.0} ns over another path",
         hit - plain
+    );
+    println!(
+        "guard    the first alert of a canary {first_canary:.0} ns, a first read of another \
+         path {first_other:.0} ns, adds {:.0} ns",
+        first_canary - first_other
     );
     let _ = fs::remove_dir_all(&root);
     let missed = percent(sc, st) > LIMIT_PERCENT
         || percent(rc, rt) > LIMIT_PERCENT
         || hit - plain > LIMIT_GUARD_NS
+        || first_canary - first_other > LIMIT_GUARD_NS
         || looked - plain > LIMIT_GUARD_NS;
     if missed {
         println!("target missed: limits are {LIMIT_PERCENT} % and {LIMIT_GUARD_NS} ns");

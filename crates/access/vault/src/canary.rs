@@ -11,43 +11,60 @@ use crate::fs::{FsChange, FsKind};
 use crate::held::HeldVault;
 
 /// What a placement did.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Placed {
-    /// How many canaries the vault holds now.
-    pub count: usize,
+    /// The hashes of the canaries' paths the vault holds now, sorted; empty when it has none.
+    pub hashes: Vec<[u8; 32]>,
     /// The root that holds them, or the current root when nothing was placed.
     pub root_seq: u64,
     /// Whether this call put them there.
     pub placed: bool,
 }
 
+impl Placed {
+    /// How many canaries the vault holds now.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.hashes.len()
+    }
+}
+
+/// How many real files the vault needs before canaries are planned from it. With fewer, the
+/// sample is too thin to imitate (the decoys would be the only files with their sizes and times),
+/// so placement waits for the user's own files (T-23, M-23).
+pub const MIN_REAL_FILES: usize = 8;
+
 /// The most entries a walk of the vault looks at to learn what its files look like.
 const SAMPLE_LIMIT: usize = 20_000;
 /// The most children asked for at once.
 const PAGE: usize = 1024;
 
+/// The state of one walk of the tree for samples.
+#[derive(Default)]
+struct Walk {
+    out: Vec<FileSample>,
+    dirs: Vec<Vec<u8>>,
+    seen: usize,
+}
+
 impl HeldVault {
     /// What the vault's real files look like, from a bounded walk of the tree.
     fn samples(&self, now: u64) -> Vec<FileSample> {
-        let mut out = Vec::new();
-        let mut dirs: Vec<Vec<u8>> = vec![Vec::new()];
-        let mut seen = 0_usize;
-        while let Some(dir) = dirs.pop() {
-            self.sample_dir(&dir, now, (&mut out, &mut dirs), &mut seen);
-            if seen >= SAMPLE_LIMIT {
+        let mut walk = Walk {
+            dirs: vec![Vec::new()],
+            ..Walk::default()
+        };
+        while let Some(dir) = walk.dirs.pop() {
+            self.sample_dir(&dir, now, &mut walk);
+            if walk.seen >= SAMPLE_LIMIT {
                 break;
             }
         }
-        out
+        walk.out
     }
 
-    fn sample_dir(
-        &self,
-        dir: &[u8],
-        now: u64,
-        (out, dirs): (&mut Vec<FileSample>, &mut Vec<Vec<u8>>),
-        seen: &mut usize,
-    ) {
+    fn sample_dir(&self, dir: &[u8], now: u64, walk: &mut Walk) {
+        let Walk { out, dirs, seen } = walk;
         let mut after: Option<Vec<u8>> = None;
         while let Ok(page) = self.fs_children(dir, after.as_deref(), PAGE) {
             let Some(last) = page.last() else { break };
@@ -82,7 +99,10 @@ impl HeldVault {
 
     /// Puts the canaries in the vault, once: the plan comes from the canary seed and the shape of
     /// the vault's real files, the files and the record that names them (by path hash) land in
-    /// one commit, and a vault that already has a set is left as it is.
+    /// one commit, and a vault that already has a set is left as it is. A vault with fewer than
+    /// [`MIN_REAL_FILES`] real files gets none yet: the call is made again later. The canaries
+    /// are written below the policy, as the vault owner's own files (the mount's decider judges
+    /// the programs that read them, not the placement).
     ///
     /// # Errors
     ///
@@ -92,22 +112,26 @@ impl HeldVault {
             && !set.hashes.is_empty()
         {
             return Ok(Placed {
-                count: set.hashes.len(),
+                hashes: set.hashes,
                 root_seq: self.summary().root_seq,
                 placed: false,
             });
         }
         let samples = self.samples(now);
+        let nothing = |vault: &Self| Placed {
+            hashes: Vec::new(),
+            root_seq: vault.summary().root_seq,
+            placed: false,
+        };
+        if samples.len() < MIN_REAL_FILES {
+            return Ok(nothing(self));
+        }
         let plan = {
             let taken = |path: &[u8]| matches!(self.fs_stat(path), Ok(Some(_)) | Err(_));
             plan(&self.opened.ctx.canary_seed, &samples, now, &taken)
         };
         if plan.is_empty() {
-            return Ok(Placed {
-                count: 0,
-                root_seq: self.summary().root_seq,
-                placed: false,
-            });
+            return Ok(nothing(self));
         }
         let mut registry = CanaryRegistry::new();
         for canary in &plan {
@@ -116,6 +140,7 @@ impl HeldVault {
         let set = CanarySet {
             hashes: registry.hashes(),
         };
+        let hashes = set.hashes.clone();
         let mut changes: Vec<FsChange<'_>> = Vec::new();
         let mut made: Vec<Vec<u8>> = Vec::new();
         for canary in &plan {
@@ -137,7 +162,10 @@ impl HeldVault {
                 path: canary.path.clone(),
                 secret: !matches!(canary.kind, CanaryKind::Document),
                 mode: u16::try_from(canary.mode).unwrap_or(0o600),
-                mtime_ns: canary.mtime.saturating_mul(1_000_000_000),
+                mtime_ns: canary
+                    .mtime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::from(canary.mtime_nanos)),
                 source: Box::new(Cursor::new(canary.content.clone())),
             });
         }
@@ -149,7 +177,7 @@ impl HeldVault {
         };
         let root_seq = self.fs_commit_logged(changes, now, vec![entry])?;
         Ok(Placed {
-            count: plan.len(),
+            hashes,
             root_seq,
             placed: true,
         })

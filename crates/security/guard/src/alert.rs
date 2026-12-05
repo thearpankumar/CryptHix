@@ -1,6 +1,8 @@
 //! An alert and the rate bound on writing them (M-31, T-75).
 
-use crate::score::Crossing;
+use std::collections::HashMap;
+
+use crate::score::{Crossing, Subject};
 
 /// The most alerts one vault writes in a burst.
 pub const BURST: u32 = 8;
@@ -29,7 +31,7 @@ pub struct AlertLimiter {
     tokens: u32,
     refilled: u64,
     started: bool,
-    last: std::collections::HashMap<crate::score::Subject, u64>,
+    last: HashMap<Subject, u64>,
     suppressed: u64,
 }
 
@@ -94,7 +96,7 @@ impl AlertLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::score::{Scoreboard, Subject};
+    use crate::score::Scoreboard;
     use crate::signal::Signal;
 
     fn crossing(n: u8) -> Crossing {
@@ -108,6 +110,32 @@ mod tests {
         Scoreboard::new()
             .add(subject, Signal::CanaryRead, 0)
             .expect("alert")
+    }
+
+    #[test]
+    fn exactly_the_most_programs_are_remembered_and_one_more_is_not() {
+        let mut limiter = AlertLimiter::new();
+        let at = |n: u64| Crossing {
+            subject: Subject {
+                program: [1; 32],
+                device: 1,
+                inode: n,
+                start_ticks: 1,
+                tree: None,
+            },
+            ..crossing(1)
+        };
+        // A new minute for each, so the bucket always has a token and only the memory is tested.
+        for n in 0..MAX_PROGRAMS as u64 {
+            assert!(limiter.admit(at(n), n * REFILL_SECONDS).is_some());
+        }
+        assert_eq!(limiter.last.len(), MAX_PROGRAMS, "exactly the limit");
+        let when = MAX_PROGRAMS as u64 * REFILL_SECONDS;
+        assert!(limiter.admit(at(MAX_PROGRAMS as u64), when).is_some());
+        assert!(
+            limiter.last.len() <= MAX_PROGRAMS,
+            "one more does not grow the memory"
+        );
     }
 
     #[test]

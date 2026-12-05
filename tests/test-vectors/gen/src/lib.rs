@@ -50,6 +50,7 @@ mod tv21_split;
 mod tv22;
 mod tv23;
 mod tv24;
+mod tv25;
 mod vector_set;
 mod zstd_frame;
 

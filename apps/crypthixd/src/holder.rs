@@ -308,6 +308,12 @@ const DENIAL_EVERY: Duration = Duration::from_secs(60);
 /// How often the tainted projects an agent's writes made go to the log (M-24).
 const TAINT_EVERY: Duration = Duration::from_secs(2);
 
+/// The least time between two tries to place the canaries after a put.
+const CANARY_SOON: Duration = Duration::from_secs(5);
+/// How often the owner thread asks again to place the canaries of a vault that had too few
+/// files, or whose placement failed.
+const CANARY_RETRY: Duration = Duration::from_secs(300);
+
 /// How often the owner thread asks whether the hourly snapshot is due (E11). The question reads
 /// the snapshot set and nothing else; it is asked by the wall clock, not by a count of ticks, so
 /// a suspend of days makes one snapshot when the machine wakes.
@@ -484,7 +490,12 @@ fn owner_thread(
     set_summary(summary, Some(opened_vault.summary()));
     let _ = opened.send(Ok(opened_vault.summary()));
     let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
-    tell_decider(duty, &vault);
+    let mut canaries = tell_decider(duty, &vault);
+    refresh_summary(&vault, summary);
+    // The canaries wait for enough real files to imitate; the owner thread asks again until
+    // they are placed.
+    let mut canary_tried = Instant::now();
+    let mut canary_at = canary_tried + CANARY_RETRY;
     let mut pending: VecDeque<Cmd> = VecDeque::new();
     let mut flushes = Flushes::new();
     // The first snapshot question is asked at once: a vault unlocked after an hour or more gets
@@ -498,9 +509,18 @@ fn owner_thread(
         if !poll_snapshot(&vault, summary, &mut snapshot_at, &mut ticks) {
             return give_up(summary, &vault);
         }
-        let wake = flushes
+        if !canaries && Instant::now() >= canary_at {
+            canaries = holder_admin::push_canaries(&duty.shared.admin, duty.uid, &vault, now());
+            refresh_summary(&vault, summary);
+            canary_tried = Instant::now();
+            canary_at = canary_tried + CANARY_RETRY;
+        }
+        let mut wake = flushes
             .wake()
             .min(snapshot_at.saturating_duration_since(Instant::now()));
+        if !canaries {
+            wake = wake.min(canary_at.saturating_duration_since(Instant::now()));
+        }
         let next = match pending.pop_front() {
             Some(cmd) => Ok(cmd),
             None => rx.recv_timeout(wake),
@@ -524,6 +544,8 @@ fn owner_thread(
                 if !serve_puts(&vault, summary, group) {
                     return give_up(summary, &vault);
                 }
+                // New files may be enough to imitate now: ask soon, but not at every put.
+                canary_at = canary_at.min(canary_tried + CANARY_SOON);
             }
             Cmd::Get {
                 path,
@@ -1133,9 +1155,11 @@ impl Flushes {
 /// What the decider is told when a vault opens: the hash of the policy the log names, which it
 /// holds a policy file to before any mount can ask for it (M-7), and the projects that hold an
 /// agent's unreviewed changes, which survive a restart in the log (M-24).
-fn tell_decider(duty: &Duty, vault: &SharedVault) {
+///
+/// Returns whether the vault holds canaries now (A6): false for one with too few files.
+fn tell_decider(duty: &Duty, vault: &SharedVault) -> bool {
     holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
-    holder_admin::push_canaries(&duty.shared.admin, duty.uid, vault, now());
+    let canaries = holder_admin::push_canaries(&duty.shared.admin, duty.uid, vault, now());
     let read = with_vault(vault, |v| v.latest_taint());
     // A call that fails here means the channel to the decider is down, and then no mount can be
     // decided at all (R-36 (1)): there is nothing to restore into.
@@ -1144,6 +1168,14 @@ fn tell_decider(duty: &Duty, vault: &SharedVault) {
         duty.uid,
         taint_to_restore(read).as_ref(),
     );
+    canaries
+}
+
+/// Shows the vault's current root to `status` after something the owner thread did on its own.
+fn refresh_summary(vault: &SharedVault, summary: &Arc<Mutex<Option<Summary>>>) {
+    if let Some(summed) = with_vault(vault, |v| v.summary()) {
+        set_summary(summary, Some(summed));
+    }
 }
 
 /// The set to restore from what reading the log said. A log that cannot be read, or a vault that

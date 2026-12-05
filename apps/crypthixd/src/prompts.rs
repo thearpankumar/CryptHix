@@ -30,6 +30,9 @@ pub struct PromptState {
     /// The pending prompts and the answers they got.
     pub queue: PromptQueue,
     denials: DenyAggregator,
+    /// The guard's alerts in an aggregator of their own, so a flood of distinct denials cannot
+    /// push a canary alert into the anonymous summary (T-162).
+    alerts: DenyAggregator,
     agent: Mutex<AgentState>,
     guard: Mutex<Guard>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -76,6 +79,7 @@ impl PromptState {
         Self {
             queue: PromptQueue::new(),
             denials: DenyAggregator::new(),
+            alerts: DenyAggregator::new(),
             agent: Mutex::new(AgentState {
                 feed: Feed::new(),
                 taint: TaintBook::new(DEFAULT_PROJECT_DEPTH),
@@ -86,6 +90,10 @@ impl PromptState {
             clock,
             wall,
         }
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, Guard> {
+        self.guard.lock().expect("the guard is not poisoned")
     }
 
     fn agent(&self) -> std::sync::MutexGuard<'_, AgentState> {
@@ -186,35 +194,32 @@ impl PromptState {
     /// for the log, by hashes only, and the aggregator bounds it again.
     pub fn guard_touch(&self, subject: Subject, hash: &[u8; 32], touch: Touch) {
         let now = (self.wall)();
-        let Ok(mut guard) = self.guard.lock() else {
+        // Poison is a bug: the guard fails loudly rather than run on a half-updated board.
+        let alert = self.guard().touch(subject, hash, touch, now);
+        let Some(alert) = alert else {
             return;
         };
-        let Some(alert) = guard.touch(subject, hash, touch, now) else {
-            return;
-        };
-        drop(guard);
         let tree: Vec<[u8; 32]> = alert.crossing.subject.tree.into_iter().collect();
-        self.deny(&Denial {
-            program: alert.crossing.subject.program,
-            path: *hash,
-            operation: alert.crossing.signal.code().unwrap_or(0),
-            tree: &tree,
-        });
+        self.alerts.record(
+            &Denial {
+                program: alert.crossing.subject.program,
+                path: *hash,
+                operation: alert.crossing.signal.code().unwrap_or(0),
+                tree: &tree,
+            },
+            now,
+        );
     }
 
     /// Replaces the canaries the guard watches.
     pub fn guard_set(&self, hashes: &[[u8; 32]]) {
-        if let Ok(mut guard) = self.guard.lock() {
-            guard.set_canaries(hashes);
-        }
+        self.guard().set_canaries(hashes);
     }
 
     /// What the guard counts.
     #[must_use]
     pub fn guard_status(&self) -> GuardStatus {
-        self.guard
-            .lock()
-            .map_or_else(|_| GuardStatus::default(), |guard| guard.status())
+        self.guard().status()
     }
 
     /// Records a denial for the log. The aggregator bounds what this keeps.
@@ -234,7 +239,8 @@ impl PromptState {
     /// As [`take_summaries`](Self::take_summaries) for the windows that are over at `seconds`.
     #[must_use]
     pub fn take_summaries_at(&self, seconds: u64) -> Vec<DenySummary> {
-        let mut out = self.denials.drain(seconds);
+        let mut out = self.alerts.drain(seconds);
+        out.extend(self.denials.drain(seconds));
         let lost = self.denials.take_lost();
         if lost > 0 {
             out.push(DenySummary {
@@ -293,6 +299,49 @@ mod tests {
         assert!(
             state.take_summaries().is_empty(),
             "the lost count is taken once"
+        );
+    }
+
+    #[test]
+    fn a_flood_of_distinct_denials_does_not_hide_a_canary_alert() {
+        use crypthix_log::OP_SIGNAL_CANARY_READ;
+        let state = PromptState::with_clocks(Box::new(|| 5), Box::new(|| 1_800_000_000));
+        let canary = [200; 32];
+        state.guard_set(&[canary]);
+        // More distinct keys and programs than one window keeps (32 keys, 16 programs): the
+        // denials fall into the anonymous summary, the alert must not.
+        for program in 0..40_u8 {
+            for path in 0..40_u8 {
+                state.deny(&Denial {
+                    program: [program + 1; 32],
+                    path: [path; 32],
+                    operation: 1,
+                    tree: &[],
+                });
+            }
+        }
+        let who = Subject {
+            program: [99; 32],
+            device: 1,
+            inode: 1,
+            start_ticks: 1,
+            tree: None,
+        };
+        state.guard_touch(who, &canary, Touch::Read);
+        let out = state.take_summaries_at(1_900_000_000);
+        let alerts: Vec<&DenySummary> = out
+            .iter()
+            .filter(|s| s.operation == OP_SIGNAL_CANARY_READ)
+            .collect();
+        assert_eq!(alerts.len(), 1, "the alert is its own summary");
+        assert_eq!(
+            (alerts[0].program, alerts[0].path, alerts[0].count),
+            ([99; 32], canary, 1)
+        );
+        assert!(
+            out.iter()
+                .any(|s| s.program == [0; 32] && s.path == [0; 32]),
+            "the denials did overflow into the anonymous summary"
         );
     }
 }

@@ -14,6 +14,8 @@ use crypthix_crypto::key::KdfKey;
 pub const MAX_CANARIES: usize = 24;
 /// The fewest the planner makes for a non-empty request.
 pub const MIN_CANARIES: usize = 4;
+/// The largest a `.env` decoy may be: real `.env` files are small.
+const ENV_MOST: u64 = 4096;
 
 /// What a canary imitates.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -55,20 +57,43 @@ pub struct Canary {
     pub mode: u32,
     /// Modification time, Unix seconds.
     pub mtime: u64,
+    /// The nanoseconds of the modification time: a file written through the mount has them,
+    /// so a decoy has them too (M-23).
+    pub mtime_nanos: u32,
 }
 
-/// A deterministic stream of numbers from the seed, one block of the canary stream at a time.
+/// Numbers drawn at once: 32 numbers are 256 bytes, eight blocks of the stream.
+const DRAWN_AT_ONCE: usize = 32;
+
+/// A deterministic stream of numbers from the seed, [`DRAWN_AT_ONCE`] numbers for each context
+/// of the canary stream, so one expansion serves many draws.
 struct Draw<'a> {
     seed: &'a KdfKey,
     counter: u64,
+    used: usize,
+    block: [u8; DRAWN_AT_ONCE * 8],
 }
 
-impl Draw<'_> {
+impl<'a> Draw<'a> {
+    fn new(seed: &'a KdfKey) -> Self {
+        Self {
+            seed,
+            counter: 0,
+            used: DRAWN_AT_ONCE,
+            block: [0; DRAWN_AT_ONCE * 8],
+        }
+    }
+
     fn next(&mut self) -> u64 {
+        if self.used == DRAWN_AT_ONCE {
+            let context = [b"plan/".as_slice(), &self.counter.to_be_bytes()].concat();
+            stream::stream(self.seed, &context, &mut self.block);
+            self.counter += 1;
+            self.used = 0;
+        }
         let mut bytes = [0_u8; 8];
-        let context = [b"plan/".as_slice(), &self.counter.to_be_bytes()].concat();
-        stream::stream(self.seed, &context, &mut bytes);
-        self.counter += 1;
+        bytes.copy_from_slice(&self.block[self.used * 8..self.used * 8 + 8]);
+        self.used += 1;
         u64::from_be_bytes(bytes)
     }
 
@@ -293,30 +318,39 @@ struct Shape<'a> {
 }
 
 impl Shape<'_> {
-    fn size(&self, draw: &mut Draw<'_>) -> usize {
-        let size = if self.files.is_empty() {
+    /// A size of a real file of at most `most` bytes (a `.env` is small, a note may be large),
+    /// and a size in the usual range when no real file is that small.
+    fn size(&self, draw: &mut Draw<'_>, most: u64) -> usize {
+        let small: Vec<u64> = self
+            .files
+            .iter()
+            .map(|file| file.size)
+            .filter(|size| (32..=most).contains(size))
+            .collect();
+        let size = if small.is_empty() {
             200 + draw.below(1800) as u64
         } else {
-            draw.pick(self.files).size
+            *draw.pick(&small)
         };
-        usize::try_from(size.clamp(32, 65_536)).unwrap_or(32)
+        usize::try_from(size.clamp(32, most)).unwrap_or(32)
     }
 
-    fn mtime(&self, draw: &mut Draw<'_>) -> u64 {
+    /// A time within the real files' range, with a nanosecond part like theirs.
+    fn mtime(&self, draw: &mut Draw<'_>) -> (u64, u32) {
+        let nanos = u32::try_from(1 + draw.next() % 999_999_999).unwrap_or(1);
         if self.files.is_empty() {
-            return self.now.saturating_sub(draw.next() % (180 * 86_400));
+            return (self.now.saturating_sub(draw.next() % (180 * 86_400)), nanos);
         }
         let base = draw.pick(self.files).mtime;
-        (base + draw.next() % 86_400).min(self.high).max(self.low)
+        let secs = (base + draw.next() % 86_400).min(self.high).max(self.low);
+        (secs, nanos)
     }
 }
 
 /// The state of one planning run.
 struct Planner<'a> {
     seed: &'a KdfKey,
-    files: &'a [FileSample],
     shape: Shape<'a>,
-    dirs: Vec<&'a [u8]>,
     taken: &'a dyn Fn(&[u8]) -> bool,
     draw: Draw<'a>,
     out: Vec<Canary>,
@@ -336,16 +370,17 @@ impl Planner<'_> {
         if !self.usable(&path) {
             return;
         }
-        let mtime = self.shape.mtime(&mut self.draw);
-        let size = self.shape.size(&mut self.draw);
+        let (mtime, mtime_nanos) = self.shape.mtime(&mut self.draw);
         let (content, mode) = if mode_from_files {
-            let mode = if self.files.is_empty() {
+            let size = self.shape.size(&mut self.draw, 65_536);
+            let mode = if self.shape.files.is_empty() {
                 0o644
             } else {
-                self.draw.pick(self.files).mode & 0o666 | 0o600
+                self.draw.pick(self.shape.files).mode & 0o666 | 0o600
             };
             (document(size, &mut self.draw), mode)
         } else {
+            let size = self.shape.size(&mut self.draw, ENV_MOST);
             (env_file(size, &mut self.draw), 0o600)
         };
         self.out.push(Canary {
@@ -354,13 +389,14 @@ impl Planner<'_> {
             content,
             mode,
             mtime,
+            mtime_nanos,
         });
     }
 
     fn cloud(&mut self, dir: &[u8]) {
         let path = join(dir, ".aws/credentials");
         if self.usable(&path) {
-            let mtime = self.shape.mtime(&mut self.draw);
+            let (mtime, mtime_nanos) = self.shape.mtime(&mut self.draw);
             let content = cloud_file(self.seed, &path);
             self.out.push(Canary {
                 path,
@@ -368,6 +404,7 @@ impl Planner<'_> {
                 content,
                 mode: 0o600,
                 mtime,
+                mtime_nanos,
             });
         }
     }
@@ -378,7 +415,7 @@ impl Planner<'_> {
         if !self.usable(&path) || (self.taken)(&public) {
             return;
         }
-        let mtime = self.shape.mtime(&mut self.draw);
+        let (mtime, mtime_nanos) = self.shape.mtime(&mut self.draw);
         let comment = *self.draw.pick(&COMMENTS);
         let (blob, private) = ssh_key(self.seed, &path, comment);
         let line = format!("ssh-ed25519 {} {comment}\n", base64(&blob)).into_bytes();
@@ -389,13 +426,16 @@ impl Planner<'_> {
             content: private,
             mode: 0o600,
             mtime,
+            mtime_nanos,
         });
+        // A public key is world-readable, as `ssh-keygen` makes it.
         self.out.push(Canary {
             path: public,
             kind,
             content: line,
-            mode: 0o600,
+            mode: 0o644,
             mtime,
+            mtime_nanos,
         });
     }
 }
@@ -417,16 +457,14 @@ pub fn plan(
     }
     let mut planner = Planner {
         seed,
-        files,
         shape: Shape {
             files,
             low: files.iter().map(|f| f.mtime).min().unwrap_or(0),
             high: files.iter().map(|f| f.mtime).max().unwrap_or(0),
             now,
         },
-        dirs,
         taken,
-        draw: Draw { seed, counter: 0 },
+        draw: Draw::new(seed),
         out: Vec::new(),
     };
     let target = (files.len() / 20).clamp(MIN_CANARIES, MAX_CANARIES - 1);
@@ -435,11 +473,13 @@ pub fn plan(
         if planner.out.len() >= target {
             break;
         }
-        let dir = *planner.draw.pick(&planner.dirs.clone());
+        let dir = *planner.draw.pick(&dirs);
+        // Credentials sit at the top of a vault (where `~/.ssh` and `~/.aws` are), never deep
+        // in a project.
         match turn % 4 {
             0 => planner.text(CanaryKind::Env, dir),
-            1 => planner.ssh(dir),
-            2 => planner.cloud(dir),
+            1 => planner.ssh(b""),
+            2 => planner.cloud(b""),
             _ => planner.text(CanaryKind::Document, dir),
         }
     }
@@ -520,6 +560,13 @@ mod tests {
                 .rsplitn(2, |b| *b == b'/')
                 .nth(1)
                 .unwrap_or_default();
+            if matches!(
+                canary.kind,
+                CanaryKind::SshKey | CanaryKind::CloudCredentials
+            ) {
+                assert!(dir == b".ssh" || dir == b".aws", "credentials at the top");
+                continue;
+            }
             assert!(
                 real.iter().any(|f| dir.starts_with(f.dir.as_slice())),
                 "a decoy sits in a folder that holds real files: {}",
@@ -530,10 +577,45 @@ mod tests {
 
     #[test]
     fn secrets_have_the_mode_of_a_secret() {
+        let real: Vec<u32> = files(200).iter().map(|f| f.mode & 0o666 | 0o600).collect();
         for canary in make(5, 200) {
-            match canary.kind {
-                CanaryKind::Document => assert_eq!(canary.mode & 0o177, canary.mode & 0o177),
+            match (canary.kind, canary.path.ends_with(b".pub")) {
+                (CanaryKind::Document, _) => assert!(
+                    real.contains(&canary.mode) && canary.mode & 0o600 == 0o600,
+                    "a document has the mode of a real file with the owner's access: {:o}",
+                    canary.mode
+                ),
+                (CanaryKind::SshKey, true) => assert_eq!(canary.mode, 0o644, "a public key"),
                 _ => assert_eq!(canary.mode, 0o600, "{:?}", canary.kind),
+            }
+        }
+    }
+
+    #[test]
+    fn times_have_nanoseconds_and_credentials_sit_at_the_top() {
+        let all = make(11, 400);
+        assert!(
+            all.iter().all(|c| c.mtime_nanos > 0),
+            "a file written through the mount has a nanosecond part"
+        );
+        assert!(
+            all.iter()
+                .map(|c| c.mtime_nanos)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > all.len() / 2,
+            "the nanosecond parts differ"
+        );
+        for c in &all {
+            if matches!(c.kind, CanaryKind::SshKey | CanaryKind::CloudCredentials) {
+                assert!(
+                    c.path.starts_with(b".ssh/") || c.path.starts_with(b".aws/"),
+                    "{}",
+                    String::from_utf8_lossy(&c.path)
+                );
+            }
+            if c.kind == CanaryKind::Env {
+                assert!(c.content.len() <= 4096, "a .env is small");
             }
         }
     }

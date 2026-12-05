@@ -171,8 +171,29 @@ mod tests {
             }
         }
         let status = guard.status();
-        assert!(alerts < 256 && status.suppressed > 0, "{status:?}");
+        assert_eq!(alerts, crate::alert::BURST, "the burst, and no more");
+        assert_eq!(status.alerts, u64::from(crate::alert::BURST));
         assert_eq!(status.alerts + status.suppressed, 256);
+    }
+
+    #[test]
+    fn the_guard_watches_exactly_its_cap_and_not_one_more() {
+        use crate::registry::MAX_WATCHED;
+        let hashes: Vec<[u8; 32]> = (0..=MAX_WATCHED)
+            .map(|n| Guard::hash_of(format!("d/{n}").as_bytes()))
+            .collect();
+        let mut guard = Guard::new();
+        guard.set_canaries(&hashes[..MAX_WATCHED]);
+        assert_eq!(guard.status().canaries as usize, MAX_WATCHED);
+        guard.set_canaries(&hashes);
+        assert_eq!(guard.status().canaries as usize, MAX_WATCHED, "one above");
+        assert!(guard.touch(who(1), &hashes[0], Touch::Read, 100).is_some());
+        assert!(
+            guard
+                .touch(who(2), &hashes[MAX_WATCHED], Touch::Read, 100)
+                .is_none(),
+            "the canary past the cap is not watched"
+        );
     }
 
     #[test]

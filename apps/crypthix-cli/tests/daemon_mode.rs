@@ -245,9 +245,9 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
     assert!(!unlocked.err.contains(PASSPHRASE) && !text(&unlocked).contains(PASSPHRASE));
     let put = cli(&store, &daemon.socket, &["put", src, "docs/in.txt"], "");
     assert_eq!(put.code, 0, "{}", put.err);
-    // Root 2 holds the canaries the key holder placed when the vault was unlocked (A6) and root 3
-    // is the snapshot it took then (E11).
-    assert!(text(&put).contains("committed root 4"), "{}", text(&put));
+    // Root 2 is the snapshot the key holder took when the vault was unlocked (E11); the canaries
+    // wait for enough real files to imitate (A6).
+    assert!(text(&put).contains("committed root 3"), "{}", text(&put));
     // Nothing waits for an answer, and an answer to a prompt that is not there is refused.
     let none = cli(&store, &daemon.socket, &["prompts"], "");
     assert_eq!(none.code, 0, "{}", none.err);
@@ -417,11 +417,10 @@ fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_needs_the_passphras
     );
     std::fs::write(&source, b"one").expect("source");
     assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
-    // The key holder placed the canaries (root 2) and took one snapshot (root 3) at the unlock;
-    // this is the second.
+    // The key holder took one snapshot at the unlock; this is the second.
     let made = cli(&store, &daemon.socket, &["snapshot", "create"], "");
     assert_eq!(made.code, 0, "{}", made.err);
-    assert_eq!(text(&made), "snapshot 2 of root 4\n");
+    assert_eq!(text(&made), "snapshot 2 of root 3\n");
     let listed = cli(&store, &daemon.socket, &["snapshot", "list"], "");
     assert_eq!(listed.code, 0, "{}", listed.err);
     assert_eq!(text(&listed).lines().count(), 2, "{}", text(&listed));
@@ -537,4 +536,68 @@ fn a_delete_waits_through_the_daemon_with_the_passphrase_and_a_cancel_removes_it
         "{}",
         text(&pending)
     );
+}
+
+#[test]
+fn guard_status_and_canaries_go_through_the_daemon_and_the_canaries_wait_for_real_files() {
+    // The planner makes 4 to 24; the log names at most 32.
+    const MOST: u64 = 24;
+    if !can_run("guard_status_and_canaries_go_through_the_daemon") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-guard");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-guard-unused");
+    let work = target_dir("cli-guard-work");
+    let count = |args: &[&str]| -> u64 {
+        let run = cli(&store, &daemon.socket, args, "");
+        assert_eq!(run.code, 0, "{}", run.err);
+        text(&run)
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("{}", text(&run)))
+    };
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    // A vault with no files has no canaries: the planner would have nothing to imitate.
+    assert_eq!(count(&["guard", "canaries"]), 0);
+    for n in 0..crypthix_vault::canary::MIN_REAL_FILES {
+        let source = work.join(format!("f{n}.txt"));
+        std::fs::write(&source, vec![b'a'; 100 + n * 31]).expect("source");
+        let put = cli(
+            &store,
+            &daemon.socket,
+            &[
+                "put",
+                source.to_str().expect("utf8"),
+                &format!("src/f{n}.txt"),
+            ],
+            "",
+        );
+        assert_eq!(put.code, 0, "{}", put.err);
+    }
+    // The key holder places them soon after the files that make a sample (it asks again at most
+    // every few seconds), and tells the decider.
+    let mut canaries = 0;
+    for _ in 0..80 {
+        canaries = count(&["guard", "canaries"]);
+        if canaries > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!((4..=MOST).contains(&canaries), "{canaries} canaries");
+    let status = cli(&store, &daemon.socket, &["guard", "status"], "");
+    assert_eq!(status.code, 0, "{}", status.err);
+    assert_eq!(
+        text(&status),
+        format!(
+            "canaries watched: {canaries}\nalerts raised: 0\nalerts held back by the rate bound: \
+             0\nprograms with a score: 0\n"
+        )
+    );
+    // Counts only: nothing of a path or a hash is in the answer.
+    assert!(!text(&status).contains("env") && !text(&status).contains("ssh"));
 }

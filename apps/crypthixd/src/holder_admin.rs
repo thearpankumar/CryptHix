@@ -369,24 +369,46 @@ pub fn push_taint(link: &AdminLink, uid: u32, set: Option<&TaintSet>) {
     }
 }
 
-/// Puts the canaries in the vault if it has none yet, then tells the decider's guard which paths
-/// they are, as hashes (A6). A vault that cannot place them still has its older set pushed; a
-/// vault with none tells the guard nothing.
-pub fn push_canaries(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) {
+/// Puts the canaries in the vault if it has none yet and its real files are enough to imitate,
+/// then tells the decider's guard which paths they are, as hashes (A6). Returns whether the vault
+/// holds a set now, so the caller asks again later when it does not (a vault with too few files,
+/// or one whose placement failed, which is told on standard error without a path).
+pub fn push_canaries(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) -> bool {
+    use std::io::Write as _;
+
     let Ok(mut held) = vault.lock() else {
-        return;
+        return false;
     };
     let Some(held) = held.as_mut() else {
-        return;
+        return false;
     };
-    let _ = held.place_canaries(now);
-    let Ok(Some(set)) = held.latest_canaries() else {
-        return;
+    let placed = match held.place_canaries(now) {
+        Ok(placed) => placed,
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "crypthixd: the canaries were not placed for user {uid}: {error}"
+            );
+            return false;
+        }
     };
-    let _ = link.call(&AdminAsk::GuardSet {
-        uid,
-        hashes: set.hashes,
-    });
+    if placed.hashes.is_empty() {
+        return false;
+    }
+    if link
+        .call(&AdminAsk::GuardSet {
+            uid,
+            hashes: placed.hashes,
+        })
+        .is_err()
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: the decider was not told the canaries of user {uid}"
+        );
+        return false;
+    }
+    true
 }
 
 /// The start time of process `pid` in clock ticks (field 22 of `/proc/PID/stat`), which with the

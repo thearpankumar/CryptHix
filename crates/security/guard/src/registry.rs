@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crypthix_crypto::hash;
 use crypthix_crypto::label::HashLabel;
 
-use crate::canary::{CanaryKind, MAX_CANARIES};
+use crate::canary::CanaryKind;
 
 /// The hash of a path as the deny log names it: the tag `path`, a zero byte and the bytes. A
 /// path is never kept or logged in the clear (FS-84).
@@ -16,6 +16,10 @@ pub fn path_hash(path: &[u8]) -> [u8; 32] {
     input.extend_from_slice(path);
     *hash::hash(HashLabel::File, &input).as_bytes()
 }
+
+/// The most canaries the guard watches: the most a record of the log names (`crypthix-log`'s
+/// `MAX_CANARIES`, which the vault's tests compare).
+pub const MAX_WATCHED: usize = 32;
 
 /// The canaries of one vault by the hash of their path.
 #[derive(Default, Debug)]
@@ -37,7 +41,7 @@ impl CanaryRegistry {
 
     /// Adds a canary by the hash of its path, as the log keeps it.
     pub fn insert_hash(&mut self, hash: [u8; 32], kind: CanaryKind) {
-        if self.by_hash.len() < MAX_CANARIES || self.by_hash.contains_key(&hash) {
+        if self.by_hash.len() < MAX_WATCHED || self.by_hash.contains_key(&hash) {
             self.by_hash.insert(hash, kind);
         }
     }
@@ -118,6 +122,13 @@ mod tests {
         for i in 0..1000_u32 {
             registry.insert(format!("d/{i}").as_bytes(), CanaryKind::Document);
         }
-        assert!(registry.len() <= crate::canary::MAX_CANARIES);
+        assert_eq!(registry.len(), MAX_WATCHED);
+        // The cap is exact: one more is not watched, one already watched can be set again.
+        let extra = path_hash(b"d/extra");
+        registry.insert_hash(extra, CanaryKind::Document);
+        assert!(!registry.contains_hash(&extra));
+        registry.insert(b"d/0", CanaryKind::Env);
+        assert_eq!(registry.len(), MAX_WATCHED);
+        assert_eq!(registry.kind_of(b"d/0"), Some(CanaryKind::Env));
     }
 }

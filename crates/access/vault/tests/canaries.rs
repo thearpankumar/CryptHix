@@ -138,10 +138,10 @@ fn canaries_are_placed_once_and_the_log_names_them_by_hash() {
     let placed = vault
         .place_canaries(NOW + 10)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert!(placed.placed && placed.count >= 4, "{placed:?}");
+    assert!(placed.placed && placed.count() >= 4, "{placed:?}");
     assert_eq!(placed.root_seq, before + 1, "one commit");
     let registry = registry_of(&vault);
-    assert_eq!(registry.len(), placed.count);
+    assert_eq!(registry.len(), placed.count());
     // Every canary is a real file of the vault with attributes, found by its path hash.
     let mut all = Vec::new();
     walk(&vault, b"", &mut all);
@@ -149,13 +149,24 @@ fn canaries_are_placed_once_and_the_log_names_them_by_hash() {
         .iter()
         .filter(|p| registry.kind_of(p).is_some())
         .collect();
-    assert_eq!(canaries.len(), placed.count, "each named canary exists");
+    assert_eq!(canaries.len(), placed.count(), "each named canary exists");
     for path in canaries {
         let stat = vault.fs_stat(path).expect("stat").expect("exists");
         assert!(
             stat.mode.is_some() && stat.mtime_ns.is_some(),
             "attributes like a real file"
         );
+        assert_ne!(
+            stat.mtime_ns.expect("time") % 1_000_000_000,
+            0,
+            "a time with nanoseconds, as a file written through the mount has"
+        );
+        if path.ends_with(b"id_ed25519") || path.ends_with(b"credentials") {
+            assert!(
+                path.starts_with(b".ssh/") || path.starts_with(b".aws/"),
+                "credentials at the top of the vault"
+            );
+        }
         let read = vault.fs_read(path, 0, 1 << 20).expect("reads");
         assert_eq!(read.len() as u64, stat.size);
     }
@@ -164,7 +175,7 @@ fn canaries_are_placed_once_and_the_log_names_them_by_hash() {
     assert!(
         lines
             .iter()
-            .any(|l| l.text == format!("GuardAlert trap set of {}", placed.count)),
+            .any(|l| l.text == format!("GuardAlert trap set of {}", placed.count())),
         "{:?}",
         lines.iter().map(|l| &l.text).collect::<Vec<_>>()
     );
@@ -179,7 +190,7 @@ fn canaries_are_placed_once_and_the_log_names_them_by_hash() {
     let again = vault
         .place_canaries(NOW + 20)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert!(!again.placed && again.count == placed.count);
+    assert!(!again.placed && again.count() == placed.count());
     assert_eq!(vault.summary().root_seq, before + 1);
 }
 
@@ -194,7 +205,7 @@ fn the_set_and_the_files_survive_a_restart_and_the_log_verifies() {
     drop(vault);
     let vault = held(&path, &id);
     let set = vault.latest_canaries().expect("reads").expect("a set");
-    assert_eq!(set.hashes.len(), placed.count);
+    assert_eq!(set.hashes.len(), placed.count());
     let (_, log) = report(&vault);
     assert_eq!(log.head_seq, log.entries);
     assert!(vault.verify().is_ok());
@@ -217,10 +228,49 @@ fn another_root_gives_other_places_and_names() {
         .place_canaries(NOW + 10)
         .unwrap_or_else(|e| panic!("{e}"));
     // The number depends on the seed too, within the planner's bounds.
-    for n in [first.count, theirs.count] {
+    for n in [first.count(), theirs.count()] {
         assert!((4..=24).contains(&n), "{n}");
     }
     let a = held(&path, &id).latest_canaries().expect("a").expect("set");
     let b = second.latest_canaries().expect("b").expect("set");
     assert_ne!(a.hashes, b.hashes, "another root, other places and names");
+}
+
+#[test]
+fn a_vault_with_too_few_real_files_gets_no_canaries_until_it_has_enough() {
+    use crypthix_vault::canary::MIN_REAL_FILES;
+    let (path, id) = make("thin");
+    let mut vault = held(&path, &id);
+    let empty = vault
+        .place_canaries(NOW + 5)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!empty.placed && empty.count() == 0, "{empty:?}");
+    assert_eq!(vault.latest_canaries().expect("reads"), None);
+    put_files(&mut vault, &path, MIN_REAL_FILES - 1);
+    let before = vault.summary().root_seq;
+    let thin = vault
+        .place_canaries(NOW + 6)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!thin.placed && thin.count() == 0, "{thin:?}");
+    assert_eq!(
+        vault.summary().root_seq,
+        before,
+        "no commit for a thin sample"
+    );
+    let dir = path.join("more");
+    fs::create_dir_all(&dir).expect("dir");
+    vault
+        .commit_group(vec![job(&dir, "extra/one.rs", &[b'y'; 300])], NOW)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let enough = vault
+        .place_canaries(NOW + 7)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(enough.placed && enough.count() >= 4, "{enough:?}");
+    assert_eq!(enough.hashes, registry_of(&vault).hashes());
+}
+
+#[test]
+fn the_guard_watches_as_many_canaries_as_the_log_can_name() {
+    use crypthix_guard::registry::MAX_WATCHED;
+    assert_eq!(MAX_WATCHED, crypthix_log::MAX_CANARIES);
 }

@@ -224,6 +224,47 @@ mod tests {
         );
     }
 
+    fn numbered(n: u64) -> Subject {
+        Subject { inode: n, ..who(1) }
+    }
+
+    #[test]
+    fn exactly_the_most_subjects_are_tracked_and_one_more_replaces_the_lowest_only_if_not_above() {
+        let mut board = Scoreboard::new();
+        for n in 0..MAX_SUBJECTS as u64 {
+            board.add(numbered(n), Signal::RepeatedDenials, 0);
+        }
+        assert_eq!(board.len(), MAX_SUBJECTS, "exactly the limit");
+        // One above, with a score no lower than the lowest: it takes a place, the count holds.
+        board.add(numbered(1_000_000), Signal::RepeatedDenials, 0);
+        assert_eq!(board.len(), MAX_SUBJECTS);
+        assert!(
+            board.score(&numbered(1_000_000), 0) > 0,
+            "the newcomer is tracked"
+        );
+        // Fill the board with canary readers, then add a small signal: it is lower than every
+        // tracked score, so it is not tracked, though its own signal still counts.
+        let mut full = Scoreboard::new();
+        for n in 0..MAX_SUBJECTS as u64 {
+            full.add(numbered(n), Signal::CanaryRead, 0);
+        }
+        assert_eq!(full.len(), MAX_SUBJECTS);
+        let crossing = full.add(numbered(2_000_000), Signal::RepeatedDenials, 0);
+        assert_eq!(full.len(), MAX_SUBJECTS, "the board does not grow");
+        assert_eq!(full.score(&numbered(2_000_000), 0), 0, "not tracked");
+        assert!(crossing.is_none(), "one small signal alone is no alert");
+        assert!(
+            full.score(&numbered(0), 0) >= ALERT_THRESHOLD,
+            "nobody was evicted"
+        );
+        // A canary read by a newcomer still alerts, and may take the place of an equal score.
+        assert!(
+            full.add(numbered(3_000_000), Signal::CanaryRead, 0)
+                .is_some(),
+            "the newcomer's own signal counts"
+        );
+    }
+
     #[test]
     fn a_program_is_told_by_file_and_start_not_by_content_alone() {
         let mut board = Scoreboard::new();

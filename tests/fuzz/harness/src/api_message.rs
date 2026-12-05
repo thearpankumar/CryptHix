@@ -172,7 +172,12 @@ fn check_lock(
     match request {
         Request::SnapshotCancel { id } => {
             assert_eq!(method, "snapshot_cancel");
-            assert_eq!((Some(*id), *id >= 1), (number("pending"), true));
+            assert_eq!(
+                Some(*id),
+                number("pending"),
+                "the pending change is the one named"
+            );
+            assert!(*id >= 1, "a pending change is named by 1 or more");
         }
         Request::SnapshotDelete { seq, polkit } | Request::SnapshotUnpin { seq, polkit } => {
             let want = if matches!(request, Request::SnapshotDelete { .. }) {
@@ -181,7 +186,8 @@ fn check_lock(
                 "snapshot_unpin"
             };
             assert_eq!(method, want);
-            assert_eq!((Some(*seq), *seq >= 1), (number("seq"), true));
+            assert_eq!(Some(*seq), number("seq"), "the snapshot is the one named");
+            assert!(*seq >= 1, "a snapshot is named by 1 or more");
             assert_eq!(*polkit, flag);
         }
         Request::RetentionSet {
