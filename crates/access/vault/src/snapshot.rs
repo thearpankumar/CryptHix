@@ -733,6 +733,16 @@ impl crate::held::HeldVault {
         result
     }
 
+    /// Takes a pinned snapshot, which retention never prunes: the snapshot of a freeze (E17).
+    /// Nothing calls it yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeldVault::snapshot_create`].
+    pub fn snapshot_pin(&mut self, now: u64) -> Result<SnapshotInfo, VaultError> {
+        self.snapshot_create(now, true)
+    }
+
     /// Prunes the snapshots `policy` no longer keeps; returns their numbers.
     ///
     /// # Errors

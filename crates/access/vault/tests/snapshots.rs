@@ -505,3 +505,19 @@ fn collection_keeps_every_shard_a_kept_snapshot_needs_and_prune_lets_them_go() {
     assert!(!out.deleted.is_empty(), "the control vault has garbage");
     assert!(shard_count(&path2) < before2);
 }
+
+#[test]
+fn a_pin_is_a_snapshot_that_retention_never_prunes() {
+    // The guard's freeze will call this; nothing does yet.
+    let (path, id) = make("pin");
+    let mut vault = held(&path, &id);
+    commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
+    let pin = vault.snapshot_pin(NOW + 1).unwrap();
+    assert!(pin.pinned);
+    let plain = vault.snapshot_create(NOW + 2, false).unwrap();
+    let pruned = vault
+        .snapshot_prune(NOW + 400 * DAY, Policy::new(1, 1, 1).unwrap())
+        .unwrap();
+    assert_eq!(pruned, vec![plain.seq]);
+    assert_eq!(vault.snapshot_list().unwrap(), vec![pin]);
+}
