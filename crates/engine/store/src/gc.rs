@@ -53,6 +53,16 @@ pub trait RootSource {
     ///
     /// [`GcError::Source`] if the list does not read.
     fn candidates(&self, seq: RootSeq) -> Result<Vec<Candidate>, GcError>;
+
+    /// The roots that the snapshots listed in root `seq` name, from its verified snapshot tree
+    /// and the verified snapshot records (E11): each is kept whole while its snapshot is live,
+    /// so the collector walks it like a retained root. There is no default, since a source
+    /// that forgot snapshots would let the sweep delete what a snapshot needs.
+    ///
+    /// # Errors
+    ///
+    /// [`GcError::Source`] if the tree or a record does not verify.
+    fn pinned(&self, seq: RootSeq) -> Result<Vec<RootSeq>, GcError>;
 }
 
 /// Why garbage collection stopped. Nothing here carries a path or a name.
@@ -206,6 +216,29 @@ fn retained(
     Ok(retained_roots(&dated, now, retention))
 }
 
+/// The retained roots and the roots the snapshots of `current` pin, each once, oldest first.
+fn kept_roots(
+    source: &dyn RootSource,
+    roots: &[RootSeq],
+    now: u64,
+    retention: Retention,
+    current: RootSeq,
+) -> Result<Vec<RootSeq>, GcError> {
+    let mut kept: BTreeSet<RootSeq> = retained(source, roots, now, retention)?
+        .into_iter()
+        .collect();
+    for pinned in source.pinned(current)? {
+        // A snapshot that names a root the store does not hold cannot be kept whole.
+        if !roots.contains(&pinned) {
+            return Err(GcError::Source(
+                "a snapshot names a root the store does not hold".into(),
+            ));
+        }
+        kept.insert(pinned);
+    }
+    Ok(kept.into_iter().collect())
+}
+
 fn newest_is(backend: &dyn Backend, current: RootSeq) -> Result<Vec<RootSeq>, GcError> {
     let roots = list_roots(backend)?;
     if roots.last() != Some(&current) {
@@ -306,7 +339,7 @@ fn plan(
     }
     let roots = newest_is(backend, current)?;
     let mut referenced = BTreeSet::new();
-    for seq in retained(source, &roots, now, policy.retention)? {
+    for seq in kept_roots(source, &roots, now, policy.retention, current)? {
         referenced.extend(source.referenced(seq)?);
     }
     let existing = match existing_list {
@@ -424,7 +457,7 @@ pub fn sweep(
     // Every root from the oldest one that is retained or marked since: the signed
     // `marked_at_seq` and `issued_at` only ever add roots to this walk, so a signer who lies in
     // either cannot take a root out of it.
-    let retained_now = retained(source, &roots, now, policy.retention)?;
+    let retained_now = kept_roots(source, &roots, now, policy.retention, current)?;
     let from = retained_now
         .first()
         .map_or(oldest_mark, |oldest| oldest.get().min(oldest_mark));

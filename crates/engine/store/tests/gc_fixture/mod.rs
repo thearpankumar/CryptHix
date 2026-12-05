@@ -100,6 +100,12 @@ impl RootSource for Source<'_> {
             })
             .collect())
     }
+
+    fn pinned(&self, _: RootSeq) -> Result<Vec<RootSeq>, GcError> {
+        // The snapshot records live in `crypthix-snapshot`, above this crate; the vault's
+        // own source reads them, and its tests cover the real answer.
+        Ok(Vec::new())
+    }
 }
 
 pub(crate) struct Fixture {

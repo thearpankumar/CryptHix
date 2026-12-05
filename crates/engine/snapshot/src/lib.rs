@@ -1,1 +1,13 @@
-//! Snapshots, snapshot lock, rollback and restore drills.
+//! Snapshots (E11): the signed record of one snapshot and the retention policy that decides
+//! which snapshots stay.
+//!
+//! A snapshot names one vault root, so creating it copies nothing (copy-on-write: the root and
+//! everything below it are immutable shards). The record is a file of type `0x0C` under
+//! `snapshots/<seq, 20 digits>.chx`, signed under `sig/snapshot`; the root's `snapshot_set`
+//! lists the live snapshots with the hash of each record (format spec 14.1, v0.53).
+
+mod policy;
+mod record;
+
+pub use policy::{Policy, PolicyError, plan_prune};
+pub use record::{CertifiedKey, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record};

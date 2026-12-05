@@ -231,6 +231,9 @@ impl RootSource for Described {
     fn candidates(&self, _: RootSeq) -> Result<Vec<Candidate>, GcError> {
         Ok(self.list.clone())
     }
+    fn pinned(&self, _: RootSeq) -> Result<Vec<RootSeq>, GcError> {
+        Ok(Vec::new())
+    }
 }
 
 fn numbers(text: &str) -> Vec<u32> {

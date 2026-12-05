@@ -1,6 +1,6 @@
 [package]
 name = "crypthix-snapshot"
-description = "Snapshots, snapshot lock, rollback and restore drills."
+description = "Snapshots: the signed record, retention and restore planning (format spec 14.1, v0.53)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-crypto.workspace = true
+crypthix-types.workspace = true
+
+[dev-dependencies]
+crypthix-crypto = { workspace = true, features = ["vectors"] }
 
 [lints]
 workspace = true
