@@ -521,3 +521,21 @@ fn a_pin_is_a_snapshot_that_retention_never_prunes() {
     assert_eq!(pruned, vec![plain.seq]);
     assert_eq!(vault.snapshot_list().unwrap(), vec![pin]);
 }
+
+#[test]
+fn a_number_a_prune_freed_is_never_given_again() {
+    let (path, id) = make("reuse");
+    let mut vault = held(&path, &id);
+    commit(&mut vault, NOW, vec![put("a", noise(50, 1))]);
+    vault.snapshot_create(NOW + 1, false).unwrap();
+    vault.snapshot_create(NOW + 2, false).unwrap();
+    // Everything is older than a week: both go, and the set is empty.
+    let pruned = vault
+        .snapshot_prune(NOW + 400 * DAY, Policy::new(0, 0, 1).unwrap())
+        .unwrap();
+    assert_eq!(pruned, vec![1, 2]);
+    assert_eq!(vault.snapshot_list().unwrap(), Vec::new());
+    // The record files stay in the store, so the next number is above them.
+    let next = vault.snapshot_create(NOW + 400 * DAY + 1, false).unwrap();
+    assert_eq!(next.seq, 3);
+}
