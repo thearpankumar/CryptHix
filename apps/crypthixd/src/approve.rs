@@ -600,6 +600,11 @@ mod tests {
 
     use super::*;
 
+    thread_local! {
+        /// The hashes the decider was told to expect, in this test's thread.
+        static EXPECTED: RefCell<Vec<Option<[u8; 32]>>> = const { RefCell::new(Vec::new()) };
+    }
+
     struct FakeDecider<'a> {
         log: &'a RefCell<Vec<String>>,
         prepare: AdminReply,
@@ -610,7 +615,10 @@ mod tests {
         fn call(&self, ask: &AdminAsk) -> Result<AdminReply, String> {
             let (name, reply) = match ask {
                 AdminAsk::Prepare { .. } => ("prepare", self.prepare.clone()),
-                AdminAsk::Expect { .. } => ("expect", AdminReply::Done),
+                AdminAsk::Expect { policy, .. } => {
+                    EXPECTED.with(|seen| seen.borrow_mut().push(*policy));
+                    ("expect", AdminReply::Done)
+                }
                 AdminAsk::Commit { .. } => ("commit", self.commit.clone()),
                 AdminAsk::Review { commit: false, .. } => (
                     "check",
@@ -810,6 +818,11 @@ mod tests {
             ["prepare-policy", "append", "expect", "commit-policy"]
         );
         assert_eq!(kinds, [KIND_POLICY_CHANGE], "a protected entry (M-31)");
+        assert_eq!(
+            EXPECTED.with(|seen| seen.borrow().clone()),
+            [Some([9; 32])],
+            "the decider is told the hash of the policy the log names, before the file is written"
+        );
         let (polkit, ..) = add_run(
             &Offer::Polkit(PolkitSubject {
                 pid: 31,

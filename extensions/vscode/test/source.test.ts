@@ -70,3 +70,11 @@ test("the extension sends only the one write, rotate, and only after a confirmat
   assert.equal([...extension.matchAll(/call\(socketPath\(\), "([a-z_]+)"/g)].map((m) => m[1]).join(","), "rotate");
   assert.match(extension, /modal: true/);
 });
+
+test("a prompt answer and a revoke are typed only through the checked command builders", () => {
+  const extension = read("extension.ts");
+  assert.match(extension, /typeIntoTerminal\(approveCommand\(id, answer\)\)/);
+  assert.match(extension, /typeIntoTerminal\(revokeCommand\(index\)\)/);
+  assert.match(extension, /typeIntoTerminal\(agentAddCommand\(file\)\)/);
+  assert.equal([...extension.matchAll(/typeIntoTerminal\(/g)].length, 4, "the definition and the three uses");
+});
