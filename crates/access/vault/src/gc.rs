@@ -8,7 +8,8 @@ use crypthix_core::root::{LastAccepted, OpenedRoot};
 use crypthix_core::table::{CandidateEntry, EpochKeyring};
 use crypthix_core::write::Change;
 use crypthix_store::{
-    Candidate, GcError, GcPolicy, MarkPlan, RootSource, SweepOutcome, plan_mark, sweep,
+    Candidate, Fs, GcError, GcPolicy, MarkPlan, RootSource, SweepOutcome, VaultDir, WriterLock,
+    plan_mark, sweep,
 };
 use crypthix_types::backend::{Backend, ByteRange, ReadMode};
 use crypthix_types::id::{RootSeq, ShardId};
@@ -134,6 +135,98 @@ fn entries_of(list: &[Candidate]) -> Vec<CandidateEntry> {
         .collect()
 }
 
+/// Marks the shards no kept root or snapshot references, in a commit of the candidate list.
+///
+/// # Errors
+///
+/// [`VaultError`]; nothing is marked when a root cannot be walked.
+pub fn mark(
+    opened: &mut Opened,
+    lock: &WriterLock,
+    dir: &VaultDir,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    now: u64,
+    policy: GcPolicy,
+) -> Result<MarkPlan, VaultError> {
+    let source = VaultRootSource { backend, opened };
+    let plan = plan_mark(
+        backend,
+        &source,
+        dir,
+        lock,
+        policy,
+        now,
+        opened.root.root_seq(),
+    )
+    .map_err(|e| gc_error(&e))?;
+    commit_candidates(opened, lock, backend, fs, now, &entries_of(&plan.list))?;
+    Ok(plan)
+}
+
+/// Deletes the due candidates that a complete walk of every root and snapshot that could need
+/// them does not find referenced, then commits the list of what is left.
+///
+/// # Errors
+///
+/// [`VaultError`]; nothing is deleted when a walk fails.
+pub fn sweep_due(
+    opened: &mut Opened,
+    lock: &WriterLock,
+    dir: &VaultDir,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    now: u64,
+    policy: GcPolicy,
+) -> Result<SweepOutcome, VaultError> {
+    let source = VaultRootSource { backend, opened };
+    let outcome = sweep(
+        backend,
+        &source,
+        dir,
+        lock,
+        policy,
+        now,
+        opened.root.root_seq(),
+    )
+    .map_err(|e| gc_error(&e))?;
+    if !outcome.deleted.is_empty() || !outcome.referenced.is_empty() || outcome.missing > 0 {
+        commit_candidates(
+            opened,
+            lock,
+            backend,
+            fs,
+            now,
+            &entries_of(&outcome.remaining),
+        )?;
+    }
+    Ok(outcome)
+}
+
+fn commit_candidates(
+    opened: &mut Opened,
+    lock: &WriterLock,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    now: u64,
+    list: &[CandidateEntry],
+) -> Result<(), VaultError> {
+    let landed = flow::commit_extras(
+        opened,
+        lock,
+        backend,
+        fs,
+        Vec::<Change<'static>>::new(),
+        now,
+        Vec::new(),
+        Extras::Candidates(list),
+    )?;
+    opened.root = landed.root;
+    opened.state = Some(landed.state);
+    opened.log_tail = landed.log_tail;
+    Ok(())
+}
+
 impl crate::held::HeldVault {
     /// Marks the shards no kept root or snapshot references, in a commit of the candidate list.
     ///
@@ -142,75 +235,41 @@ impl crate::held::HeldVault {
     /// [`VaultError`]; nothing is marked when a root cannot be walked.
     pub fn gc_mark(&mut self, now: u64, policy: GcPolicy) -> Result<MarkPlan, VaultError> {
         self.check_current()?;
-        let source = VaultRootSource {
-            backend: &self.backend,
-            opened: &self.opened,
-        };
-        let plan = plan_mark(
-            &self.backend,
-            &source,
-            &self.dir,
+        let result = mark(
+            &mut self.opened,
             &self.lock,
-            policy,
+            &self.dir,
+            &self.backend,
+            &self.fs,
             now,
-            self.opened.root.root_seq(),
-        )
-        .map_err(|e| gc_error(&e))?;
-        let list = entries_of(&plan.list);
-        self.commit_candidates(now, &list)?;
-        Ok(plan)
+            policy,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
     }
 
     /// Deletes the due candidates that a complete walk of every root and snapshot that could
-    /// need them does not find referenced, then commits the list of what is left.
+    /// need them does not find referenced.
     ///
     /// # Errors
     ///
     /// [`VaultError`]; nothing is deleted when a walk fails.
     pub fn gc_sweep(&mut self, now: u64, policy: GcPolicy) -> Result<SweepOutcome, VaultError> {
         self.check_current()?;
-        let source = VaultRootSource {
-            backend: &self.backend,
-            opened: &self.opened,
-        };
-        let outcome = sweep(
-            &self.backend,
-            &source,
+        let result = sweep_due(
+            &mut self.opened,
+            &self.lock,
             &self.dir,
-            &self.lock,
-            policy,
-            now,
-            self.opened.root.root_seq(),
-        )
-        .map_err(|e| gc_error(&e))?;
-        if !outcome.deleted.is_empty() || !outcome.referenced.is_empty() || outcome.missing > 0 {
-            self.commit_candidates(now, &entries_of(&outcome.remaining))?;
-        }
-        Ok(outcome)
-    }
-
-    fn commit_candidates(&mut self, now: u64, list: &[CandidateEntry]) -> Result<(), VaultError> {
-        let result = flow::commit_extras(
-            &self.opened,
-            &self.lock,
             &self.backend,
             &self.fs,
-            Vec::<Change<'static>>::new(),
             now,
-            Vec::new(),
-            Extras::Candidates(list),
+            policy,
         );
-        match result {
-            Ok(landed) => {
-                self.opened.root = landed.root;
-                self.opened.state = Some(landed.state);
-                self.opened.log_tail = landed.log_tail;
-                Ok(())
-            }
-            Err(error) => {
-                self.note(&error);
-                Err(error)
-            }
+        if let Err(error) = &result {
+            self.note(error);
         }
+        result
     }
 }
