@@ -3,7 +3,7 @@ tests/bench/README.md). It measures plain disk (a folder on the guest's tmpfs) a
 vault (its store on the same tmpfs) with the same workload: unpacking a copy of this
 repository's sources, stat and read of every file, an offline build, sequential write and read,
 the same for a secret-class file (direct I/O), and `git init`, `add`, `commit` and `status`.
-gocryptfs is measured only if it is installed. Exits 1 when a target is missed."""
+gocryptfs is not measured: the runner has no driver for it. Exits 1 when a target is missed."""
 import json
 import os
 import shutil
@@ -109,10 +109,7 @@ def report(size, cfg, runs):
         v.say("%-14s plain %8.1f MiB/s   vault %8.1f MiB/s" % (key, cfg["mib"] / plain[key], cfg["mib"] / vault[key]))
     cost = (vault["secret_write"] + vault["secret_read"]) / (vault["seq_write"] + vault["seq_read"])
     v.say("direct I/O of a secret class: %.2f times the time of an ordinary file of the same size in the vault" % cost)
-    if shutil.which("gocryptfs"):
-        v.say("gocryptfs: installed, but this runner does not drive it yet: not measured")
-    else:
-        v.say("gocryptfs: not measured (not installed)")
+    v.say("gocryptfs: not measured (this runner has no driver for it, and it is not installed in the guest)")
     ratio = vault["build"] / plain["build"]
     v.say("build: vault %.4f s against plain %.4f s: %.2f times (target at most %.2f times)" % (vault["build"], plain["build"], ratio, BUILD_TARGET))
     if ratio > BUILD_TARGET:

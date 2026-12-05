@@ -310,6 +310,27 @@ pub(crate) fn side_tests() -> Result<(), String> {
             .arg(tests_dir().join("Cargo.toml"))
             .arg("--locked"),
         "tests in tests/ failed (see above)",
+    )?;
+    // The virtual-machine test of the demo is ignored, but it must keep compiling.
+    run_status(
+        Command::new(cargo())
+            .arg("test")
+            .arg("--manifest-path")
+            .arg(tests_dir().join("Cargo.toml"))
+            .args(["--package", "crypthix-demo", "--no-run", "--locked"]),
+        "the demo's tests in tests/ do not compile (see above)",
+    )?;
+    // The exits of the benchmark and the demo, checked without a virtual machine.
+    require_tool(
+        &mut Command::new("python3"),
+        "python3",
+        "install python3 (Debian: apt install python3)",
+    )?;
+    run_status(
+        Command::new("python3")
+            .arg("-I")
+            .arg(tests_dir().join("bench").join("test_report.py")),
+        "the Python checks of tests/bench failed (see above)",
     )
 }
 

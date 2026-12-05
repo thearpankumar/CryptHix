@@ -14,6 +14,9 @@
     reason = "a measurement prints its tables, and its sizes are far below 2^52"
 )]
 
+#[path = "small_commits/verdict.rs"]
+mod verdict;
+
 use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -36,11 +39,12 @@ const KIB: u64 = 1024;
 /// Target 1: a commit of 100 files of 1 to 64 KiB (about 3.2 MiB of data) stores at most this
 /// many bytes: the FS-59 grouping puts the files of a commit in shared packs.
 const TARGET_GROUP_100_BYTES: u64 = 8 * 1024 * KIB;
-/// Target 2: the same commit takes at most this long.
-const TARGET_GROUP_100_TIME: Duration = Duration::from_secs(10);
+/// Target 2: the same commit takes at most this long (195 ms measured, 3 times that).
+const TARGET_GROUP_100_TIME: Duration = Duration::from_millis(600);
 /// Target 3: no put waits longer than this for its acknowledgement when files arrive 1 ms apart
-/// and nothing is held back (the rule of FS-59: no timed window).
-const TARGET_MAX_ACK: Duration = Duration::from_secs(5);
+/// and nothing is held back (the rule of FS-59: no timed window; 423 ms measured, 3.5 times
+/// that).
+const TARGET_MAX_ACK: Duration = Duration::from_millis(1500);
 
 struct Rng(u64);
 
@@ -298,8 +302,8 @@ fn main() {
         println!("targets met");
     } else {
         println!("targets MISSED: {}", missed.join(", "));
-        std::process::exit(1);
     }
+    std::process::exit(verdict::exit_code(&missed));
 }
 
 struct Windowed {

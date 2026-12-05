@@ -8,7 +8,7 @@
 # and exit code into one empty output folder, the only place it can write to the host. Nothing
 # mounts on the host. Environment: CRYPTHIX_BIN (the folder with release builds of `crypthix`,
 # `crypthixd` and `crypthix-helper`; default target/release), CRYPTHIX_VM_OUT (the empty output
-# folder; default a new folder in target/tmp), CRYPTHIX_VM_TIMEOUT (seconds; default 1800).
+# folder; default a new folder in $TMPDIR, outside the repository), CRYPTHIX_VM_TIMEOUT (seconds; default 1800).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -26,7 +26,7 @@ done
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "run-vm: /dev/kvm is not usable" >&2; exit 2; }
 kernel=/usr/lib/modules/$(uname -r)/vmlinuz
 [ -r "$kernel" ] || { echo "run-vm: $kernel is not readable" >&2; exit 2; }
-out=${CRYPTHIX_VM_OUT:-$repo/target/tmp/vm-out-$$}
+out=${CRYPTHIX_VM_OUT:-${TMPDIR:-/tmp}/crypthix-vm-out-$$}
 mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd -P)
 cd "$repo" || exit 2

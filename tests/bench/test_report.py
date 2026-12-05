@@ -1,5 +1,5 @@
 """Checks that need no virtual machine: the benchmark exits 1 when its target is missed, says
-that gocryptfs was not measured, and the demo exits 1 when a check failed. Run:
+that gocryptfs is not measured, and the demo exits 1 when a check failed. Run:
 
     python3 tests/bench/test_report.py
 """
@@ -49,11 +49,34 @@ class Report(unittest.TestCase):
         self.assertIsNone(code)
         self.assertIn("target met", text)
 
-    def test_gocryptfs_is_not_counted_when_it_is_not_installed(self):
-        with mock.patch("shutil.which", return_value=None):
-            _, text = report(1.0)
-        self.assertIn("gocryptfs: not measured (not installed)", text)
-        self.assertNotIn("gocryptfs: met", text)
+    def test_gocryptfs_is_never_counted_even_when_it_is_installed(self):
+        for installed in (None, "/usr/bin/gocryptfs"):
+            with mock.patch("shutil.which", return_value=installed):
+                _, text = report(1.0)
+            self.assertIn("gocryptfs: not measured (this runner has no driver for it", text)
+            self.assertNotIn("gocryptfs: met", text)
+
+
+class Guard(unittest.TestCase):
+    def test_only_a_virtme_ng_guest_is_a_guest(self):
+        import vmstack
+
+        guest = "virtme_hostname=virtme-ng nr_open=1 virtme.exec=`Y2F0` init=/x"
+        self.assertTrue(vmstack.in_guest(guest))
+        for host in ("BOOT_IMAGE=/vmlinuz root=UUID=1 quiet", "virtme_hostname=x", "virtme.exec=x", ""):
+            self.assertFalse(vmstack.in_guest(host), host)
+
+    def test_a_host_command_line_is_refused_before_anything_is_touched(self):
+        import tempfile
+
+        import vmstack
+
+        with tempfile.NamedTemporaryFile("w") as host:
+            host.write("BOOT_IMAGE=/vmlinuz root=UUID=1 quiet\n")
+            host.flush()
+            with self.assertRaises(SystemExit) as caught:
+                vmstack.need_guest("/dev/shm/cx-never", host.name)
+        self.assertIn("never on a host", str(caught.exception))
 
 
 class Demo(unittest.TestCase):
@@ -68,6 +91,14 @@ class Demo(unittest.TestCase):
                 demo.finish()
         self.assertEqual(caught.exception.code, 1)
         self.assertIn("CHECK 1 FAILED", out.getvalue())
+
+    def test_the_log_check_counts_programs_on_one_path_not_lines(self):
+        line = "%d root 1 1 aa 1 denials of program %s on path %s from 1 to 1"
+        two = "\n".join([line % (1, "p1", "x"), line % (2, "p2", "x"), line % (3, "p1", "x"), line % (4, "p3", "y")])
+        self.assertEqual(demo.programs_denied_on_one_path(two), 2)
+        three = two + "\n" + line % (5, "p3", "x")
+        self.assertEqual(demo.programs_denied_on_one_path(three), 3)
+        self.assertEqual(demo.programs_denied_on_one_path("Commit of 1 changes"), 0)
 
     def test_passing_checks_end_the_demo_ok(self):
         out = io.StringIO()

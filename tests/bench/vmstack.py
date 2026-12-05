@@ -2,7 +2,8 @@
 
 Runs only as root in the guest of `vng` (see run-vm.sh): it makes users by number, starts the
 root helper and the daemon, makes a vault with the real command line, unlocks it and mounts it.
-It never runs on a development host and refuses to start unless it is root on a tmpfs.
+It never runs on a development host: it refuses to start unless the kernel's own command line
+(which no process can change) is the one virtme-ng boots a guest with, and it is root on a tmpfs.
 """
 
 import os
@@ -24,7 +25,18 @@ def say(text):
     print(text, flush=True)
 
 
-def need_guest(work):
+def in_guest(cmdline):
+    """Whether a kernel command line is that of a virtme-ng guest."""
+    words = cmdline.split()
+    return any(w.startswith("virtme_hostname=") for w in words) and any(
+        w.startswith("virtme.exec=") for w in words
+    )
+
+
+def need_guest(work, cmdline_file="/proc/cmdline"):
+    with open(cmdline_file) as booted:
+        if not in_guest(booted.read()):
+            sys.exit("vmstack: runs only in the throwaway virtual machine of run-vm.sh, never on a host")
     if os.geteuid() != 0:
         sys.exit("vmstack: runs only as root in the throwaway virtual machine")
     mounts = open("/proc/mounts").read().splitlines()
