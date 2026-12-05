@@ -16,3 +16,7 @@ crypthix-crypto = { workspace = true, features = ["vectors"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "touch"
+harness = false
