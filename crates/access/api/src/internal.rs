@@ -5,7 +5,7 @@
 //! exact: a length that does not match, an unknown operation or flag, or more than the limits
 //! is refused.
 
-use crate::request::{ErrorCode, Field, MAX_PATH, Request};
+use crate::request::{Decision, ErrorCode, Field, MAX_PATH, Request};
 
 /// The most fields of one reply.
 pub const MAX_FIELDS: usize = 32;
@@ -87,6 +87,7 @@ impl HolderRequest {
     /// [`InternalError`] for a path over [`MAX_PATH`]: nothing is written with a length that
     /// does not match its body.
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let approve_text;
         let (op, flag, path) = match &self.request {
             Request::Status => (1_u8, false, ""),
             Request::Unlock { recovery } => (2, *recovery, ""),
@@ -99,6 +100,15 @@ impl HolderRequest {
             Request::Unmount { path } => (9, false, path.as_str()),
             Request::MountStatus => (10, false, ""),
             Request::Log => (11, false, ""),
+            Request::Prompts => (12, false, ""),
+            Request::Approve {
+                id,
+                decision,
+                polkit,
+            } => {
+                approve_text = format!("{}:{id}", decision.as_str());
+                (13, *polkit, approve_text.as_str())
+            }
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -154,6 +164,21 @@ impl HolderRequest {
             (9, false, _) => Request::Unmount { path },
             (10, false, true) => Request::MountStatus,
             (11, false, true) => Request::Log,
+            (12, false, true) => Request::Prompts,
+            (13, polkit, false) => {
+                let (word, number) = path.split_once(':').ok_or(InternalError)?;
+                let decision = Decision::parse(word).ok_or(InternalError)?;
+                let id: u64 = number.parse().map_err(|_| InternalError)?;
+                // One reading only: no sign, no leading zero, nothing past the id's range.
+                if id > crate::request::MAX_ID || id.to_string() != number {
+                    return Err(InternalError);
+                }
+                Request::Approve {
+                    id,
+                    decision,
+                    polkit,
+                }
+            }
             _ => return Err(InternalError),
         };
         Ok(Self { uid, gid, request })
@@ -309,6 +334,17 @@ mod tests {
 
     fn requests() -> Vec<Request> {
         vec![
+            Request::Prompts,
+            Request::Approve {
+                id: 42,
+                decision: Decision::Always,
+                polkit: true,
+            },
+            Request::Approve {
+                id: 0,
+                decision: Decision::Once,
+                polkit: false,
+            },
             Request::Status,
             Request::Lock,
             Request::Verify,
@@ -520,5 +556,33 @@ mod tests {
         let mut success = reply().encode().expect("fits");
         success[2] = 1; // a code of one byte on a success
         assert!(HolderReply::decode(&success).is_err());
+    }
+
+    #[test]
+    fn an_approve_with_a_second_reading_of_its_id_is_refused() {
+        let base = HolderRequest {
+            uid: 1,
+            gid: 1,
+            request: Request::Approve {
+                id: 7,
+                decision: Decision::Once,
+                polkit: false,
+            },
+        };
+        let good = base.encode().expect("encodes");
+        assert_eq!(HolderRequest::decode(&good), Ok(base));
+        for text in [
+            "once:07",
+            "once:+7",
+            "once:",
+            "maybe:7",
+            "once7",
+            "once:9223372036854775808",
+        ] {
+            let mut bytes = good[..good.len() - "once:7".len() - 2].to_vec();
+            bytes.extend_from_slice(&u16::try_from(text.len()).expect("short").to_be_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+            assert!(HolderRequest::decode(&bytes).is_err(), "{text}");
+        }
     }
 }

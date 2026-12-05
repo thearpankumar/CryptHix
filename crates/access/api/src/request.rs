@@ -105,6 +105,38 @@ impl std::str::FromStr for ErrorCode {
     }
 }
 
+/// The answer to a first-use prompt (A3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Decision {
+    /// Allow this one access: bound to the program, path, operation, process and start time.
+    Once,
+    /// Allow always: writes a rule into the policy, a protected action (A14).
+    Always,
+    /// Deny, and remember the denial for the session.
+    Deny,
+}
+
+impl Decision {
+    /// The word on the wire and on the command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Decision::Once => "once",
+            Decision::Always => "always",
+            Decision::Deny => "deny",
+        }
+    }
+
+    /// The decision a word names.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        [Decision::Once, Decision::Always, Decision::Deny]
+            .into_iter()
+            .find(|decision| decision.as_str() == word)
+    }
+}
+
 /// One request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -152,6 +184,19 @@ pub enum Request {
     },
     /// Whether the caller's vault is mounted, and where.
     MountStatus,
+    /// The pending first-use prompts of the caller's user (A3).
+    Prompts,
+    /// Answers the pending prompt `id` (A3). An `Always` answer is a protected action (A14): it
+    /// comes with presence, either one descriptor (the read end of a pipe that holds the vault
+    /// passphrase) or `polkit` for the operating system's authentication.
+    Approve {
+        /// The prompt's id, from [`Request::Prompts`].
+        id: u64,
+        /// The answer.
+        decision: Decision,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
 }
 
 impl Request {
@@ -159,7 +204,14 @@ impl Request {
     #[must_use]
     pub const fn descriptors(&self) -> usize {
         match self {
-            Request::Unlock { .. } | Request::Put { .. } | Request::Get { .. } => 1,
+            Request::Unlock { .. }
+            | Request::Put { .. }
+            | Request::Get { .. }
+            | Request::Approve {
+                decision: Decision::Always,
+                polkit: false,
+                ..
+            } => 1,
             Request::Status
             | Request::Lock
             | Request::Verify
@@ -167,7 +219,9 @@ impl Request {
             | Request::Rotate
             | Request::Mount { .. }
             | Request::Unmount { .. }
-            | Request::MountStatus => 0,
+            | Request::MountStatus
+            | Request::Prompts
+            | Request::Approve { .. } => 0,
         }
     }
 }
@@ -220,7 +274,8 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     let method = text(&value, "method")?;
     // Each method names the keys it takes besides `id` and `method`; any other key is refused.
     let allowed: &[&str] = match method {
-        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" => &[],
+        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" => &[],
+        "approve" => &["prompt", "answer", "polkit"],
         "unlock" => &["recovery"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
@@ -246,6 +301,19 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "log" => Request::Log,
         "rotate" => Request::Rotate,
         "mount_status" => Request::MountStatus,
+        "prompts" => Request::Prompts,
+        "approve" => {
+            let prompt = match members.get("prompt") {
+                Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
+                _ => return Err(RequestError::Schema),
+            };
+            let decision = Decision::parse(text(&value, "answer")?).ok_or(RequestError::Schema)?;
+            Request::Approve {
+                id: prompt,
+                decision,
+                polkit: flag("polkit")?,
+            }
+        }
         "mount" => Request::Mount { path: path()? },
         "unmount" => Request::Unmount { path: path()? },
         "unlock" => Request::Unlock {
@@ -284,6 +352,19 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::Mount { path } => ("mount", vec![("path", Field::Str(path.clone()))]),
         Request::Unmount { path } => ("unmount", vec![("path", Field::Str(path.clone()))]),
         Request::MountStatus => ("mount_status", vec![]),
+        Request::Prompts => ("prompts", vec![]),
+        Request::Approve {
+            id,
+            decision,
+            polkit,
+        } => (
+            "approve",
+            vec![
+                ("prompt", Field::Int((*id).min(MAX_ID))),
+                ("answer", Field::Str(decision.as_str().to_owned())),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
     };
     quote(&mut out, method);
     for (key, field) in extra {
@@ -473,6 +554,54 @@ mod tests {
             parse(r#"{"id":4,"method":"get","path":"a"}"#),
             Ok((4, Request::Get { path: "a".into() }))
         );
+    }
+
+    #[test]
+    fn the_prompt_methods_parse_with_their_keys_and_no_others() {
+        assert_eq!(
+            parse(r#"{"id":1,"method":"prompts"}"#),
+            Ok((1, Request::Prompts))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"prompts","uid":0}"#),
+            Err(RequestError::Schema),
+            "a caller never names its user"
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"approve","prompt":9,"answer":"once"}"#),
+            Ok((
+                2,
+                Request::Approve {
+                    id: 9,
+                    decision: Decision::Once,
+                    polkit: false
+                }
+            ))
+        );
+        for bad in [
+            r#"{"id":2,"method":"approve","answer":"once"}"#,
+            r#"{"id":2,"method":"approve","prompt":9}"#,
+            r#"{"id":2,"method":"approve","prompt":9,"answer":"maybe"}"#,
+            r#"{"id":2,"method":"approve","prompt":-1,"answer":"once"}"#,
+            r#"{"id":2,"method":"approve","prompt":9,"answer":"once","polkit":1}"#,
+            r#"{"id":2,"method":"approve","prompt":9,"answer":"once","from":"extension"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_an_always_answer_without_polkit_brings_a_passphrase_descriptor() {
+        let approve = |decision, polkit| Request::Approve {
+            id: 1,
+            decision,
+            polkit,
+        };
+        assert_eq!(approve(Decision::Always, false).descriptors(), 1);
+        assert_eq!(approve(Decision::Always, true).descriptors(), 0);
+        assert_eq!(approve(Decision::Once, false).descriptors(), 0);
+        assert_eq!(approve(Decision::Deny, false).descriptors(), 0);
+        assert_eq!(Request::Prompts.descriptors(), 0);
     }
 
     #[test]
@@ -672,6 +801,17 @@ mod tests {
                 path: "/home/u/vault".into(),
             },
             Request::MountStatus,
+            Request::Prompts,
+            Request::Approve {
+                id: 12,
+                decision: Decision::Always,
+                polkit: true,
+            },
+            Request::Approve {
+                id: MAX_ID,
+                decision: Decision::Deny,
+                polkit: false,
+            },
         ] {
             let bytes = render_request(77, &request);
             assert_eq!(parse_request(&bytes), Ok((77, request)));

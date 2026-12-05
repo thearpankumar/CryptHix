@@ -378,6 +378,7 @@ version = "0.0.0"
 dependencies = [
  "crypthix-core",
  "crypthix-crypto",
+ "crypthix-log",
  "crypthix-types",
  "rustix",
  "serde",

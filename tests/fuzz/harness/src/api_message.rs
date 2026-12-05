@@ -61,8 +61,11 @@ pub fn check(
         Request::Status
         | Request::Lock
         | Request::Verify
+        | Request::Log
         | Request::Rotate
+        | Request::Prompts
         | Request::MountStatus => (&[], &[]),
+        Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {
@@ -86,7 +89,14 @@ pub fn check(
         Request::Status => assert_eq!(method, "status"),
         Request::Lock => assert_eq!(method, "lock"),
         Request::Verify => assert_eq!(method, "verify"),
+        Request::Log => assert_eq!(method, "log"),
         Request::Rotate => assert_eq!(method, "rotate"),
+        Request::Prompts => assert_eq!(method, "prompts"),
+        Request::Approve {
+            id,
+            decision,
+            polkit,
+        } => check_approve(object, method, *id, decision.as_str(), *polkit),
         Request::Unlock { recovery } => {
             assert_eq!(method, "unlock");
             assert_eq!(*recovery, flag("recovery"));
@@ -111,6 +121,32 @@ pub fn check(
         Request::MountStatus => assert_eq!(method, "mount_status"),
         _ => panic!("a request the harness does not know"),
     }
+}
+
+/// The meaning of an accepted `approve`, read from the oracle's object.
+fn check_approve(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    id: u64,
+    answer: &str,
+    polkit: bool,
+) {
+    assert_eq!(method, "approve");
+    assert_eq!(
+        object.get("prompt").and_then(serde_json::Value::as_u64),
+        Some(id)
+    );
+    assert_eq!(
+        object.get("answer").and_then(serde_json::Value::as_str),
+        Some(answer)
+    );
+    assert_eq!(
+        polkit,
+        object
+            .get("polkit")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    );
 }
 
 /// Checks the answer reader against the independent reading.

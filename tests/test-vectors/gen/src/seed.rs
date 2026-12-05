@@ -188,7 +188,7 @@ const CLI_ARGS: [(&str, &str); 15] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 20] = [
+const API_MESSAGES: [(&str, &str); 27] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -210,6 +210,28 @@ const API_MESSAGES: [(&str, &str); 20] = [
     ),
     ("mount-status", r#"{"id":22,"method":"mount_status"}"#),
     ("mount-without-path", r#"{"id":23,"method":"mount"}"#),
+    ("log", r#"{"id":24,"method":"log"}"#),
+    ("prompts", r#"{"id":25,"method":"prompts"}"#),
+    (
+        "approve-once",
+        r#"{"id":26,"method":"approve","prompt":3,"answer":"once"}"#,
+    ),
+    (
+        "approve-always-polkit",
+        r#"{"id":27,"method":"approve","prompt":3,"answer":"always","polkit":true}"#,
+    ),
+    (
+        "approve-unknown-answer",
+        r#"{"id":28,"method":"approve","prompt":3,"answer":"sometimes"}"#,
+    ),
+    (
+        "approve-without-prompt",
+        r#"{"id":29,"method":"approve","answer":"deny"}"#,
+    ),
+    (
+        "approve-names-its-origin",
+        r#"{"id":30,"method":"approve","prompt":3,"answer":"once","from":"extension"}"#,
+    ),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
     ("float-id", r#"{"id":1.5,"method":"status"}"#),
