@@ -1,6 +1,6 @@
 //! The result of resolving a caller.
 
-use crate::identity::{LaunchFlags, Placement, ProgramId};
+use crate::identity::{AgentEvidence, LaunchFlags, Placement, ProgramId};
 
 /// How much the daemon can vouch for an identity (M-13, M-20).
 ///
@@ -21,7 +21,7 @@ pub enum HardeningMode {
 /// refuse one whose launch is untrusted or that is not in the daemon's namespaces, as it refuses
 /// such a caller, and treat the chain above it as unknown.
 #[non_exhaustive]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Ancestor {
     /// Its PID.
     pub pid: u32,
@@ -33,6 +33,8 @@ pub struct Ancestor {
     pub launch: LaunchFlags,
     /// Whether it lives in the daemon's namespaces.
     pub placement: Placement,
+    /// What agent matching reads of it (M-4).
+    pub evidence: AgentEvidence,
 }
 
 /// Whether the chain of ancestors reaches the top.
@@ -87,6 +89,8 @@ pub struct ProcessIdentity {
     pub placement: Placement,
     /// How much the identity can be trusted.
     pub mode: HardeningMode,
+    /// What agent matching reads of the caller itself (M-4); `cgroup` above is its `cgroup`.
+    pub evidence: AgentEvidence,
 }
 
 impl ProcessIdentity {
@@ -109,6 +113,7 @@ impl ProcessIdentity {
             has_tty: true,
             placement: Placement::Host,
             mode: HardeningMode::Degraded,
+            evidence: AgentEvidence::default(),
         }
     }
 }

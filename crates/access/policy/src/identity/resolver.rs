@@ -25,10 +25,10 @@ use crypthix_crypto::hash::Hasher;
 use crypthix_crypto::label::HashLabel;
 
 use crate::identity::{
-    Ancestor, Ancestry, ExeHash, ExeStat, FileId, HardeningMode, HashCache, IdentityError,
-    LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, MAX_STAT_LEN,
-    MAX_STATUS_LEN, NamespaceIds, Placement, ProcStat, ProcStatus, ProcessIdentity, ProgramId,
-    parse_cgroup,
+    AgentEvidence, Ancestor, Ancestry, ExeHash, ExeStat, FileId, HardeningMode, HashCache,
+    IdentityError, LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN,
+    MAX_STAT_LEN, MAX_STATUS_LEN, NamespaceIds, Placement, ProcStat, ProcStatus, ProcessIdentity,
+    ProgramId, env_markers, parse_cgroup, script_args,
 };
 
 /// The longest chain of parents followed.
@@ -154,6 +154,7 @@ struct Inspected {
     exe_protected: bool,
     launch: LaunchFlags,
     placement: Placement,
+    evidence: AgentEvidence,
     cached: bool,
 }
 
@@ -505,7 +506,11 @@ impl Resolver {
         } else {
             self.stats.cold_hashes += 1;
         }
-        let cgroup = parse_cgroup(&inspected.held.target.read("cgroup", MAX_CGROUP_LEN)?)?;
+        // The caller's own cgroup must be readable: a request of a process that cannot be placed
+        // is refused (a parent's unreadable cgroup is recorded and read as unknown instead).
+        if inspected.evidence.cgroup_unreadable {
+            return Err(IdentityError::Malformed);
+        }
         let Inspected {
             held: first,
             program,
@@ -513,6 +518,7 @@ impl Resolver {
             exe_protected,
             launch,
             placement,
+            evidence,
             ..
         } = inspected;
         let (stat, uids) = (first.stat, first.status.uids);
@@ -535,13 +541,14 @@ impl Resolver {
             exe_path,
             exe_protected,
             uids,
-            cgroup,
+            cgroup: evidence.cgroup.clone(),
             ancestors,
             ancestry,
             launch,
             has_tty: stat.tty_nr != 0,
             placement,
             mode: self.mode(),
+            evidence,
         })
     }
 
@@ -589,6 +596,22 @@ impl Resolver {
             }),
             None => launch.insert(LaunchFlag::EnvironmentUnreadable),
         }
+        let (cgroup, cgroup_unreadable) = match target
+            .read("cgroup", MAX_CGROUP_LEN)
+            .and_then(|text| parse_cgroup(&text))
+        {
+            Ok(cgroup) => (cgroup, false),
+            Err(_) => (None, true),
+        };
+        let evidence = AgentEvidence {
+            cgroup,
+            cgroup_unreadable,
+            script_args: cmdline
+                .as_deref()
+                .map_or_else(Vec::new, |line| script_args(&exe_path, line)),
+            cmdline_unreadable: cmdline.is_none(),
+            markers: environ.as_deref().map_or_else(Vec::new, env_markers),
+        };
         let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
         let mode_bits = exe_meta.mode();
         Ok(Inspected {
@@ -605,6 +628,7 @@ impl Resolver {
             exe_protected: trusted_fs && exe_meta.uid() == 0 && mode_bits & 0o022 == 0,
             launch,
             placement,
+            evidence,
             cached,
         })
     }
@@ -663,6 +687,7 @@ impl Resolver {
                 program: link.program,
                 launch: link.launch,
                 placement: link.placement,
+                evidence: link.evidence,
             });
             let top = ppid == 1;
             held.push(link.held);
@@ -996,6 +1021,41 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_evidence_of_a_caller_and_its_parents_is_read() {
+        // M-4: the cgroup of every process in the chain, the script of an interpreter and the
+        // environment markers are read for the caller and for each parent.
+        let own = parse_cgroup(&std::fs::read("/proc/self/cgroup").expect("cgroup file"))
+            .expect("parses");
+        let child = start(command("sleep").arg("30").env("CLAUDECODE", "1"));
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(child.0.id()).expect("resolves");
+        assert_eq!(identity.evidence.markers, vec!["CLAUDECODE"]);
+        assert!(
+            identity.evidence.script_args.is_empty(),
+            "sleep runs no script"
+        );
+        assert!(!identity.evidence.cgroup_unreadable);
+        assert_eq!(identity.cgroup, identity.evidence.cgroup);
+        // The parent is this test process: its cgroup is the one the file shows.
+        assert_eq!(identity.ancestors[0].evidence.cgroup, own);
+        assert!(!identity.ancestors[0].evidence.cgroup_unreadable);
+    }
+
+    #[test]
+    fn an_interpreters_script_is_read_for_the_caller() {
+        let child = start(command("sh").args(["-c", "sleep 30"]));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(child.0.id()).expect("resolves");
+        if identity.exe_path.ends_with(b"sh") {
+            assert_eq!(
+                identity.evidence.script_args,
+                vec![b"-c".to_vec(), b"sleep 30".to_vec()]
+            );
+        }
+    }
+
+    #[test]
     fn the_launch_environment_and_the_parent_chain_are_read() {
         let child = start(
             command("sh")
@@ -1241,7 +1301,7 @@ mod tests {
             "{:?}",
             identity.launch
         );
-        let parent = identity.ancestors[0];
+        let parent = identity.ancestors[0].clone();
         assert_eq!(parent.pid, child.0.id());
         assert!(
             parent.launch.contains(LaunchFlag::LoaderEnvironment),

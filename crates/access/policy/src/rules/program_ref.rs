@@ -336,6 +336,7 @@ pub(crate) mod test_support {
             has_tty: true,
             placement: Placement::Host,
             mode: HardeningMode::Degraded,
+            evidence: crate::identity::AgentEvidence::default(),
         }
     }
 

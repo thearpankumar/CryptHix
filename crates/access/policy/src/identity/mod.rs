@@ -1,5 +1,6 @@
 //! Program identity resolution: who is calling, from a pidfd and `/proc` (M-2, M-3, M-17).
 
+mod agent_evidence;
 mod cgroup;
 mod error;
 mod hash_cache;
@@ -12,6 +13,9 @@ mod program_id;
 #[cfg(target_os = "linux")]
 mod resolver;
 
+pub use agent_evidence::{
+    AgentEvidence, ENV_MARKERS, MAX_SCRIPT_ARG_LEN, MAX_SCRIPT_ARGS, env_markers, script_args,
+};
 pub use cgroup::{MAX_CGROUP_LEN, parse_cgroup};
 pub use error::IdentityError;
 pub use hash_cache::{ExeStat, HashCache, MAX_CACHE_ENTRIES, RACY_NANOS};
