@@ -159,6 +159,24 @@ pub fn answer<D: Decision>(stream: &UnixStream, decision: &D) -> io::Result<()> 
                     _ => Ruling::Deny,
                 }
             }
+            Ok(Question::Observe {
+                pid,
+                uid,
+                gid,
+                blocks,
+                high,
+                format_changed,
+                path,
+            }) => {
+                decision.observe_content(
+                    &Caller { pid, uid, gid },
+                    &path,
+                    blocks,
+                    high,
+                    format_changed,
+                );
+                Ruling::Noted
+            }
             Ok(Question::Classify(path)) => match decision.class_of(&path) {
                 PathClass::Ordinary => Ruling::Ordinary,
                 _ => Ruling::Secret,
@@ -421,6 +439,44 @@ impl Decision for AskedDecision {
         }
     }
 
+    /// Works out the entropy of the blocks written and whether the write replaced a known format,
+    /// here where the bytes are, and tells the decider the numbers only, and only for a write
+    /// that looks encrypted or changes a format: any other write costs no question (A7). A decider
+    /// that answers anything but `Noted` closes the channel, as for any question.
+    fn observe_write(
+        &self,
+        caller: &Caller,
+        path: &[u8],
+        offset: u64,
+        data: &[u8],
+        old_head: &[u8],
+    ) {
+        use crypthix_guard::entropy::{BLOCK, HEAD, magic_changed, summarise};
+        let stats = summarise(data);
+        let format_changed = offset == 0
+            && !old_head.is_empty()
+            && magic_changed(
+                old_head,
+                &data[..data.len().min(HEAD)],
+                &data[..data.len().min(BLOCK)],
+            );
+        if stats.high == 0 && !format_changed {
+            return;
+        }
+        let question = Question::Observe {
+            pid: caller.pid,
+            uid: caller.uid,
+            gid: caller.gid,
+            blocks: stats.blocks,
+            high: stats.high,
+            format_changed,
+            path: path.to_vec(),
+        };
+        if !matches!(self.ask(&question), Some(Ruling::Noted)) {
+            self.close();
+        }
+    }
+
     fn class_of(&self, path: &[u8]) -> PathClass {
         match self.ask(&Question::Classify(path.to_vec())) {
             Some(Ruling::Ordinary) => PathClass::Ordinary,
@@ -503,6 +559,63 @@ mod tests {
         assert_eq!(
             usize::from(crypthix_api::vault_channel::MAX_OP) + 1,
             OPS.len()
+        );
+    }
+
+    /// A decider that records what the mount told it about writes.
+    type Told = (Vec<u8>, u32, u32, bool);
+
+    struct Seen(Mutex<Vec<Told>>);
+
+    impl Decision for Seen {
+        fn decide(&self, _: &Caller, _: &[u8], _: Operation) -> Verdict {
+            Verdict::Allow
+        }
+
+        fn observe_content(&self, _: &Caller, path: &[u8], blocks: u32, high: u32, format: bool) {
+            self.0
+                .lock()
+                .expect("not poisoned")
+                .push((path.to_vec(), blocks, high, format));
+        }
+
+        fn class_of(&self, _: &[u8]) -> PathClass {
+            PathClass::Ordinary
+        }
+    }
+
+    #[test]
+    fn a_write_that_looks_encrypted_or_changes_the_format_is_told_as_numbers_and_the_rest_is_not() {
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let seen = Arc::new(Seen(Mutex::new(Vec::new())));
+        let shared = Arc::clone(&seen);
+        let server = std::thread::spawn(move || answer(&theirs, &*shared));
+        let asked = AskedDecision::over(ours);
+        let who = Caller {
+            pid: 1,
+            uid: 2,
+            gid: 3,
+        };
+        // Bytes of high entropy: every value in turn, over two blocks.
+        let noise: Vec<u8> = (0..8192_u32)
+            .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 13) & 0xff).unwrap_or(0))
+            .collect();
+        let text = vec![b'a'; 8192];
+        asked.observe_write(&who, b"plain.txt", 0, &text, b"hello world text");
+        asked.observe_write(&who, b"plain.txt", 8192, &noise, b"");
+        asked.observe_write(&who, b"doc.pdf", 0, &noise, b"%PDF-1.7\n%abcdefg");
+        asked.observe_write(&who, b"note.txt", 0, &noise, b"just some text!!");
+        drop(asked);
+        server.join().expect("joins").expect("served");
+        let got = seen.0.lock().expect("not poisoned").clone();
+        assert_eq!(
+            got,
+            [
+                (b"plain.txt".to_vec(), 2, 2, false),
+                (b"doc.pdf".to_vec(), 2, 2, true),
+                (b"note.txt".to_vec(), 2, 2, true),
+            ],
+            "plain text is not told; noise is, and a known format overwritten by noise is flagged"
         );
     }
 

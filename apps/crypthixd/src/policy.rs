@@ -496,6 +496,40 @@ impl Decision for PolicyDecision {
         self.verdict(caller, path, op, true)
     }
 
+    fn observe_content(
+        &self,
+        caller: &Caller,
+        path: &[u8],
+        blocks: u32,
+        high: u32,
+        format_changed: bool,
+    ) {
+        let Ok(mut resolver) = self.resolver.lock() else {
+            return;
+        };
+        // An unresolved caller or another user's is counted by `verdict` already; nothing is
+        // invented for it here.
+        let Ok(identity) = resolver.resolve(caller.pid) else {
+            return;
+        };
+        drop(resolver);
+        if identity.uids[3] != caller.uid {
+            return;
+        }
+        self.prompts.guard_data(
+            GuardSubject {
+                program: *identity.program.hash.as_bytes(),
+                device: identity.program.file.dev,
+                inode: identity.program.file.ino,
+                start_ticks: identity.start_ticks,
+                tree: None,
+            },
+            &Guard::hash_of(path),
+            crypthix_guard::entropy::BlockStats { blocks, high },
+            format_changed,
+        );
+    }
+
     fn class_of(&self, path: &[u8]) -> PathClass {
         if path.is_empty() {
             return PathClass::Ordinary;
@@ -872,6 +906,37 @@ mod tests {
                 .all(|(code, _)| *code == OP_SIGNAL_CANARY_CHANGED)
         );
         assert_eq!(prompts.guard_status().canaries, 1);
+    }
+
+    #[test]
+    fn writes_that_look_encrypted_and_overwrite_formats_raise_an_alert_without_changing_a_verdict()
+    {
+        let (decision, prompts) = with_prompts();
+        let before = decision.decide(&me(), b"docs/a.txt", Operation::Write);
+        for _ in 0..4 {
+            decision.observe_content(&me(), b"docs/a.txt", 4096, 4096, true);
+        }
+        let ops = trap_ops(&prompts);
+        let magic = crypthix_guard::Signal::MagicChange.alert_code();
+        let entropy = crypthix_guard::Signal::EntropyRewrite.alert_code();
+        assert!(
+            ops.iter()
+                .any(|(code, _)| *code == magic || *code == entropy),
+            "an alert from the content: {ops:?}"
+        );
+        assert_eq!(
+            decision.decide(&me(), b"docs/a.txt", Operation::Write),
+            before,
+            "the verdict is the policy's alone"
+        );
+        // A caller that is gone or another user adds nothing.
+        let other = Caller {
+            uid: me().uid.wrapping_add(1),
+            ..me()
+        };
+        let programs = prompts.guard_status().programs;
+        decision.observe_content(&other, b"docs/b.txt", 10, 10, true);
+        assert_eq!(prompts.guard_status().programs, programs);
     }
 
     #[test]

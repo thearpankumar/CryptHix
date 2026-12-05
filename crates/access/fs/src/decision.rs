@@ -99,6 +99,12 @@ pub enum PathClass {
     Secret,
 }
 
+/// The fewest bytes of a write the policy is told about (one entropy block at the least).
+pub const OBSERVE_MIN: usize = 512;
+
+/// How many bytes of a file's start a write at offset 0 hands over as `old_head`.
+pub const OBSERVE_HEAD: usize = 16;
+
 /// The policy, as the mount sees it.
 pub trait Decision: Send + Sync {
     /// May `caller` do `operation` to `path` (relative to the vault root, `b""` for the root)?
@@ -112,6 +118,35 @@ pub trait Decision: Send + Sync {
         self.decide(caller, path, operation)
     }
 
+    /// Tells the policy that `caller` wrote `data` at `offset` of the file at `path`, after the
+    /// write was allowed and staged. `old_head` is the first bytes the file had before a write at
+    /// offset 0 (empty for any other write), so a change of format shows. Only a write of at
+    /// least [`OBSERVE_MIN`] bytes is told. It runs with no lock of the mount held and changes
+    /// no verdict: the guard behind it only counts (A7). The default ignores it.
+    fn observe_write(
+        &self,
+        _caller: &Caller,
+        _path: &[u8],
+        _offset: u64,
+        _data: &[u8],
+        _old_head: &[u8],
+    ) {
+    }
+
+    /// What the mount saw in a write the caller made to `path`: how many blocks of it there
+    /// were, how many looked encrypted or compressed and whether it replaced a known file format
+    /// (A7). Numbers only. It is called on the policy's side of the mount, never on the mount's
+    /// handler thread, and changes no verdict. The default ignores it.
+    fn observe_content(
+        &self,
+        _caller: &Caller,
+        _path: &[u8],
+        _blocks: u32,
+        _high: u32,
+        _format_changed: bool,
+    ) {
+    }
+
     /// The class a new file at `path` gets. A file that exists keeps its stored class: it stays
     /// secret if it is, whatever this says.
     fn class_of(&self, path: &[u8]) -> PathClass;
@@ -120,6 +155,32 @@ pub trait Decision: Send + Sync {
 impl<D: Decision + ?Sized> Decision for Box<D> {
     fn decide(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
         (**self).decide(caller, path, operation)
+    }
+
+    fn decide_waiting(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        (**self).decide_waiting(caller, path, operation)
+    }
+
+    fn observe_write(
+        &self,
+        caller: &Caller,
+        path: &[u8],
+        offset: u64,
+        data: &[u8],
+        old_head: &[u8],
+    ) {
+        (**self).observe_write(caller, path, offset, data, old_head);
+    }
+
+    fn observe_content(
+        &self,
+        caller: &Caller,
+        path: &[u8],
+        blocks: u32,
+        high: u32,
+        format_changed: bool,
+    ) {
+        (**self).observe_content(caller, path, blocks, high, format_changed);
     }
 
     fn class_of(&self, path: &[u8]) -> PathClass {

@@ -580,7 +580,7 @@ impl Answer {
 }
 
 /// The most bytes of a [`Question`].
-pub const MAX_QUESTION: usize = 1 + 4 + 4 + 4 + 1 + 2 + MAX_PATH;
+pub const MAX_QUESTION: usize = 1 + 4 + 4 + 4 + 4 + 4 + 1 + 2 + MAX_PATH;
 /// The most bytes of the reason in a [`Ruling::Refused`].
 pub const MAX_REASON: usize = 1024;
 /// The most bytes of a [`Ruling`].
@@ -618,6 +618,26 @@ pub enum Question {
     },
     /// The class of `path`.
     Classify(Vec<u8>),
+    /// What the mount saw in a write the process `pid` made to `path`: how many blocks of it
+    /// there were, how many of those looked encrypted or compressed, and whether it replaced a
+    /// known file format with none (A7). Numbers only, never a byte of the file. Only a write
+    /// with something to report is sent.
+    Observe {
+        /// The writing process (thread) ID the kernel named.
+        pid: u32,
+        /// The user the kernel named.
+        uid: u32,
+        /// The group the kernel named.
+        gid: u32,
+        /// The blocks the write was cut into.
+        blocks: u32,
+        /// The blocks of high entropy, at most `blocks`.
+        high: u32,
+        /// Whether the write replaced a known format at the start of the file.
+        format_changed: bool,
+        /// The path in the vault.
+        path: Vec<u8>,
+    },
 }
 
 /// The decider's answer.
@@ -637,6 +657,8 @@ pub enum Ruling {
     Ordinary,
     /// A secret path.
     Secret,
+    /// An observation was taken in.
+    Noted,
 }
 
 impl Question {
@@ -674,6 +696,25 @@ impl Question {
                 out.push(3);
                 put_bytes(&mut out, path, MAX_PATH)?;
             }
+            Question::Observe {
+                pid,
+                uid,
+                gid,
+                blocks,
+                high,
+                format_changed,
+                path,
+            } => {
+                if high > blocks {
+                    return Err(InternalError);
+                }
+                out.push(5);
+                for number in [pid, uid, gid, blocks, high] {
+                    out.extend_from_slice(&number.to_be_bytes());
+                }
+                out.push(u8::from(*format_changed));
+                put_bytes(&mut out, path, MAX_PATH)?;
+            }
         }
         finish(out, MAX_QUESTION)
     }
@@ -708,6 +749,22 @@ impl Question {
                 }
             }
             3 => Question::Classify(r.bytes(MAX_PATH)?),
+            5 => {
+                let (pid, uid, gid, blocks, high) =
+                    (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                if high > blocks {
+                    return Err(InternalError);
+                }
+                Question::Observe {
+                    pid,
+                    uid,
+                    gid,
+                    blocks,
+                    high,
+                    format_changed: r.flag()?,
+                    path: r.bytes(MAX_PATH)?,
+                }
+            }
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -734,6 +791,7 @@ impl Ruling {
             Ruling::Deny => out.push(5),
             Ruling::Ordinary => out.push(6),
             Ruling::Secret => out.push(7),
+            Ruling::Noted => out.push(8),
         }
         finish(out, MAX_RULING)
     }
@@ -758,6 +816,7 @@ impl Ruling {
             5 => Ruling::Deny,
             6 => Ruling::Ordinary,
             7 => Ruling::Secret,
+            8 => Ruling::Noted,
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -972,6 +1031,64 @@ mod tests {
     }
 
     #[test]
+    fn an_observation_of_a_write_has_one_reading_and_its_limits() {
+        let seen = Question::Observe {
+            pid: 7,
+            uid: 1000,
+            gid: 100,
+            blocks: u32::MAX,
+            high: 3,
+            format_changed: true,
+            path: vec![b'a'; MAX_PATH],
+        };
+        let good = seen.encode().expect("fits");
+        assert!(good.len() <= MAX_QUESTION);
+        assert_eq!(Question::decode(&good).as_ref(), Ok(&seen));
+        for n in 0..good.len().min(64) {
+            assert!(Question::decode(&good[..n]).is_err(), "cut at {n}");
+        }
+        let mut long = good.clone();
+        long.push(0);
+        assert!(Question::decode(&long).is_err());
+        // More high blocks than blocks cannot be true, and the flag is 0 or 1.
+        let mut lie = Question::Observe {
+            pid: 1,
+            uid: 1,
+            gid: 1,
+            blocks: 2,
+            high: 3,
+            format_changed: false,
+            path: Vec::new(),
+        }
+        .encode();
+        assert!(lie.is_err(), "high over blocks is refused when written");
+        let ok = Question::Observe {
+            pid: 1,
+            uid: 1,
+            gid: 1,
+            blocks: 3,
+            high: 3,
+            format_changed: false,
+            path: Vec::new(),
+        };
+        lie = ok.encode();
+        let mut bytes = lie.expect("fits");
+        bytes[21] = 2;
+        assert!(Question::decode(&bytes).is_err(), "a flag of 2");
+        let mut bytes = ok.encode().expect("fits");
+        bytes[13..17].copy_from_slice(&1_u32.to_be_bytes());
+        assert!(
+            Question::decode(&bytes).is_err(),
+            "high over blocks is refused when read"
+        );
+        assert_eq!(
+            Ruling::decode(&Ruling::Noted.encode().expect("fits")),
+            Ok(Ruling::Noted)
+        );
+        assert!(Ruling::decode(&[8, 0]).is_err());
+    }
+
+    #[test]
     fn the_decider_messages_have_one_reading_and_their_limits() {
         let questions = [
             Question::Load { owner: 1000 },
@@ -1049,7 +1166,7 @@ mod tests {
             Ruling::decode(&[2, 0, 1, 0xff]).is_err(),
             "a reason that is not UTF-8"
         );
-        assert!(Ruling::decode(&[0]).is_err() && Ruling::decode(&[8]).is_err());
+        assert!(Ruling::decode(&[0]).is_err() && Ruling::decode(&[9]).is_err());
         assert!(Question::decode(&[0]).is_err() && Question::decode(&[4]).is_err());
     }
 }

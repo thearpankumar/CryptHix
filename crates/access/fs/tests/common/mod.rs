@@ -425,6 +425,10 @@ pub(crate) struct Policy {
     pub(crate) gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Set while a held-open question is parked.
     pub(crate) parked: AtomicUsize,
+    /// What the mount told the policy about writes: path, offset, data, the first bytes the
+    /// file had.
+    #[allow(clippy::type_complexity, reason = "a test record")]
+    pub(crate) observed: Mutex<Vec<(Vec<u8>, u64, Vec<u8>, Vec<u8>)>>,
 }
 
 impl Policy {
@@ -495,6 +499,15 @@ impl Decision for Steered {
             .find(|(p, _)| p == path)
             .map(|(_, v)| *v);
         answer.unwrap_or_else(|| self.decide(caller, path, operation))
+    }
+
+    fn observe_write(&self, _: &Caller, path: &[u8], offset: u64, data: &[u8], old_head: &[u8]) {
+        self.observed.lock().unwrap().push((
+            path.to_vec(),
+            offset,
+            data.to_vec(),
+            old_head.to_vec(),
+        ));
     }
 
     fn class_of(&self, path: &[u8]) -> PathClass {

@@ -1133,6 +1133,15 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
     state_over.extend_from_slice(&1_800_000_000_u64.to_be_bytes());
     state_over.extend(be32(33));
     state_over.extend_from_slice(&[3; 33 * 32]);
+    // The mount's observation of a write for the decider: tag 5, pid, uid, gid, blocks, high, a
+    // flag, then the path; and one that claims more high blocks than blocks.
+    let mut observe = vec![5];
+    for number in [10_u32, 1000, 1000, 8, 2] {
+        observe.extend(be32(number));
+    }
+    observe.extend_from_slice(&[1, 0, 1, b'a']);
+    let mut observe_lie = observe.clone();
+    observe_lie[17..21].copy_from_slice(&9_u32.to_be_bytes());
     let mut learning = vec![19];
     learning.extend(be32(1000));
     let mut guard_status = vec![17];
@@ -1144,6 +1153,8 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
         ("guard-state", state),
         ("guard-state-over", state_over),
         ("guard-learning", learning),
+        ("observe-write", observe),
+        ("observe-write-high-over-blocks", observe_lie),
         ("feed", feed),
         ("review", review),
         ("prepare-policy", prepare_policy),

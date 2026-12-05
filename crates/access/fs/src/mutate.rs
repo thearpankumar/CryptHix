@@ -3,7 +3,7 @@
 
 use crate::attr::{Attr, SetAttr};
 use crate::backend::{Change, FsBackend, NodeKind, Stat};
-use crate::decision::{Caller, Decision, Operation, PathClass};
+use crate::decision::{Caller, Decision, OBSERVE_HEAD, OBSERVE_MIN, Operation, PathClass};
 use crate::errno::Errno;
 use crate::handlers::{BackendBase, Entry, Existing, FsCore, Opened};
 use crate::request;
@@ -258,10 +258,22 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             backend: &self.backend,
             path: &path,
         };
+        let told = data.len() >= OBSERVE_MIN;
+        let mut head = [0_u8; OBSERVE_HEAD];
+        let head_len = if told && offset == 0 {
+            staged.staging.read(&base, 0, &mut head).unwrap_or(0)
+        } else {
+            0
+        };
         let result = staged.staging.write(&base, offset, data, allowance);
         *held = *held - before + staged.staging.held_bytes();
         result?;
         inode.mtime_ns = now;
+        drop(state);
+        if told {
+            self.decision
+                .observe_write(&asking, &path, offset, data, &head[..head_len]);
+        }
         Ok(data.len())
     }
 

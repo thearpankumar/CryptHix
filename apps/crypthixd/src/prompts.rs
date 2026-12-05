@@ -196,6 +196,24 @@ impl PromptState {
         let now = (self.wall)();
         // Poison is a bug: the guard fails loudly rather than run on a half-updated board.
         let alert = self.guard().touch(subject, hash, touch, now);
+        self.record_alert(alert, hash, now);
+    }
+
+    /// What the mount saw in a write of a program: blocks that look encrypted and a format
+    /// that was replaced, for the guard's baselines (A7).
+    pub fn guard_data(
+        &self,
+        subject: Subject,
+        hash: &[u8; 32],
+        stats: crypthix_guard::entropy::BlockStats,
+        format_changed: bool,
+    ) {
+        let now = (self.wall)();
+        let alert = self.guard().data(subject, stats, format_changed, now);
+        self.record_alert(alert, hash, now);
+    }
+
+    fn record_alert(&self, alert: Option<crypthix_guard::Alert>, hash: &[u8; 32], now: u64) {
         let Some(alert) = alert else {
             return;
         };

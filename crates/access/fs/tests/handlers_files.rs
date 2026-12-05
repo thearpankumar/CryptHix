@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use common::{BLOCK, NOW, ROOT, config, owner, rig, rig_with};
 use crypthix_fs::attr::SetAttr;
 use crypthix_fs::backend::NodeKind;
+use crypthix_fs::decision::{Operation, Verdict};
 use crypthix_fs::errno::Errno;
 use crypthix_fs::handlers::{Existing, OpenFlags};
 
@@ -156,6 +157,35 @@ fn a_write_is_staged_and_committed_whole_when_the_file_is_flushed() {
     rig.fs.release(fh).expect("release");
     rig.fs.release(second).expect("release");
     assert_eq!(rig.backend.commit_count(), 1);
+}
+
+#[test]
+fn a_write_is_told_to_the_policy_with_the_first_bytes_the_file_had_when_it_starts_the_file() {
+    let rig = rig();
+    rig.backend.put_file("f", b"%PDF-1.7 old content", false);
+    let fh = rig.open("f", true);
+    let who = owner();
+    let fresh: Vec<u8> = (0..600_u32).map(|i| (i * 7 % 256) as u8).collect();
+    assert_eq!(rig.fs.write(&who, fh, 0, &fresh), Ok(600));
+    assert_eq!(rig.fs.write(&who, fh, 600, &fresh), Ok(600));
+    // A write under one entropy block is not told.
+    assert_eq!(rig.fs.write(&who, fh, 1200, b"tail"), Ok(4));
+    let seen = rig.policy.observed.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, b"f");
+    assert_eq!(seen[0].1, 0);
+    assert_eq!(seen[0].2, fresh);
+    assert_eq!(
+        seen[0].3, b"%PDF-1.7 old con",
+        "the first 16 bytes before the write"
+    );
+    assert_eq!(seen[1].1, 600);
+    assert_eq!(seen[1].3, b"", "no head for a write past the start");
+    // A refused write is not told.
+    rig.policy.rule("f", &[Operation::Write], Verdict::Deny);
+    let before = rig.policy.observed.lock().unwrap().len();
+    assert_eq!(rig.fs.write(&who, fh, 0, &fresh), Err(Errno::EACCES));
+    assert_eq!(rig.policy.observed.lock().unwrap().len(), before);
 }
 
 #[test]
