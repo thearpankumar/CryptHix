@@ -106,6 +106,17 @@ fn listen(args: &Args, owner: u32) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
+/// The helper's sandbox: no disk rules, the mount calls, no socket of its own.
+fn sandbox_profile() -> crypthix_hardening::sandbox::Profile {
+    crypthix_hardening::sandbox::Profile {
+        name: "the root helper",
+        disk: None,
+        extra: &[crypthix_hardening::sandbox::Extra::Mounting],
+        unix_sockets: false,
+        require_landlock: false,
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let args = parse(args)?;
     crypthix_hardening::process::harden()?;
@@ -123,13 +134,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // refuses the mount calls of a sandboxed process, so the helper has no disk rules; the
     // allowlist takes away `execve`, `fork`, `ptrace`, `bpf` and everything else it does not use,
     // and keeps `mount`, `umount2` and `openat2` (O2, M-57).
-    crypthix_hardening::sandbox::apply(&crypthix_hardening::sandbox::Profile {
-        name: "the root helper",
-        disk: None,
-        extra: &[crypthix_hardening::sandbox::Extra::Mounting],
-        unix_sockets: false,
-        require_landlock: false,
-    })?;
+    crypthix_hardening::sandbox::apply(&sandbox_profile())?;
     let mut helper = Helper::new(
         HelperConfig {
             store_root: args.store,
@@ -155,4 +160,35 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The helper's profile refuses a call it must never make: a new program, a socket of its
+    /// own (network or Unix). A thread of its own holds the filter, not the other tests.
+    #[test]
+    fn the_helpers_profile_refuses_a_program_and_a_socket_of_its_own() {
+        std::thread::spawn(|| {
+            crypthix_hardening::sandbox::apply(&sandbox_profile()).expect("applies");
+            let program = std::process::Command::new("/bin/true").spawn();
+            assert!(program.is_err(), "the helper started a program");
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect_err("a network socket");
+            assert_eq!(
+                tcp.raw_os_error(),
+                Some(rustix::io::Errno::PERM.raw_os_error())
+            );
+            let path = std::env::temp_dir().join(format!("helper-sock-{}", std::process::id()));
+            let unix = UnixListener::bind(&path).expect_err("a Unix socket of its own");
+            assert_eq!(
+                unix.raw_os_error(),
+                Some(rustix::io::Errno::PERM.raw_os_error())
+            );
+            // A thread is still allowed: the filter holds for it too.
+            assert!(std::thread::spawn(|| 1).join().is_ok());
+        })
+        .join()
+        .expect("the sandboxed thread");
+    }
 }

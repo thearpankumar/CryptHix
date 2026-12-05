@@ -7,7 +7,10 @@
 //! fail with `EPERM` whatever the process's capabilities, and a system call of another
 //! architecture (the x32 numbers included) ends the process.
 
-#![expect(unsafe_code, reason = "two prctl calls that rustix does not wrap")]
+#![expect(
+    unsafe_code,
+    reason = "the seccomp prctl call that rustix does not wrap"
+)]
 
 /// `AUDIT_ARCH_*` of the architecture this is built for, which libc does not export.
 #[cfg(target_arch = "x86_64")]
@@ -71,36 +74,48 @@ pub fn deny_process_access() -> Result<(), String> {
     return Err("no process-access filter is written for this architecture".to_owned());
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let filter = program();
-        let prog = libc::sock_fprog {
-            len: u16::try_from(filter.len()).map_err(|_| "the filter is too long".to_owned())?,
-            filter: filter.as_ptr().cast_mut(),
-        };
-        // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments only.
-        let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-        if rc != 0 {
-            return Err(format!(
-                "cannot set no_new_privs: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `prog` points at `filter`, which outlives the call; the kernel copies the
-        // program and keeps no pointer to it.
-        let rc = unsafe {
-            libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &raw const prog,
-            )
-        };
-        if rc != 0 {
-            return Err(format!(
-                "cannot set the seccomp filter: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
+        install(&program())
     }
+}
+
+/// Sets a filter that answers `ENOSYS` to `calls` and allows the rest, on the calling thread, for
+/// it and everything it starts after. It takes system calls away and gives nothing: a test uses
+/// it to start a program on what behaves as a kernel without a feature (no Landlock), and a
+/// program cannot undo it.
+///
+/// # Errors
+///
+/// The system's error text, or an architecture the filter is not written for.
+pub fn refuse_calls(calls: &[libc::c_long]) -> Result<(), String> {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return Err(format!(
+        "no filter is written for this architecture ({calls:?})"
+    ));
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        install(&refusal_program(calls)?)
+    }
+}
+
+/// The classic BPF program [`refuse_calls`] sets.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn refusal_program(calls: &[libc::c_long]) -> Result<Vec<libc::sock_filter>, String> {
+    let nosys = libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32 & libc::SECCOMP_RET_DATA);
+    let mut program = vec![
+        op(LD_W_ABS, 0, 0, ARCH_AT),
+        op(JEQ_K, 1, 0, ARCH),
+        op(RET_K, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+        op(LD_W_ABS, 0, 0, NR),
+    ];
+    for (index, call) in calls.iter().enumerate() {
+        // A match jumps over the rest of the list and the allow to the refusal.
+        let to_refusal =
+            u8::try_from(calls.len() - index).map_err(|_| "too many calls to refuse".to_owned())?;
+        program.push(op(JEQ_K, to_refusal, 0, nr(*call)));
+    }
+    program.push(op(RET_K, 0, 0, libc::SECCOMP_RET_ALLOW));
+    program.push(op(RET_K, 0, 0, nosys));
+    Ok(program)
 }
 
 /// `memfd_secret` is 447 on every architecture; libc does not name it yet.
@@ -111,7 +126,8 @@ const SYS_MEMFD_SECRET: libc::c_long = 447;
 /// `epoll`, `dup`, `fcntl`, messages and descriptor passing on sockets it has), and opening,
 /// making and removing files, which the Landlock rules bound by path. Not here: `execve`, `fork`,
 /// `ptrace`, `mount`, `bpf`, `keyctl`, `io_uring`, `perf_event_open`, `unshare`, `setns`,
-/// `kill` (only `tgkill` to own threads) and the calls that make a socket (a profile adds
+/// `kill` (`tgkill` is allowed whole: the filter does not check its arguments, so a process can
+/// signal a thread of another process of its user, which R-36 and R-55 accept) and the calls that make a socket (a profile adds
 /// `socket` for Unix sockets only). `ioctl` is allowed whole: the calls the daemon makes are
 /// `FIONREAD`, `FIOCLEX` and the FUSE device's, and an argument filter on them would break with
 /// a library's next release; Landlock's `IOCTL_DEV` right bounds it on devices.
@@ -380,14 +396,8 @@ fn install(filter: &[libc::sock_filter]) -> Result<(), String> {
         len: u16::try_from(filter.len()).map_err(|_| "the filter is too long".to_owned())?,
         filter: filter.as_ptr().cast_mut(),
     };
-    // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments only.
-    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    if rc != 0 {
-        return Err(format!(
-            "cannot set no_new_privs: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    rustix::thread::set_no_new_privs(true)
+        .map_err(|error| format!("cannot set no_new_privs: {error}"))?;
     // SAFETY: `prog` points at `filter`, which outlives the call; the kernel copies the program.
     let rc = unsafe {
         libc::prctl(
@@ -561,12 +571,119 @@ mod tests {
         );
     }
 
+    /// The largest number of extra calls that still builds, with sockets: each jump is one byte
+    /// wide, so the farthest call's jump to the allow exit decides it.
+    fn most_extra_calls() -> usize {
+        let extra = |n: usize| -> Vec<libc::c_long> {
+            (0..n)
+                .map(|k| 1000 + libc::c_long::try_from(k).expect("small"))
+                .collect()
+        };
+        (0..400)
+            .take_while(|n| allowlist_program(&extra(*n), true).is_ok())
+            .last()
+            .expect("the empty list builds")
+    }
+
     #[test]
-    fn the_program_fits_the_jump_limit_with_a_large_extra_list() {
-        let many: Vec<libc::c_long> = (0..40).map(|n| 1000 + n).collect();
-        assert!(allowlist_program(&many, true).is_ok());
-        let too_many: Vec<libc::c_long> = (0..400).map(|n| 1000 + n).collect();
-        assert!(allowlist_program(&too_many, true).is_err());
+    fn the_jump_limit_is_exact_and_leaves_room_for_the_base_to_grow() {
+        let extra = |n: usize| -> Vec<libc::c_long> {
+            (0..n)
+                .map(|k| 1000 + libc::c_long::try_from(k).expect("small"))
+                .collect()
+        };
+        let most = most_extra_calls();
+        assert!(
+            allowlist_program(&extra(most), true).is_ok(),
+            "exactly the limit"
+        );
+        assert!(
+            allowlist_program(&extra(most + 1), true).is_err(),
+            "one above it"
+        );
+        // The program with the most extra calls still allows its farthest call and refuses what
+        // it does not list: a jump that wrapped would send it elsewhere.
+        let program = allowlist_program(&extra(most), true).expect("builds");
+        assert_eq!(
+            run(
+                &program,
+                nr(1000 + libc::c_long::try_from(most - 1).expect("small")),
+                ARCH,
+                0
+            ),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(run(&program, nr(libc::SYS_ptrace), ARCH, 0), EPERM_RET);
+        // The profiles ask for a handful of calls: the base may grow by 100 before the build
+        // breaks, so a later growth is seen here before a daemon fails to start at run time.
+        assert!(
+            most >= 100,
+            "only {most} extra calls fit beside the base list"
+        );
+    }
+
+    #[test]
+    fn refused_calls_answer_enosys_and_the_rest_pass() {
+        let calls = [
+            libc::SYS_landlock_create_ruleset,
+            libc::SYS_getpid,
+            libc::SYS_mount,
+        ];
+        let program = refusal_program(&calls).expect("builds");
+        let nosys = libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
+        for call in calls {
+            assert_eq!(run(&program, nr(call), ARCH, 0), nosys, "call {call}");
+        }
+        assert_eq!(
+            run(&program, nr(libc::SYS_read), ARCH, 0),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&program, nr(libc::SYS_read), ARCH ^ 1, 0),
+            libc::SECCOMP_RET_KILL_PROCESS,
+            "another architecture ends the process"
+        );
+        let many: Vec<libc::c_long> = (0..300).collect();
+        assert!(
+            refusal_program(&many).is_err(),
+            "a jump past a byte is an error"
+        );
+    }
+
+    #[test]
+    fn refuse_calls_takes_a_call_away_from_the_thread_that_sets_it_and_only_from_it() {
+        let code = std::thread::spawn(|| {
+            // SAFETY: the call takes integers only; with a null attribute it reads the version.
+            let before = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    std::ptr::null::<u8>(),
+                    0_usize,
+                    1_u32,
+                )
+            };
+            refuse_calls(&[libc::SYS_landlock_create_ruleset]).expect("set");
+            // SAFETY: as above.
+            let after = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    std::ptr::null::<u8>(),
+                    0_usize,
+                    1_u32,
+                )
+            };
+            assert_eq!(after, -1);
+            (before, std::io::Error::last_os_error().raw_os_error())
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(
+            code.1,
+            Some(libc::ENOSYS),
+            "the refused call answers ENOSYS"
+        );
+        // Not here, and not for a kernel that has no Landlock: this test only checks the thread.
+        let _ = code.0;
     }
 
     /// `process_vm_readv` of this process's own memory.

@@ -683,12 +683,10 @@ fn a_binary_the_user_owns_is_refused_where_binary_integrity_is_required() {
 /// status says Landlock is full for every process.
 #[test]
 fn a_daemon_that_requires_landlock_starts_where_the_kernel_has_it() {
-    let abi = crypthix_hardening::landlock::abi_version();
-    if abi.is_none_or(|abi| abi < crypthix_hardening::landlock::NEWEST_USED) {
-        let _ = std::io::Write::write_all(
-            &mut std::io::stderr(),
-            b"skipped: the kernel's Landlock is older\n",
-        );
+    if !crypthix_hardening::landlock::available_to_test(
+        "a_daemon_that_requires_landlock_starts_where_the_kernel_has_it",
+        crypthix_hardening::landlock::NEWEST_USED,
+    ) {
         return;
     }
     let env = make_store("llreq", me());
@@ -709,5 +707,107 @@ fn a_daemon_that_requires_landlock_starts_where_the_kernel_has_it() {
     assert!(
         !why.contains("Landlock"),
         "a full Landlock was named as a gap: {why}"
+    );
+}
+
+/// The helper's executable is read before the front's sandbox, whose Landlock rules do not reach
+/// it: with a helper that exists, the daemon starts and `status` and the mode name what is wrong
+/// with it. (A read refused by Landlock is an error, not "not installed", so a daemon that read
+/// it afterwards never started on a machine with the helper installed.)
+#[test]
+fn a_daemon_starts_with_a_helper_installed_and_says_what_is_wrong_with_it() {
+    if rustix::process::geteuid().is_root() {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped: running as root\n");
+        return;
+    }
+    let env = make_store("helperthere", me());
+    // The test binary is the user's own file: a stand-in for a helper nobody should trust.
+    let stand_in = std::env::current_exe().expect("exe");
+    let daemon = common::spawn_with(&env, &["--helper-exe", stand_in.to_str().expect("utf-8")]);
+    let mut client = connect(&daemon);
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    let Some(Value::Str(binaries)) = status.fields.get("binaries") else {
+        panic!("no binaries in the status: {:?}", status.fields);
+    };
+    assert!(
+        binaries.contains("helper: ") && !binaries.contains("helper: not installed"),
+        "{binaries}"
+    );
+    let Some(Value::Str(why)) = status.fields.get("mode_why") else {
+        panic!("no mode_why")
+    };
+    assert!(why.contains("not owned by root"), "{why}");
+}
+
+/// O2, M-13: on a kernel with no Landlock a daemon told to require it refuses to start and makes
+/// no socket, and one that is not told runs with a gap its status names.
+#[test]
+fn a_daemon_without_landlock_refuses_when_it_is_required_and_names_the_gap_when_not() {
+    use crypthix_hardening::seccomp::refuse_calls;
+    /// `landlock_create_ruleset`, 444 on every architecture.
+    const LANDLOCK_CREATE_RULESET: std::ffi::c_long = 444;
+    // The filter takes the Landlock calls away from this thread and from everything it starts,
+    // so the daemon and its children see a kernel without Landlock.
+    let env = make_store("llgone", me());
+    let required = {
+        let (root, socket) = (env.root.clone(), env.socket.clone());
+        std::thread::spawn(move || {
+            refuse_calls(&[LANDLOCK_CREATE_RULESET]).expect("filter");
+            Command::new(BIN)
+                .args([
+                    crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT,
+                    "--store-root",
+                ])
+                .arg(root)
+                .arg("--socket")
+                .arg(socket)
+                .output()
+                .expect("runs")
+        })
+        .join()
+        .expect("thread")
+    };
+    assert!(!required.status.success(), "started without Landlock");
+    let text = String::from_utf8_lossy(&required.stderr);
+    assert!(
+        text.contains("Landlock is required and not available"),
+        "{text}"
+    );
+    assert!(!env.socket.exists(), "a socket was made");
+
+    let daemon = std::thread::spawn({
+        let env_root = env.root.clone();
+        let env_socket = env.socket.clone();
+        move || {
+            refuse_calls(&[LANDLOCK_CREATE_RULESET]).expect("filter");
+            let env = common::Env {
+                root: env_root,
+                socket: env_socket,
+                vault: std::path::PathBuf::new(),
+            };
+            spawn(&env)
+        }
+    })
+    .join()
+    .expect("thread");
+    let mut client = connect(&daemon);
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        let Some(Value::Str(text)) = status.fields.get(&format!("sandbox_{name}")) else {
+            panic!("no sandbox_{name}");
+        };
+        assert!(text.contains("landlock unavailable"), "{name}: {text}");
+        assert!(text.contains("seccomp"), "{name}: {text}");
+    }
+    let Some(Value::Str(mode)) = status.fields.get("mode") else {
+        panic!("no mode")
+    };
+    let Some(Value::Str(why)) = status.fields.get("mode_why") else {
+        panic!("no mode_why")
+    };
+    assert_eq!(mode, "degraded");
+    assert!(
+        why.contains("Landlock is unavailable for the front"),
+        "{why}"
     );
 }

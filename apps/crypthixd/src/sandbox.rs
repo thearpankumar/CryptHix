@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crypthix_api::request::Field;
 use crypthix_hardening::landlock::{Enforcement, Rules};
-use crypthix_hardening::sandbox::{Applied, Extra, Profile};
+use crypthix_hardening::sandbox::{self, Applied, Extra, Profile};
 
 /// The setting the unit or the command line gives: refuse to start where Landlock is not fully
 /// there, instead of running in Degraded mode with a note (decided 2026-12-05).
@@ -71,28 +71,24 @@ pub fn settle(
     require: Require,
 ) -> Result<Vec<(String, Field)>, String> {
     let finding = crate::binary::own(role.name(), require.binary)?;
-    let applied = apply(&profile(role, store_root, None, require.landlock))?;
+    let applied = sandbox::apply(&profile(role, store_root, None, require))?;
     let mut fields = ready_fields(role.name(), &applied);
     fields.extend(crate::binary::ready_fields(&finding));
     Ok(fields)
 }
 
 /// The profile of `role`. `store_root` is the daemon's store; `socket` is the API socket (the
-/// front only).
+/// front only); `require` says whether Landlock may be missing.
 #[must_use]
-pub fn profile(
-    role: Role,
-    store_root: &Path,
-    socket: Option<&Path>,
-    require_landlock: bool,
-) -> Profile {
+pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Require) -> Profile {
     let mut disk = Rules::default();
     let (name, extra, unix_sockets): (&'static str, &'static [Extra], bool) = match role {
         Role::Front => {
-            // It has bound its socket and started its children; it lists the store to find a
-            // caller's folder, reads the LSM list for `status`, and removes the socket when the
-            // daemon stops.
-            disk.read.push(store_root.to_owned());
+            // It has bound its socket and started its children. It finds a caller's folder with
+            // `lstat`, which Landlock does not govern, so it is given no right to read the store:
+            // the front is the process that parses callers' bytes, and the key files, device
+            // files and policy below the store are not its to read (M-75). It reads the LSM list
+            // for `status` and removes the socket when the daemon stops.
             disk.read.push(PathBuf::from("/sys/kernel/security/lsm"));
             // The pidfd of a caller is read back through `/proc/self/fdinfo`.
             disk.read.extend(std::fs::canonicalize("/proc/self").ok());
@@ -123,17 +119,8 @@ pub fn profile(
         disk: Some(disk),
         extra,
         unix_sockets,
-        require_landlock,
+        require_landlock: require.landlock,
     }
-}
-
-/// Sets `role`'s sandbox on the calling thread.
-///
-/// # Errors
-///
-/// The reason, with the process's name.
-pub fn apply(profile: &Profile) -> Result<Applied, String> {
-    crypthix_hardening::sandbox::apply(profile)
 }
 
 /// A sentence for `status`.
@@ -213,19 +200,25 @@ mod tests {
         s
     }
 
-    fn landlock_here() -> bool {
-        let there = crypthix_hardening::landlock::abi_version().is_some();
-        if !there {
-            let _ = writeln!(std::io::stderr(), "skipped: this kernel has no Landlock");
-        }
-        there
+    /// Whether the kernel's Landlock suits a test of the profiles; the newest ABI is the one the
+    /// profiles are written for.
+    fn landlock_here(test: &str) -> bool {
+        crypthix_hardening::landlock::available_to_test(
+            test,
+            crypthix_hardening::landlock::NEWEST_USED,
+        )
     }
 
     /// Runs `body` on a thread that has `role`'s sandbox.
     fn sandboxed(role: Role, s: &Scratch, body: impl FnOnce() + Send + 'static) {
-        let profile = profile(role, &s.root, Some(&s.socket_dir.join("api.sock")), false);
+        let profile = profile(
+            role,
+            &s.root,
+            Some(&s.socket_dir.join("api.sock")),
+            Require::default(),
+        );
         std::thread::spawn(move || {
-            apply(&profile).expect("applies");
+            sandbox::apply(&profile).expect("applies");
             body();
         })
         .join()
@@ -238,7 +231,7 @@ mod tests {
 
     #[test]
     fn the_key_holder_reaches_the_store_and_nothing_else() {
-        if !landlock_here() {
+        if !landlock_here("the_key_holder_reaches_the_store_and_nothing_else") {
             return;
         }
         let s = scratch("holder");
@@ -265,7 +258,7 @@ mod tests {
 
     #[test]
     fn the_mount_process_reaches_no_disk_at_all() {
-        if !landlock_here() {
+        if !landlock_here("the_mount_process_reaches_no_disk_at_all") {
             return;
         }
         let s = scratch("mount");
@@ -289,7 +282,7 @@ mod tests {
 
     #[test]
     fn the_decider_reads_but_writes_nothing() {
-        if !landlock_here() {
+        if !landlock_here("the_decider_reads_but_writes_nothing") {
             return;
         }
         let s = scratch("decider");
@@ -319,8 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn the_front_reaches_its_socket_folder_and_reads_the_store() {
-        if !landlock_here() {
+    fn the_front_reaches_its_socket_folder_and_cannot_read_the_store_but_can_look_at_it() {
+        if !landlock_here(
+            "the_front_reaches_its_socket_folder_and_cannot_read_the_store_but_can_look_at_it",
+        ) {
             return;
         }
         let s = scratch("front");
@@ -328,9 +323,22 @@ mod tests {
         sandboxed(Role::Front, &s, move || {
             fs::write(run.join("api.sock"), b"").expect("the socket folder");
             fs::remove_file(run.join("api.sock")).expect("removes the socket");
-            assert_eq!(fs::read_dir(&root).expect("lists the store").count(), 1);
             assert!(refused(
-                &fs::write(root.join("x"), b"x").expect_err("the store is read only")
+                &fs::read_dir(&root).expect_err("the store is not listed")
+            ));
+            assert!(refused(
+                &fs::read(root.join("file")).expect_err("the store's files are not read")
+            ));
+            // The front's one use of the store: whether a user's folder is there and of what
+            // kind and owner, by `lstat`, which Landlock does not govern.
+            assert!(
+                fs::symlink_metadata(&root)
+                    .expect("lstat of the store")
+                    .is_dir()
+            );
+            assert!(fs::symlink_metadata(root.join("file")).is_ok());
+            assert!(refused(
+                &fs::write(root.join("x"), b"x").expect_err("the store is not written")
             ));
             assert!(refused(
                 &fs::read(outside.join("file")).expect_err("elsewhere")

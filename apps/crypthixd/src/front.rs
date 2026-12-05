@@ -58,6 +58,8 @@ pub struct Config {
     pub store_root: PathBuf,
     /// The socket (`/run/crypthix/api.sock`).
     pub socket: PathBuf,
+    /// Where the root helper's executable is (`/usr/bin/crypthix-helper`), checked for `status`.
+    pub helper_exe: PathBuf,
     /// What the unit or command line requires of every process (O2, O5).
     pub require: crate::sandbox::Require,
 }
@@ -143,10 +145,51 @@ struct Front {
     socket: PathBuf,
     control: Mutex<UnixStream>,
     slots: Mutex<Slots>,
-    /// What each process's sandbox is and lacks, for `status`: (name, what, gap).
-    sandboxes: Vec<(&'static str, String, String)>,
-    /// What each executable is, for `status`: (name, what, gap); the helper's is the last.
-    binaries: Vec<(&'static str, String, String)>,
+    /// What each process's sandbox is and lacks, for `status`.
+    sandboxes: Vec<Entry>,
+    /// What each executable is, for `status`; the helper's is the last.
+    binaries: Vec<Entry>,
+}
+
+/// One line of `status`: a process or executable, what it is and what it lacks.
+struct Entry {
+    name: &'static str,
+    what: String,
+    /// What is wrong, empty for nothing.
+    gap: String,
+}
+
+/// What a process said when it started: how it is sandboxed and what its executable is.
+struct Posture {
+    sandbox: String,
+    sandbox_gap: String,
+    binary: String,
+    binary_gap: String,
+}
+
+/// A process the front started: the child, the front's end of its channel and its posture.
+struct Started {
+    child: std::process::Child,
+    channel: UnixStream,
+    posture: Posture,
+}
+
+impl Posture {
+    /// The two entries of `status` for the process called `name`.
+    fn entries(self, name: &'static str) -> (Entry, Entry) {
+        (
+            Entry {
+                name,
+                what: self.sandbox,
+                gap: self.sandbox_gap,
+            },
+            Entry {
+                name,
+                what: self.binary,
+                gap: self.binary_gap,
+            },
+        )
+    }
 }
 
 impl Front {
@@ -208,12 +251,6 @@ fn bind(socket: &Path, daemon_uid: u32) -> Result<UnixListener, String> {
 
 /// Starts the key holder (`role` `key-holder`), the mount process (`mount-server`) or the
 /// decider (`decider`), each with `exec`, and waits for it to report that it is ready.
-/// A started process: the child, the front's end of its channel and what its sandbox is.
-type Started = (std::process::Child, UnixStream, Report);
-
-/// What a process said of its sandbox and of its executable: (what, gap) each.
-type Report = ((String, String), (String, String));
-
 fn start_child(
     role: &str,
     root: &Path,
@@ -256,15 +293,17 @@ fn start_child(
                     _ => None,
                 })
             };
-            let sandbox = (
-                text("sandbox").unwrap_or_default(),
-                text("sandbox_gap").unwrap_or_default(),
-            );
-            let binary = (
-                text("binary").unwrap_or_default(),
-                text("binary_gap").unwrap_or_default(),
-            );
-            Ok((child, mine, (sandbox, binary)))
+            let posture = Posture {
+                sandbox: text("sandbox").unwrap_or_default(),
+                sandbox_gap: text("sandbox_gap").unwrap_or_default(),
+                binary: text("binary").unwrap_or_default(),
+                binary_gap: text("binary_gap").unwrap_or_default(),
+            };
+            Ok(Started {
+                child,
+                channel: mine,
+                posture,
+            })
         }
         Some(reply) => {
             let _ = child.wait();
@@ -350,8 +389,8 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
         .sandboxes
         .iter()
         .chain(&front.binaries)
-        .filter(|(_, _, gap)| !gap.is_empty())
-        .map(|(_, _, gap)| gap.clone())
+        .filter(|entry| !entry.gap.is_empty())
+        .map(|entry| entry.gap.clone())
         .collect();
     let report = determine(&Evidence {
         bpf_lsm_active: bpf,
@@ -384,15 +423,17 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
         ),
     ];
     // What each process is bound by (O2).
-    for (name, what, _) in &front.sandboxes {
-        fields.push((format!("sandbox_{name}"), Field::Str(what.clone())));
+    for entry in &front.sandboxes {
+        fields.push((
+            format!("sandbox_{}", entry.name),
+            Field::Str(entry.what.clone()),
+        ));
     }
-    // What each executable is (O5).
-    // One field: the answer holds at most 32.
+    // What each executable is (O5), in one field, since an answer holds at most 32.
     let binaries: Vec<String> = front
         .binaries
         .iter()
-        .map(|(name, what, _)| format!("{name}: {what}"))
+        .map(|entry| format!("{}: {}", entry.name, entry.what))
         .collect();
     fields.push(("binaries".to_owned(), Field::Str(binaries.join("; "))));
     fields
@@ -553,11 +594,15 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
     }
 }
 
-/// Stops the processes the front started, for a start that fails.
+/// Stops the processes the front started, for a start that fails. Under the front's own filter
+/// `kill` is refused: a child that cannot be signalled is not waited for (the wait would never
+/// end, since the front still holds its channel), and it leaves when its channel closes as the
+/// front returns.
 fn stop_all(children: &mut [&mut std::process::Child]) {
     for child in children {
-        let _ = child.kill();
-        let _ = child.wait();
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
     }
 }
 
@@ -595,22 +640,40 @@ fn start_watchers(
 }
 
 /// Sets the front's own sandbox and says what it is and lacks.
-fn front_sandbox(config: &Config) -> Result<Report, String> {
+fn front_sandbox(config: &Config) -> Result<Posture, String> {
     let finding = crate::binary::own("the front", config.require.binary)?;
     let profile = crate::sandbox::profile(
         crate::sandbox::Role::Front,
         &config.store_root,
         Some(&config.socket),
-        config.require.landlock,
+        config.require,
     );
-    let applied = crate::sandbox::apply(&profile)?;
-    Ok((
-        (
-            crate::sandbox::describe(&applied),
-            crate::sandbox::gap("the front", &applied).unwrap_or_default(),
-        ),
-        (finding.what, finding.problems.join("; ")),
-    ))
+    let applied = crypthix_hardening::sandbox::apply(&profile)?;
+    Ok(Posture {
+        sandbox: crate::sandbox::describe(&applied),
+        sandbox_gap: crate::sandbox::gap("the front", &applied).unwrap_or_default(),
+        binary: finding.what,
+        binary_gap: finding.problems.join("; "),
+    })
+}
+
+/// The lines of `status` for the sandboxes and for the executables, the helper's last.
+fn status_entries(
+    postures: [(&'static str, Posture); 4],
+    helper: crate::binary::Finding,
+) -> (Vec<Entry>, Vec<Entry>) {
+    let (mut sandboxes, mut binaries) = (Vec::new(), Vec::new());
+    for (name, posture) in postures {
+        let (sandbox, binary) = posture.entries(name);
+        sandboxes.push(sandbox);
+        binaries.push(binary);
+    }
+    binaries.push(Entry {
+        name: "helper",
+        what: helper.what,
+        gap: helper.problems.join("; "),
+    });
+    (sandboxes, binaries)
 }
 
 /// Accepts callers for as long as the listener lives.
@@ -666,106 +729,98 @@ pub fn run(config: &Config) -> Result<(), String> {
     // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
     // and the key holder are started without it.
     let require = config.require;
-    let (mut decider, decider_channel, decider_box) =
-        start_child("decider", &config.store_root, require)?;
+    let mut decider = start_child("decider", &config.store_root, require)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
-        stop_all(&mut [&mut decider]);
+        stop_all(&mut [&mut decider.child]);
         return Err(reason);
     }
-    let admin_holder = match start_admin(&decider_channel) {
+    let admin_holder = match start_admin(&decider.channel) {
         Ok(end) => end,
         Err(reason) => {
-            stop_all(&mut [&mut decider]);
+            stop_all(&mut [&mut decider.child]);
             return Err(reason);
         }
     };
-    let (mut mounter, mount_channel, mount_box) =
-        match start_child("mount-server", &config.store_root, require) {
-            Ok(started) => started,
-            Err(reason) => {
-                stop_all(&mut [&mut decider]);
-                return Err(reason);
-            }
-        };
+    let mut mounter = match start_child("mount-server", &config.store_root, require) {
+        Ok(started) => started,
+        Err(reason) => {
+            stop_all(&mut [&mut decider.child]);
+            return Err(reason);
+        }
+    };
     // The mount process's channel to the decider; the front keeps no end of it.
     if let Err(e) = send_frame(
-        &mount_channel,
+        &mounter.channel,
         crate::mountproc::DECIDER_MARKER,
-        &[decider_channel.as_fd()],
+        &[decider.channel.as_fd()],
     ) {
-        stop_all(&mut [&mut decider, &mut mounter]);
+        stop_all(&mut [&mut decider.child, &mut mounter.child]);
         return Err(format!("passing on the decider: {}", e.kind()));
     }
-    drop(decider_channel);
-    let (mut child, control, holder_box) =
-        match start_child("key-holder", &config.store_root, require) {
-            Ok(started) => started,
-            Err(reason) => {
-                stop_all(&mut [&mut decider, &mut mounter]);
-                return Err(reason);
-            }
-        };
+    drop(decider.channel);
+    let mut holder = match start_child("key-holder", &config.store_root, require) {
+        Ok(started) => started,
+        Err(reason) => {
+            stop_all(&mut [&mut decider.child, &mut mounter.child]);
+            return Err(reason);
+        }
+    };
     // The key holder's channel to the mount process; the front keeps no end of it.
-    if let Err(e) = send_frame(&control, MOUNT_MARKER, &[mount_channel.as_fd()]) {
-        stop_all(&mut [&mut decider, &mut mounter, &mut child]);
+    if let Err(e) = send_frame(&holder.channel, MOUNT_MARKER, &[mounter.channel.as_fd()]) {
+        stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
         return Err(format!("passing on the mount process: {}", e.kind()));
     }
-    drop(mount_channel);
+    drop(mounter.channel);
     if let Err(e) = send_frame(
-        &control,
+        &holder.channel,
         crate::decider::ADMIN_MARKER,
         &[admin_holder.as_fd()],
     ) {
-        stop_all(&mut [&mut decider, &mut mounter, &mut child]);
+        stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
         return Err(format!("passing on the admin channel: {}", e.kind()));
     }
     drop(admin_holder);
+    // The helper's executable is read here, before the front's own sandbox, whose rules do not
+    // reach it (a read of a file outside them is refused, which is not "not installed").
+    let helper = match crate::binary::helper(&config.helper_exe, require.binary) {
+        Ok(found) => found,
+        Err(reason) => {
+            stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
+            return Err(reason);
+        }
+    };
     let listener = match bind(&config.socket, daemon_uid) {
         Ok(listener) => listener,
         Err(reason) => {
-            stop_all(&mut [&mut decider, &mut mounter, &mut child]);
+            stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
             return Err(reason);
         }
     };
     // The front's own sandbox: after the children and the socket, which need more, and before
     // any thread, since the rules hold for the calling thread and what it starts, and before the
-    // first byte of a caller's.
-    let front_box = match front_sandbox(config) {
-        Ok(sandbox) => sandbox,
+    // first byte of a caller's. What fails here leaves the children to their channels (a stop
+    // is a `kill`, which the filter refuses once it is set).
+    let front_posture = match front_sandbox(config) {
+        Ok(posture) => posture,
         Err(reason) => {
-            stop_all(&mut [&mut decider, &mut mounter, &mut child]);
+            stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
             let _ = std::fs::remove_file(&config.socket);
             return Err(reason);
         }
     };
-    let helper = match crate::binary::helper(
-        std::path::Path::new(crate::binary::HELPER_EXE),
-        config.require.binary,
-    ) {
-        Ok(found) => found,
-        Err(reason) => {
-            stop_all(&mut [&mut decider, &mut mounter, &mut child]);
-            let _ = std::fs::remove_file(&config.socket);
-            return Err(reason);
-        }
-    };
-    let sandboxes = vec![
-        ("front", (front_box.0).0, (front_box.0).1),
-        ("key_holder", (holder_box.0).0, (holder_box.0).1),
-        ("mount_process", (mount_box.0).0, (mount_box.0).1),
-        ("decider", (decider_box.0).0, (decider_box.0).1),
-    ];
-    let binaries = vec![
-        ("front", (front_box.1).0, (front_box.1).1),
-        ("key_holder", (holder_box.1).0, (holder_box.1).1),
-        ("mount_process", (mount_box.1).0, (mount_box.1).1),
-        ("decider", (decider_box.1).0, (decider_box.1).1),
-        ("helper", helper.what, helper.problems.join("; ")),
-    ];
+    let (sandboxes, binaries) = status_entries(
+        [
+            ("front", front_posture),
+            ("key_holder", holder.posture),
+            ("mount_process", mounter.posture),
+            ("decider", decider.posture),
+        ],
+        helper,
+    );
     let front = Arc::new(Front {
         root,
         socket: config.socket.clone(),
-        control: Mutex::new(control),
+        control: Mutex::new(holder.channel),
         slots: Mutex::new(Slots::new(MAX_CONNECTIONS, MAX_PER_USER)),
         sandboxes,
         binaries,
@@ -773,9 +828,9 @@ pub fn run(config: &Config) -> Result<(), String> {
     start_watchers(
         &front,
         [
-            ("holder-watch", child),
-            ("mount-watch", mounter),
-            ("decider-watch", decider),
+            ("holder-watch", holder.child),
+            ("mount-watch", mounter.child),
+            ("decider-watch", decider.child),
         ],
     )?;
     accept_loop(&front, &listener);
@@ -892,6 +947,39 @@ mod tests {
         drop(client);
         serving.join().expect("served");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under the front's filter `kill` is refused and the front still holds each child's
+    /// channel, so a start that fails after the sandbox must not wait for a child it could not
+    /// signal: it would wait for ever, with a socket nobody serves.
+    #[test]
+    fn stopping_the_children_under_the_front_filter_does_not_wait_for_ever() {
+        use crate::sandbox::{Require, Role, profile};
+        use crypthix_hardening::sandbox::apply;
+        let mut sleeper = Command::new("sleep").arg("60").spawn().expect("starts");
+        let store = std::env::temp_dir();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let given = profile(Role::Front, &store, None, Require::default());
+            apply(&given).expect("the front's sandbox");
+            stop_all(&mut [&mut sleeper]);
+            let _ = done.send(());
+            sleeper
+        });
+        let ended = finished.recv_timeout(Duration::from_secs(20));
+        // Whatever happened, the sleeper must not outlive the test.
+        if ended.is_ok() {
+            let mut sleeper = worker.join().expect("thread");
+            assert!(
+                sleeper.try_wait().expect("polls").is_none(),
+                "it was killed"
+            );
+            let _ = sleeper.kill();
+            let _ = sleeper.wait();
+        } else {
+            let _ = Command::new("pkill").args(["-f", "sleep 60"]).status();
+            panic!("stop_all waited for a child it could not signal");
+        }
     }
 
     #[test]

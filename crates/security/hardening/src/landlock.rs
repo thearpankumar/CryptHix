@@ -58,15 +58,6 @@ pub struct Rules {
     pub read_write: Vec<PathBuf>,
 }
 
-/// What [`apply`] did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Applied {
-    /// How much the kernel enforces.
-    pub enforcement: Enforcement,
-    /// Paths of the rules that did not exist and so allow nothing.
-    pub missing: Vec<PathBuf>,
-}
-
 const CREATE_RULESET_VERSION: libc::c_ulong = 1;
 const RULE_PATH_BENEATH: libc::c_int = 1;
 
@@ -161,6 +152,39 @@ pub fn abi_version() -> Option<u32> {
     u32::try_from(rc).ok().filter(|v| *v >= 1)
 }
 
+/// For a test that needs Landlock of at least ABI `needed`: whether the kernel has it. Where it
+/// does not the test says so on standard error and skips, and it fails instead where the
+/// variable `CRYPTHIX_REQUIRE_LANDLOCK` names an ABI the system is said to have (a number: the
+/// kernel's ABI, or a lower one), so a runner that lost Landlock cannot pass with every sandbox
+/// test skipped (style guide, Testing).
+///
+/// # Panics
+///
+/// Where the variable names an ABI of at least `needed` and the kernel's is lower: the test
+/// fails by design.
+#[must_use]
+pub fn available_to_test(test: &str, needed: u32) -> bool {
+    let has = abi_version().is_some_and(|abi| abi >= needed);
+    if has {
+        return true;
+    }
+    let promised = std::env::var("CRYPTHIX_REQUIRE_LANDLOCK")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_some_and(|abi| abi >= needed);
+    assert!(
+        !promised,
+        "{test}: CRYPTHIX_REQUIRE_LANDLOCK says this system has Landlock ABI {needed}, the kernel's is {:?}",
+        abi_version()
+    );
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("skipped {test}: this kernel has no Landlock of ABI {needed}\n").as_bytes(),
+    );
+    false
+}
+
+/// Adds one rule; a path that does not exist adds none (`false`).
 fn add(ruleset: libc::c_int, path: &Path, allowed: u64) -> Result<bool, String> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -213,13 +237,11 @@ fn add(ruleset: libc::c_int, path: &Path, allowed: u64) -> Result<bool, String> 
 /// # Errors
 ///
 /// The system's error text. A kernel without Landlock is not an error: it is
-/// [`Enforcement::Unavailable`].
-pub fn apply(rules: &Rules) -> Result<Applied, String> {
+/// [`Enforcement::Unavailable`]. A path in `rules` that does not exist is left out: a rule for
+/// nothing allows nothing.
+pub fn apply(rules: &Rules) -> Result<Enforcement, String> {
     let Some(abi) = abi_version() else {
-        return Ok(Applied {
-            enforcement: Enforcement::Unavailable,
-            missing: Vec::new(),
-        });
+        return Ok(Enforcement::Unavailable);
     };
     let (fs, net, scoped) = handled(abi.min(NEWEST_USED));
     let attr = RulesetAttr {
@@ -246,7 +268,6 @@ pub fn apply(rules: &Rules) -> Result<Applied, String> {
             )
         })?;
     let result = (|| {
-        let mut missing = Vec::new();
         let sets: [(&Vec<PathBuf>, u64); 3] = [
             (&rules.read, READ_FILE | READ_DIR),
             (&rules.read_execute, READ_FILE | READ_DIR | EXECUTE),
@@ -257,40 +278,28 @@ pub fn apply(rules: &Rules) -> Result<Applied, String> {
         ];
         for (paths, rights) in sets {
             for path in paths {
-                if !add(ruleset, path, rights & fs)? {
-                    missing.push(path.clone());
-                }
+                add(ruleset, path, rights & fs)?;
             }
         }
-        // SAFETY: both calls take integers only.
-        let rc = unsafe {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                return Err(format!(
-                    "cannot set no_new_privs: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0_u32)
-        };
+        rustix::thread::set_no_new_privs(true)
+            .map_err(|error| format!("cannot set no_new_privs: {error}"))?;
+        // SAFETY: the call takes integers only.
+        let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0_u32) };
         if rc != 0 {
             return Err(format!(
                 "cannot restrict the process: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(missing)
+        Ok(())
     })();
     // SAFETY: closing the ruleset descriptor made above.
     unsafe { libc::close(ruleset) };
-    let missing = result?;
-    let enforcement = if abi >= NEWEST_USED {
+    result?;
+    Ok(if abi >= NEWEST_USED {
         Enforcement::Full
     } else {
         Enforcement::Partial(abi)
-    };
-    Ok(Applied {
-        enforcement,
-        missing,
     })
 }
 
@@ -298,7 +307,6 @@ pub fn apply(rules: &Rules) -> Result<Applied, String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Write;
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -315,22 +323,20 @@ mod tests {
 
     #[test]
     fn rules_allow_what_they_name_and_refuse_everything_else() {
-        let Some(abi) = abi_version() else {
-            let _ = writeln!(std::io::stderr(), "skipped: this kernel has no Landlock");
+        if !available_to_test("rules_allow_what_they_name_and_refuse_everything_else", 1) {
             return;
-        };
-        assert!(abi >= 1);
+        }
         let dir = scratch("rules");
         let work = dir.clone();
         std::thread::spawn(move || {
-            let applied = apply(&Rules {
+            // A rule for a path that does not exist is left out and allows nothing.
+            let enforcement = apply(&Rules {
                 read: vec![work.join("readonly"), work.join("missing")],
                 read_execute: vec![],
                 read_write: vec![work.join("allowed")],
             })
             .expect("applies");
-            assert_ne!(applied.enforcement, Enforcement::Unavailable);
-            assert_eq!(applied.missing, vec![work.join("missing")]);
+            assert_ne!(enforcement, Enforcement::Unavailable);
             assert_eq!(fs::read(work.join("allowed/f")).expect("reads"), b"a");
             fs::write(work.join("allowed/new"), b"n").expect("writes in the allowed folder");
             fs::remove_file(work.join("allowed/new")).expect("removes there");
@@ -353,8 +359,7 @@ mod tests {
 
     #[test]
     fn a_file_rule_allows_that_file_only() {
-        if abi_version().is_none() {
-            let _ = writeln!(std::io::stderr(), "skipped: this kernel has no Landlock");
+        if !available_to_test("a_file_rule_allows_that_file_only", 1) {
             return;
         }
         let dir = scratch("file");
@@ -375,8 +380,7 @@ mod tests {
 
     #[test]
     fn a_ruleset_with_no_rules_refuses_all_disk_access() {
-        if abi_version().is_none() {
-            let _ = writeln!(std::io::stderr(), "skipped: this kernel has no Landlock");
+        if !available_to_test("a_ruleset_with_no_rules_refuses_all_disk_access", 1) {
             return;
         }
         let dir = scratch("empty");
@@ -395,12 +399,10 @@ mod tests {
     fn the_abstract_socket_scope_refuses_a_connection_to_a_socket_outside() {
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
-        let Some(abi) = abi_version() else { return };
-        if abi < 6 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "skipped: kernel ABI {abi} has no socket scope"
-            );
+        if !available_to_test(
+            "the_abstract_socket_scope_refuses_a_connection_to_a_socket_outside",
+            6,
+        ) {
             return;
         }
         let name = format!("crypthix-scope-{}", std::process::id());

@@ -94,11 +94,7 @@ pub fn apply(profile: &Profile) -> Result<Applied, String> {
         landlock_requirement(profile.name, landlock::abi_version())?;
     }
     let landlock = match &profile.disk {
-        Some(rules) => {
-            landlock::apply(rules)
-                .map_err(|e| format!("{}: {e}", profile.name))?
-                .enforcement
-        }
+        Some(rules) => landlock::apply(rules).map_err(|e| format!("{}: {e}", profile.name))?,
         None => Enforcement::NotUsed,
     };
     let calls: Vec<libc::c_long> = profile
@@ -199,7 +195,10 @@ mod tests {
         std::thread::spawn(|| {
             let before = observe().expect("observes");
             assert_eq!(before.seccomp_mode, 0);
-            let applied = apply(&profile(false, false)).expect("applies");
+            let applied = apply(&profile(
+                /* unix_sockets */ false, /* require_landlock */ false,
+            ))
+            .expect("applies");
             assert!(applied.no_new_privs && applied.seccomp);
             assert_eq!(
                 observe().expect("observes"),
@@ -231,7 +230,10 @@ mod tests {
     #[test]
     fn a_process_that_may_use_unix_sockets_gets_unix_and_nothing_else() {
         std::thread::spawn(|| {
-            apply(&profile(true, false)).expect("applies");
+            apply(&profile(
+                /* unix_sockets */ true, /* require_landlock */ false,
+            ))
+            .expect("applies");
             socket(AddressFamily::UNIX, SocketType::STREAM, None).expect("unix socket refused");
             let tcp = socket(AddressFamily::INET, SocketType::STREAM, None);
             assert_eq!(tcp.expect_err("refused"), Errno::PERM);
@@ -246,7 +248,9 @@ mod tests {
     fn a_profile_that_requires_landlock_refuses_where_it_is_missing_and_never_runs_weaker() {
         std::thread::spawn(|| {
             let abi = landlock::abi_version();
-            let result = apply(&profile(false, true));
+            let result = apply(&profile(
+                /* unix_sockets */ false, /* require_landlock */ true,
+            ));
             match abi {
                 Some(abi) if abi >= landlock::NEWEST_USED => {
                     assert_eq!(result.expect("applies").landlock, Enforcement::Full);
@@ -268,7 +272,9 @@ mod tests {
     #[test]
     fn a_profile_with_no_disk_rules_uses_no_landlock_and_still_sets_the_filter() {
         std::thread::spawn(|| {
-            let mut given = profile(false, true);
+            let mut given = profile(
+                /* unix_sockets */ false, /* require_landlock */ true,
+            );
             given.disk = None;
             let applied = apply(&given).expect("applies");
             assert_eq!(applied.landlock, Enforcement::NotUsed);
@@ -280,6 +286,45 @@ mod tests {
         })
         .join()
         .expect("thread");
+    }
+
+    /// Every group of extra calls, listed by a match that stops compiling when one is added.
+    fn every_extra() -> Vec<Extra> {
+        let all = [
+            Extra::WaitForChildren,
+            Extra::DescriptorAttributes,
+            Extra::Mounting,
+        ];
+        for each in all {
+            match each {
+                Extra::WaitForChildren | Extra::DescriptorAttributes | Extra::Mounting => {}
+            }
+        }
+        all.to_vec()
+    }
+
+    /// The largest profile there can be (every extra group and Unix sockets) builds with room
+    /// to spare, so no profile of a daemon process can fail to start for the filter's size.
+    #[test]
+    fn the_largest_real_profile_builds_and_keeps_its_farthest_call() {
+        let calls: Vec<libc::c_long> = every_extra()
+            .iter()
+            .flat_map(|e| e.calls())
+            .copied()
+            .collect();
+        let program = crate::seccomp::allowlist_program(&calls, true).expect("builds");
+        // BASE, the extras, the architecture and x32 checks, the clone and socket checks, and
+        // four exits: under 255 instructions would not be the limit (the jump is relative to
+        // each call's own place), so the farthest call is what is checked.
+        assert!(program.len() > crate::seccomp::BASE.len() + calls.len());
+        let farthest = program
+            .iter()
+            .enumerate()
+            .filter(|(_, instruction)| instruction.code == 0x15 && instruction.jt != 0)
+            .map(|(index, instruction)| index + usize::from(instruction.jt) + 1)
+            .max()
+            .expect("jumps");
+        assert!(farthest < program.len(), "a jump leaves the program");
     }
 
     #[test]
