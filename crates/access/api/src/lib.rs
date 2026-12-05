@@ -14,5 +14,6 @@ pub mod internal;
 pub mod json;
 #[cfg(target_os = "linux")]
 pub mod peer;
+pub mod presence;
 pub mod request;
 pub mod vault_channel;

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<!--
+  The action crypthixd asks polkit about before it loosens policy, accepts an "always" answer or
+  opens the embedded queue past a replay mark (A14). It is optional: where polkit is not
+  installed the vault passphrase is the way to show presence. Same-user code can fake either
+  (threat model W3).
+
+  The action is asked about the command line's own process (pid, start time and user), and the
+  owner of the session must authenticate as themselves: auth_self_keep is never used, so every
+  protected action asks again.
+-->
+<policyconfig>
+  <vendor>CryptHix</vendor>
+  <vendor_url>https://github.com/thearpankumar/CryptHix</vendor_url>
+  <action id="org.crypthix.admin">
+    <description>Change what CryptHix protects</description>
+    <message>Authentication is required to loosen CryptHix protection</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
