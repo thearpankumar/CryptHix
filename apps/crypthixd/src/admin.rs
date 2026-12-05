@@ -2109,6 +2109,40 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_to_a_prompt_and_a_replaced_decision_each_drop_the_cached_answers() {
+        let rig = rig("invalidate", Ok([5; 32]));
+        // A denial is kept; an ask is not.
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        let id = rig.ask_for(b"one.txt");
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let (_, committed) = rig.answer(id, Answer::Once);
+        assert_eq!(committed, AdminReply::Done);
+        assert_eq!(
+            rig.decision.cache_stats().entries,
+            0,
+            "an approval leaves no answer worked out before it"
+        );
+        // The mount is made again (a lock and an unlock): the old decision keeps nothing.
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let fresh = Arc::new(
+            PolicyDecision::with_prompts(
+                Policy::default(),
+                Arc::clone(&rig.admin.user(rig.uid).prompts),
+            )
+            .expect("resolver"),
+        );
+        rig.admin.user(rig.uid).register(fresh, rig.file.clone());
+        assert_eq!(rig.decision.cache_stats().entries, 0);
+    }
+
+    #[test]
     fn the_expected_hash_is_kept_for_the_loader() {
         let admin = Admin::new(Box::new(Fixed(Ok([0; 32]), Vec::new(), Vec::new())));
         assert_eq!(admin.user(1).approved(), None);

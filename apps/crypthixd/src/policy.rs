@@ -1049,6 +1049,33 @@ mod tests {
     }
 
     #[test]
+    fn a_request_of_another_user_is_not_answered_from_the_entry() {
+        let d = agents_on("version = 1\n");
+        let agent = wrapped(identity("/usr/bin/cat", 1, true));
+        let normal = NormalPath::parse(b"app/src/a.rs").expect("path");
+        let ask = |uid| {
+            let who = Caller { uid, ..me() };
+            d.judge_cached(
+                &agent,
+                &who,
+                b"app/src/a.rs",
+                &normal,
+                operation(Operation::Read).expect("known"),
+                false,
+            )
+        };
+        assert_eq!(ask(1000), Verdict::Allow);
+        assert_eq!(ask(1000), Verdict::Allow);
+        assert_eq!(d.cache_stats().hits, 1);
+        let _ = ask(1001);
+        assert_eq!(
+            d.cache_stats().hits,
+            1,
+            "the user is part of what was asked"
+        );
+    }
+
+    #[test]
     fn the_cache_is_bounded_in_size_and_in_age() {
         let d = agents_on("version = 1\n").with_cache_limits(4, std::time::Duration::from_secs(60));
         let agent = wrapped(identity("/usr/bin/cat", 1, true));
