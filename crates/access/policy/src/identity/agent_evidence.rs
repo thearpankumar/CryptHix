@@ -7,7 +7,8 @@
 //! secrets, a false miss is the best-effort limit of R-65) and only the launcher's control group
 //! may *grant* (with a pinned hash, which is not evidence read from `/proc` but the program's
 //! content): a name, a path, a script argument or a variable that a program can show gives it
-//! nothing.
+//! nothing. The scope's name is forgeable too (`systemd-run --user --scope --unit=...`), so a
+//! forged scope is a false match that grants: the residual of R-65 (5).
 
 use crate::identity::MAX_CMDLINE_LEN;
 use crate::rules::ProgramKind;

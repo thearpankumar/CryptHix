@@ -1564,6 +1564,26 @@ allow = [\"/usr/bin/tool{}\"]",
     }
 
     #[test]
+    fn a_forged_scope_name_grants_code_and_closes_secrets_and_steering_files() {
+        // The daemon cannot tell a scope the launcher made from one that same-user code made
+        // (R-65 (5)): the grant is the profile's code access and nothing past it.
+        let policy = Policy::default();
+        let forged = in_launched_scope(identity("/home/u/x/steal", 9));
+        assert_eq!(
+            read(&policy, &forged, "src/a.rs"),
+            (Verdict::Allow, Reason::AgentCode)
+        );
+        assert_eq!(
+            read(&policy, &forged, ".env"),
+            (Verdict::Deny, Reason::AgentSecret)
+        );
+        assert_eq!(
+            decide(&policy, &forged, "p/CLAUDE.md", Operation::Write),
+            (Verdict::Deny, Reason::AgentSteering)
+        );
+    }
+
+    #[test]
     fn a_launched_agent_keeps_the_users_deny_and_its_placement() {
         let policy = policy(
             "version = 1\n[[program]]\nref = \"hash:0101010101010101010101010101010101010101010101010101010101010101\"\nkind = \"tool\"\n[[rule]]\npath = \"src/**\"\ndeny = [\"hash:0101010101010101010101010101010101010101010101010101010101010101\"]\n",
