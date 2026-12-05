@@ -6,6 +6,8 @@ Two kinds, as the test plan asks:
 | --- | --- | --- |
 | Engine level (no mount): a commit of 1, 10 and 100 files of 1 to 64 KiB, bytes stored and time, packing windows and compaction thresholds (OQ-15) | `crates/access/vault/benches/small_commits.rs` | `cargo bench -p crypthix-vault --bench small_commits` (prints its tables, exits 1 on a miss) |
 | Mounted vault against plain disk (the gocryptfs comparison is not made) | `bench.py`, `workload.py`, in a virtual machine | `tests/bench/run-vm.sh tests/bench/bench.py --size small` (or `--size full`) |
+| What one operation costs on the mounted vault and on plain disk (create, write, close, fsync, stat, readdir, open and read; medians) | `profile.py`, `ops.py`, in the same virtual machine | `tests/bench/run-vm.sh tests/bench/profile.py` |
+| The decider's cache and the mount's group commit, on the host | `apps/crypthixd/benches/decider_cache.rs`, `crates/access/fs/benches/mount_group_commit.rs` | `cargo bench -p crypthixd --bench decider_cache`, `cargo bench -p crypthix-fs --bench mount_group_commit` (each exits 1 on a miss) |
 
 ## The virtual machine runner
 
@@ -29,6 +31,22 @@ cargo build --release -p crypthixd --example seed_policy
 The same workload on plain disk (a folder on the guest's tmpfs, so the baseline is memory speed) and on the mounted vault (its store on the same tmpfs): unpack a copy of the repository's sources made with `git archive HEAD` (`--size small` takes `crates/foundation/types` only; `--size full` the whole tree), stat and read every file, an **offline build** (a stand-in for a compiler: read each source file, compress it, write an object file, then one archive of them all; chosen because it needs no toolchain, network or registry and has the read-many, write-many shape of a build), sequential write and read of a file (`dd`), the same for a secret-class file (`big.env`: direct I/O, no page cache), and `git init`, `add`, `commit` and `status`. gocryptfs is not measured: the runner has no driver for it and the guest does not have it, so the run prints `gocryptfs: not measured (this runner has no driver for it, and it is not installed in the guest)` and the comparison is not counted as met.
 
 The runner exits 1 when the target is missed: **a build at most 25 % slower than plain disk**. A full run (`--size full`) is measured at phase end; its numbers are in the threat model and the backlog only when it has been done.
+
+## What the numbers were and are (small size, one guest, 2026-12-06)
+
+Before the speed item (every close a root, every call resolved from `/proc` and the programs hashed again), and after it (closed files committed as one root, resolved callers and the decider's answers cached; threat model M-105 to M-109, R-88):
+
+| Operation (median over 20 files) | Plain disk (ms) | Vault before (ms) | Vault after (ms) |
+| --- | --- | --- | --- |
+| create | 0.004 | 37.05 | 1.36 |
+| write | 0.002 | 7.53 | 0.66 |
+| close | 0.001 | 12.38 | 0.06 |
+| fsync | 0.001 | 13.20 | 13.12 |
+| stat | 0.002 | 24.04 | 0.33 |
+| readdir | 0.009 | 163.81 | 2.34 |
+| open and read | 0.007 | 45.06 | 1.73 |
+
+The offline build went from about 2,160 times plain disk to about 47 times (0.31 s against 0.0066 s); **the target of at most 25 % slower is still missed**, and the run exits 1. A decision is about 7 ms in the guest before, from reading `/proc` and hashing every executable of the chain that is not on a trusted file system for every call; after, a repeated one costs 18 microseconds at the median on the host (target 50), and a hundred small creates make two roots against a hundred (target 2). An `fsync` still costs one root (13 ms here), which is why `git add`, which syncs each object it writes, stays slow (about 320 times). The full-size run is measured at phase end.
 
 ## Checks that need no virtual machine
 
