@@ -19,5 +19,9 @@ crypthix-store.workspace = true
 [dev-dependencies]
 crypthix-testkit.workspace = true
 
+[[bench]]
+name = "log_append"
+harness = false
+
 [lints]
 workspace = true
