@@ -245,8 +245,9 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
     assert!(!unlocked.err.contains(PASSPHRASE) && !text(&unlocked).contains(PASSPHRASE));
     let put = cli(&store, &daemon.socket, &["put", src, "docs/in.txt"], "");
     assert_eq!(put.code, 0, "{}", put.err);
-    // Root 2 is the snapshot the key holder took when the vault was unlocked (E11).
-    assert!(text(&put).contains("committed root 3"), "{}", text(&put));
+    // Root 2 holds the canaries the key holder placed when the vault was unlocked (A6) and root 3
+    // is the snapshot it took then (E11).
+    assert!(text(&put).contains("committed root 4"), "{}", text(&put));
     // Nothing waits for an answer, and an answer to a prompt that is not there is refused.
     let none = cli(&store, &daemon.socket, &["prompts"], "");
     assert_eq!(none.code, 0, "{}", none.err);
@@ -416,10 +417,11 @@ fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_needs_the_passphras
     );
     std::fs::write(&source, b"one").expect("source");
     assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
-    // The key holder took one snapshot at the unlock; this is the second.
+    // The key holder placed the canaries (root 2) and took one snapshot (root 3) at the unlock;
+    // this is the second.
     let made = cli(&store, &daemon.socket, &["snapshot", "create"], "");
     assert_eq!(made.code, 0, "{}", made.err);
-    assert_eq!(text(&made), "snapshot 2 of root 3\n");
+    assert_eq!(text(&made), "snapshot 2 of root 4\n");
     let listed = cli(&store, &daemon.socket, &["snapshot", "list"], "");
     assert_eq!(listed.code, 0, "{}", listed.err);
     assert_eq!(text(&listed).lines().count(), 2, "{}", text(&listed));

@@ -353,6 +353,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypthix-guard"
+version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+]
+
+[[package]]
 name = "crypthix-hardening"
 version = "0.0.0"
 dependencies = [
@@ -420,6 +427,7 @@ version = "0.0.0"
 dependencies = [
  "crypthix-core",
  "crypthix-crypto",
+ "crypthix-guard",
  "crypthix-keys",
  "crypthix-log",
  "crypthix-snapshot",

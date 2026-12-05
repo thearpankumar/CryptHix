@@ -312,6 +312,9 @@ pub enum Request {
     /// The standing approvals of the user's policy: the rules that only grant, which
     /// [`Request::Revoke`] takes back (A5, A14).
     Rules,
+    /// What the guard counts for the user: canaries watched, alerts raised, alerts held back and
+    /// programs scored, as numbers only, never a path (A6).
+    GuardStatus,
     /// Takes back one standing approval, named by its number in [`Request::Rules`] and the hash
     /// of the policy that list was made from, so that a policy that changed meanwhile is not
     /// cut at the wrong place. A tightening: it needs no presence, only a sender that is the
@@ -388,6 +391,7 @@ impl Request {
             | Request::MountStatus
             | Request::Prompts
             | Request::Rules
+            | Request::GuardStatus
             | Request::Revoke { .. }
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
@@ -463,7 +467,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RequestError> {
 fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
     Some(match method {
         "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
-        | "snapshot_list" | "snapshot_create" | "snapshot_pending" => &[],
+        | "snapshot_list" | "snapshot_create" | "snapshot_pending" | "guard_status" => &[],
         "revoke" => &["rule", "policy"],
         "snapshot_delete" | "snapshot_unpin" => &["seq", "polkit"],
         "retention_set" => &["hourly", "daily", "weekly", "presence"],
@@ -623,6 +627,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "mount_status" => Request::MountStatus,
         "prompts" => Request::Prompts,
         "rules" => Request::Rules,
+        "guard_status" => Request::GuardStatus,
         "revoke" => revoke_request(&value)?,
         "approve" => {
             let prompt = match members.get("prompt") {
@@ -770,6 +775,7 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         Request::MountStatus => ("mount_status", vec![]),
         Request::Prompts => ("prompts", vec![]),
         Request::Rules => ("rules", vec![]),
+        Request::GuardStatus => ("guard_status", vec![]),
         Request::Revoke { rule, policy } => (
             "revoke",
             vec![
@@ -1132,6 +1138,14 @@ mod tests {
             parse(r#"{"id":2,"method":"rules"}"#),
             Ok((2, Request::Rules))
         );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"guard_status"}"#),
+            Ok((2, Request::GuardStatus))
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"guard_status","uid":0}"#),
+            Err(RequestError::Schema)
+        );
         let ok = format!(r#"{{"id":3,"method":"revoke","rule":4,"policy":"{hash}"}}"#);
         assert_eq!(
             parse(&ok),
@@ -1168,6 +1182,7 @@ mod tests {
         assert!(parse(&max).is_ok(), "the largest number a rule has");
         for request in [
             Request::Rules,
+            Request::GuardStatus,
             Request::Revoke {
                 rule: u32::MAX,
                 policy: [7; 32],

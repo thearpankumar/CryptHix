@@ -561,6 +561,37 @@ pub fn rules_reply(reply: &AdminReply) -> HolderReply {
     }
 }
 
+/// The reply to a `guard_status` request: four numbers, from the decider's one 32-byte answer.
+/// Anything else is an internal error, so a confused decider cannot make the reply say more.
+#[must_use]
+pub fn guard_reply(reply: &AdminReply) -> HolderReply {
+    let AdminReply::Summaries(list) = reply else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not a list");
+    };
+    let [line] = list.as_slice() else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not one line");
+    };
+    if line.len() != 32 {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is malformed");
+    }
+    let mut numbers = [0_u64; 4];
+    for (slot, chunk) in numbers.iter_mut().zip(line.as_chunks::<8>().0) {
+        *slot = u64::from_be_bytes(*chunk);
+    }
+    let [canaries, alerts, suppressed, programs] = numbers;
+    HolderReply {
+        ok: true,
+        code: None,
+        message: String::new(),
+        fields: vec![
+            ("canaries".to_owned(), Field::Int(canaries)),
+            ("alerts".to_owned(), Field::Int(alerts)),
+            ("suppressed".to_owned(), Field::Int(suppressed)),
+            ("programs".to_owned(), Field::Int(programs)),
+        ],
+    }
+}
+
 /// The reply to an `agent_feed` request: the names of the agents (`names`) or one line for each
 /// access of one agent, as many as a field holds, newest last, with no byte a terminal would act
 /// on.

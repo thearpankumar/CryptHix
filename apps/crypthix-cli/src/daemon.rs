@@ -133,6 +133,7 @@ pub fn run(
         Command::AgentAdd { file, polkit } => agent_add(client, file, *polkit, out),
         Command::Review { polkit } => review(client, *polkit, out),
         Command::Revoke { rule } => revoke(client, *rule, out),
+        Command::Guard { canaries } => guard(client, *canaries, out),
         Command::AgentRun { .. } => Err(CliError::Failed(
             "agent run starts a program here and does not go through the daemon".to_owned(),
         )),
@@ -668,6 +669,25 @@ fn confirm_from(
         .read_line(&mut line)
         .map_err(|e| io_failed("the confirmation", &e))?;
     Ok(matches!(line.trim(), "y" | "yes"))
+}
+
+/// What the guard counts, or with `canaries_only` the number of canaries alone: numbers, never a
+/// path (A6, A-14).
+fn guard(client: &mut Client, canaries_only: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::GuardStatus, &[])?;
+    if canaries_only {
+        return say(out, &format!("{}\n", number(&a, "canaries")));
+    }
+    say(
+        out,
+        &format!(
+            "canaries watched: {}\nalerts raised: {}\nalerts held back by the rate bound: {}\nprograms with a score: {}\n",
+            number(&a, "canaries"),
+            number(&a, "alerts"),
+            number(&a, "suppressed"),
+            number(&a, "programs"),
+        ),
+    )
 }
 
 /// Lists the standing approvals, or takes back the one with number `rule` (A5, A14): a

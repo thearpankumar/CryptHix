@@ -177,7 +177,7 @@ const CONFIGS: [(&str, &str); 5] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 21] = [
+const CLI_ARGS: [(&str, &str); 24] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -195,6 +195,9 @@ const CLI_ARGS: [(&str, &str); 21] = [
     ("wrong-count", "put\x00a"),
     ("unlock", "--socket\x00/run/s\x00--recovery\x00unlock"),
     ("lock", "lock"),
+    ("guard-status", "guard\x00status"),
+    ("guard-canaries", "guard\x00canaries"),
+    ("guard-paths", "guard\x00paths"),
     ("direct", "--direct\x00status"),
     ("snapshot-list", "snapshot\x00list"),
     ("snapshot-create", "--direct\x00snapshot\x00create"),
@@ -208,7 +211,7 @@ const CLI_ARGS: [(&str, &str); 21] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 54] = [
+const API_MESSAGES: [(&str, &str); 67] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -298,6 +301,55 @@ const API_MESSAGES: [(&str, &str); 54] = [
         r#"{"id":42,"method":"agent_add","section":"x","uid":0}"#,
     ),
     ("rules", r#"{"id":43,"method":"rules"}"#),
+    ("guard-status", r#"{"id":49,"method":"guard_status"}"#),
+    (
+        "guard-status-extra-key",
+        r#"{"id":50,"method":"guard_status","uid":0}"#,
+    ),
+    (
+        "snapshot-delete",
+        r#"{"id":51,"method":"snapshot_delete","seq":4}"#,
+    ),
+    (
+        "snapshot-delete-polkit",
+        r#"{"id":52,"method":"snapshot_delete","seq":4,"polkit":true}"#,
+    ),
+    (
+        "snapshot-delete-zero",
+        r#"{"id":53,"method":"snapshot_delete","seq":0}"#,
+    ),
+    (
+        "snapshot-unpin",
+        r#"{"id":54,"method":"snapshot_unpin","seq":4,"polkit":false}"#,
+    ),
+    (
+        "snapshot-pending",
+        r#"{"id":55,"method":"snapshot_pending"}"#,
+    ),
+    (
+        "snapshot-cancel",
+        r#"{"id":56,"method":"snapshot_cancel","pending":3}"#,
+    ),
+    (
+        "snapshot-cancel-zero",
+        r#"{"id":57,"method":"snapshot_cancel","pending":0}"#,
+    ),
+    (
+        "retention-set",
+        r#"{"id":58,"method":"retention_set","hourly":24,"weekly":4}"#,
+    ),
+    (
+        "retention-set-presence",
+        r#"{"id":59,"method":"retention_set","daily":7,"presence":"polkit"}"#,
+    ),
+    (
+        "retention-set-none",
+        r#"{"id":60,"method":"retention_set"}"#,
+    ),
+    (
+        "retention-set-bad-presence",
+        r#"{"id":61,"method":"retention_set","daily":7,"presence":"touch"}"#,
+    ),
     ("rules-extra-key", r#"{"id":44,"method":"rules","rule":1}"#),
     (
         "revoke",
@@ -1009,7 +1061,21 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
     restore.extend_from_slice(&[0, 4, 1, 2, 3, 4]);
     let mut taint = vec![8];
     taint.extend(be32(1000));
+    let mut guard_set = vec![16];
+    guard_set.extend(be32(1000));
+    guard_set.extend(be32(2));
+    guard_set.extend_from_slice(&[1; 32]);
+    guard_set.extend_from_slice(&[2; 32]);
+    let mut guard_set_over = vec![16];
+    guard_set_over.extend(be32(1000));
+    guard_set_over.extend(be32(33));
+    guard_set_over.extend_from_slice(&[1; 33 * 32]);
+    let mut guard_status = vec![17];
+    guard_status.extend(be32(1000));
     for (name, bytes) in [
+        ("guard-set", guard_set),
+        ("guard-set-over", guard_set_over),
+        ("guard-status", guard_status),
         ("feed", feed),
         ("review", review),
         ("prepare-policy", prepare_policy),

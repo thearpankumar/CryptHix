@@ -118,6 +118,12 @@ pub enum Command {
         /// The approval's number, from the list; none lists them.
         rule: Option<u32>,
     },
+    /// What the guard counts: the canaries watched, the alerts raised and held back, and the
+    /// programs scored (A6). With `canaries` only the count of canaries is shown, never a path.
+    Guard {
+        /// Show the number of canaries only.
+        canaries: bool,
+    },
     /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
     /// asks for presence (M-24).
     Review {
@@ -619,6 +625,9 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
                 Command::SnapshotUnpin { seq, polkit }
             }
         }
+        ("guard", [sub]) if matches!(sub.as_str(), "status" | "canaries") => Command::Guard {
+            canaries: sub.as_str() == "canaries",
+        },
         ("retention", [sub]) if sub.as_str() == "set" => retention_command(&flags)?,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
@@ -633,7 +642,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
 }
 
 /// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
-const COMMANDS: [&str; 18] = [
+const COMMANDS: [&str; 19] = [
     "init",
     "put",
     "get",
@@ -650,6 +659,7 @@ const COMMANDS: [&str; 18] = [
     "approve",
     "review",
     "revoke",
+    "guard",
     "snapshot",
     "retention",
 ];
@@ -819,6 +829,26 @@ mod tests {
             &["approve", "--polkit", "7", "once"],
             &["approve", "--force", "7", "once"],
             &["prompts", "7"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn guard_takes_status_or_canaries_and_nothing_else() {
+        assert_eq!(
+            parsed(&["guard", "status"]).expect("p").1,
+            Command::Guard { canaries: false }
+        );
+        assert_eq!(
+            parsed(&["guard", "canaries"]).expect("p").1,
+            Command::Guard { canaries: true }
+        );
+        for bad in [
+            &["guard"][..],
+            &["guard", "paths"],
+            &["guard", "status", "x"],
+            &["guard", "status", "--polkit"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }

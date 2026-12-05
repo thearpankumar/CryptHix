@@ -127,6 +127,12 @@ fn check_meaning(
             assert_eq!(*polkit, flag("polkit"));
         }
         Request::Rules => assert_eq!(method, "rules"),
+        Request::GuardStatus => assert_eq!(method, "guard_status"),
+        Request::SnapshotPending => assert_eq!(method, "snapshot_pending"),
+        Request::SnapshotCancel { .. }
+        | Request::SnapshotDelete { .. }
+        | Request::SnapshotUnpin { .. }
+        | Request::RetentionSet { .. } => check_lock(object, method, request),
         Request::Revoke { rule, policy } => check_revoke(object, method, *rule, policy),
         Request::SnapshotList => assert_eq!(method, "snapshot_list"),
         Request::SnapshotCreate => assert_eq!(method, "snapshot_create"),
@@ -147,6 +153,55 @@ fn check_meaning(
             );
         }
         _ => panic!("a request the harness does not know"),
+    }
+}
+
+/// The meaning of an accepted lock request (E17), read from the oracle's object: each number is
+/// the one in the text, a snapshot or a pending change is named by one of 1 or more, and a
+/// retention names at least one tier.
+fn check_lock(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    request: &Request,
+) {
+    let number = |key: &str| object.get(key).and_then(serde_json::Value::as_u64);
+    let flag = object
+        .get("polkit")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    match request {
+        Request::SnapshotCancel { id } => {
+            assert_eq!(method, "snapshot_cancel");
+            assert_eq!((Some(*id), *id >= 1), (number("pending"), true));
+        }
+        Request::SnapshotDelete { seq, polkit } | Request::SnapshotUnpin { seq, polkit } => {
+            let want = if matches!(request, Request::SnapshotDelete { .. }) {
+                "snapshot_delete"
+            } else {
+                "snapshot_unpin"
+            };
+            assert_eq!(method, want);
+            assert_eq!((Some(*seq), *seq >= 1), (number("seq"), true));
+            assert_eq!(*polkit, flag);
+        }
+        Request::RetentionSet {
+            hourly,
+            daily,
+            weekly,
+            presence,
+        } => {
+            assert_eq!(method, "retention_set");
+            for (key, value) in [("hourly", hourly), ("daily", daily), ("weekly", weekly)] {
+                assert_eq!(*value, number(key).unwrap_or(0), "{key}");
+            }
+            assert!(hourly + daily + weekly > 0, "a retention of no tier");
+            let named = object
+                .get("presence")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            assert_eq!(presence.name(), named);
+        }
+        _ => panic!("not a lock request"),
     }
 }
 
@@ -183,6 +238,8 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::Rotate
         | Request::Prompts
         | Request::Rules
+        | Request::GuardStatus
+        | Request::SnapshotPending
         | Request::MountStatus
         | Request::SnapshotList
         | Request::SnapshotCreate => (&[], &[]),
@@ -195,6 +252,11 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
             SnapshotAt::Seq(_) => (&["seq", "polkit"], &["seq"]),
             SnapshotAt::Time(_) => (&["time", "polkit"], &["time"]),
         },
+        Request::SnapshotCancel { .. } => (&["pending"], &["pending"]),
+        Request::SnapshotDelete { .. } | Request::SnapshotUnpin { .. } => {
+            (&["seq", "polkit"], &["seq"])
+        }
+        Request::RetentionSet { .. } => (&["hourly", "daily", "weekly", "presence"], &[]),
         Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
         Request::AgentFeed { .. } => (&["agent"], &[]),
         Request::Review { .. } => (&["polkit"], &[]),

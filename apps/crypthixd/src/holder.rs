@@ -2131,6 +2131,10 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             polkit,
         } => agent_add_request(shared, &request, section.clone(), polkit, fds.pop()),
         Request::Rules => rules_request(shared, uid),
+        Request::GuardStatus => match shared.admin.call(&AdminAsk::GuardStatus { uid }) {
+            Ok(reply) => holder_admin::guard_reply(&reply),
+            Err(why) => fail(ErrorCode::Failed, why),
+        },
         Request::Revoke { rule, policy } => revoke_request(shared, &request, rule, policy),
         _ => fail(ErrorCode::Usage, "unknown request"),
     }

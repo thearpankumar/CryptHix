@@ -154,6 +154,7 @@ impl HolderRequest {
             Request::Review { polkit } => (15, *polkit, "", 0, 0),
             Request::AgentAdd { section, polkit } => (16, *polkit, section.as_str(), 0, 0),
             Request::Rules => (17, false, "", 0, 0),
+            Request::GuardStatus => (28, false, "", 0, 0),
             Request::Revoke { rule, .. } => (18, false, revoke_text.as_str(), 0, u64::from(*rule)),
         };
         if path.len() > MAX_PATH {
@@ -255,6 +256,7 @@ impl HolderRequest {
                 polkit,
             },
             (17, false, true) => Request::Rules,
+            (28, false, true) => Request::GuardStatus,
             (18, false, false) => Request::Revoke {
                 rule: u32::try_from(id).map_err(|_| InternalError)?,
                 policy: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
@@ -534,6 +536,7 @@ mod tests {
             Request::Review { polkit: true },
             Request::Review { polkit: false },
             Request::Rules,
+            Request::GuardStatus,
             Request::Revoke {
                 rule: 3,
                 policy: [0xab; 32],
