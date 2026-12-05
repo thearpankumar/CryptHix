@@ -55,9 +55,17 @@ export function statusModel(outcome: Outcome): StatusModel {
   return { state, barText: `CryptHix: ${state}${degraded ? " (degraded)" : ""}`, degraded, lines };
 }
 
+/** The longest label a tree row shows; the whole line is the tooltip. */
+const LABEL_CODE_POINTS = 140;
+/** The longest line of one prompt, rule or log entry kept for a tooltip. */
+const LINE_CODE_POINTS = 1200;
+
 export interface PromptItem {
   /** Digits only, or undefined: only an item with an id gets Approve and Revoke. */
   id: string | undefined;
+  /** The line cut for a row: what is asked first, the program's long details left for the tooltip. */
+  label: string;
+  /** The whole line, made safe, for the tooltip and for the person to read before answering. */
   text: string;
 }
 export interface PromptsModel {
@@ -69,7 +77,9 @@ export function promptsModel(outcome: Outcome): PromptsModel {
   if (outcome instanceof ProtocolError) return { items: [], notice: "" };
   const items = textLines(outcome["lines"]).map((line): PromptItem => {
     const match = /^([0-9]{1,18}): (.*)$/s.exec(line);
-    return { id: match?.[1], text: sanitize(line) };
+    const text = sanitize(line, LINE_CODE_POINTS);
+    const details = text.lastIndexOf(" (program ");
+    return { id: match?.[1], label: sanitize(details > 0 ? text.slice(0, details) : text, LABEL_CODE_POINTS), text };
   });
   return { items, notice: sanitize(outcome["notice"] ?? "") };
 }
@@ -78,6 +88,8 @@ export interface FeedEntry {
   time: number;
   op: string;
   verdict: "allowed" | "denied";
+  /** The file name of the program of the agent's tree that asked. */
+  program: string;
   path: string;
 }
 export interface FeedModel {
@@ -91,9 +103,15 @@ export function feedModel(outcome: Outcome, names: boolean): FeedModel {
   if (names) return { names: lines.map((line) => sanitize(line, 64)), entries: [] };
   const entries: FeedEntry[] = [];
   for (const line of lines) {
-    const match = /^([0-9]{1,15}) (\S{1,16}) (allowed|denied) (.*)$/s.exec(line);
+    const match = /^([0-9]{1,15}) (\S{1,16}) (allowed|denied) (\S{1,64}) (.*)$/s.exec(line);
     if (match) {
-      entries.push({ time: Number(match[1]), op: sanitize(match[2]), verdict: match[3] as FeedEntry["verdict"], path: sanitize(match[4]) });
+      entries.push({
+        time: Number(match[1]),
+        op: sanitize(match[2]),
+        verdict: match[3] as FeedEntry["verdict"],
+        program: sanitize(match[4], 64),
+        path: sanitize(match[5]),
+      });
     }
   }
   return { names: [], entries };
@@ -127,4 +145,24 @@ export function logModel(outcome: Outcome): LogModel {
       .filter((line) => /\bdenials? of program\b/.test(line))
       .map((line) => sanitize(line)),
   };
+}
+
+export interface RuleItem {
+  /** Digits: the number `crypthix revoke` takes. */
+  index: string;
+  text: string;
+}
+export interface RulesModel {
+  items: RuleItem[];
+}
+
+/** The standing approvals: lines `<n>: <text>`; a line of any other shape is not offered for revoking. */
+export function rulesModel(outcome: Outcome): RulesModel {
+  if (outcome instanceof ProtocolError) return { items: [] };
+  const items: RuleItem[] = [];
+  for (const line of textLines(outcome["lines"])) {
+    const match = /^([0-9]{1,9}): (.*)$/s.exec(line);
+    if (match) items.push({ index: match[1] as string, text: sanitize(match[2], LINE_CODE_POINTS) });
+  }
+  return { items };
 }

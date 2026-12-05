@@ -3,9 +3,11 @@
  * prompt itself (M-26): it types the user's command and leaves the Enter key to the user.
  */
 
+import { HIDING_CLASS } from "./text";
+
 export type Answer = "once" | "always" | "deny";
 const ANSWERS: readonly string[] = ["once", "always", "deny"];
-const CONTROL = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]");
+const CONTROL = new RegExp(`[${HIDING_CLASS}]`, "u");
 const PROMPT_ID = /^[0-9]{1,18}$/;
 const AGENT_NAME = /^[a-z0-9_][a-z0-9_-]{0,63}$/;
 /** What one API message can carry as a path or section text. */
@@ -22,6 +24,12 @@ export function approveCommand(id: string, answer: Answer): string {
   if (!PROMPT_ID.test(id)) throw new Error("not a prompt number");
   if (!ANSWERS.includes(answer)) throw new Error("not an answer");
   return `crypthix approve ${id} ${answer}`;
+}
+
+/** `crypthix revoke <n>`: takes back the standing approval the list shows under that number. */
+export function revokeCommand(index: string): string {
+  if (!PROMPT_ID.test(index)) throw new Error("not an approval number");
+  return `crypthix revoke ${index}`;
 }
 
 /** `crypthix agent add '<file>'` for an absolute path that needs no escaping inside single quotes. */

@@ -31,7 +31,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "The commands that type into a terminal are off in an untrusted workspace."
+      "description": "The commands that type into a terminal and the profile editor are off in an untrusted workspace; the views only read."
     },
     "virtualWorkspaces": false
   },
@@ -47,6 +47,10 @@
           "name": "CryptHix: prompts"
         },
         {
+          "id": "crypthix.rules",
+          "name": "CryptHix: standing approvals"
+        },
+        {
           "id": "crypthix.blocked",
           "name": "CryptHix: blocked access"
         }
@@ -59,19 +63,28 @@
       },
       {
         "command": "crypthix.approveOnce",
-        "title": "CryptHix: Approve once (types the command)"
+        "title": "CryptHix: Approve once (types the command)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "crypthix.approveAlways",
-        "title": "CryptHix: Approve always (types the command)"
+        "title": "CryptHix: Approve always (types the command)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "crypthix.revoke",
-        "title": "CryptHix: Deny or revoke (types the command)"
+        "title": "CryptHix: Deny or revoke (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.takeBack",
+        "title": "CryptHix: Take back a standing approval (types the command)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "crypthix.editProfile",
-        "title": "CryptHix: Add an agent profile"
+        "title": "CryptHix: Add an agent profile",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "crypthix.rotateNow",
@@ -82,18 +95,23 @@
       "view/item/context": [
         {
           "command": "crypthix.approveOnce",
-          "when": "view == crypthix.prompts && viewItem == prompt",
+          "when": "view == crypthix.prompts && viewItem == prompt && isWorkspaceTrusted",
           "group": "inline@1"
         },
         {
           "command": "crypthix.revoke",
-          "when": "view == crypthix.prompts && viewItem == prompt",
+          "when": "view == crypthix.prompts && viewItem == prompt && isWorkspaceTrusted",
           "group": "inline@2"
         },
         {
           "command": "crypthix.approveAlways",
-          "when": "view == crypthix.prompts && viewItem == prompt",
+          "when": "view == crypthix.prompts && viewItem == prompt && isWorkspaceTrusted",
           "group": "1_answer"
+        },
+        {
+          "command": "crypthix.takeBack",
+          "when": "view == crypthix.rules && viewItem == rule && isWorkspaceTrusted",
+          "group": "inline@1"
         }
       ],
       "view/title": [
@@ -104,7 +122,7 @@
         },
         {
           "command": "crypthix.editProfile",
-          "when": "view == crypthix.blocked",
+          "when": "view == crypthix.blocked && isWorkspaceTrusted",
           "group": "navigation"
         },
         {
@@ -124,6 +142,10 @@
         },
         {
           "command": "crypthix.revoke",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.takeBack",
           "when": "false"
         }
       ]

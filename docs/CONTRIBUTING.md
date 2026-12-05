@@ -36,6 +36,7 @@ Every job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs one 
 | `doc` | Rustdoc, warnings as errors | |
 | `deny` | cargo-deny on both lockfiles, unused dependencies | cargo-deny, [cargo-shear](https://github.com/Boshen/cargo-shear) |
 | `side` | The `tests/` workspace tests and `vectors --check` | |
+| `vscode` | The VS Code extension: `npm ci --ignore-scripts`, `tsc` and the node tests | |
 
 `pr` looks at what a pull request changes, so it does not run on pushes to master, whose commits a pull request already checked. Each tool's `cargo xtask` error names how to install it. When `crypthix-crypto`, `crypthix-types` or `crypthix-core` changes, and on master, `windows-clippy` lints `crypthix-crypto` and `crypthix-core` for `x86_64-pc-windows-gnu`, cross-compiled on Linux, so the code `secure_mem` compiles on other systems, and the libzstd that `crypthix-core` builds from source, are checked before the nightly platform runs; locally that is `cargo clippy -p crypthix-crypto -p crypthix-core --all-features --all-targets --target x86_64-pc-windows-gnu -- -D warnings`, with the target added (`rustup target add x86_64-pc-windows-gnu`) and MinGW's `x86_64-w64-mingw32-gcc` installed. The same changes run `windows-test`: the `crypthix-core` tests, TV-07's pinned frames among them, on Windows with MSVC, then `cargo xtask check-zstd-link`. The long checks run the workspace tests on macOS (Arm and Intel), Windows and Arm Linux, and `crypthix-core`'s on 32-bit i686 Linux (through `gcc-multilib`), each followed by `check-zstd-link`.
 

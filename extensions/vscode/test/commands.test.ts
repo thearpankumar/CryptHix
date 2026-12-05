@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
-import { agentAddCommand, approveCommand, buildAgentSection, sendToTerminal } from "../src/commands";
+import { agentAddCommand, approveCommand, buildAgentSection, revokeCommand, sendToTerminal } from "../src/commands";
 
 class FakeTerminal {
   sent: Array<[string, boolean | undefined]> = [];
@@ -31,7 +31,7 @@ test("the terminal gets the text and is never told to run it", () => {
 
 test("text with a line break or any control character is not sent at all", () => {
   const terminal = new FakeTerminal();
-  for (const text of ["a\n", "a\r", "a\u001b[2J", "a\u0000", "a\u007f", "a\u009b", "a\u2028b"]) {
+  for (const text of ["a\n", "a\r", "a\u001b[2J", "a\u0000", "a\u007f", "a\u009b", "a\u2028b", "a\u200bb", "a\u202eb", "a\u061cb", "a\u2060b", "a\ufeffb", "a\u00adb"]) {
     assert.throws(() => sendToTerminal(terminal, text), /control/, JSON.stringify(text));
   }
   assert.equal(terminal.sent.length, 0);
@@ -72,4 +72,17 @@ test("a bad name, an injected line, a control character or too many entries is r
     assert.throws(() => buildAgentSection({ name: "ok", allow: [bad] }), /entry/, JSON.stringify(bad));
   }
   assert.throws(() => buildAgentSection({ name: "ok", allow: Array.from({ length: 17 }, () => "a") }), /entries/);
+});
+
+test("a revoke command takes digits only", () => {
+  assert.equal(revokeCommand("3"), "crypthix revoke 3");
+  for (const bad of ["", "x", "1 2", "1;id", "-1", "1\n", "1".repeat(19)]) {
+    assert.throws(() => revokeCommand(bad), /approval number/, JSON.stringify(bad));
+  }
+});
+
+test("a profile entry with a zero-width or direction character is refused", () => {
+  for (const bad of ["a\u200bb", "a\u202eb", "a\u061cb", "a\u2060b", "a\ufeffb", "a\u00adb"]) {
+    assert.throws(() => buildAgentSection({ name: "ok", allow: [bad] }), /entry/, JSON.stringify(bad));
+  }
 });

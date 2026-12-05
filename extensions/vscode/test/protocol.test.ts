@@ -84,7 +84,7 @@ test("agent_feed carries the agent name and nothing else", async () => {
 });
 
 test("only the read methods and rotate can be asked; an answer to a prompt cannot be represented", async () => {
-  for (const method of ["approve", "review", "agent_add", "unlock", "lock", "put", "get", "mount", "unmount", "verify", "nope"]) {
+  for (const method of ["approve", "review", "agent_add", "unlock", "lock", "put", "get", "mount", "unmount", "verify", "revoke", "nope"]) {
     await rejects(call("/nonexistent", method as never, {}, { timeoutMs: 100 }), "refused-locally");
   }
 });

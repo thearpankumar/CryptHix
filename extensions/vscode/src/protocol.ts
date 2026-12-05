@@ -14,8 +14,8 @@ const MAX_SOCKET_PATH = 107;
 const AGENT = /^[a-z0-9_][a-z0-9_-]{0,63}$/;
 
 /** The only methods the extension sends. */
-export type Method = "status" | "log" | "prompts" | "agent_feed" | "mount_status" | "rotate";
-const METHODS: readonly string[] = ["status", "log", "prompts", "agent_feed", "mount_status", "rotate"];
+export type Method = "status" | "log" | "prompts" | "agent_feed" | "mount_status" | "rules" | "rotate";
+const METHODS: readonly string[] = ["status", "log", "prompts", "agent_feed", "mount_status", "rules", "rotate"];
 
 export interface Params {
   agent?: string;

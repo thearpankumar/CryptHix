@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
-import { blockedModel, feedModel, logModel, promptsModel, statusModel } from "../src/models";
+import { blockedModel, feedModel, logModel, promptsModel, rulesModel, statusModel } from "../src/models";
 import { ProtocolError } from "../src/protocol";
 
 const LOCKED = {
@@ -85,15 +85,15 @@ test("no prompts is an empty list", () => {
 
 test("the agent names are a list and the per-agent feed splits into time, operation, verdict and path", () => {
   assert.deepEqual(feedModel({ count: 2, shown: 2, lines: "claude\nmybot\n" }, true).names, ["claude", "mybot"]);
-  const model = feedModel({ count: 2, shown: 2, lines: "1700000000 read allowed src/a.rs\n1700000009 read denied /home/me/.env x\n" }, false);
+  const model = feedModel({ count: 2, shown: 2, lines: "1700000000 read allowed cat src/a.rs\n1700000009 read denied vim /home/me/.env x\n" }, false);
   assert.equal(model.entries.length, 2);
-  assert.deepEqual(model.entries[1], { time: 1700000009, op: "read", verdict: "denied", path: "/home/me/.env x" });
+  assert.deepEqual(model.entries[1], { time: 1700000009, op: "read", verdict: "denied", program: "vim", path: "/home/me/.env x" });
 });
 
 test("blocked access is the denied lines of every agent, newest first, with the agent named", () => {
   const model = blockedModel([
-    { agent: "claude", answer: { count: 2, shown: 2, lines: "1700000000 read allowed a\n1700000005 read denied b\n" } },
-    { agent: "mybot", answer: { count: 1, shown: 1, lines: "1700000009 write denied c\n" } },
+    { agent: "claude", answer: { count: 2, shown: 2, lines: "1700000000 read allowed cat a\n1700000005 read denied cat b\n" } },
+    { agent: "mybot", answer: { count: 1, shown: 1, lines: "1700000009 write denied sh c\n" } },
   ]);
   assert.deepEqual(
     model.map((entry) => [entry.agent, entry.path]),
@@ -115,4 +115,22 @@ test("an answer with the wrong types gives empty models and no crash", () => {
   assert.deepEqual(feedModel({ lines: null } as never, false).entries, []);
   assert.deepEqual(logModel({ lines: {} } as never).denials, []);
   assert.equal(statusModel({} as never).state, "locked");
+});
+
+test("a long prompt line has a short label that keeps the operation, and the whole line for the tooltip", () => {
+  const long = "x".repeat(900);
+  const line = `7: program ab12cd34 (…${"d/".repeat(20)}tool) wants to read /a/b (program /${long}/tool ab12cd34ab12cd34, pid 5, tree a < b, 4 s ago)`;
+  const item = promptsModel({ count: 1, shown: 1, notice: "", lines: `${line}\n` }).items[0];
+  assert.match(item?.label ?? "", /wants to read \/a\/b$/);
+  assert.ok((item?.label.length ?? 999) <= 140);
+  assert.ok((item?.text.length ?? 0) > 600, "the tooltip has the full program path");
+});
+
+test("standing approvals are numbered lines, and a line of another shape is not offered", () => {
+  const model = rulesModel({ count: 2, shown: 2, policy: "00", lines: "0: path for hash:ab12\n1: path for hash:cd34 (reads only)\nno number\n7;rm: x\n" });
+  assert.deepEqual(model.items, [
+    { index: "0", text: "path for hash:ab12" },
+    { index: "1", text: "path for hash:cd34 (reads only)" },
+  ]);
+  assert.deepEqual(rulesModel(new ProtocolError("not-running", "x")).items, []);
 });

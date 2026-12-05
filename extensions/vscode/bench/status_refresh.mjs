@@ -1,4 +1,4 @@
-// The status view refreshes in under 50 ms against a fake daemon: one status call, one prompts call
+// The status view refreshes in under 50 ms against a fake daemon: one status, prompts and rules call
 // and the per-agent feeds of eight agents, the most one refresh makes. Run: `npm run bench`.
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -8,12 +8,13 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const { call } = require("../out/src/protocol.js");
-const { statusModel, promptsModel, feedModel, blockedModel } = require("../out/src/models.js");
+const { Refresher } = require("../out/src/controller.js");
 
 const answers = {
   status: { unlocked: true, mode: "full", mode_why: "", keys_level: "secret", buffers_level: "locked", minimum_level: "secret", core_dumps: "off", bpf_lsm: true, served_by: "crypthixd", connections: 2, vault: "v1", root: 12, epoch: 3, entries: 400 },
   prompts: { count: 3, shown: 3, notice: "", lines: "1: /usr/bin/x wants to read /a (program x ab, pid 5, tree a < b, 4 s ago)\n2: y\n3: z\n" },
-  agent_feed: { count: 40, shown: 40, lines: Array.from({ length: 40 }, (_, i) => `${1700000000 + i} read ${i % 2 ? "denied" : "allowed"} src/file${i}.rs`).join("\n") + "\n" },
+  rules: { count: 2, shown: 2, policy: "00", lines: "0: path for hash:ab\n1: path for hash:cd (reads only)\n" },
+  agent_feed: { count: 40, shown: 40, lines: Array.from({ length: 40 }, (_, i) => `${1700000000 + i} read ${i % 2 ? "denied" : "allowed"} cat src/file${i}.rs`).join("\n") + "\n" },
 };
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cx-bench-"));
 const file = path.join(dir, "api.sock");
@@ -29,14 +30,8 @@ const server = net.createServer((socket) => {
 });
 await new Promise((resolve) => server.listen(file, resolve));
 
-async function refresh() {
-  statusModel(await call(file, "status"));
-  promptsModel(await call(file, "prompts"));
-  const names = feedModel(await call(file, "agent_feed"), true).names;
-  const feeds = [];
-  for (const agent of names) feeds.push({ agent, answer: await call(file, "agent_feed", { agent }) });
-  blockedModel(feeds);
-}
+const refresher = new Refresher(async (method, params = {}) => call(file, method, params));
+const refresh = () => refresher.refresh(false);
 
 for (let i = 0; i < 5; i += 1) await refresh(); // warm up
 const times = [];

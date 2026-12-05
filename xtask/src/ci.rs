@@ -30,9 +30,11 @@ enum Job {
     Deny,
     /// The `tests/` workspace tests and the vector check.
     Side,
+    /// The VS Code extension: `npm ci` without install scripts, `tsc` and the node tests.
+    Vscode,
 }
 
-const JOBS: [Job; 7] = [
+const JOBS: [Job; 8] = [
     Job::Lint,
     Job::Pr,
     Job::Clippy,
@@ -40,6 +42,7 @@ const JOBS: [Job; 7] = [
     Job::Doc,
     Job::Deny,
     Job::Side,
+    Job::Vscode,
 ];
 
 impl Job {
@@ -52,6 +55,7 @@ impl Job {
             Job::Doc => "doc",
             Job::Deny => "deny",
             Job::Side => "side",
+            Job::Vscode => "vscode",
         }
     }
 }
@@ -95,6 +99,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Job::Doc => doc()?,
             Job::Deny => deny()?,
             Job::Side => side()?,
+            Job::Vscode => vscode()?,
         }
     }
     println!("ci: all jobs passed");
@@ -272,6 +277,27 @@ fn deny() -> Result<(), String> {
         Command::new(cargo()).arg("shear").current_dir("tests"),
         "cargo shear found unused dependencies in tests/ (see above)",
     )
+}
+
+/// The extension has no runtime dependency; `--ignore-scripts` keeps a package's install script
+/// from running (T-141).
+fn vscode() -> Result<(), String> {
+    for (args, failure) in [
+        (&["ci", "--ignore-scripts"][..], "npm ci failed (see above)"),
+        (
+            &["exec", "--", "tsc", "--noEmit", "-p", "."][..],
+            "tsc found problems (see above)",
+        ),
+        (&["test"][..], "the extension tests failed (see above)"),
+    ] {
+        run_status(
+            Command::new("npm")
+                .args(args)
+                .current_dir("extensions/vscode"),
+            failure,
+        )?;
+    }
+    Ok(())
 }
 
 fn side() -> Result<(), String> {
