@@ -23,10 +23,11 @@ use vault::TestVault;
 const FILE: &str = "crypthix/v0/tv-15-root-sequences.json";
 
 /// The groups of TV-15 and their sizes.
-const GROUPS: [(&str, usize); 5] = [
+const GROUPS: [(&str, usize); 6] = [
     ("RootSequence", 31),
     ("StateFile", 22),
     ("LogHead", 17),
+    ("SnapshotSet", 21),
     ("LastLog", 8),
     ("LastLogUpdate", 6),
 ];
@@ -159,6 +160,17 @@ fn the_device_state_file() {
 fn the_log_head_of_a_root_goes_with_feature_bit_zero_and_never_falls_behind() {
     let set = VectorSet::load_exact(FILE, &GROUPS);
     for test in set.group("LogHead") {
+        match run_root(test) {
+            Ok(_) => assert_eq!(expect(test), "Ok", "{}", comment(test)),
+            Err(error) => assert_eq!(name_of(&error), expect(test), "{}", comment(test)),
+        }
+    }
+}
+
+#[test]
+fn the_snapshot_set_of_a_root_goes_with_feature_bit_one_and_is_bounded() {
+    let set = VectorSet::load_exact(FILE, &GROUPS);
+    for test in set.group("SnapshotSet") {
         match run_root(test) {
             Ok(_) => assert_eq!(expect(test), "Ok", "{}", comment(test)),
             Err(error) => assert_eq!(name_of(&error), expect(test), "{}", comment(test)),

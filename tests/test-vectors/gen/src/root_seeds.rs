@@ -32,7 +32,7 @@ pub(crate) fn without(entries: &Entries, key: i64) -> Entries {
     entries.iter().filter(|e| e.0 != key).cloned().collect()
 }
 
-fn blob_ref(n: u8) -> Vec<u8> {
+pub(crate) fn blob_ref(n: u8) -> Vec<u8> {
     cbor::map(&[
         (-1, cbor::bstr(&[n; 32])),
         (-2, cbor::bstr(&[n; 32])),
@@ -64,7 +64,7 @@ fn located(n: u8) -> Vec<u8> {
     ])
 }
 
-fn tree_root(reference: Vec<u8>, level: u64, count: u64) -> Vec<u8> {
+pub(crate) fn tree_root(reference: Vec<u8>, level: u64, count: u64) -> Vec<u8> {
     cbor::map(&[
         (-1, reference),
         (-2, cbor::uint(level)),

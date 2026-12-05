@@ -31,6 +31,15 @@
       ],
       "description": "A log segment is named by its last entry's number (20 digits) and hash (lowercase hex); a name of that shape that is not canonical is a mismatch, another name is ignored."
     },
+    "SnapshotName": {
+      "cites": [
+        "FS-92",
+        "FS-06",
+        "M-80",
+        "T-130"
+      ],
+      "description": "A snapshot record is named by its number in 20 digits, from 1; a name of that shape that is not canonical is a mismatch, another name is ignored."
+    },
     "Golden": {
       "cites": [
         "FS-92",
@@ -1433,7 +1442,144 @@
           "kind": "ignored"
         }
       ]
+    },
+    {
+      "type": "SnapshotNames",
+      "tests": [
+        {
+          "tcId": 68,
+          "comment": "a snapshot",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/00000000000000000007.chx"
+          },
+          "expect": "Ok",
+          "kind": "snapshot"
+        },
+        {
+          "tcId": 69,
+          "comment": "the largest number, 2^64 - 1, in 20 digits",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/18446744073709551615.chx"
+          },
+          "expect": "Ok",
+          "kind": "snapshot"
+        },
+        {
+          "tcId": 70,
+          "comment": "number 1, the first",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/00000000000000000001.chx"
+          },
+          "expect": "Ok",
+          "kind": "snapshot"
+        },
+        {
+          "tcId": 71,
+          "comment": "a snapshot of 19 digits",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/0000000000000000007.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 72,
+          "comment": "a snapshot of 21 digits",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/000000000000000000007.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 73,
+          "comment": "a snapshot of number 0",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/00000000000000000000.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 74,
+          "comment": "a number above 2^64 - 1",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/99999999999999999999.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 75,
+          "comment": "a snapshot with a hash after the number, the shape of a log segment",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/00000000000000000007-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 76,
+          "comment": "a snapshot with a letter among the digits is ignored",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/0000000000000000000a.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 77,
+          "comment": "a snapshot with another extension is ignored",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/00000000000000000007.tmp"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 78,
+          "comment": "a name under snapshots/ that fits no pattern is ignored",
+          "flags": [
+            "SnapshotName"
+          ],
+          "inputs": {
+            "name": "snapshots/notes.txt"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        }
+      ]
     }
   ],
-  "numberOfTests": 67
+  "numberOfTests": 78
 }

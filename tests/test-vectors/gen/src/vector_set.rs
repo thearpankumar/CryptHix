@@ -6,7 +6,7 @@ use crate::json::Json;
 use crate::test_case::TestCase;
 use crate::{
     tv02, tv03, tv04, tv05, tv06, tv07, tv08, tv09, tv10, tv11, tv12, tv13, tv14, tv15, tv16, tv17,
-    tv18, tv19, tv20, tv21, tv22,
+    tv18, tv19, tv20, tv21, tv22, tv23,
 };
 
 /// What the generator writes into the `generator` field of a set with no randomness.
@@ -143,5 +143,6 @@ pub fn sets() -> Vec<VectorSet> {
         tv19::set(),
         tv20::set(),
         tv21::set(),
+        tv23::set(),
     ]
 }

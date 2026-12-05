@@ -12,7 +12,9 @@ use crate::cbor;
 use crate::cx;
 use crate::labels;
 use crate::pre::pre;
-use crate::root_seeds::{Entries, clear, content, file_of, genuine, padded, seal, with, without};
+use crate::root_seeds::{
+    Entries, blob_ref, clear, content, file_of, genuine, padded, seal, tree_root, with, without,
+};
 use crate::test_case::{Input, TestCase};
 use crate::vector_set::VectorSet;
 
@@ -999,6 +1001,131 @@ fn log_head_tests() -> Vec<TestCase> {
     tests
 }
 
+/// A root 1 with `ro_compat` bits `bits` and the sealed key 3 `set` (or none); with bit 0 set a
+/// `log_head` goes with it.
+fn snapshot_root(bits: u64, set: Option<Vec<u8>>) -> Vec<u8> {
+    let mut sealed = content();
+    if bits & 1 == 1 {
+        sealed = with(&sealed, 2, head_map(7, &[0x71; 32]));
+    }
+    if let Some(set) = set {
+        sealed = with(&sealed, 3, set);
+    }
+    let padded = padded(&cbor::map(&sealed));
+    body_file(&with(
+        &clear(1, None, &seal(1, &padded)),
+        -7,
+        crate::root_seeds::features(0, bits, 0),
+    ))
+}
+
+fn snapshot_case(comment: &'static str, expect: &'static str, file: &[u8], last: Last) -> TestCase {
+    TestCase::new(
+        comment,
+        &["SnapshotSet"],
+        expect,
+        root_inputs(file, last, WORLD),
+    )
+}
+
+/// Root key 3, `snapshot_set` `{-1 ref, -2 level, -3 count}`, and the feature bit it goes with
+/// (14.1, v0.53): present only with `ro_compat` bit 1, absent for no snapshot, 1 to 4,096
+/// entries, a tree of at most 16 levels with a reference that names an epoch.
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn snapshot_set_tests() -> Vec<TestCase> {
+    let set = |level: u64, count: u64| tree_root(blob_ref(6), level, count);
+    let ok = |comment, bits, value: Vec<u8>| {
+        snapshot_case(comment, "Ok", &snapshot_root(bits, Some(value)), NOTHING)
+    };
+    let bad = |comment, expect, bits, value: Vec<u8>| {
+        snapshot_case(comment, expect, &snapshot_root(bits, Some(value)), NOTHING)
+    };
+    let with_keys = |extra: (i64, Vec<u8>)| {
+        cbor::map(&[
+            (-1, blob_ref(6)),
+            (-2, cbor::uint(0)),
+            (-3, cbor::uint(5)),
+            extra,
+        ])
+    };
+    vec![
+        ok("bit 1 and a set of five", 2, set(0, 5)),
+        ok("bit 1 and a set of 300 in two levels", 2, set(1, 300)),
+        ok("bits 0 and 1 with a log head and a set", 3, set(0, 5)),
+        ok("exactly 4,096 snapshots", 2, set(1, 4096)),
+        ok("the deepest tree, level 15", 2, set(15, 4096)),
+        snapshot_case(
+            "bit 1 and no set: no snapshot yet",
+            "Ok",
+            &snapshot_root(2, None),
+            NOTHING,
+        ),
+        snapshot_case("no bit and no set", "Ok", &snapshot_root(0, None), NOTHING),
+        bad("4,097 snapshots", "Limit", 2, set(1, 4097)),
+        bad("a count of 2^64 - 1", "Limit", 2, set(1, u64::MAX)),
+        bad(
+            "a count of zero is left out instead",
+            "ZeroValue",
+            2,
+            set(0, 0),
+        ),
+        bad("level 16", "Limit", 2, set(16, 5)),
+        bad("level 256", "Limit", 2, set(256, 5)),
+        bad("a set and no bit 1", "Schema", 0, set(0, 5)),
+        bad("a set and bit 0 only", "Schema", 1, set(0, 5)),
+        bad("a set and bit 2 only", "Schema", 4, set(0, 5)),
+        bad(
+            "a set that is an array",
+            "Schema",
+            2,
+            cbor::array(&[cbor::uint(5)]),
+        ),
+        bad(
+            "a set with no count",
+            "Schema",
+            2,
+            cbor::map(&[(-1, blob_ref(6)), (-2, cbor::uint(0))]),
+        ),
+        bad(
+            "a set whose reference names no epoch",
+            "Schema",
+            2,
+            cbor::map(&[
+                (
+                    -1,
+                    cbor::map(&[(-1, cbor::bstr(&[6; 32])), (-2, cbor::bstr(&[6; 32]))]),
+                ),
+                (-2, cbor::uint(0)),
+                (-3, cbor::uint(5)),
+            ]),
+        ),
+        bad(
+            "a set with an unknown critical key",
+            "UnknownCritical",
+            2,
+            with_keys((-4, cbor::uint(1))),
+        ),
+        ok(
+            "a set with an unknown non-critical key",
+            2,
+            with_keys((1, cbor::uint(1))),
+        ),
+        snapshot_case(
+            "a root that drops bit 1 a device has seen",
+            "Downgrade",
+            &body_file(&with(
+                &clear(2, Some(0x21), &seal(2, &padded(&cbor::map(&content())))),
+                -7,
+                crate::root_seeds::features(0, 0, 0),
+            )),
+            Last {
+                features: (0, 2, 0),
+                ..after(1, 0x21)
+            },
+        ),
+    ]
+}
+
 fn log_state(seq: u64, hash: u8) -> Vec<u8> {
     let mut state = good_state();
     state.push((-4, head_map(seq, &[hash; 32])));
@@ -1240,6 +1367,11 @@ pub(crate) fn set() -> VectorSet {
                 "Root key 2, log_head: present exactly with ro_compat bit 0, never behind or beside the head a device saw.",
             ),
             (
+                "SnapshotSet",
+                &["FS-21", "FS-91", "M-80", "M-81", "T-130", "T-131"],
+                "Root key 3, snapshot_set: present only with ro_compat bit 1, left out for no snapshot, 1 to 4,096 snapshots in a tree of at most 16 levels whose reference names an epoch; a device that saw bit 1 never accepts a root without it.",
+            ),
+            (
                 "LastLog",
                 &["FS-81", "FS-85", "M-60", "T-110"],
                 "Device state key -4, last_log {seq, hash}: the sequence and the hash are non-zero.",
@@ -1254,6 +1386,7 @@ pub(crate) fn set() -> VectorSet {
             ("RootSequence", root_tests()),
             ("StateFile", state_tests()),
             ("LogHead", log_head_tests()),
+            ("SnapshotSet", snapshot_set_tests()),
             ("LastLog", last_log_tests()),
             ("LastLogUpdate", last_log_update_tests()),
         ],

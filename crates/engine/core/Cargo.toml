@@ -58,6 +58,10 @@ name = "tv07"
 required-features = ["vectors"]
 
 [[test]]
+name = "tv23"
+required-features = ["vectors"]
+
+[[test]]
 name = "tv21"
 required-features = ["vectors"]
 
