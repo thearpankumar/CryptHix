@@ -40,6 +40,23 @@ pub struct Ancestor {
     pub evidence: AgentEvidence,
 }
 
+impl Ancestor {
+    /// An ancestor of `program` at `exe_path`, in the host namespaces, with no launch flags and
+    /// no agent evidence beyond its executable.
+    #[must_use]
+    pub fn new(pid: u32, start_ticks: u64, program: ProgramId, exe_path: Vec<u8>) -> Self {
+        Self {
+            pid,
+            start_ticks,
+            program,
+            exe_path,
+            launch: LaunchFlags::default(),
+            placement: Placement::Host,
+            evidence: AgentEvidence::default(),
+        }
+    }
+}
+
 /// Whether the chain of ancestors reaches the top.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

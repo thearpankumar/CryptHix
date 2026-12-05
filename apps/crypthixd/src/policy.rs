@@ -582,6 +582,32 @@ mod tests {
     }
 
     #[test]
+    fn a_program_whose_parent_is_the_agents_executable_is_in_the_tree_and_judged_as_part_of_it() {
+        use crypthix_policy::identity::Ancestor;
+        let d = agents_on("version = 1\n");
+        let mut child = identity("/usr/bin/cat", 5, false);
+        let parent = identity("/home/u/.local/share/claude/versions/2.1.0", 6, false);
+        child
+            .ancestors
+            .push(Ancestor::new(1, 1, parent.program, parent.exe_path));
+        assert_eq!(
+            judge(&d, &child, b"app/.env", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(
+            judge(&d, &child, b"app/src/a.rs", Operation::Read),
+            Verdict::Allow
+        );
+        assert_eq!(d.prompts.agent_names(), ["claude-code"]);
+        // The same program with another parent is no agent: the plain rules ask.
+        let other = identity("/usr/bin/cat", 5, false);
+        assert_eq!(
+            judge(&d, &other, b"app/src/a.rs", Operation::Read),
+            Verdict::Ask
+        );
+    }
+
+    #[test]
     fn a_secret_read_in_a_project_an_agent_wrote_in_is_asked_about_and_lists_the_files() {
         let d = agents_on(CAT_SECRET);
         let agent = identity("/usr/bin/cat", 1, true);

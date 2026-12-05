@@ -51,3 +51,11 @@ harness = false
 [[bench]]
 name = "deny_storm"
 harness = false
+
+[[bench]]
+name = "agent_match"
+harness = false
+
+[[bench]]
+name = "taint_check"
+harness = false

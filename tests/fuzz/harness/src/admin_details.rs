@@ -2,8 +2,8 @@
 //! hostile bytes (FS-84, FS-09, FS-20, M-31).
 
 use crypthix_log::{
-    AdminRecord, DenySummary, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, MAX_TREE,
-    describe_admin,
+    AdminRecord, DenySummary, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, MAX_TAINT_DEPTH,
+    MAX_TAINT_PROJECTS, MAX_TREE, ProtectedAction, describe_admin,
 };
 
 use crate::oracle::{OracleLimits, accepts};
@@ -29,6 +29,27 @@ pub fn admin_details(data: &[u8]) {
             accepts(data, &OracleLimits::FS_11),
             "a record read from a document the oracle refuses"
         );
+        // A set of tainted projects belongs to the two actions that carry one, and is bounded.
+        assert_eq!(
+            record.taint.is_some(),
+            matches!(
+                record.action,
+                ProtectedAction::AgentTaint | ProtectedAction::AgentReview
+            ),
+            "a taint set on the wrong action"
+        );
+        if let Some(set) = &record.taint {
+            assert!(
+                set.projects.len() <= MAX_TAINT_PROJECTS,
+                "too many projects"
+            );
+            assert!(
+                set.projects
+                    .iter()
+                    .all(|chain| chain.len() <= MAX_TAINT_DEPTH),
+                "a chain too deep"
+            );
+        }
         let written = record
             .encode()
             .expect("a record that was read can be written");
@@ -105,5 +126,37 @@ mod tests {
             tree: vec![[7; 32]; MAX_TREE],
         };
         admin_details(&summary.encode().expect("encodes"));
+    }
+
+    #[test]
+    fn a_taint_record_passes_and_so_does_one_with_its_set_cut_short() {
+        use crypthix_log::{Presence, TaintSet};
+        let record = AdminRecord {
+            action: ProtectedAction::AgentTaint,
+            answer: None,
+            presence: Presence::None,
+            approver_uid: 1000,
+            approver_program: [0; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: None,
+            previous_policy: None,
+            taint: Some(TaintSet {
+                all: true,
+                projects: vec![vec![[8; 32]; MAX_TAINT_DEPTH]; MAX_TAINT_PROJECTS],
+            }),
+        };
+        let bytes = record.encode().expect("encodes");
+        admin_details(&bytes);
+        for cut in (0..bytes.len()).step_by(7) {
+            admin_details(&bytes[..cut]);
+        }
+        let mut flipped = bytes;
+        for at in (0..flipped.len()).step_by(11) {
+            flipped[at] ^= 0x55;
+            admin_details(&flipped);
+            flipped[at] ^= 0x55;
+        }
     }
 }
