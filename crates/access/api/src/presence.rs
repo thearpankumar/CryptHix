@@ -131,7 +131,7 @@ pub enum Method {
     Polkit,
 }
 
-/// Proof that the user showed presence, made only by [`PresenceGate::verify`]: a protected
+/// Proof that the user showed presence, made only by [`PresenceGate::finish`]: a protected
 /// action takes one, so no path to it skips the check (A14).
 #[derive(Debug)]
 pub struct PresenceProof {
