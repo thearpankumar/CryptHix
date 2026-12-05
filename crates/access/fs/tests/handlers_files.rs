@@ -13,9 +13,10 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
-use common::{BLOCK, NOW, ROOT, config, owner, rig, rig_with};
+use common::{BLOCK, NOW, ROOT, config, owner, rig, rig_with, stranger};
 use crypthix_fs::attr::SetAttr;
 use crypthix_fs::backend::NodeKind;
+use crypthix_fs::decision::{Operation, Verdict};
 use crypthix_fs::errno::Errno;
 use crypthix_fs::handlers::{Existing, OpenFlags};
 
@@ -446,4 +447,41 @@ fn a_read_of_a_clean_file_asks_the_vault_and_getattr_of_a_known_file_does_not() 
         before,
         "attributes are kept with the inode"
     );
+}
+
+#[test]
+fn lookup_and_getattr_of_a_known_file_come_from_the_mounts_state_and_keep_the_class_gate() {
+    let rig = rig();
+    rig.backend.put_file("f", b"abc", false);
+    rig.backend.put_file("hidden", b"x", true);
+    rig.policy.rule(
+        "hidden",
+        &[Operation::Lookup, Operation::GetAttr],
+        Verdict::Deny,
+    );
+    let ino = rig.ino("f");
+    let stats = || rig.backend.stats.load(Ordering::SeqCst);
+    let before = stats();
+    for _ in 0..10 {
+        assert_eq!(rig.lookup(ROOT, "f"), ino);
+        assert_eq!(rig.fs.getattr(&owner(), ino).unwrap().size, 3);
+    }
+    assert_eq!(stats(), before, "no question to the vault for a known file");
+    // The gate is as before: a hidden name is answered as one that is not there, and the vault
+    // is not asked about it.
+    for _ in 0..3 {
+        assert_eq!(
+            rig.fs.lookup(&owner(), ROOT, b"hidden").map(|e| e.ino),
+            Err(Errno::ENOENT)
+        );
+    }
+    assert_eq!(stats(), before, "a denied lookup does not reach the vault");
+    // Another user is refused before anything is looked at.
+    assert!(rig.fs.lookup(&stranger(), ROOT, b"f").is_err());
+    assert_eq!(stats(), before);
+    // A change of the vault is seen: the next question is asked again.
+    rig.backend.put_file("f", b"abcdef", false);
+    rig.backend.generation.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(rig.fs.getattr(&owner(), ino).unwrap().size, 6);
+    assert!(stats() > before);
 }

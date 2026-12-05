@@ -196,7 +196,8 @@ fn a_parent_that_executes_another_file_changes_the_answer_for_its_child() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(100));
+    // A parent is read in full every quarter second (R-85 residual); the caller at every request.
+    std::thread::sleep(Duration::from_millis(400));
     let after = resolver.resolve_shared(child).unwrap();
     let _ = Command::new("kill").arg(child.to_string()).status();
     let _ = parent.kill();

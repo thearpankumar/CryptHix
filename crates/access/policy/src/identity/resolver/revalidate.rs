@@ -9,38 +9,151 @@
 //! program in the same state, since an `exec` keeps the PID and the start time.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::identity::{
-    ExeHash, ExeStat, MAX_CGROUP_LEN, MAX_STATUS_LEN, ProcStat, ProcStatus, ProcessIdentity,
+    ExeHash, ExeStat, MAX_STAT_LEN, MAX_STATUS_LEN, ProcStat, ProcStatus, ProcessIdentity,
 };
 
-use super::{Held, Resolver, read_at};
+use rustix::fs::{self, Mode, OFlags};
+
+use super::{Held, read_at};
 
 /// The most processes the cache holds descriptors for.
 pub(super) const MAX_LIVE_PROCS: usize = 128;
 /// The longest an entry is answered from the cache.
 pub(super) const MAX_LIVE_AGE: Duration = Duration::from_secs(30);
 
-/// One held process: what the resolution read of it, with the descriptors it was read through.
+/// How often a process is read in full: its control group, command line and environment, and for
+/// the caller its namespaces, and for a parent also its start, image, executable, user and
+/// tracer. At every request the caller's start time, parent, image layout, executable file,
+/// user and tracer are read, which is what an `exec`, a PID reuse, an injection through
+/// `ptrace` or a change of user shows; a parent is only checked to be running. What a full read
+/// would see sooner is a change that only makes the process more restricted than it was cached
+/// as, or one that needs a privilege (R-85 residual).
+pub(super) const FULL_RECHECK: Duration = Duration::from_millis(250);
+
+/// One held process: what the resolution read of it, with the descriptors it was read through
+/// and the `/proc` files kept open, so that a check is a few reads and no open.
 struct Live {
     held: Held,
+    stat: File,
+    status: File,
+    cgroup: Option<File>,
+    environ: Option<File>,
+    cmdline: Option<File>,
+    last_full: Instant,
     epoch: u64,
     used: u64,
 }
 
+/// Whether `file`, read from its start, holds exactly `expected` (`None`: the file was not
+/// readable and is not kept).
+fn same_bytes(file: Option<&File>, expected: Option<&[u8]>) -> bool {
+    match (file, expected) {
+        (None, None) => true,
+        (Some(file), Some(expected)) => {
+            // One byte more than was read: a longer file is a change.
+            let mut buf = vec![0_u8; expected.len() + 1];
+            file.read_at(&mut buf, 0)
+                .is_ok_and(|n| n == expected.len() && buf[..n] == *expected)
+        }
+        _ => false,
+    }
+}
+
 impl Live {
-    /// Whether the process is the one held and unchanged: the checks the resolution makes at
-    /// its end ([`Resolver::recheck`]), the control group, and for the caller its namespaces.
-    fn unchanged(&self, namespaces: bool) -> bool {
+    fn open(held: Held, epoch: u64, used: u64) -> Option<Self> {
+        let open = |name: &str| {
+            fs::openat(
+                &held.target.dir,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()
+            .map(File::from)
+        };
+        Some(Self {
+            stat: open("stat")?,
+            status: open("status")?,
+            cgroup: open("cgroup").filter(|_| held.cgroup_raw.is_some()),
+            environ: open("environ").filter(|_| held.environ.is_some()),
+            cmdline: open("cmdline").filter(|_| held.cmdline.is_some()),
+            held,
+            last_full: Instant::now(),
+            epoch,
+            used,
+        })
+    }
+
+    fn running(&self) -> bool {
+        self.held.target.ensure_running().is_ok()
+    }
+
+    /// Same start time, parent and image layout, and not a zombie.
+    fn stat_same(&self, scratch: &mut [u8]) -> bool {
         let held = &self.held;
-        Resolver::recheck(held).is_ok()
-            && read_at(&held.target.dir, "cgroup", MAX_CGROUP_LEN).ok() == held.cgroup_raw
+        self.stat
+            .read_at(&mut scratch[..=MAX_STAT_LEN], 0)
+            .ok()
+            .filter(|n| *n <= MAX_STAT_LEN)
+            .and_then(|n| ProcStat::parse(&scratch[..n]).ok())
+            .is_some_and(|now| {
+                now.start_ticks == held.stat.start_ticks
+                    && now.ppid == held.stat.ppid
+                    && now.exec_layout == held.stat.exec_layout
+                    && now.state != b'Z'
+                    && now.state != b'X'
+            })
+    }
+
+    /// Same users and tracer.
+    fn user_same(&self, scratch: &mut [u8]) -> bool {
+        let held = &self.held;
+        self.status
+            .read_at(&mut scratch[..=MAX_STATUS_LEN], 0)
+            .ok()
+            .filter(|n| *n <= MAX_STATUS_LEN)
+            .and_then(|n| ProcStatus::parse(&scratch[..n]).ok())
+            .is_some_and(|now| {
+                now.tracer_pid == held.status.tracer_pid && now.uids == held.status.uids
+            })
+    }
+
+    /// Same executable file.
+    fn exe_same(&self) -> bool {
+        let held = &self.held;
+        fs::statat(&held.target.dir, "exe", fs::AtFlags::empty())
+            .is_ok_and(|exe| (exe.st_dev, exe.st_ino) == (held.exe.dev, held.exe.ino))
+    }
+
+    /// Same control group, command line and environment, and for the caller namespaces.
+    fn rest_same(&self, namespaces: bool) -> bool {
+        let held = &self.held;
+        same_bytes(self.cgroup.as_ref(), held.cgroup_raw.as_deref())
+            && same_bytes(self.environ.as_ref(), held.environ.as_deref())
+            && same_bytes(self.cmdline.as_ref(), held.cmdline.as_deref())
             && (!namespaces || held.target.namespaces() == held.namespaces)
+    }
+
+    /// The check of a hit: the caller each time, a parent only running; every
+    /// [`FULL_RECHECK`] everything for both.
+    fn unchanged(&self, scratch: &mut [u8], caller: bool, due: bool) -> bool {
+        if !caller && !due {
+            return self.running();
+        }
+        self.running()
+            && self.stat_same(scratch)
+            && self.user_same(scratch)
+            && self.exe_same()
+            && (!due || self.rest_same(caller))
             // Gone while it was read: the answer is not trusted.
-            && held.target.ensure_running().is_ok()
+            && self.running()
     }
 }
 
@@ -62,6 +175,7 @@ pub(super) struct LiveCache {
     max_age: Duration,
     epoch: u64,
     clock: u64,
+    scratch: Vec<u8>,
 }
 
 impl std::fmt::Debug for LiveCache {
@@ -88,6 +202,7 @@ impl LiveCache {
             max_age,
             epoch: 0,
             clock: 0,
+            scratch: vec![0; MAX_STATUS_LEN + 1],
         }
     }
 
@@ -122,10 +237,18 @@ impl LiveCache {
         }
         let mut failed = None;
         for (index, (pid, epoch)) in entry.chain.iter().enumerate() {
-            let good = self
-                .procs
-                .get(pid)
-                .is_some_and(|live| live.epoch == *epoch && live.unchanged(index == 0));
+            let scratch = &mut self.scratch;
+            let good = self.procs.get_mut(pid).is_some_and(|live| {
+                if live.epoch != *epoch {
+                    return false;
+                }
+                let due = live.last_full.elapsed() >= FULL_RECHECK;
+                let ok = live.unchanged(scratch, index == 0, due);
+                if ok && due {
+                    live.last_full = Instant::now();
+                }
+                ok
+            });
             if !good {
                 failed = Some(*pid);
                 break;
@@ -191,15 +314,11 @@ impl LiveCache {
                 continue;
             }
             self.epoch += 1;
+            let Some(live) = Live::open(link, self.epoch, self.clock) else {
+                return;
+            };
             chain.push((pid, self.epoch));
-            self.procs.insert(
-                pid,
-                Live {
-                    held: link,
-                    epoch: self.epoch,
-                    used: self.clock,
-                },
-            );
+            self.procs.insert(pid, live);
         }
         let thread = thread.map(|dir| (dir, identity.pid));
         self.entries.insert(
