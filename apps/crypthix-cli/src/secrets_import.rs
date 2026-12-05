@@ -272,7 +272,7 @@ fn overwrite_and_remove(
     if item.mode & 0o200 == 0 {
         rustix::fs::fchmod(&item.handle, Mode::from_raw_mode(0o600)).map_err(|e| io(&e))?;
     }
-    let mut file = open_plain(&item.path, OFlags::WRONLY).map_err(|e| io(&e))?;
+    let mut file = open_plain(&item.path, OFlags::RDWR).map_err(|e| io(&e))?;
     let meta = file.metadata().map_err(|e| io(&e.kind()))?;
     if (meta.dev(), meta.ino()) != item.identity || !meta.is_file() || meta.nlink() != 1 {
         return Err(CliError::Failed(
