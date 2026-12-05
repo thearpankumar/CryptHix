@@ -26,8 +26,21 @@ use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::request::{ErrorCode, Request};
 use crypthix_fs::helper_client::{self, ClientError};
 use crypthix_fs::helper_proto::Status;
-use crypthix_fs::remote::{PULL_WAIT, serve};
+use crypthix_fs::remote::{COMMIT_WAIT, Limits, PULL_WAIT, serve};
 use crypthix_fs::vault_backend::{SharedVault, VaultBackend};
+
+/// The most bytes of changes one mount holds staged, over all its files: the mount process
+/// stages no more, and the key holder pulls no more in one commit.
+pub const STAGING_BYTES: u64 = 2 << 30;
+/// The largest file written through a mount, on both sides of the channel.
+pub const MAX_FILE: u64 = 2 << 30;
+/// What bounds a commit the key holder pulls from the mount process.
+pub const LIMITS: Limits = Limits {
+    pull_wait: PULL_WAIT,
+    commit_wait: COMMIT_WAIT,
+    max_file: MAX_FILE,
+    max_total: STAGING_BYTES,
+};
 
 /// How long the key holder waits for the mount process to answer an order.
 pub const MOUNT_WAIT: Duration = Duration::from_secs(10);
@@ -166,7 +179,7 @@ pub fn start(
                 .spawn(move || {
                     // Its end is noticed through `Mounted::ended`; a broken channel says
                     // nothing the caller could use.
-                    let _ = serve(&ours, &VaultBackend::new(vault, unix_seconds), PULL_WAIT);
+                    let _ = serve(&ours, &VaultBackend::new(vault, unix_seconds), &LIMITS);
                 })
                 .map_err(|_| fail(ErrorCode::Failed, "cannot start the thread of the mount"))
         });

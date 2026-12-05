@@ -13,13 +13,23 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::{MemBackend, Policy, ROOT, Shared, Steered, config, owner};
-use crypthix_api::vault_channel::{Answer, Ask, Change as WireChange, DATA, MAX_ASK};
+use crypthix_api::vault_channel::{Answer, Ask, Change as WireChange, DATA, MAX_ASK, MAX_DATA};
 use crypthix_fs::backend::{Change, FsBackend};
 use crypthix_fs::errno::Errno;
 use crypthix_fs::handlers::{Existing, FsConfig, FsCore, OpenFlags};
-use crypthix_fs::remote::{RemoteBackend, serve};
+use crypthix_fs::remote::{Limits, MAX_HEADS_BYTES, RemoteBackend, serve};
 
 const WAIT: Duration = Duration::from_secs(5);
+
+/// Limits with `pull_wait` for each read and room enough for the tests' files.
+const fn limits(pull_wait: Duration) -> Limits {
+    Limits {
+        pull_wait,
+        commit_wait: Duration::from_secs(60),
+        max_file: 8 << 20,
+        max_total: 16 << 20,
+    }
+}
 
 /// The handlers over the channel, and the key holder's side serving an in-memory vault.
 struct Split {
@@ -32,7 +42,7 @@ fn split() -> Split {
     let (mount_end, holder_end) = UnixStream::pair().unwrap();
     let backend = MemBackend::new();
     let vault = Shared(backend.clone());
-    let server = std::thread::spawn(move || serve(&holder_end, &vault, WAIT));
+    let server = std::thread::spawn(move || serve(&holder_end, &vault, &limits(WAIT)));
     let fs = FsCore::new(
         RemoteBackend::new(mount_end),
         Steered(Policy::new()),
@@ -114,10 +124,14 @@ fn a_listing_longer_than_one_answer_is_asked_for_in_pages() {
 
 /// Raw frames from a mount process that does not follow the protocol.
 fn holder() -> (UnixStream, Arc<MemBackend>, JoinHandle<std::io::Result<()>>) {
+    holder_with(limits(Duration::from_millis(300)))
+}
+
+fn holder_with(limits: Limits) -> (UnixStream, Arc<MemBackend>, JoinHandle<std::io::Result<()>>) {
     let (mount_end, holder_end) = UnixStream::pair().unwrap();
     let backend = MemBackend::new();
     let vault = Shared(backend.clone());
-    let server = std::thread::spawn(move || serve(&holder_end, &vault, Duration::from_millis(300)));
+    let server = std::thread::spawn(move || serve(&holder_end, &vault, &limits));
     mount_end.set_read_timeout(Some(WAIT)).unwrap();
     (mount_end, backend, server)
 }
@@ -202,6 +216,161 @@ fn a_commit_whose_content_does_not_come_or_is_longer_than_asked_lands_nothing() 
     frame(&mut s, &over);
     assert!(server.join().unwrap().is_err());
     assert!(!backend.exists("f"));
+}
+
+fn put_head(s: &mut UnixStream, count: u32) {
+    frame(s, &Ask::Commit(count).encode().unwrap());
+    for n in 0..count {
+        frame(
+            s,
+            &Ask::Change(WireChange::Put {
+                path: format!("f{n}").into_bytes(),
+                secret: false,
+                mode: 0o600,
+                mtime_ns: 1,
+            })
+            .encode()
+            .unwrap(),
+        );
+    }
+}
+
+/// Answers every pull with a full piece until the key holder stops asking, waiting `pace`
+/// before each; the bytes sent.
+fn feed(s: &mut UnixStream, pace: Duration) -> usize {
+    let mut sent = 0;
+    loop {
+        let mut head = [0_u8; 4];
+        if s.read_exact(&mut head).is_err() {
+            return sent;
+        }
+        let mut body = vec![0; u32::from_be_bytes(head) as usize];
+        if s.read_exact(&mut body).is_err() {
+            return sent;
+        }
+        let Ok(Answer::Pull { len, .. }) = Answer::decode(&body) else {
+            return sent;
+        };
+        std::thread::sleep(pace);
+        let mut piece = vec![DATA];
+        piece.resize(len as usize + 1, b'x');
+        if s.write_all(&u32::try_from(piece.len()).unwrap().to_be_bytes())
+            .and_then(|()| s.write_all(&piece))
+            .is_err()
+        {
+            return sent;
+        }
+        sent += len as usize;
+    }
+}
+
+#[test]
+fn a_commit_longer_than_a_file_or_the_total_may_be_ends_the_channel_and_lands_nothing() {
+    // One file past its limit.
+    let (mut s, backend, server) = holder_with(Limits {
+        max_file: 3 << 20,
+        ..limits(WAIT)
+    });
+    put_head(&mut s, 1);
+    let sent = feed(&mut s, Duration::ZERO);
+    assert!(server.join().unwrap().is_err());
+    assert!(sent <= (3 << 20) + MAX_DATA, "{sent} bytes were pulled");
+    assert!(!backend.exists("f0"));
+    // Two files each within it, past the total.
+    let (mut s, backend, server) = holder_with(Limits {
+        max_file: 3 << 20,
+        max_total: 4 << 20,
+        ..limits(WAIT)
+    });
+    put_head(&mut s, 2);
+    let feeder = std::thread::spawn(move || feed(&mut s, Duration::ZERO));
+    assert!(server.join().unwrap().is_err());
+    assert!(feeder.join().unwrap() <= (4 << 20) + MAX_DATA);
+    assert!(!backend.exists("f0") && !backend.exists("f1"));
+}
+
+#[test]
+fn a_commit_that_dribbles_within_each_wait_ends_by_its_deadline() {
+    let (mut s, backend, server) = holder_with(Limits {
+        pull_wait: Duration::from_secs(2),
+        commit_wait: Duration::from_millis(800),
+        ..limits(WAIT)
+    });
+    let started = Instant::now();
+    put_head(&mut s, 1);
+    // Each piece comes well within the wait for one read, for as long as it is asked for.
+    let feeder = std::thread::spawn(move || feed(&mut s, Duration::from_millis(100)));
+    let ended = server.join().unwrap();
+    assert!(ended.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the commit outlived its deadline: {:?}",
+        started.elapsed()
+    );
+    let _ = feeder.join();
+    assert!(!backend.exists("f0"));
+}
+
+#[test]
+fn change_heads_that_stop_coming_or_are_over_their_limit_end_the_channel() {
+    // Two heads announced, one sent: the wait for the second is bounded.
+    let (mut s, _, server) = holder();
+    frame(&mut s, &Ask::Commit(2).encode().unwrap());
+    frame(
+        &mut s,
+        &Ask::Change(WireChange::Mkdir(b"d".to_vec()))
+            .encode()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    assert!(server.join().unwrap().is_err());
+    assert!(started.elapsed() < WAIT, "the wait for a head is bounded");
+    // Heads of the longest paths, more of them than their limit holds.
+    let (mut s, backend, server) = holder_with(limits(WAIT));
+    let long = Ask::Change(WireChange::Rename {
+        from: vec![b'a'; 4096],
+        to: vec![b'b'; 4096],
+    })
+    .encode()
+    .unwrap();
+    // Past the limit by more than a socket's buffer holds, so a key holder that stops reading
+    // at the limit leaves heads unsent.
+    let count = MAX_HEADS_BYTES / long.len() + 256;
+    let writer = std::thread::spawn(move || {
+        frame(
+            &mut s,
+            &Ask::Commit(u32::try_from(count).unwrap()).encode().unwrap(),
+        );
+        (0..count).all(|_| {
+            let len = u32::try_from(long.len()).unwrap().to_be_bytes();
+            s.write_all(&len).and_then(|()| s.write_all(&long)).is_ok()
+        })
+    });
+    assert!(server.join().unwrap().is_err());
+    assert!(!writer.join().unwrap(), "the key holder read every head");
+    assert_eq!(backend.commit_count(), 0);
+}
+
+#[test]
+fn the_mount_side_sends_no_commit_whose_heads_are_over_their_limit() {
+    let change = || Change::Rename {
+        from: vec![b'a'; 4096],
+        to: vec![b'b'; 4096],
+    };
+    let count = MAX_HEADS_BYTES / 8192 + 1;
+    let (mount_end, mut holder_end) = UnixStream::pair().unwrap();
+    let remote = RemoteBackend::new(mount_end);
+    assert_eq!(
+        remote.commit((0..count).map(|_| change()).collect()),
+        Err(Errno::EIO)
+    );
+    // Nothing was sent, and the channel still serves.
+    holder_end.set_nonblocking(true).unwrap();
+    let mut byte = [0_u8; 1];
+    assert_eq!(
+        holder_end.read(&mut byte).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::WouldBlock)
+    );
 }
 
 #[test]

@@ -16,7 +16,7 @@ use crypthix_fs::backend::{Change, Child as Entry, FsBackend, NodeKind, Stat};
 use crypthix_fs::decision::Caller;
 use crypthix_fs::errno::Errno;
 use crypthix_fs::handlers::{FsConfig, FsCore, OpenFlags};
-use crypthix_fs::remote::{PULL_WAIT, RemoteBackend, serve};
+use crypthix_fs::remote::{RemoteBackend, serve};
 use crypthix_policy::identity::Resolver;
 use crypthix_policy::rules::Policy;
 use crypthixd::policy::PolicyDecision;
@@ -167,7 +167,7 @@ fn a_program_the_policy_names_is_served_and_another_is_refused_in_the_answer() {
         reads: Arc::clone(&reads),
     };
     let (mount_end, holder_end) = UnixStream::pair().expect("pair");
-    let holder = std::thread::spawn(move || serve(&holder_end, &backend, PULL_WAIT));
+    let holder = std::thread::spawn(move || serve(&holder_end, &backend, &crypthixd::mount::LIMITS));
     let fs = FsCore::new(
         RemoteBackend::new(mount_end),
         PolicyDecision::new(policy).expect("decision"),
