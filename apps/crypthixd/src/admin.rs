@@ -1187,6 +1187,8 @@ mod tests {
     /// A control group file system of three directories: `-1` is the user's with inode 7, `-2`
     /// is another user's with inode 7, `-3` is the user's with inode 8 (a reused name), the rest
     /// do not exist.
+    static FOUR_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     fn fake_dir(path: &str) -> Option<(u64, u32)> {
         let mine = rustix::process::geteuid().as_raw();
         if path.ends_with("-1.scope") {
@@ -1195,6 +1197,9 @@ mod tests {
             Some((7, mine.wrapping_add(1)))
         } else if path.ends_with("-3.scope") {
             Some((8, mine))
+        } else if path.ends_with("-4.scope") && !FOUR_GONE.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Some((9, mine))
         } else {
             None
         }
@@ -1309,6 +1314,13 @@ mod tests {
         assert!(registered(&rig, other, 8));
         assert!(!registered(&rig, other, 7), "same name, another inode");
         assert!(registered(&rig, GOOD, 7), "a live scope stays");
+        // A scope whose directory is gone is forgotten at the next registration.
+        let gone = "/app.slice/crypthix-agent-codex-4.scope";
+        assert_eq!(scope_ask(&rig, 4242, gone, 9), AdminReply::Done);
+        assert!(registered(&rig, gone, 9));
+        FOUR_GONE.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(scope_ask(&rig, 4242, other, 8), AdminReply::Done);
+        assert!(!registered(&rig, gone, 9), "an ended scope is forgotten");
     }
 
     /// An answer for every process but 0, with the given parents; the processes with the IDs of
