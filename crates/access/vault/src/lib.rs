@@ -14,10 +14,12 @@ pub mod epoch;
 pub mod error;
 pub mod flow;
 pub mod fs;
+pub mod gc;
 pub mod held;
 pub mod init;
 pub mod log;
 pub mod read;
 pub mod session;
+pub mod snapshot;
 
 pub use error::VaultError;

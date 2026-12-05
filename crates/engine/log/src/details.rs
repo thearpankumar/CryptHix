@@ -6,7 +6,7 @@ use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::ObjectId;
 
-use crate::kind::{KIND_COMMIT, KIND_PUT, KIND_ROTATE, is_grease, name};
+use crate::kind::{KIND_COMMIT, KIND_PUT, KIND_ROTATE, KIND_SNAPSHOT, is_grease, name};
 
 /// The details of a Put: `{-1 object_id, -2 object_version}` (FS-84: an object, never a path).
 ///
@@ -64,6 +64,106 @@ pub fn commit_details(changes: u64) -> Result<Vec<u8>, FormatError> {
     encoder.finish(&Limits::FORMAT_0)
 }
 
+/// The details of a Snapshot entry for a create: `{-1 1, -2 snapshot_seq, -3 root_seq,
+/// -4 pinned}`.
+///
+/// # Errors
+///
+/// `Limit` if the encoding fails (never for these values).
+pub fn snapshot_create_details(
+    seq: u64,
+    root_seq: u64,
+    pinned: bool,
+) -> Result<Vec<u8>, FormatError> {
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(SNAPSHOT_CREATE);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.uint(seq);
+            Ok(())
+        })?;
+        map.entry(-3, |e| {
+            e.uint(root_seq);
+            Ok(())
+        })?;
+        map.entry(-4, |e| {
+            e.uint(u64::from(pinned));
+            Ok(())
+        })
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
+/// The details of a Snapshot entry for a prune: `{-1 2, -2 [snapshot_seq]}`, at most 200
+/// numbers (a longer list is written as several entries).
+///
+/// # Errors
+///
+/// `Limit` for more than 200 numbers.
+pub fn snapshot_prune_details(seqs: &[u64]) -> Result<Vec<u8>, FormatError> {
+    if seqs.len() > MAX_PRUNED_PER_ENTRY {
+        return Err(FormatError::Limit);
+    }
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(SNAPSHOT_PRUNE);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.array(|items| {
+                for seq in seqs {
+                    items.uint(*seq);
+                }
+                Ok(())
+            })
+        })
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
+/// The details of a Snapshot entry for a restore: `{-1 3, -2 snapshot_seq, -3 whole,
+/// -4 changes}`; no path is named (FS-84).
+///
+/// # Errors
+///
+/// `Limit` if the encoding fails (never for these values).
+pub fn snapshot_restore_details(
+    seq: u64,
+    whole: bool,
+    changes: u64,
+) -> Result<Vec<u8>, FormatError> {
+    let mut encoder = Encoder::new();
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(SNAPSHOT_RESTORE);
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.uint(seq);
+            Ok(())
+        })?;
+        map.entry(-3, |e| {
+            e.uint(u64::from(whole));
+            Ok(())
+        })?;
+        map.entry(-4, |e| {
+            e.uint(changes);
+            Ok(())
+        })
+    })?;
+    encoder.finish(&Limits::FORMAT_0)
+}
+
+/// The most snapshot numbers one prune entry names.
+pub const MAX_PRUNED_PER_ENTRY: usize = 200;
+const SNAPSHOT_CREATE: u64 = 1;
+const SNAPSHOT_PRUNE: u64 = 2;
+const SNAPSHOT_RESTORE: u64 = 3;
+
 /// One line for a list: the name of the kind and what its details say, never a path or content.
 #[must_use]
 pub fn describe(kind: u64, details: &[u8]) -> String {
@@ -108,6 +208,36 @@ fn said(kind: u64, details: Decoder<'_>) -> Option<String> {
             let changes = map.required(-1).ok()?.uint().ok()?;
             Some(format!("Commit of {changes} changes"))
         }
+        KIND_SNAPSHOT => said_snapshot(&mut map),
+        _ => None,
+    }
+}
+
+fn said_snapshot(map: &mut crypthix_types::cbor::MapReader<'_>) -> Option<String> {
+    match map.required(-1).ok()?.uint().ok()? {
+        SNAPSHOT_CREATE => {
+            let seq = map.required(-2).ok()?.uint().ok()?;
+            let root = map.required(-3).ok()?.uint().ok()?;
+            let pinned = map.required(-4).ok()?.uint().ok()? == 1;
+            let tail = if pinned { ", pinned" } else { "" };
+            Some(format!("Snapshot {seq} created of root {root}{tail}"))
+        }
+        SNAPSHOT_PRUNE => {
+            let mut seqs = Vec::new();
+            for item in map.required(-2).ok()?.array().ok()? {
+                seqs.push(item.ok()?.uint().ok()?.to_string());
+            }
+            Some(format!("Snapshots {} pruned", seqs.join(", ")))
+        }
+        SNAPSHOT_RESTORE => {
+            let seq = map.required(-2).ok()?.uint().ok()?;
+            let whole = map.required(-3).ok()?.uint().ok()? == 1;
+            let changes = map.required(-4).ok()?.uint().ok()?;
+            let what = if whole { "the vault" } else { "a path" };
+            Some(format!(
+                "Restore of {what} from snapshot {seq} with {changes} changes"
+            ))
+        }
         _ => None,
     }
 }
@@ -115,7 +245,7 @@ fn said(kind: u64, details: Decoder<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{KIND_APPROVAL, KIND_COMMIT, KIND_PUT, KIND_ROTATE};
+    use crate::{KIND_APPROVAL, KIND_COMMIT, KIND_PUT, KIND_ROTATE, KIND_SNAPSHOT};
 
     #[test]
     fn details_are_deterministic_cbor_maps_that_describe_themselves() {
@@ -137,5 +267,37 @@ mod tests {
         assert_eq!(describe(KIND_APPROVAL, &[0xa0]), "Approval");
         assert_eq!(describe(KIND_PUT, &commit), "Put (details not understood)");
         assert_eq!(describe(KIND_PUT, &[0xff]), "Put (details not understood)");
+    }
+
+    #[test]
+    fn a_snapshot_entry_says_what_was_done_and_never_names_a_path() {
+        // E11 (v0.53): kind 6 for a create, a prune and a restore, with numbers only.
+        let create = snapshot_create_details(7, 12, true).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &create),
+            "Snapshot 7 created of root 12, pinned"
+        );
+        let plain = snapshot_create_details(8, 13, false).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &plain),
+            "Snapshot 8 created of root 13"
+        );
+        let prune = snapshot_prune_details(&[1, 2, 3]).expect("encodes");
+        assert_eq!(describe(KIND_SNAPSHOT, &prune), "Snapshots 1, 2, 3 pruned");
+        let path = snapshot_restore_details(7, false, 4).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &path),
+            "Restore of a path from snapshot 7 with 4 changes"
+        );
+        let all = snapshot_restore_details(7, true, 90).expect("encodes");
+        assert_eq!(
+            describe(KIND_SNAPSHOT, &all),
+            "Restore of the vault from snapshot 7 with 90 changes"
+        );
+        assert_eq!(describe(KIND_SNAPSHOT, &[0xff]), "Snapshot");
+        // Every list a prune can write fits the details bound.
+        let many: Vec<u64> = (u64::MAX - 199..=u64::MAX).collect();
+        let long = snapshot_prune_details(&many).expect("encodes");
+        assert!(long.len() <= crate::MAX_DETAILS_LEN, "{} bytes", long.len());
     }
 }

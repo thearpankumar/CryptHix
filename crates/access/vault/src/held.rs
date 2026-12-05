@@ -74,7 +74,7 @@ pub struct HeldVault {
     pub(crate) opened: Opened,
     pub(crate) backend: LocalBackend<RealFs>,
     pub(crate) fs: RealFs,
-    dir: VaultDir,
+    pub(crate) dir: VaultDir,
     pub(crate) lock: WriterLock,
     // Set when a write landed in the store but this vault could not follow it: what it holds is
     // behind the store, so it answers nothing more (FS-81, FS-87: fail closed).

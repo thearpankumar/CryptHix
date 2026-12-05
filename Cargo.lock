@@ -605,6 +605,7 @@ dependencies = [
  "crypthix-crypto",
  "crypthix-keys",
  "crypthix-log",
+ "crypthix-snapshot",
  "crypthix-store",
  "crypthix-testkit",
  "crypthix-types",

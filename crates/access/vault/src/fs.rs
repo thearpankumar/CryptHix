@@ -161,10 +161,20 @@ fn kind_of(entry: &EntryKind) -> FsKind {
 
 /// A file's content read from the current version, chunk by chunk, for a retag: the plaintext
 /// MAC of the whole file is checked when the last byte has been given.
-struct ChunkSource<'a> {
+pub(crate) struct ChunkSource<'a> {
     read: Option<ObjectRead<'a>>,
     chunk: Option<ChunkPlaintext>,
     at: usize,
+}
+
+impl<'a> ChunkSource<'a> {
+    pub(crate) const fn new(read: ObjectRead<'a>) -> Self {
+        Self {
+            read: Some(read),
+            chunk: None,
+            at: 0,
+        }
+    }
 }
 
 impl Read for ChunkSource<'_> {

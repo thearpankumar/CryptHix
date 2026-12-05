@@ -389,6 +389,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypthix-snapshot"
+version = "0.0.0"
+dependencies = [
+ "crypthix-crypto",
+ "crypthix-types",
+]
+
+[[package]]
 name = "crypthix-store"
 version = "0.0.0"
 dependencies = [
@@ -413,6 +421,7 @@ dependencies = [
  "crypthix-crypto",
  "crypthix-keys",
  "crypthix-log",
+ "crypthix-snapshot",
  "crypthix-store",
  "crypthix-types",
 ]

@@ -41,8 +41,14 @@ use crate::error::VaultError;
 use crate::log::{CertLookup, VaultLog, commit_failure};
 use crate::session::{DEVICE_KEY_PATH, state_after, verify_with};
 
-/// The feature bits of a new vault: `ro_compat` bit 0, the genome log (format spec 15).
-pub(crate) const LOG_FEATURES: Features = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
+/// The feature bits of a new vault: `ro_compat` bit 0, the genome log (format spec 15), and bit 1,
+/// the snapshots (format spec 14.1, v0.53). A later commit cannot add a bit (format 0 is a draft,
+/// FS-24), so a vault made before has no snapshots.
+pub(crate) const NEW_VAULT_FEATURES: Features = Features::new(
+    0,
+    1 << Features::RO_COMPAT_LOG | 1 << Features::RO_COMPAT_SNAPSHOTS,
+    0,
+);
 
 /// What a new vault is made with.
 pub struct InitParams<'a> {
@@ -161,7 +167,7 @@ pub fn init_into(
             pack_size_classes: vec![18, 19, 20, 21, 22, 23, 24],
             created_at: params.now,
             min_device_set: (set_seq, set_hash),
-            features: LOG_FEATURES,
+            features: NEW_VAULT_FEATURES,
         },
     )
     .map_err(|e| VaultError::failed("config", &e))?;
@@ -240,7 +246,7 @@ pub fn init_into(
             superseded_share_sets: Vec::new(),
         },
         min_format_version: 0,
-        features: LOG_FEATURES,
+        features: NEW_VAULT_FEATURES,
         now: params.now,
         log: Some(&log),
     };

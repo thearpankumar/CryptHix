@@ -2,6 +2,8 @@
 
 /// Put, kind 1.
 pub const KIND_PUT: u64 = 1;
+/// Snapshot, kind 6: a snapshot created, pruned or restored from (E11, ordinary quota).
+pub const KIND_SNAPSHOT: u64 = 6;
 /// Rotate, kind 3.
 pub const KIND_ROTATE: u64 = 3;
 /// `GuardAlert`, kind 8: the deny summaries of A4 are written as this kind (ordinary quota).

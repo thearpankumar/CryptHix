@@ -14,6 +14,7 @@ crypthix-crypto.workspace = true
 crypthix-core.workspace = true
 crypthix-keys.workspace = true
 crypthix-log.workspace = true
+crypthix-snapshot.workspace = true
 crypthix-store.workspace = true
 
 [dev-dependencies]
