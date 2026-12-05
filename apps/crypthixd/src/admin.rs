@@ -55,6 +55,19 @@ impl ProcApprovers {
     }
 }
 
+/// Whether a process may answer a prompt of `uid` (M-26): a real process, running as that user
+/// (its file-system user), with a controlling terminal, and a tool: never an editor, a browser or
+/// an interpreter, which is what an extension or a script run by an agent is.
+const fn is_approver(
+    pid: u32,
+    uid: u32,
+    process_uid: u32,
+    has_tty: bool,
+    kind: ProgramKind,
+) -> bool {
+    pid != 0 && process_uid == uid && has_tty && matches!(kind, ProgramKind::Tool)
+}
+
 impl Approvers for ProcApprovers {
     fn check(&self, pid: u32, uid: u32) -> Result<[u8; 32], String> {
         let identity = self
@@ -63,11 +76,13 @@ impl Approvers for ProcApprovers {
             .map_err(|_| NOT_AN_APPROVER.to_owned())?
             .resolve(pid)
             .map_err(|_| NOT_AN_APPROVER.to_owned())?;
-        if pid == 0
-            || identity.uids[3] != uid
-            || !identity.has_tty
-            || ProgramKind::of_path(&identity.exe_path) != ProgramKind::Tool
-        {
+        if !is_approver(
+            pid,
+            uid,
+            identity.uids[3],
+            identity.has_tty,
+            ProgramKind::of_path(&identity.exe_path),
+        ) {
             return Err(NOT_AN_APPROVER.to_owned());
         }
         Ok(*identity.program.hash.as_bytes())
@@ -365,6 +380,32 @@ mod tests {
 
     use super::*;
     use crypthix_fs::decision::{Caller, Decision, Operation, Verdict};
+
+    #[test]
+    fn only_a_tool_with_a_terminal_of_the_same_user_and_a_real_process_may_answer() {
+        let ok = |pid, user, tty, kind| is_approver(pid, 1000, user, tty, kind);
+        assert!(ok(7, 1000, true, ProgramKind::Tool));
+        assert!(
+            !ok(0, 1000, true, ProgramKind::Tool),
+            "no process behind the answer"
+        );
+        assert!(!ok(7, 1001, true, ProgramKind::Tool), "another user");
+        assert!(!ok(7, 0, true, ProgramKind::Tool), "root is not the user");
+        assert!(
+            !ok(7, 1000, false, ProgramKind::Tool),
+            "no terminal: a script or a service"
+        );
+        for kind in [
+            ProgramKind::Interpreter,
+            ProgramKind::Editor,
+            ProgramKind::Browser,
+        ] {
+            assert!(
+                !ok(7, 1000, true, kind),
+                "{kind:?} is never an approver (M-26)"
+            );
+        }
+    }
 
     struct Fixed(Result<[u8; 32], String>);
 
