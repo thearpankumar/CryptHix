@@ -17,6 +17,7 @@ mod policy_error;
 mod policy_file;
 mod presets;
 pub(crate) mod program_ref;
+mod signal;
 
 pub use always_rule::{AlwaysError, add_always_rule};
 pub use change::{ChangeKind, classify_change};
@@ -38,3 +39,4 @@ pub use program_ref::{
     launch_is_untrusted_for_secrets,
 };
 pub(crate) use program_ref::{program_stem, search_dir_is_protected};
+pub use signal::{Signal, dependency_file};

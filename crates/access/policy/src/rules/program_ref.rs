@@ -48,6 +48,101 @@ impl FromStr for ProgramKind {
     }
 }
 
+/// Names of editors, IDEs and Electron applications (M-26): no secrets by default.
+const EDITORS: [&[u8]; 56] = [
+    b"code",
+    b"code-oss",
+    b"code-insiders",
+    b"codium",
+    b"cursor",
+    b"windsurf",
+    b"electron",
+    b"vscodium",
+    b"zed",
+    b"zeditor",
+    b"sublime_text",
+    b"subl",
+    b"atom",
+    b"emacs",
+    b"nvim",
+    b"vim",
+    b"gvim",
+    b"hx",
+    b"idea",
+    b"pycharm",
+    b"webstorm",
+    b"clion",
+    b"goland",
+    b"rustrover",
+    b"phpstorm",
+    b"rider",
+    b"rubymine",
+    b"datagrip",
+    b"slack",
+    b"discord",
+    b"obsidian",
+    b"signal-desktop",
+    b"teams",
+    b"notion",
+    b"postman",
+    b"insomnia",
+    b"kate",
+    b"kwrite",
+    b"gedit",
+    b"gnome-text-editor",
+    b"geany",
+    b"mousepad",
+    b"helix",
+    b"micro",
+    b"nano",
+    b"kakoune",
+    b"theia",
+    b"code-tunnel",
+    b"vscode",
+    b"element-desktop",
+    b"spotify",
+    b"mattermost-desktop",
+    b"logseq",
+    b"joplin",
+    b"bitwarden",
+    b"1password",
+];
+/// Names of browsers (M-26): no secrets by default.
+const BROWSERS: [&[u8]; 32] = [
+    b"firefox",
+    b"firefox-bin",
+    b"firefox-esr",
+    b"chromium",
+    b"chromium-browser",
+    b"chrome",
+    b"google-chrome",
+    b"google-chrome-stable",
+    b"google-chrome-beta",
+    b"brave",
+    b"brave-browser",
+    b"vivaldi",
+    b"vivaldi-stable",
+    b"librewolf",
+    b"epiphany",
+    b"msedge",
+    b"microsoft-edge",
+    b"microsoft-edge-stable",
+    b"opera",
+    b"falkon",
+    b"qutebrowser",
+    b"tor-browser",
+    b"waterfox",
+    b"floorp",
+    b"thorium-browser",
+    b"ungoogled-chromium",
+    b"zen",
+    b"zen-browser",
+    b"mullvad-browser",
+    b"iceweasel",
+    b"palemoon",
+    b"midori",
+];
+
 impl ProgramKind {
     /// The kind of the program at `path`, from its file name with any version suffix taken off
     /// (`program_stem`: `python3.13t`, `gawk-5.3.1`, `lua5.4`). Only a default for a rule
@@ -56,47 +151,19 @@ impl ProgramKind {
     #[must_use]
     pub fn of_path(path: &[u8]) -> Self {
         let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
-        match program_stem(name) {
+        // Capitalised names (`Code`, `Cursor`, `Firefox`) are the same programs.
+        let lower = program_stem(name).to_ascii_lowercase();
+        match lower.as_slice() {
             b"python" | b"pypy" | b"ruby" | b"perl" | b"php" | b"lua" | b"luajit" | b"tclsh"
             | b"wish" | b"node" | b"nodejs" | b"pip" | b"julia" | b"guile" | b"deno" | b"bun"
-            | b"java" | b"jshell" | b"groovy" | b"kotlin" | b"scala" | b"dotnet" | b"go" | b"R"
-            | b"Rscript" | b"bash" | b"sh" | b"zsh" | b"fish" | b"dash" | b"ksh" | b"mksh"
+            | b"java" | b"jshell" | b"groovy" | b"kotlin" | b"scala" | b"dotnet" | b"go" | b"r"
+            | b"rscript" | b"bash" | b"sh" | b"zsh" | b"fish" | b"dash" | b"ksh" | b"mksh"
             | b"csh" | b"tcsh" | b"busybox" | b"npm" | b"npx" | b"yarn" | b"pnpm" | b"uv"
             | b"uvx" | b"pipx" | b"poetry" | b"cargo" | b"make" | b"gmake" | b"just" | b"rake"
             | b"bundle" | b"gem" | b"composer" | b"gradle" | b"mvn" | b"awk" | b"gawk"
             | b"mawk" | b"nawk" | b"expect" | b"env" | b"xargs" => ProgramKind::Interpreter,
-            b"code" | b"code-oss" | b"code-insiders" | b"codium" | b"cursor" | b"windsurf"
-            | b"electron" | b"vscodium" | b"zed" | b"zeditor" | b"sublime_text" | b"subl"
-            | b"atom" | b"emacs" | b"nvim" | b"vim" | b"gvim" | b"hx" | b"idea" | b"pycharm"
-            | b"webstorm" | b"clion" | b"goland" | b"rustrover" | b"phpstorm" | b"rider"
-            | b"rubymine" | b"datagrip" | b"slack" | b"discord" | b"obsidian"
-            | b"signal-desktop" | b"teams" | b"notion" | b"postman" | b"insomnia" => {
-                ProgramKind::Editor
-            }
-            b"firefox"
-            | b"firefox-bin"
-            | b"firefox-esr"
-            | b"chromium"
-            | b"chromium-browser"
-            | b"chrome"
-            | b"google-chrome"
-            | b"google-chrome-stable"
-            | b"google-chrome-beta"
-            | b"brave"
-            | b"brave-browser"
-            | b"vivaldi"
-            | b"vivaldi-stable"
-            | b"librewolf"
-            | b"epiphany"
-            | b"msedge"
-            | b"microsoft-edge"
-            | b"microsoft-edge-stable"
-            | b"opera"
-            | b"falkon"
-            | b"qutebrowser"
-            | b"tor-browser"
-            | b"waterfox"
-            | b"floorp" => ProgramKind::Browser,
+            name if EDITORS.contains(&name) => ProgramKind::Editor,
+            name if BROWSERS.contains(&name) => ProgramKind::Browser,
             _ => ProgramKind::Tool,
         }
     }
@@ -624,5 +691,71 @@ mod tests {
             "a protected file in a user's directory"
         );
         assert!(rule.matches_named(&caller));
+    }
+
+    #[test]
+    fn editors_electron_apps_and_browsers_of_any_case_are_never_tools() {
+        // M-26: the table must not miss the usual ones, in any capitalisation.
+        for name in [
+            "Code",
+            "CURSOR",
+            "Cursor",
+            "windsurf",
+            "kate",
+            "kwrite",
+            "gedit",
+            "gnome-text-editor",
+            "geany",
+            "mousepad",
+            "helix",
+            "micro",
+            "nano",
+            "kakoune",
+            "theia",
+            "code-tunnel",
+            "vscode",
+            "electron33",
+            "element-desktop",
+            "spotify",
+            "mattermost-desktop",
+            "logseq",
+            "joplin",
+            "bitwarden",
+            "1password",
+        ] {
+            let path = format!("/opt/app/{name}");
+            assert_eq!(
+                ProgramKind::of_path(path.as_bytes()),
+                ProgramKind::Editor,
+                "{name}"
+            );
+        }
+        for name in [
+            "Firefox",
+            "Google-Chrome",
+            "thorium-browser",
+            "ungoogled-chromium",
+            "zen",
+            "zen-browser",
+            "mullvad-browser",
+            "iceweasel",
+            "palemoon",
+            "midori",
+        ] {
+            let path = format!("/opt/app/{name}");
+            assert_eq!(
+                ProgramKind::of_path(path.as_bytes()),
+                ProgramKind::Browser,
+                "{name}"
+            );
+        }
+        for name in ["cat", "git", "ssh", "rustc", "nanoc", "microsoft-thing"] {
+            let path = format!("/usr/bin/{name}");
+            assert_eq!(
+                ProgramKind::of_path(path.as_bytes()),
+                ProgramKind::Tool,
+                "{name}"
+            );
+        }
     }
 }

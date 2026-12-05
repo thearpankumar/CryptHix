@@ -10,3 +10,4 @@ pub mod denylog;
 pub mod identity;
 pub mod prompts;
 pub mod rules;
+pub mod taint;
