@@ -521,6 +521,7 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
         &HolderRequest {
             uid: me(),
             gid: 0,
+            pid: 0,
             request: Request::Status,
         },
         &[],
@@ -543,6 +544,7 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
         &HolderRequest {
             uid: me(),
             gid: 0,
+            pid: 0,
             request: Request::Mount {
                 path: "/home/u/vault".into(),
             },

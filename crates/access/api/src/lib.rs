@@ -5,6 +5,7 @@
 //! checked before anything is allocated for what they bound. [`peer`], [`fds`] and [`client`]
 //! work on Unix sockets and exist on Linux only (backlog rule 7).
 
+pub mod admin_channel;
 #[cfg(target_os = "linux")]
 pub mod client;
 #[cfg(target_os = "linux")]

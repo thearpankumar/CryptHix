@@ -450,6 +450,7 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
             &HolderRequest {
                 uid,
                 gid: peer.gid(),
+                pid: peer.pid(),
                 request,
             },
             &borrowed,

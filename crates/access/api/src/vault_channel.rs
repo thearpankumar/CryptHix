@@ -180,10 +180,10 @@ pub enum Answer {
     },
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], InternalError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], InternalError> {
         if self.0.len() < n {
             return Err(InternalError);
         }
@@ -192,11 +192,11 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn u8(&mut self) -> Result<u8, InternalError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, InternalError> {
         Ok(self.take(1)?[0])
     }
 
-    fn flag(&mut self) -> Result<bool, InternalError> {
+    pub(crate) fn flag(&mut self) -> Result<bool, InternalError> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -204,26 +204,26 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn u16(&mut self) -> Result<u16, InternalError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, InternalError> {
         Ok(u16::from_be_bytes(
             self.take(2)?.try_into().map_err(|_| InternalError)?,
         ))
     }
 
-    fn u32(&mut self) -> Result<u32, InternalError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, InternalError> {
         Ok(u32::from_be_bytes(
             self.take(4)?.try_into().map_err(|_| InternalError)?,
         ))
     }
 
-    fn u64(&mut self) -> Result<u64, InternalError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, InternalError> {
         Ok(u64::from_be_bytes(
             self.take(8)?.try_into().map_err(|_| InternalError)?,
         ))
     }
 
     // The length is read and checked before the bytes are taken or copied.
-    fn bytes(&mut self, max: usize) -> Result<Vec<u8>, InternalError> {
+    pub(crate) fn bytes(&mut self, max: usize) -> Result<Vec<u8>, InternalError> {
         let len = usize::from(self.u16()?);
         if len > max {
             return Err(InternalError);
@@ -231,7 +231,7 @@ impl<'a> Reader<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
-    fn end(&self) -> Result<(), InternalError> {
+    pub(crate) fn end(&self) -> Result<(), InternalError> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -240,7 +240,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), InternalError> {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), InternalError> {
     if bytes.len() > max {
         return Err(InternalError);
     }
@@ -250,7 +250,7 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), Internal
     Ok(())
 }
 
-fn finish(out: Vec<u8>, max: usize) -> Result<Vec<u8>, InternalError> {
+pub(crate) fn finish(out: Vec<u8>, max: usize) -> Result<Vec<u8>, InternalError> {
     if out.len() > max {
         return Err(InternalError);
     }

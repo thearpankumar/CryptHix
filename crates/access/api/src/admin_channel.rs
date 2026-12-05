@@ -1,0 +1,526 @@
+//! The messages between the key holder and the decider for first-use prompts and protected
+//! policy changes (A3, A14, M-7, M-26).
+//!
+//! The key holder alone checks presence and writes the log, and the decider alone knows the
+//! pending prompts and reads a caller's identity from `/proc`, so an answer to a prompt takes
+//! two questions from the holder: [`AdminAsk::Prepare`], which has the decider check who asks
+//! and work out what an "always" answer would write, and, once the holder has logged that,
+//! [`AdminAsk::Commit`], which has the decider write it. Every message is fixed binary within
+//! limits, with one reading: what decodes encodes back to the same bytes.
+
+use crate::internal::InternalError;
+use crate::vault_channel::{Reader, finish, put_bytes};
+
+/// The most bytes of one message of this channel.
+pub const MAX_ADMIN: usize = 1 << 20;
+/// The most prompts one list carries.
+pub const MAX_LIST: usize = 64;
+/// The most ancestors of one prompt.
+pub const MAX_ANCESTORS: usize = 16;
+/// The longest path or executable path.
+pub const MAX_NAME: usize = 4096;
+/// The longest text of a refusal.
+pub const MAX_WHY: usize = 1024;
+/// The most denial summaries one answer carries.
+pub const MAX_SUMMARIES: usize = 128;
+/// The most bytes of one denial summary's details.
+pub const MAX_SUMMARY: usize = 1024;
+
+/// What the user answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Allow once.
+    Once,
+    /// Allow always: a rule is written.
+    Always,
+    /// Deny, for the session.
+    Deny,
+}
+
+impl Answer {
+    const fn code(self) -> u8 {
+        match self {
+            Answer::Once => 0,
+            Answer::Always => 1,
+            Answer::Deny => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Answer::Once,
+            1 => Answer::Always,
+            2 => Answer::Deny,
+            _ => return None,
+        })
+    }
+}
+
+/// What the key holder asks the decider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminAsk {
+    /// The open prompts of `uid`.
+    List {
+        /// The user.
+        uid: u32,
+    },
+    /// Check who asks and work out what `answer` to prompt `id` of `uid` would change.
+    Prepare {
+        /// The user.
+        uid: u32,
+        /// The prompt.
+        id: u64,
+        /// The answer.
+        answer: Answer,
+        /// The process that sent the answer, from the kernel's record, never from the request.
+        approver_pid: u32,
+    },
+    /// Do what [`AdminAsk::Prepare`] worked out and close the prompt.
+    Commit {
+        /// The user.
+        uid: u32,
+        /// The prompt.
+        id: u64,
+        /// The answer.
+        answer: Answer,
+    },
+    /// The hash of the policy text the log says is the current one (none if it says nothing),
+    /// which the decider holds a policy file to when it loads it (M-7).
+    Expect {
+        /// The user.
+        uid: u32,
+        /// The hash, if the log holds one.
+        policy: Option<[u8; 32]>,
+    },
+    /// The denial summaries of `uid` whose windows are over.
+    Summaries {
+        /// The user.
+        uid: u32,
+    },
+}
+
+/// One open prompt, as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRecord {
+    /// The prompt's ID.
+    pub id: u64,
+    /// How long it has been open.
+    pub age_ms: u64,
+    /// The asking process.
+    pub pid: u32,
+    /// Its start time in clock ticks.
+    pub start_ticks: u64,
+    /// Hash of its executable.
+    pub program: [u8; 32],
+    /// Its executable's path as the kernel names it.
+    pub exe_path: Vec<u8>,
+    /// The hashes of its ancestors' executables, nearest first.
+    pub tree: Vec<[u8; 32]>,
+    /// The path in the vault.
+    pub path: Vec<u8>,
+    /// The operation's code.
+    pub operation: u8,
+}
+
+/// What the decider worked out for an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    /// Hash of the program that sent the answer.
+    pub approver_program: [u8; 32],
+    /// The prompt's program, path and operation, as hashes.
+    pub subject_program: [u8; 32],
+    /// Hash of the prompt's path.
+    pub subject_path: [u8; 32],
+    /// The prompt's operation.
+    pub operation: u8,
+    /// Hash of the policy text now in force (all zero for the built-in defaults).
+    pub old_policy: [u8; 32],
+    /// Hash of the policy text an "always" answer writes (all zero for another answer).
+    pub new_policy: [u8; 32],
+}
+
+/// The decider's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminReply {
+    /// The open prompts.
+    Prompts(Vec<PromptRecord>),
+    /// What the answer changes.
+    Prepared(Prepared),
+    /// Done.
+    Done,
+    /// Refused, and why.
+    Refused(String),
+    /// The details of each denial summary, as the log holds them.
+    Summaries(Vec<Vec<u8>>),
+}
+
+fn put_name(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), InternalError> {
+    put_bytes(out, bytes, MAX_NAME)
+}
+
+fn array(r: &mut Reader<'_>) -> Result<[u8; 32], InternalError> {
+    r.take(32)?.try_into().map_err(|_| InternalError)
+}
+
+impl AdminAsk {
+    /// The bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for a value over a limit.
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let mut out = Vec::new();
+        match self {
+            AdminAsk::List { uid } => {
+                out.push(1);
+                out.extend_from_slice(&uid.to_be_bytes());
+            }
+            AdminAsk::Prepare {
+                uid,
+                id,
+                answer,
+                approver_pid,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&id.to_be_bytes());
+                out.push(answer.code());
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+            }
+            AdminAsk::Commit { uid, id, answer } => {
+                out.push(3);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&id.to_be_bytes());
+                out.push(answer.code());
+            }
+            AdminAsk::Expect { uid, policy } => {
+                out.push(4);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.push(u8::from(policy.is_some()));
+                if let Some(hash) = policy {
+                    out.extend_from_slice(hash);
+                }
+            }
+            AdminAsk::Summaries { uid } => {
+                out.push(5);
+                out.extend_from_slice(&uid.to_be_bytes());
+            }
+        }
+        finish(out, MAX_ADMIN)
+    }
+
+    /// Reads a message back.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
+        if bytes.len() > MAX_ADMIN {
+            return Err(InternalError);
+        }
+        let mut r = Reader(bytes);
+        let ask = match r.u8()? {
+            1 => AdminAsk::List { uid: r.u32()? },
+            2 => AdminAsk::Prepare {
+                uid: r.u32()?,
+                id: r.u64()?,
+                answer: Answer::from_code(r.u8()?).ok_or(InternalError)?,
+                approver_pid: r.u32()?,
+            },
+            3 => AdminAsk::Commit {
+                uid: r.u32()?,
+                id: r.u64()?,
+                answer: Answer::from_code(r.u8()?).ok_or(InternalError)?,
+            },
+            4 => {
+                let uid = r.u32()?;
+                let policy = if r.flag()? {
+                    Some(array(&mut r)?)
+                } else {
+                    None
+                };
+                AdminAsk::Expect { uid, policy }
+            }
+            5 => AdminAsk::Summaries { uid: r.u32()? },
+            _ => return Err(InternalError),
+        };
+        r.end()?;
+        Ok(ask)
+    }
+}
+
+impl AdminReply {
+    /// The bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for a value over a limit.
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let mut out = Vec::new();
+        match self {
+            AdminReply::Prompts(list) => {
+                if list.len() > MAX_LIST {
+                    return Err(InternalError);
+                }
+                out.push(1);
+                out.push(u8::try_from(list.len()).map_err(|_| InternalError)?);
+                for p in list {
+                    if p.tree.len() > MAX_ANCESTORS {
+                        return Err(InternalError);
+                    }
+                    out.extend_from_slice(&p.id.to_be_bytes());
+                    out.extend_from_slice(&p.age_ms.to_be_bytes());
+                    out.extend_from_slice(&p.pid.to_be_bytes());
+                    out.extend_from_slice(&p.start_ticks.to_be_bytes());
+                    out.extend_from_slice(&p.program);
+                    put_name(&mut out, &p.exe_path)?;
+                    out.push(u8::try_from(p.tree.len()).map_err(|_| InternalError)?);
+                    for hash in &p.tree {
+                        out.extend_from_slice(hash);
+                    }
+                    put_name(&mut out, &p.path)?;
+                    out.push(p.operation);
+                }
+            }
+            AdminReply::Prepared(p) => {
+                out.push(2);
+                out.extend_from_slice(&p.approver_program);
+                out.extend_from_slice(&p.subject_program);
+                out.extend_from_slice(&p.subject_path);
+                out.push(p.operation);
+                out.extend_from_slice(&p.old_policy);
+                out.extend_from_slice(&p.new_policy);
+            }
+            AdminReply::Done => out.push(3),
+            AdminReply::Refused(why) => {
+                out.push(4);
+                put_bytes(&mut out, why.as_bytes(), MAX_WHY)?;
+            }
+            AdminReply::Summaries(list) => {
+                if list.len() > MAX_SUMMARIES {
+                    return Err(InternalError);
+                }
+                out.push(5);
+                out.push(u8::try_from(list.len()).map_err(|_| InternalError)?);
+                for details in list {
+                    put_bytes(&mut out, details, MAX_SUMMARY)?;
+                }
+            }
+        }
+        finish(out, MAX_ADMIN)
+    }
+
+    /// Reads a message back.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
+        if bytes.len() > MAX_ADMIN {
+            return Err(InternalError);
+        }
+        let mut r = Reader(bytes);
+        let reply = match r.u8()? {
+            1 => {
+                let count = usize::from(r.u8()?);
+                if count > MAX_LIST {
+                    return Err(InternalError);
+                }
+                let mut list = Vec::new();
+                for _ in 0..count {
+                    let id = r.u64()?;
+                    let age_ms = r.u64()?;
+                    let pid = r.u32()?;
+                    let start_ticks = r.u64()?;
+                    let program = array(&mut r)?;
+                    let exe_path = r.bytes(MAX_NAME)?;
+                    let members = usize::from(r.u8()?);
+                    if members > MAX_ANCESTORS {
+                        return Err(InternalError);
+                    }
+                    let mut tree = Vec::new();
+                    for _ in 0..members {
+                        tree.push(array(&mut r)?);
+                    }
+                    list.push(PromptRecord {
+                        id,
+                        age_ms,
+                        pid,
+                        start_ticks,
+                        program,
+                        exe_path,
+                        tree,
+                        path: r.bytes(MAX_NAME)?,
+                        operation: r.u8()?,
+                    });
+                }
+                AdminReply::Prompts(list)
+            }
+            2 => AdminReply::Prepared(Prepared {
+                approver_program: array(&mut r)?,
+                subject_program: array(&mut r)?,
+                subject_path: array(&mut r)?,
+                operation: r.u8()?,
+                old_policy: array(&mut r)?,
+                new_policy: array(&mut r)?,
+            }),
+            3 => AdminReply::Done,
+            4 => AdminReply::Refused(
+                String::from_utf8(r.bytes(MAX_WHY)?).map_err(|_| InternalError)?,
+            ),
+            5 => {
+                let count = usize::from(r.u8()?);
+                if count > MAX_SUMMARIES {
+                    return Err(InternalError);
+                }
+                let mut list = Vec::new();
+                for _ in 0..count {
+                    list.push(r.bytes(MAX_SUMMARY)?);
+                }
+                AdminReply::Summaries(list)
+            }
+            _ => return Err(InternalError),
+        };
+        r.end()?;
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(n: u8) -> PromptRecord {
+        PromptRecord {
+            id: u64::from(n),
+            age_ms: 5,
+            pid: 77,
+            start_ticks: 9,
+            program: [n; 32],
+            exe_path: b"/usr/bin/tool".to_vec(),
+            tree: vec![[1; 32], [2; 32]],
+            path: b"src/a.rs".to_vec(),
+            operation: 5,
+        }
+    }
+
+    fn asks() -> Vec<AdminAsk> {
+        vec![
+            AdminAsk::List { uid: 1000 },
+            AdminAsk::Prepare {
+                uid: 1000,
+                id: u64::MAX,
+                answer: Answer::Always,
+                approver_pid: 31,
+            },
+            AdminAsk::Commit {
+                uid: 1,
+                id: 2,
+                answer: Answer::Deny,
+            },
+            AdminAsk::Expect {
+                uid: 1,
+                policy: Some([7; 32]),
+            },
+            AdminAsk::Expect {
+                uid: 1,
+                policy: None,
+            },
+            AdminAsk::Summaries { uid: 3 },
+        ]
+    }
+
+    fn replies() -> Vec<AdminReply> {
+        vec![
+            AdminReply::Prompts(vec![record(1), record(2)]),
+            AdminReply::Prompts(Vec::new()),
+            AdminReply::Prepared(Prepared {
+                approver_program: [1; 32],
+                subject_program: [2; 32],
+                subject_path: [3; 32],
+                operation: 6,
+                old_policy: [4; 32],
+                new_policy: [5; 32],
+            }),
+            AdminReply::Done,
+            AdminReply::Refused("not from a terminal".to_owned()),
+            AdminReply::Summaries(vec![vec![1, 2, 3], Vec::new()]),
+        ]
+    }
+
+    #[test]
+    fn every_message_has_one_reading_and_no_prefix_or_extra_byte_decodes() {
+        for ask in asks() {
+            let good = ask.encode().expect("fits");
+            assert_eq!(AdminAsk::decode(&good).as_ref(), Ok(&ask));
+            for n in 0..good.len() {
+                assert!(AdminAsk::decode(&good[..n]).is_err(), "{ask:?} prefix {n}");
+            }
+            let mut long = good.clone();
+            long.push(0);
+            assert!(AdminAsk::decode(&long).is_err(), "{ask:?} trailing byte");
+        }
+        for reply in replies() {
+            let good = reply.encode().expect("fits");
+            assert_eq!(AdminReply::decode(&good).as_ref(), Ok(&reply));
+            for n in 0..good.len() {
+                assert!(
+                    AdminReply::decode(&good[..n]).is_err(),
+                    "{reply:?} prefix {n}"
+                );
+            }
+            let mut long = good;
+            long.push(0);
+            assert!(AdminReply::decode(&long).is_err(), "{reply:?} trailing");
+        }
+    }
+
+    #[test]
+    fn a_flag_or_answer_that_is_not_one_of_the_protocol_is_refused() {
+        let mut expect = AdminAsk::Expect {
+            uid: 1,
+            policy: None,
+        }
+        .encode()
+        .expect("fits");
+        expect[5] = 2;
+        assert!(AdminAsk::decode(&expect).is_err());
+        let mut prepare = asks()[1].encode().expect("fits");
+        prepare[13] = 3;
+        assert!(AdminAsk::decode(&prepare).is_err());
+        assert!(AdminAsk::decode(&[9]).is_err());
+        assert!(AdminReply::decode(&[0]).is_err());
+    }
+
+    #[test]
+    fn the_limits_hold_at_their_value_and_one_above() {
+        let mut full = record(1);
+        full.exe_path = vec![b'a'; MAX_NAME];
+        full.path = vec![b'b'; MAX_NAME];
+        full.tree = vec![[0; 32]; MAX_ANCESTORS];
+        let list = vec![full.clone(); MAX_LIST];
+        let bytes = AdminReply::Prompts(list).encode().expect("fits");
+        assert!(bytes.len() <= MAX_ADMIN, "{}", bytes.len());
+        assert_eq!(
+            AdminReply::Prompts(vec![full.clone(); MAX_LIST + 1]).encode(),
+            Err(InternalError)
+        );
+        full.path.push(b'x');
+        assert_eq!(
+            AdminReply::Prompts(vec![full.clone()]).encode(),
+            Err(InternalError)
+        );
+        full.path.pop();
+        full.tree.push([0; 32]);
+        assert_eq!(AdminReply::Prompts(vec![full]).encode(), Err(InternalError));
+        assert_eq!(
+            AdminReply::Refused("x".repeat(MAX_WHY + 1)).encode(),
+            Err(InternalError)
+        );
+        assert!(AdminReply::Refused("x".repeat(MAX_WHY)).encode().is_ok());
+        assert_eq!(
+            AdminReply::Summaries(vec![Vec::new(); MAX_SUMMARIES + 1]).encode(),
+            Err(InternalError)
+        );
+    }
+}

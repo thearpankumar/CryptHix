@@ -63,6 +63,10 @@ pub struct HolderRequest {
     /// The caller's group, as the kernel recorded it at connect: a mount lets in only
     /// processes of this user and group.
     pub gid: u32,
+    /// The caller's process, from the kernel's record at connect (`SO_PEERCRED`, checked
+    /// against the pidfd on every request): the one way a protected action learns what asked,
+    /// never a field of the request (M-26). Zero where no process stands behind a request.
+    pub pid: u32,
     /// What the caller asked.
     pub request: Request,
 }
@@ -117,6 +121,7 @@ impl HolderRequest {
         let mut out = vec![VERSION];
         out.extend_from_slice(&self.uid.to_be_bytes());
         out.extend_from_slice(&self.gid.to_be_bytes());
+        out.extend_from_slice(&self.pid.to_be_bytes());
         out.push(op);
         out.push(u8::from(flag));
         out.extend_from_slice(&length.to_be_bytes());
@@ -136,6 +141,7 @@ impl HolderRequest {
         }
         let uid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
         let gid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
+        let pid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
         let op = cursor.u8()?;
         let flag = match cursor.u8()? {
             0 => false,
@@ -181,7 +187,12 @@ impl HolderRequest {
             }
             _ => return Err(InternalError),
         };
-        Ok(Self { uid, gid, request })
+        Ok(Self {
+            uid,
+            gid,
+            pid,
+            request,
+        })
     }
 }
 
@@ -379,6 +390,7 @@ mod tests {
             let message = HolderRequest {
                 uid: 1234,
                 gid: 77,
+                pid: 4242,
                 request,
             };
             assert_eq!(
@@ -393,6 +405,7 @@ mod tests {
         let good = HolderRequest {
             uid: 1,
             gid: 2,
+            pid: 0,
             request: Request::Put {
                 path: "ab".into(),
                 secret: true,
@@ -433,6 +446,7 @@ mod tests {
             HolderRequest {
                 uid: 1,
                 gid: 2,
+                pid: 0,
                 request: Request::Get {
                     path: "a".repeat(n),
                 },
@@ -563,6 +577,7 @@ mod tests {
         let base = HolderRequest {
             uid: 1,
             gid: 1,
+            pid: 0,
             request: Request::Approve {
                 id: 7,
                 decision: Decision::Once,

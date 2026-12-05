@@ -6,6 +6,7 @@
 //! encode back to byte for byte, and an answer the daemon renders is JSON that reads back to the
 //! text it was given.
 
+use crypthix_api::admin_channel::{AdminAsk, AdminReply};
 use crypthix_api::frame::{FrameError, read_frame};
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::request::{
@@ -225,6 +226,21 @@ fn check_internal(data: &[u8]) {
             assert!((1..=4095).contains(&code));
         }
     }
+    // The channel between the key holder and the decider for prompts and policy changes.
+    if let Ok(ask) = AdminAsk::decode(data) {
+        assert_eq!(
+            ask.encode().as_deref(),
+            Ok(data),
+            "an admin ask has two readings"
+        );
+    }
+    if let Ok(reply) = AdminReply::decode(data) {
+        assert_eq!(
+            reply.encode().as_deref(),
+            Ok(data),
+            "an admin reply has two readings"
+        );
+    }
     // The decider's channel: one reading, within its limits.
     if let Ok(question) = Question::decode(data) {
         assert_eq!(
@@ -342,6 +358,7 @@ mod tests {
         let request = HolderRequest {
             uid: 5,
             gid: 6,
+            pid: 0,
             request: Request::Get { path: "a".into() },
         };
         check_internal(&request.encode().expect("encodes"));

@@ -736,6 +736,7 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
             &HolderRequest {
                 uid,
                 gid: 0,
+                pid: 0,
                 request: Request::Status,
             },
             &[],
@@ -1262,6 +1263,7 @@ mod tests {
             HolderRequest {
                 uid: 1000,
                 gid: 100,
+                pid: 0,
                 request,
             },
             Vec::new(),
@@ -1380,6 +1382,7 @@ mod tests {
             HolderRequest {
                 uid: 1001,
                 gid: 100,
+                pid: 0,
                 request: Request::Unmount {
                     path: "/home/u/vault".into(),
                 },
@@ -1508,6 +1511,7 @@ mod tests {
             HolderRequest {
                 uid: 1001,
                 gid: 100,
+                pid: 0,
                 request: Request::MountStatus,
             },
             Vec::new(),
@@ -1831,6 +1835,7 @@ mod tests {
         let body = HolderRequest {
             uid,
             gid: 100,
+            pid: 0,
             request: Request::Status,
         }
         .encode()
