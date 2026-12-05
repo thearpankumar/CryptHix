@@ -179,6 +179,7 @@ pub fn run(_store_root: PathBuf) -> Result<(), String> {
                 uid,
                 gid,
                 pid: _,
+                start_ticks: _,
                 request: Request::Mount { .. },
             }) if fds.len() == 2 => {
                 let (Some(channel), Some(device)) = (fds.pop(), fds.pop()) else {

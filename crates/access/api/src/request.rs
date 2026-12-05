@@ -128,6 +128,24 @@ impl Decision {
         }
     }
 
+    /// The byte of the decision in the front's message to the key holder: 1, 2 or 3.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Decision::Once => 1,
+            Decision::Always => 2,
+            Decision::Deny => 3,
+        }
+    }
+
+    /// The decision a byte names.
+    #[must_use]
+    pub fn from_code(code: u8) -> Option<Self> {
+        [Decision::Once, Decision::Always, Decision::Deny]
+            .into_iter()
+            .find(|decision| decision.code() == code)
+    }
+
     /// The decision a word names.
     #[must_use]
     pub fn parse(word: &str) -> Option<Self> {

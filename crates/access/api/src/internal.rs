@@ -19,7 +19,7 @@ pub const MAX_FRAME: usize = 16 * 1024;
 /// The longest name of a field of a reply.
 pub const MAX_KEY: usize = 64;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 struct Cursor<'a>(&'a [u8]);
 
@@ -67,6 +67,10 @@ pub struct HolderRequest {
     /// against the pidfd on every request): the one way a protected action learns what asked,
     /// never a field of the request (M-26). Zero where no process stands behind a request.
     pub pid: u32,
+    /// The start time of that process in clock ticks, read by the front while the pidfd shows
+    /// the process alive, so that polkit is asked about one process (CVE-2013-4288). Zero where
+    /// it was not read: only an approval uses it, and a zero there is a refusal of presence.
+    pub start_ticks: u64,
     /// What the caller asked.
     pub request: Request,
 }
@@ -91,28 +95,24 @@ impl HolderRequest {
     /// [`InternalError`] for a path over [`MAX_PATH`]: nothing is written with a length that
     /// does not match its body.
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
-        let approve_text;
-        let (op, flag, path) = match &self.request {
-            Request::Status => (1_u8, false, ""),
-            Request::Unlock { recovery } => (2, *recovery, ""),
-            Request::Lock => (3, false, ""),
-            Request::Put { path, secret } => (4, *secret, path.as_str()),
-            Request::Get { path } => (5, false, path.as_str()),
-            Request::Verify => (6, false, ""),
-            Request::Rotate => (7, false, ""),
-            Request::Mount { path } => (8, false, path.as_str()),
-            Request::Unmount { path } => (9, false, path.as_str()),
-            Request::MountStatus => (10, false, ""),
-            Request::Log => (11, false, ""),
-            Request::Prompts => (12, false, ""),
+        let (op, flag, path, decision, id) = match &self.request {
+            Request::Status => (1_u8, false, "", 0, 0),
+            Request::Unlock { recovery } => (2, *recovery, "", 0, 0),
+            Request::Lock => (3, false, "", 0, 0),
+            Request::Put { path, secret } => (4, *secret, path.as_str(), 0, 0),
+            Request::Get { path } => (5, false, path.as_str(), 0, 0),
+            Request::Verify => (6, false, "", 0, 0),
+            Request::Rotate => (7, false, "", 0, 0),
+            Request::Mount { path } => (8, false, path.as_str(), 0, 0),
+            Request::Unmount { path } => (9, false, path.as_str(), 0, 0),
+            Request::MountStatus => (10, false, "", 0, 0),
+            Request::Log => (11, false, "", 0, 0),
+            Request::Prompts => (12, false, "", 0, 0),
             Request::Approve {
                 id,
                 decision,
                 polkit,
-            } => {
-                approve_text = format!("{}:{id}", decision.as_str());
-                (13, *polkit, approve_text.as_str())
-            }
+            } => (13, *polkit, "", decision.code(), *id),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -122,8 +122,11 @@ impl HolderRequest {
         out.extend_from_slice(&self.uid.to_be_bytes());
         out.extend_from_slice(&self.gid.to_be_bytes());
         out.extend_from_slice(&self.pid.to_be_bytes());
+        out.extend_from_slice(&self.start_ticks.to_be_bytes());
         out.push(op);
         out.push(u8::from(flag));
+        out.push(decision);
+        out.extend_from_slice(&id.to_be_bytes());
         out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(path.as_bytes());
         Ok(out)
@@ -142,12 +145,16 @@ impl HolderRequest {
         let uid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
         let gid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
         let pid = u32::from_be_bytes(cursor.take(4)?.try_into().map_err(|_| InternalError)?);
+        let start_ticks =
+            u64::from_be_bytes(cursor.take(8)?.try_into().map_err(|_| InternalError)?);
         let op = cursor.u8()?;
         let flag = match cursor.u8()? {
             0 => false,
             1 => true,
             _ => return Err(InternalError),
         };
+        let decision = cursor.u8()?;
+        let id = u64::from_be_bytes(cursor.take(8)?.try_into().map_err(|_| InternalError)?);
         let len = usize::from(cursor.u16()?);
         if len > MAX_PATH {
             return Err(InternalError);
@@ -156,6 +163,10 @@ impl HolderRequest {
             .map_err(|_| InternalError)?
             .to_owned();
         if !cursor.0.is_empty() {
+            return Err(InternalError);
+        }
+        // The two fields of an approval are zero in every other request: one reading only.
+        if op != 13 && (decision != 0 || id != 0) {
             return Err(InternalError);
         }
         let request = match (op, flag, path.is_empty()) {
@@ -171,12 +182,9 @@ impl HolderRequest {
             (10, false, true) => Request::MountStatus,
             (11, false, true) => Request::Log,
             (12, false, true) => Request::Prompts,
-            (13, polkit, false) => {
-                let (word, number) = path.split_once(':').ok_or(InternalError)?;
-                let decision = Decision::parse(word).ok_or(InternalError)?;
-                let id: u64 = number.parse().map_err(|_| InternalError)?;
-                // One reading only: no sign, no leading zero, nothing past the id's range.
-                if id > crate::request::MAX_ID || id.to_string() != number {
+            (13, polkit, true) => {
+                let decision = Decision::from_code(decision).ok_or(InternalError)?;
+                if id > crate::request::MAX_ID {
                     return Err(InternalError);
                 }
                 Request::Approve {
@@ -191,6 +199,7 @@ impl HolderRequest {
             uid,
             gid,
             pid,
+            start_ticks,
             request,
         })
     }
@@ -391,6 +400,7 @@ mod tests {
                 uid: 1234,
                 gid: 77,
                 pid: 4242,
+                start_ticks: 987_654,
                 request,
             };
             assert_eq!(
@@ -406,6 +416,7 @@ mod tests {
             uid: 1,
             gid: 2,
             pid: 0,
+            start_ticks: 0,
             request: Request::Put {
                 path: "ab".into(),
                 secret: true,
@@ -447,6 +458,7 @@ mod tests {
                 uid: 1,
                 gid: 2,
                 pid: 0,
+                start_ticks: 0,
                 request: Request::Get {
                     path: "a".repeat(n),
                 },
@@ -573,31 +585,51 @@ mod tests {
     }
 
     #[test]
-    fn an_approve_with_a_second_reading_of_its_id_is_refused() {
-        let base = HolderRequest {
+    fn an_approval_has_one_reading_and_its_two_fields_are_zero_in_every_other_request() {
+        let message = |request| HolderRequest {
             uid: 1,
             gid: 1,
-            pid: 0,
-            request: Request::Approve {
-                id: 7,
-                decision: Decision::Once,
-                polkit: false,
-            },
+            pid: 5,
+            start_ticks: 6,
+            request,
         };
-        let good = base.encode().expect("encodes");
-        assert_eq!(HolderRequest::decode(&good), Ok(base));
-        for text in [
-            "once:07",
-            "once:+7",
-            "once:",
-            "maybe:7",
-            "once7",
-            "once:9223372036854775808",
-        ] {
-            let mut bytes = good[..good.len() - "once:7".len() - 2].to_vec();
-            bytes.extend_from_slice(&u16::try_from(text.len()).expect("short").to_be_bytes());
-            bytes.extend_from_slice(text.as_bytes());
-            assert!(HolderRequest::decode(&bytes).is_err(), "{text}");
+        let approve = message(Request::Approve {
+            id: crate::request::MAX_ID,
+            decision: Decision::Once,
+            polkit: false,
+        });
+        let good = approve.encode().expect("encodes");
+        assert_eq!(HolderRequest::decode(&good), Ok(approve));
+        // Offsets: version 0, uid 1, gid 5, pid 9, start 13, op 21, flag 22, decision 23,
+        // id 24, length 32.
+        let with = |at: usize, bytes: &[u8]| {
+            let mut copy = good.clone();
+            copy[at..at + bytes.len()].copy_from_slice(bytes);
+            copy
+        };
+        for decision in [0, 4, 255] {
+            assert!(
+                HolderRequest::decode(&with(23, &[decision])).is_err(),
+                "{decision}"
+            );
+        }
+        assert!(
+            HolderRequest::decode(&with(24, &(crate::request::MAX_ID + 1).to_be_bytes())).is_err(),
+            "an id one over the range"
+        );
+        let mut named = good.clone();
+        named[33] = 1;
+        named.push(b'x');
+        assert!(
+            HolderRequest::decode(&named).is_err(),
+            "an approval names no path"
+        );
+        // A status with a decision or an id is not a status.
+        let status = message(Request::Status).encode().expect("encodes");
+        for (at, bytes) in [(23, 1_u8), (31, 1)] {
+            let mut copy = status.clone();
+            copy[at] = bytes;
+            assert!(HolderRequest::decode(&copy).is_err(), "byte {at}");
         }
     }
 }

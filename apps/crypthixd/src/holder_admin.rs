@@ -2,7 +2,6 @@
 //! the decider, the log writes an answer makes, the hash of the policy the log names, and the
 //! summaries of denials.
 
-use std::cell::RefCell;
 use std::fmt::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -64,16 +63,22 @@ impl Decider for AdminLink {
 
 /// The log of a vault the owner thread holds, as an answer writes it.
 pub struct VaultLedger<'a> {
-    /// The vault.
-    pub vault: &'a RefCell<&'a mut HeldVault>,
+    /// The vault, locked only for each append.
+    pub vault: &'a SharedVault,
     /// The time of the entries, in Unix seconds.
     pub now: u64,
 }
 
 impl Ledger for VaultLedger<'_> {
     fn append(&mut self, drafts: Vec<Draft>) -> Result<(), String> {
-        self.vault
-            .borrow_mut()
+        let mut guard = self
+            .vault
+            .lock()
+            .map_err(|_| "the vault was given up".to_owned())?;
+        let vault = guard
+            .as_mut()
+            .ok_or_else(|| "the vault was given up".to_owned())?;
+        vault
             .append_log(drafts, self.now)
             .map(|_| ())
             .map_err(|e| e.to_string())

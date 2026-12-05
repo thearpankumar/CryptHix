@@ -73,8 +73,9 @@ pub const fn pkcheck_answer(code: Option<i32>) -> PolkitAnswer {
     }
 }
 
-/// How long `pkcheck` may wait for the user.
-pub const POLKIT_WAIT: Duration = Duration::from_secs(120);
+/// How long `pkcheck` may wait for the user. The wait holds no lock of the vault or of the
+/// limiter, and still ends the answer's thread, so it is short.
+pub const POLKIT_WAIT: Duration = Duration::from_secs(60);
 
 /// `pkcheck` run as a child process with an empty environment, killed after [`POLKIT_WAIT`].
 pub struct Pkcheck {
@@ -178,41 +179,62 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// The check of presence: the limiter and the polkit check, behind one function.
-pub struct PresenceGate<P: PolkitCheck> {
-    limiter: PresenceLimiter,
-    polkit: P,
+/// Runs one attempt: the check that may take long (a passphrase derivation, a polkit dialog).
+/// It touches no limiter, so a caller runs it with no lock held, between
+/// [`PresenceGate::begin`] and [`PresenceGate::finish`].
+///
+/// A polkit attempt with no start time is not shown: asking polkit about a process by its ID
+/// alone is the race of CVE-2013-4288.
+#[must_use]
+pub fn run_attempt(polkit: &dyn PolkitCheck, uid: u32, attempt: &Attempt<'_>) -> Option<Method> {
+    match attempt {
+        Attempt::Passphrase(check) => check().then_some(Method::Passphrase),
+        Attempt::Polkit(subject) => (subject.start_ticks != 0
+            && subject.uid == uid
+            && polkit.check(subject) == PolkitAnswer::Authorized)
+            .then_some(Method::Polkit),
+    }
 }
 
-impl<P: PolkitCheck> PresenceGate<P> {
-    /// A gate that asks `polkit` for [`Attempt::Polkit`].
-    pub fn new(polkit: P) -> Self {
-        Self {
-            limiter: PresenceLimiter::new(),
-            polkit,
-        }
+/// The limiter of presence. An attempt is [`begin`](Self::begin) (may this user try?), run with
+/// [`run_attempt`] without the gate, and then [`finish`](Self::finish)ed (count it, and make the
+/// proof): a pending polkit dialog of one user holds nobody up.
+#[derive(Default)]
+pub struct PresenceGate {
+    limiter: PresenceLimiter,
+    /// Answers from what is not the command line, by user: these only decide how often such an
+    /// attempt is logged and never slow the user's own presence checks.
+    refusals: HashMap<u32, u32>,
+}
+
+impl PresenceGate {
+    /// A gate with nothing counted.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Checks one attempt of `uid` at `now` (milliseconds). A failure is counted and slows the
-    /// next attempt; a success clears the count.
+    /// Whether `uid` may try at `now` (milliseconds).
     ///
     /// # Errors
     ///
-    /// [`Refused::Wait`] before anything is checked when the user must wait, and
-    /// [`Refused::NotShown`] for a failed check.
-    pub fn verify(
+    /// [`Refused::Wait`] when the user must wait: nothing is then checked at all.
+    pub fn begin(&self, now: u64, uid: u32) -> Result<(), Refused> {
+        self.limiter.allow(uid, now).map_err(Refused::Wait)
+    }
+
+    /// Counts the end of an attempt `begin` allowed: a success clears the failures and makes the
+    /// proof; a failure slows the next attempt.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::NotShown`] when `method` is `None`.
+    pub fn finish(
         &mut self,
         now: u64,
         uid: u32,
-        attempt: &Attempt<'_>,
+        method: Option<Method>,
     ) -> Result<PresenceProof, Refused> {
-        self.limiter.allow(uid, now).map_err(Refused::Wait)?;
-        let method = match attempt {
-            Attempt::Passphrase(check) => check().then_some(Method::Passphrase),
-            Attempt::Polkit(subject) => (self.polkit.check(subject) == PolkitAnswer::Authorized
-                && subject.uid == uid)
-                .then_some(Method::Polkit),
-        };
         if let Some(method) = method {
             self.limiter.succeeded(uid);
             Ok(PresenceProof { method })
@@ -222,16 +244,31 @@ impl<P: PolkitCheck> PresenceGate<P> {
         }
     }
 
-    /// The failures in a row of `uid`.
+    /// The failed presence checks in a row of `uid`.
     #[must_use]
     pub fn failures(&self, uid: u32) -> u32 {
         self.limiter.failures(uid)
     }
 
-    /// Counts a failure that was not a failed check (an answer from what is not the command
-    /// line) against `uid`, and returns the failures in a row.
-    pub fn count_failure(&mut self, now: u64, uid: u32) -> u32 {
-        self.limiter.failed(uid, now)
+    /// Counts an answer that came from what is not the command line and returns how many there
+    /// were from `uid`. The count is kept apart from the failures of presence, which slow the
+    /// user down: a process that cannot show presence never locks the user out of it.
+    pub fn count_refusal(&mut self, uid: u32) -> u32 {
+        if self.refusals.len() >= MAX_USERS && !self.refusals.contains_key(&uid) {
+            let first = self.refusals.keys().next().copied();
+            if let Some(first) = first {
+                self.refusals.remove(&first);
+            }
+        }
+        let count = self.refusals.entry(uid).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    /// The refused answers of `uid` counted by [`count_refusal`](Self::count_refusal).
+    #[must_use]
+    pub fn refusals(&self, uid: u32) -> u32 {
+        self.refusals.get(&uid).copied().unwrap_or(0)
     }
 }
 
@@ -366,10 +403,22 @@ mod tests {
     #[test]
     fn the_limiter_remembers_a_bounded_number_of_users() {
         let mut limiter = PresenceLimiter::new();
-        for uid in 0..u32::try_from(MAX_USERS + 100).expect("small") {
+        let full = u32::try_from(MAX_USERS).expect("small");
+        for uid in 0..full {
             limiter.failed(uid, 0);
         }
-        assert!(limiter.users.len() <= MAX_USERS);
+        assert_eq!(limiter.users.len(), MAX_USERS, "exactly at the limit");
+        limiter.failed(full, 0);
+        assert_eq!(limiter.users.len(), MAX_USERS, "one more evicts one");
+        assert_eq!(limiter.failures(full), 1, "the newcomer is kept");
+        let mut gate = PresenceGate::new();
+        for uid in 0..full {
+            gate.count_refusal(uid);
+        }
+        assert_eq!(gate.refusals.len(), MAX_USERS);
+        gate.count_refusal(full);
+        assert_eq!(gate.refusals.len(), MAX_USERS);
+        assert_eq!(gate.refusals(full), 1);
     }
 
     #[test]
@@ -388,26 +437,79 @@ mod tests {
         }
     }
 
+    fn verify(
+        gate: &mut PresenceGate,
+        polkit: &dyn PolkitCheck,
+        now: u64,
+        uid: u32,
+        attempt: &Attempt<'_>,
+    ) -> Result<PresenceProof, Refused> {
+        gate.begin(now, uid)?;
+        let method = run_attempt(polkit, uid, attempt);
+        gate.finish(now, uid, method)
+    }
+
+    #[test]
+    fn polkit_is_never_asked_about_a_process_with_no_start_time() {
+        // CVE-2013-4288: pid alone is the racy form; an unknown start time is not shown.
+        struct Counting(std::cell::Cell<u32>);
+        impl PolkitCheck for Counting {
+            fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+                self.0.set(self.0.get() + 1);
+                PolkitAnswer::Authorized
+            }
+        }
+        let polkit = Counting(std::cell::Cell::new(0));
+        let unknown = PolkitSubject {
+            start_ticks: 0,
+            ..WHO
+        };
+        assert_eq!(run_attempt(&polkit, 1000, &Attempt::Polkit(unknown)), None);
+        assert_eq!(polkit.0.get(), 0, "polkit was not even asked");
+        assert_eq!(
+            run_attempt(&polkit, 1000, &Attempt::Polkit(WHO)),
+            Some(Method::Polkit)
+        );
+        assert_eq!(polkit.0.get(), 1);
+    }
+
+    #[test]
+    fn answers_from_what_is_not_the_command_line_never_slow_the_user() {
+        let mut gate = PresenceGate::new();
+        for n in 1..=100 {
+            assert_eq!(gate.count_refusal(1000), n);
+        }
+        assert_eq!(gate.refusals(1000), 100);
+        assert_eq!(gate.failures(1000), 0);
+        assert_eq!(
+            gate.begin(0, 1000),
+            Ok(()),
+            "the user may still try at once"
+        );
+        assert_eq!(gate.refusals(1001), 0);
+    }
+
     #[test]
     fn presence_is_shown_by_a_right_passphrase_or_polkit_and_by_nothing_else() {
         use crypthix_bus::PresenceWitness;
-        let mut gate = PresenceGate::new(Mock(PolkitAnswer::Authorized));
-        let proof = gate
-            .verify(0, 1000, &Attempt::Passphrase(&|| true))
-            .expect("shown");
+        let mock = Mock(PolkitAnswer::Authorized);
+        let mut gate = PresenceGate::new();
+        let proof =
+            verify(&mut gate, &mock, 0, 1000, &Attempt::Passphrase(&|| true)).expect("shown");
         assert_eq!(proof.method(), Method::Passphrase);
         assert!(proof.shown());
-        let proof = gate.verify(0, 1000, &Attempt::Polkit(WHO)).expect("shown");
+        let proof = verify(&mut gate, &mock, 0, 1000, &Attempt::Polkit(WHO)).expect("shown");
         assert_eq!(proof.method(), Method::Polkit);
         // Polkit about another user's process is no presence for this one.
         assert_eq!(
-            gate.verify(0, 1001, &Attempt::Polkit(WHO)).map(|_| ()),
+            verify(&mut gate, &mock, 0, 1001, &Attempt::Polkit(WHO)).map(|_| ()),
             Err(Refused::NotShown)
         );
         for answer in [PolkitAnswer::Refused, PolkitAnswer::Unavailable] {
-            let mut gate = PresenceGate::new(Mock(answer));
+            let mock = Mock(answer);
+            let mut gate = PresenceGate::new();
             assert_eq!(
-                gate.verify(0, 1000, &Attempt::Polkit(WHO)).map(|_| ()),
+                verify(&mut gate, &mock, 0, 1000, &Attempt::Polkit(WHO)).map(|_| ()),
                 Err(Refused::NotShown),
                 "{answer:?}"
             );
@@ -416,23 +518,24 @@ mod tests {
 
     #[test]
     fn failures_slow_the_next_attempt_even_a_right_one_and_a_success_clears_them() {
-        let mut gate = PresenceGate::new(Mock(PolkitAnswer::Refused));
+        let mock = Mock(PolkitAnswer::Refused);
+        let mut gate = PresenceGate::new();
         for _ in 0..FREE_FAILURES {
             assert_eq!(
-                gate.verify(0, 7, &Attempt::Passphrase(&|| false))
-                    .map(|_| ()),
+                verify(&mut gate, &mock, 0, 7, &Attempt::Passphrase(&|| false)).map(|_| ()),
                 Err(Refused::NotShown)
             );
         }
         // The next failure costs a wait, and until it is over nothing is checked at all: the
         // closure is not even run, so guessing costs no derivation.
         assert_eq!(
-            gate.verify(0, 7, &Attempt::Passphrase(&|| false))
-                .map(|_| ()),
+            verify(&mut gate, &mock, 0, 7, &Attempt::Passphrase(&|| false)).map(|_| ()),
             Err(Refused::NotShown)
         );
         let ran = std::cell::Cell::new(false);
-        let waited = gate.verify(
+        let waited = verify(
+            &mut gate,
+            &mock,
             10,
             7,
             &Attempt::Passphrase(&|| {
@@ -446,14 +549,8 @@ mod tests {
         );
         assert!(!ran.get());
         // Once it is over, the right passphrase passes and clears the count.
-        assert!(
-            gate.verify(1_000, 7, &Attempt::Passphrase(&|| true))
-                .is_ok()
-        );
-        assert!(
-            gate.verify(1_000, 7, &Attempt::Passphrase(&|| true))
-                .is_ok()
-        );
+        assert!(verify(&mut gate, &mock, 1_000, 7, &Attempt::Passphrase(&|| true)).is_ok());
+        assert!(verify(&mut gate, &mock, 1_000, 7, &Attempt::Passphrase(&|| true)).is_ok());
         // The text never says what was wrong.
         assert_eq!(Refused::NotShown.to_string(), NOT_PRESENT);
     }

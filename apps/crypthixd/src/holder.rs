@@ -8,7 +8,6 @@
 //! capability, never forks (so no key can reach a child without `exec`), and exits when its
 //! control channel closes, so keys do not outlive the daemon.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
@@ -21,11 +20,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crypthix_api::admin_channel::AdminAsk;
+use crypthix_api::admin_channel::Answer;
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::presence::{Pkcheck, PolkitSubject, PresenceGate};
-use crypthix_api::request::{Decision as Answered, ErrorCode, Field, Request};
+use crypthix_api::request::{ErrorCode, Field, Request};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_crypto::key::Passphrase;
@@ -81,7 +81,7 @@ enum Cmd {
     // that the passphrase is checked against and the log is written to (A3, A14).
     Approve {
         who: Who,
-        polkit: bool,
+        polkit: Option<PolkitSubject>,
         credential: Option<Secret>,
         reply: Sender<HolderReply>,
     },
@@ -120,7 +120,8 @@ struct Shared {
     mounts: Mutex<HashMap<u32, MountSlot>>,
     // The decider's channel for prompts and protected changes, and the check of presence (A14).
     admin: AdminLink,
-    presence: Mutex<PresenceGate<Pkcheck>>,
+    presence: Mutex<PresenceGate>,
+    polkit: Pkcheck,
     started: Instant,
 }
 
@@ -431,7 +432,7 @@ fn flush_denials(duty: &Duty, vault: &SharedVault, summary: &Arc<Mutex<Option<Su
 /// An answer to a prompt, with where its reply goes.
 struct ApproveCmd {
     who: Who,
-    polkit: bool,
+    polkit: Option<PolkitSubject>,
     credential: Option<Secret>,
     reply: Sender<HolderReply>,
 }
@@ -449,10 +450,11 @@ fn serve_approve(
         credential,
         reply,
     } = given;
-    let Some((answer, summed, behind)) = with_vault(vault, |v| {
-        let answer = approve_answer(duty, v, &who, polkit, credential.as_ref());
-        (answer, v.summary(), v.is_behind())
-    }) else {
+    // No lock of the vault is held while the answer is taken: the check of presence, the
+    // decider and the log each take it for their own step, so a polkit dialog that nobody
+    // answers stops no mount and no other request that needs the vault (A14).
+    let answer = approve_answer(duty, vault, &who, polkit, credential.as_ref());
+    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
         let _ = reply.send(unusable());
         return false;
     };
@@ -469,29 +471,27 @@ struct Duty {
     uid: u32,
 }
 
-/// Takes one answer to a prompt for the vault `v` (A3, A14).
+/// Takes one answer to a prompt for the vault (A3, A14).
+///
+/// A passphrase is checked by the unlock path under the vault's lock, which costs one key
+/// derivation (about a second) and is gated by the limiter; polkit runs with no lock at all.
 fn approve_answer(
     duty: &Duty,
-    v: &mut HeldVault,
+    vault: &SharedVault,
     who: &Who,
-    polkit: bool,
+    polkit: Option<PolkitSubject>,
     credential: Option<&Secret>,
 ) -> HolderReply {
-    let cell = RefCell::new(v);
-    let mut ledger = VaultLedger {
-        vault: &cell,
-        now: now(),
+    let mut ledger = VaultLedger { vault, now: now() };
+    let check = || {
+        credential.is_some_and(|secret| {
+            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
+        })
     };
-    let check =
-        || credential.is_some_and(|secret| cell.borrow().confirm(&secret.credential()).is_ok());
     let offer = if who.answer != crypthix_api::admin_channel::Answer::Always {
         Offer::Nothing
-    } else if polkit {
-        Offer::Polkit(PolkitSubject {
-            pid: who.pid,
-            start_ticks: holder_admin::start_ticks_of(who.pid).unwrap_or(0),
-            uid: who.uid,
-        })
+    } else if let Some(subject) = polkit {
+        Offer::Polkit(subject)
     } else {
         Offer::Passphrase(&check)
     };
@@ -499,6 +499,7 @@ fn approve_answer(
         &duty.shared.admin,
         &mut ledger,
         &duty.shared.presence,
+        &duty.shared.polkit,
         who,
         &offer,
     ) {
@@ -912,6 +913,7 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
                 uid,
                 gid: 0,
                 pid: 0,
+                start_ticks: 0,
                 request: Request::Status,
             },
             &[],
@@ -1205,17 +1207,10 @@ fn approve_request(
     shared: &Arc<Shared>,
     request: &HolderRequest,
     id: u64,
-    decision: Answered,
+    answer: Answer,
     polkit: bool,
     fd: Option<OwnedFd>,
 ) -> HolderReply {
-    use crypthix_api::admin_channel::Answer;
-    let answer = match decision {
-        Answered::Once => Answer::Once,
-        Answered::Always => Answer::Always,
-        Answered::Deny => Answer::Deny,
-        _ => return fail(ErrorCode::Usage, "unknown answer"),
-    };
     let credential = match fd {
         Some(fd) => {
             if !is_pipe(&fd) {
@@ -1235,6 +1230,14 @@ fn approve_request(
         answer,
         now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
+    // The process polkit is asked about: the kernel's record of the caller and the start time
+    // the front read while its pidfd showed the process alive. A caller whose start time is
+    // not known (zero) is never authorised by polkit (CVE-2013-4288).
+    let polkit = polkit.then_some(PolkitSubject {
+        pid: request.pid,
+        start_ticks: request.start_ticks,
+        uid: request.uid,
+    });
     ask(shared, request.uid, |reply| Cmd::Approve {
         who,
         polkit,
@@ -1363,7 +1366,8 @@ pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
         helper,
         mounts: Mutex::new(HashMap::new()),
         admin: AdminLink::default(),
-        presence: Mutex::new(PresenceGate::new(Pkcheck::new(PKCHECK))),
+        presence: Mutex::new(PresenceGate::new()),
+        polkit: Pkcheck::new(PKCHECK),
         started: Instant::now(),
     });
     loop {
@@ -1462,7 +1466,8 @@ mod tests {
             helper,
             mounts: Mutex::new(HashMap::new()),
             admin: AdminLink::default(),
-            presence: Mutex::new(PresenceGate::new(Pkcheck::new("/nonexistent/pkcheck"))),
+            presence: Mutex::new(PresenceGate::new()),
+            polkit: Pkcheck::new("/nonexistent/pkcheck"),
             started: Instant::now(),
         })
     }
@@ -1504,6 +1509,7 @@ mod tests {
                 uid: 1000,
                 gid: 100,
                 pid: 0,
+                start_ticks: 0,
                 request,
             },
             Vec::new(),
@@ -1623,6 +1629,7 @@ mod tests {
                 uid: 1001,
                 gid: 100,
                 pid: 0,
+                start_ticks: 0,
                 request: Request::Unmount {
                     path: "/home/u/vault".into(),
                 },
@@ -1727,7 +1734,8 @@ mod tests {
             helper: socket,
             mounts: Mutex::new(HashMap::new()),
             admin: AdminLink::default(),
-            presence: Mutex::new(PresenceGate::new(Pkcheck::new("/nonexistent/pkcheck"))),
+            presence: Mutex::new(PresenceGate::new()),
+            polkit: Pkcheck::new("/nonexistent/pkcheck"),
             started: Instant::now(),
         });
         let _owners = (
@@ -1755,6 +1763,7 @@ mod tests {
                 uid: 1001,
                 gid: 100,
                 pid: 0,
+                start_ticks: 0,
                 request: Request::MountStatus,
             },
             Vec::new(),
@@ -2079,6 +2088,7 @@ mod tests {
             uid,
             gid: 100,
             pid: 0,
+            start_ticks: 0,
             request: Request::Status,
         }
         .encode()
@@ -2102,7 +2112,8 @@ mod tests {
             helper: PathBuf::from("/nonexistent/helper.sock"),
             mounts: Mutex::new(HashMap::new()),
             admin: AdminLink::default(),
-            presence: Mutex::new(PresenceGate::new(Pkcheck::new("/nonexistent/pkcheck"))),
+            presence: Mutex::new(PresenceGate::new()),
+            polkit: Pkcheck::new("/nonexistent/pkcheck"),
             started: Instant::now(),
         });
         let start = || {

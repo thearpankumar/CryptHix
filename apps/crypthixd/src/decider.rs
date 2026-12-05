@@ -297,8 +297,10 @@ pub struct AskedDecision {
 }
 
 /// The opens one mount lets wait for an answer at once: one fewer than the threads that read
-/// its requests, so a thread is always free for the others (A3).
-pub const MAX_WAITING: usize = crypthix_fs::fuse::SESSION_THREADS - 1;
+/// its requests, so a thread is always free for the others (A3). The decider names nothing of
+/// the kernel's parser, so the number is written here and `tests/process.rs` holds it to the
+/// session's thread count.
+pub const MAX_WAITING: usize = 3;
 
 /// How often a held-open request asks again while its prompt is open.
 const POLL: Duration = Duration::from_millis(250);
@@ -660,7 +662,7 @@ mod tests {
     fn the_admin_channel_answers_the_key_holder_and_ends_on_a_message_that_is_not_its_own() {
         struct No;
         impl crate::admin::Approvers for No {
-            fn check(&self, _: u32, _: u32) -> Result<[u8; 32], String> {
+            fn check(&self, _: u32, _: u32) -> Result<crate::admin::Approver, String> {
                 Err("no".to_owned())
             }
         }

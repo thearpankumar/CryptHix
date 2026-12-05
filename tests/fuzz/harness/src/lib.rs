@@ -6,6 +6,7 @@
 //! cargo-fuzz binaries in `tests/fuzz/fuzz_targets` only call these, and `tests/replay.rs` runs
 //! them on every vector input and saved regression on stable Rust.
 
+mod admin_details;
 mod api_message;
 mod candidate_read;
 mod cbor_differential;
@@ -51,6 +52,7 @@ mod trust_open;
 mod vault_read;
 mod verifying_key;
 
+pub use admin_details::admin_details;
 pub use api_message::{api_message, check as api_message_check};
 pub use candidate_read::candidate_read;
 pub use cbor_differential::{SMALL, cbor_differential};

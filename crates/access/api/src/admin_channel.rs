@@ -26,35 +26,8 @@ pub const MAX_SUMMARIES: usize = 128;
 /// The most bytes of one denial summary's details.
 pub const MAX_SUMMARY: usize = 1024;
 
-/// What the user answered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
-    /// Allow once.
-    Once,
-    /// Allow always: a rule is written.
-    Always,
-    /// Deny, for the session.
-    Deny,
-}
-
-impl Answer {
-    const fn code(self) -> u8 {
-        match self {
-            Answer::Once => 0,
-            Answer::Always => 1,
-            Answer::Deny => 2,
-        }
-    }
-
-    const fn from_code(code: u8) -> Option<Self> {
-        Some(match code {
-            0 => Answer::Once,
-            1 => Answer::Always,
-            2 => Answer::Deny,
-            _ => return None,
-        })
-    }
-}
+/// What the user answered: the one type of the request, the key holder and the decider.
+pub use crate::request::Decision as Answer;
 
 /// What the key holder asks the decider.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -500,8 +473,10 @@ mod tests {
         expect[5] = 2;
         assert!(AdminAsk::decode(&expect).is_err());
         let mut prepare = asks()[1].encode().expect("fits");
-        prepare[13] = 3;
-        assert!(AdminAsk::decode(&prepare).is_err());
+        for answer in [0, 4, 255] {
+            prepare[13] = answer;
+            assert!(AdminAsk::decode(&prepare).is_err(), "{answer}");
+        }
         assert!(AdminAsk::decode(&[9]).is_err());
         assert!(AdminReply::decode(&[0]).is_err());
     }

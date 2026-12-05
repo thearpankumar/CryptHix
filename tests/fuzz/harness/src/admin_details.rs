@@ -1,0 +1,108 @@
+//! The sealed details of the approvals, policy changes and deny summaries of the genome log, on
+//! hostile bytes (FS-84, FS-09, FS-20, M-31).
+
+use crypthix_log::{
+    AdminRecord, DenySummary, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, MAX_TREE,
+    describe_admin,
+};
+
+use crate::oracle::{OracleLimits, accepts};
+
+/// Reads `data` as the details of a kind 15 or 18 entry and as those of a deny summary, and
+/// checks what each is.
+///
+/// # Panics
+///
+/// If details that read are not a document the minicbor oracle accepts, do not write and read
+/// back as themselves, or write longer than they were read (a writer only drops unknown
+/// keys); if a summary names more than 16 tree members; if a record and a summary both read
+/// from the same bytes; or if a reader panics.
+pub fn admin_details(data: &[u8]) {
+    let record = AdminRecord::decode(data);
+    let summary = DenySummary::decode(data);
+    assert!(
+        record.is_err() || summary.is_err(),
+        "one map read as a record and as a summary"
+    );
+    if let Ok(record) = &record {
+        assert!(
+            accepts(data, &OracleLimits::FS_11),
+            "a record read from a document the oracle refuses"
+        );
+        let written = record
+            .encode()
+            .expect("a record that was read can be written");
+        assert!(written.len() <= data.len(), "a written record grew");
+        assert_eq!(
+            AdminRecord::decode(&written).as_ref(),
+            Ok(record),
+            "a record does not survive a write"
+        );
+    }
+    if let Ok(summary) = &summary {
+        assert!(
+            accepts(data, &OracleLimits::FS_11),
+            "a summary read from a document the oracle refuses"
+        );
+        assert!(summary.tree.len() <= MAX_TREE, "a tree over the limit");
+        let written = summary
+            .encode()
+            .expect("a summary that was read can be written");
+        assert!(written.len() <= data.len(), "a written summary grew");
+        assert_eq!(
+            DenySummary::decode(&written).as_ref(),
+            Ok(summary),
+            "a summary does not survive a write"
+        );
+    }
+    // A line of a list is made for what decodes and for nothing else.
+    for kind in [KIND_APPROVAL, KIND_POLICY_CHANGE, KIND_GUARD_ALERT, 1] {
+        let line = describe_admin(kind, data);
+        let reads = match kind {
+            KIND_APPROVAL | KIND_POLICY_CHANGE => record.is_ok(),
+            KIND_GUARD_ALERT => record.is_ok() || summary.is_ok(),
+            _ => false,
+        };
+        assert_eq!(line.is_some(), reads, "a line for details that do not read");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_and_garbage_read_as_nothing() {
+        admin_details(&[]);
+        admin_details(&[0xa0]);
+        admin_details(&[0xff; 64]);
+    }
+
+    #[test]
+    fn a_record_and_a_summary_pass() {
+        use crypthix_log::{Answer, Presence, ProtectedAction};
+        let record = AdminRecord {
+            action: ProtectedAction::AlwaysApproval,
+            answer: Some(Answer::Always),
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: Some([2; 32]),
+            subject_path: Some([3; 32]),
+            operation: Some(5),
+            policy: Some([4; 32]),
+            previous_policy: None,
+        };
+        admin_details(&record.encode().expect("encodes"));
+        let summary = DenySummary {
+            program: [5; 32],
+            path: [6; 32],
+            operation: 5,
+            count: 3,
+            since: 1,
+            until: 2,
+            tree: vec![[7; 32]; MAX_TREE],
+        };
+        admin_details(&summary.encode().expect("encodes"));
+    }
+}

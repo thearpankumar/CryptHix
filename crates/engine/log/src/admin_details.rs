@@ -284,6 +284,8 @@ impl AdminRecord {
         let policy_after = hash(-9)?;
         let policy_before = hash(-10)?;
         let operation = map.optional(-8)?.map(small).transpose()?;
+        // An unknown critical key is refused (FS-09, FS-20); an unknown non-critical one is not.
+        let _ignored = map.finish()?;
         Ok(Self {
             action,
             answer,
@@ -376,6 +378,7 @@ impl DenySummary {
             }
             tree.push(item?.bytes_exact::<32>()?);
         }
+        let _ignored = map.finish()?;
         Ok(Self {
             program,
             path,
@@ -574,5 +577,95 @@ mod tests {
         assert_eq!(class_of(KIND_GUARD_ALERT), Class::Ordinary);
         assert_eq!(class_of(KIND_APPROVAL), Class::Protected);
         assert_eq!(class_of(KIND_POLICY_CHANGE), Class::Protected);
+    }
+
+    /// `bytes` (a map of fewer than 24 entries) with the pair `key value` added: at the front
+    /// for a non-negative key, which sorts first, at the end for the next negative one.
+    fn with_pair(bytes: &[u8], front: bool, key: u8, value: u8) -> Vec<u8> {
+        assert!(
+            bytes[0] & 0xe0 == 0xa0 && bytes[0] & 0x1f < 23,
+            "a short map"
+        );
+        let mut out = vec![bytes[0] + 1];
+        if front {
+            out.extend_from_slice(&[key, value]);
+            out.extend_from_slice(&bytes[1..]);
+        } else {
+            out.extend_from_slice(&bytes[1..]);
+            out.extend_from_slice(&[key, value]);
+        }
+        out
+    }
+
+    #[test]
+    fn an_unknown_critical_key_is_refused_and_an_unknown_ordinary_one_is_ignored() {
+        // FS-09, FS-20: -11 is one past the last key of a record, -9 one past a summary's.
+        let bytes = record().encode().expect("encodes");
+        assert_eq!(
+            AdminRecord::decode(&with_pair(&bytes, false, 0x2a, 1)),
+            Err(FormatError::UnknownCritical)
+        );
+        assert_eq!(
+            AdminRecord::decode(&with_pair(&bytes, true, 0x0b, 1)).expect("ignored"),
+            record()
+        );
+        let summary = DenySummary {
+            program: [5; 32],
+            path: [6; 32],
+            operation: 3,
+            count: 4,
+            since: 1,
+            until: 2,
+            tree: Vec::new(),
+        };
+        let bytes = summary.encode().expect("encodes");
+        assert_eq!(
+            DenySummary::decode(&with_pair(&bytes, false, 0x28, 1)),
+            Err(FormatError::UnknownCritical)
+        );
+        assert_eq!(
+            DenySummary::decode(&with_pair(&bytes, true, 0x0b, 1)).expect("ignored"),
+            summary
+        );
+        // A line of a list never shows what does not decode.
+        assert!(describe_admin(KIND_GUARD_ALERT, &with_pair(&bytes, false, 0x28, 1)).is_none());
+    }
+
+    #[test]
+    fn a_summary_tree_of_the_limit_is_read_and_one_over_is_refused() {
+        let at = |n: usize| {
+            let mut bytes = DenySummary {
+                program: [5; 32],
+                path: [6; 32],
+                operation: 3,
+                count: 1,
+                since: 1,
+                until: 2,
+                tree: vec![[7; 32]; MAX_TREE],
+            }
+            .encode()
+            .expect("encodes");
+            // Rebuild the array with n members: the array head is the byte before the members.
+            let head = bytes.len() - MAX_TREE * 34 - 1;
+            assert_eq!(bytes[head], 0x80 | u8::try_from(MAX_TREE).expect("small"));
+            bytes.truncate(head);
+            bytes.push(0x80 | u8::try_from(n).expect("small"));
+            for _ in 0..n {
+                bytes.extend_from_slice(&[0x58, 0x20]);
+                bytes.extend_from_slice(&[7; 32]);
+            }
+            bytes
+        };
+        assert_eq!(
+            DenySummary::decode(&at(MAX_TREE))
+                .expect("at the limit")
+                .tree
+                .len(),
+            MAX_TREE
+        );
+        assert_eq!(
+            DenySummary::decode(&at(MAX_TREE + 1)),
+            Err(FormatError::Limit)
+        );
     }
 }

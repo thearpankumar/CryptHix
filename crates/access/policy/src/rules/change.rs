@@ -90,6 +90,7 @@ fn only_tightens(old: &RawPolicy, new: &RawPolicy) -> bool {
                 let ok = class_ok
                     && now.project == was.project
                     && (!now.editor_secrets || was.editor_secrets)
+                    && (now.read_only || !was.read_only)
                     && subset(&now.allow, &was.allow)
                     && subset(&now.steering_write, &was.steering_write)
                     && subset(&was.deny, &now.deny)
@@ -108,6 +109,7 @@ fn only_tightens(old: &RawPolicy, new: &RawPolicy) -> bool {
                 && now.ask.is_empty()
                 && now.steering_write.is_empty()
                 && !now.editor_secrets
+                && !now.read_only
                 && (now.class.is_none() || secret(now.class.as_deref())))
     })
 }
@@ -245,5 +247,14 @@ mod tests {
         assert_eq!(kind(&text(mcp), &text("")), ChangeKind::Tightening);
         assert_eq!(kind(&text(""), &text(mcp)), ChangeKind::Loosening);
         assert_eq!(kind(&text(mcp), &text(mcp)), ChangeKind::Unchanged);
+    }
+
+    #[test]
+    fn making_a_grant_read_only_tightens_and_dropping_it_loosens() {
+        let wide = text(A1);
+        let narrow = text(&format!("{A1}read_only = true\n"));
+        assert_eq!(kind(&wide, &narrow), ChangeKind::Tightening);
+        assert_eq!(kind(&narrow, &wide), ChangeKind::Loosening);
+        assert_eq!(kind("", &narrow), ChangeKind::Loosening);
     }
 }

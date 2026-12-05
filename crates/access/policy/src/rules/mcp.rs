@@ -59,6 +59,7 @@ pub(super) fn compile_profile(
             deny: Vec::new(),
             ask: Vec::new(),
             steering_write: Vec::new(),
+            read_only: false,
             class: Some(PathClass::Secret),
             project: None,
             editor_secrets: false,

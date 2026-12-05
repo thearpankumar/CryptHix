@@ -359,6 +359,7 @@ mod tests {
             uid: 5,
             gid: 6,
             pid: 0,
+            start_ticks: 0,
             request: Request::Get { path: "a".into() },
         };
         check_internal(&request.encode().expect("encodes"));

@@ -25,6 +25,8 @@ pub enum SeedTarget {
     FuseRequest,
     /// A mode byte, then a request of the root helper or a mount table.
     HelperRequest,
+    /// The details of an approval, a policy change or a deny summary of the genome log (CBOR).
+    AdminDetails,
     /// A CX-AEAD sealed field.
     Sealed,
     /// An Ed25519 public key, signature and message.
@@ -108,6 +110,7 @@ impl SeedTarget {
             SeedTarget::ApiMessage => &["api_message"],
             SeedTarget::FuseRequest => &["fuse_request"],
             SeedTarget::HelperRequest => &["helper_request"],
+            SeedTarget::AdminDetails => &["admin_details"],
             SeedTarget::Config => &["config_toml"],
             SeedTarget::Sealed => &["cx_open", "data_blob_open"],
             SeedTarget::Signed => &["verifying_key"],
@@ -688,6 +691,84 @@ garbage\n";
     }
 }
 
+/// The seeds of the `admin_details` target: the details of an approval, of a refused attempt and
+/// of a deny summary, written by hand as canonical CBOR, each limit at its value and one over,
+/// and the unknown keys that must be refused or ignored.
+fn admin_seeds(out: &mut Vec<Seed>) {
+    // A byte string of 32 bytes: head 0x58 0x20, then the bytes.
+    let hash = |b: &mut Vec<u8>, key: u8, fill: u8| {
+        b.extend_from_slice(&[key, 0x58, 0x20]);
+        b.extend_from_slice(&[fill; 32]);
+    };
+    // {-1 action, -2 presence, -3 uid 1000, -4 program, [-5 answer, -6 program, -7 path,
+    // -8 operation, -9 policy]}
+    let record = |action: u8, presence: u8, full: bool| {
+        let mut b = vec![
+            0xa0 | if full { 9 } else { 4 },
+            0x20,
+            action,
+            0x21,
+            presence,
+        ];
+        b.extend_from_slice(&[0x22, 0x19, 0x03, 0xe8]);
+        hash(&mut b, 0x23, 1);
+        if full {
+            b.extend_from_slice(&[0x24, 2]);
+            hash(&mut b, 0x25, 2);
+            hash(&mut b, 0x26, 3);
+            b.extend_from_slice(&[0x27, 5]);
+            hash(&mut b, 0x28, 4);
+        }
+        b
+    };
+    // {-1 1, -2 program, -3 path, -4 operation, -5 count, -6 since, -7 until, -8 [tree]}
+    let summary = |members: u8| {
+        let mut b = vec![0xa8, 0x20, 1];
+        hash(&mut b, 0x21, 5);
+        hash(&mut b, 0x22, 6);
+        b.extend_from_slice(&[0x23, 3, 0x24, 4, 0x25, 1, 0x26, 2, 0x27, 0x80 | members]);
+        for _ in 0..members {
+            b.extend_from_slice(&[0x58, 0x20]);
+            b.extend_from_slice(&[7; 32]);
+        }
+        b
+    };
+    // The same maps with one pair more: -11 (critical) at the end, or 11 (ordinary) at the front.
+    let with = |bytes: &[u8], front: bool| {
+        let mut b = vec![bytes[0] + 1];
+        if front {
+            b.extend_from_slice(&[0x0b, 1]);
+            b.extend_from_slice(&bytes[1..]);
+        } else {
+            b.extend_from_slice(&bytes[1..]);
+            b.extend_from_slice(&[0x2a, 1]);
+        }
+        b
+    };
+    let full = record(3, 1, true);
+    let tree = summary(16);
+    for (name, bytes) in [
+        ("approval", full.clone()),
+        ("once-no-presence", record(9, 0, false)),
+        ("unknown-action", record(10, 1, false)),
+        ("unknown-presence", record(3, 3, false)),
+        ("record-unknown-critical", with(&full, false)),
+        ("record-unknown-ordinary", with(&full, true)),
+        ("summary", summary(0)),
+        ("summary-tree-16", tree.clone()),
+        ("summary-tree-17", summary(17)),
+        ("summary-unknown-critical", with(&tree, false)),
+        ("summary-unknown-ordinary", with(&tree, true)),
+        ("empty-map", vec![0xa0]),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::AdminDetails,
+            name: format!("admin-{name}"),
+            bytes,
+        });
+    }
+}
+
 /// The seeds of the API target: the requests, the answers a caller reads and the messages between
 /// the daemon's two processes.
 fn api_seeds(out: &mut Vec<Seed>) {
@@ -837,6 +918,7 @@ fn fixed_seeds() -> Vec<Seed> {
     api_seeds(&mut out);
     fuse_seeds(&mut out);
     helper_seeds(&mut out);
+    admin_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,

@@ -1,7 +1,7 @@
 //! What a prompt is about: the resolved program, its process tree, the path and the operation.
 
-/// The most ancestors a prompt shows.
-pub const MAX_TREE: usize = 16;
+/// The most ancestors a prompt shows: the limit of the log's deny summary, which names them.
+pub use crypthix_log::MAX_TREE;
 /// The longest path a prompt holds; a longer one is refused before it is kept.
 pub const MAX_PROMPT_PATH: usize = 4096;
 

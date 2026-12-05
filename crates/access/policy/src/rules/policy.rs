@@ -40,6 +40,8 @@ pub(super) struct Rule {
     pub(super) deny: Vec<ProgramRef>,
     pub(super) ask: Vec<ProgramRef>,
     pub(super) steering_write: Vec<ProgramRef>,
+    /// Whether the grants of `allow` stop short of writes (an "always" answer to a read).
+    pub(super) read_only: bool,
     pub(super) class: Option<PathClass>,
     /// The project root, folded, that an interpreter's grant is bound to.
     pub(super) project: Option<Vec<u8>>,
@@ -118,6 +120,8 @@ pub(super) struct RawRule {
     pub(super) project: Option<String>,
     #[serde(default)]
     pub(super) editor_secrets: bool,
+    #[serde(default)]
+    pub(super) read_only: bool,
 }
 
 /// Reads a sequence and stops, before it keeps more, at `max` items.
@@ -360,6 +364,7 @@ impl Policy {
             deny: named(&raw.deny)?,
             ask: named(&raw.ask)?,
             steering_write: named(&raw.steering_write)?,
+            read_only: raw.read_only,
             class,
             project,
             editor_secrets: raw.editor_secrets,

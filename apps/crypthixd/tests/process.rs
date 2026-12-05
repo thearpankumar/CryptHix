@@ -461,6 +461,13 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
             &decider[at..at + 30]
         );
     }
+    assert!(
+        decider.contains(&format!(
+            "pub const MAX_WAITING: usize = {};",
+            crypthix_fs::fuse::SESSION_THREADS - 1
+        )),
+        "MAX_WAITING is one fewer than the session's threads"
+    );
     assert!(main.contains("Some(\"decider\") => Some(decider::run)"));
     assert!(main.contains("Some(\"key-holder\") => Some(holder::run)"));
     assert!(main.contains("Some(\"mount-server\") => Some(mountproc::run)"));
@@ -522,6 +529,7 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
             uid: me(),
             gid: 0,
             pid: 0,
+            start_ticks: 0,
             request: Request::Status,
         },
         &[],
@@ -545,6 +553,7 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
             uid: me(),
             gid: 0,
             pid: 0,
+            start_ticks: 0,
             request: Request::Mount {
                 path: "/home/u/vault".into(),
             },

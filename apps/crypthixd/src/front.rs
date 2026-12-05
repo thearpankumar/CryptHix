@@ -446,11 +446,19 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
         let Some(session) = &link else { return };
         let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
         let is_status = request == Request::Status;
+        // An approval is by a process polkit may be asked about: its start time is read here,
+        // right after the pidfd showed it alive (CVE-2013-4288), never later in the holder.
+        let start_ticks = if matches!(request, Request::Approve { .. }) {
+            crate::holder_admin::start_ticks_of(peer.pid()).unwrap_or(0)
+        } else {
+            0
+        };
         let mut reply = match session.call(
             &HolderRequest {
                 uid,
                 gid: peer.gid(),
                 pid: peer.pid(),
+                start_ticks,
                 request,
             },
             &borrowed,

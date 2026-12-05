@@ -124,6 +124,7 @@ impl Policy {
             } else if let Some(grant) = rule
                 .allow
                 .iter()
+                .filter(|_| !(rule.read_only && operation == Operation::Write))
                 .find(|grant| grant.program.matches_named(caller))
             {
                 match Self::grant_applies(rule, grant, caller, path, class) {

@@ -97,6 +97,7 @@ pub(super) fn rules() -> Vec<Rule> {
                 deny: Vec::new(),
                 ask: Vec::new(),
                 steering_write: Vec::new(),
+                read_only: false,
                 class: None,
                 project: None,
                 editor_secrets: false,

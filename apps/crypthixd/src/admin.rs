@@ -18,26 +18,41 @@ use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution};
 use crypthix_policy::rules::{
-    ChangeKind, Policy, ProgramKind, add_always_rule, classify_change, policy_hash,
+    ChangeKind, Policy, ProgramKind, add_always_rule, classify_change, launch_is_untrusted,
+    policy_hash,
 };
 
 use crate::policy::PolicyDecision;
 use crate::prompts::PromptState;
 
+/// The code of a write in a prompt ([`crate::policy`]'s operation codes).
+const WRITE_CODE: u8 = 6;
+
 /// Who may answer a prompt.
 pub trait Approvers: Send + Sync {
-    /// The hash of the program of process `pid`, if it may answer prompts of user `uid`.
+    /// The program of process `pid` and the processes it descends from, if it may answer
+    /// prompts of user `uid`.
     ///
     /// # Errors
     ///
     /// The reason it may not, in words for the user.
-    fn check(&self, pid: u32, uid: u32) -> Result<[u8; 32], String>;
+    fn check(&self, pid: u32, uid: u32) -> Result<Approver, String>;
+}
+
+/// A process that may answer.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Approver {
+    /// The hash of its program.
+    pub program: [u8; 32],
+    /// Its own process ID and those of its parents: a program that started the answer is not
+    /// the one who answers it (R-51).
+    pub family: Vec<u32>,
 }
 
 /// The one reason that is given for every refusal of an approver: it does not tell a script from
 /// an editor from an unknown process.
 pub const NOT_AN_APPROVER: &str =
-    "the answer did not come from the crypthix command line in a terminal";
+    "the answer did not come from the installed crypthix command line in a terminal";
 
 /// [`Approvers`] by `/proc`: a native tool with a controlling terminal, of the same user.
 pub struct ProcApprovers(Mutex<Resolver>);
@@ -55,21 +70,34 @@ impl ProcApprovers {
     }
 }
 
-/// Whether a process may answer a prompt of `uid` (M-26): a real process, running as that user
-/// (its file-system user), with a controlling terminal, and a tool: never an editor, a browser or
-/// an interpreter, which is what an extension or a script run by an agent is.
-const fn is_approver(
+/// Whether a process may answer a prompt of `uid` (M-26, R-51): a real process, running as that
+/// user (its file-system user), with a controlling terminal, a clean launch, and the program
+/// `crypthix` at a place only root can change. A name alone proves nothing (T-04), so a copy of
+/// an interpreter or an unknown program under any name, in a folder the user can write, is not
+/// one; the check is the file's place, and the hash of the file is what the log records.
+fn is_approver(
     pid: u32,
     uid: u32,
     process_uid: u32,
     has_tty: bool,
-    kind: ProgramKind,
+    exe_path: &[u8],
+    exe_protected: bool,
+    launch_untrusted: bool,
 ) -> bool {
-    pid != 0 && process_uid == uid && has_tty && matches!(kind, ProgramKind::Tool)
+    let name = exe_path
+        .rsplit(|byte| *byte == b'/')
+        .next()
+        .unwrap_or_default();
+    pid != 0
+        && process_uid == uid
+        && has_tty
+        && !launch_untrusted
+        && exe_protected
+        && name == b"crypthix"
 }
 
 impl Approvers for ProcApprovers {
-    fn check(&self, pid: u32, uid: u32) -> Result<[u8; 32], String> {
+    fn check(&self, pid: u32, uid: u32) -> Result<Approver, String> {
         let identity = self
             .0
             .lock()
@@ -81,11 +109,19 @@ impl Approvers for ProcApprovers {
             uid,
             identity.uids[3],
             identity.has_tty,
-            ProgramKind::of_path(&identity.exe_path),
+            &identity.exe_path,
+            identity.exe_protected,
+            launch_is_untrusted(&identity),
         ) {
             return Err(NOT_AN_APPROVER.to_owned());
         }
-        Ok(*identity.program.hash.as_bytes())
+        let family = std::iter::once(identity.pid)
+            .chain(identity.ancestors.iter().map(|a| a.pid))
+            .collect();
+        Ok(Approver {
+            program: *identity.program.hash.as_bytes(),
+            family,
+        })
     }
 }
 
@@ -141,6 +177,12 @@ impl UserState {
 pub struct Admin {
     users: Mutex<HashMap<u32, Arc<UserState>>>,
     approvers: Box<dyn Approvers>,
+    /// Whether the kind a program's name gives is one a policy may declare for it.
+    kind_known: fn(&[u8]) -> bool,
+}
+
+fn kind_is_known(exe_path: &[u8]) -> bool {
+    !ProgramKind::needs_declared_kind(exe_path)
 }
 
 fn hash_of_program(program: &[u8; 32]) -> ExeHash {
@@ -154,6 +196,17 @@ impl Admin {
         Self {
             users: Mutex::new(HashMap::new()),
             approvers,
+            kind_known: kind_is_known,
+        }
+    }
+
+    /// An admin whose idea of a known program kind is `kind_known`, for tests whose programs
+    /// are not in a system folder.
+    #[cfg(test)]
+    fn with_kind_check(approvers: Box<dyn Approvers>, kind_known: fn(&[u8]) -> bool) -> Self {
+        Self {
+            kind_known,
+            ..Self::new(approvers)
         }
     }
 
@@ -238,7 +291,7 @@ impl Admin {
 
     fn prepare(&self, uid: u32, id: u64, answer: Answer, approver_pid: u32) -> AdminReply {
         let approver = match self.approvers.check(approver_pid, uid) {
-            Ok(program) => program,
+            Ok(approver) => approver,
             Err(why) => return AdminReply::Refused(why),
         };
         let user = self.user(uid);
@@ -246,6 +299,10 @@ impl Admin {
         let Ok(subject) = user.prompts.queue.peek(id, uid, now) else {
             return AdminReply::Refused("no such prompt".to_owned());
         };
+        // The program that waits, or one that started the answer, does not answer for itself.
+        if approver.family.contains(&subject.pid) {
+            return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
+        }
         let (old_text, old_hash) = user
             .decision
             .lock()
@@ -257,12 +314,23 @@ impl Admin {
         *pending = None;
         if answer == Answer::Always {
             let old = String::from_utf8_lossy(&old_text).into_owned();
+            // A name is no proof of what a program is (T-04): one the table does not know,
+            // outside the system's own folders, could be an interpreter under another name, and
+            // its kind would be written into the signed policy by that name (M-25).
+            if !(self.kind_known)(&subject.exe_path) {
+                return AdminReply::Refused(
+                    "this program cannot be told from an interpreter by its name and place; \
+                     answer once"
+                        .to_owned(),
+                );
+            }
             let kind = ProgramKind::of_path(&subject.exe_path);
             let text = match add_always_rule(
                 &old,
                 &hash_of_program(&subject.program),
                 kind,
                 &subject.path,
+                subject.operation != WRITE_CODE,
             ) {
                 Ok(text) => text,
                 Err(error) => {
@@ -284,7 +352,7 @@ impl Admin {
             });
         }
         AdminReply::Prepared(Prepared {
-            approver_program: approver,
+            approver_program: approver.program,
             subject_program: subject.program,
             subject_path: tagged_hash("path", &subject.path),
             operation: subject.operation,
@@ -382,39 +450,50 @@ mod tests {
     use crypthix_fs::decision::{Caller, Decision, Operation, Verdict};
 
     #[test]
-    fn only_a_tool_with_a_terminal_of_the_same_user_and_a_real_process_may_answer() {
-        let ok = |pid, user, tty, kind| is_approver(pid, 1000, user, tty, kind);
-        assert!(ok(7, 1000, true, ProgramKind::Tool));
+    fn only_the_installed_crypthix_with_a_terminal_of_the_same_user_may_answer() {
+        // R-51, M-26, T-04.
+        let ok = |pid, user, tty, path: &[u8], protected, untrusted| {
+            is_approver(pid, 1000, user, tty, path, protected, untrusted)
+        };
+        let cli: &[u8] = b"/usr/bin/crypthix";
+        assert!(ok(7, 1000, true, cli, true, false));
+        assert!(!ok(0, 1000, true, cli, true, false), "no process behind it");
+        assert!(!ok(7, 1001, true, cli, true, false), "another user");
+        assert!(!ok(7, 0, true, cli, true, false), "root is not the user");
+        assert!(!ok(7, 1000, false, cli, true, false), "no terminal");
         assert!(
-            !ok(0, 1000, true, ProgramKind::Tool),
-            "no process behind the answer"
+            !ok(7, 1000, true, cli, true, true),
+            "a launch that steers it"
         );
-        assert!(!ok(7, 1001, true, ProgramKind::Tool), "another user");
-        assert!(!ok(7, 0, true, ProgramKind::Tool), "root is not the user");
         assert!(
-            !ok(7, 1000, false, ProgramKind::Tool),
-            "no terminal: a script or a service"
+            !ok(7, 1000, true, b"/home/u/.cache/crypthix", false, false),
+            "a program the user can write, under the right name"
         );
-        for kind in [
-            ProgramKind::Interpreter,
-            ProgramKind::Editor,
-            ProgramKind::Browser,
+        // An unknown name, an interpreter, an editor and a browser, each even in a system folder.
+        for path in [
+            &b"/usr/bin/claude"[..],
+            b"/usr/bin/python3",
+            b"/usr/bin/code",
+            b"/usr/bin/firefox",
+            b"/home/u/.cache/q",
+            b"/tmp/crypthix-not",
         ] {
-            assert!(
-                !ok(7, 1000, true, kind),
-                "{kind:?} is never an approver (M-26)"
-            );
+            assert!(!ok(7, 1000, true, path, true, false), "{path:?}");
         }
     }
 
-    struct Fixed(Result<[u8; 32], String>);
+    /// An answer for every process but 0, with the given parents.
+    struct Fixed(Result<[u8; 32], String>, Vec<u32>);
 
     impl Approvers for Fixed {
-        fn check(&self, pid: u32, _: u32) -> Result<[u8; 32], String> {
+        fn check(&self, pid: u32, _: u32) -> Result<Approver, String> {
             if pid == 0 {
                 return Err(NOT_AN_APPROVER.to_owned());
             }
-            self.0.clone()
+            self.0.clone().map(|program| Approver {
+                program,
+                family: self.1.clone(),
+            })
         }
     }
 
@@ -435,6 +514,15 @@ mod tests {
     }
 
     fn rig(name: &str, approver: Result<[u8; 32], String>) -> Rig {
+        rig_with(name, approver, Vec::new(), |_| true)
+    }
+
+    fn rig_with(
+        name: &str,
+        approver: Result<[u8; 32], String>,
+        family: Vec<u32>,
+        kind_known: fn(&[u8]) -> bool,
+    ) -> Rig {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
@@ -446,7 +534,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let uid = me().uid;
-        let admin = Admin::new(Box::new(Fixed(approver)));
+        let admin = Admin::with_kind_check(Box::new(Fixed(approver, family)), kind_known);
         let user = admin.user(uid);
         let decision = Arc::new(
             PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
@@ -662,8 +750,70 @@ mod tests {
     }
 
     #[test]
+    fn the_program_that_waits_or_started_the_answer_cannot_answer_its_own_prompt() {
+        // R-51: the subject's process is among the answerer's own and its parents.
+        let rig = rig_with("family", Ok([5; 32]), vec![7, me().pid], |_| true);
+        let id = rig.ask_for(b"own.txt");
+        let prepared = rig.admin.handle(&AdminAsk::Prepare {
+            uid: rig.uid,
+            id,
+            answer: Answer::Once,
+            approver_pid: 7,
+        });
+        assert_eq!(prepared, AdminReply::Refused(NOT_AN_APPROVER.to_owned()));
+        assert_eq!(
+            rig.decision.decide(&me(), b"own.txt", Operation::Read),
+            Verdict::Ask,
+            "still waiting"
+        );
+    }
+
+    #[test]
+    fn an_always_answer_for_a_program_of_an_unknown_name_and_place_is_refused() {
+        // T-04, M-25: its kind would be written by its name. Once is still possible.
+        let rig = rig_with("unknown", Ok([5; 32]), Vec::new(), kind_is_known);
+        let id = rig.ask_for(b"u.txt");
+        let (prepared, _) = rig.answer(id, Answer::Always);
+        assert!(matches!(prepared, AdminReply::Refused(_)), "{prepared:?}");
+        assert!(!rig.file.exists());
+        assert!(!kind_is_known(b"/home/u/.cache/q"));
+        assert!(!kind_is_known(b"/tmp/node-copy"));
+        assert!(kind_is_known(b"/usr/bin/cat"));
+        assert!(kind_is_known(b"/home/u/python3"), "a name the table knows");
+        // Once is still possible: the answer for this program is an access, not a rule.
+        let again = rig.answer(id, Answer::Once);
+        assert!(matches!(again.0, AdminReply::Prepared(_)), "{:?}", again.0);
+    }
+
+    #[test]
+    fn an_always_answer_to_a_read_grants_reads_only_and_one_to_a_write_grants_both() {
+        // M-72: what the prompt showed is what is granted.
+        let rig = rig("readonly", Ok([5; 32]));
+        let id = rig.ask_for(b"ro.txt");
+        let (_, committed) = rig.answer(id, Answer::Always);
+        assert_eq!(committed, AdminReply::Done);
+        assert!(
+            std::fs::read_to_string(&rig.file)
+                .expect("written")
+                .contains("read_only = true")
+        );
+        assert_eq!(
+            rig.decision.decide(&me(), b"ro.txt", Operation::Read),
+            Verdict::Allow
+        );
+        assert_eq!(
+            rig.decision.decide(&me(), b"ro.txt", Operation::Write),
+            Verdict::Ask
+        );
+        assert_eq!(
+            rig.decision.decide(&me(), b"ro.txt", Operation::Create),
+            Verdict::Ask
+        );
+    }
+
+    #[test]
     fn the_expected_hash_is_kept_for_the_loader() {
-        let admin = Admin::new(Box::new(Fixed(Ok([0; 32]))));
+        let admin = Admin::new(Box::new(Fixed(Ok([0; 32]), Vec::new())));
         assert_eq!(admin.user(1).approved(), None);
         let hash = Some([3; 32]);
         assert_eq!(

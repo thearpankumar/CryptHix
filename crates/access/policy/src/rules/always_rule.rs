@@ -14,9 +14,10 @@ pub enum AlwaysError {
     Policy(PolicyError),
 }
 
-/// The text of `old` with a rule that lets the program with hash `program` use exactly `path`.
-/// The program is named by its content hash and declared with `kind`; an empty `old` is the
-/// defaults.
+/// The text of `old` with a rule that lets the program with hash `program` use exactly `path`,
+/// for reads only when `read_only` (the answer was to a prompt that showed a read), so that what
+/// the user saw is all that is granted. The program is named by its content hash and declared
+/// with `kind`; an empty `old` is the defaults.
 ///
 /// # Errors
 ///
@@ -27,6 +28,7 @@ pub fn add_always_rule(
     program: &ExeHash,
     kind: ProgramKind,
     path: &[u8],
+    read_only: bool,
 ) -> Result<String, AlwaysError> {
     use std::fmt::Write;
     let literal = std::str::from_utf8(path).ok().filter(|text| {
@@ -68,7 +70,8 @@ pub fn add_always_rule(
     }
     let _ = write!(
         text,
-        "\n[[rule]]\npath = \"{path}\"\nallow = [\"{reference}\"]\n"
+        "\n[[rule]]\npath = \"{path}\"\nallow = [\"{reference}\"]\n{}",
+        if read_only { "read_only = true\n" } else { "" }
     );
     Policy::parse(text.as_bytes()).map_err(AlwaysError::Policy)?;
     Ok(text)
@@ -103,7 +106,8 @@ mod tests {
 
     #[test]
     fn the_rule_lets_that_program_use_that_path_and_nothing_else() {
-        let text = add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs").expect("made");
+        let text =
+            add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", false).expect("made");
         assert_eq!(verdict(&text, 1, "src/a.rs"), Verdict::Allow);
         assert_eq!(verdict(&text, 1, "src/b.rs"), Verdict::Ask);
         assert_eq!(verdict(&text, 2, "src/a.rs"), Verdict::Ask);
@@ -112,14 +116,36 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_rule_lets_the_program_read_and_asks_again_for_a_write() {
+        // The prompt showed a read, so a write is another grant (M-72).
+        let text =
+            add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", true).expect("made");
+        assert!(text.contains("read_only = true"));
+        let policy = Policy::parse(text.as_bytes()).expect("compiles");
+        let path = NormalPath::parse(b"src/a.rs").expect("path");
+        let on = |op| policy.decide(&identity(1), &path, op).verdict;
+        assert_eq!(on(Operation::Read), Verdict::Allow);
+        assert_eq!(on(Operation::Write), Verdict::Ask);
+        let wide =
+            add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", false).expect("made");
+        let policy = Policy::parse(wide.as_bytes()).expect("compiles");
+        assert_eq!(
+            policy.decide(&identity(1), &path, Operation::Write).verdict,
+            Verdict::Allow
+        );
+    }
+
+    #[test]
     fn a_second_rule_for_the_same_program_declares_it_once() {
-        let first = add_always_rule("", &hash(1), ProgramKind::Tool, b"a").expect("first");
-        let second = add_always_rule(&first, &hash(1), ProgramKind::Tool, b"b").expect("second");
+        let first = add_always_rule("", &hash(1), ProgramKind::Tool, b"a", false).expect("first");
+        let second =
+            add_always_rule(&first, &hash(1), ProgramKind::Tool, b"b", false).expect("second");
         assert_eq!(second.matches("[[program]]").count(), 1);
         assert_eq!(second.matches("[[rule]]").count(), 2);
         assert_eq!(verdict(&second, 1, "a"), Verdict::Allow);
         assert_eq!(verdict(&second, 1, "b"), Verdict::Allow);
-        let third = add_always_rule(&second, &hash(2), ProgramKind::Tool, b"a").expect("third");
+        let third =
+            add_always_rule(&second, &hash(2), ProgramKind::Tool, b"a", false).expect("third");
         assert_eq!(third.matches("[[program]]").count(), 2);
     }
 
@@ -141,7 +167,7 @@ mod tests {
             b"quo\"te",
         ] {
             assert_eq!(
-                add_always_rule("", &hash(1), ProgramKind::Tool, path),
+                add_always_rule("", &hash(1), ProgramKind::Tool, path, false),
                 Err(AlwaysError::Path),
                 "{path:?}"
             );
@@ -151,11 +177,11 @@ mod tests {
     #[test]
     fn a_policy_that_does_not_compile_is_an_error_and_the_old_text_is_kept_as_written() {
         assert!(matches!(
-            add_always_rule("version = 9\n", &hash(1), ProgramKind::Tool, b"a"),
+            add_always_rule("version = 9\n", &hash(1), ProgramKind::Tool, b"a", false),
             Err(AlwaysError::Policy(_))
         ));
         let old = "# kept\nversion = 1\n";
-        let text = add_always_rule(old, &hash(1), ProgramKind::Editor, b"a").expect("made");
+        let text = add_always_rule(old, &hash(1), ProgramKind::Editor, b"a", false).expect("made");
         assert!(text.starts_with(old));
         assert!(text.contains("kind = \"editor\""));
     }

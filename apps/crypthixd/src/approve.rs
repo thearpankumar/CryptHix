@@ -11,7 +11,7 @@
 use std::sync::Mutex;
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, Prepared};
-use crypthix_api::presence::{Attempt, Method, PolkitCheck, PresenceGate, Refused};
+use crypthix_api::presence::{Attempt, Method, PolkitCheck, PresenceGate, run_attempt};
 use crypthix_api::request::ErrorCode;
 use crypthix_log::{
     AdminRecord, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, Presence,
@@ -109,9 +109,9 @@ fn record(
     AdminRecord {
         action,
         answer: Some(match who.answer {
-            Answer::Once => crypthix_log::Answer::Once,
             Answer::Always => crypthix_log::Answer::Always,
             Answer::Deny => crypthix_log::Answer::Deny,
+            _ => crypthix_log::Answer::Once,
         }),
         presence,
         approver_uid: who.uid,
@@ -173,10 +173,10 @@ fn protocol() -> Failure {
 }
 
 /// Has the decider check who answered and prepare the change.
-fn prepare<P: PolkitCheck>(
+fn prepare(
     decider: &dyn Decider,
     ledger: &mut dyn Ledger,
-    gate: &Mutex<PresenceGate<P>>,
+    gate: &Mutex<PresenceGate>,
     who: &Who,
 ) -> Result<Prepared, Failure> {
     let asked = decider
@@ -190,11 +190,11 @@ fn prepare<P: PolkitCheck>(
     match asked {
         AdminReply::Prepared(prepared) => Ok(prepared),
         AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
-            let failures = gate
+            let refusals = gate
                 .lock()
                 .expect("the presence gate is not poisoned")
-                .count_failure(who.now_ms, who.uid);
-            log_attempt(ledger, who, failures);
+                .count_refusal(who.uid);
+            log_attempt(ledger, who, refusals);
             Err(fail(ErrorCode::Refused, why))
         }
         AdminReply::Refused(why) => Err(fail(ErrorCode::Usage, why)),
@@ -203,9 +203,13 @@ fn prepare<P: PolkitCheck>(
 }
 
 /// Checks presence for an "always" answer and says how it was shown.
-fn show_presence<P: PolkitCheck>(
+///
+/// The gate is locked to ask whether the user may try and again to count the result, and never
+/// while the check runs: a polkit dialog that nobody answers holds up no one else (A14).
+fn show_presence(
     ledger: &mut dyn Ledger,
-    gate: &Mutex<PresenceGate<P>>,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
     who: &Who,
     offer: &Offer<'_>,
 ) -> Result<Presence, Failure> {
@@ -219,15 +223,19 @@ fn show_presence<P: PolkitCheck>(
         Offer::Passphrase(check) => Attempt::Passphrase(*check),
         Offer::Polkit(subject) => Attempt::Polkit(*subject),
     };
-    let mut gate = gate.lock().expect("the presence gate is not poisoned");
-    match gate.verify(who.now_ms, who.uid, &attempt) {
+    let gate_locked = || gate.lock().expect("the presence gate is not poisoned");
+    if let Err(wait) = gate_locked().begin(who.now_ms, who.uid) {
+        return Err(fail(ErrorCode::Refused, wait.to_string()));
+    }
+    let method = run_attempt(polkit, who.uid, &attempt);
+    let mut locked = gate_locked();
+    match locked.finish(who.now_ms, who.uid, method) {
         Ok(proof) => Ok(presence_of(proof.method())),
-        Err(Refused::Wait(wait)) => Err(fail(ErrorCode::Refused, Refused::Wait(wait).to_string())),
-        Err(Refused::NotShown) => {
-            let failures = gate.failures(who.uid);
-            drop(gate);
+        Err(refused) => {
+            let failures = locked.failures(who.uid);
+            drop(locked);
             log_attempt(ledger, who, failures);
-            Err(fail(ErrorCode::Refused, Refused::NotShown.to_string()))
+            Err(fail(ErrorCode::Refused, refused.to_string()))
         }
     }
 }
@@ -239,8 +247,16 @@ fn log_approval(
     prepared: &Prepared,
     presence: Presence,
 ) -> Result<(), Failure> {
+    // Only an answer that took presence is a protected entry (M-31). A "once" needs none, so
+    // anyone who can answer could fill the room reserved for approvals and policy changes with
+    // them: it is an ordinary entry, and its action says what it is.
+    let kind = if who.answer == Answer::Always {
+        KIND_APPROVAL
+    } else {
+        KIND_GUARD_ALERT
+    };
     let mut drafts = vec![draft(
-        KIND_APPROVAL,
+        kind,
         &record(who, prepared, presence, action_of(who.answer)),
     )?];
     if who.answer == Answer::Always {
@@ -267,17 +283,18 @@ fn log_approval(
 /// # Panics
 ///
 /// If a thread panicked while it held the presence gate, which is a bug.
-pub fn approve<P: PolkitCheck>(
+pub fn approve(
     decider: &dyn Decider,
     ledger: &mut dyn Ledger,
-    gate: &Mutex<PresenceGate<P>>,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
     who: &Who,
     offer: &Offer<'_>,
 ) -> Result<(), Failure> {
     let prepared = prepare(decider, ledger, gate, who)?;
     let always = who.answer == Answer::Always;
     let presence = if always {
-        show_presence(ledger, gate, who, offer)?
+        show_presence(ledger, gate, polkit, who, offer)?
     } else {
         Presence::None
     };
@@ -391,8 +408,8 @@ mod tests {
         }
     }
 
-    fn gate() -> Mutex<PresenceGate<Mock>> {
-        Mutex::new(PresenceGate::new(Mock(PolkitAnswer::Refused)))
+    fn gate() -> Mutex<PresenceGate> {
+        Mutex::new(PresenceGate::new())
     }
 
     struct Run {
@@ -406,7 +423,27 @@ mod tests {
         offer: &Offer<'_>,
         prepare: AdminReply,
         commit: AdminReply,
-        gate: &Mutex<PresenceGate<Mock>>,
+        gate: &Mutex<PresenceGate>,
+        ledger_fails: bool,
+    ) -> Run {
+        run_with(
+            &Mock(PolkitAnswer::Refused),
+            who,
+            offer,
+            prepare,
+            commit,
+            gate,
+            ledger_fails,
+        )
+    }
+
+    fn run_with(
+        polkit: &dyn PolkitCheck,
+        who: &Who,
+        offer: &Offer<'_>,
+        prepare: AdminReply,
+        commit: AdminReply,
+        gate: &Mutex<PresenceGate>,
         ledger_fails: bool,
     ) -> Run {
         let log = RefCell::new(Vec::new());
@@ -420,7 +457,7 @@ mod tests {
             kinds: Vec::new(),
             fails: ledger_fails,
         };
-        let result = approve(&decider, &mut ledger, gate, who, offer);
+        let result = approve(&decider, &mut ledger, gate, polkit, who, offer);
         let kinds = ledger.kinds;
         Run {
             result,
@@ -445,7 +482,13 @@ mod tests {
         );
         assert_eq!(r.result, Ok(()));
         assert_eq!(r.calls, ["prepare", "append", "commit"]);
-        assert_eq!(r.kinds, [KIND_APPROVAL]);
+        // Not the protected class: a presence-free answer cannot fill the room of the ones that
+        // took presence (M-31).
+        assert_eq!(r.kinds, [KIND_GUARD_ALERT]);
+        assert_eq!(
+            crypthix_log::class_of(r.kinds[0]),
+            crypthix_log::Class::Ordinary
+        );
     }
 
     #[test]
@@ -579,7 +622,7 @@ mod tests {
         assert_eq!(r.result.expect_err("refused").message, NOT_AN_APPROVER);
         assert_eq!(r.calls, ["prepare", "append"]);
         assert_eq!(r.kinds, [KIND_GUARD_ALERT]);
-        assert_eq!(shared.lock().expect("lock").failures(1000), 1);
+        assert_eq!(shared.lock().expect("lock").refusals(1000), 1);
         // A prompt that is gone is not an attack and costs the user nothing.
         let gone = run(
             &who(Answer::Once),
@@ -591,7 +634,7 @@ mod tests {
         );
         assert!(gone.result.is_err());
         assert_eq!(gone.kinds.len(), 0);
-        assert_eq!(shared.lock().expect("lock").failures(1000), 1);
+        assert_eq!(shared.lock().expect("lock").refusals(1000), 1);
     }
 
     #[test]
@@ -618,5 +661,102 @@ mod tests {
         let message = late.result.expect_err("fails").message;
         assert!(message.contains("defaults apply"), "{message}");
         assert_eq!(late.kinds, [KIND_APPROVAL, KIND_POLICY_CHANGE]);
+    }
+
+    #[test]
+    fn polkit_authorises_a_process_with_a_start_time_and_never_one_without() {
+        let polkit = Mock(PolkitAnswer::Authorized);
+        let subject = |start_ticks| {
+            Offer::Polkit(PolkitSubject {
+                pid: 31,
+                start_ticks,
+                uid: 1000,
+            })
+        };
+        let shown = run_with(
+            &polkit,
+            &who(Answer::Always),
+            &subject(5),
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        assert_eq!(shown.result, Ok(()));
+        // The start time could not be read: the process may be another one with that ID.
+        let unknown = run_with(
+            &polkit,
+            &who(Answer::Always),
+            &subject(0),
+            good(),
+            AdminReply::Done,
+            &gate(),
+            false,
+        );
+        assert_eq!(
+            unknown.result.expect_err("refused").message,
+            crypthix_api::presence::NOT_PRESENT
+        );
+        assert_eq!(unknown.calls, ["prepare", "append"]);
+    }
+
+    #[test]
+    fn a_polkit_dialog_that_nobody_answers_holds_the_gate_for_no_one() {
+        // A14: the check runs between two short locks, so the next user's attempt is not held.
+        struct Blocked(
+            std::sync::mpsc::Sender<()>,
+            Mutex<std::sync::mpsc::Receiver<()>>,
+        );
+        impl PolkitCheck for Blocked {
+            fn check(&self, _: &PolkitSubject) -> PolkitAnswer {
+                let _ = self.0.send(());
+                let _ = self
+                    .1
+                    .lock()
+                    .expect("lock")
+                    .recv_timeout(std::time::Duration::from_secs(20));
+                PolkitAnswer::Refused
+            }
+        }
+        let shared = std::sync::Arc::new(gate());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first = {
+            let shared = std::sync::Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let polkit = Blocked(started_tx, Mutex::new(release_rx));
+                run_with(
+                    &polkit,
+                    &who(Answer::Always),
+                    &Offer::Polkit(PolkitSubject {
+                        pid: 31,
+                        start_ticks: 5,
+                        uid: 1000,
+                    }),
+                    good(),
+                    AdminReply::Done,
+                    &shared,
+                    false,
+                )
+                .result
+            })
+        };
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the first check is running");
+        // While it waits, another user's attempt goes through the same gate at once.
+        let mut other = who(Answer::Always);
+        other.uid = 1001;
+        let second = run(
+            &other,
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            &shared,
+            false,
+        );
+        assert_eq!(second.result, Ok(()));
+        release_tx.send(()).expect("released");
+        assert!(first.join().expect("joined").is_err());
     }
 }
