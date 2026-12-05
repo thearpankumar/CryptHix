@@ -1076,6 +1076,16 @@ mod tests {
     }
 
     #[test]
+    fn an_invalidation_also_drops_the_callers_the_resolver_kept() {
+        let d = PolicyDecision::new(Policy::default()).expect("resolver");
+        assert_eq!(d.decide(&me(), b".env", Operation::Read), Verdict::Deny);
+        assert!(d.resolver.lock().expect("resolver").live_procs() > 0);
+        d.invalidate();
+        assert_eq!(d.resolver.lock().expect("resolver").live_procs(), 0);
+        assert_eq!(d.cache_stats().entries, 0);
+    }
+
+    #[test]
     fn the_cache_is_bounded_in_size_and_in_age() {
         let d = agents_on("version = 1\n").with_cache_limits(4, std::time::Duration::from_secs(60));
         let agent = wrapped(identity("/usr/bin/cat", 1, true));
