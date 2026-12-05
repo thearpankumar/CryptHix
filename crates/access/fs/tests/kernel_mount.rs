@@ -18,8 +18,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use common::Steered;
 use crypthix_crypto::argon2id::KdfParams;
@@ -68,16 +68,16 @@ fn as_user(uid: u32, dir: &Path, script: &str) -> (bool, String, String) {
     }
 }
 
-#[test]
-#[ignore = "slow: run at phase end; needs root, /dev/fuse and a virtual machine"]
-fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
+/// A vault the user owns, opened as the key holder would: the base folder, the store folder
+/// (the daemon's root folder with the user's folder in it, mode 0700) and the held vault.
+fn make_vault(tag: &str) -> (PathBuf, PathBuf, Arc<Mutex<Option<HeldVault>>>) {
     assert_eq!(
         rustix::process::geteuid().as_raw(),
         0,
         "this test runs as root in the guest"
     );
     let base =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kernel-{}", std::process::id()));
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kernel-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
@@ -117,9 +117,14 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
         )
         .unwrap(),
     )));
+    (base, store, vault)
+}
+
+/// The mount point of the user.
+fn make_point(tag: &str) -> PathBuf {
     // The mount point belongs to the user, in a folder that every user can reach: the refusal of
     // another user must come from the mount, not from the permissions of the path to it.
-    let reach = Path::new("/tmp").join(format!("ck-{}", std::process::id()));
+    let reach = Path::new("/tmp").join(format!("ck-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&reach);
     fs::create_dir_all(&reach).unwrap();
     fs::set_permissions(&reach, fs::Permissions::from_mode(0o755)).unwrap();
@@ -132,16 +137,34 @@ fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
         Some(rustix::fs::Gid::from_raw(USER)),
     )
     .unwrap();
+    point
+}
+
+/// The helper's side.
+fn make_helper(store: &Path) -> Helper<KernelMounts> {
     // The helper's side, as the helper program does it (its checks, the real mount).
-    let mut helper = Helper::new(
+    Helper::new(
         HelperConfig {
-            store_root: store.clone(),
+            store_root: store.to_path_buf(),
             store_uid: 0,
             daemon_uid: 0,
             daemon_exe: None,
         },
         KernelMounts,
+    )
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs root, /dev/fuse and a virtual machine"]
+fn a_vault_is_mounted_for_its_user_and_for_nobody_else() {
+    assert_eq!(
+        rustix::process::geteuid().as_raw(),
+        0,
+        "this test runs as root in the guest"
     );
+    let (base, store, vault) = make_vault("plain");
+    let point = make_point("plain");
+    let mut helper = make_helper(&store);
     let daemon = Peer { uid: 0, pid: 1 };
     let request = |operation| Request {
         operation,
@@ -367,4 +390,114 @@ fn root_with_the_units_capabilities_can_look_at_the_store_and_without_one_of_the
         String::from_utf8_lossy(&denied.stderr)
     );
     let _ = fs::remove_dir_all(&base);
+}
+
+fn monotonic() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Whether the vault holds the file `path` with exactly `content`.
+fn vault_has(vault: &Mutex<Option<HeldVault>>, path: &str, content: &[u8]) -> bool {
+    vault
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fs_read(path.as_bytes(), 0, 64)
+        .is_ok_and(|bytes| bytes.as_slice() == content)
+}
+
+/// Polls `done` for at most 20 s: the mount's own timer thread ends the wait of a quiet mount.
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// The mount with grouped commits as the daemon ships them (a window, byte and file bounds, the
+/// timer thread of `session`, the kernel's `fsync` and `fsyncdir`): closed files wait, `fsync`
+/// of one file, `fsyncdir` and the unmount commit them all, and a quiet mount commits them when
+/// the window has passed (R-87).
+#[test]
+#[ignore = "slow: run at phase end; needs root, /dev/fuse and a virtual machine"]
+fn a_grouped_mount_commits_at_fsync_fsyncdir_the_window_and_the_unmount() {
+    const WINDOW_NS: u64 = 4_000_000_000;
+    let (base, store, vault) = make_vault("group");
+    let point = make_point("group");
+    let mut helper = make_helper(&store);
+    let daemon = Peer { uid: 0, pid: 1 };
+    let request = |operation| Request {
+        operation,
+        user: USER,
+        group: USER,
+        path: point.as_os_str().as_bytes().to_vec(),
+    };
+    let reply = helper.handle(&daemon, &request(Operation::Mount));
+    assert_eq!(reply.status, Status::Ok);
+    let core = FsCore::new(
+        VaultBackend::new(vault.clone(), clock),
+        Steered(common::Policy::new()),
+        FsConfig {
+            owner_uid: USER,
+            owner_gid: USER,
+            block: 1 << 20,
+            staging_bytes: 256 << 20,
+            max_file: 1 << 30,
+            clock: ns,
+            group: crypthix_fs::handlers::GroupCommit {
+                window_ns: WINDOW_NS,
+                held_bytes: 64 << 20,
+                held_files: 4096,
+                clock: monotonic,
+            },
+        },
+    );
+    let kernel_session = session(FuseFs::new(core), reply.device.expect("the descriptor")).unwrap();
+    let served = std::thread::spawn(move || {
+        let _ = kernel_session.run();
+    });
+    // Closed files wait: a program that wrote and closed them has them in the mount, not yet in
+    // the vault.
+    let started = Instant::now();
+    let (ok, _, err) = as_user(USER, &point, "echo a > a && echo b > b && cat a b");
+    assert!(ok, "{err}");
+    assert!(started.elapsed() < Duration::from_millis(WINDOW_NS / 2_000_000));
+    assert!(!vault_has(&vault, "a", b"a\n"), "a waits for its group");
+    // The timer ends the wait of a quiet mount: nothing asks for it.
+    assert!(
+        wait_for(|| vault_has(&vault, "a", b"a\n") && vault_has(&vault, "b", b"b\n")),
+        "the window commits the closed files"
+    );
+    // `fsync` of one file lands every closed file with it, in one root.
+    let (ok, _, err) = as_user(
+        USER,
+        &point,
+        "echo d > d && echo c | dd of=c conv=fsync 2>/dev/null",
+    );
+    assert!(ok, "{err}");
+    assert!(
+        vault_has(&vault, "c", b"c\n") && vault_has(&vault, "d", b"d\n"),
+        "fsync"
+    );
+    // `fsyncdir` (`sync` of a folder is an `fsync` of its descriptor) lands the files too.
+    let (ok, _, err) = as_user(USER, &point, "echo e > e && sync . ");
+    assert!(ok, "{err}");
+    assert!(vault_has(&vault, "e", b"e\n"), "fsyncdir");
+    // The unmount commits what still waits.
+    let (ok, _, err) = as_user(USER, &point, "echo f > f");
+    assert!(ok, "{err}");
+    assert_eq!(
+        helper.handle(&daemon, &request(Operation::Unmount)).status,
+        Status::Ok
+    );
+    served.join().unwrap();
+    assert!(vault_has(&vault, "f", b"f\n"), "the unmount");
+    vault.lock().unwrap().as_ref().unwrap().verify().unwrap();
+    let _: PathBuf = base;
 }

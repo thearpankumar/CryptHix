@@ -31,6 +31,9 @@ pub(crate) struct Inode {
     pub(crate) lookups: u64,
     pub(crate) opens: u32,
     pub(crate) staged: Option<Staged>,
+    /// Whether the last commit this file's changes went into failed: a later `flush` or
+    /// `release` of the file reports it, as a write-back error is reported (R-87).
+    pub(crate) commit_failed: bool,
 }
 
 impl Inode {
@@ -75,6 +78,8 @@ pub(crate) struct State {
     pub(crate) group_since: Option<u64>,
     /// No commit of the group is tried before this time, after one failed.
     pub(crate) group_retry: u64,
+    /// How many files a commit of the group could not land, counted over the mount's life.
+    pub(crate) group_failures: u64,
 }
 
 impl State {
@@ -95,6 +100,7 @@ impl State {
             lookups: 1,
             opens: 0,
             staged: None,
+            commit_failed: false,
         };
         let mut inodes = HashMap::new();
         inodes.insert(ROOT_INO, root);
@@ -110,6 +116,7 @@ impl State {
             held: 0,
             group_since: None,
             group_retry: 0,
+            group_failures: 0,
         }
     }
 
@@ -129,6 +136,7 @@ impl State {
                 lookups: 0,
                 opens: 0,
                 staged: None,
+                commit_failed: false,
             },
         );
         ino

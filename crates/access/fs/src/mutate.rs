@@ -5,7 +5,7 @@ use crate::attr::{Attr, SetAttr};
 use crate::backend::{Change, FsBackend, NodeKind, Stat};
 use crate::decision::{Caller, Decision, Operation, PathClass};
 use crate::errno::Errno;
-use crate::handlers::{BackendBase, Entry, Existing, FsCore, Opened};
+use crate::handlers::{BackendBase, Entry, Existing, FsCore, MAX_GROUP_FILES, Opened};
 use crate::request;
 use crate::staging::Staging;
 use crate::state::{Inode, Staged, State};
@@ -13,6 +13,28 @@ use crate::state::{Inode, Staged, State};
 /// The bits of a mode a file keeps: the set-user-ID, set-group-ID and sticky bits are not
 /// stored (the mount is `nosuid`, and no file of the vault should ask for them).
 const MODE_MASK: u16 = 0o777;
+
+/// Which changed files a commit of the group takes.
+#[derive(Clone, Copy)]
+pub(crate) enum Include {
+    /// The closed files: what the window, the bounds and the timer commit.
+    Closed,
+    /// The closed files and one open file: an `fsync` of it.
+    Also(u64),
+    /// Every changed file: `fsyncdir`, a sync of the mount and the unmount.
+    All,
+}
+
+impl Include {
+    /// Whether the changed file `ino` is taken.
+    const fn takes(self, ino: u64, inode: &Inode) -> bool {
+        match self {
+            Self::Closed => inode.opens == 0,
+            Self::Also(also) => inode.opens == 0 || ino == also,
+            Self::All => true,
+        }
+    }
+}
 
 impl<B: FsBackend, D: Decision> FsCore<B, D> {
     /// What may still be staged: the budget less what is held.
@@ -127,9 +149,15 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         self.config.group.window_ns > 0
     }
 
+    /// The group's clock: it never goes back (T-77).
+    fn tick_clock(&self) -> u64 {
+        (self.config.group.clock)()
+    }
+
     /// What a flush or a release does with the file `ino`: commit it (and, with grouping, with
     /// everything that waits) when grouping is off or the file is of the secret class, which
     /// never waits (M-1); else let it wait for the group, and commit the group if it is due.
+    /// A file whose own last commit failed reports it (R-87).
     fn after_close(&self, state: &mut State, ino: u64) -> Result<(), Errno> {
         if !self.grouping() {
             return self.commit_inode(state, ino);
@@ -141,61 +169,118 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             return Ok(());
         }
         if self.secret(inode) {
-            return self.commit_group(state);
+            // The secret file's own commit decides the answer; another file's failure is its own.
+            let _ = self.commit_group(state, Include::Also(ino));
+        } else {
+            if state.group_since.is_none() {
+                state.group_since = Some(self.tick_clock());
+            }
+            // A failure of another file shows at its own `fsync` or `flush`; it is counted.
+            let _ = self.commit_if_due(state, Include::Also(ino));
         }
-        if state.group_since.is_none() {
-            state.group_since = Some((self.config.clock)());
+        match state.inodes.get(&ino) {
+            Some(inode) if inode.dirty() && inode.commit_failed => Err(Errno::EIO),
+            _ => Ok(()),
         }
-        // A failure shows at the next `fsync`, which finds the files still staged: a close
-        // reports no error for files other than its own, as a write-back error would not.
-        let _ = self.commit_if_due(state);
-        Ok(())
     }
 
-    /// Commits the group when it has waited the window, or holds the bytes bound.
-    fn commit_if_due(&self, state: &mut State) -> Result<(), Errno> {
+    /// The files that wait for the group: changed and closed (or the one just closed by a
+    /// `flush`, whose `release` follows at once).
+    fn waiting(state: &State, include: Include) -> usize {
+        state
+            .inodes
+            .iter()
+            .filter(|(ino, i)| i.dirty() && include.takes(**ino, i))
+            .count()
+    }
+
+    /// Commits the group when it has waited the window, or holds the bytes or the files bound.
+    fn commit_if_due(&self, state: &mut State, include: Include) -> Result<(), Errno> {
         let Some(since) = state.group_since else {
             return Ok(());
         };
-        let now = (self.config.clock)();
+        let now = self.tick_clock();
         let group = self.config.group;
-        let due = now.saturating_sub(since) >= group.window_ns || state.held >= group.held_bytes;
+        let due = now.saturating_sub(since) >= group.window_ns
+            || state.held >= group.held_bytes
+            || (group.held_files > 0 && Self::waiting(state, include) >= group.held_files);
         if due && now >= state.group_retry {
-            self.commit_group(state)
+            self.commit_group(state, include)
         } else {
             Ok(())
         }
     }
 
-    /// Commits every file with staged changes in one root. What failed to be loaded or to
-    /// land stays staged, and no new try is made before another window has passed.
-    pub(crate) fn commit_group(&self, state: &mut State) -> Result<(), Errno> {
+    /// How long, in nanoseconds, until the group is due: `None` when nothing waits, 0 when it
+    /// is due now. The mount's timer sleeps this long, so a file waits the window and no more.
+    pub fn due_in(&self) -> Option<u64> {
+        let state = self.lock();
+        let since = state.group_since?;
+        let due = since.saturating_add(self.config.group.window_ns);
+        Some(due.max(state.group_retry).saturating_sub(self.tick_clock()))
+    }
+
+    /// How many files a commit of the group could not land, counted since the mount began; a
+    /// file whose commit failed stays staged and is tried again (R-87).
+    pub fn failed_commits(&self) -> u64 {
+        self.lock().group_failures
+    }
+
+    /// Commits the files `include` names in as many roots as the bounds need; a root that the
+    /// vault refuses is split, so that a file the vault takes is not lost with one it refuses.
+    /// What failed to be loaded or to land stays staged, and no new try is made by the window
+    /// before another window has passed.
+    pub(crate) fn commit_group(&self, state: &mut State, include: Include) -> Result<(), Errno> {
         let mut dirty: Vec<(Vec<u8>, u64)> = state
             .inodes
             .iter()
-            .filter(|(_, i)| i.dirty())
+            .filter(|(ino, i)| i.dirty() && include.takes(**ino, i))
             .map(|(ino, i)| (i.path.clone(), *ino))
             .collect();
         dirty.sort();
         let mut ready = Vec::new();
-        let mut unloaded = false;
+        let mut failed = 0_u64;
         for (_, ino) in dirty {
             if self.materialize(state, ino).is_ok() {
                 ready.push(ino);
             } else {
-                unloaded = true;
+                Self::mark_failed(state, ino);
+                failed += 1;
             }
         }
-        let now = (self.config.clock)();
-        if ready.is_empty() {
-            state.group_since = unloaded.then_some(now);
-            return if unloaded { Err(Errno::EIO) } else { Ok(()) };
+        for slice in ready.chunks(MAX_GROUP_FILES) {
+            if !self.land(state, slice) {
+                failed += self.isolate(state, slice);
+            }
         }
-        let mut changes = Vec::with_capacity(ready.len());
-        let mut lengths = Vec::with_capacity(ready.len());
-        for ino in &ready {
-            let inode = state.inodes.get(ino).ok_or(Errno::ENOENT)?;
-            let staged = inode.staged.as_ref().ok_or(Errno::EIO)?;
+        let now = self.tick_clock();
+        state.group_failures += failed;
+        state.group_retry = if failed > 0 {
+            now.saturating_add(self.config.group.window_ns)
+        } else {
+            0
+        };
+        state.group_since = (Self::waiting(state, Include::Closed) > 0).then_some(now);
+        if failed > 0 { Err(Errno::EIO) } else { Ok(()) }
+    }
+
+    fn mark_failed(state: &mut State, ino: u64) {
+        if let Some(inode) = state.inodes.get_mut(&ino) {
+            inode.commit_failed = true;
+        }
+    }
+
+    /// Commits `inos`, all loaded, as one root. On success their staging is dropped.
+    fn land(&self, state: &mut State, inos: &[u64]) -> bool {
+        let mut changes = Vec::with_capacity(inos.len());
+        let mut lengths = Vec::with_capacity(inos.len());
+        for ino in inos {
+            let Some(inode) = state.inodes.get(ino) else {
+                return false;
+            };
+            let Some(staged) = inode.staged.as_ref() else {
+                return false;
+            };
             lengths.push(staged.staging.len());
             changes.push(Change::Put {
                 path: inode.path.clone(),
@@ -205,22 +290,52 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
                 content: Box::new(staged.staging.reader()),
             });
         }
-        if let Err(error) = self.backend.commit(changes) {
-            state.group_retry = now.saturating_add(self.config.group.window_ns);
-            return Err(error);
+        if self.backend.commit(changes).is_err() {
+            return false;
         }
-        state.group_retry = 0;
-        for (ino, len) in ready.into_iter().zip(lengths) {
-            if let Some(inode) = state.inodes.get_mut(&ino) {
+        for (ino, len) in inos.iter().zip(lengths) {
+            if let Some(inode) = state.inodes.get_mut(ino) {
                 inode.stat.size = len;
                 inode.stat.mode = Some(inode.mode & MODE_MASK);
                 inode.stat.mtime_ns = Some(inode.mtime_ns);
+                inode.commit_failed = false;
             }
-            Self::clear_staging(state, ino);
-            Self::reap_if_idle(state, ino);
+            Self::clear_staging(state, *ino);
+            Self::reap_if_idle(state, *ino);
         }
-        state.group_since = state.inodes.values().any(Inode::dirty).then_some(now);
-        if unloaded { Err(Errno::EIO) } else { Ok(()) }
+        true
+    }
+
+    /// `inos` were refused as one root: tries the two halves. When one half lands and the other
+    /// does not, the failure is about files of the other half, which is split again until the
+    /// refused files are single; when both halves fail, the vault refuses everything (it is
+    /// behind, or gone) and nothing more is tried. Returns how many files stay staged.
+    fn isolate(&self, state: &mut State, inos: &[u64]) -> u64 {
+        if inos.len() == 1 {
+            Self::mark_failed(state, inos[0]);
+            return 1;
+        }
+        let (first, second) = inos.split_at(inos.len() / 2);
+        let first_landed = self.land(state, first);
+        let second_landed = self.land(state, second);
+        let mut failed = 0;
+        for (half, landed, other_landed) in [
+            (first, first_landed, second_landed),
+            (second, second_landed, first_landed),
+        ] {
+            if landed {
+                continue;
+            }
+            if other_landed {
+                failed += self.isolate(state, half);
+            } else {
+                for ino in half {
+                    Self::mark_failed(state, *ino);
+                }
+                failed += half.len() as u64;
+            }
+        }
+        failed
     }
 
     /// Forgets an inode nothing refers to any more: not looked up, not open, nothing staged.
@@ -239,7 +354,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     }
 
     /// Commits the group before returning: `fsync` and `fdatasync` of a file. A file of a
-    /// mount with grouping lands together with every file that waits, in one root.
+    /// mount with grouping lands together with every closed file that waits, in one root.
     ///
     /// # Errors
     ///
@@ -250,14 +365,14 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         let mut state = self.lock();
         let ino = state.files.get(&fh).ok_or(Errno::EBADF)?.ino;
         if self.grouping() {
-            self.commit_group(&mut state)
+            self.commit_group(&mut state, Include::Also(ino))
         } else {
             self.commit_inode(&mut state, ino)
         }
     }
 
-    /// Commits the group before returning: `fsyncdir` (a file's directory entry is not durable
-    /// before its directory is synced, fsync(2)) and a sync of the whole mount.
+    /// Commits every changed file before returning: `fsyncdir` (a file's directory entry is not
+    /// durable before its directory is synced, fsync(2)) and a sync of the whole mount.
     ///
     /// # Errors
     ///
@@ -265,7 +380,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     pub fn sync_all(&self, caller: &Caller) -> Result<(), Errno> {
         self.gate(caller)?;
         let mut state = self.lock();
-        self.commit_group(&mut state)
+        self.commit_group(&mut state, Include::All)
     }
 
     /// Called by the mount's timer: commits the group when its oldest file has waited the
@@ -276,7 +391,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     /// [`Errno::EIO`] when the commit failed; the files stay staged.
     pub fn tick(&self) -> Result<(), Errno> {
         let mut state = self.lock();
-        self.commit_if_due(&mut state)
+        self.commit_if_due(&mut state, Include::Closed)
     }
 
     /// Commits every file that has staged changes: the unmount's last act. Returns how many
@@ -284,7 +399,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     pub fn flush_all(&self) -> usize {
         let mut state = self.lock();
         if self.grouping() {
-            return match self.commit_group(&mut state) {
+            return match self.commit_group(&mut state, Include::All) {
                 Ok(()) => 0,
                 Err(_) => state.inodes.values().filter(|i| i.dirty()).count(),
             };
@@ -523,12 +638,12 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             // A truncation waits for the group like a write does, unless the file is secret.
             let inode = state.inodes.get(&ino).ok_or(Errno::ENOENT)?;
             if self.secret(inode) {
-                self.commit_group(&mut state)
+                self.commit_group(&mut state, Include::Also(ino))
             } else {
                 if state.group_since.is_none() {
-                    state.group_since = Some((self.config.clock)());
+                    state.group_since = Some(self.tick_clock());
                 }
-                let _ = self.commit_if_due(&mut state);
+                let _ = self.commit_if_due(&mut state, Include::Also(ino));
                 Ok(())
             }
         } else if staged_change {

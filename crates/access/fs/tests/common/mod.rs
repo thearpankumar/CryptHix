@@ -56,6 +56,14 @@ pub(crate) struct MemBackend {
     nodes: Mutex<BTreeMap<Vec<u8>, Node>>,
     pub(crate) commits: Mutex<Vec<Vec<String>>>,
     pub(crate) fail_next: AtomicBool,
+    /// Set: every commit fails, as when the vault is behind or gone.
+    pub(crate) down: AtomicBool,
+    /// How many commits were asked for, landed or not.
+    pub(crate) attempts: AtomicUsize,
+    /// A path the vault refuses: a commit that puts it fails whole.
+    pub(crate) poison: Mutex<Option<Vec<u8>>>,
+    /// The most changes one commit may hold, like the channel's limit; 0 is no limit.
+    pub(crate) max_changes: AtomicUsize,
     pub(crate) stats: AtomicUsize,
     pub(crate) reads: AtomicUsize,
     pub(crate) lists: AtomicUsize,
@@ -395,6 +403,21 @@ impl FsBackend for Shared {
 
     fn commit(&self, changes: Vec<Change<'_>>) -> Result<(), Errno> {
         if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(Errno::EIO);
+        }
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Errno::EIO);
+        }
+        let limit = self.max_changes.load(Ordering::SeqCst);
+        if limit > 0 && changes.len() > limit {
+            return Err(Errno::EIO);
+        }
+        if let Some(poison) = self.poison.lock().unwrap().as_ref()
+            && changes
+                .iter()
+                .any(|c| matches!(c, Change::Put { path, .. } if path == poison))
+        {
             return Err(Errno::EIO);
         }
         let mut nodes = self.nodes.lock().unwrap();

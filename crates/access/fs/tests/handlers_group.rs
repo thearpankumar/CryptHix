@@ -9,10 +9,18 @@ use std::sync::atomic::Ordering;
 use common::{BLOCK, ROOT, Rig, config, owner, rig_with};
 use crypthix_fs::decision::{Operation, Verdict};
 use crypthix_fs::errno::Errno;
-use crypthix_fs::handlers::{Existing, FsConfig, GroupCommit, OpenFlags};
+use crypthix_fs::handlers::{Existing, FsConfig, GroupCommit, MAX_GROUP_FILES, OpenFlags};
 
 thread_local! {
     static NOW: Cell<u64> = const { Cell::new(common::NOW) };
+}
+
+thread_local! {
+    static WALL: Cell<u64> = const { Cell::new(common::NOW) };
+}
+
+fn wall() -> u64 {
+    WALL.with(Cell::get)
 }
 
 fn now() -> u64 {
@@ -26,12 +34,19 @@ fn advance(ns: u64) {
 const WINDOW: u64 = 1_000_000_000;
 
 fn grouped(held_blocks: u64) -> Rig {
+    grouped_files(held_blocks, 0)
+}
+
+fn grouped_files(held_blocks: u64, held_files: usize) -> Rig {
     NOW.with(|n| n.set(common::NOW));
+    WALL.with(|n| n.set(common::NOW));
     rig_with(FsConfig {
-        clock: now,
+        clock: wall,
         group: GroupCommit {
             window_ns: WINDOW,
             held_bytes: held_blocks * BLOCK as u64,
+            held_files,
+            clock: now,
         },
         ..config()
     })
@@ -183,9 +198,10 @@ fn a_failed_group_keeps_every_file_and_the_next_fsync_retries() {
     let rig = grouped(64);
     write_and_close(&rig, "a", b"a");
     write_and_close(&rig, "b", b"b");
-    rig.backend.fail_next.store(true, Ordering::SeqCst);
+    rig.backend.down.store(true, Ordering::SeqCst);
     assert_eq!(rig.fs.sync_all(&owner()), Err(Errno::EIO));
     assert!(!rig.backend.exists("a") && !rig.backend.exists("b"));
+    rig.backend.down.store(false, Ordering::SeqCst);
     rig.fs.sync_all(&owner()).expect("retry");
     assert_eq!(rig.backend.file("a"), Some(b"a".to_vec()));
     assert_eq!(rig.backend.file("b"), Some(b"b".to_vec()));
@@ -333,4 +349,177 @@ fn with_the_window_at_zero_a_close_commits_at_once() {
     let rig = rig_with(config());
     write_and_close(&rig, "a", b"a");
     assert_eq!(rig.backend.commit_count(), 1);
+}
+
+#[test]
+fn the_file_count_bound_ends_the_wait() {
+    let rig = grouped_files(64, 3);
+    write_and_close(&rig, "a", b"a");
+    write_and_close(&rig, "b", b"b");
+    assert_eq!(rig.backend.commit_count(), 0, "two files wait, bound three");
+    write_and_close(&rig, "c", b"c");
+    assert_eq!(
+        rig.backend.commit_count(),
+        1,
+        "the third file reaches the bound"
+    );
+    assert_eq!(rig.backend.last_commit().len(), 3);
+}
+
+/// How many files each root of the backend holds, when `files` empty files were closed and the
+/// mount was synced, with the backend refusing a root of more than `MAX_GROUP_FILES` changes.
+fn roots_for(files: usize) -> Vec<usize> {
+    let rig = grouped_files(64 * 1024, 0);
+    rig.backend
+        .max_changes
+        .store(MAX_GROUP_FILES, Ordering::SeqCst);
+    for n in 0..files {
+        let (_, opened) = rig
+            .fs
+            .create(
+                &owner(),
+                ROOT,
+                format!("f{n:05}").as_bytes(),
+                0o644,
+                Existing::Refuse,
+            )
+            .expect("create");
+        rig.fs.release(opened.fh).expect("release");
+    }
+    rig.fs.sync_all(&owner()).expect("sync");
+    let roots = rig.backend.commits.lock().expect("not poisoned");
+    roots.iter().map(Vec::len).collect()
+}
+
+#[test]
+fn a_group_of_exactly_the_slice_is_one_root() {
+    assert_eq!(roots_for(MAX_GROUP_FILES), vec![MAX_GROUP_FILES]);
+}
+
+#[test]
+fn a_group_one_file_over_the_slice_is_two_roots_and_loses_nothing() {
+    assert_eq!(roots_for(MAX_GROUP_FILES + 1), vec![MAX_GROUP_FILES, 1]);
+}
+
+#[test]
+fn a_file_the_vault_refuses_does_not_take_the_others_with_it() {
+    let rig = grouped(64);
+    for name in ["a", "b", "c", "bad", "d", "e"] {
+        write_and_close(&rig, name, name.as_bytes());
+    }
+    *rig.backend.poison.lock().expect("not poisoned") = Some(b"bad".to_vec());
+    assert_eq!(rig.fs.sync_all(&owner()), Err(Errno::EIO));
+    for name in ["a", "b", "c", "d", "e"] {
+        assert_eq!(rig.backend.file(name), Some(name.as_bytes().to_vec()));
+    }
+    assert!(!rig.backend.exists("bad"));
+    assert_eq!(rig.fs.failed_commits(), 1);
+    // The refused file stays staged and is told to its own program at its next close.
+    let ino = rig.fs.lookup(&owner(), ROOT, b"bad").expect("lookup").ino;
+    let opened = rig
+        .fs
+        .open(&owner(), ino, OpenFlags::default())
+        .expect("open");
+    assert_eq!(rig.fs.flush(&owner(), opened.fh), Err(Errno::EIO));
+    *rig.backend.poison.lock().expect("not poisoned") = None;
+    rig.fs
+        .sync_all(&owner())
+        .expect("lands once the vault takes it");
+    assert_eq!(rig.backend.file("bad"), Some(b"bad".to_vec()));
+}
+
+#[test]
+fn a_vault_that_refuses_everything_is_tried_three_times_not_once_for_each_file() {
+    let rig = grouped(64);
+    for n in 0..40 {
+        write_and_close(&rig, &format!("f{n}"), b"x");
+    }
+    rig.backend.down.store(true, Ordering::SeqCst);
+    assert_eq!(rig.fs.sync_all(&owner()), Err(Errno::EIO));
+    assert_eq!(
+        rig.backend.attempts.load(Ordering::SeqCst),
+        3,
+        "whole, then two halves"
+    );
+    assert_eq!(rig.fs.failed_commits(), 40);
+}
+
+#[test]
+fn a_file_still_open_is_not_committed_by_the_window_but_by_its_own_fsync() {
+    let rig = grouped(64);
+    let (_, open_file) = rig
+        .fs
+        .create(&owner(), ROOT, b"open", 0o644, Existing::Refuse)
+        .expect("create");
+    rig.fs
+        .write(&owner(), open_file.fh, 0, b"half")
+        .expect("write");
+    write_and_close(&rig, "closed", b"c");
+    advance(WINDOW);
+    rig.fs.tick().expect("tick");
+    assert!(
+        rig.backend.exists("closed"),
+        "the closed file waited the window"
+    );
+    assert!(
+        !rig.backend.exists("open"),
+        "a file a program still writes is not sealed"
+    );
+    rig.fs.fsync(&owner(), open_file.fh).expect("fsync");
+    assert_eq!(rig.backend.file("open"), Some(b"half".to_vec()));
+}
+
+#[test]
+fn a_sync_of_the_mount_takes_the_files_still_open_too() {
+    let rig = grouped(64);
+    let (_, open_file) = rig
+        .fs
+        .create(&owner(), ROOT, b"open", 0o644, Existing::Refuse)
+        .expect("create");
+    rig.fs
+        .write(&owner(), open_file.fh, 0, b"half")
+        .expect("write");
+    rig.fs.sync_all(&owner()).expect("sync");
+    assert_eq!(rig.backend.file("open"), Some(b"half".to_vec()));
+}
+
+#[test]
+fn the_window_runs_on_its_own_clock_so_a_wall_clock_set_back_does_not_stretch_it() {
+    let rig = grouped(64);
+    write_and_close(&rig, "a", b"a");
+    WALL.with(|n| n.set(n.get() - 3_600_000_000_000));
+    advance(WINDOW);
+    rig.fs.tick().expect("tick");
+    assert!(
+        rig.backend.exists("a"),
+        "the window passed on the clock that never goes back"
+    );
+}
+
+#[test]
+fn due_in_counts_down_to_the_commit() {
+    let rig = grouped(64);
+    assert_eq!(rig.fs.due_in(), None, "nothing waits");
+    write_and_close(&rig, "a", b"a");
+    assert_eq!(rig.fs.due_in(), Some(WINDOW));
+    advance(WINDOW / 4);
+    assert_eq!(rig.fs.due_in(), Some(WINDOW - WINDOW / 4));
+    advance(WINDOW);
+    assert_eq!(rig.fs.due_in(), Some(0));
+    rig.fs.tick().expect("tick");
+    assert_eq!(rig.fs.due_in(), None);
+}
+
+#[test]
+fn after_a_failure_due_in_counts_to_the_new_try() {
+    let rig = grouped(64);
+    write_and_close(&rig, "a", b"a");
+    advance(WINDOW);
+    rig.backend.down.store(true, Ordering::SeqCst);
+    assert_eq!(rig.fs.tick(), Err(Errno::EIO));
+    assert_eq!(
+        rig.fs.due_in(),
+        Some(WINDOW),
+        "one window until the next try"
+    );
 }

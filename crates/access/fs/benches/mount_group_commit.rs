@@ -10,7 +10,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use common::{Everything, config, make, open, owner};
@@ -88,15 +88,24 @@ fn run(name: &str, group: GroupCommit) -> (usize, u128) {
     (roots.load(Ordering::SeqCst), millis)
 }
 
+/// Nanoseconds since the first call, on the clock that never goes back.
+fn real_clock() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn main() {
     let (single, single_ms) = run("group-off", GroupCommit::OFF);
     println!("without the window: {single} roots for {FILES} files, {single_ms} ms");
-    // The window is long: only the end of the run lands the files, as an unmount does.
+    // The shipped window and bounds (`crypthixd`'s `mountproc::GROUP`, pinned by its test), on a
+    // real clock: the creates take far less than a second, so the unmount lands them.
     let (grouped, grouped_ms) = run(
         "group-on",
         GroupCommit {
-            window_ns: 3_600_000_000_000,
+            window_ns: 1_000_000_000,
             held_bytes: 64 << 20,
+            held_files: 4096,
+            clock: real_clock,
         },
     );
     println!("with the window: {grouped} roots for {FILES} files, {grouped_ms} ms");

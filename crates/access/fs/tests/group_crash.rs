@@ -4,6 +4,11 @@
 //! is absent or whole, never torn; and the files of one group are all there or none. What the
 //! engine's commit does on a crash inside it (one root or the old one) is crash-tested in
 //! `crypthix-vault` (`tree_change_crash`, `group_crash`).
+//!
+//! It uses its own backend and an injected clock and not `crypthix-testkit`: the testkit's
+//! backends are the store's `Backend` (shards, roots), and what the mount hands over is the
+//! `FsBackend` of this crate, one call for a whole group; the engine's own crash points inside
+//! that call are the testkit's, in `crypthix-vault`.
 
 mod common;
 
@@ -102,6 +107,8 @@ fn make(at: usize, mode: Mode) -> (FsCore<Crashing, Steered>, Arc<MemBackend>) {
             group: GroupCommit {
                 window_ns: WINDOW,
                 held_bytes: 64 * BLOCK as u64,
+                held_files: 0,
+                clock: now,
             },
             ..common::config()
         },
