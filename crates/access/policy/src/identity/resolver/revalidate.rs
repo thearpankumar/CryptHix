@@ -173,6 +173,7 @@ pub(super) struct LiveCache {
     entries: HashMap<u32, Entry>,
     max_procs: usize,
     max_age: Duration,
+    full_recheck: Duration,
     epoch: u64,
     clock: u64,
     scratch: Vec<u8>,
@@ -200,10 +201,15 @@ impl LiveCache {
             entries: HashMap::new(),
             max_procs,
             max_age,
+            full_recheck: FULL_RECHECK,
             epoch: 0,
             clock: 0,
             scratch: vec![0; MAX_STATUS_LEN + 1],
         }
+    }
+
+    pub(super) fn set_full_recheck(&mut self, every: Duration) {
+        self.full_recheck = every;
     }
 
     pub(super) fn procs(&self) -> usize {
@@ -238,11 +244,12 @@ impl LiveCache {
         let mut failed = None;
         for (index, (pid, epoch)) in entry.chain.iter().enumerate() {
             let scratch = &mut self.scratch;
+            let full_recheck = self.full_recheck;
             let good = self.procs.get_mut(pid).is_some_and(|live| {
                 if live.epoch != *epoch {
                     return false;
                 }
-                let due = live.last_full.elapsed() >= FULL_RECHECK;
+                let due = live.last_full.elapsed() >= full_recheck;
                 let ok = live.unchanged(scratch, index == 0, due);
                 if ok && due {
                     live.last_full = Instant::now();

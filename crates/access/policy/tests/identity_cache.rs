@@ -82,6 +82,23 @@ fn sleeper(path: &Path) -> Reaped {
     Reaped(child)
 }
 
+/// Resolves `id` again until the answer is not "changed while it was read", which an `exec` that
+/// is still under way gives.
+fn settled(
+    resolver: &mut Resolver,
+    id: u32,
+) -> std::sync::Arc<crypthix_policy::identity::ProcessIdentity> {
+    for _ in 0..400 {
+        match resolver.resolve_shared(id) {
+            Err(crypthix_policy::identity::IdentityError::Changed) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other.unwrap(),
+        }
+    }
+    resolver.resolve_shared(id).unwrap()
+}
+
 fn resolver() -> Resolver {
     Resolver::new().unwrap()
 }
@@ -91,9 +108,9 @@ fn a_caller_resolved_twice_is_answered_the_second_time_from_the_cache_with_the_s
     let dir = work("hit");
     let child = sleeper(&sleep_copy(&dir, "s1", b""));
     let mut resolver = resolver();
-    let first = resolver.resolve_shared(child.0.id()).unwrap();
+    let first = settled(&mut resolver, child.0.id());
     assert_eq!(resolver.stats().live_hits, 0);
-    let second = resolver.resolve_shared(child.0.id()).unwrap();
+    let second = settled(&mut resolver, child.0.id());
     assert_eq!(resolver.stats().live_hits, 1, "{:?}", resolver.stats());
     assert_eq!(*first, *second);
     assert_eq!(*first, resolver.resolve(child.0.id()).unwrap());
@@ -121,9 +138,8 @@ fn a_process_that_executes_a_different_file_with_the_same_pid_is_not_answered_fr
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(50));
     let mut resolver = resolver();
-    let before = resolver.resolve_shared(id).unwrap();
+    let before = settled(&mut resolver, id);
     assert!(
         before.exe_path.ends_with(b"sh")
             || before.exe_path.ends_with(b"dash")
@@ -140,9 +156,8 @@ fn a_process_that_executes_a_different_file_with_the_same_pid_is_not_answered_fr
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    // The link changes before the new image is in place: wait for the exec to finish.
-    std::thread::sleep(Duration::from_millis(100));
-    let after = resolver.resolve_shared(id).unwrap();
+    // The link changes before the new image is in place: ask again until the exec is done.
+    let after = settled(&mut resolver, id);
     let _ = child.kill();
     let _ = child.wait();
     assert!(
@@ -182,8 +197,10 @@ fn a_parent_that_executes_another_file_changes_the_answer_for_its_child() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let mut resolver = resolver();
-    let before = resolver.resolve_shared(child).unwrap();
+    // Every cached process is read in full at each request here; by default a parent is read in
+    // full every quarter second (a residual in the threat model).
+    let mut resolver = resolver().with_full_recheck(Duration::ZERO);
+    let before = settled(&mut resolver, child);
     assert_eq!(before.ancestors[0].pid, parent.id());
     let old_parent = before.ancestors[0].program;
     parent.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
@@ -196,9 +213,7 @@ fn a_parent_that_executes_another_file_changes_the_answer_for_its_child() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    // A parent is read in full every quarter second (R-85 residual); the caller at every request.
-    std::thread::sleep(Duration::from_millis(400));
-    let after = resolver.resolve_shared(child).unwrap();
+    let after = settled(&mut resolver, child);
     let _ = Command::new("kill").arg(child.to_string()).status();
     let _ = parent.kill();
     let _ = parent.wait();
@@ -215,8 +230,8 @@ fn a_caller_that_exited_is_never_answered_from_the_cache() {
     let child = sleeper(&sleep_copy(&dir, "s2", b""));
     let id = child.0.id();
     let mut resolver = resolver();
-    resolver.resolve_shared(id).unwrap();
-    resolver.resolve_shared(id).unwrap();
+    settled(&mut resolver, id);
+    settled(&mut resolver, id);
     drop(child);
     assert!(resolver.resolve_shared(id).is_err());
 }
@@ -226,10 +241,10 @@ fn an_invalidation_drops_every_cached_caller() {
     let dir = work("inval");
     let child = sleeper(&sleep_copy(&dir, "s3", b""));
     let mut resolver = resolver();
-    resolver.resolve_shared(child.0.id()).unwrap();
+    settled(&mut resolver, child.0.id());
     resolver.invalidate();
     assert_eq!(resolver.live_procs(), 0);
-    resolver.resolve_shared(child.0.id()).unwrap();
+    settled(&mut resolver, child.0.id());
     assert_eq!(resolver.stats().live_hits, 0, "{:?}", resolver.stats());
 }
 
@@ -238,8 +253,8 @@ fn an_entry_older_than_the_age_bound_is_resolved_afresh() {
     let dir = work("age");
     let child = sleeper(&sleep_copy(&dir, "s4", b""));
     let mut resolver = resolver().with_live_limits(128, Duration::ZERO);
-    resolver.resolve_shared(child.0.id()).unwrap();
-    resolver.resolve_shared(child.0.id()).unwrap();
+    settled(&mut resolver, child.0.id());
+    settled(&mut resolver, child.0.id());
     assert_eq!(resolver.stats().live_hits, 0, "{:?}", resolver.stats());
 }
 
@@ -250,11 +265,11 @@ fn the_cache_holds_at_most_the_bound_of_processes() {
     let children: Vec<Reaped> = (0..5).map(|_| sleeper(&program)).collect();
     let mut resolver = resolver().with_live_limits(6, Duration::from_secs(60));
     for child in &children {
-        resolver.resolve_shared(child.0.id()).unwrap();
+        settled(&mut resolver, child.0.id());
         assert!(resolver.live_procs() <= 6, "{}", resolver.live_procs());
     }
     // An evicted caller is still answered, afresh.
-    resolver.resolve_shared(children[0].0.id()).unwrap();
+    settled(&mut resolver, children[0].0.id());
 }
 
 #[test]
@@ -264,9 +279,9 @@ fn a_changed_binary_is_hashed_again_and_a_known_process_is_not() {
     let b = sleep_copy(&dir, "h-b", b"22");
     let (one, two) = (sleeper(&a), sleeper(&b));
     let mut resolver = resolver();
-    let first = resolver.resolve_shared(one.0.id()).unwrap();
+    let first = settled(&mut resolver, one.0.id());
     let cold = resolver.stats().cold_hashes;
-    let other = resolver.resolve_shared(two.0.id()).unwrap();
+    let other = settled(&mut resolver, two.0.id());
     assert_ne!(
         first.program.hash, other.program.hash,
         "a changed binary is another hash"
@@ -276,8 +291,8 @@ fn a_changed_binary_is_hashed_again_and_a_known_process_is_not() {
         "the new file was hashed"
     );
     let warm = resolver.stats().cold_hashes;
-    resolver.resolve_shared(one.0.id()).unwrap();
-    resolver.resolve_shared(two.0.id()).unwrap();
+    settled(&mut resolver, one.0.id());
+    settled(&mut resolver, two.0.id());
     assert_eq!(
         resolver.stats().cold_hashes,
         warm,
@@ -299,6 +314,6 @@ fn a_thread_id_is_resolved_as_its_process_and_cached() {
     assert_ne!(tid, me);
     // The thread has ended: resolving its id is an error, never the process's identity.
     assert!(resolver.resolve_shared(tid).is_err());
-    let direct = resolver.resolve_shared(me).unwrap();
+    let direct = settled(&mut resolver, me);
     assert_eq!(direct.pid, me);
 }

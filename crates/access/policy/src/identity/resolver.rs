@@ -505,6 +505,13 @@ impl Resolver {
         self
     }
 
+    /// Sets how often a cached process is read in full, a parent included (default 250 ms).
+    #[must_use]
+    pub fn with_full_recheck(mut self, every: std::time::Duration) -> Self {
+        self.live.set_full_recheck(every);
+        self
+    }
+
     /// How many processes the cache of resolved callers holds descriptors for.
     #[must_use]
     pub fn live_procs(&self) -> usize {
