@@ -373,6 +373,19 @@ impl Admin {
                 writes,
             } => self.review(uid, approver_pid, commit, writes),
             AdminAsk::Feed { uid, ref agent } => AdminReply::Summaries(self.feed(uid, agent)),
+            AdminAsk::GuardSet { uid, ref hashes } => {
+                self.user(uid).prompts.guard_set(hashes);
+                AdminReply::Done
+            }
+            AdminAsk::GuardStatus { uid } => {
+                let status = self.user(uid).prompts.guard_status();
+                let mut line = Vec::with_capacity(32);
+                line.extend_from_slice(&u64::from(status.canaries).to_be_bytes());
+                line.extend_from_slice(&status.alerts.to_be_bytes());
+                line.extend_from_slice(&status.suppressed.to_be_bytes());
+                line.extend_from_slice(&u64::from(status.programs).to_be_bytes());
+                AdminReply::Summaries(vec![line])
+            }
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
                     .prompts
@@ -877,6 +890,26 @@ mod tests {
         ] {
             assert!(!ok(7, 1000, true, path, true, false), "{path:?}");
         }
+    }
+
+    #[test]
+    fn the_guard_takes_a_set_of_hashes_per_user_and_reports_counts_only() {
+        let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
+        let set = |uid, hashes: Vec<[u8; 32]>| admin.handle(&AdminAsk::GuardSet { uid, hashes });
+        assert_eq!(set(1, vec![[1; 32], [2; 32]]), AdminReply::Done);
+        let status = |uid| match admin.handle(&AdminAsk::GuardStatus { uid }) {
+            AdminReply::Summaries(list) => list,
+            other => panic!("{other:?}"),
+        };
+        let mut want = Vec::new();
+        want.extend_from_slice(&2_u64.to_be_bytes());
+        want.extend_from_slice(&[0; 24]);
+        assert_eq!(status(1), vec![want]);
+        // Another user's guard is its own.
+        assert_eq!(status(2)[0][..8], 0_u64.to_be_bytes());
+        // A new set replaces the old.
+        assert_eq!(set(1, Vec::new()), AdminReply::Done);
+        assert_eq!(status(1)[0][..8], 0_u64.to_be_bytes());
     }
 
     fn taint_for(rig: &Rig, projects: u8) {

@@ -49,6 +49,12 @@ impl CanaryRegistry {
         self.by_hash.get(&path_hash(path)).copied()
     }
 
+    /// Whether `hash` is the hash of a canary's path.
+    #[must_use]
+    pub fn contains_hash(&self, hash: &[u8; 32]) -> bool {
+        self.by_hash.contains_key(hash)
+    }
+
     /// How many canaries there are.
     #[must_use]
     pub fn len(&self) -> usize {

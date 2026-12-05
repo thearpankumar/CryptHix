@@ -5,6 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::Mutex;
 
+use crypthix_guard::{Guard, Status as GuardStatus, Subject, Touch};
 use crypthix_log::{DenySummary, TaintSet};
 use crypthix_policy::agent::{Feed, FeedEntry};
 use crypthix_policy::denylog::{Denial, DenyAggregator};
@@ -30,6 +31,7 @@ pub struct PromptState {
     pub queue: PromptQueue,
     denials: DenyAggregator,
     agent: Mutex<AgentState>,
+    guard: Mutex<Guard>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     wall: Box<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -80,6 +82,7 @@ impl PromptState {
                 unsaved: None,
                 writes: 0,
             }),
+            guard: Mutex::new(Guard::new()),
             clock,
             wall,
         }
@@ -177,6 +180,41 @@ impl PromptState {
     #[must_use]
     pub fn wall_seconds(&self) -> u64 {
         (self.wall)()
+    }
+
+    /// One touch of a path by a program, for the guard (A6). An alert is counted as a summary
+    /// for the log, by hashes only, and the aggregator bounds it again.
+    pub fn guard_touch(&self, subject: Subject, hash: &[u8; 32], touch: Touch) {
+        let now = (self.wall)();
+        let Ok(mut guard) = self.guard.lock() else {
+            return;
+        };
+        let Some(alert) = guard.touch(subject, hash, touch, now) else {
+            return;
+        };
+        drop(guard);
+        let tree: Vec<[u8; 32]> = alert.crossing.subject.tree.into_iter().collect();
+        self.deny(&Denial {
+            program: alert.crossing.subject.program,
+            path: *hash,
+            operation: alert.crossing.signal.code().unwrap_or(0),
+            tree: &tree,
+        });
+    }
+
+    /// Replaces the canaries the guard watches.
+    pub fn guard_set(&self, hashes: &[[u8; 32]]) {
+        if let Ok(mut guard) = self.guard.lock() {
+            guard.set_canaries(hashes);
+        }
+    }
+
+    /// What the guard counts.
+    #[must_use]
+    pub fn guard_status(&self) -> GuardStatus {
+        self.guard
+            .lock()
+            .map_or_else(|_| GuardStatus::default(), |guard| guard.status())
     }
 
     /// Records a denial for the log. The aggregator bounds what this keeps.

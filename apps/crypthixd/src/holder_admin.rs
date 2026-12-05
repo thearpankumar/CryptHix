@@ -369,6 +369,26 @@ pub fn push_taint(link: &AdminLink, uid: u32, set: Option<&TaintSet>) {
     }
 }
 
+/// Puts the canaries in the vault if it has none yet, then tells the decider's guard which paths
+/// they are, as hashes (A6). A vault that cannot place them still has its older set pushed; a
+/// vault with none tells the guard nothing.
+pub fn push_canaries(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) {
+    let Ok(mut held) = vault.lock() else {
+        return;
+    };
+    let Some(held) = held.as_mut() else {
+        return;
+    };
+    let _ = held.place_canaries(now);
+    let Ok(Some(set)) = held.latest_canaries() else {
+        return;
+    };
+    let _ = link.call(&AdminAsk::GuardSet {
+        uid,
+        hashes: set.hashes,
+    });
+}
+
 /// The start time of process `pid` in clock ticks (field 22 of `/proc/PID/stat`), which with the
 /// process ID names one process for polkit (CVE-2013-4288).
 #[must_use]

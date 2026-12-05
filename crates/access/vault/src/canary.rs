@@ -102,6 +102,13 @@ impl HeldVault {
             let taken = |path: &[u8]| matches!(self.fs_stat(path), Ok(Some(_)) | Err(_));
             plan(&self.opened.ctx.canary_seed, &samples, now, &taken)
         };
+        if plan.is_empty() {
+            return Ok(Placed {
+                count: 0,
+                root_seq: self.summary().root_seq,
+                placed: false,
+            });
+        }
         let mut registry = CanaryRegistry::new();
         for canary in &plan {
             registry.insert(&canary.path, canary.kind);

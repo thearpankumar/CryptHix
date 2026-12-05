@@ -1135,6 +1135,7 @@ impl Flushes {
 /// agent's unreviewed changes, which survive a restart in the log (M-24).
 fn tell_decider(duty: &Duty, vault: &SharedVault) {
     holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
+    holder_admin::push_canaries(&duty.shared.admin, duty.uid, vault, now());
     let read = with_vault(vault, |v| v.latest_taint());
     // A call that fails here means the channel to the decider is down, and then no mount can be
     // decided at all (R-36 (1)): there is nothing to restore into.

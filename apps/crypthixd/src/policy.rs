@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crypthix_api::admin_channel::MAX_CHANGED;
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
+#[cfg(test)]
+use crypthix_log::{OP_SIGNAL_CANARY_CHANGED, OP_SIGNAL_CANARY_READ};
 use crypthix_log::{OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, OP_SIGNAL_STEERING};
 use crypthix_policy::agent::FeedEntry;
 use crypthix_policy::denylog::{Denial, tagged_hash};
@@ -29,6 +31,7 @@ use crypthix_policy::rules::{
 };
 
 use crate::prompts::PromptState;
+use crypthix_guard::{Guard, Subject as GuardSubject, Touch};
 
 /// The policy of one user's mount, with the resolver of its callers.
 pub struct PolicyDecision {
@@ -218,6 +221,17 @@ const fn operation_code(op: rules::Operation) -> u8 {
     }
 }
 
+/// What the guard makes of the mount's operation: only contents and changes count.
+const fn touch_of(op: Operation) -> Touch {
+    match op {
+        Operation::Read | Operation::ReadLink => Touch::Read,
+        Operation::Write | Operation::Create | Operation::Remove | Operation::Rename => {
+            Touch::Change
+        }
+        _ => Touch::Look,
+    }
+}
+
 /// The policy's operation for the mount's, or `None` for one it does not know.
 const fn operation(op: Operation) -> Option<rules::Operation> {
     Some(match op {
@@ -238,6 +252,7 @@ impl PolicyDecision {
     /// `ask` may open a prompt (A3); without it the answers that exist are honoured and
     /// nothing is opened.
     fn verdict(&self, caller: &Caller, path: &[u8], op: Operation, register: bool) -> Verdict {
+        let touch = touch_of(op);
         let Some(op) = operation(op) else {
             self.denied_unknown(path, 0);
             return Verdict::Deny;
@@ -257,6 +272,9 @@ impl PolicyDecision {
             self.denied_unknown(path, operation_code(op));
             return Verdict::Deny;
         }
+        // The guard sees every touch, before the policy and whatever it says: a denied read of
+        // a canary is the signal too, and no program is excused (A6).
+        self.watch(&identity, path, touch);
         // The root has no name a rule could match: it may be looked at, and what is in it is
         // decided entry by entry.
         if path.is_empty() {
@@ -356,6 +374,23 @@ impl PolicyDecision {
             _ => return,
         };
         self.signal(identity, path, kind);
+    }
+
+    /// Tells the guard what `identity` did to `path`. The path is hashed for every touch, so the
+    /// work does not depend on whether the path is a canary (M-23).
+    fn watch(&self, identity: &ProcessIdentity, path: &[u8], touch: Touch) {
+        let hash = Guard::hash_of(path);
+        self.prompts.guard_touch(
+            GuardSubject {
+                program: *identity.program.hash.as_bytes(),
+                device: identity.program.file.dev,
+                inode: identity.program.file.ino,
+                start_ticks: identity.start_ticks,
+                tree: None,
+            },
+            &hash,
+            touch,
+        );
     }
 
     /// Counts a guard signal of an agent tree's program, by hashes only.
@@ -801,6 +836,53 @@ mod tests {
         let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
             .expect("resolver");
         (decision, prompts)
+    }
+
+    fn trap_ops(prompts: &PromptState) -> Vec<(u8, u64)> {
+        let mut ops: Vec<(u8, u64)> = prompts
+            .take_summaries_at(u64::MAX / 2)
+            .iter()
+            .filter(|s| s.operation >= OP_SIGNAL_CANARY_READ)
+            .map(|s| (s.operation, s.count))
+            .collect();
+        ops.sort_unstable();
+        ops
+    }
+
+    #[test]
+    fn a_read_or_a_change_of_a_canary_is_a_signal_whatever_the_policy_says_and_looking_is_not() {
+        let (decision, prompts) = with_prompts();
+        prompts.guard_set(&[tagged_hash("path", b"app/.env")]);
+        // The default policy asks about a read and about a write; the signal does not wait for
+        // the answer. A listing, a lookup and an attribute read add nothing.
+        for op in [Operation::Lookup, Operation::GetAttr, Operation::List] {
+            let _ = decision.decide(&me(), b"app/.env", op);
+        }
+        let _ = decision.decide(&me(), b"app/other.txt", Operation::Read);
+        assert_eq!(trap_ops(&prompts), []);
+        let _ = decision.decide(&me(), b"app/.env", Operation::Read);
+        assert_eq!(trap_ops(&prompts), [(OP_SIGNAL_CANARY_READ, 1)]);
+        for op in [Operation::Write, Operation::Rename, Operation::Remove] {
+            let _ = decision.decide(&me(), b"app/.env", op);
+        }
+        assert!(
+            trap_ops(&prompts)
+                .iter()
+                .all(|(code, _)| *code == OP_SIGNAL_CANARY_CHANGED)
+        );
+        assert_eq!(prompts.guard_status().canaries, 1);
+    }
+
+    #[test]
+    fn a_program_the_policy_allows_everything_is_not_excused() {
+        let (decision, prompts) = with_prompts();
+        decision.replace_policy(
+            Policy::parse(b"version = 1\n[[rule]]\npath = \"**\"\nallow = [\"**\"]\n")
+                .unwrap_or_else(|_| Policy::default()),
+        );
+        prompts.guard_set(&[tagged_hash("path", b"app/.env")]);
+        let _ = decision.decide(&me(), b"app/.env", Operation::Read);
+        assert_eq!(trap_ops(&prompts), [(OP_SIGNAL_CANARY_READ, 1)]);
     }
 
     #[test]

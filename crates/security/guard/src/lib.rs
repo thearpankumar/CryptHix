@@ -8,11 +8,13 @@
 
 pub mod alert;
 pub mod canary;
+pub mod guard;
 pub mod registry;
 pub mod score;
 pub mod signal;
 
 pub use alert::{Alert, AlertLimiter};
+pub use guard::{Guard, Status, Touch};
 pub use registry::{CanaryRegistry, path_hash};
 pub use score::{Crossing, Scoreboard, Subject};
 pub use signal::Signal;

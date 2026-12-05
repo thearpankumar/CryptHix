@@ -30,6 +30,8 @@ pub const MAX_WHY: usize = 1024;
 pub const MAX_SUMMARIES: usize = 128;
 /// The most bytes of one denial summary's details.
 pub const MAX_SUMMARY: usize = 1024;
+/// The most path hashes a guard set carries.
+pub const MAX_GUARD_HASHES: usize = 32;
 
 /// What the user answered: the one type of the request, the key holder and the decider.
 pub use crate::request::Decision as Answer;
@@ -149,6 +151,21 @@ pub enum AdminAsk {
         rule: u32,
         /// The hash of the policy the number is for; another policy in force is refused.
         policy: [u8; 32],
+    },
+    /// Put the canaries of `uid`'s vault, as the hashes of their paths, in the decider's guard,
+    /// replacing the set it holds (A6, A-14). Memory only: nothing is stored there.
+    GuardSet {
+        /// The user.
+        uid: u32,
+        /// The path hashes, at most [`MAX_GUARD_HASHES`].
+        hashes: Vec<[u8; 32]>,
+    },
+    /// What the guard of `uid` holds: the answer is one [`AdminReply::Summaries`] entry of
+    /// 32 bytes, four big-endian u64 numbers: the canaries watched, the alerts raised, the alerts
+    /// held back by the rate bound and the programs the guard scores (A6).
+    GuardStatus {
+        /// The user.
+        uid: u32,
     },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
@@ -274,6 +291,28 @@ fn array(r: &mut Reader<'_>) -> Result<[u8; 32], InternalError> {
     r.take(32)?.try_into().map_err(|_| InternalError)
 }
 
+fn put_guard_status(out: &mut Vec<u8>, uid: u32) {
+    out.push(17);
+    out.extend_from_slice(&uid.to_be_bytes());
+}
+
+fn put_guard_set(out: &mut Vec<u8>, uid: u32, hashes: &[[u8; 32]]) -> Result<(), InternalError> {
+    if hashes.len() > MAX_GUARD_HASHES {
+        return Err(InternalError);
+    }
+    out.push(16);
+    out.extend_from_slice(&uid.to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(hashes.len())
+            .map_err(|_| InternalError)?
+            .to_be_bytes(),
+    );
+    for hash in hashes {
+        out.extend_from_slice(hash);
+    }
+    Ok(())
+}
+
 impl AdminAsk {
     /// The bytes.
     ///
@@ -313,6 +352,8 @@ impl AdminAsk {
                     out.extend_from_slice(hash);
                 }
             }
+            AdminAsk::GuardSet { uid, hashes } => put_guard_set(&mut out, *uid, hashes)?,
+            AdminAsk::GuardStatus { uid } => put_guard_status(&mut out, *uid),
             AdminAsk::Summaries { uid } => {
                 out.push(5);
                 out.extend_from_slice(&uid.to_be_bytes());
@@ -448,6 +489,19 @@ impl AdminAsk {
                 let (subject, action) = subject(&mut r)?;
                 AdminAsk::PolkitPoll { subject, action }
             }
+            16 => {
+                let uid = r.u32()?;
+                let count = usize::try_from(r.u32()?).map_err(|_| InternalError)?;
+                if count > MAX_GUARD_HASHES {
+                    return Err(InternalError);
+                }
+                let mut hashes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    hashes.push(array(&mut r)?);
+                }
+                AdminAsk::GuardSet { uid, hashes }
+            }
+            17 => AdminAsk::GuardStatus { uid: r.u32()? },
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -689,6 +743,15 @@ mod tests {
             },
             AdminAsk::CommitPolicy { uid: 3 },
             AdminAsk::Rules { uid: 3 },
+            AdminAsk::GuardSet {
+                uid: 3,
+                hashes: Vec::new(),
+            },
+            AdminAsk::GuardSet {
+                uid: 3,
+                hashes: vec![[1; 32]; MAX_GUARD_HASHES],
+            },
+            AdminAsk::GuardStatus { uid: 3 },
             AdminAsk::PrepareRevoke {
                 uid: 3,
                 approver_pid: 31,
@@ -752,6 +815,29 @@ mod tests {
                 }),
         )
         .collect()
+    }
+
+    #[test]
+    fn a_guard_set_is_bounded_when_written_and_when_read() {
+        let over = AdminAsk::GuardSet {
+            uid: 3,
+            hashes: vec![[1; 32]; MAX_GUARD_HASHES + 1],
+        };
+        assert!(over.encode().is_err());
+        let mut by_hand = vec![16];
+        by_hand.extend_from_slice(&3_u32.to_be_bytes());
+        by_hand.extend_from_slice(
+            &u32::try_from(MAX_GUARD_HASHES + 1)
+                .expect("small")
+                .to_be_bytes(),
+        );
+        for _ in 0..=MAX_GUARD_HASHES {
+            by_hand.extend_from_slice(&[1; 32]);
+        }
+        assert!(
+            AdminAsk::decode(&by_hand).is_err(),
+            "a reader checks the count first"
+        );
     }
 
     #[test]
