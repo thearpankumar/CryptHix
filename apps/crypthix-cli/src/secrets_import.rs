@@ -388,6 +388,7 @@ fn commit_batch(target: &mut Target<'_>, batch: &[Prepared], now: u64) -> Result
     )?;
     target.opened.root = landed.root;
     target.opened.state = Some(landed.state);
+    target.opened.log_tail = landed.log_tail;
     Ok(())
 }
 

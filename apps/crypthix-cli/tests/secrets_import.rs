@@ -130,6 +130,7 @@ impl Held {
         .expect("commits");
         self.opened.root = landed.root;
         self.opened.state = Some(landed.state);
+        self.opened.log_tail = landed.log_tail;
     }
 }
 
