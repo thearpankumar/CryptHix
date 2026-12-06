@@ -700,6 +700,7 @@ impl Decision for PolicyDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crypthix_guard::behaviour::Metric;
     use crypthix_hardening::bpf::telemetry::ProgramRates;
     use crypthix_policy::identity::{ExeHash, FileId, ProgramId};
 
@@ -1703,7 +1704,7 @@ mod tests {
         let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
             .expect("resolver");
         let child = sleeper();
-        let (floor, _, ceiling) = crypthix_guard::behaviour::Metric::ProcSpawns.limits();
+        let (floor, _, ceiling) = Metric::ProcSpawns.limits();
         let mut build = rates_of(&decision, &child, 0);
         build.spawns = floor;
         let mut storm = build;

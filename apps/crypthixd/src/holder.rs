@@ -3108,7 +3108,11 @@ pub fn run_with(
 mod tests {
     use std::io::Write;
 
+    use crypthix_api::admin_channel::MAX_ADMIN;
     use crypthix_api::internal::MAX_FIELDS;
+    use crypthix_fs::helper_proto::Status;
+
+    use crate::mode::testing::helper_saying;
 
     use super::*;
 
@@ -3228,8 +3232,7 @@ mod tests {
     /// entry starts: the append itself is the one every alert takes.
     #[test]
     fn the_owner_threads_look_tells_the_loss_of_a_whole_guard_once() {
-        let (socket, helper) =
-            crate::mode::testing::helper_saying("loss", vec![true, false, false]);
+        let (socket, helper) = helper_saying("loss", vec![true, false, false]);
         let shared = shared_with_helper(false, socket);
         let duty = Duty {
             shared: Arc::clone(&shared),
@@ -3253,7 +3256,7 @@ mod tests {
     /// life, writes its entry at once; one opened on a machine that never had a guard writes none.
     #[test]
     fn a_vault_opened_while_the_guard_is_down_tells_it_only_if_it_was_whole_before() {
-        let (socket, helper) = crate::mode::testing::helper_saying("open", vec![false, false]);
+        let (socket, helper) = helper_saying("open", vec![false, false]);
         let shared = shared_with_helper(false, socket);
         let duty = Duty {
             shared: Arc::clone(&shared),
@@ -3275,7 +3278,6 @@ mod tests {
 
     /// A decider that answers each of the daemon's processes with `codes`, once.
     fn decider_saying(shared: &Shared, codes: [u8; 4]) -> std::thread::JoinHandle<Vec<AdminAsk>> {
-        use crypthix_api::admin_channel::MAX_ADMIN;
         let (ours, theirs) = UnixStream::pair().expect("pair");
         assert!(shared.admin.attach(ours));
         theirs
@@ -3298,7 +3300,7 @@ mod tests {
     /// R-133). A decider that says every process is verified leaves the guard whole.
     #[test]
     fn a_daemon_process_with_no_record_leaves_full_mode_with_its_reason_and_one_alert() {
-        let (socket, helper) = crate::mode::testing::helper_saying("proc", vec![true, true, true]);
+        let (socket, helper) = helper_saying("proc", vec![true, true, true]);
         let shared = {
             let mut s = Arc::try_unwrap(shared_with_helper(false, socket))
                 .unwrap_or_else(|_| panic!("one owner"));
@@ -3342,7 +3344,7 @@ mod tests {
     #[test]
     fn a_decider_that_verifies_every_process_leaves_the_guard_whole_and_one_that_is_silent_does_not()
      {
-        let (socket, helper) = crate::mode::testing::helper_saying("ok", vec![true, true]);
+        let (socket, helper) = helper_saying("ok", vec![true, true]);
         let mut s = Arc::try_unwrap(shared_with_helper(false, socket))
             .unwrap_or_else(|_| panic!("one owner"));
         s.peers = vec![10, 11, 12];
@@ -3353,12 +3355,12 @@ mod tests {
         helper.join().expect("helper");
         drop(decider);
         // No peers (a test of the holder alone) and no channel (the start) check nothing.
-        let (socket, helper) = crate::mode::testing::helper_saying("none", vec![true]);
+        let (socket, helper) = helper_saying("none", vec![true]);
         let bare = shared_with_helper(false, socket);
         assert_eq!(look_at(&bare).view, GuardView::Whole);
         helper.join().expect("helper");
         // Peers and a channel that nobody answers: the processes could not be checked.
-        let (socket, helper) = crate::mode::testing::helper_saying("mute", vec![true]);
+        let (socket, helper) = helper_saying("mute", vec![true]);
         let mut s = Arc::try_unwrap(shared_with_helper(false, socket))
             .unwrap_or_else(|_| panic!("one owner"));
         s.peers = vec![10, 11, 12];
@@ -3719,7 +3721,7 @@ mod tests {
             let (stream, _) = listener.accept().expect("accept");
             let _ = recv_frame(&stream, 8192, 0).expect("a request");
             std::thread::sleep(Duration::from_millis(1500));
-            let code = crypthix_fs::helper_proto::Status::NotMounted.code();
+            let code = Status::NotMounted.code();
             send_frame(&stream, &[code], &[]).expect("answer");
         });
         let shared = Arc::new(Shared {
@@ -3801,7 +3803,7 @@ mod tests {
             let (stream, _) = listener.accept().expect("accept");
             let _ = recv_frame(&stream, 8192, 0).expect("a request");
             std::thread::sleep(Duration::from_millis(1000));
-            let code = crypthix_fs::helper_proto::Status::MountFailed.code();
+            let code = Status::MountFailed.code();
             send_frame(&stream, &[code], &[]).expect("answer");
         });
         let shared = shared_with_helper(true, socket);

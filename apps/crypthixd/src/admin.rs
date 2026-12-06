@@ -3580,7 +3580,7 @@ mod tests {
     /// as itself, and a process the decider cannot read is one that cannot be checked (M-20).
     #[test]
     fn the_daemons_own_processes_are_checked_against_their_records_one_by_one() {
-        use crypthix_api::admin_channel::ProcessCheck as C;
+        use ProcessCheck as C;
         let mut fixed = Fixed::of(Ok([1; 32]), Vec::new(), Vec::new());
         fixed.records = vec![
             (11, RecordVerdict::Verified { kind: 1 }),

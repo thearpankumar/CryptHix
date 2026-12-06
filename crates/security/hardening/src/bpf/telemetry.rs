@@ -684,6 +684,18 @@ mod tests {
         assert_eq!(opens_of(&snap, 2), 0);
     }
 
+    /// A fork event for a process the tracker already knows (the ring can hold one more than
+    /// once) must not start its counts again: the exit would then credit the whole count.
+    #[test]
+    fn a_second_fork_event_of_a_known_process_keeps_what_it_counted() {
+        let mut tracker = Tracker::new();
+        let old = rate(61, 10, 1, 40);
+        tracker.tick(&[], &[old], 0, 0);
+        tracker.tick(&[event_of(EVENT_FORK, &old, 1, 0)], &[], 0, 0);
+        let snap = tracker.tick(&[event_of(EVENT_EXIT, &old, 1, 45)], &[], 0, 0);
+        assert_eq!(opens_of(&snap, 1), 5, "45 now, 40 already counted");
+    }
+
     #[test]
     fn a_storm_of_new_processes_evicts_the_oldest_in_one_pass_and_counts_them() {
         let mut tracker = Tracker::new();
@@ -701,6 +713,10 @@ mod tests {
             snap.evicted,
             u64::try_from(MAX_EVENTS_PER_TICK).expect("small")
         );
+        // The ones that go are the ones seen first, and the storm's own stay.
+        let kept = |r: &Rate| tracker.procs.contains_key(&(r.tgid, r.start_ns));
+        assert!(!first.iter().any(kept), "the oldest went");
+        assert!(storm.iter().all(kept), "the newest stayed");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "one pass, not a scan for each process"
