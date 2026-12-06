@@ -398,7 +398,7 @@ Every label has the form `crypthix/v0/<class>/<purpose>` and serves exactly one 
 
 | Class | Labels |
 | --- | --- |
-| `kdf/` | `root`, `root-commit`, `keyring-wrap`, `vault-sign-wrap`, `device-key-wrap`, `device-state`, `config-seal`, `canary-seed`, `gear`, `log-key-wrap`, `queue-mac`, `dek-wrap`, `pack-key-wrap`, `index-key`, `key-table-key`, `location-key`, `pack-table-key`, `tree-split-key`, `root-seal`, `manifest-key`, `chunk-key`, `blob-id-key`, `plaintext-mac-key`, `pack-header-key`, `shard-header-key`, `shard-nonce`, `cx-key`, `cx-commit`, `cx-nonce` |
+| `kdf/` | `root`, `root-commit`, `keyring-wrap`, `vault-sign-wrap`, `device-key-wrap`, `device-state`, `config-seal`, `canary-seed`, `gear`, `log-key-wrap`, `queue-mac`, `dek-wrap`, `pack-key-wrap`, `index-key`, `key-table-key`, `location-key`, `pack-table-key`, `tree-split-key`, `root-seal`, `manifest-key`, `chunk-key`, `blob-id-key`, `plaintext-mac-key`, `pack-header-key`, `shard-header-key`, `shard-nonce`, `tpm-signer`, `cx-key`, `cx-commit`, `cx-nonce` |
 | `aad/` | `share-slot`, `keyring`, `epoch`, `vault-sign-key`, `device-key`, `dek-wrap`, `pack-key-wrap`, `blob-data`, `blob-meta`, `manifest`, `pack-header`, `shard-header`, `config-seal`, `root-seal`, `log-details`, `log-key` |
 | `sig/` | `config`, `device-cert`, `device-pop`, `device-set`, `root`, `manifest`, `log-entry`, `snapshot`, `epoch-device-wrap` |
 | `hash/` | `vault-id`, `key-id`, `shard-id`, `blob`, `pack`, `file`, `aad-part`, `cx-aad`, `merkle-manifest`, `root-chain`, `log-chain`, `recovery-check` |
@@ -500,6 +500,7 @@ flowchart TB
 | `K_keyring_g` | `RK` | — | `kdf/keyring-wrap` | `vault_id ‖ u32be(g)` |
 | `K_vsign` | `RK` | — | `kdf/vault-sign-wrap` | `vault_id` |
 | `K_devwrap` | `RK` | — | `kdf/device-key-wrap` | `vault_id ‖ device_id` |
+| `K_tpmsign` | `RK` | — | `kdf/tpm-signer` | `vault_id ‖ slot_id` (P3) |
 | `K_state` | `RK` | — | `kdf/device-state` | `vault_id ‖ device_id` |
 | `K_queue` | `RK` | — | `kdf/queue-mac` | `vault_id ‖ device_id` |
 | `K_cfg` | `RK` | — | `kdf/config-seal` | `vault_id` |

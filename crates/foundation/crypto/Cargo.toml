@@ -23,6 +23,8 @@ getrandom = "0.4.3"
 # state is wiped on drop through `digest/zeroize`, which sha2's `zeroize` enables below.
 # kdf/derive.rs fails the build if it stops being on.
 hkdf = "0.13.0"
+# The TPM slot's policy signer (O3, M-19): a TPM verifies ECDSA, not Ed25519. Only behind `tpm`.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"], optional = true }
 sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }
 # NFKC of passphrases (section 9.1), the only normalization the format asks for.
@@ -44,6 +46,9 @@ test-rng = ["dep:chacha20"]
 # Exposes the CX-AEAD failure names `Commitment` and `AeadTag`, keys built from chosen bytes and
 # seals with a chosen nonce, for the vector runners (FS-28). Same rule as `test-rng`.
 vectors = []
+# What the TPM sealing of `crypthix-keys` needs: SHA-256 for policy digests, the P-256 signer of
+# the PolicyAuthorize policy, and the key bytes handed to a TPM for sealing (O3).
+tpm = ["dep:p256"]
 
 [dev-dependencies]
 chacha20 = { version = "0.10.2", features = ["xchacha"] }

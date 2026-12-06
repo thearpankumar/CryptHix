@@ -66,6 +66,9 @@ deny = [
     { crate = "hkdf", wrappers = ["crypthix-crypto", "crypthix-vector-gen"] },
     { crate = "hmac", wrappers = ["hkdf"], reason = "only inside HKDF" },
     { crate = "ml-kem", wrappers = ["crypthix-crypto"] },
+    # The TPM slot signs its PCR policies with ECDSA P-256, which a TPM verifies (O3, M-19).
+    { crate = "p256", wrappers = ["crypthix-crypto"], reason = "the PolicyAuthorize signer of a TPM slot lives in crypthix-crypto" },
+    { crate = "ecdsa", wrappers = ["p256"], reason = "only inside P-256" },
     { crate = "openssl", reason = "the audited RustCrypto and dalek crates only" },
     { crate = "poly1305", wrappers = ["chacha20poly1305"], reason = "only inside the AEAD" },
     # A user-space RNG duplicates its state on fork or VM restore (FS-01, T-81); proptest's is
@@ -85,8 +88,8 @@ deny = [
     { crate = "vsss-rs", wrappers = ["crypthix-crypto"] },
     { crate = "x25519-dalek", wrappers = ["crypthix-crypto"] },
     # Other cryptography crates, so no product crate brings in a second, unaudited primitive.
-    "aes", "aes-gcm-siv", "aes-siv", "blake2b_simd", "boring", "crypto_box", "crypto_secretbox", "ecdsa",
-    "ed25519-compact", "ed25519-zebra", "k256", "libsodium-sys", "md-5", "openssl-sys", "orion", "p256",
+    "aes", "aes-gcm-siv", "aes-siv", "blake2b_simd", "boring", "crypto_box", "crypto_secretbox",
+    "ed25519-compact", "ed25519-zebra", "k256", "libsodium-sys", "md-5", "openssl-sys", "orion",
     "pbkdf2", "rsa", "rust-argon2", "scrypt", "sha1", "sha3", "sodiumoxide", "xsalsa20poly1305",
     # Compression and chunking live in crypthix-core alone, so the rule that secret files are
     # never compressed (FS-53, T-40) and the pinned zstd and FastCDC versions (FS-52, FS-53)

@@ -9,7 +9,7 @@ derive_labels! {
     SealKeyLabel => SealKey {
         KeyringWrap, VaultSignWrap, DeviceKeyWrap, ConfigSeal, LogKeyWrap, DekWrap, PackKeyWrap,
         IndexKey, KeyTableKey, LocationKey, PackTableKey, RootSeal, ManifestKey, ChunkKey,
-        PackHeaderKey, ShardHeaderKey,
+        PackHeaderKey, ShardHeaderKey, TpmSigner,
     }
 }
 

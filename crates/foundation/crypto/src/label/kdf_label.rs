@@ -58,6 +58,8 @@ labels! {
     ShardHeaderKey => "shard-header-key",
     /// The MAC key of synthetic shard-header nonces (FS-29).
     ShardNonce => "shard-nonce",
+    /// The seed of a TPM slot's policy signing key (O3, M-19).
+    TpmSigner => "tpm-signer",
     /// CX-AEAD encryption subkey (FS-27); used only inside CX-AEAD.
     CxKey => "cx-key",
     /// CX-AEAD commitment (FS-27); used only inside CX-AEAD.

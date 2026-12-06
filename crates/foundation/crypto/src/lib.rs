@@ -71,4 +71,6 @@ pub mod secure_mem;
 pub mod sign;
 #[cfg(feature = "test-rng")]
 pub mod test_rng;
+#[cfg(feature = "tpm")]
+pub mod tpm_bridge;
 pub mod wipe;
