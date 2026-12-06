@@ -7,6 +7,7 @@ mod class;
 mod decide;
 mod decision;
 mod defaults;
+mod leak;
 mod mcp;
 mod normal_path;
 mod path_error;
@@ -27,6 +28,10 @@ pub use change::{ChangeKind, classify_change};
 pub use class::PathClass;
 pub use decide::Evaluation;
 pub use decision::{Decision, Operation, Reason, Verdict};
+pub use leak::{
+    BadShadow, MAX_SHADOW_EXTRAS, MAX_SHADOW_PATTERN, SHADOW_LIST_VERSION, SHADOW_PATTERNS,
+    ShadowSet,
+};
 pub use normal_path::{MAX_SEGMENTS, NormalPath};
 pub use path_error::PathError;
 pub use pattern::{MAX_PATTERN_LEN, MAX_PATTERN_SEGMENTS, Pattern};

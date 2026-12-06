@@ -71,6 +71,10 @@ fn only_tightens(old: &RawPolicy, new: &RawPolicy) -> bool {
     if old.agent != new.agent {
         return false;
     }
+    // A pattern of shadow files only adds protection, so the list may grow and not shrink (A9).
+    if !subset(&old.shadow, &new.shadow) {
+        return false;
+    }
     // Programs and profiles may only stay or go.
     if !new.program.iter().all(|p| old.program.contains(p))
         || !new.mcp.iter().all(|m| old.mcp.contains(m))

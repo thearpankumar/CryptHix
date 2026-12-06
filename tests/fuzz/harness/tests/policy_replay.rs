@@ -34,6 +34,10 @@ fn policy_texts_at_their_limits() {
         text.push('\n');
         text
     };
+    let shadows = |count: usize| {
+        let items: Vec<String> = (0..count).map(|n| format!("\"{{}}.x{n}\"")).collect();
+        format!("version = 1\nshadow = [{}]\n", items.join(", "))
+    };
     let list = |count: usize| {
         let items: Vec<String> = (0..count).map(|n| format!("\"/usr/bin/p{n}\"")).collect();
         format!(
@@ -122,6 +126,15 @@ fn policy_texts_at_their_limits() {
         b"version = 1\n\xff".to_vec(),
         rules(4096).into_bytes(),
         rules(4097).into_bytes(),
+        shadows(64).into_bytes(),
+        shadows(65).into_bytes(),
+        b"version = 1\nshadow = [\".{}.mine\", \".history/{}.old\"]\n".to_vec(),
+        b"version = 1\nshadow = [\"{}\"]\n".to_vec(),
+        b"version = 1\nshadow = [\"a/b/{}\"]\n".to_vec(),
+        b"version = 1\nshadow = [\"{}{}\"]\n".to_vec(),
+        b"version = 1\nshadow = \".{}.x\"\n".to_vec(),
+        format!("version = 1\nshadow = [\"{}{{}}\"]\n", "a".repeat(128)).into_bytes(),
+        format!("version = 1\nshadow = [\"{}{{}}\"]\n", "a".repeat(129)).into_bytes(),
         list(64).into_bytes(),
         list(65).into_bytes(),
         padded(0).into_bytes(),

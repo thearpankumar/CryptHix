@@ -22,8 +22,20 @@ impl Policy {
     /// specific rule of the policy that has one, the greater class among rules of one rank. A
     /// rule can raise a path (`secret` for `private/**`) and cannot lower what a built-in
     /// pattern says.
+    ///
+    /// A file that copies another (an editor's swap or backup, a bytecode cache) gets the
+    /// greater class of the files it may be a copy of (A9, M-27).
     #[must_use]
     pub fn class_of(&self, path: &NormalPath) -> PathClass {
+        self.shadow
+            .originals(path)
+            .iter()
+            .map(|original| self.intrinsic_class(original))
+            .fold(self.intrinsic_class(path), PathClass::max)
+    }
+
+    /// The class the patterns and rules give `path` itself, whatever it copies.
+    fn intrinsic_class(&self, path: &NormalPath) -> PathClass {
         let mut builtin = PathClass::Ordinary;
         self.builtin_class_index.candidates(path, |number| {
             if let Some((pattern, class)) = self.builtin_classes.get(number as usize)
@@ -117,7 +129,50 @@ impl Policy {
         path: &NormalPath,
         operation: Operation,
     ) -> Evaluation<'a> {
-        let class = self.class_of(path);
+        let own = self.evaluate_class(caller, path, operation, self.intrinsic_class(path));
+        // A copy of a secret is judged by what the caller may do with the secret too, never
+        // by the secret class alone, so an editor that may open the file can still make its
+        // swap and backup files (M-26), and a program that may not cannot read them (T-70).
+        // Making a copy needs the right to read the original, not to change it.
+        let Some(original) = self
+            .shadow
+            .originals(path)
+            .into_iter()
+            .find(|original| self.intrinsic_class(original) == PathClass::Secret)
+        else {
+            return Self::with_class(own, self.class_of(path));
+        };
+        let copied = match operation {
+            Operation::Write => Operation::Read,
+            other => other,
+        };
+        let theirs = self.evaluate_class(caller, &original, copied, PathClass::Secret);
+        let strict = |verdict| match verdict {
+            Verdict::Deny => 2,
+            Verdict::Ask => 1,
+            _ => 0,
+        };
+        let mut chosen = if strict(theirs.decision.verdict) > strict(own.decision.verdict) {
+            theirs
+        } else {
+            own
+        };
+        chosen.decision.operation = operation;
+        Self::with_class(chosen, PathClass::Secret)
+    }
+
+    fn with_class(mut evaluation: Evaluation<'_>, class: PathClass) -> Evaluation<'_> {
+        evaluation.decision.class = class;
+        evaluation
+    }
+
+    fn evaluate_class<'a>(
+        &'a self,
+        caller: &ProcessIdentity,
+        path: &NormalPath,
+        operation: Operation,
+        class: PathClass,
+    ) -> Evaluation<'a> {
         let Some(hit) = crate::agent::find(&self.agents, &self.generic_agent, caller) else {
             return Evaluation {
                 decision: self.decide_plain(caller, path, operation, class),

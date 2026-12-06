@@ -13,7 +13,7 @@ use crate::agent::{AgentProfile, MAX_AGENT_PROFILES, RawAgent, builtin_profiles}
 use crate::rules::{
     NormalPath, PathClass, Pattern, PatternIndex, PolicyError, ProgramKind, ProgramRef,
 };
-use crate::rules::{defaults, mcp, presets};
+use crate::rules::{ShadowSet, defaults, mcp, presets};
 
 /// The most bytes a policy text may have, checked before anything is parsed.
 pub const MAX_POLICY_BYTES: usize = 1 << 20;
@@ -76,6 +76,8 @@ pub struct Policy {
     pub(super) generic_agent: AgentProfile,
     /// The paths of rules with `deny_under_agents`: closed to every agent tree.
     pub(super) agent_deny: Vec<Pattern>,
+    /// The files that copy other files, as the shipped list and the policy's own name them (A9).
+    pub(super) shadow: ShadowSet,
 }
 
 /// The `policy.toml` text before it is checked.
@@ -91,6 +93,8 @@ pub(super) struct RawPolicy {
     pub(super) mcp: Vec<RawMcp>,
     #[serde(default, deserialize_with = "agent_profiles")]
     pub(super) agent: Vec<RawAgent>,
+    #[serde(default, deserialize_with = "shadow_patterns")]
+    pub(super) shadow: Vec<String>,
 }
 
 /// An MCP server profile before it is checked (T-72).
@@ -187,6 +191,10 @@ fn agent_profiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RawA
     bounded(deserializer, MAX_AGENT_PROFILES)
 }
 
+fn shadow_patterns<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    bounded(deserializer, crate::rules::MAX_SHADOW_EXTRAS)
+}
+
 fn lists<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     bounded(deserializer, MAX_PROGRAMS_PER_LIST)
 }
@@ -195,7 +203,14 @@ impl Default for Policy {
     /// The policy with no rules of its own: the built-in classes and steering files, secrets
     /// denied and every program asked about.
     fn default() -> Self {
-        Self::from_rules(Vec::new(), 0, Vec::new(), Vec::new(), builtin_profiles())
+        Self::from_rules(
+            Vec::new(),
+            0,
+            Vec::new(),
+            Vec::new(),
+            builtin_profiles(),
+            ShadowSet::default(),
+        )
     }
 }
 
@@ -249,6 +264,7 @@ impl Policy {
         mut agents: Vec<AgentProfile>,
         agent_deny: Vec<Pattern>,
         builtin: Vec<AgentProfile>,
+        shadow: ShadowSet,
     ) -> Self {
         agents.extend(builtin);
         let rule_index = PatternIndex::new(rules.iter().map(|rule| &rule.pattern));
@@ -286,6 +302,7 @@ impl Policy {
             agents,
             generic_agent: AgentProfile::empty("agent"),
             agent_deny,
+            shadow,
         }
     }
 
@@ -360,8 +377,9 @@ impl Policy {
             .filter(|rule| rule.deny_under_agents)
             .filter_map(|rule| Pattern::parse(&rule.path).ok())
             .collect();
+        let shadow = ShadowSet::new(&raw.shadow).map_err(|_| PolicyError::Schema)?;
         Ok(Self::from_rules(
-            rules, user_rules, agents, agent_deny, builtin,
+            rules, user_rules, agents, agent_deny, builtin, shadow,
         ))
     }
 
@@ -434,6 +452,12 @@ impl Policy {
         self.agents.clear();
         self.agent_deny.clear();
         self
+    }
+
+    /// The files `path` may be a copy of (A9).
+    #[must_use]
+    pub fn shadow_originals(&self, path: &NormalPath) -> Vec<NormalPath> {
+        self.shadow.originals(path)
     }
 
     /// The names of the agent profiles in force: the user's, then the built-in ones.
