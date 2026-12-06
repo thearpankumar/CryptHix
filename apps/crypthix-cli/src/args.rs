@@ -181,6 +181,30 @@ pub enum Command {
         /// Show presence through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// The destinations that get the alerts about this vault: each one's ID, format and host (M4).
+    NotifyList,
+    /// Add a destination: a format and an `https` URL, or `-` to read the URL from standard
+    /// input so a secret URL is in no command line; asks for presence (M-163).
+    NotifyAdd {
+        /// `generic`, `slack` or `siem`.
+        format: String,
+        /// The URL, or none when it is read from standard input.
+        url: Option<String>,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Take a destination away, which would silence it; asks for presence.
+    NotifyRemove {
+        /// The ID `notify list` shows.
+        id: [u8; 16],
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Send one signed test notice, to a destination or to all of them; asks for no presence.
+    NotifyTest {
+        /// The ID, or none for all.
+        id: Option<[u8; 16]>,
+    },
     /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
     /// asks for presence (M-24).
     Review {
@@ -326,6 +350,14 @@ commands:\n\
   tpm remove [--polkit]              take the TPM slot away; the passphrase and the recovery text stay\n\
   tpm reseal [--pin] [--polkit] <state>...  sign the boot states a boot change will give, while the\n\
                                      slot still opens; a state is the PCR values in hex divided by commas\n\
+  notify list                        where the alerts about this vault go: the ID, the format and the host\n\
+                                     of each destination, never the rest of the URL (daemon)\n\
+  notify add [--polkit] generic|slack|siem <https-url>|-  send alerts to a webhook, a chat's incoming\n\
+                                     webhook or a SIEM's HTTPS collector (JSON); `-` reads the URL from\n\
+                                     standard input, so a secret URL stays out of the command line; asks\n\
+                                     for presence (passphrase or --polkit); email goes through a relay\n\
+  notify remove [--polkit] <id>      stop sending to a destination; asks for presence\n\
+  notify test [<id>]                 send one signed test notice, to one destination or to all (daemon)\n\
   rollback [--dry-run] [--whole] [--polkit] [<hash|path>]  after an attack: put back what that program (or\n\
                                      agent tree; the newest anomaly of the log if none is named) changed since\n\
                                      the last clean snapshot, keep what others changed, say what both changed;\n\
@@ -707,6 +739,13 @@ pub enum IncidentCommand {
 
 /// `incident list | show <n> | close <n> | rollback <n> | rotate <n> | revoke <n> | unfreeze <n>`,
 /// each with the options of the command it stands for.
+/// A destination's ID as `notify list` shows it: 32 lower-case hex digits.
+fn notify_id(text: &str) -> Result<[u8; 16], CliError> {
+    crypthix_api::request::id16_from_hex(text).ok_or_else(|| {
+        usage("a destination's ID is 32 lower-case hex digits, as `notify list` shows")
+    })
+}
+
 fn incident_command(positional: &[&String], flags: &[&String]) -> Result<Command, CliError> {
     let has = |name: &str| flags.iter().any(|f| f.as_str() == name);
     let only = |allowed: &[&str]| {
@@ -970,6 +1009,24 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
                 polkit: has("--polkit"),
             }
         }
+        ("notify", [sub]) if sub.as_str() == "list" && !has("--polkit") => Command::NotifyList,
+        ("notify", [sub, format, url]) if sub.as_str() == "add" => Command::NotifyAdd {
+            format: (*format).clone(),
+            url: (url.as_str() != "-").then(|| (*url).clone()),
+            polkit: has("--polkit"),
+        },
+        ("notify", [sub, id]) if sub.as_str() == "remove" => Command::NotifyRemove {
+            id: notify_id(id)?,
+            polkit: has("--polkit"),
+        },
+        ("notify", [sub]) if sub.as_str() == "test" && !has("--polkit") => {
+            Command::NotifyTest { id: None }
+        }
+        ("notify", [sub, id]) if sub.as_str() == "test" && !has("--polkit") => {
+            Command::NotifyTest {
+                id: Some(notify_id(id)?),
+            }
+        }
         ("retention", [sub]) if sub.as_str() == "set" => retention_command(&flags)?,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
@@ -984,7 +1041,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
 }
 
 /// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
-const COMMANDS: [&str; 22] = [
+const COMMANDS: [&str; 23] = [
     "doctor",
     "init",
     "put",
@@ -1007,6 +1064,7 @@ const COMMANDS: [&str; 22] = [
     "retention",
     "incident",
     "tpm",
+    "notify",
 ];
 
 /// What follows the command: options, positional words and the value of `--at`.
@@ -1050,7 +1108,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "get" => &["--force"],
         "rotate" => &["--root"],
         "log" => &["--verify", "--all"],
-        "approve" | "review" | "retention" | "snapshot" | "guard" => &["--polkit"],
+        "approve" | "review" | "retention" | "snapshot" | "guard" | "notify" => &["--polkit"],
         "tpm" => &["--polkit", "--pin", "--single-factor"],
         "restore" => &["--all"],
         "rollback" | "incident" => &["--whole", "--dry-run", "--polkit", "--whole-vault"],
@@ -1245,6 +1303,66 @@ mod tests {
             &["tpm", "reseal"],
             &["tpm", "reseal", "nothex"],
             &["tpm", "reseal", "--single-factor", &pair],
+        ] {
+            let error = command(bad).expect_err("refused");
+            assert_eq!(error.exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_notify_commands_take_a_format_and_a_url_or_a_dash_an_id_and_nothing_else() {
+        let id = "0102030405060708090a0b0c0d0e0f10";
+        let bytes: [u8; 16] = std::array::from_fn(|n| u8::try_from(n + 1).expect("small"));
+        let command = |list: &[&str]| parsed(list).map(|(_, c)| c);
+        assert_eq!(
+            command(&["notify", "list"]).expect("p"),
+            Command::NotifyList
+        );
+        assert_eq!(
+            command(&["notify", "add", "slack", "https://h.example.org/in"]).expect("p"),
+            Command::NotifyAdd {
+                format: "slack".to_owned(),
+                url: Some("https://h.example.org/in".to_owned()),
+                polkit: false
+            }
+        );
+        assert_eq!(
+            command(&["notify", "add", "--polkit", "siem", "-"]).expect("p"),
+            Command::NotifyAdd {
+                format: "siem".to_owned(),
+                url: None,
+                polkit: true
+            }
+        );
+        assert_eq!(
+            command(&["notify", "remove", id]).expect("p"),
+            Command::NotifyRemove {
+                id: bytes,
+                polkit: false
+            }
+        );
+        assert_eq!(
+            command(&["notify", "test"]).expect("p"),
+            Command::NotifyTest { id: None }
+        );
+        assert_eq!(
+            command(&["notify", "test", id]).expect("p"),
+            Command::NotifyTest { id: Some(bytes) }
+        );
+        for bad in [
+            &["notify"][..],
+            &["notify", "other"],
+            &["notify", "list", "x"],
+            &["notify", "list", "--polkit"],
+            &["notify", "add"],
+            &["notify", "add", "slack"],
+            &["notify", "add", "slack", "https://a.org/", "extra"],
+            &["notify", "remove"],
+            &["notify", "remove", "0102"],
+            &["notify", "remove", "0102030405060708090A0B0C0D0E0F10"],
+            &["notify", "test", "--polkit"],
+            &["notify", "test", "nothex"],
+            &["notify", "test", id, id],
         ] {
             let error = command(bad).expect_err("refused");
             assert_eq!(error.exit_code(), 2, "{bad:?}");

@@ -126,10 +126,14 @@ pub fn run(
         | Command::TpmEnrol { .. }
         | Command::TpmRemove { .. }
         | Command::TpmReseal { .. }
+        | Command::NotifyList
+        | Command::NotifyAdd { .. }
+        | Command::NotifyRemove { .. }
+        | Command::NotifyTest { .. }
         | Command::Rollback { .. }
         | Command::Incident(_)
         | Command::Approve { .. } => Err(CliError::Failed(format!(
-            "no daemon answers on {}: unlock, lock, mount, prompts, approve, revoke, agent feed, agent add, guard, rollback, incident and review are for the daemon (start crypthixd, or give --socket)",
+            "no daemon answers on {}: unlock, lock, mount, prompts, approve, revoke, agent feed, agent add, guard, notify, rollback, incident and review are for the daemon (start crypthixd, or give --socket)",
             crate::daemon::socket_path(global).display()
         ))),
     }

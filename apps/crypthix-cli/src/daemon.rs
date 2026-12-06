@@ -6,7 +6,7 @@
 //! names `--direct`, never a silent open of the vault in this process.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -144,6 +144,33 @@ pub fn run(
             pin,
             polkit,
         } => tpm_reseal(client, states, *pin, *polkit, out),
+        Command::NotifyList => notify_list(client, out),
+        Command::NotifyAdd {
+            format,
+            url,
+            polkit,
+        } => notify_add(client, format, url.as_deref(), *polkit, out),
+        Command::NotifyRemove { id, polkit } => {
+            let request = Request::NotifyRemove {
+                id: *id,
+                polkit: *polkit,
+            };
+            with_presence(client, &request)?;
+            say(
+                out,
+                "removed: the destination gets no more alerts, and the change is in the log\n",
+            )
+        }
+        Command::NotifyTest { id } => {
+            let a = call(client, &Request::NotifyTest { id: *id }, &[])?;
+            say(
+                out,
+                &format!(
+                    "queued {} test notice(s); the receiver gets them signed like any alert, and `crypthix status` counts what was delivered\n",
+                    number(&a, "queued")
+                ),
+            )
+        }
         Command::Lock => {
             call(client, &Request::Lock, &[])?;
             say(out, "locked: the daemon dropped the vault's keys\n")
@@ -1156,6 +1183,81 @@ fn tpm_call(
     };
     let fds: Vec<_> = presence.iter().chain(secrets).map(AsFd::as_fd).collect();
     call(client, request, &fds)
+}
+
+/// The destinations in use, one line each: the ID, the format and the host.
+fn notify_list(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::NotifyList, &[])?;
+    if flag(&a, "unusable") {
+        say(
+            out,
+            "the list in the vault's folder is not the one the log names, so no destination is in use; `crypthix notify add` starts a new one\n",
+        )?;
+    }
+    if number(&a, "count") == 0 {
+        return say(out, "no destinations: no alert leaves the machine\n");
+    }
+    say(out, text(&a, "lines"))
+}
+
+/// The most bytes of the URL read from standard input: the daemon's own limit is lower.
+const MAX_STDIN_URL: u64 = 4096;
+
+/// Adds a destination. The URL may be a secret (a chat's webhook is), so `-` reads it from
+/// standard input and it is never printed back; the host is, so the user sees where the alerts
+/// will go before the passphrase is asked for.
+fn notify_add(
+    client: &mut Client,
+    format: &str,
+    url: Option<&str>,
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let url = if let Some(url) = url {
+        url.to_owned()
+    } else {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .take(MAX_STDIN_URL)
+            .read_line(&mut line)
+            .map_err(|e| io_failed("standard input", &e))?;
+        line.trim_end_matches(['\n', '\r']).to_owned()
+    };
+    if url.is_empty() {
+        return Err(CliError::Usage(
+            "the URL is empty: give it, or pipe it in with `-`".to_owned(),
+        ));
+    }
+    let host = url.strip_prefix("https://").map_or("?", |rest| {
+        rest.split(['/', '?', '#']).next().unwrap_or("?")
+    });
+    say(
+        out,
+        &format!(
+            "Alerts about this vault, with the names of programs and counts and nothing from inside the vault, will be sent to {host} as {format}.\n"
+        ),
+    )?;
+    let request = Request::NotifyAdd {
+        format: format.to_owned(),
+        url,
+        polkit,
+    };
+    let a = with_presence(client, &request)?;
+    if flag(&a, "started_empty") {
+        say(
+            out,
+            "the old list was not the one the log names, so it is gone and this is the only destination\n",
+        )?;
+    }
+    say(
+        out,
+        &format!(
+            "added: destination {} ({} in all) and the change is in the log; `crypthix notify test` sends a test notice\n",
+            text(&a, "id"),
+            number(&a, "count")
+        ),
+    )
 }
 
 fn tpm_status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
