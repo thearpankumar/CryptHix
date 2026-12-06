@@ -14,7 +14,11 @@
 //!
 //! [`InspectorOpener`] is the decider's side: the [`ProcOpener`] its resolvers use, which asks
 //! over the channel and closes it for good on an answer that breaks the protocol or does not
-//! come in [`ASK_WAIT`].
+//! come in [`ASK_WAIT`]. A channel that failed cannot be used again: a request and its answer
+//! carry no number, so a late answer would be read as the next one's, which would hand a
+//! caller's file to the wrong question. So the decider ends itself (`end_decider`) and the front,
+//! which watches it, stops the daemon for the unit to start anew, instead of leaving a daemon
+//! that denies every caller until someone restarts it.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -41,6 +45,7 @@ pub const ASK_WAIT: Duration = Duration::from_secs(2);
 ///
 /// The reason it could not start, also sent on the channel, or a message that is not a request.
 pub fn run(store_root: &std::path::Path, require: crate::sandbox::Require) -> Result<(), String> {
+    null_stderr().map_err(|e| format!("no quiet standard error: {}", e.kind()))?;
     let control = UnixStream::from(
         std::io::stdin()
             .as_fd()
@@ -71,9 +76,19 @@ pub fn run(store_root: &std::path::Path, require: crate::sandbox::Require) -> Re
     serve(&control).map_err(|e| format!("the inspector's channel: {}", e.kind()))
 }
 
+/// Puts `/dev/null` in place of standard error. The front gives its children the journal's socket
+/// there, and the filter lets `sendmsg` through for any descriptor, so a process that kept it could
+/// write to the journal, which is a channel to a process that reads it with more rights.
+fn null_stderr() -> io::Result<()> {
+    let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    rustix::stdio::dup2_stderr(&null)?;
+    Ok(())
+}
+
 /// The decider's end of the inspector's channel: a [`ProcOpener`].
 pub struct InspectorOpener {
     channel: Mutex<Option<UnixStream>>,
+    on_failure: Box<dyn Fn() + Send + Sync>,
 }
 
 impl InspectorOpener {
@@ -86,8 +101,23 @@ impl InspectorOpener {
         channel.set_read_timeout(Some(ASK_WAIT))?;
         Ok(Self {
             channel: Mutex::new(Some(channel)),
+            on_failure: Box::new(|| {}),
         })
     }
+
+    /// Calls `end` once the channel has failed and is closed for good.
+    #[must_use]
+    pub fn on_failure(mut self, end: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_failure = Box::new(end);
+        self
+    }
+}
+
+/// What the decider does when the inspector's channel fails: it leaves, so that the front sees
+/// it gone and stops the daemon. A daemon that stayed would answer every caller with a refusal
+/// and say nothing.
+fn end_decider() {
+    std::process::exit(1);
 }
 
 impl ProcOpener for InspectorOpener {
@@ -105,6 +135,7 @@ impl ProcOpener for InspectorOpener {
                 // A channel that failed once may be out of step: it is closed for good, and
                 // every later question is refused, which denies the caller.
                 *held = None;
+                (self.on_failure)();
                 Err(error)
             }
         }
@@ -123,7 +154,8 @@ static OPENER: OnceLock<(Arc<InspectorOpener>, NamespaceIds)> = OnceLock::new();
 /// A text when the channel cannot be used or one is set already.
 pub fn use_inspector(channel: OwnedFd, own: NamespaceIds) -> Result<(), String> {
     let opener = InspectorOpener::new(UnixStream::from(channel))
-        .map_err(|e| format!("the inspector's channel: {}", e.kind()))?;
+        .map_err(|e| format!("the inspector's channel: {}", e.kind()))?
+        .on_failure(end_decider);
     OPENER
         .set((Arc::new(opener), own))
         .map_err(|_| "the inspector's channel is set already".to_owned())
@@ -153,6 +185,33 @@ mod tests {
 
     fn dir() -> std::fs::File {
         std::fs::File::open("/").expect("a folder")
+    }
+
+    /// Run in a process of its own (below), with a socket for standard error as the front gives it.
+    #[test]
+    fn the_inspectors_standard_error_is_not_a_socket() {
+        use rustix::fs::{FileType, fstat};
+        const PROBE: &str = "CRYPTHIX_INSPECTOR_STDERR_PROBE";
+        let kind = || FileType::from_raw_mode(fstat(std::io::stderr()).expect("fstat").st_mode);
+        if std::env::var_os(PROBE).is_some() {
+            assert_eq!(kind(), FileType::Socket, "the probe is started with one");
+            null_stderr().expect("replaced");
+            assert_eq!(kind(), FileType::CharacterDevice);
+            return;
+        }
+        let (_ours, theirs) = UnixStream::pair().expect("pair");
+        let status = std::process::Command::new(std::env::current_exe().expect("own path"))
+            .args([
+                "--exact",
+                "inspector::tests::the_inspectors_standard_error_is_not_a_socket",
+                "--test-threads=1",
+            ])
+            .env(PROBE, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(OwnedFd::from(theirs)))
+            .status()
+            .expect("starts");
+        assert!(status.success(), "{status}");
     }
 
     #[test]
@@ -195,6 +254,39 @@ mod tests {
         );
         drop(opener);
         liar.join().expect("ends");
+    }
+
+    #[test]
+    fn a_channel_that_failed_ends_the_decider_once_and_a_refusal_does_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ended = Arc::new(AtomicUsize::new(0));
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let inspector = std::thread::spawn(move || {
+            crypthix_hardening::proc_inspect::serve_with(&theirs, |_| {
+                Err(io::Error::from_raw_os_error(13))
+            })
+        });
+        let counted = Arc::clone(&ended);
+        let opener = InspectorOpener::new(ours)
+            .expect("the channel")
+            .on_failure(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            });
+        assert!(opener.open(dir().as_fd(), 7, ProcFile::Exe).is_err());
+        assert_eq!(ended.load(Ordering::SeqCst), 0, "a refusal is no failure");
+        // The inspector's end goes away: the next question finds the channel broken.
+        if let Some(channel) = opener.channel.lock().expect("lock").as_ref() {
+            channel.shutdown(std::net::Shutdown::Write).expect("shut");
+        }
+        assert!(opener.open(dir().as_fd(), 7, ProcFile::Exe).is_err());
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert!(opener.open(dir().as_fd(), 7, ProcFile::Exe).is_err());
+        assert_eq!(
+            ended.load(Ordering::SeqCst),
+            1,
+            "closed for good, ended once"
+        );
+        let _ = inspector.join();
     }
 
     #[test]
