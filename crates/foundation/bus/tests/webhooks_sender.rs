@@ -12,7 +12,9 @@ use crypthix_bus::webhooks::body::Format;
 use crypthix_bus::webhooks::key::webhook_key;
 use crypthix_bus::webhooks::notice::{NoticeKind, RawEvent};
 use crypthix_bus::webhooks::outbox::{Outbox, RetryPolicy, Route};
-use crypthix_bus::webhooks::sender::{Destination, DestinationConfig, MAX_PER_TICK, Sender};
+use crypthix_bus::webhooks::sender::{
+    Destination, DestinationConfig, MAX_PER_TICK, Sender, TickReport,
+};
 use crypthix_bus::webhooks::sign::{SignedHeaders, Window, verify};
 use crypthix_bus::webhooks::target::{AddrPolicy, parse_https_url};
 use crypthix_bus::webhooks::transport::{Limits, Timeouts, TlsTrust};
@@ -370,5 +372,58 @@ fn a_drop_notice_that_no_outbox_can_take_is_told_at_the_next_tick() {
         sender.status()[0].stats.dropped.full,
         3,
         "no drop of its own"
+    );
+}
+
+#[test]
+fn a_closed_sender_sends_nothing_more_and_keeps_what_it_holds_queued() {
+    let server = serve(vec!["200 OK"]);
+    let sender = Sender::new(
+        vec![destination_with(1, &server, Format::Generic, 128)],
+        limits(),
+    );
+    assert_eq!(sender.notify(&event()), 1);
+    assert!(!sender.is_closed());
+    sender.close();
+    assert!(sender.is_closed());
+    let report = sender.tick(1_700_000_000);
+    assert_eq!(report.delivered, 0, "a lock ends the sending at once");
+    assert!(
+        server.hits.lock().expect("lock").is_empty(),
+        "nothing reached the server"
+    );
+    assert_eq!(
+        sender.status()[0].stats.queued,
+        1,
+        "the notice waits in its outbox for the next unlock"
+    );
+}
+
+#[test]
+fn each_destination_can_be_ticked_alone_and_a_stalled_one_delays_no_other() {
+    let (up, down) = (
+        serve(vec!["200 OK"]),
+        serve(vec!["500 Internal Server Error"]),
+    );
+    let sender = Sender::new(
+        vec![
+            destination(1, &down, Format::Generic),
+            destination(2, &up, Format::Generic),
+        ],
+        limits(),
+    );
+    assert_eq!(sender.destination_count(), 2);
+    assert_eq!(sender.notify(&event()), 2);
+    let second = sender.tick_destination(1, 1_700_000_000);
+    assert_eq!(second.delivered, 1);
+    assert!(
+        down.hits.lock().expect("lock").is_empty(),
+        "the other was not tried by this call"
+    );
+    let first = sender.tick_destination(0, 1_700_000_000);
+    assert_eq!((first.delivered, first.retried), (0, 1));
+    assert_eq!(
+        sender.tick_destination(9, 1_700_000_000),
+        TickReport::default()
     );
 }

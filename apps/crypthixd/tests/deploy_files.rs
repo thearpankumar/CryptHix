@@ -140,7 +140,10 @@ fn the_helper_unit_is_root_with_the_mount_capability_and_no_file_system_sandbox(
             .contains("--daemon-exe")
     );
     assert_eq!(values(&unit, "NoNewPrivileges"), ["yes"]);
-    assert_eq!(values(&unit, "RestrictAddressFamilies"), ["AF_UNIX"]);
+    assert_eq!(
+        values(&unit, "RestrictAddressFamilies"),
+        ["AF_UNIX AF_INET AF_INET6"]
+    );
     assert_eq!(values(&unit, "MemoryDenyWriteExecute"), ["yes"]);
     assert_eq!(values(&unit, "LimitCORE"), ["0"]);
     assert_eq!(values(&unit, "DevicePolicy"), ["closed"]);

@@ -311,7 +311,7 @@ impl HandLimit {
     }
 }
 
-type SharedSummary = Arc<Mutex<Option<Summary>>>;
+pub(crate) type SharedSummary = Arc<Mutex<Option<Summary>>>;
 
 struct Handle {
     // Tells one unlock from the next, so a stopped owner removes only its own entry.
@@ -363,6 +363,29 @@ pub(crate) struct Shared {
     pub(crate) asleep: std::sync::atomic::AtomicBool,
     /// The link to the notifier: the notices and the keys that go to it (M4).
     pub(crate) notify: crate::notify::Notify,
+}
+
+#[cfg(test)]
+impl Shared {
+    /// A holder with no vault, no mount process and no helper, for the tests of the wiring of
+    /// its duties (the notices' producers).
+    pub(crate) fn bare(uid: u32) -> Arc<Self> {
+        Arc::new(Self {
+            root: StoreRoot::new(std::env::temp_dir(), uid),
+            vaults: Mutex::new(HashMap::new()),
+            guesses: Mutex::new(Backoff::default()),
+            mounter: Mounter::default(),
+            sessions: Mutex::new(HashMap::new()),
+            helper: PathBuf::from("/nonexistent/helper.sock"),
+            mounts: Mutex::new(HashMap::new()),
+            admin: AdminLink::default(),
+            presence: Mutex::new(PresenceGate::new()),
+            started: Instant::now(),
+            peers: Vec::new(),
+            guard_look: Mutex::new(None),
+            notify: crate::notify::Notify::new(),
+        })
+    }
 }
 
 /// One look at the guard (O4, M-13, M-20): what the root helper says of it and, only while it
@@ -554,9 +577,6 @@ fn summary_fields(summary: &Summary) -> Vec<(String, Field)> {
     ]
 }
 
-/// The owner of one open vault: it opens it, then does what the sessions ask, one thing at a
-/// time. Puts that wait together are one commit (FS-59): the files share packs, and the commit
-/// is read back and checked whole (FS-88) as any commit is.
 /// What the notifier was given for one unlock, taken back when the owner thread ends.
 struct NoticeKeys<'a> {
     duty: &'a Duty,
@@ -579,6 +599,9 @@ impl Duty {
     }
 }
 
+/// The owner of one open vault: it opens it, then does what the sessions ask, one thing at a
+/// time. Puts that wait together are one commit (FS-59): the files share packs, and the commit
+/// is read back and checked whole (FS-88) as any commit is.
 #[allow(
     clippy::too_many_lines,
     reason = "one loop that answers each kind of request"
@@ -789,7 +812,7 @@ fn serve_puts(
 }
 
 /// A rotation, with its reply; false when the vault must be given up.
-fn serve_rotate(
+pub(crate) fn serve_rotate(
     duty: &Duty,
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
@@ -1258,7 +1281,7 @@ fn serve_protected(
 }
 
 /// The denial summaries of the last minutes, written to the log (A4).
-fn flush_denials(
+pub(crate) fn flush_denials(
     duty: &Duty,
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
@@ -3686,6 +3709,68 @@ mod tests {
             never.denials.is_empty(),
             "no guard ever: a degraded machine, no loss"
         );
+        helper.join().expect("helper");
+    }
+
+    /// The loss of the guard that the owner thread's own look finds is told to the notifier at
+    /// once, as a notice with no program (M-28, M4).
+    #[cfg(feature = "webhooks")]
+    #[test]
+    fn the_loss_the_owner_thread_finds_is_told_to_the_notifier_too() {
+        use crypthix_bus::webhooks::notice::NoticeKind;
+        use crypthix_bus::webhooks::wire::{
+            FromNotifier, ToNotifier, decode_to_notifier, encode_from_notifier,
+        };
+        use crypthix_crypto::handout::WebhookKeys;
+        let (socket, helper) = helper_saying("loss-notice", vec![false]);
+        let shared = shared_with_helper(false, socket);
+        let (mine, theirs) = UnixStream::pair().expect("pair");
+        let (told, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(bytes) = crate::notifier::read_message(&theirs) {
+                let Ok(message) = decode_to_notifier(bytes.as_slice()) else {
+                    return;
+                };
+                let reply = encode_from_notifier(&FromNotifier::Done { took: 1 }).expect("encodes");
+                if crate::notifier::write_message(&theirs, &reply).is_err()
+                    || told.send(message).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        assert!(shared.notify.attach(mine));
+        let spec = crypthix_bus::webhooks::config::DestinationSpec {
+            id: [1; 16],
+            format: crypthix_bus::webhooks::body::Format::Generic,
+            url: "https://siem.example/in".to_owned(),
+        };
+        let root = crypthix_crypto::key::KdfKey::random().expect("key");
+        let id = crypthix_types::id::VaultId::try_from_bytes([3; 16]).expect("id");
+        let _token = shared
+            .notify
+            .vault_opened(1000, [9; 16], &[spec], &mut |dest| {
+                WebhookKeys::derive(&root, &id, dest).ok()
+            });
+        let duty = Duty {
+            shared: Arc::clone(&shared),
+            uid: 1000,
+        };
+        let vault: SharedVault = Arc::new(Mutex::new(None));
+        let summary: SharedSummary = Arc::new(Mutex::new(None));
+        let mut flushes = Flushes::resumed(true);
+        flushes.look_at_guard(&duty, &vault, &summary);
+        let kind = loop {
+            if let ToNotifier::Notice { uid, notice, .. } = seen
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a message")
+            {
+                assert_eq!(uid, 1000);
+                break notice;
+            }
+        };
+        assert_eq!(kind.kind, NoticeKind::GuardLost);
+        assert_eq!(kind.programs.len(), 0);
         helper.join().expect("helper");
     }
 

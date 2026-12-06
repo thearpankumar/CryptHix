@@ -10,8 +10,7 @@
 
 use std::fmt;
 
-use crypthix_crypto::handout::{HANDOUT_LEN, export_mac_key, import_mac_key};
-use crypthix_crypto::key::MacKey;
+use crypthix_crypto::handout::{HANDOUT_LEN, WebhookKeys};
 use crypthix_crypto::secure_mem::{MemError, SecretBuf};
 
 use super::body::Format;
@@ -24,17 +23,18 @@ use super::target::MAX_URL_LEN;
 pub const MAX_MESSAGE: usize = 24 * 1024;
 /// The most bytes of an encoded notice in a message: eight program hashes and a few numbers.
 pub const MAX_NOTICE: usize = 1024;
-/// The most users a status reply names.
-pub const MAX_USERS: usize = 64;
+/// The most users a status reply names, and so the most users the notifier holds senders for:
+/// a user with all [`MAX_DESTINATIONS`] destinations takes 517 bytes of an answer, and 47 of them
+/// are the most that fit [`MAX_MESSAGE`].
+pub const MAX_USERS: usize = 47;
 
 /// One destination as the notifier receives it: where it is and the two keys it needs.
 pub struct Handout {
     /// Where it is, its format and its ID.
     pub spec: DestinationSpec,
-    /// `K_webhook`: signs each body.
-    pub signing: MacKey,
-    /// The key that authenticates the destination's queue.
-    pub queue: MacKey,
+    /// `K_webhook`, which signs each body, and the key that authenticates the destination's
+    /// outbox: the destination's own keys and no other (M-164).
+    pub keys: WebhookKeys,
 }
 
 impl fmt::Debug for Handout {
@@ -230,10 +230,8 @@ pub fn encode_to_notifier(message: &ToNotifier) -> Result<SecretBuf, WriteError>
                     u16::try_from(handout.spec.url.len()).map_err(|_| WriteError::Bound)?;
                 out.put(&url_len.to_be_bytes())?;
                 out.put(handout.spec.url.as_bytes())?;
-                for key in [&handout.signing, &handout.queue] {
-                    let bytes = export_mac_key(key)?;
-                    out.put(bytes.as_slice())?;
-                }
+                let bytes = handout.keys.export()?;
+                out.put(bytes.as_slice())?;
             }
         }
         ToNotifier::Notice { uid, only, notice } => {
@@ -295,12 +293,10 @@ pub fn decode_to_notifier(bytes: &[u8]) -> Result<ToNotifier, BadMessage> {
                 let url = std::str::from_utf8(r.take(url_len)?)
                     .map_err(|_| BadMessage)?
                     .to_owned();
-                let signing = import_mac_key(r.take(HANDOUT_LEN)?).map_err(|_| BadMessage)?;
-                let queue = import_mac_key(r.take(HANDOUT_LEN)?).map_err(|_| BadMessage)?;
+                let keys = WebhookKeys::import(r.take(HANDOUT_LEN)?).map_err(|_| BadMessage)?;
                 list.push(Handout {
                     spec: DestinationSpec { id, format, url },
-                    signing,
-                    queue,
+                    keys,
                 });
             }
             ToNotifier::Destinations { uid, vault, list }
@@ -427,8 +423,10 @@ mod tests {
     use super::super::notice::{NoticeKind, RawEvent, redact};
     use super::*;
 
-    fn key(byte: u8) -> MacKey {
-        MacKey::from_bytes([byte; 32]).expect("key")
+    fn keys(byte: u8) -> WebhookKeys {
+        let mut bytes = [byte; HANDOUT_LEN];
+        bytes[HANDOUT_LEN / 2..].fill(byte.wrapping_add(100));
+        WebhookKeys::import(&bytes).expect("keys")
     }
 
     fn handout(n: u8, url: &str) -> Handout {
@@ -438,8 +436,7 @@ mod tests {
                 format: Format::Slack,
                 url: url.to_owned(),
             },
-            signing: key(n),
-            queue: key(n.wrapping_add(100)),
+            keys: keys(n),
         }
     }
 
@@ -492,8 +489,10 @@ mod tests {
             panic!("not destinations");
         };
         assert_eq!((uid, vault), (1000, [7; 16]));
-        assert!(list[0].signing.ct_eq(&key(4)) && list[0].queue.ct_eq(&key(104)));
-        assert!(!list[0].signing.ct_eq(&list[0].queue));
+        let expected = keys(4);
+        assert!(list[0].keys.signing().ct_eq(expected.signing()));
+        assert!(list[0].keys.outbox().ct_eq(expected.outbox()));
+        assert!(!list[0].keys.signing().ct_eq(list[0].keys.outbox()));
     }
 
     #[test]
@@ -599,6 +598,36 @@ mod tests {
         ]))
         .expect("the writer does not look");
         assert!(decode_to_notifier(twice.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_status_answer_of_the_most_users_with_the_most_destinations_fits_the_message_limit() {
+        let stats = OutboxStats {
+            queued: u64::MAX,
+            delivered: u64::MAX,
+            retries: u64::MAX,
+            dropped: DropCounts {
+                full: u64::MAX,
+                attempts: u64::MAX,
+                corrupt: u64::MAX,
+            },
+        };
+        let user = |uid: u32| UserStatus {
+            uid,
+            destinations: (1..=8).map(|n| ([n; 16], stats)).collect(),
+        };
+        let users = |count: u32| FromNotifier::Status((0..count).map(user).collect());
+        let exact = users(u32::try_from(MAX_USERS).expect("fits"));
+        let bytes = encode_from_notifier(&exact).expect("the most users fit one message");
+        assert!(bytes.as_slice().len() <= MAX_MESSAGE);
+        assert_eq!(decode_from_notifier(bytes.as_slice()), Ok(exact));
+        let over = users(u32::try_from(MAX_USERS + 1).expect("fits"));
+        assert_eq!(encode_from_notifier(&over).err(), Some(WriteError::Bound));
+        // One more user would not fit the message either, so the bound is not slack.
+        assert!(bytes.as_slice().len() + 517 > MAX_MESSAGE);
+        let mut forged = bytes.as_slice().to_vec();
+        forged[1] += 1;
+        assert!(decode_from_notifier(&forged).is_err());
     }
 
     #[test]

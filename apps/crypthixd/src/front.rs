@@ -785,8 +785,9 @@ fn accept_loop(front: &Arc<Front>, listener: &UnixListener) {
     }
 }
 
-/// A process the front watches: its status name, the process and how it is bound.
-type Watched = (&'static str, Child, Posture);
+/// A process the front watches: its status name, the name of its watcher thread, the process
+/// and how it is bound.
+type Watched = (&'static str, &'static str, Child, Posture);
 
 /// Starts the decider, the mount process, the notifier and the key holder, in that order, and
 /// passes each the channels it has to the others. Returns the key holder, with the front's
@@ -874,13 +875,23 @@ fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
     drop(admin_holder);
     #[cfg_attr(not(feature = "webhooks"), expect(unused_mut))]
     let mut others = vec![
-        ("decider", decider.child, decider.posture),
-        ("mount_process", mounter.child, mounter.posture),
+        ("decider", "decider-watch", decider.child, decider.posture),
+        (
+            "mount_process",
+            "mount-watch",
+            mounter.child,
+            mounter.posture,
+        ),
     ];
     #[cfg(feature = "webhooks")]
     {
         drop(notifier.channel);
-        others.push(("notifier", notifier.child, notifier.posture));
+        others.push((
+            "notifier",
+            "notifier-watch",
+            notifier.child,
+            notifier.posture,
+        ));
     }
     Ok((holder, others))
 }
@@ -926,7 +937,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     let require = config.require;
     let (mut holder, mut others) = start_children(config)?;
     let stop = |holder: &mut Started, others: &mut Vec<Watched>| {
-        let mut all: Vec<&mut Child> = others.iter_mut().map(|(_, child, _)| child).collect();
+        let mut all: Vec<&mut Child> = others.iter_mut().map(|(_, _, child, _)| child).collect();
         all.push(&mut holder.child);
         stop_all(&mut all);
     };
@@ -960,16 +971,9 @@ pub fn run(config: &Config) -> Result<(), String> {
     };
     let mut postures = vec![("front", front_posture), ("key_holder", holder.posture)];
     let mut watched = vec![("holder-watch", holder.child)];
-    for (name, child, posture) in others {
+    for (name, watcher, child, posture) in others {
         postures.push((name, posture));
-        watched.push((
-            match name {
-                "mount_process" => "mount-watch",
-                "decider" => "decider-watch",
-                _ => "notifier-watch",
-            },
-            child,
-        ));
+        watched.push((watcher, child));
     }
     let (sandboxes, binaries) = status_entries(postures, helper);
     let front = Arc::new(Front {

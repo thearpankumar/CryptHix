@@ -374,7 +374,6 @@ impl Run<'_> {
         set_summary(self.summary, Some(summed));
         if let Ok(rolled) = &done {
             self.duty.notice(&crate::notify::Event::Rollback {
-                incident: None,
                 files: rolled.plan.paths.len() as u64,
             });
         }

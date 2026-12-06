@@ -13,14 +13,13 @@ pub enum Event {
     IncidentOpened(u64),
     /// An incident was closed; its entry number.
     IncidentClosed(u64),
-    /// A ransomware rollback was made: how many files it put back, for the incident if it had
-    /// one.
+    /// A ransomware rollback was made: how many files it put back.
     Rollback {
-        /// The incident's entry number.
-        incident: Option<u64>,
         /// Files put back.
         files: u64,
     },
-    /// The KEK was rotated by a request of the owner.
+    /// The KEK was rotated: by a request of the owner or for an incident.
     KekRotation,
+    /// The approvals of an incident's program were withdrawn on the owner's act.
+    Revoke,
 }

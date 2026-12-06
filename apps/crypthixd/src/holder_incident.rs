@@ -207,7 +207,7 @@ pub(crate) fn serve_incident(
     }
 }
 
-fn act(
+pub(crate) fn act(
     duty: &Duty,
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
@@ -247,8 +247,14 @@ fn act(
     if let Some(summed) = with_vault(vault, |v| v.summary()) {
         set_summary(summary, Some(summed));
     }
-    if act == Act::Close && answer.ok {
-        duty.notice(&crate::notify::Event::IncidentClosed(incident));
+    if answer.ok {
+        // What the owner did for the incident is told as what it is: a close, a rotation of the
+        // KEK, a withdrawal of the program's approvals.
+        duty.notice(&match act {
+            Act::Close => crate::notify::Event::IncidentClosed(incident),
+            Act::Rotate => crate::notify::Event::KekRotation,
+            Act::Revoke => crate::notify::Event::Revoke,
+        });
     }
     let _ = reply.send(answer);
     !behind

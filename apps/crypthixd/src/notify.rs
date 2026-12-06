@@ -2,11 +2,12 @@
 //! waits in, and the link to the notifier.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crypthix_api::request::Field;
 use crypthix_bus::webhooks::config::{DestinationSpec, MAX_LIST_LEN, parse_list};
@@ -15,7 +16,7 @@ use crypthix_bus::webhooks::target::AddrPolicy;
 use crypthix_bus::webhooks::wire::{
     FromNotifier, Handout, ToNotifier, UserStatus, decode_from_notifier, encode_to_notifier,
 };
-use crypthix_crypto::key::MacKey;
+use crypthix_crypto::handout::WebhookKeys;
 use crypthix_log::{DenySummary, OP_NOTIFY_DROPS};
 use crypthix_log::{
     OP_GUARD_LOST, OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_REVOKE,
@@ -25,10 +26,7 @@ use crypthix_log::{
 use crate::holder::with_vault;
 use crate::notifier::{read_message, write_message};
 pub use crate::notify_event::Event;
-use crypthix_bus::queue_key;
-use crypthix_bus::webhooks::key::webhook_key;
 use crypthix_fs::vault_backend::SharedVault;
-use crypthix_types::id::DeviceId;
 
 /// A notice of at most this severity waits in the urgent lane (a freeze, an emergency, an
 /// incident, a rollback, the loss of the guard).
@@ -69,6 +67,17 @@ impl Lanes {
     /// The next notice: the urgent lane first.
     pub fn pop(&mut self) -> Option<(u32, Notice)> {
         self.urgent.pop_front().or_else(|| self.routine.pop_front())
+    }
+
+    /// The next notice of `uid`, urgent ones first: sent before the user's lock, so the last
+    /// notices of a session are not lost to it.
+    pub fn pop_for(&mut self, uid: u32) -> Option<Notice> {
+        for lane in [&mut self.urgent, &mut self.routine] {
+            if let Some(at) = lane.iter().position(|(owner, _)| *owner == uid) {
+                return lane.remove(at).map(|(_, notice)| notice);
+            }
+        }
+        None
     }
 
     /// How many of `uid`'s notices were dropped here.
@@ -116,10 +125,9 @@ pub fn notice_for(event: &Event, now: u64) -> Option<Notice> {
             Event::IncidentClosed(number) => {
                 (NoticeKind::IncidentClosed, 0, Vec::new(), Some(*number))
             }
-            Event::Rollback { incident, files } => {
-                (NoticeKind::Rollback, *files, Vec::new(), *incident)
-            }
+            Event::Rollback { files } => (NoticeKind::Rollback, *files, Vec::new(), None),
             Event::KekRotation => (NoticeKind::KekRotation, 0, Vec::new(), None),
+            Event::Revoke => (NoticeKind::Revoke, 0, Vec::new(), None),
         };
     let mut raw = RawEvent::new(kind, now);
     raw.count = count;
@@ -141,7 +149,8 @@ pub const POLICY: AddrPolicy = if cfg!(feature = "test-tls") {
 pub const LIST_FILE: &str = "notify.list";
 
 /// Reads the destinations in `config_dir`, the one place the key holder takes them from. No file
-/// is no destinations. A file that is a link, is over the limit or is not a list that
+/// is no destinations. A file that is a link, has a second name, is owned by another user, can
+/// be written by its group or others, is over the limit or is not a list that
 /// [`parse_list`] accepts is an error and no destination (the owner's list is never half read).
 ///
 /// # Errors
@@ -160,7 +169,18 @@ pub fn load_list(config_dir: &Path) -> Result<Vec<DestinationSpec>, ListError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(ListError::File),
     };
-    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+    // The list is read as the daemon's own file (M-15): a plain file with one name that only the
+    // daemon's user owns and no one else can write. The list is unsigned until the protected
+    // setting replaces it, so a file that another user, a group or a second name could change is
+    // no list.
+    let owned = file.metadata().is_ok_and(|meta| {
+        use std::os::unix::fs::MetadataExt;
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o022 == 0
+    });
+    if !owned {
         return Err(ListError::File);
     }
     let mut bytes = Vec::new();
@@ -184,9 +204,11 @@ pub enum ListError {
     Form,
 }
 
-/// What the link says of one user's destinations, from the notifier and from the lanes.
+/// What the link says of one user's destinations, from the notifier and from this side.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Counters {
+    /// Whether the notifier has answered since this unlock: its own counters are 0 until it has.
+    pub answered: bool,
     /// Destinations the notifier holds.
     pub destinations: u64,
     /// Notices queued at them.
@@ -201,20 +223,29 @@ pub struct Counters {
     pub attempts: u64,
     /// Dropped because unreadable.
     pub corrupt: u64,
-    /// Dropped here before the notifier saw them.
+    /// Dropped on this side: a lane was full, or the notifier had no sender to give the notice.
     pub waiting: u64,
 }
 
 impl Counters {
-    /// Everything dropped.
+    /// Everything dropped. The numbers come from another process, so they are added without
+    /// ever overflowing.
     #[must_use]
     pub const fn dropped(&self) -> u64 {
-        self.full + self.attempts + self.corrupt + self.waiting
+        self.notifier_dropped().saturating_add(self.waiting)
+    }
+
+    /// What the notifier itself dropped.
+    #[must_use]
+    pub const fn notifier_dropped(&self) -> u64 {
+        self.full
+            .saturating_add(self.attempts)
+            .saturating_add(self.corrupt)
     }
 }
 
-/// What makes the signing key and the queue key of a destination, or none when it cannot.
-pub type Derive<'a> = dyn FnMut(&[u8; 16]) -> Option<(MacKey, MacKey)> + 'a;
+/// What the key holder derives for a destination, or none when it cannot.
+pub type Derive<'a> = dyn FnMut(&[u8; 16]) -> Option<WebhookKeys> + 'a;
 
 /// The link from the key holder to the notifier.
 pub struct Notify {
@@ -226,30 +257,45 @@ struct Inner {
     wake: Condvar,
 }
 
+/// How a user's last list went, for `status`.
+#[derive(Clone, Copy, Default)]
+struct Setup {
+    /// The notifier refused the list, so the user has no sender.
+    refused: bool,
+    /// Destinations of the list that could not be given keys and were left out.
+    unkeyed: u64,
+}
+
 #[derive(Default)]
 struct State {
     attached: bool,
     lanes: Lanes,
     /// The newest list of each user, which replaces an older one that was not sent yet.
     lists: HashMap<u32, ToNotifier>,
-    asks: Vec<Sender<Vec<UserStatus>>>,
     /// Users whose vault is open and has destinations, with the vault: only they get notices.
     served: HashMap<u32, ([u8; 16], u64)>,
     /// The last token given: a lock of an older unlock must not close a newer one.
     tokens: u64,
     /// What each user's drops were when the log was last told.
     told: HashMap<u32, (u64, u64)>,
+    /// The notifier's counters as of its newest answer, which the link asks for about once a
+    /// second: `status` and the log read this and never wait for the notifier.
+    seen: HashMap<u32, UserStatus>,
+    /// When the counters were asked for last; none makes the next ask due at once.
+    refreshed: Option<Instant>,
+    /// Notices the notifier refused for lack of a sender, for each user: counted as dropped.
+    refused: HashMap<u32, u64>,
+    /// How each user's last list went.
+    setup: HashMap<u32, Setup>,
 }
 
-/// Most status questions waiting at once.
-const MAX_ASKS: usize = 8;
-/// How long the notifier may take to answer one message.
+/// How long a notifier may take to answer one message.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
-/// How long a status call waits for the answer.
+/// How often the counters of the notifier are asked for.
 #[cfg(not(test))]
-const STATUS_WAIT: Duration = Duration::from_secs(1);
+const REFRESH_EVERY: Duration = Duration::from_secs(1);
 #[cfg(test)]
-const STATUS_WAIT: Duration = Duration::from_millis(200);
+const REFRESH_EVERY: Duration = Duration::from_millis(50);
 
 impl Default for Notify {
     fn default() -> Self {
@@ -318,11 +364,9 @@ impl Notify {
             return 0;
         }
         let list = load_list(&path.join("config")).unwrap_or_else(|why| {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "crypthixd: the notice destinations of user {uid} were not read ({why:?}); none are used"
-            );
+            say(&format!(
+                "the notice destinations of user {uid} were not read ({why:?}); none are used"
+            ));
             Vec::new()
         });
         let Some(Ok(id)) = with_vault(vault, |v| {
@@ -332,14 +376,9 @@ impl Notify {
         };
         let mut derive = |dest: &[u8; 16]| {
             with_vault(vault, |v| {
-                v.with_root_key(|root, vault_id| {
-                    Some((
-                        webhook_key(root, vault_id, dest).ok()?,
-                        queue_key(root, vault_id, &DeviceId::try_from_bytes(*dest).ok()?).ok()?,
-                    ))
-                })
-                .ok()
-                .flatten()
+                v.with_root_key(|root, vault_id| WebhookKeys::derive(root, vault_id, dest).ok())
+                    .ok()
+                    .flatten()
             })
             .flatten()
         };
@@ -347,8 +386,9 @@ impl Notify {
     }
 
     /// `uid`'s vault is open: gives the notifier its destinations, each with the keys `derive`
-    /// makes for it. A destination `derive` cannot make keys for is left out. Returns the token
-    /// of this unlock, 0 when there is no notifier.
+    /// makes for it. A destination `derive` cannot make keys for is left out, told on standard
+    /// error and shown by `status`. Returns the token of this unlock, 0 when there is no
+    /// notifier.
     pub fn vault_opened(
         &self,
         uid: u32,
@@ -362,14 +402,18 @@ impl Notify {
         let handouts: Vec<Handout> = list
             .iter()
             .filter_map(|spec| {
-                let (signing, queue) = derive(&spec.id)?;
                 Some(Handout {
                     spec: spec.clone(),
-                    signing,
-                    queue,
+                    keys: derive(&spec.id)?,
                 })
             })
             .collect();
+        let unkeyed = (list.len() - handouts.len()) as u64;
+        if unkeyed > 0 {
+            say(&format!(
+                "{unkeyed} notice destination(s) of user {uid} could not be given keys and are left out"
+            ));
+        }
         let mut state = self.state();
         state.tokens += 1;
         let token = state.tokens;
@@ -378,6 +422,13 @@ impl Notify {
         } else {
             state.served.insert(uid, (vault, token));
         }
+        state.setup.insert(
+            uid,
+            Setup {
+                refused: false,
+                unkeyed,
+            },
+        );
         state.lists.insert(
             uid,
             ToNotifier::Destinations {
@@ -391,7 +442,9 @@ impl Notify {
     }
 
     /// The unlock that `token` was given for is over: the notifier forgets its keys, unless a
-    /// newer unlock of the user has already replaced them.
+    /// newer unlock of the user has already replaced them. The user's notices that are still
+    /// waiting are sent before the notifier is told, so the last ones of a session (a freeze at
+    /// the final flush) are not lost to the lock.
     pub fn vault_closed(&self, uid: u32, token: u64) {
         let mut state = self.state();
         let current = state.served.get(&uid).copied();
@@ -424,39 +477,33 @@ impl Notify {
         }
     }
 
-    /// The notifier's counters for `uid` and the drops here; none for a user with no
-    /// destinations. A notifier that does not answer in time leaves its own counters at 0.
+    /// The notifier's counters for `uid` and the drops on this side; none for a user with no
+    /// destinations. They are the newest the link has, at most about a second old, and never a
+    /// wait: until the notifier has answered after an unlock, its own are 0 and `answered` is
+    /// false.
     #[must_use]
     pub fn counters(&self, uid: u32) -> Option<Counters> {
-        let (answer, waiting) = {
-            let mut state = self.state();
-            if !state.served.contains_key(&uid) {
-                return None;
-            }
-            let waiting = state.lanes.dropped(uid);
-            if state.asks.len() >= MAX_ASKS {
-                (None, waiting)
-            } else {
-                let (send, receive) = mpsc::channel();
-                state.asks.push(send);
-                self.inner.wake.notify_one();
-                (Some(receive), waiting)
-            }
-        };
+        let state = self.state();
+        if !state.served.contains_key(&uid) {
+            return None;
+        }
         let mut counters = Counters {
-            waiting,
+            waiting: state
+                .lanes
+                .dropped(uid)
+                .saturating_add(state.refused.get(&uid).copied().unwrap_or(0)),
             ..Counters::default()
         };
-        let users = answer.and_then(|receive| receive.recv_timeout(STATUS_WAIT).ok());
-        for user in users.iter().flatten().filter(|user| user.uid == uid) {
+        if let Some(user) = state.seen.get(&uid) {
+            counters.answered = true;
             for (_, stats) in &user.destinations {
-                counters.destinations += 1;
-                counters.queued += stats.queued;
-                counters.delivered += stats.delivered;
-                counters.retries += stats.retries;
-                counters.full += stats.dropped.full;
-                counters.attempts += stats.dropped.attempts;
-                counters.corrupt += stats.dropped.corrupt;
+                counters.destinations = counters.destinations.saturating_add(1);
+                counters.queued = counters.queued.saturating_add(stats.queued);
+                counters.delivered = counters.delivered.saturating_add(stats.delivered);
+                counters.retries = counters.retries.saturating_add(stats.retries);
+                counters.full = counters.full.saturating_add(stats.dropped.full);
+                counters.attempts = counters.attempts.saturating_add(stats.dropped.attempts);
+                counters.corrupt = counters.corrupt.saturating_add(stats.dropped.corrupt);
             }
         }
         Some(counters)
@@ -468,7 +515,8 @@ impl Notify {
         let Some(c) = self.counters(uid) else {
             return Vec::new();
         };
-        let text = format!(
+        let setup = self.state().setup.get(&uid).copied().unwrap_or_default();
+        let mut text = format!(
             "{} destination{}, {} queued, {} delivered, {} retries, {} dropped (full {}, tries {}, unreadable {}, waiting {})",
             c.destinations,
             if c.destinations == 1 { "" } else { "s" },
@@ -481,33 +529,45 @@ impl Notify {
             c.corrupt,
             c.waiting
         );
+        if setup.refused {
+            text.push_str("; the notifier refused the destinations, so none is used");
+        }
+        if setup.unkeyed > 0 {
+            let _ = write!(text, "; {} left out for lack of keys", setup.unkeyed);
+        }
         // One field, since an answer holds at most 32 and the daemon's own status is near it.
         vec![("notify".to_owned(), Field::Str(text))]
     }
 
     /// Adds to `backlog` one summary of operation 27 for the notices dropped since the last one,
-    /// which the key holder writes to the log with the other alerts: a drop is never silent.
+    /// which the key holder writes to the log with the other alerts at each flush: a drop is
+    /// never silent. A notifier that has not answered since the unlock tells nothing of its own
+    /// side, and what it told before stays counted as told.
     pub fn drop_summary(&self, uid: u32, now: u64, backlog: &mut Vec<Vec<u8>>) {
         let Some(counters) = self.counters(uid) else {
             return;
         };
-        let notifier = counters.full + counters.attempts + counters.corrupt;
+        let notifier = counters.notifier_dropped();
         let delta = {
             let mut state = self.state();
             let (told_notifier, told_waiting) = state.told.get(&uid).copied().unwrap_or((0, 0));
-            // A notifier that began again (a new unlock) counts from 0: those drops are new.
-            let from_notifier = if notifier >= told_notifier {
-                notifier - told_notifier
+            let (from_notifier, now_told) = if !counters.answered {
+                (0, told_notifier)
+            } else if notifier >= told_notifier {
+                (notifier - told_notifier, notifier)
             } else {
-                notifier
+                // A notifier that began again (a new unlock) counts from 0: those drops are new.
+                (notifier, notifier)
             };
             let from_lanes = counters.waiting.saturating_sub(told_waiting);
-            state.told.insert(uid, (notifier, counters.waiting));
-            from_notifier + from_lanes
+            state.told.insert(uid, (now_told, counters.waiting));
+            from_notifier.saturating_add(from_lanes)
         };
         if delta == 0 {
             return;
         }
+        // `since` and `until` are the time of the summary: the link keeps no clock of its own
+        // drops, and the entry is written at the flush that found them.
         let summary = DenySummary {
             program: [0; 32],
             path: [0; 32],
@@ -523,68 +583,139 @@ impl Notify {
     }
 }
 
-enum Job {
-    Message(ToNotifier),
-    Ask(Sender<Vec<UserStatus>>),
+/// A line on standard error, never with a path, a key or a URL.
+fn say(text: &str) {
+    let _ = writeln!(std::io::stderr(), "crypthixd: {text}");
 }
 
 impl State {
     /// The next thing to send: a user's destinations first (so a lock is never held back by a
-    /// flood), then a question, then the notices, urgent ones first.
-    fn next_job(&mut self) -> Option<Job> {
+    /// flood, but a lock waits for its user's own waiting notices, which are at most a lane's
+    /// share), then the notices, urgent ones first, and the counters when they are due.
+    fn next_job(&mut self) -> Option<ToNotifier> {
         if let Some(uid) = self.lists.keys().next().copied() {
-            return self.lists.remove(&uid).map(Job::Message);
+            let locking = matches!(
+                self.lists.get(&uid),
+                Some(ToNotifier::Destinations { list, .. }) if list.is_empty()
+            );
+            if locking && let Some(notice) = self.lanes.pop_for(uid) {
+                return Some(ToNotifier::Notice {
+                    uid,
+                    only: None,
+                    notice,
+                });
+            }
+            return self.lists.remove(&uid);
         }
-        if let Some(ask) = self.asks.pop() {
-            return Some(Job::Ask(ask));
+        let due = self
+            .refreshed
+            .is_none_or(|at| at.elapsed() >= REFRESH_EVERY);
+        if due && !self.served.is_empty() {
+            self.refreshed = Some(Instant::now());
+            return Some(ToNotifier::Status);
         }
         let (uid, notice) = self.lanes.pop()?;
-        Some(Job::Message(ToNotifier::Notice {
+        Some(ToNotifier::Notice {
             uid,
             only: None,
             notice,
-        }))
+        })
+    }
+
+    /// What an answer of the notifier changes here.
+    fn answered(&mut self, message: &ToNotifier, answer: Option<FromNotifier>) {
+        match (message, answer) {
+            (ToNotifier::Status, Some(FromNotifier::Status(users))) => {
+                self.seen = users.into_iter().map(|user| (user.uid, user)).collect();
+            }
+            (ToNotifier::Notice { uid, .. }, answer) => {
+                // Anything but "taken" is a notice that did not go: counted, never silent.
+                if !matches!(answer, Some(FromNotifier::Done { .. })) {
+                    let count = self.refused.entry(*uid).or_default();
+                    *count = count.saturating_add(1);
+                }
+            }
+            (ToNotifier::Destinations { uid, list, .. }, answer) => {
+                self.seen.remove(uid);
+                self.refreshed = None;
+                if !list.is_empty() && !matches!(answer, Some(FromNotifier::Done { .. })) {
+                    self.setup.entry(*uid).or_default().refused = true;
+                    say(&format!(
+                        "the notifier refused the notice destinations of user {uid}; none is used"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A message that could not be written down: told as the notifier's refusal would be.
+    fn unsent(&mut self, message: &ToNotifier) {
+        self.answered(message, None);
     }
 }
 
-/// Sends what is queued, one message at a time, each answered before the next; ends when the
-/// notifier's channel does.
+/// Sends what is queued, one message at a time, each answered before the next, and asks for the
+/// counters about once a second; ends when the notifier's channel does. A channel that fails
+/// half way is closed, since its framing is then out of step: the notifier ends, and the front
+/// stops the daemon as it does for a notifier that died (M-56).
 fn write_loop(inner: &Inner, stream: &UnixStream) {
     loop {
-        let job = {
+        let message = {
             let mut state = inner
                 .state
                 .lock()
                 .expect("the notice state is never poisoned");
             loop {
-                if let Some(job) = state.next_job() {
-                    break job;
+                if let Some(message) = state.next_job() {
+                    break message;
                 }
                 state = inner
                     .wake
-                    .wait(state)
-                    .expect("the notice state is never poisoned");
+                    .wait_timeout(state, REFRESH_EVERY)
+                    .expect("the notice state is never poisoned")
+                    .0;
             }
         };
-        let (message, ask) = match job {
-            Job::Message(message) => (message, None),
-            Job::Ask(ask) => (ToNotifier::Status, Some(ask)),
-        };
         let Ok(bytes) = encode_to_notifier(&message) else {
+            // No protected buffer for it: the notice is counted, and the link goes on.
+            inner
+                .state
+                .lock()
+                .expect("the notice state is never poisoned")
+                .unsent(&message);
             continue;
         };
-        if write_message(stream, &bytes).is_err() {
-            return;
-        }
-        let Ok(reply) = read_message(stream) else {
+        let answer = write_message(stream, &bytes)
+            .and_then(|()| read_message(stream))
+            .map(|reply| decode_from_notifier(reply.as_slice()).ok());
+        drop(bytes);
+        let Ok(answer) = answer else {
+            hang_up(inner, stream, &message);
             return;
         };
-        if let (Some(ask), Ok(FromNotifier::Status(users))) =
-            (ask, decode_from_notifier(reply.as_slice()))
-        {
-            let _ = ask.send(users);
+        if answer.is_none() {
+            hang_up(inner, stream, &message);
+            return;
         }
+        inner
+            .state
+            .lock()
+            .expect("the notice state is never poisoned")
+            .answered(&message, answer);
     }
+}
+
+/// Closes the channel of a notifier that cannot be talked to any more.
+fn hang_up(inner: &Inner, stream: &UnixStream, message: &ToNotifier) {
+    say("the channel to the notifier failed; closing it");
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let mut state = inner
+        .state
+        .lock()
+        .expect("the notice state is never poisoned");
+    state.unsent(message);
+    state.served.clear();
 }
 
 #[cfg(test)]
@@ -592,12 +723,14 @@ mod tests {
     use crypthix_log::DenySummary;
 
     use std::io::Write;
-    use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::{self, Receiver};
 
     use crypthix_bus::webhooks::body::Format;
     use crypthix_bus::webhooks::config::render_list;
     use crypthix_bus::webhooks::outbox::{DropCounts, OutboxStats};
     use crypthix_bus::webhooks::wire::{decode_to_notifier, encode_from_notifier};
+    use crypthix_crypto::key::KdfKey;
+    use crypthix_types::id::VaultId;
 
     use super::*;
 
@@ -726,17 +859,10 @@ mod tests {
             (closed.kind, closed.incident),
             (NoticeKind::IncidentClosed, Some(41))
         );
-        let rolled = notice_for(
-            &Event::Rollback {
-                incident: Some(41),
-                files: 12,
-            },
-            5,
-        )
-        .expect("rollback");
+        let rolled = notice_for(&Event::Rollback { files: 12 }, 5).expect("rollback");
         assert_eq!(
             (rolled.kind, rolled.count, rolled.incident),
-            (NoticeKind::Rollback, 12, Some(41))
+            (NoticeKind::Rollback, 12, None)
         );
         let rotated = notice_for(&Event::KekRotation, 5).expect("rotation");
         assert_eq!(rotated.kind, NoticeKind::KekRotation);
@@ -779,20 +905,38 @@ mod tests {
         clippy::unnecessary_wraps,
         reason = "it stands for a derive that may fail"
     )]
-    fn keys(_: &[u8; 16]) -> Option<(MacKey, MacKey)> {
-        Some((
-            MacKey::random().expect("key"),
-            MacKey::random().expect("key"),
-        ))
+    fn keys(destination: &[u8; 16]) -> Option<WebhookKeys> {
+        let root = KdfKey::random().expect("key");
+        let vault = VaultId::try_from_bytes([3; 16]).expect("vault");
+        Some(WebhookKeys::derive(&root, &vault, destination).expect("derives"))
     }
 
     fn done(_: &ToNotifier) -> FromNotifier {
         FromNotifier::Done { took: 1 }
     }
 
+    /// The next message that is not a question for the counters.
     fn next(seen: &Receiver<ToNotifier>) -> ToNotifier {
-        seen.recv_timeout(Duration::from_secs(5))
-            .expect("a message")
+        loop {
+            let message = seen
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a message");
+            if !matches!(message, ToNotifier::Status) {
+                return message;
+            }
+        }
+    }
+
+    /// The counters once the notifier has answered a question for them.
+    fn answered(notify: &Notify, uid: u32) -> Counters {
+        for _ in 0..200 {
+            let counters = notify.counters(uid).expect("counters");
+            if counters.answered {
+                return counters;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the notifier never answered a question for its counters");
     }
 
     #[test]
@@ -804,10 +948,10 @@ mod tests {
             !notify.attach(UnixStream::pair().expect("pair").0),
             "a second channel"
         );
-        let mut made: Vec<(MacKey, MacKey)> = Vec::new();
-        let mut derive = |_: &[u8; 16]| {
-            let pair = keys(&[0; 16])?;
-            made.push((pair.0.duplicate().ok()?, pair.1.duplicate().ok()?));
+        let mut made: Vec<WebhookKeys> = Vec::new();
+        let mut derive = |dest: &[u8; 16]| {
+            let pair = keys(dest)?;
+            made.push(pair.try_clone().ok()?);
             Some(pair)
         };
         notify.vault_opened(1000, [9; 16], &specs(2), &mut derive);
@@ -815,9 +959,13 @@ mod tests {
             panic!("destinations first");
         };
         assert_eq!((uid, vault, list.len()), (1000, [9; 16], 2));
-        for (handout, (signing, queue)) in list.iter().zip(&made) {
-            assert!(handout.signing.ct_eq(signing) && handout.queue.ct_eq(queue));
-            assert!(!handout.signing.ct_eq(&handout.queue), "two keys, not one");
+        for (handout, made) in list.iter().zip(&made) {
+            assert!(handout.keys.signing().ct_eq(made.signing()));
+            assert!(handout.keys.outbox().ct_eq(made.outbox()));
+            assert!(
+                !handout.keys.signing().ct_eq(handout.keys.outbox()),
+                "two keys, not one"
+            );
         }
         assert_eq!(list[0].spec, specs(2)[0]);
         let _: &Handout = &list[0];
@@ -858,7 +1006,61 @@ mod tests {
         assert_eq!((uid, list.len()), (1000, 0));
         // After the lock the user is not served: an event is not even counted.
         notify.event(1000, &Event::KekRotation, 8);
-        assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(
+            !matches!(
+                seen.recv_timeout(Duration::from_millis(200)),
+                Ok(ToNotifier::Notice { .. })
+            ),
+            "no notice after the lock"
+        );
+    }
+
+    #[test]
+    fn the_notices_waiting_at_a_lock_are_sent_before_the_notifier_forgets_the_user() {
+        // The notifier is held at its first message while the lock and the notices queue up, so
+        // all of them wait together, as they do behind a flood.
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("lock");
+        let wait = Arc::clone(&gate);
+        let (stream, seen) = fake(move |_| {
+            drop(wait.lock().expect("lock"));
+            FromNotifier::Done { took: 1 }
+        });
+        let notify = Notify::new();
+        assert!(notify.attach(stream));
+        let token = notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        std::thread::sleep(Duration::from_millis(100));
+        // The destinations are with the notifier, behind the gate; these three wait here.
+        notify.event(1000, &summary_event(23), 7);
+        notify.event(1000, &Event::KekRotation, 8);
+        notify.event(2000, &Event::KekRotation, 8);
+        notify.vault_closed(1000, token);
+        drop(held);
+        let mut order = Vec::new();
+        while order.len() < 3 {
+            match next(&seen) {
+                ToNotifier::Notice {
+                    uid: 1000, notice, ..
+                } => order.push(notice.kind),
+                ToNotifier::Destinations { list, .. } if list.is_empty() => {
+                    order.push(NoticeKind::Test);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            order,
+            vec![
+                NoticeKind::FreezeVault,
+                NoticeKind::KekRotation,
+                NoticeKind::Test
+            ],
+            "the user's two waiting notices, urgent first, then the lock"
+        );
+    }
+
+    fn summary_event(operation: u8) -> Event {
+        summary(operation, 0)
     }
 
     #[test]
@@ -868,6 +1070,7 @@ mod tests {
         let notify = Notify::new();
         assert!(notify.attach(mine));
         notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        let started = Instant::now();
         for _ in 0..1_000 {
             notify.event(1000, &Event::KekRotation, 5);
         }
@@ -876,6 +1079,23 @@ mod tests {
         assert!(
             counters.waiting >= 1_000 - PER_USER_CAP as u64 - 1,
             "{counters:?}"
+        );
+        assert!(
+            !counters.answered,
+            "a notifier that never answered tells nothing"
+        );
+        // Neither the producers, the counters nor the entry for the log wait for it.
+        let mut backlog = Vec::new();
+        notify.drop_summary(1000, 100, &mut backlog);
+        let _ = notify.status_fields(1000);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "no call waits for a notifier"
+        );
+        assert_eq!(
+            backlog.len(),
+            1,
+            "what was dropped here is in the log entry"
         );
         drop(theirs);
     }
@@ -903,7 +1123,7 @@ mod tests {
         assert!(notify.attach(stream));
         notify.vault_opened(1000, [9; 16], &specs(2), &mut keys);
         let _ = next(&seen);
-        let counters = notify.counters(1000).expect("counters");
+        let counters = answered(&notify, 1000);
         assert_eq!(
             (
                 counters.destinations,
@@ -933,6 +1153,163 @@ mod tests {
     }
 
     #[test]
+    fn a_numbers_from_the_notifier_that_would_overflow_are_added_without_a_panic_or_a_wrap() {
+        let huge = OutboxStats {
+            queued: u64::MAX,
+            delivered: u64::MAX,
+            retries: u64::MAX,
+            dropped: DropCounts {
+                full: u64::MAX,
+                attempts: u64::MAX,
+                corrupt: u64::MAX,
+            },
+        };
+        let (stream, seen) = fake(move |message| match message {
+            ToNotifier::Status => FromNotifier::Status(vec![UserStatus {
+                uid: 1000,
+                destinations: vec![([1; 16], huge), ([2; 16], huge)],
+            }]),
+            _ => FromNotifier::Done { took: 2 },
+        });
+        let notify = Notify::new();
+        assert!(notify.attach(stream));
+        notify.vault_opened(1000, [9; 16], &specs(2), &mut keys);
+        let _ = next(&seen);
+        let counters = answered(&notify, 1000);
+        assert_eq!(counters.dropped(), u64::MAX);
+        assert_eq!(counters.queued, u64::MAX);
+        let mut backlog = Vec::new();
+        notify.drop_summary(1000, 100, &mut backlog);
+        assert_eq!(backlog.len(), 1);
+        assert_ne!(notify.status_fields(1000).len(), 0);
+    }
+
+    #[test]
+    fn a_notice_the_notifier_refuses_and_a_list_it_refuses_are_counted_and_shown() {
+        // It has no sender for anyone: every notice is refused, and so is the list.
+        let (stream, seen) = fake(|message| match message {
+            ToNotifier::Status => FromNotifier::Status(Vec::new()),
+            _ => FromNotifier::Refused,
+        });
+        let notify = Notify::new();
+        assert!(notify.attach(stream));
+        notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        assert!(matches!(next(&seen), ToNotifier::Destinations { .. }));
+        for _ in 0..3 {
+            notify.event(1000, &Event::KekRotation, 5);
+            assert!(matches!(next(&seen), ToNotifier::Notice { .. }));
+        }
+        let counters = {
+            let mut found = None;
+            for _ in 0..200 {
+                let counters = notify.counters(1000).expect("counters");
+                if counters.waiting == 3 {
+                    found = Some(counters);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            found.expect("the three refused notices are counted as dropped")
+        };
+        assert_eq!(counters.dropped(), 3);
+        let text = notify
+            .status_fields(1000)
+            .into_iter()
+            .find_map(|(_, value)| match value {
+                Field::Str(text) => Some(text),
+                _ => None,
+            })
+            .expect("a line");
+        assert!(text.contains("waiting 3"), "{text}");
+        assert!(
+            text.contains("the notifier refused the destinations"),
+            "{text}"
+        );
+        let mut backlog = Vec::new();
+        notify.drop_summary(1000, 100, &mut backlog);
+        let summary = crypthix_log::DenySummary::decode(&backlog[0]).expect("a summary");
+        assert_eq!((summary.operation, summary.count), (OP_NOTIFY_DROPS, 3));
+    }
+
+    #[test]
+    fn a_destination_that_cannot_be_given_keys_is_left_out_and_shown() {
+        let (stream, seen) = fake(done);
+        let notify = Notify::new();
+        assert!(notify.attach(stream));
+        let mut derive = |dest: &[u8; 16]| if dest[0] == 2 { None } else { keys(dest) };
+        notify.vault_opened(1000, [9; 16], &specs(2), &mut derive);
+        let ToNotifier::Destinations { list, .. } = next(&seen) else {
+            panic!("destinations");
+        };
+        assert_eq!(list.len(), 1);
+        let text = notify
+            .status_fields(1000)
+            .into_iter()
+            .find_map(|(_, value)| match value {
+                Field::Str(text) => Some(text),
+                _ => None,
+            })
+            .expect("a line");
+        assert!(text.contains("1 left out for lack of keys"), "{text}");
+    }
+
+    #[test]
+    fn a_notifier_that_answers_late_or_not_at_all_does_not_make_the_log_tell_a_drop_twice() {
+        let stats = |full| OutboxStats {
+            dropped: DropCounts {
+                full,
+                attempts: 0,
+                corrupt: 0,
+            },
+            ..OutboxStats::default()
+        };
+        let silent = Arc::new(Mutex::new(false));
+        let mute = Arc::clone(&silent);
+        let (stream, seen) = fake(move |message| match message {
+            ToNotifier::Status if !*mute.lock().expect("lock") => {
+                FromNotifier::Status(vec![UserStatus {
+                    uid: 1000,
+                    destinations: vec![([1; 16], stats(5))],
+                }])
+            }
+            ToNotifier::Status => FromNotifier::Status(Vec::new()),
+            _ => FromNotifier::Done { took: 1 },
+        });
+        let notify = Notify::new();
+        assert!(notify.attach(stream));
+        notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        let _ = next(&seen);
+        assert_eq!(answered(&notify, 1000).full, 5);
+        let mut backlog = Vec::new();
+        notify.drop_summary(1000, 100, &mut backlog);
+        assert_eq!(backlog.len(), 1, "five told");
+        // The notifier now answers with nothing for the user, as a notifier that has not got
+        // to it yet does: the counters read 0 and that is not a restart.
+        *silent.lock().expect("lock") = true;
+        for _ in 0..200 {
+            if !notify.counters(1000).expect("counters").answered {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        backlog.clear();
+        notify.drop_summary(1000, 160, &mut backlog);
+        assert_eq!(
+            backlog.len(),
+            0,
+            "an answer that says nothing tells no new drop"
+        );
+        *silent.lock().expect("lock") = false;
+        let _ = answered(&notify, 1000);
+        notify.drop_summary(1000, 220, &mut backlog);
+        assert_eq!(
+            backlog.len(),
+            0,
+            "the five that were told are not told again when the notifier answers again"
+        );
+    }
+
+    #[test]
     fn the_log_is_told_each_drop_once() {
         let stats = |full| OutboxStats {
             dropped: DropCounts {
@@ -955,6 +1332,7 @@ mod tests {
         assert!(notify.attach(stream));
         notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
         let _ = next(&seen);
+        let _ = answered(&notify, 1000);
         let count = |backlog: &Vec<Vec<u8>>| -> Vec<(u8, u64)> {
             backlog
                 .iter()
@@ -965,6 +1343,16 @@ mod tests {
                 })
                 .collect()
         };
+        // Waits until the link has asked again and the answer is what the test set.
+        let settle = |want: u64| {
+            for _ in 0..200 {
+                if notify.counters(1000).expect("counters").full == want {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("the counters never reached {want}");
+        };
         let mut backlog = Vec::new();
         notify.drop_summary(1000, 100, &mut backlog);
         assert_eq!(count(&backlog), vec![(crypthix_log::OP_NOTIFY_DROPS, 7)]);
@@ -972,11 +1360,13 @@ mod tests {
         notify.drop_summary(1000, 160, &mut backlog);
         assert_eq!(backlog.len(), 0, "nothing new to tell");
         *total.lock().expect("lock") = 10;
+        settle(10);
         notify.drop_summary(1000, 220, &mut backlog);
         assert_eq!(count(&backlog), vec![(crypthix_log::OP_NOTIFY_DROPS, 3)]);
         // A notifier that began again (a new unlock) counts from 0: the drops are new.
         backlog.clear();
         *total.lock().expect("lock") = 2;
+        settle(2);
         notify.drop_summary(1000, 280, &mut backlog);
         assert_eq!(count(&backlog), vec![(crypthix_log::OP_NOTIFY_DROPS, 2)]);
         let _ = std::io::stderr().flush();
@@ -1041,5 +1431,31 @@ mod tests {
         assert!(text.len() <= MAX_LIST_LEN);
         std::fs::write(dir.join(LIST_FILE), &text).expect("writes");
         assert_eq!(load_list(&dir).expect("read").len(), 8);
+    }
+
+    #[test]
+    fn a_list_another_user_or_group_could_write_or_that_has_a_second_name_is_no_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = config("owner");
+        let file = dir.join(LIST_FILE);
+        std::fs::write(&file, render_list(&specs(1))).expect("writes");
+        for (mode, taken) in [
+            (0o600, true),
+            (0o644, true),
+            (0o664, false),
+            (0o666, false),
+            (0o620, false),
+            (0o602, false),
+        ] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("mode");
+            assert_eq!(load_list(&dir).is_ok(), taken, "mode {mode:o}");
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        std::fs::hard_link(&file, dir.join("second")).expect("links");
+        assert_eq!(
+            load_list(&dir),
+            Err(ListError::File),
+            "a second name could be written through"
+        );
     }
 }

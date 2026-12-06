@@ -1,6 +1,8 @@
 //! The delivery engine: every destination with its key, its outbox and its trust, driven by
 //! one clock the caller injects.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crypthix_crypto::hmac::hmac_sha256;
 use crypthix_crypto::key::MacKey;
 
@@ -73,6 +75,7 @@ pub struct DestinationStatus {
 pub struct Sender {
     destinations: Vec<Destination>,
     limits: Limits,
+    closed: AtomicBool,
 }
 
 impl Sender {
@@ -82,15 +85,31 @@ impl Sender {
         Self {
             destinations,
             limits,
+            closed: AtomicBool::new(false),
         }
+    }
+
+    /// Makes every tick, now and later, send nothing more: a send already on the wire ends within
+    /// its own time limit, and a closed sender never starts another (a lock, M-164). Queued
+    /// notices stay in their outboxes for the next sender of the folder.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Sender::close`] was called.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// How many destinations there are.
+    #[must_use]
+    pub fn destination_count(&self) -> usize {
+        self.destinations.len()
     }
 
     /// Redacts `event` and queues the notice at every destination; returns how many took it.
     /// A destination that is full counts the drop and the others are not affected.
-    #[expect(
-        clippy::must_use_candidate,
-        reason = "a producer need not read how many took it"
-    )]
     pub fn notify(&self, event: &RawEvent) -> usize {
         let notice = redact(event);
         self.destinations
@@ -104,8 +123,26 @@ impl Sender {
     #[must_use]
     pub fn tick(&self, now: u64) -> TickReport {
         let mut report = TickReport::default();
-        self.report_drops(now);
-        for destination in &self.destinations {
+        for index in 0..self.destinations.len() {
+            let one = self.tick_destination(index, now);
+            report.delivered += one.delivered;
+            report.retried += one.retried;
+            report.dropped += one.dropped;
+            report.queue_errors += one.queue_errors;
+        }
+        report
+    }
+
+    /// Tries the due notices of destination `index` alone, so a caller can give each destination
+    /// a thread and one that stalls delays no other. Destination 0's tick also tells the drops of
+    /// all (M-162). An index past the last, and a closed sender, do nothing.
+    #[must_use]
+    pub fn tick_destination(&self, index: usize, now: u64) -> TickReport {
+        let mut report = TickReport::default();
+        if index == 0 && !self.is_closed() {
+            self.report_drops(now);
+        }
+        if let Some(destination) = self.destinations.get(index) {
             self.tick_one(destination, now, &mut report);
         }
         report
@@ -142,6 +179,9 @@ impl Sender {
 
     fn tick_one(&self, destination: &Destination, now: u64, report: &mut TickReport) {
         for _ in 0..MAX_PER_TICK {
+            if self.is_closed() {
+                return;
+            }
             let pending = match destination.outbox.next(now) {
                 Ok(Some(pending)) => pending,
                 Ok(None) => return,

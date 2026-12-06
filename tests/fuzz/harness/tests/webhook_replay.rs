@@ -152,6 +152,7 @@ fn lists_and_messages_between_the_key_holder_and_the_notifier() {
     use crypthix_bus::webhooks::wire::{
         FromNotifier, Handout, ToNotifier, encode_from_notifier, encode_to_notifier,
     };
+    use crypthix_crypto::handout::WebhookKeys;
     let spec = |n: u8| DestinationSpec {
         id: [n; 16],
         format: Format::Siem,
@@ -166,8 +167,7 @@ fn lists_and_messages_between_the_key_holder_and_the_notifier() {
     }
     let handout = |n: u8| Handout {
         spec: spec(n),
-        signing: MacKey::from_bytes([n; 32]).expect("key"),
-        queue: MacKey::from_bytes([n + 1; 32]).expect("key"),
+        keys: WebhookKeys::import(&[n; 64]).expect("keys"),
     };
     let message = encode_to_notifier(&ToNotifier::Destinations {
         uid: 1000,

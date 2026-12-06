@@ -40,6 +40,8 @@ pub mod mode;
 pub mod mount;
 #[cfg(target_os = "linux")]
 pub mod mountproc;
+#[cfg(all(test, target_os = "linux", feature = "webhooks"))]
+mod notice_sites;
 #[cfg(all(target_os = "linux", feature = "webhooks"))]
 /// The process that sends notices (M4).
 pub mod notifier;

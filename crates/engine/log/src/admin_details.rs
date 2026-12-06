@@ -42,8 +42,9 @@ pub const OP_RESPONSE_REVOKE: u8 = 25;
 /// mode went from Full to Degraded (O4, M-28, v0.65). `program` and `path` are zero.
 pub const OP_GUARD_LOST: u8 = 26;
 /// The operation code of a summary that counts the notices the webhook outbox dropped (M4, M-31,
-/// v0.70): `count` is the number dropped, `since` and `until` the Unix seconds of the first and
-/// the last report, `program` and `path` are zero. Kept here and nowhere else.
+/// v0.70, v0.71): `count` is the number dropped since the last such summary, `since` and `until`
+/// are both the Unix second the summary was written at, `program` and `path` are written zero.
+/// Kept here and nowhere else.
 pub const OP_NOTIFY_DROPS: u8 = 27;
 /// The operation code of a summary that counts an agent tree's writes to a lockfile (M-6)
 /// instead of denials: a guard signal.
@@ -673,10 +674,17 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                 && let Ok(d) = DenySummary::decode(details)
             {
                 if d.operation == OP_NOTIFY_DROPS {
-                    return Some(format!(
-                        "{} notices dropped before they were sent from {} to {}",
-                        d.count, d.since, d.until
-                    ));
+                    return Some(if d.since == d.until {
+                        format!(
+                            "{} notices dropped before they were sent, told at {}",
+                            d.count, d.until
+                        )
+                    } else {
+                        format!(
+                            "{} notices dropped before they were sent from {} to {}",
+                            d.count, d.since, d.until
+                        )
+                    });
                 }
                 let Some(what) = summary_text(d.operation) else {
                     return Some(format!(
@@ -1110,6 +1118,23 @@ mod tests {
         assert!(
             !line.contains("program") && !line.contains("path"),
             "{line}"
+        );
+        assert!(line.ends_with("from 100 to 160"), "{line}");
+        // The key holder writes both times as the second of the summary.
+        let told = DenySummary {
+            program: [0; 32],
+            path: [0; 32],
+            operation: OP_NOTIFY_DROPS,
+            count: 3,
+            since: 160,
+            until: 160,
+            tree: Vec::new(),
+        }
+        .encode()
+        .expect("encodes");
+        assert_eq!(
+            describe_admin(KIND_GUARD_ALERT, &told).as_deref(),
+            Some("3 notices dropped before they were sent, told at 160")
         );
     }
 

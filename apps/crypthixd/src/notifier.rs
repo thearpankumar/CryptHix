@@ -26,10 +26,12 @@ use crypthix_bus::webhooks::sender::{Destination, DestinationConfig, Sender, Tic
 use crypthix_bus::webhooks::target::{AddrPolicy, parse_https_url};
 use crypthix_bus::webhooks::transport::{Limits, Timeouts, TlsTrust};
 use crypthix_bus::webhooks::wire::{
-    FromNotifier, Handout, MAX_MESSAGE, ToNotifier, UserStatus, decode_to_notifier,
+    FromNotifier, Handout, MAX_MESSAGE, MAX_USERS, ToNotifier, UserStatus, decode_to_notifier,
     encode_from_notifier,
 };
-use crypthix_bus::{Clock, EmbeddedQueue, QueueIdentity, QueueLimits, RealQueueFs, SystemClock};
+use crypthix_bus::{
+    BusError, Clock, EmbeddedQueue, QueueIdentity, QueueLimits, RealQueueFs, SystemClock,
+};
 use crypthix_crypto::secure_mem::SecretBuf;
 use crypthix_types::id::{Epoch, SenderId, VaultId};
 
@@ -53,10 +55,32 @@ pub struct Settings {
     pub policy: AddrPolicy,
 }
 
+/// One user's sender, and whether its threads have been started.
+struct Slot {
+    sender: Arc<Sender>,
+    driven: bool,
+}
+
+/// What a user last asked for, when it could not be built yet because the old sender still
+/// holds the queues' folders (a send that began before a lock is still on the wire).
+struct Wanted {
+    vault: [u8; 16],
+    list: Vec<Handout>,
+}
+
+/// Why a sender was not built.
+enum Unbuilt {
+    /// A folder is still held by the sender it replaces: try again.
+    Locked,
+    /// A destination or a folder is not acceptable: no sender.
+    Refused,
+}
+
 /// The notifier's state: one sender for each user.
 pub struct Notifier {
     settings: Settings,
-    users: Mutex<HashMap<u32, Arc<Sender>>>,
+    users: Mutex<HashMap<u32, Slot>>,
+    wanted: Mutex<HashMap<u32, Wanted>>,
 }
 
 impl Notifier {
@@ -66,16 +90,25 @@ impl Notifier {
         Self {
             settings,
             users: Mutex::new(HashMap::new()),
+            wanted: Mutex::new(HashMap::new()),
         }
     }
 
-    fn users(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Sender>>> {
+    fn users(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Slot>> {
         // A poisoned lock is a bug, as the style guide says.
         self.users.lock().expect("the user table is never poisoned")
     }
 
-    /// Takes one message and answers it. A message that cannot be carried out is refused whole
-    /// and changes nothing.
+    fn wanted(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Wanted>> {
+        self.wanted
+            .lock()
+            .expect("the waiting table is never poisoned")
+    }
+
+    /// Takes one message and answers it. A destination list that cannot be carried out is
+    /// refused, and the user is left with no sender (never with the old one: its keys were
+    /// handed for the unlock that sent the list); a notice for a user with no sender is refused,
+    /// so the key holder counts it as dropped.
     #[must_use]
     pub fn handle(&self, message: ToNotifier) -> FromNotifier {
         match message {
@@ -85,19 +118,22 @@ impl Notifier {
                 only: None,
                 notice,
             } => {
-                let sender = self.users().get(&uid).cloned();
-                let took = sender.map_or(0, |sender| sender.notify(&raw_of(&notice)));
-                FromNotifier::Done {
-                    took: u8::try_from(took).unwrap_or(u8::MAX),
-                }
+                let sender = self.users().get(&uid).map(|slot| Arc::clone(&slot.sender));
+                sender.map_or(FromNotifier::Refused, |sender| {
+                    let took = sender.notify(&raw_of(&notice));
+                    FromNotifier::Done {
+                        took: u8::try_from(took).unwrap_or(u8::MAX),
+                    }
+                })
             }
             ToNotifier::Status => {
                 let mut users: Vec<UserStatus> = self
                     .users()
                     .iter()
-                    .map(|(uid, sender)| UserStatus {
+                    .map(|(uid, slot)| UserStatus {
                         uid: *uid,
-                        destinations: sender
+                        destinations: slot
+                            .sender
                             .status()
                             .into_iter()
                             .map(|status| (status.id, status.stats))
@@ -113,50 +149,125 @@ impl Notifier {
         }
     }
 
-    /// Replaces the destinations of `uid`: the old sender goes first, which frees its queues'
-    /// locks for the new one.
+    /// Replaces the destinations of `uid`. The old sender is closed first: it sends nothing more
+    /// and frees its queues' locks as soon as a send on the wire ends, and the new one is built
+    /// then (at once when nothing was in flight, else by [`Notifier::retry_wanted`]). The old
+    /// list is never kept when the new one is refused.
     fn destinations(&self, uid: u32, vault: &[u8; 16], list: Vec<Handout>) -> FromNotifier {
         let old = self.users().remove(&uid);
+        if let Some(old) = &old {
+            old.sender.close();
+        }
         drop(old);
+        self.wanted().remove(&uid);
         if list.is_empty() {
             return FromNotifier::Done { took: 0 };
         }
-        match self.build(uid, vault, list) {
-            Some(sender) => {
-                let took = u8::try_from(sender.status().len()).unwrap_or(u8::MAX);
-                self.users().insert(uid, Arc::new(sender));
-                FromNotifier::Done { took }
+        // The answer of a status holds this many users and no more (`MAX_USERS`).
+        if self.users().len() >= MAX_USERS {
+            return FromNotifier::Refused;
+        }
+        let count = u8::try_from(list.len()).unwrap_or(u8::MAX);
+        match self.build(uid, vault, &list) {
+            Ok(sender) => {
+                self.users().insert(
+                    uid,
+                    Slot {
+                        sender: Arc::new(sender),
+                        driven: false,
+                    },
+                );
+                FromNotifier::Done { took: count }
             }
-            None => FromNotifier::Refused,
+            Err(Unbuilt::Locked) => {
+                self.wanted().insert(
+                    uid,
+                    Wanted {
+                        vault: *vault,
+                        list,
+                    },
+                );
+                FromNotifier::Done { took: count }
+            }
+            Err(Unbuilt::Refused) => FromNotifier::Refused,
         }
     }
 
-    fn build(&self, uid: u32, vault: &[u8; 16], list: Vec<Handout>) -> Option<Sender> {
-        let vault = VaultId::try_from_bytes(*vault).ok()?;
-        let recipient = SenderId::try_from_bytes(RECIPIENT).ok()?;
+    /// Builds what a user waits for once the sender it replaced has let go of the queues. A
+    /// request that is refused now is dropped and said on standard error: the notices for the
+    /// user are refused from then on, which the key holder counts.
+    pub fn retry_wanted(&self) {
+        let waiting: Vec<u32> = self.wanted().keys().copied().collect();
+        for uid in waiting {
+            let Some(wanted) = self.wanted().remove(&uid) else {
+                continue;
+            };
+            match self.build(uid, &wanted.vault, &wanted.list) {
+                Ok(sender) => {
+                    self.users().insert(
+                        uid,
+                        Slot {
+                            sender: Arc::new(sender),
+                            driven: false,
+                        },
+                    );
+                }
+                Err(Unbuilt::Locked) => {
+                    self.wanted().insert(uid, wanted);
+                }
+                Err(Unbuilt::Refused) => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "crypthixd: the notifier could not set up the destinations of user {uid}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether `uid` waits for a sender to be built.
+    #[must_use]
+    pub fn is_waiting(&self, uid: u32) -> bool {
+        self.wanted().contains_key(&uid)
+    }
+
+    fn build(&self, uid: u32, vault: &[u8; 16], list: &[Handout]) -> Result<Sender, Unbuilt> {
+        let vault = VaultId::try_from_bytes(*vault).map_err(|_| Unbuilt::Refused)?;
+        let recipient = SenderId::try_from_bytes(RECIPIENT).map_err(|_| Unbuilt::Refused)?;
         let user_dir = self.settings.dir.join(uid.to_string());
         let mut destinations = Vec::new();
         for handout in list {
-            let target = parse_https_url(&handout.spec.url, self.settings.policy).ok()?;
+            let target = parse_https_url(&handout.spec.url, self.settings.policy)
+                .map_err(|_| Unbuilt::Refused)?;
             let folder = user_dir.join(hex(&handout.spec.id));
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&folder)
-                .ok()?;
+                .map_err(|_| Unbuilt::Refused)?;
+            let (signing, outbox_key) = handout
+                .keys
+                .try_clone()
+                .map_err(|_| Unbuilt::Refused)?
+                .into_keys();
             let (queue, _) = EmbeddedQueue::open(
-                RealQueueFs::new(&folder).ok()?,
+                RealQueueFs::new(&folder).map_err(|_| Unbuilt::Refused)?,
                 SystemClock,
-                QueueIdentity::new(vault, recipient, handout.queue),
+                QueueIdentity::new(vault, recipient, outbox_key),
                 QueueLimits::new(QUEUE_JOBS, QUEUE_BYTES, QUEUE_SENDERS),
             )
-            .ok()?;
+            .map_err(|error| match error {
+                BusError::Locked => Unbuilt::Locked,
+                _ => Unbuilt::Refused,
+            })?;
             let outbox = Outbox::new(
                 Box::new(queue),
                 Route {
-                    sender: SenderId::try_from_bytes(handout.spec.id).ok()?,
+                    sender: SenderId::try_from_bytes(handout.spec.id)
+                        .map_err(|_| Unbuilt::Refused)?,
                     recipient,
-                    epoch: Epoch::try_new(1).ok()?,
+                    epoch: Epoch::try_new(1).map_err(|_| Unbuilt::Refused)?,
                 },
                 RetryPolicy::default(),
             );
@@ -166,19 +277,26 @@ impl Notifier {
                     target,
                     format: handout.spec.format,
                 },
-                handout.signing,
+                signing,
                 self.settings.trust.clone(),
                 outbox,
             ));
         }
-        Some(Sender::new(destinations, self.settings.limits))
+        Ok(Sender::new(destinations, self.settings.limits))
     }
 
-    /// Tries the due notices of every user at `now`. The user table is not held while a send
-    /// waits on the network, so a message is never kept waiting by a slow server.
+    /// Tries the due notices of every user at `now`, one destination after the other. The user
+    /// table is not held while a send waits on the network, so a message is never kept waiting
+    /// by a slow server. The process drives its senders with [`Notifier::drive`] instead, a
+    /// thread for each destination, so a destination that stalls delays no other; this is the
+    /// one-thread form that the tests use with a clock they set.
     #[must_use]
     pub fn tick(&self, now: u64) -> TickReport {
-        let senders: Vec<Arc<Sender>> = self.users().values().cloned().collect();
+        let senders: Vec<Arc<Sender>> = self
+            .users()
+            .values()
+            .map(|slot| Arc::clone(&slot.sender))
+            .collect();
         let mut total = TickReport::default();
         for sender in senders {
             let report = sender.tick(now);
@@ -188,6 +306,44 @@ impl Notifier {
             total.queue_errors += report.queue_errors;
         }
         total
+    }
+
+    /// Starts a thread for each destination of each sender that has none yet. A thread sends
+    /// for its destination about once a second and ends when its sender is closed, which lets go
+    /// of the sender's keys and queue locks.
+    ///
+    /// # Errors
+    ///
+    /// The kind of the error when a thread cannot be started.
+    pub fn drive(&self) -> Result<(), io::ErrorKind> {
+        let mut starts: Vec<(Arc<Sender>, usize)> = Vec::new();
+        for slot in self.users().values_mut().filter(|slot| !slot.driven) {
+            slot.driven = true;
+            starts.extend((0..slot.sender.destination_count()).map(|n| (slot.sender.clone(), n)));
+        }
+        for (sender, index) in starts {
+            std::thread::Builder::new()
+                .name("notify-send".to_owned())
+                .spawn(move || {
+                    while !sender.is_closed() {
+                        let _ = sender.tick_destination(index, SystemClock.now());
+                        sleep_unless_closed(&sender, TICK_EVERY);
+                    }
+                })
+                .map_err(|e| e.kind())?;
+        }
+        Ok(())
+    }
+}
+
+/// Sleeps for `total`, in steps, and ends the sleep early when `sender` is closed.
+fn sleep_unless_closed(sender: &Sender, total: Duration) {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut left = total;
+    while !left.is_zero() && !sender.is_closed() {
+        let step = left.min(STEP);
+        std::thread::sleep(step);
+        left -= step;
     }
 }
 
@@ -271,17 +427,24 @@ pub fn run(
         policy: crate::notify::POLICY,
     }));
     let wake = Arc::new((Mutex::new(()), Condvar::new()));
-    let (ticker, signal) = (Arc::clone(&notifier), Arc::clone(&wake));
+    let (keeper, signal) = (Arc::clone(&notifier), Arc::clone(&wake));
     std::thread::Builder::new()
-        .name("notify-tick".to_owned())
+        .name("notify-keep".to_owned())
         .spawn(move || {
             let (lock, condvar) = &*signal;
             loop {
+                keeper.retry_wanted();
+                if let Err(kind) = keeper.drive() {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "crypthixd: the notifier could not start a sender ({kind})"
+                    );
+                }
                 let guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 drop(condvar.wait_timeout(guard, TICK_EVERY));
-                let _ = ticker.tick(SystemClock.now());
             }
         })
         .map_err(|e| format!("cannot start the sender: {}", e.kind()))?;
@@ -295,8 +458,11 @@ pub fn run(
             Err(_) => FromNotifier::Refused,
         };
         drop(bytes);
+        // An answer that cannot be written is a refusal: the process never ends for the size of
+        // an answer (the bound of a status reply is `MAX_USERS`, which the table keeps).
         let reply = encode_from_notifier(&answer)
-            .map_err(|_| "an answer over its limit; this is a bug".to_owned())?;
+            .or_else(|_| encode_from_notifier(&FromNotifier::Refused))
+            .map_err(|_| "no buffer for an answer".to_owned())?;
         write_message(&control, &reply).map_err(|e| format!("channel: {}", e.kind()))?;
         wake.1.notify_one();
     }

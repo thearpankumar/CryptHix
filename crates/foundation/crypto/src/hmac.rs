@@ -11,6 +11,7 @@ use zeroize::Zeroize;
 
 use crate::hash::Hash32;
 use crate::key::{MacKey, sealed};
+use crate::secure_mem::MemError;
 
 /// `HMAC-SHA-256(key, data)`.
 ///
@@ -21,6 +22,22 @@ use crate::key::{MacKey, sealed};
 #[must_use]
 pub fn hmac_sha256(key: &MacKey, data: &[u8]) -> Hash32 {
     Hash32::from_output(hmac_raw(sealed::material(key), data))
+}
+
+/// `HMAC-SHA-256(key, data)` as a key of its own, written straight into its slot and wiped from
+/// the stack (the outbox key of a webhook destination, M-164).
+///
+/// # Errors
+///
+/// [`MemError`] if no key slot is free.
+pub(crate) fn hmac_into_key(key: &MacKey, data: &[u8]) -> Result<MacKey, MemError> {
+    let mut tag = hmac_raw(sealed::material(key), data);
+    let made = sealed::new_with(|material| {
+        *material = tag;
+        Ok::<(), MemError>(())
+    });
+    tag.zeroize();
+    made
 }
 
 /// RFC 2104 over SHA-256 with its 64-byte block. A key over 64 bytes is hashed first.

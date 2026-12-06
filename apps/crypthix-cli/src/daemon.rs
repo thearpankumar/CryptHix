@@ -1537,6 +1537,61 @@ mod tests {
         (Client::connect(&path).expect("connects"), server)
     }
 
+    /// A daemon that answers one status with `fields`.
+    fn status_daemon(
+        name: &str,
+        fields: Vec<(&'static str, crypthix_api::request::Field)>,
+    ) -> (Client, std::thread::JoinHandle<()>) {
+        use crypthix_api::fds::{recv_frame, send_frame};
+        use crypthix_api::request::{MAX_ANSWER, ok_response, parse_request};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the workspace root")
+            .join(format!("target/tmp-tests/st-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let (body, _) = recv_frame(&stream, MAX_ANSWER, 1).expect("asked");
+            let (id, _) = parse_request(&body).expect("parses");
+            send_frame(&stream, &ok_response(id, &fields), &[]).expect("answer");
+        });
+        (Client::connect(&path).expect("connects"), server)
+    }
+
+    /// M4: the `notices:` line is the daemon's text as it is, and only a user with destinations
+    /// has one.
+    #[test]
+    fn the_status_shows_the_notices_line_with_what_was_dropped_and_none_without_destinations() {
+        use crypthix_api::request::Field;
+        let base = |extra: Option<&str>| {
+            let mut fields = vec![
+                ("unlocked", Field::Bool(true)),
+                ("vault", Field::Str("v".to_owned())),
+            ];
+            if let Some(what) = extra {
+                fields.push(("notify", Field::Str(what.to_owned())));
+            }
+            fields
+        };
+        let what = "1 destination, 7 notices dropped before they were sent, 2 waiting";
+        let (mut client, server) = status_daemon("with", base(Some(what)));
+        let mut out = Vec::new();
+        let _ = status(&mut client, &mut out);
+        server.join().expect("server");
+        let text = String::from_utf8(out).expect("text");
+        assert!(text.contains(&format!("notices: {what}\n")), "{text}");
+        let (mut client, server) = status_daemon("without", base(None));
+        let mut out = Vec::new();
+        let _ = status(&mut client, &mut out);
+        server.join().expect("server");
+        let text = String::from_utf8(out).expect("text");
+        assert!(!text.contains("notices:"), "{text}");
+    }
+
     #[test]
     fn a_real_rollback_shows_the_dry_run_first_and_asks_for_presence_for_that_snapshot_only_after_a_y()
      {

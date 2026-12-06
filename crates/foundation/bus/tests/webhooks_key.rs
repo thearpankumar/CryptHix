@@ -58,3 +58,19 @@ fn k_webhook_is_the_key_of_tv_04() {
         assert_eq!(mac(&derived, message), mac(&pinned, message));
     }
 }
+
+#[test]
+fn the_handed_out_signing_key_is_k_webhook_and_the_outbox_key_is_another() {
+    use crypthix_crypto::handout::WebhookKeys;
+    use crypthix_crypto::hmac::hmac_sha256;
+    let root = KdfKey::from_bytes([0x33; 32]).expect("key");
+    let vault = VaultId::try_from_bytes([0x44; 16]).expect("vault");
+    let keys = WebhookKeys::derive(&root, &vault, &[5; 16]).expect("derives");
+    let k_webhook = webhook_key(&root, &vault, &[5; 16]).expect("derives");
+    assert_eq!(
+        hmac_sha256(keys.signing(), b"x"),
+        hmac_sha256(&k_webhook, b"x"),
+        "the key that signs is the one the receiver derives (TV-04)"
+    );
+    assert!(!keys.outbox().ct_eq(&k_webhook));
+}
