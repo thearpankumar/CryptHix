@@ -70,21 +70,6 @@ fn just_after(key: &[u8]) -> Vec<u8> {
     next
 }
 
-// How many holes the lookups and insertions of this thread looked at, for the test that shows the
-// cost of a key follows the depth of its path and the log of the holes, not their number.
-#[cfg(test)]
-thread_local! {
-    pub(super) static HOLE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts `count` holes looked at.
-fn hole_visits(count: usize) {
-    #[cfg(test)]
-    HOLE_VISITS.with(|visits| visits.set(visits.get() + count.max(1)));
-    #[cfg(not(test))]
-    let _ = count;
-}
-
 /// A part of a segment's region the segment does not show.
 #[derive(Clone, Debug)]
 enum Hole {
@@ -161,7 +146,6 @@ impl Holes {
             .filter(|(_, byte)| **byte == b'/')
             .map(|(at, _)| &path[..at]);
         for prefix in std::iter::once(&path[..0]).chain(folders).chain([path]) {
-            hole_visits(1);
             if let Some(found) = self.trees.get(prefix) {
                 return Some(found);
             }
@@ -170,7 +154,6 @@ impl Holes {
     }
 
     fn covers(&self, key: &[u8]) -> bool {
-        hole_visits(1);
         self.keys.contains(key) || self.tree_over(key).is_some()
     }
 
