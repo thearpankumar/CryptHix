@@ -335,6 +335,9 @@ pub(crate) struct Shared {
 
 /// How often the owner thread hands the decider's denial summaries to the log.
 const DENIAL_EVERY: Duration = Duration::from_secs(60);
+
+/// How often the root helper is asked whether its guard is whole (O4, M-28).
+const GUARD_EVERY: Duration = Duration::from_secs(10);
 /// How often the tainted projects an agent's writes made go to the log (M-24).
 const TAINT_EVERY: Duration = Duration::from_secs(2);
 
@@ -1184,6 +1187,9 @@ struct Flushes {
     taint: Vec<Vec<u8>>,
     denials_at: Instant,
     taint_at: Instant,
+    /// The watch on the helper's guard, and when it looks next.
+    guard: crypthix_hardening::bpf::watch::Watch,
+    guard_at: Instant,
 }
 
 impl Flushes {
@@ -1193,6 +1199,8 @@ impl Flushes {
             taint: Vec::new(),
             denials_at: Instant::now() + DENIAL_EVERY,
             taint_at: Instant::now() + TAINT_EVERY,
+            guard: crypthix_hardening::bpf::watch::Watch::new(),
+            guard_at: Instant::now(),
         }
     }
 
@@ -1204,6 +1212,21 @@ impl Flushes {
             flush_taint(duty, vault, summary, &mut self.taint);
             self.taint_at = Instant::now() + TAINT_EVERY;
         }
+        if Instant::now() >= self.guard_at {
+            // The loss of the guard is an entry like any alert and goes out with them; the
+            // look costs one short question on the helper's socket and never blocks service.
+            let view = crate::mode::read_guard(
+                &duty.shared.helper,
+                &duty
+                    .shared
+                    .helper
+                    .with_file_name(crypthix_hardening::bpf::status::STATUS_FILE),
+            );
+            if holder_admin::guard_heartbeat(&mut self.guard, &view, now(), &mut self.denials) {
+                flush_denials(duty, vault, summary, &mut self.denials);
+            }
+            self.guard_at = Instant::now() + GUARD_EVERY;
+        }
         if Instant::now() >= self.denials_at {
             flush_denials(duty, vault, summary, &mut self.denials);
             self.denials_at = Instant::now() + DENIAL_EVERY;
@@ -1214,6 +1237,7 @@ impl Flushes {
     fn wake(&self) -> Duration {
         self.denials_at
             .min(self.taint_at)
+            .min(self.guard_at)
             .saturating_duration_since(Instant::now())
     }
 }

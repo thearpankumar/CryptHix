@@ -15,9 +15,11 @@ use crypthix_api::internal::HolderReply;
 use crypthix_api::presence::{POLKIT_WAIT, PolkitAnswer, PolkitCheck, PolkitSubject};
 use crypthix_api::request::{ErrorCode, Field};
 use crypthix_fs::vault_backend::SharedVault;
+use crypthix_hardening::bpf::watch::Watch;
 use crypthix_log::{
-    AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, OP_RESPONSE_REVOKE,
-    OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, Presence, ProtectedAction, TaintSet,
+    AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, OP_GUARD_LOST,
+    OP_RESPONSE_REVOKE, OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, Presence, ProtectedAction,
+    TaintSet,
 };
 use crypthix_vault::held::HeldVault;
 
@@ -276,6 +278,43 @@ impl PolkitCheck for DeciderPolkit<'_> {
 /// The most summaries kept for a log that will not take them, and the most one append writes.
 pub const MAX_BACKLOG: usize = 1024;
 const APPEND_AT_ONCE: usize = 64;
+
+/// One look at the root helper's guard (O4, M-28): `view` is what the helper said at `now`. The
+/// change from whole to not whole, and only that, adds one `GuardAlert` summary of
+/// [`OP_GUARD_LOST`] to `backlog`, which is the path every other alert takes to the log and has
+/// its bound; the watch holds a second loss inside [`MIN_GAP_SECS`](crypthix_hardening::bpf::watch::MIN_GAP_SECS)
+/// back, so a guard that flaps does not fill the log. It never decides anything about service:
+/// the mode reads Degraded because the evidence says so. Returns whether a loss was told.
+pub fn guard_heartbeat(
+    watch: &mut Watch,
+    view: &crate::mode::GuardView,
+    now: u64,
+    backlog: &mut Vec<Vec<u8>>,
+) -> bool {
+    let crate::mode::GuardView::Down(_) = view else {
+        watch.observe(true, now);
+        return false;
+    };
+    let Some(lost) = watch.observe(false, now) else {
+        return false;
+    };
+    let summary = DenySummary {
+        program: [0; 32],
+        path: [0; 32],
+        operation: OP_GUARD_LOST,
+        count: 1,
+        since: lost.at,
+        until: lost.at,
+        tree: Vec::new(),
+    };
+    match summary.encode() {
+        Ok(bytes) => {
+            backlog.push(bytes);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 /// The denial summaries the decider has for `uid`, written to the log as entries of the ordinary
 /// quota. A summary the log refuses stays in `backlog` for the next flush, up to
@@ -1843,5 +1882,51 @@ mod tests {
         let (asked, backlog, _) = flush_with(prepared, &vault);
         assert_eq!(asked.len(), 2, "no expect and no commit without the log");
         assert_eq!(backlog.len(), 0);
+    }
+
+    #[test]
+    fn the_loss_of_a_whole_guard_is_one_alert_entry_and_a_guard_never_whole_is_none() {
+        use crate::mode::GuardView;
+        let mut watch = Watch::new();
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("a pin is gone".to_owned());
+        // Never whole: no loss to tell.
+        assert!(!guard_heartbeat(&mut watch, &down, 1000, &mut backlog));
+        assert!(!guard_heartbeat(
+            &mut watch,
+            &GuardView::Whole,
+            1001,
+            &mut backlog
+        ));
+        assert_eq!(backlog.len(), 0);
+        assert!(guard_heartbeat(&mut watch, &down, 1002, &mut backlog));
+        assert_eq!(backlog.len(), 1);
+        let summary = DenySummary::decode(&backlog[0]).expect("a summary");
+        assert_eq!(summary.operation, OP_GUARD_LOST);
+        assert_eq!(
+            (summary.count, summary.since, summary.until),
+            (1, 1002, 1002)
+        );
+        assert_eq!((summary.program, summary.path), ([0; 32], [0; 32]));
+        // Told once, not at each look.
+        for t in 3..40 {
+            assert!(!guard_heartbeat(&mut watch, &down, 1000 + t, &mut backlog));
+        }
+        assert_eq!(backlog.len(), 1);
+    }
+
+    #[test]
+    fn a_guard_that_flaps_writes_one_entry_a_minute_at_most() {
+        use crate::mode::GuardView;
+        let mut watch = Watch::new();
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("gone".to_owned());
+        let mut told = 0;
+        for t in 0..300_u64 {
+            let view = if t % 2 == 0 { &GuardView::Whole } else { &down };
+            told += usize::from(guard_heartbeat(&mut watch, view, 5000 + t, &mut backlog));
+        }
+        assert!((2..=5).contains(&told), "{told} entries in five minutes");
+        assert_eq!(backlog.len(), told);
     }
 }

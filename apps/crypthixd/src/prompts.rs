@@ -244,6 +244,19 @@ impl PromptState {
         self.record_alert(alert, hash, now);
     }
 
+    /// What the kernel's telemetry counted for a program and its tree (O6, M-148), joined to its
+    /// behaviour by the identity the daemon read from the process itself.
+    pub fn guard_telemetry(
+        &self,
+        subject: Subject,
+        counts: crypthix_guard::ProcessCounts,
+        hash: &[u8; 32],
+    ) {
+        let now = (self.wall)();
+        let alert = self.guard().telemetry(subject, counts, now);
+        self.record_alert(alert, hash, now);
+    }
+
     /// A signal that something else raised for a program joins its score (A7, M-6): a denial, a
     /// write to a steering file, a lockfile or a manifest. It is not counted twice: the log's
     /// summary of it keeps its own code and this only adds the points.

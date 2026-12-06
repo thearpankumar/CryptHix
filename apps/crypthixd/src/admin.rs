@@ -104,7 +104,14 @@ impl ProcApprovers {
     ///
     /// A text when they cannot be read.
     pub fn new() -> Result<Self, String> {
+        // The helper's exec-time record of an approver or a daemon process corroborates what is
+        // read from `/proc` (M-20); a helper that is not there leaves the identity degraded.
         Resolver::new()
+            .map(|r| {
+                r.with_exec_records(Arc::new(crypthix_fs::guard_client::HelperRecords::new(
+                    crate::holder::HELPER_SOCKET,
+                )))
+            })
             .map(|r| Self(Mutex::new(r)))
             .map_err(|e| format!("the caller's identity cannot be read: {e}"))
     }
@@ -456,6 +463,32 @@ impl Admin {
                 .entry(uid)
                 .or_insert_with(|| Arc::new(UserState::new())),
         )
+    }
+
+    /// What the helper's telemetry saw, asked on `socket` and joined to the guard of every user
+    /// that has a policy loaded (O6, M-148). The telemetry is the machine's, so each user's guard
+    /// weighs it against that user's own baselines and exceptions. A helper that cannot be
+    /// asked, or has no telemetry, changes nothing and the daemon serves as before. Returns the
+    /// programs joined and the programs that did not check out.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the users, which is a bug.
+    pub fn telemetry_pass(&self, socket: &std::path::Path) -> (usize, usize) {
+        let Ok(snapshot) = crypthix_fs::guard_client::telemetry(socket) else {
+            return (0, 0);
+        };
+        let decisions: Vec<Arc<PolicyDecision>> = self
+            .users
+            .lock()
+            .expect("the users are not poisoned")
+            .values()
+            .filter_map(|user| user.decision.lock().ok()?.clone())
+            .collect();
+        decisions
+            .iter()
+            .map(|decision| decision.feed_telemetry(&snapshot))
+            .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
     }
 
     /// A get, a put or a restore of the process `pid`: one touch of the path for its program. A
@@ -837,6 +870,9 @@ impl Admin {
 
     /// The denial and response summaries whose windows are over, as the log holds them.
     fn summaries(&self, uid: u32) -> AdminReply {
+        // The machine's telemetry joins the guard before the windows are read, so what it raises
+        // goes out in this poll or the next. A helper that is not there changes nothing.
+        let _ = self.telemetry_pass(std::path::Path::new(crate::holder::HELPER_SOCKET));
         AdminReply::Summaries(
             self.user(uid)
                 .prompts
@@ -3293,6 +3329,133 @@ mod tests {
         assert_eq!(
             (list[0][0], &list[0][1..33], list[0][33]),
             (1, &[1_u8; 32][..], 3)
+        );
+    }
+
+    /// A helper at `socket` that answers one telemetry question with `snapshot`.
+    fn telemetry_helper(
+        name: &str,
+        snapshot: crypthix_hardening::bpf::telemetry::Snapshot,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        use crypthix_fs::guard_proto::GuardQueries;
+        use crypthix_fs::helper_server::{Helper, HelperConfig};
+        use crypthix_fs::mounts::{MountOps, UnmountError};
+
+        struct NoMounts;
+        impl MountOps for NoMounts {
+            fn mount(
+                &mut self,
+                _: &std::os::fd::OwnedFd,
+                _: u32,
+                _: u32,
+            ) -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("no mounts"))
+            }
+            fn unmount(&mut self, _: u32, _: &[u8]) -> Result<(), UnmountError> {
+                Err(UnmountError::NotMounted)
+            }
+        }
+        struct Sends(crypthix_hardening::bpf::telemetry::Snapshot);
+        impl GuardQueries for Sends {
+            fn guard_status(&mut self) -> (bool, String) {
+                (true, String::new())
+            }
+            fn exec_record(
+                &mut self,
+                _: u32,
+                _: u64,
+            ) -> Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String> {
+                Ok(None)
+            }
+            fn telemetry(
+                &mut self,
+            ) -> Result<crypthix_hardening::bpf::telemetry::Snapshot, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/tele-{name}-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let uid = rustix::process::getuid().as_raw();
+        let thread = std::thread::spawn(move || {
+            let mut helper = Helper::new(
+                HelperConfig {
+                    store_root: "/nonexistent".into(),
+                    store_uid: 0,
+                    daemon_uid: uid,
+                    daemon_exe: None,
+                },
+                NoMounts,
+            );
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = helper.serve_with(&stream, Some(&mut Sends(snapshot)));
+        });
+        (socket, thread)
+    }
+
+    /// The telemetry row of this very process, as the kernel would name it.
+    fn own_rates(decision: &PolicyDecision) -> crypthix_hardening::bpf::telemetry::ProgramRates {
+        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+        use crypthix_hardening::bpf::layout::{FileKey, kernel_dev};
+        use crypthix_hardening::bpf::telemetry::{Counts, ProgramRates};
+        let identity = decision.resolve_for_test(std::process::id());
+        ProgramRates {
+            exe: FileKey {
+                dev: kernel_dev(identity.program.file.dev).expect("fits"),
+                ino: identity.program.file.ino,
+            },
+            pid: std::process::id(),
+            start_ns: identity.start_ticks * NS_PER_TICK,
+            own: Counts::default(),
+            tree: Counts {
+                opens: 20_000,
+                renames: 0,
+                unlinks: 0,
+            },
+            spawns: 0,
+        }
+    }
+
+    #[test]
+    fn the_telemetry_the_helper_sends_reaches_the_guard_of_every_user_with_a_policy() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        let mut decisions = Vec::new();
+        for uid in [1000, 1001] {
+            let user = admin.user(uid);
+            let decision = Arc::new(
+                PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+                    .expect("resolver"),
+            );
+            user.register(
+                Arc::clone(&decision),
+                PathBuf::from("/nonexistent/policy.toml"),
+            );
+            decisions.push(decision);
+        }
+        let snapshot = crypthix_hardening::bpf::telemetry::Snapshot {
+            programs: vec![own_rates(&decisions[0])],
+            ..Default::default()
+        };
+        let (socket, helper) = telemetry_helper("two", snapshot);
+        assert_eq!(admin.telemetry_pass(&socket), (2, 0));
+        helper.join().expect("helper");
+    }
+
+    #[test]
+    fn a_helper_that_is_not_there_changes_nothing() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        assert_eq!(
+            admin.telemetry_pass(std::path::Path::new("/nonexistent/helper.sock")),
+            (0, 0)
         );
     }
 }

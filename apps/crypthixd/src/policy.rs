@@ -550,6 +550,61 @@ impl PolicyDecision {
         }
     }
 
+    /// The identity of `pid`, for tests that build what the helper would send.
+    ///
+    /// # Panics
+    ///
+    /// If the process cannot be resolved or a thread panicked with the resolver.
+    #[cfg(test)]
+    pub fn resolve_for_test(&self, pid: u32) -> ProcessIdentity {
+        self.resolver
+            .lock()
+            .expect("lock")
+            .resolve(pid)
+            .expect("resolves")
+    }
+
+    /// What the helper's telemetry saw (O6, M-148): for each program in `snapshot`, the daemon
+    /// reads the process the helper named itself and uses its counts only if that process runs
+    /// the very file the kernel named (device and inode) and started when the kernel says. A
+    /// program is the file and its content hash, never the name the kernel saw, so a process that
+    /// took another name, or a pid that was reused, scores nothing. Returns how many programs
+    /// were joined to the guard and how many did not check out.
+    pub fn feed_telemetry(
+        &self,
+        snapshot: &crypthix_hardening::bpf::telemetry::Snapshot,
+    ) -> (usize, usize) {
+        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+        use crypthix_hardening::bpf::layout::kernel_dev;
+        let (mut joined, mut refused) = (0, 0);
+        for rates in &snapshot.programs {
+            let identity = match self.resolver.lock() {
+                Ok(mut resolver) => resolver.resolve(rates.pid),
+                Err(_) => return (joined, refused + 1),
+            };
+            let checks_out = identity.as_ref().is_ok_and(|id| {
+                kernel_dev(id.program.file.dev) == Some(rates.exe.dev)
+                    && id.program.file.ino == rates.exe.ino
+                    && id.start_ticks == rates.start_ns / NS_PER_TICK
+            });
+            let (true, Ok(identity)) = (checks_out, identity) else {
+                refused += 1;
+                continue;
+            };
+            self.prompts.guard_telemetry(
+                self.guard_subject(&identity),
+                crypthix_guard::ProcessCounts {
+                    opens: rates.tree.opens,
+                    renames: rates.tree.renames,
+                    removals: rates.tree.unlinks,
+                },
+                identity.program.hash.as_bytes(),
+            );
+            joined += 1;
+        }
+        (joined, refused)
+    }
+
     /// Adds a signal to the program's score in the guard, in its agent's tree if it has one, so
     /// the programs of one agent session add up together.
     fn join(&self, identity: &ProcessIdentity, path: &[u8], signal: GuardSignal) {
@@ -1502,5 +1557,139 @@ mod tests {
         let _ = decision.decide(&me(), b"app/a.rs", Operation::GetAttr);
         assert_eq!(waited.load(Ordering::SeqCst), 50);
         assert_eq!(responses(&prompts), [(OP_RESPONSE_THROTTLE, 1)]);
+    }
+
+    /// A child that sleeps, for a program whose file and start time are known.
+    struct Sleeper(std::process::Child);
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn sleeper() -> Sleeper {
+        let child = Sleeper(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("sleep starts"),
+        );
+        // The kernel names the new executable before it sets the command line and the image
+        // layout, and a process seen in between is refused as changed: wait until both are
+        // there and stay the same.
+        let own = std::fs::read_link("/proc/self/exe").expect("own exe");
+        let pid = child.0.id();
+        let read = || {
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+            (exe != own && !cmdline.is_empty()).then_some((cmdline, stat))
+        };
+        let mut last = None;
+        for _ in 0..2000 {
+            let now = read();
+            if now.is_some() && now == last {
+                break;
+            }
+            last = now;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        child
+    }
+
+    /// What the helper would send for `child`: its file as the kernel names it, at its start.
+    fn rates_of(
+        decision: &PolicyDecision,
+        child: &Sleeper,
+        tree_opens: u32,
+    ) -> crypthix_hardening::bpf::telemetry::ProgramRates {
+        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+        use crypthix_hardening::bpf::layout::{FileKey, kernel_dev};
+        use crypthix_hardening::bpf::telemetry::{Counts, ProgramRates};
+        let identity = decision
+            .resolver
+            .lock()
+            .expect("lock")
+            .resolve(child.0.id())
+            .expect("resolves");
+        ProgramRates {
+            exe: FileKey {
+                dev: kernel_dev(identity.program.file.dev).expect("fits"),
+                ino: identity.program.file.ino,
+            },
+            pid: child.0.id(),
+            start_ns: identity.start_ticks * NS_PER_TICK,
+            own: Counts::default(),
+            tree: Counts {
+                opens: tree_opens,
+                renames: 0,
+                unlinks: 0,
+            },
+            spawns: 0,
+        }
+    }
+
+    fn snapshot_of(
+        rates: crypthix_hardening::bpf::telemetry::ProgramRates,
+    ) -> crypthix_hardening::bpf::telemetry::Snapshot {
+        crypthix_hardening::bpf::telemetry::Snapshot {
+            programs: vec![rates],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_flood_of_opens_by_a_program_the_daemon_can_read_joins_its_score_and_alerts() {
+        let prompts = Arc::new(PromptState::new());
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let child = sleeper();
+        // One kind of flood is a signal of 20 points: context, not an alert. A program that
+        // opens, renames and removes at floods adds up to one.
+        let mut rates = rates_of(&decision, &child, 700_000);
+        rates.tree.renames = 40_000;
+        rates.tree.unlinks = 40_000;
+        assert_eq!(decision.feed_telemetry(&snapshot_of(rates)), (1, 0));
+        let summaries = prompts.take_summaries_at(u64::MAX / 2);
+        assert!(
+            summaries.iter().any(|s| (13..=20).contains(&s.operation)),
+            "an alert: {summaries:?}"
+        );
+    }
+
+    #[test]
+    fn a_busy_build_under_the_floors_alerts_nothing() {
+        let prompts = Arc::new(PromptState::new());
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let child = sleeper();
+        let rates = rates_of(&decision, &child, 20_000);
+        assert_eq!(decision.feed_telemetry(&snapshot_of(rates)), (1, 0));
+        assert_eq!(prompts.take_summaries_at(u64::MAX / 2).len(), 0);
+    }
+
+    #[test]
+    fn counts_of_a_file_a_start_time_or_a_process_that_do_not_check_out_score_nothing() {
+        let prompts = Arc::new(PromptState::new());
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let child = sleeper();
+        let good = rates_of(&decision, &child, 700_000);
+        let mut other_file = good;
+        other_file.exe.ino += 1;
+        let mut reused = good;
+        reused.start_ns += 10_000_000_000;
+        let mut gone = good;
+        gone.pid = u32::MAX - 1;
+        for bad in [other_file, reused, gone] {
+            assert_eq!(
+                decision.feed_telemetry(&snapshot_of(bad)),
+                (0, 1),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(prompts.take_summaries_at(u64::MAX / 2).len(), 0);
     }
 }

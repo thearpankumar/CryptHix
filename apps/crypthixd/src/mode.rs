@@ -46,6 +46,20 @@ pub fn read_status(path: &std::path::Path) -> GuardView {
     }
 }
 
+/// What the guard is, asked of the root helper on its socket first and, when the helper does not
+/// answer, from its status file (O4, M-13). The helper checks who asks; the daemon believes an
+/// answer because it came over the helper's own socket, in a root-owned folder, and believes the
+/// file only as `status::read` does (root's own, fresh). A helper that cannot be asked and has no
+/// fresh file is a guard that is not there: `Down`, never a guess of `Whole`.
+#[must_use]
+pub fn read_guard(socket: &std::path::Path, status_file: &std::path::Path) -> GuardView {
+    match crypthix_fs::guard_client::guard_status(socket) {
+        Ok((true, _)) => GuardView::Whole,
+        Ok((false, why)) => GuardView::Down(why),
+        Err(_) => read_status(status_file),
+    }
+}
+
 /// What the mode is decided from.
 #[derive(Debug)]
 pub struct Evidence {
@@ -131,5 +145,107 @@ mod tests {
     fn a_missing_status_file_is_a_missing_helper() {
         let view = read_status(std::path::Path::new("/nonexistent/guard.status"));
         assert!(matches!(view, GuardView::Down(w) if w.contains("no root helper")));
+    }
+
+    use crypthix_fs::guard_proto::GuardQueries;
+    use crypthix_fs::helper_server::{Helper, HelperConfig};
+    use crypthix_fs::mounts::{MountOps, UnmountError};
+    use crypthix_hardening::bpf::layout::ExecRecord;
+    use crypthix_hardening::bpf::telemetry::Snapshot;
+
+    struct NoMounts;
+
+    impl MountOps for NoMounts {
+        fn mount(
+            &mut self,
+            _: &std::os::fd::OwnedFd,
+            _: u32,
+            _: u32,
+        ) -> std::io::Result<std::os::fd::OwnedFd> {
+            Err(std::io::Error::other("no mounts"))
+        }
+
+        fn unmount(&mut self, _: u32, _: &[u8]) -> Result<(), UnmountError> {
+            Err(UnmountError::NotMounted)
+        }
+    }
+
+    struct Says(bool);
+
+    impl GuardQueries for Says {
+        fn guard_status(&mut self) -> (bool, String) {
+            (
+                self.0,
+                if self.0 {
+                    String::new()
+                } else {
+                    "a pin is gone".to_owned()
+                },
+            )
+        }
+
+        fn exec_record(&mut self, _: u32, _: u64) -> Result<Option<ExecRecord>, String> {
+            Ok(None)
+        }
+
+        fn telemetry(&mut self) -> Result<Snapshot, String> {
+            Err("none".to_owned())
+        }
+    }
+
+    /// A helper that answers one question with `says`; the socket's folder is returned.
+    fn helper_saying(name: &str, says: bool) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/mode-{name}-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let uid = rustix::process::getuid().as_raw();
+        let thread = std::thread::spawn(move || {
+            let mut helper = Helper::new(
+                HelperConfig {
+                    store_root: "/nonexistent".into(),
+                    store_uid: 0,
+                    daemon_uid: uid,
+                    daemon_exe: None,
+                },
+                NoMounts,
+            );
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = helper.serve_with(&stream, Some(&mut Says(says)));
+        });
+        (socket, thread)
+    }
+
+    #[test]
+    fn the_helper_is_asked_first_and_its_answer_is_the_view() {
+        let (socket, thread) = helper_saying("whole", true);
+        let nothing = socket.with_file_name("none.status");
+        assert_eq!(read_guard(&socket, &nothing), GuardView::Whole);
+        thread.join().expect("helper");
+        let (socket, thread) = helper_saying("down", false);
+        let nothing = socket.with_file_name("none.status");
+        assert_eq!(
+            read_guard(&socket, &nothing),
+            GuardView::Down("a pin is gone".to_owned())
+        );
+        thread.join().expect("helper");
+    }
+
+    #[test]
+    fn with_no_helper_and_no_fresh_file_the_guard_is_not_there() {
+        let gone = std::path::Path::new("/nonexistent/helper.sock");
+        let view = read_guard(gone, &gone.with_file_name("guard.status"));
+        assert!(
+            matches!(&view, GuardView::Down(w) if w.contains("no root helper")),
+            "{view:?}"
+        );
     }
 }
