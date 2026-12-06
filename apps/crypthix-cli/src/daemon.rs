@@ -125,6 +125,25 @@ pub fn run(
     match command {
         Command::Status => status(client, out),
         Command::Unlock => unlock(client, global, out),
+        Command::TpmStatus => tpm_status(client, out),
+        Command::TpmEnrol {
+            pcrs,
+            pin,
+            single_factor,
+            polkit,
+        } => tpm_enrol(client, (pcrs, *pin, *single_factor, *polkit), out),
+        Command::TpmRemove { polkit } => {
+            with_presence(client, &Request::TpmRemove { polkit: *polkit })?;
+            say(
+                out,
+                "removed: the TPM slot is gone and the change is in the log; the passphrase and the recovery text still open the vault\n",
+            )
+        }
+        Command::TpmReseal {
+            states,
+            pin,
+            polkit,
+        } => tpm_reseal(client, states, *pin, *polkit, out),
         Command::Lock => {
             call(client, &Request::Lock, &[])?;
             say(out, "locked: the daemon dropped the vault's keys\n")
@@ -1067,7 +1086,226 @@ fn revoke(client: &mut Client, rule: Option<u32>, out: &mut dyn Write) -> Result
     )
 }
 
+/// The text a pipe carries to the daemon: each line of `lines`, wiped here once written.
+fn secrets_pipe(lines: Vec<String>) -> Result<std::os::fd::OwnedFd, CliError> {
+    let (read_end, write_end) =
+        rustix::pipe::pipe().map_err(|e| CliError::Failed(format!("pipe: {e}")))?;
+    let mut writer = File::from(write_end);
+    let mut failed = None;
+    for line in lines {
+        if failed.is_none() {
+            failed = writer
+                .write_all(line.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
+                .err();
+        }
+        wipe_string(line);
+    }
+    failed.map_or(Ok(read_end), |e| Err(io_failed("the secrets pipe", &e)))
+}
+
+/// A line of text for the user to answer, or an error that says there was no input.
+fn ask_line(prompt: &str) -> Result<String, CliError> {
+    secret_input::prompt(prompt).map_err(|e| CliError::Failed(format!("no input: {e:?}")))
+}
+
+/// Sends a protected TPM request: the presence pipe first (none for polkit), then the secrets.
+fn tpm_call(
+    client: &mut Client,
+    request: &Request,
+    secrets: Option<&std::os::fd::OwnedFd>,
+) -> Result<Answer, CliError> {
+    let presence = if matches!(
+        request,
+        Request::TpmEnrol { polkit: false, .. } | Request::TpmReseal { polkit: false, .. }
+    ) {
+        Some(credential_pipe(
+            "Passphrase (shown as the proof that you are here): ",
+        )?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = presence.iter().chain(secrets).map(AsFd::as_fd).collect();
+    call(client, request, &fds)
+}
+
+fn tpm_status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::TpmStatus, &[])?;
+    say(
+        out,
+        &format!(
+            "TPM in the daemon: {}\n",
+            if flag(&a, "tpm_device") {
+                "yes"
+            } else {
+                "no (the daemon was not started with --tpm-device, or the chip did not answer)"
+            }
+        ),
+    )?;
+    if !flag(&a, "tpm_enrolled") {
+        return say(out, "TPM slot: none\n");
+    }
+    say(
+        out,
+        &format!(
+            "TPM slot: yes\nPIN: {}\nPCRs: {}\nboot states signed: {}\n",
+            if flag(&a, "tpm_pin") {
+                "yes (the chip counts wrong tries and locks)"
+            } else {
+                "no (the TPM alone opens the vault)"
+            },
+            text(&a, "tpm_pcrs"),
+            number(&a, "tpm_states")
+        ),
+    )
+}
+
+/// What the PCRs stand for and what a lockout means, said before a PIN or a consent is asked
+/// (R-136, R-137).
+const TPM_EXPLAINED: &str = "The vault's key will be sealed in the TPM to this boot's state (PCR 7: Secure Boot\n\
+policy; PCR 4: the boot loader). A changed boot loader or Secure Boot setting means the TPM\n\
+refuses until you sign the new state with `crypthix tpm reseal` (before the change) or enrol\n\
+again; the passphrase and the recovery text always work. A PIN is counted by the chip: after\n\
+a few wrong tries it locks for a while, and only the passphrase and the recovery text open\n\
+the vault meanwhile.\n";
+
+fn tpm_enrol(
+    client: &mut Client,
+    (pcrs, pin, single_factor, polkit): (&[u8], bool, bool, bool),
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    say(out, TPM_EXPLAINED)?;
+    let consent = if pin {
+        false
+    } else if single_factor {
+        true
+    } else {
+        say(
+            out,
+            "With no PIN the TPM alone opens the vault: anyone who boots this machine in this state can unlock it.\n",
+        )?;
+        let answer = ask_line("Type `single factor` to agree, anything else to stop: ")?;
+        let agreed = answer.trim() == "single factor";
+        wipe_string(answer);
+        if !agreed {
+            return Err(CliError::Usage(
+                "not agreed: use --pin to add a PIN, or agree to the TPM alone".to_owned(),
+            ));
+        }
+        true
+    };
+    say(
+        out,
+        "Type the recovery text from your printed sheet. The TPM slot is made only when it matches.\n",
+    )?;
+    let mut lines = vec![ask_line("Recovery text: ")?];
+    if pin {
+        let first = ask_line("New TPM PIN: ")?;
+        let again = ask_line("TPM PIN again: ")?;
+        let same = first == again;
+        wipe_string(again);
+        if !same {
+            wipe_string(first);
+            wipe_string(std::mem::take(&mut lines[0]));
+            return Err(CliError::Usage("the two PINs differ".to_owned()));
+        }
+        lines.push(first);
+    }
+    let secrets = secrets_pipe(lines)?;
+    tpm_call(
+        client,
+        &Request::TpmEnrol {
+            pcrs: pcrs.to_vec(),
+            pin,
+            consent,
+            polkit,
+        },
+        Some(&secrets),
+    )?;
+    say(
+        out,
+        "enrolled: the TPM slot is made and the change is in the log; `crypthix unlock` tries the TPM first\n",
+    )
+}
+
+fn tpm_reseal(
+    client: &mut Client,
+    states: &[Vec<[u8; 32]>],
+    pin: bool,
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let secrets = if pin {
+        Some(secrets_pipe(vec![ask_line("TPM PIN: ")?])?)
+    } else {
+        None
+    };
+    tpm_call(
+        client,
+        &Request::TpmReseal {
+            states: states.to_vec(),
+            pin,
+            polkit,
+        },
+        secrets.as_ref(),
+    )?;
+    say(
+        out,
+        "resealed: the slot is signed for the states given and the change is in the log\n",
+    )
+}
+
+/// Unlocks through the TPM slot when one is enrolled, and says nothing when there is none. A TPM
+/// that fails (a lockout, a cleared chip, a boot nobody signed) is said, and the caller asks for
+/// the passphrase (T-51).
+fn unlock_with_tpm(
+    client: &mut Client,
+    global: &Global,
+    out: &mut dyn Write,
+) -> Result<Option<Answer>, CliError> {
+    // The recovery text is asked for by name: the TPM is not tried then.
+    if global.recovery {
+        return Ok(None);
+    }
+    let mut pin = None;
+    loop {
+        let request = Request::UnlockTpm { pin: pin.is_some() };
+        let fds: Vec<_> = pin.iter().map(AsFd::as_fd).collect();
+        let answer = client
+            .call(&request, &fds)
+            .map_err(|e| io_failed("the daemon", &e))?;
+        if answer.ok {
+            return Ok(Some(answer));
+        }
+        if answer.message == crypthix_api::request::TPM_NOT_AVAILABLE {
+            return Ok(None);
+        }
+        if answer.message == crypthix_api::request::TPM_NEEDS_PIN && pin.is_none() {
+            pin = Some(secrets_pipe(vec![ask_line("TPM PIN: ")?])?);
+            continue;
+        }
+        say(
+            out,
+            &format!(
+                "the TPM did not unlock ({}): the passphrase is asked for instead\n",
+                answer.message
+            ),
+        )?;
+        return Ok(None);
+    }
+}
+
 fn unlock(client: &mut Client, global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    if let Some(answer) = unlock_with_tpm(client, global, out)? {
+        return say(
+            out,
+            &format!(
+                "unlocked vault {} at root {} through the TPM\n",
+                text(&answer, "vault"),
+                number(&answer, "root")
+            ),
+        );
+    }
     let prompt = if global.recovery {
         "Recovery text: "
     } else {

@@ -122,6 +122,10 @@ pub fn run(
         | Command::GuardExcept { .. }
         | Command::GuardUnfreeze { .. }
         | Command::GuardConfig { .. }
+        | Command::TpmStatus
+        | Command::TpmEnrol { .. }
+        | Command::TpmRemove { .. }
+        | Command::TpmReseal { .. }
         | Command::Rollback { .. }
         | Command::Incident(_)
         | Command::Approve { .. } => Err(CliError::Failed(format!(

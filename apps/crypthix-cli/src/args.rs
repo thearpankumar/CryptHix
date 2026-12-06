@@ -152,6 +152,35 @@ pub enum Command {
         /// Show presence through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// What the TPM slot of the vault is: whether the daemon has a TPM, the slot, its PCRs, its PIN
+    /// and the boot states it is signed for (O3).
+    TpmStatus,
+    /// Put the key of the vault in the TPM, sealed to this boot's state; asks for the recovery
+    /// text typed from the printed sheet, and for presence (O3, M-16).
+    TpmEnrol {
+        /// The PCRs to seal to; none means the default (4 and 7).
+        pcrs: Vec<u8>,
+        /// Ask for a PIN, which the TPM counts wrong tries of.
+        pin: bool,
+        /// Agree, without a prompt, that the TPM alone opens the vault when there is no PIN.
+        single_factor: bool,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Take the TPM slot away; asks for presence. The passphrase and the recovery text stay.
+    TpmRemove {
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Sign the boot states a change of boot will give, while the slot still opens (O3).
+    TpmReseal {
+        /// Each next state: the values of the slot's PCRs.
+        states: Vec<Vec<[u8; 32]>>,
+        /// The slot has a PIN, asked for here.
+        pin: bool,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
     /// asks for presence (M-24).
     Review {
@@ -289,6 +318,14 @@ commands:\n\
   guard unfreeze [--polkit] vault|<tree hash>  lift a freeze; asks for presence (passphrase or --polkit)
   guard config [--polkit] <file>     propose a guard.toml (the playbook's levels and budgets); shows
                                      it, then asks for presence; used only once the log names it
+  tpm status                         whether the daemon has a TPM and what the slot holds (daemon)\n\
+  tpm enrol [--pin] [--single-factor] [--polkit] [<pcrs>]  seal the vault's key to this boot's state\n\
+                                     (PCRs as 4,7); asks for the recovery text typed from the printed\n\
+                                     sheet, then presence; with no PIN the TPM alone opens the vault and\n\
+                                     you must agree to that (--single-factor, or a prompt)\n\
+  tpm remove [--polkit]              take the TPM slot away; the passphrase and the recovery text stay\n\
+  tpm reseal [--pin] [--polkit] <state>...  sign the boot states a boot change will give, while the\n\
+                                     slot still opens; a state is the PCR values in hex divided by commas\n\
   rollback [--dry-run] [--whole] [--polkit] [<hash|path>]  after an attack: put back what that program (or\n\
                                      agent tree; the newest anomaly of the log if none is named) changed since\n\
                                      the last clean snapshot, keep what others changed, say what both changed;\n\
@@ -896,6 +933,43 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             file: PathBuf::from(file.as_str()),
             polkit: has("--polkit"),
         },
+        ("tpm", [sub])
+            if sub.as_str() == "status"
+                && !has("--polkit")
+                && !has("--pin")
+                && !has("--single-factor") =>
+        {
+            Command::TpmStatus
+        }
+        ("tpm", [sub]) if sub.as_str() == "remove" && !has("--pin") && !has("--single-factor") => {
+            Command::TpmRemove {
+                polkit: has("--polkit"),
+            }
+        }
+        ("tpm", [sub, rest @ ..]) if sub.as_str() == "enrol" && rest.len() <= 1 => {
+            Command::TpmEnrol {
+                pcrs: match rest {
+                    [text] => crypthix_api::request::pcrs_from_text(text)
+                        .ok_or_else(|| usage("the PCRs are numbers 0 to 23 divided by commas"))?,
+                    _ => Vec::new(),
+                },
+                pin: has("--pin"),
+                single_factor: has("--single-factor"),
+                polkit: has("--polkit"),
+            }
+        }
+        ("tpm", [sub, states @ ..])
+            if sub.as_str() == "reseal" && !states.is_empty() && !has("--single-factor") =>
+        {
+            let joined: Vec<&str> = states.iter().map(|s| s.as_str()).collect();
+            Command::TpmReseal {
+                states: crypthix_api::request::states_from_text(&joined.join(";")).ok_or_else(
+                    || usage("a state is the 64 hex digits of each PCR value, divided by commas"),
+                )?,
+                pin: has("--pin"),
+                polkit: has("--polkit"),
+            }
+        }
         ("retention", [sub]) if sub.as_str() == "set" => retention_command(&flags)?,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
@@ -910,7 +984,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
 }
 
 /// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
-const COMMANDS: [&str; 21] = [
+const COMMANDS: [&str; 22] = [
     "doctor",
     "init",
     "put",
@@ -932,6 +1006,7 @@ const COMMANDS: [&str; 21] = [
     "snapshot",
     "retention",
     "incident",
+    "tpm",
 ];
 
 /// What follows the command: options, positional words and the value of `--at`.
@@ -976,6 +1051,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "rotate" => &["--root"],
         "log" => &["--verify", "--all"],
         "approve" | "review" | "retention" | "snapshot" | "guard" => &["--polkit"],
+        "tpm" => &["--polkit", "--pin", "--single-factor"],
         "restore" => &["--all"],
         "rollback" | "incident" => &["--whole", "--dry-run", "--polkit", "--whole-vault"],
         _ => &[],
@@ -1118,6 +1194,60 @@ mod tests {
             &["prompts", "7"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_tpm_commands_take_their_options_pcrs_and_states_and_nothing_else() {
+        let state = "ab".repeat(32);
+        let pair = format!("{state},{state}");
+        let command = |list: &[&str]| parsed(list).map(|(_, c)| c);
+        assert_eq!(command(&["tpm", "status"]).expect("p"), Command::TpmStatus);
+        assert_eq!(
+            command(&["tpm", "remove", "--polkit"]).expect("p"),
+            Command::TpmRemove { polkit: true }
+        );
+        assert_eq!(
+            command(&["tpm", "enrol"]).expect("p"),
+            Command::TpmEnrol {
+                pcrs: Vec::new(),
+                pin: false,
+                single_factor: false,
+                polkit: false
+            }
+        );
+        assert_eq!(
+            command(&["tpm", "enrol", "--pin", "--single-factor", "4,7"]).expect("p"),
+            Command::TpmEnrol {
+                pcrs: vec![4, 7],
+                pin: true,
+                single_factor: true,
+                polkit: false
+            }
+        );
+        assert_eq!(
+            command(&["tpm", "reseal", "--pin", &pair, &pair]).expect("p"),
+            Command::TpmReseal {
+                states: vec![vec![[0xab; 32]; 2]; 2],
+                pin: true,
+                polkit: false
+            }
+        );
+        for bad in [
+            &["tpm"][..],
+            &["tpm", "other"],
+            &["tpm", "status", "--pin"],
+            &["tpm", "status", "x"],
+            &["tpm", "remove", "x"],
+            &["tpm", "enrol", "4,,7"],
+            &["tpm", "enrol", "24"],
+            &["tpm", "enrol", "4", "7"],
+            &["tpm", "reseal"],
+            &["tpm", "reseal", "nothex"],
+            &["tpm", "reseal", "--single-factor", &pair],
+        ] {
+            let error = command(bad).expect_err("refused");
+            assert_eq!(error.exit_code(), 2, "{bad:?}");
         }
     }
 

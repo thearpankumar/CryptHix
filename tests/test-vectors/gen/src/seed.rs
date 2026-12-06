@@ -215,7 +215,7 @@ const GUARD_TOMLS: [(&str, &str); 14] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 38] = [
+const CLI_ARGS: [(&str, &str); 45] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -281,6 +281,19 @@ const CLI_ARGS: [(&str, &str); 38] = [
         "incident\x00rollback\x00--whole\x00--dry-run\x0040",
     ),
     ("incident-show-zero", "incident\x00show\x000"),
+    ("tpm-status", "tpm\x00status"),
+    (
+        "tpm-enrol-pin-pcrs",
+        "tpm\x00enrol\x00--pin\x00--polkit\x004,7",
+    ),
+    ("tpm-enrol-single-factor", "tpm\x00enrol\x00--single-factor"),
+    ("tpm-enrol-bad-pcrs", "tpm\x00enrol\x004,,7"),
+    ("tpm-remove-polkit", "tpm\x00remove\x00--polkit"),
+    (
+        "tpm-reseal-two-states",
+        "tpm\x00reseal\x00--pin\x00abababababababababababababababababababababababababababababababab,abababababababababababababababababababababababababababababababab\x00abababababababababababababababababababababababababababababababab,abababababababababababababababababababababababababababababababab",
+    ),
+    ("tpm-reseal-no-state", "tpm\x00reseal"),
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
