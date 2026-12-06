@@ -113,6 +113,28 @@ impl KeyPool {
         self.state().arenas.iter().rev().find_map(Arena::take)
     }
 
+    /// Unmaps and wipes every arena that no key lives in, and the idle node buffers (M-11). An
+    /// arena is dropped only if the pool holds the one reference to it: a [`KeySlot`] holds its
+    /// arena, and slots are handed out under this lock, so no key can appear meanwhile. The
+    /// unmapping runs with no lock held, like every other.
+    pub(crate) fn release_idle(&self) -> secure_mem::Released {
+        let (idle, kept) = {
+            let mut state = self.state();
+            let (idle, kept): (Vec<_>, Vec<_>) = state
+                .arenas
+                .drain(..)
+                .partition(|arena| Arc::strong_count(arena) == 1);
+            let pages: usize = kept.iter().map(|arena| arena.pages()).sum();
+            state.arenas = kept;
+            state.pages = pages;
+            (idle, state.arenas.len())
+        };
+        let arenas = idle.len();
+        drop(idle);
+        self.buffers.drain();
+        secure_mem::Released { arenas, kept }
+    }
+
     /// The report for [`status`](fn@crate::secure_mem::status). `buffer_level` and
     /// `buffer_reason` are filled in by the caller.
     pub(crate) fn status(&self) -> Status {

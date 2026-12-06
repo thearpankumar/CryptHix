@@ -92,6 +92,49 @@ fn keys_get_secret_memory_where_the_kernel_has_it() {
     }
 }
 
+/// M-11: a key arena with no live key is unmapped, so the process shows no `memfd_secret`
+/// mapping and the kernel can hibernate; an arena with a live key stays; new keys still work.
+#[test]
+fn released_arenas_leave_no_secret_mapping_and_a_new_key_maps_another() {
+    in_child(
+        "released_arenas_leave_no_secret_mapping_and_a_new_key_maps_another",
+        release_checks,
+    );
+}
+
+#[expect(clippy::print_stderr, reason = "a skipped check says so")]
+fn release_checks() {
+    let key = SealKey::random().expect("a key");
+    if key.level() != Level::Secret {
+        assert!(!secretmem_required(), "no secret memory here");
+        eprintln!("memfd_secret is not available here; the release check is skipped");
+        return;
+    }
+    assert!(!readable_secretmem_starts().is_empty(), "a secret arena");
+    let held = secure_mem::release_key_arenas();
+    assert_eq!(
+        (held.arenas, held.kept),
+        (0, 1),
+        "a live key keeps its arena"
+    );
+    assert!(!readable_secretmem_starts().is_empty(), "still mapped");
+    drop(key);
+    let freed = secure_mem::release_key_arenas();
+    assert_eq!((freed.arenas, freed.kept), (1, 0));
+    assert!(
+        readable_secretmem_starts().is_empty(),
+        "no secretmem mapping may remain, or hibernation stays blocked"
+    );
+    assert_eq!(secure_mem::status().key_slots_total, 0);
+    let again = SealKey::random().expect("a key after the release");
+    assert_eq!(again.level(), Level::Secret);
+    assert_ne!(
+        readable_secretmem_starts().len(),
+        0,
+        "a new arena is mapped"
+    );
+}
+
 /// Probes how the kernel accounts secret memory ([`secure_mem_accounting`]) and prints it as
 /// `secret memory accounting: <model>`. Where [`EXPECTED_ACCOUNTING`] names a model it must be
 /// that one, and where `CRYPTHIX_REQUIRE_SECRETMEM=1` the kernel must have secret memory.

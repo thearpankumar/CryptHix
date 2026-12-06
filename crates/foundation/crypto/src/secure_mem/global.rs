@@ -135,6 +135,24 @@ fn no_pool() -> Status {
     }
 }
 
+/// What [`release_key_arenas`] did.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Released {
+    /// Key arenas unmapped and wiped.
+    pub arenas: usize,
+    /// Key arenas kept because a key still lives in them.
+    pub kept: usize,
+}
+
+/// Unmaps and wipes every key arena that holds no live key, so that no `memfd_secret` mapping of
+/// this process remains and the kernel can hibernate (M-11, AS-6). An arena with a live key stays,
+/// and is counted in [`Released::kept`]; the caller drops its keys first. The next key maps a
+/// new arena. A process that never made a pool, or a child forked without `exec`, releases none.
+pub fn release_key_arenas() -> Released {
+    own(POOL.load(Ordering::Acquire)).map_or_else(Released::default, KeyPool::release_idle)
+}
+
 /// A free key slot from the process-wide pool.
 pub(crate) fn take_key_slot() -> Result<KeySlot, MemError> {
     pool().slot()
