@@ -129,8 +129,18 @@ fn check_incident(
             assert_eq!(Some(*incident), number);
             assert!(*incident >= 1, "an incident is a number from 1");
         }
-        Request::IncidentClose { incident, polkit } => {
-            assert_eq!(method, "incident_close");
+        Request::IncidentClose { incident, polkit }
+        | Request::IncidentRotate { incident, polkit }
+        | Request::IncidentRevoke { incident, polkit } => {
+            assert!(
+                matches!(
+                    (request, method),
+                    (Request::IncidentClose { .. }, "incident_close")
+                        | (Request::IncidentRotate { .. }, "incident_rotate")
+                        | (Request::IncidentRevoke { .. }, "incident_revoke")
+                ),
+                "an incident action under another name"
+            );
             assert_eq!(Some(*incident), number);
             assert!(*incident >= 1, "an incident is a number from 1");
             assert_eq!(
@@ -243,9 +253,11 @@ fn check_meaning(
                 *polkit
             );
         }
-        Request::IncidentList | Request::IncidentShow { .. } | Request::IncidentClose { .. } => {
-            check_incident(object, method, request);
-        }
+        Request::IncidentList
+        | Request::IncidentShow { .. }
+        | Request::IncidentClose { .. }
+        | Request::IncidentRotate { .. }
+        | Request::IncidentRevoke { .. } => check_incident(object, method, request),
         _ => panic!("a request the harness does not know"),
     }
 }
@@ -418,7 +430,9 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::GuardUnfreeze { .. } => (&["scope", "polkit"], &["scope"]),
         Request::GuardConfig { .. } => (&["text", "polkit"], &["text"]),
         Request::IncidentShow { .. } => (&["incident"], &["incident"]),
-        Request::IncidentClose { .. } => (&["incident", "polkit"], &["incident"]),
+        Request::IncidentClose { .. }
+        | Request::IncidentRotate { .. }
+        | Request::IncidentRevoke { .. } => (&["incident", "polkit"], &["incident"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {

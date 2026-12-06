@@ -191,6 +191,8 @@ impl HolderRequest {
             Request::IncidentList => (34, false, "", 0, 0),
             Request::IncidentShow { incident } => (35, false, "", 0, *incident),
             Request::IncidentClose { incident, polkit } => (36, *polkit, "", 0, *incident),
+            Request::IncidentRotate { incident, polkit } => (37, *polkit, "", 0, *incident),
+            Request::IncidentRevoke { incident, polkit } => (38, *polkit, "", 0, *incident),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -245,8 +247,10 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if !matches!(op, 13 | 18 | 21 | 22 | 23 | 24 | 26 | 33 | 35 | 36)
-            && (id != 0 || (decision != 0 && !matches!(op, 27 | 33)))
+        if !matches!(
+            op,
+            13 | 18 | 21 | 22 | 23 | 24 | 26 | 33 | 35 | 36 | 37 | 38
+        ) && (id != 0 || (decision != 0 && !matches!(op, 27 | 33)))
         {
             return Err(InternalError);
         }
@@ -331,10 +335,22 @@ impl HolderRequest {
             (35, false, true) if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) => {
                 Request::IncidentShow { incident: id }
             }
-            (36, polkit, true) if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) => {
-                Request::IncidentClose {
-                    incident: id,
-                    polkit,
+            (36..=38, polkit, true)
+                if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) =>
+            {
+                match op {
+                    36 => Request::IncidentClose {
+                        incident: id,
+                        polkit,
+                    },
+                    37 => Request::IncidentRotate {
+                        incident: id,
+                        polkit,
+                    },
+                    _ => Request::IncidentRevoke {
+                        incident: id,
+                        polkit,
+                    },
                 }
             }
             (18, false, false) => Request::Revoke {
@@ -656,6 +672,14 @@ mod tests {
                 polkit: false,
             },
             Request::IncidentClose {
+                incident: crate::request::MAX_ID,
+                polkit: true,
+            },
+            Request::IncidentRotate {
+                incident: 42,
+                polkit: false,
+            },
+            Request::IncidentRevoke {
                 incident: crate::request::MAX_ID,
                 polkit: true,
             },

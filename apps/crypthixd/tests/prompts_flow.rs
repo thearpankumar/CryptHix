@@ -734,7 +734,13 @@ fn an_emergency_withdrawal_logs_the_tightening_and_the_revocation_together_and_s
             vault: &shared,
             now: 1_700_000_100,
         };
-        withdraw_on_emergency(&Direct(&admin), &mut ledger, uid, &summary(program))
+        withdraw_on_emergency(
+            &Direct(&admin),
+            &mut ledger,
+            uid,
+            &summary(program),
+            crypthix_log::Presence::None,
+        )
     };
     let revocations = || {
         the_log(&shared)
@@ -1105,4 +1111,78 @@ fn a_close_asks_the_log_first_then_presence_and_writes_only_with_it() {
     .expect("answers");
     assert!(!reply.ok);
     assert_eq!(asked, 0, "an incident the log shows closed gets no prompt");
+}
+
+/// A rotation for an incident (A15): a number the log does not show gets no prompt and no write,
+/// a refusal of presence writes nothing, and with presence the key is rotated and the log's view
+/// of the incident shows the rotation as its own, while a plain rotation is not.
+#[test]
+fn an_incident_rotation_asks_the_log_first_and_is_credited_only_with_presence() {
+    use crypthix_log::{ACTION_ROTATE, Presence};
+    use crypthix_types::registry::SnapshotOrigin;
+    use crypthix_vault::snapshot::Response;
+    use crypthixd::holder_admin::open_incidents;
+    use crypthixd::holder_incident::rotate_incident;
+
+    let (path, id) = make_vault("incident-rotate");
+    let shared = open_shared(&path, &id);
+    {
+        let mut guard = shared.lock().expect("lock");
+        let vault = guard.as_mut().expect("vault");
+        vault
+            .snapshot_create(1_700_000_000, SnapshotOrigin::Timer)
+            .expect("a snapshot");
+        vault
+            .apply_responses(
+                1_700_001_000,
+                &[Response {
+                    operation: crypthix_log::OP_RESPONSE_FREEZE_TREE,
+                    program: [1; 32],
+                    path: [1; 32],
+                    tree: Vec::new(),
+                }],
+            )
+            .expect("a freeze");
+    }
+    assert!(open_incidents(&shared, 1_700_001_100));
+    let view = |shared: &SharedVault, at: u64| {
+        let mut guard = shared.lock().expect("lock");
+        let vault = guard.as_mut().expect("vault");
+        let incident = vault.incidents(at).expect("lists")[0].id;
+        (
+            incident,
+            vault.incident_detail(incident, at).expect("detail").actions,
+            vault.summary(),
+        )
+    };
+    let (incident, actions, before) = view(&shared, 1_700_001_200);
+    assert_eq!(actions, 0);
+    for made_up in [incident + 7, 1, 4_000_000] {
+        let mut asked = 0;
+        let (reply, _) = rotate_incident(&shared, made_up, 1_700_002_000, &mut || {
+            asked += 1;
+            Ok(Presence::Passphrase)
+        })
+        .expect("answers");
+        assert!(!reply.ok, "{made_up}: {reply:?}");
+        assert_eq!(asked, 0, "{made_up}");
+    }
+    let (reply, _) = rotate_incident(&shared, incident, 1_700_002_100, &mut || {
+        Err("no presence".to_owned())
+    })
+    .expect("answers");
+    assert!(!reply.ok);
+    assert_eq!(
+        view(&shared, 1_700_002_150).2,
+        before,
+        "nothing was written"
+    );
+    let (reply, behind) = rotate_incident(&shared, incident, 1_700_002_200, &mut || {
+        Ok(Presence::Polkit)
+    })
+    .expect("answers");
+    assert!(reply.ok && !behind, "{reply:?}");
+    let (_, actions, after) = view(&shared, 1_700_002_300);
+    assert_eq!(actions, ACTION_ROTATE);
+    assert_eq!(after.epoch, before.epoch + 1, "the key was rotated");
 }

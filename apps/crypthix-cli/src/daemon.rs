@@ -386,10 +386,11 @@ fn rotate(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
     )
 }
 
-/// The incident workflow (A15). The list and the view are reads of the signed log. Closing is a
-/// protected request of its own. The four actions are the commands that exist already, run for
-/// the program the log's incident names and refused for an incident the log does not show open,
-/// so each keeps the presence its own request asks for and none is a new privileged path.
+/// The incident workflow (A15). The list and the view are reads of the signed log. Closing, the
+/// rotation and the revocation are protected requests of their own that show presence, and each
+/// is refused for an incident the log does not show open before presence is asked. The rollback
+/// and the unfreeze are the commands that exist, run for the program the log's incident names,
+/// each with the presence its own request asks for, so none is a new privileged path.
 fn incident(
     client: &mut Client,
     sub: crate::args::IncidentCommand,
@@ -399,10 +400,21 @@ fn incident(
     match sub {
         I::List => {
             let a = call(client, &Request::IncidentList, &[])?;
-            if number(&a, "count") == 0 {
-                return say(out, "no incident in the log\n");
+            if number(&a, "count") > 0 {
+                say(out, text(&a, "lines"))?;
+            } else {
+                say(out, "no incident in the log\n")?;
             }
-            say(out, text(&a, "lines"))
+            match number(&a, "withheld") {
+                0 => Ok(()),
+                n => say(
+                    out,
+                    &format!(
+                        "{n} more program(s) set off enough alerts or a freeze to open an incident, \
+                         but the open incidents are at their limit: close one and they open\n"
+                    ),
+                ),
+            }
         }
         I::Show { id } => {
             let a = call(client, &Request::IncidentShow { incident: id }, &[])?;
@@ -427,55 +439,78 @@ fn incident(
                 ),
             )
         }
-        action => {
-            let (id, program, clean) = open_incident_of(client, action)?;
-            match action {
-                I::Rollback { scope, mode, .. } => {
-                    say(
-                        out,
-                        &format!("incident {id}: the suggested clean snapshot is {clean}\n"),
-                    )?;
-                    rollback(
-                        client,
-                        &mut std::io::stdin().lock(),
-                        (Some(program), scope, mode),
-                        out,
-                    )
-                }
-                I::Rotate { .. } => rotate(client, out),
-                I::Revoke { rule, .. } => {
-                    say(
-                        out,
-                        &format!(
-                            "incident {id}: the program is {}\n",
-                            crypthix_api::request::hash_hex(&program)
-                        ),
-                    )?;
-                    revoke(client, rule, out)
-                }
-                I::Unfreeze { polkit, .. } => unfreeze(client, Some(program), polkit, out),
-                I::List | I::Show { .. } | I::Close { .. } => unreachable!("handled above"),
+        I::Rotate { id, polkit } => incident_rotate_or_revoke(client, id, polkit, true, out),
+        I::Revoke { id, polkit } => incident_rotate_or_revoke(client, id, polkit, false, out),
+        I::Rollback { id, scope, mode } => {
+            let (program, clean, _) = open_incident_of(client, id)?;
+            say(
+                out,
+                &format!("incident {id}: the suggested clean snapshot is {clean}\n"),
+            )?;
+            rollback(
+                client,
+                &mut std::io::stdin().lock(),
+                (Some(program), scope, mode),
+                out,
+            )
+        }
+        I::Unfreeze { id, polkit, vault } => {
+            let (program, _, frozen) = open_incident_of(client, id)?;
+            if vault && !frozen {
+                return Err(CliError::Failed(format!(
+                    "incident {id}: the log shows no freeze of the whole vault, or it was lifted"
+                )));
             }
+            if !vault && frozen {
+                say(
+                    out,
+                    &format!(
+                        "incident {id}: the playbook froze the whole vault; add --whole-vault to lift that\n"
+                    ),
+                )?;
+            }
+            unfreeze(client, (!vault).then_some(program), polkit, out)
         }
     }
 }
 
-/// The number, program and clean snapshot of the incident an action names, from the log. An
-/// incident the log does not show, or shows closed, is refused before anything is asked.
-fn open_incident_of(
+/// A rotation or a revocation for an open incident, each a protected request of its own that
+/// shows presence; an incident the log does not show open is refused before presence is asked.
+fn incident_rotate_or_revoke(
     client: &mut Client,
-    action: crate::args::IncidentCommand,
-) -> Result<(u64, [u8; 32], u64), CliError> {
-    use crate::args::IncidentCommand as I;
-    let id = match action {
-        I::Rollback { id, .. }
-        | I::Rotate { id }
-        | I::Revoke { id, .. }
-        | I::Unfreeze { id, .. } => id,
-        I::List | I::Show { .. } | I::Close { .. } => {
-            return Err(CliError::Usage("this is not an action".to_owned()));
-        }
-    };
+    incident: u64,
+    polkit: bool,
+    rotate: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    open_incident_of(client, incident)?;
+    if rotate {
+        let a = with_presence(client, &Request::IncidentRotate { incident, polkit })?;
+        say(
+            out,
+            &format!(
+                "incident {incident}: rotated to epoch {} (root {}), the log names it as the incident's\n",
+                number(&a, "epoch"),
+                number(&a, "root"),
+            ),
+        )
+    } else {
+        let a = with_presence(client, &Request::IncidentRevoke { incident, polkit })?;
+        say(
+            out,
+            if flag(&a, "withdrawn") {
+                "revoked: the approvals of the program are out of the policy and the log\n"
+            } else {
+                "nothing to revoke: the program has no standing approval\n"
+            },
+        )
+    }
+}
+
+/// The program, clean snapshot and whether the vault is frozen of the incident an action names,
+/// from the log. An incident the log does not show, or shows closed, is refused before anything
+/// is asked.
+fn open_incident_of(client: &mut Client, id: u64) -> Result<([u8; 32], u64, bool), CliError> {
     let a = call(client, &Request::IncidentShow { incident: id }, &[])?;
     if !flag(&a, "open") {
         return Err(CliError::Failed(format!(
@@ -485,7 +520,7 @@ fn open_incident_of(
     let program = crypthix_api::request::hash_from_hex(text(&a, "program")).ok_or_else(|| {
         CliError::Failed("the daemon sent no program for the incident".to_owned())
     })?;
-    Ok((id, program, number(&a, "clean")))
+    Ok((program, number(&a, "clean"), flag(&a, "vault_frozen")))
 }
 
 /// A rollback (U3). A dry run lists what would change and asks for no presence. A real one first
@@ -1446,14 +1481,18 @@ mod tests {
                 scope: RollbackScope::Affected,
                 mode: RollbackMode::Polkit,
             },
-            I::Rotate { id: 40 },
+            I::Rotate {
+                id: 40,
+                polkit: false,
+            },
             I::Revoke {
                 id: 40,
-                rule: Some(1),
+                polkit: true,
             },
             I::Unfreeze {
                 id: 40,
                 polkit: true,
+                vault: false,
             },
         ] {
             let (mut client, server) = incident_daemon("closed", false, 1);

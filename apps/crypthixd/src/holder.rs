@@ -2406,9 +2406,27 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         Request::IncidentShow { incident } => ask(shared, uid, |reply| {
             Cmd::Incident(holder_incident::IncidentCmd::Show { incident, reply })
         }),
-        Request::IncidentClose { incident, polkit } => {
-            incident_close_request(shared, &request, incident, polkit, fds.pop())
-        }
+        Request::IncidentClose { incident, polkit } => incident_act_request(
+            shared,
+            &request,
+            (holder_incident::Act::Close, incident),
+            polkit,
+            fds.pop(),
+        ),
+        Request::IncidentRotate { incident, polkit } => incident_act_request(
+            shared,
+            &request,
+            (holder_incident::Act::Rotate, incident),
+            polkit,
+            fds.pop(),
+        ),
+        Request::IncidentRevoke { incident, polkit } => incident_act_request(
+            shared,
+            &request,
+            (holder_incident::Act::Revoke, incident),
+            polkit,
+            fds.pop(),
+        ),
         _ => fail(ErrorCode::Usage, "unknown request"),
     }
 }
@@ -2637,12 +2655,13 @@ fn rollback_request(
     })
 }
 
-/// A close of an incident from a caller the front admitted: its presence is the passphrase from
-/// a pipe, read here in the holder, or polkit for the calling process (A15, A14).
-fn incident_close_request(
+/// A protected act on an incident (close, rotate or revoke) from a caller the front admitted: its
+/// presence is the passphrase from a pipe, read here in the holder, or polkit for the calling
+/// process (A15, A14).
+fn incident_act_request(
     shared: &Arc<Shared>,
     request: &HolderRequest,
-    incident: u64,
+    (act, incident): (holder_incident::Act, u64),
     polkit: bool,
     fd: Option<OwnedFd>,
 ) -> HolderReply {
@@ -2652,16 +2671,15 @@ fn incident_close_request(
     };
     let now_ms = gate_ms(shared);
     ask(shared, request.uid, |reply| {
-        Cmd::Incident(holder_incident::IncidentCmd::Close(
-            holder_incident::CloseCmd {
-                uid: request.uid,
-                now_ms,
-                incident,
-                polkit,
-                credential,
-                reply,
-            },
-        ))
+        Cmd::Incident(holder_incident::IncidentCmd::Act(holder_incident::ActCmd {
+            act,
+            uid: request.uid,
+            now_ms,
+            incident,
+            polkit,
+            credential,
+            reply,
+        }))
     })
 }
 

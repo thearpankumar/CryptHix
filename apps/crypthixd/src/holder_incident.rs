@@ -12,14 +12,19 @@ use crypthix_api::internal::{HolderReply, MAX_TEXT};
 use crypthix_api::presence::PolkitSubject;
 use crypthix_api::request::{ErrorCode, Field, hash_hex};
 use crypthix_guard::incident::MAX_TIMELINE;
-use crypthix_log::{KIND_GUARD_ALERT, Trigger, action_words};
+use crypthix_log::{
+    DenySummary, KIND_GUARD_ALERT, OP_RESPONSE_REVOKE, OP_RESPONSE_ROTATE, Trigger, action_words,
+};
 use crypthix_vault::held::Summary;
 use crypthix_vault::incident::{IncidentDetail, IncidentInfo};
+use crypthix_vault::snapshot::Response;
 
+use crate::approve::withdraw_on_emergency;
 use crate::holder::{
     Duty, Secret, fail, field, from_vault_error, now, set_summary, show_presence, success,
     tagged_hash, unusable, with_vault,
 };
+use crate::holder_admin::VaultLedger;
 use crypthix_fs::vault_backend::SharedVault;
 
 /// What an incident request asks the owner thread to do.
@@ -29,11 +34,23 @@ pub(crate) enum IncidentCmd {
         incident: u64,
         reply: Sender<HolderReply>,
     },
-    Close(CloseCmd),
+    Act(ActCmd),
 }
 
-/// A close with the presence that goes with it: the passphrase from a pipe or polkit.
-pub(crate) struct CloseCmd {
+/// What a protected incident request does once presence is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Act {
+    /// Writes the report and frees the holds.
+    Close,
+    /// Rotates the vault key and logs it as the incident's response.
+    Rotate,
+    /// Takes back the standing approvals of the incident's program.
+    Revoke,
+}
+
+/// A protected act with the presence that goes with it: the passphrase from a pipe or polkit.
+pub(crate) struct ActCmd {
+    pub(crate) act: Act,
     pub(crate) uid: u32,
     pub(crate) now_ms: u64,
     pub(crate) incident: u64,
@@ -42,9 +59,15 @@ pub(crate) struct CloseCmd {
     pub(crate) reply: Sender<HolderReply>,
 }
 
-/// What polkit is asked about for a close: the incident, so a verdict holds for that one.
-fn close_action(incident: u64) -> [u8; 32] {
-    tagged_hash("incident-close", &incident.to_be_bytes())
+/// What polkit is asked about for an act: the act and the incident, so a verdict holds for that
+/// one and for nothing else.
+fn act_action(act: Act, incident: u64) -> [u8; 32] {
+    let tag = match act {
+        Act::Close => "incident-close",
+        Act::Rotate => "incident-rotate",
+        Act::Revoke => "incident-revoke",
+    };
+    tagged_hash(tag, &incident.to_be_bytes())
 }
 
 fn trigger_word(trigger: Trigger) -> &'static str {
@@ -180,17 +203,18 @@ pub(crate) fn serve_incident(
                 .send(result.map_or_else(|error| from_vault_error(&error), |d| show_reply(&d)));
             !behind
         }
-        IncidentCmd::Close(given) => close(duty, vault, summary, given),
+        IncidentCmd::Act(given) => act(duty, vault, summary, given),
     }
 }
 
-fn close(
+fn act(
     duty: &Duty,
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
-    given: CloseCmd,
+    given: ActCmd,
 ) -> bool {
-    let CloseCmd {
+    let ActCmd {
+        act,
         uid,
         now_ms,
         incident,
@@ -198,7 +222,8 @@ fn close(
         credential,
         reply,
     } = given;
-    let answered = close_incident(vault, incident, now(), &mut || {
+    let at = now();
+    let mut present = || {
         show_presence(
             duty,
             vault,
@@ -206,9 +231,14 @@ fn close(
             now_ms,
             polkit,
             credential.as_ref(),
-            &close_action(incident),
+            &act_action(act, incident),
         )
-    });
+    };
+    let answered = match act {
+        Act::Close => close_incident(vault, incident, at, &mut present),
+        Act::Rotate => rotate_incident(vault, incident, at, &mut present),
+        Act::Revoke => revoke_incident(duty, vault, uid, incident, at, &mut present),
+    };
     drop(credential);
     let Some((answer, behind)) = answered else {
         let _ = reply.send(unusable());
@@ -221,9 +251,34 @@ fn close(
     !behind
 }
 
-/// Closes an incident in three steps, in this order (A15): the log is asked first, so an incident
-/// it does not show open gets no prompt, no attempt on the presence limiter and no write; then
-/// `present` shows presence, whose refusal writes nothing; then the close is written with the
+/// The first two steps of every protected act (A15), in this order: the log is asked first, so an
+/// incident it does not show open gets no prompt, no attempt on the presence limiter and no
+/// write and spends nothing of the playbook's budget; then `present` shows presence, whose
+/// refusal writes nothing. Returns the incident and the presence, or the answer to send, or none
+/// when the vault cannot be used.
+fn admitted(
+    vault: &SharedVault,
+    incident: u64,
+    at: u64,
+    present: &mut dyn FnMut() -> Result<crypthix_log::Presence, String>,
+) -> Option<Result<(IncidentInfo, crypthix_log::Presence), HolderReply>> {
+    let info = match with_vault(vault, |v| v.incident_info(incident, at))? {
+        Err(error) => return Some(Err(from_vault_error(&error))),
+        Ok(info) if info.closed.is_some() => {
+            return Some(Err(fail(
+                ErrorCode::Refused,
+                format!("incident {incident} is already closed"),
+            )));
+        }
+        Ok(info) => info,
+    };
+    Some(match present() {
+        Ok(presence) => Ok((info, presence)),
+        Err(why) => Err(fail(ErrorCode::Refused, why)),
+    })
+}
+
+/// Closes an incident in three steps (A15): see [`admitted`], then the close is written with the
 /// presence that was shown. Returns the answer and whether the vault fell behind, or none when
 /// the vault cannot be used.
 pub fn close_incident(
@@ -232,22 +287,9 @@ pub fn close_incident(
     at: u64,
     present: &mut dyn FnMut() -> Result<crypthix_log::Presence, String>,
 ) -> Option<(HolderReply, bool)> {
-    match with_vault(vault, |v| v.incident_info(incident, at))? {
-        Err(error) => return Some((from_vault_error(&error), false)),
-        Ok(info) if info.closed.is_some() => {
-            return Some((
-                fail(
-                    ErrorCode::Refused,
-                    format!("incident {incident} is already closed"),
-                ),
-                false,
-            ));
-        }
-        Ok(_) => {}
-    }
-    let presence = match present() {
-        Ok(presence) => presence,
-        Err(why) => return Some((fail(ErrorCode::Refused, why), false)),
+    let presence = match admitted(vault, incident, at, present)? {
+        Ok((_, presence)) => presence,
+        Err(answer) => return Some((answer, false)),
     };
     let (done, behind) = with_vault(vault, |v| {
         (v.incident_close(incident, at, presence), v.is_behind())
@@ -262,6 +304,83 @@ pub fn close_incident(
             ])
         },
     );
+    Some((answer, behind))
+}
+
+/// Rotates the vault key for an incident, with presence: the rotation and the entry that names
+/// the incident's program are the playbook's own response, written by the key holder, so a
+/// rotation made some other way never counts as this incident's. Nothing here asks the decider,
+/// so nothing is spent of the budget the playbook keeps for its own responses.
+pub fn rotate_incident(
+    vault: &SharedVault,
+    incident: u64,
+    at: u64,
+    present: &mut dyn FnMut() -> Result<crypthix_log::Presence, String>,
+) -> Option<(HolderReply, bool)> {
+    let info = match admitted(vault, incident, at, present)? {
+        Ok((info, _)) => info,
+        Err(answer) => return Some((answer, false)),
+    };
+    let response = Response {
+        operation: OP_RESPONSE_ROTATE,
+        program: info.open.offender,
+        path: [0; 32],
+        tree: Vec::new(),
+    };
+    let (done, summed, behind) = with_vault(vault, |v| {
+        (
+            v.apply_responses(at, &[response]),
+            v.summary(),
+            v.is_behind(),
+        )
+    })?;
+    let answer = done.map_or_else(
+        |error| from_vault_error(&error),
+        |_| {
+            success(vec![
+                field("incident", Field::Int(incident)),
+                field("epoch", Field::Int(u64::from(summed.epoch))),
+                field("root", Field::Int(summed.root_seq)),
+            ])
+        },
+    );
+    Some((answer, behind))
+}
+
+/// Takes back the standing approvals of an incident's program, with presence, through the policy
+/// path of the playbook's own withdrawal: the log gets the tightening, carrying the presence that
+/// was shown, and the summary in one commit, and only then does the decider change the file.
+fn revoke_incident(
+    duty: &Duty,
+    vault: &SharedVault,
+    uid: u32,
+    incident: u64,
+    at: u64,
+    present: &mut dyn FnMut() -> Result<crypthix_log::Presence, String>,
+) -> Option<(HolderReply, bool)> {
+    let (info, presence) = match admitted(vault, incident, at, present)? {
+        Ok(admitted) => admitted,
+        Err(answer) => return Some((answer, false)),
+    };
+    let summary = DenySummary {
+        program: info.open.offender,
+        path: [0; 32],
+        operation: OP_RESPONSE_REVOKE,
+        count: 1,
+        since: at,
+        until: at,
+        tree: Vec::new(),
+    };
+    let mut ledger = VaultLedger { vault, now: at };
+    let answer =
+        match withdraw_on_emergency(&duty.shared.admin, &mut ledger, uid, &summary, presence) {
+            Ok(withdrawn) => success(vec![
+                field("incident", Field::Int(incident)),
+                field("withdrawn", Field::Bool(withdrawn)),
+            ]),
+            Err(failure) => fail(failure.code, failure.message),
+        };
+    let behind = with_vault(vault, |v| v.is_behind())?;
     Some((answer, behind))
 }
 
@@ -307,8 +426,10 @@ mod tests {
     }
 
     #[test]
-    fn the_close_action_differs_per_incident() {
-        assert_ne!(close_action(1), close_action(2));
-        assert_eq!(close_action(7), close_action(7));
+    fn the_action_differs_per_incident_and_per_act() {
+        assert_ne!(act_action(Act::Close, 1), act_action(Act::Close, 2));
+        assert_eq!(act_action(Act::Close, 7), act_action(Act::Close, 7));
+        assert_ne!(act_action(Act::Close, 7), act_action(Act::Rotate, 7));
+        assert_ne!(act_action(Act::Rotate, 7), act_action(Act::Revoke, 7));
     }
 }

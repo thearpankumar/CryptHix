@@ -445,6 +445,24 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Rotates the vault key as a response to an incident (A15): the program is the one the
+    /// log's incident names, never one the caller names, and the rotation is written to the log
+    /// as the incident's own. Presence as for [`Request::IncidentClose`]. It costs nothing of the
+    /// playbook's budget and is refused for an incident the log does not show open.
+    IncidentRotate {
+        /// The incident's number.
+        incident: u64,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Takes back the standing approvals of the program an incident names (A15), with presence,
+    /// through the policy path of [`Request::Revoke`], and logs it as the incident's own.
+    IncidentRevoke {
+        /// The incident's number.
+        incident: u64,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
 }
 
 /// A hash as 64 lowercase hex digits.
@@ -516,6 +534,8 @@ impl Request {
             | Request::GuardUnfreeze { polkit: false, .. }
             | Request::GuardConfig { polkit: false, .. }
             | Request::IncidentClose { polkit: false, .. }
+            | Request::IncidentRotate { polkit: false, .. }
+            | Request::IncidentRevoke { polkit: false, .. }
             | Request::AgentAdd { polkit: false, .. } => 1,
             Request::Status
             | Request::Lock
@@ -549,6 +569,8 @@ impl Request {
             | Request::IncidentList
             | Request::IncidentShow { .. }
             | Request::IncidentClose { polkit: true, .. }
+            | Request::IncidentRotate { polkit: true, .. }
+            | Request::IncidentRevoke { polkit: true, .. }
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
             | Request::AgentAdd { polkit: true, .. }
@@ -643,7 +665,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "snapshot_restore_all" => &["seq", "time", "polkit"],
         "rollback" => &["program", "whole", "dry_run", "polkit", "snapshot"],
         "incident_show" => &["incident"],
-        "incident_close" => &["incident", "polkit"],
+        "incident_close" | "incident_rotate" | "incident_revoke" => &["incident", "polkit"],
         _ => return None,
     })
 }
@@ -845,7 +867,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
             polkit: flag("polkit")?,
         },
         "incident_list" => Request::IncidentList,
-        "incident_show" | "incident_close" => {
+        "incident_show" | "incident_close" | "incident_rotate" | "incident_revoke" => {
             // A number of 1 or more: the log's first entry is no incident.
             let incident = match members.get("incident") {
                 Some(Value::Int(n)) => match u64::try_from(*n) {
@@ -854,13 +876,20 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
                 },
                 _ => return Err(RequestError::Schema),
             };
-            if method == "incident_show" {
-                Request::IncidentShow { incident }
-            } else {
-                Request::IncidentClose {
+            match method {
+                "incident_show" => Request::IncidentShow { incident },
+                "incident_close" => Request::IncidentClose {
                     incident,
                     polkit: flag("polkit")?,
-                }
+                },
+                "incident_rotate" => Request::IncidentRotate {
+                    incident,
+                    polkit: flag("polkit")?,
+                },
+                _ => Request::IncidentRevoke {
+                    incident,
+                    polkit: flag("polkit")?,
+                },
             }
         }
         "snapshot_list" => Request::SnapshotList,
@@ -1022,6 +1051,20 @@ fn incident_method(request: &Request) -> (&'static str, Vec<(&'static str, Field
                 ("polkit", Field::Bool(*polkit)),
             ],
         ),
+        Request::IncidentRotate { incident, polkit } => (
+            "incident_rotate",
+            vec![
+                ("incident", Field::Int((*incident).min(MAX_ID))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::IncidentRevoke { incident, polkit } => (
+            "incident_revoke",
+            vec![
+                ("incident", Field::Int((*incident).min(MAX_ID))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
         _ => ("incident_list", vec![]),
     }
 }
@@ -1085,9 +1128,11 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
                 ("polkit", Field::Bool(*polkit)),
             ],
         ),
-        Request::IncidentList | Request::IncidentShow { .. } | Request::IncidentClose { .. } => {
-            incident_method(request)
-        }
+        Request::IncidentList
+        | Request::IncidentShow { .. }
+        | Request::IncidentClose { .. }
+        | Request::IncidentRotate { .. }
+        | Request::IncidentRevoke { .. } => incident_method(request),
         Request::Revoke { rule, policy } => (
             "revoke",
             vec![
@@ -1881,6 +1926,46 @@ mod tests {
         );
         assert_eq!(close(true).descriptors(), 0);
         assert_eq!(Request::IncidentList.descriptors(), 0);
+        for (method, make) in [
+            (
+                "incident_rotate",
+                (|polkit| Request::IncidentRotate {
+                    incident: 40,
+                    polkit,
+                }) as fn(bool) -> Request,
+            ),
+            ("incident_revoke", |polkit| Request::IncidentRevoke {
+                incident: 40,
+                polkit,
+            }),
+        ] {
+            assert_eq!(
+                parse(&format!(r#"{{"id":3,"method":"{method}","incident":40}}"#)),
+                Ok((3, make(false)))
+            );
+            assert_eq!(
+                parse(&format!(
+                    r#"{{"id":3,"method":"{method}","incident":40,"polkit":true}}"#
+                )),
+                Ok((3, make(true)))
+            );
+            assert_eq!(
+                (make(false).descriptors(), make(true).descriptors()),
+                (1, 0)
+            );
+            for bad in [
+                format!(r#"{{"id":1,"method":"{method}","incident":0}}"#),
+                format!(r#"{{"id":1,"method":"{method}"}}"#),
+                format!(r#"{{"id":1,"method":"{method}","incident":4,"program":"x"}}"#),
+            ] {
+                assert_eq!(parse(&bad), Err(RequestError::Schema), "{bad}");
+            }
+            let request = make(true);
+            assert_eq!(
+                parse(std::str::from_utf8(&render_request(5, &request)).unwrap()),
+                Ok((5, request))
+            );
+        }
         for bad in [
             r#"{"id":1,"method":"incident_list","incident":1}"#,
             r#"{"id":1,"method":"incident_show"}"#,

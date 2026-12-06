@@ -215,7 +215,7 @@ const GUARD_TOMLS: [(&str, &str); 14] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 35] = [
+const CLI_ARGS: [(&str, &str); 38] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -268,6 +268,15 @@ const CLI_ARGS: [(&str, &str); 35] = [
         "incident\x00close\x00--polkit\x0040",
     ),
     (
+        "incident-rotate-polkit",
+        "incident\x00rotate\x00--polkit\x0040",
+    ),
+    ("incident-revoke", "incident\x00revoke\x0040"),
+    (
+        "incident-unfreeze-whole-vault",
+        "incident\x00unfreeze\x00--whole-vault\x0040",
+    ),
+    (
         "incident-rollback-whole-dry-run",
         "incident\x00rollback\x00--whole\x00--dry-run\x0040",
     ),
@@ -275,7 +284,7 @@ const CLI_ARGS: [(&str, &str); 35] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 85] = [
+const API_MESSAGES: [(&str, &str); 88] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -514,6 +523,18 @@ const API_MESSAGES: [(&str, &str); 85] = [
     (
         "incident-close-polkit",
         r#"{"id":46,"method":"incident_close","incident":41,"polkit":true}"#,
+    ),
+    (
+        "incident-rotate",
+        r#"{"id":49,"method":"incident_rotate","incident":41}"#,
+    ),
+    (
+        "incident-revoke-polkit",
+        r#"{"id":50,"method":"incident_revoke","incident":41,"polkit":true}"#,
+    ),
+    (
+        "incident-revoke-program",
+        r#"{"id":51,"method":"incident_revoke","incident":41,"program":"00"}"#,
     ),
     (
         "incident-show-zero",
@@ -1549,6 +1570,8 @@ fn internal_seeds(out: &mut Vec<Seed>) {
         ("internal-incident-show", incident(35, 0, 40)),
         ("internal-incident-show-zero", incident(35, 0, 0)),
         ("internal-incident-close-polkit", incident(36, 1, 41)),
+        ("internal-incident-rotate", incident(37, 0, 41)),
+        ("internal-incident-revoke-polkit", incident(38, 1, 41)),
         ("internal-put", request(4, 1, "a/b")),
         ("internal-status", request(1, 0, "")),
         ("internal-approve-always", approve(2, 7)),

@@ -355,7 +355,13 @@ pub fn open_incidents(vault: &SharedVault, now: u64) -> bool {
 /// an entry: no entry may say a revocation that did not happen.
 fn withdraw(link: &AdminLink, vault: &SharedVault, now: u64, uid: u32, summary: &DenySummary) {
     let mut ledger = VaultLedger { vault, now };
-    if let Err(failure) = crate::approve::withdraw_on_emergency(link, &mut ledger, uid, summary) {
+    if let Err(failure) = crate::approve::withdraw_on_emergency(
+        link,
+        &mut ledger,
+        uid,
+        summary,
+        crypthix_log::Presence::None,
+    ) {
         let _ = writeln!(
             std::io::stderr(),
             "crypthixd: a revocation could not be applied for user {uid}: {}",

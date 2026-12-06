@@ -769,7 +769,9 @@ pub fn change_guard_settings(
 
 /// Withdraws a program's standing approvals on an emergency (A8): the decider works out the
 /// policy without them, refusing the user's own command line and the key holder; the log gets,
-/// in one commit, a signed policy change (a tightening, no presence) and the summary that the
+/// in one commit, a signed policy change (a tightening, with the `presence` it was asked with: none
+/// for the playbook's own, which is a response and no act of the owner, and the owner's for an
+/// incident's revocation) and the summary that the
 /// revocation was applied; the decider is told the hash and writes the file. Nothing is logged
 /// for a program with nothing to withdraw, so no entry says what did not happen. Returns whether
 /// approvals were withdrawn.
@@ -782,6 +784,7 @@ pub fn withdraw_on_emergency(
     ledger: &mut dyn Ledger,
     uid: u32,
     summary: &crypthix_log::DenySummary,
+    presence: Presence,
 ) -> Result<bool, Failure> {
     let prepared = match decider
         .call(&AdminAsk::PrepareWithdraw {
@@ -806,7 +809,7 @@ pub fn withdraw_on_emergency(
         &who,
         [0; 32],
         ProtectedAction::PolicyTighten,
-        Presence::None,
+        presence,
         Some(summary.program),
         Some((prepared.new_policy, prepared.old_policy)),
     );
@@ -1729,7 +1732,7 @@ mod tests {
             until: 5,
             tree: Vec::new(),
         };
-        let result = withdraw_on_emergency(&decider, &mut ledger, 1000, &summary);
+        let result = withdraw_on_emergency(&decider, &mut ledger, 1000, &summary, Presence::None);
         let kinds = ledger.kinds;
         (result, log.into_inner(), kinds)
     }
