@@ -9,6 +9,7 @@
 mod lock;
 mod policy;
 mod record;
+mod rollback;
 
 pub use lock::{
     DEFAULT_DELAY_SECS, Expiry, Reason, RetentionChange, RetentionClock, SKEW_SECS,
@@ -19,3 +20,7 @@ pub use policy::{
     plan_prune, plan_prune_except,
 };
 pub use record::{CertifiedKey, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record};
+pub use rollback::{
+    Attribution, Decision, FIRST_ANOMALY_OPERATION, LAST_ANOMALY_OPERATION, Point, Scope,
+    anomaly_since, clean_point, needs_review,
+};
