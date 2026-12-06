@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use crypthix_guard::playbook::{Action, Config as PlaybookConfig, Gate, Op, Playbook};
 use crypthix_guard::{Guard, Status as GuardStatus, Subject, Touch};
 use crypthix_log::{
-    DenySummary, OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_REVOKE,
-    OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, TaintSet,
+    DenySummary, OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_ROTATE,
+    OP_RESPONSE_THROTTLE, TaintSet,
 };
 use crypthix_policy::agent::{Feed, FeedEntry};
 use crypthix_policy::denylog::{Denial, DenyAggregator};
@@ -289,13 +289,22 @@ impl PromptState {
             .expect("the playbook is not poisoned")
             .on_alert(alert, now);
         let subject = alert.crossing.subject;
+        if actions.contains(&Action::Rotate) {
+            // The key holder runs the rotation on its one thread, so none overlaps another; the
+            // playbook's own gap between two rotations is what bounds them (M-30).
+            self.playbook
+                .lock()
+                .expect("the playbook is not poisoned")
+                .rotation_done();
+        }
         for action in actions {
             let (operation, program) = match action {
                 Action::Throttle { key, .. } => (OP_RESPONSE_THROTTLE, key),
                 Action::FreezeTree { key } => (OP_RESPONSE_FREEZE_TREE, key),
                 Action::FreezeVault => (OP_RESPONSE_FREEZE_VAULT, subject.program),
                 Action::Rotate => (OP_RESPONSE_ROTATE, subject.program),
-                Action::Revoke { program } => (OP_RESPONSE_REVOKE, program),
+                // Revocation is not applied by anything yet, so no summary may say it was.
+                Action::Revoke { .. } => continue,
             };
             self.responses.record(
                 &Denial {

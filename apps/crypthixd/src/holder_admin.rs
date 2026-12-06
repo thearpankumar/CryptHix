@@ -3,6 +3,7 @@
 //! summaries of denials.
 
 use std::fmt::Write;
+use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -15,8 +16,8 @@ use crypthix_api::presence::{POLKIT_WAIT, PolkitAnswer, PolkitCheck, PolkitSubje
 use crypthix_api::request::{ErrorCode, Field};
 use crypthix_fs::vault_backend::SharedVault;
 use crypthix_log::{
-    AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, Presence, ProtectedAction,
-    TaintSet,
+    AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, OP_RESPONSE_REVOKE,
+    OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, Presence, ProtectedAction, TaintSet,
 };
 use crypthix_vault::held::HeldVault;
 
@@ -269,10 +270,15 @@ pub fn flush_denials(
         // The decider is a process that may be confused or taken over (M-56): only bytes that
         // are a deny summary are written, and as the key holder encodes them, so nothing it
         // sends can take the form of an approval or any other record (M-31, F-116).
-        backlog.extend(
-            list.iter()
-                .filter_map(|bytes| DenySummary::decode(bytes).ok()?.encode().ok()),
-        );
+        let summaries: Vec<DenySummary> = list
+            .iter()
+            .filter_map(|bytes| DenySummary::decode(bytes).ok())
+            .collect();
+        let (responses, plain): (Vec<_>, Vec<_>) = summaries
+            .into_iter()
+            .partition(|s| (OP_RESPONSE_THROTTLE..=OP_RESPONSE_REVOKE).contains(&s.operation));
+        backlog.extend(plain.iter().filter_map(|s| s.encode().ok()));
+        apply_responses(vault, now, &responses, backlog);
     }
     if backlog.len() > MAX_BACKLOG {
         backlog.drain(..backlog.len() - MAX_BACKLOG);
@@ -299,6 +305,47 @@ pub fn flush_denials(
         changed = true;
     }
     changed
+}
+
+/// The playbook's responses the decider counted (A8): the key holder applies the part that is
+/// its own, a pin with the log entry of a freeze in one commit and the rotation of an emergency,
+/// and writes what it applied. A freeze it could not apply stays in the backlog as a plain
+/// entry (the decider did freeze); a rotation that failed is not written, since no entry may say
+/// a rotation that did not happen.
+fn apply_responses(
+    vault: &SharedVault,
+    now: u64,
+    responses: &[DenySummary],
+    backlog: &mut Vec<Vec<u8>>,
+) {
+    if responses.is_empty() {
+        return;
+    }
+    let list: Vec<crypthix_vault::snapshot::Response> = responses
+        .iter()
+        .map(|s| crypthix_vault::snapshot::Response {
+            operation: s.operation,
+            program: s.program,
+            path: s.path,
+            tree: s.tree.clone(),
+        })
+        .collect();
+    let applied = vault
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|v| v.apply_responses(now, &list)));
+    if !matches!(applied, Some(Ok(_))) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: a response of the playbook could not be applied"
+        );
+        backlog.extend(
+            responses
+                .iter()
+                .filter(|s| s.operation != OP_RESPONSE_ROTATE)
+                .filter_map(|s| s.encode().ok()),
+        );
+    }
 }
 
 /// The record of a set of tainted projects, as the key holder writes it: the action, the user it

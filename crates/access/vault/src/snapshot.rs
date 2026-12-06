@@ -1064,6 +1064,43 @@ impl crate::held::HeldVault {
         result
     }
 
+    /// Applies the responses the decider asks for, in order, each logged in a commit of its own
+    /// (M-31): the first freeze of the batch pins a snapshot, the later ones are logged without
+    /// one (a flood of freezes cannot fill the pins, M-30), an emergency rotation runs the KEK
+    /// rotation of E7 first and is logged after it, a throttle is logged. A response whose effect
+    /// the key holder does not apply (a revocation) is skipped and never logged, so no entry says
+    /// what did not happen. Stops at the first failure.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] of the first response that failed; the ones before it landed.
+    pub fn apply_responses(
+        &mut self,
+        now: u64,
+        list: &[Response],
+    ) -> Result<Vec<Responded>, VaultError> {
+        let mut pin = true;
+        let mut done = Vec::new();
+        for what in list {
+            let freeze = matches!(
+                what.operation,
+                crypthix_log::OP_RESPONSE_FREEZE_TREE | crypthix_log::OP_RESPONSE_FREEZE_VAULT
+            );
+            match what.operation {
+                crypthix_log::OP_RESPONSE_ROTATE => {
+                    self.rotate(now)?;
+                }
+                crypthix_log::OP_RESPONSE_THROTTLE => {}
+                _ if freeze => {}
+                _ => continue,
+            }
+            let responded = self.respond(now, what, freeze && pin)?;
+            pin &= responded.pinned.is_none() && !responded.pin_refused;
+            done.push(responded);
+        }
+        Ok(done)
+    }
+
     /// The key holder's hourly work, see [`hourly`].
     ///
     /// # Errors
