@@ -502,3 +502,314 @@ fn a_standing_approval_is_taken_back_through_the_sender_check_the_log_and_the_ha
     revoke(4242, 0, named).expect("the last one");
     assert_eq!(tightenings(), 2);
 }
+
+fn open_shared(path: &Path, id: &VaultId) -> SharedVault {
+    let vault = HeldVault::open(
+        path,
+        id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    Arc::new(Mutex::new(Some(vault)))
+}
+
+fn freeze(admin: &Admin, uid: u32, program: u8) {
+    admin.user(uid).prompts.respond_to(
+        &crypthix_guard::Alert {
+            crossing: crypthix_guard::Crossing {
+                subject: crypthix_guard::Subject {
+                    program: [program; 32],
+                    device: 1,
+                    inode: 1,
+                    start_ticks: 1,
+                    tree: None,
+                },
+                signal: crypthix_guard::Signal::CanaryRead,
+                score: 1000,
+                immediate: true,
+            },
+            at: 0,
+            suppressed: 0,
+            learning: false,
+        },
+        &[9; 32],
+    );
+}
+
+#[test]
+fn an_unfreeze_needs_presence_is_logged_first_and_only_then_lifts_the_freeze() {
+    // A8, W29: through the real decider state, the real presence gate and a real vault's log.
+    use crypthixd::approve::unfreeze;
+    let (path, id) = make_vault("unfreeze");
+    let shared = open_shared(&path, &id);
+    let admin = Admin::new(Box::new(Cli));
+    let uid = me().uid;
+    freeze(&admin, uid, 3);
+    let gate = Mutex::new(PresenceGate::new());
+    let lifted = |pid: u32, offer: &Offer<'_>| {
+        let mut ledger = VaultLedger {
+            vault: &shared,
+            now: 1_700_000_100,
+        };
+        let who = Who {
+            uid,
+            pid,
+            id: 0,
+            answer: Answer::Always,
+            now_ms: 1_000_000,
+        };
+        unfreeze(
+            &Direct(&admin),
+            &mut ledger,
+            &gate,
+            &Never,
+            &who,
+            offer,
+            Some([3; 32]),
+        )
+    };
+    let frozen = || {
+        admin
+            .user(uid)
+            .prompts
+            .playbook_status()
+            .iter()
+            .any(|s| s.level >= crypthix_guard::playbook::Level::Freeze)
+    };
+    let unfreezes = || {
+        the_log(&shared)
+            .iter()
+            .filter(|l| l.starts_with("Approval unfreeze"))
+            .count()
+    };
+    assert!(
+        lifted(99, &Offer::Passphrase(&|| true)).is_err(),
+        "not an approver"
+    );
+    assert!(lifted(4242, &Offer::Nothing).is_err(), "no presence");
+    assert!(
+        lifted(4242, &Offer::Passphrase(&|| false)).is_err(),
+        "wrong passphrase"
+    );
+    assert!(frozen());
+    assert_eq!(unfreezes(), 0);
+    lifted(4242, &Offer::Passphrase(&|| true)).expect("lifted");
+    assert!(!frozen());
+    assert_eq!(unfreezes(), 1, "{:?}", the_log(&shared));
+}
+
+#[test]
+fn a_guard_toml_change_is_logged_by_hash_survives_a_restart_and_a_changed_file_is_not_used() {
+    // A8: the accepted settings live in the vault's config folder as a file that is used only
+    // when the log names its hash.
+    use crypthix_policy::rules::policy_hash;
+    use crypthixd::approve::change_guard_settings;
+    let (path, id) = make_vault("guardtoml");
+    let shared = open_shared(&path, &id);
+    let uid = me().uid;
+    let text = "[playbook]\nthrottle_score = 120\nfreeze_score = 200\nemergency_score = 300\n";
+    let register = |admin: &Admin| {
+        let user = admin.user(uid);
+        let decision = Arc::new(
+            PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+                .expect("resolver"),
+        );
+        user.register(decision, path.join("policy.toml"));
+        user
+    };
+    let admin = Admin::new(Box::new(Cli));
+    let user = register(&admin);
+    let default_score = user.prompts.playbook_config().freeze_score;
+    let gate = Mutex::new(PresenceGate::new());
+    let change = |pid: u32, offer: &Offer<'_>, text: &str| {
+        let mut ledger = VaultLedger {
+            vault: &shared,
+            now: 1_700_000_100,
+        };
+        let who = Who {
+            uid,
+            pid,
+            id: 0,
+            answer: Answer::Always,
+            now_ms: 1_000_000,
+        };
+        change_guard_settings(
+            &Direct(&admin),
+            &mut ledger,
+            &gate,
+            &Never,
+            &who,
+            offer,
+            text.as_bytes(),
+        )
+    };
+    assert!(change(99, &Offer::Passphrase(&|| true), text).is_err());
+    assert!(change(4242, &Offer::Nothing, text).is_err());
+    assert!(
+        change(
+            4242,
+            &Offer::Passphrase(&|| true),
+            "[playbook]\nfreeze_score = 0\n"
+        )
+        .is_err()
+    );
+    assert!(!path.join("guard.toml").exists());
+    assert_eq!(user.prompts.playbook_config().freeze_score, default_score);
+    change(4242, &Offer::Passphrase(&|| true), text).expect("changed");
+    assert_eq!(user.prompts.playbook_config().freeze_score, 200);
+    let named = shared
+        .lock()
+        .expect("vault")
+        .as_ref()
+        .expect("held")
+        .latest_guard_settings()
+        .expect("log");
+    assert_eq!(named, Some(Some(policy_hash(text.as_bytes()))));
+    assert!(
+        the_log(&shared)
+            .iter()
+            .any(|l| l.starts_with("Approval guard-settings")),
+        "{:?}",
+        the_log(&shared)
+    );
+    // The policy hash of M-7 is untouched by it.
+    assert_eq!(
+        shared
+            .lock()
+            .expect("vault")
+            .as_ref()
+            .expect("held")
+            .latest_policy()
+            .expect("log"),
+        None
+    );
+}
+
+#[test]
+fn an_emergency_withdrawal_logs_the_tightening_and_the_revocation_together_and_spares_the_cli() {
+    // A8: the programs' approvals go through the policy path; the user's own command line is
+    // never withdrawn.
+    use crypthix_log::{DenySummary, OP_RESPONSE_REVOKE};
+    use crypthix_policy::rules::{ProgramKind, add_always_rule, policy_hash};
+    use crypthixd::approve::withdraw_on_emergency;
+    let (path, id) = make_vault("withdraw");
+    let shared = open_shared(&path, &id);
+    let admin = Admin::new(Box::new(Cli));
+    let uid = me().uid;
+    let user = admin.user(uid);
+    let decision = Arc::new(
+        PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+            .expect("resolver"),
+    );
+    let file = path.join("policy.toml");
+    user.register(Arc::clone(&decision), file.clone());
+    let hash = |byte: u8| ExeHash::from_hex(&format!("{byte:02x}").repeat(32)).expect("hex");
+    let one = add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", false).expect("one");
+    let text = add_always_rule(&one, &hash(7), ProgramKind::Tool, b"src/b.rs", false).expect("two");
+    let digest = policy_hash(text.as_bytes());
+    decision.replace_policy(Policy::parse(text.as_bytes()).expect("parses"));
+    decision.set_text(text.into_bytes(), digest);
+    // The command line (program 7) answered once, so it is known as the user's own.
+    assert!(matches!(
+        admin.handle(&AdminAsk::Unfreeze {
+            uid,
+            approver_pid: 4242,
+            scope: None,
+            commit: false,
+        }),
+        AdminReply::Refused(_)
+    ));
+    let summary = |program: u8| DenySummary {
+        program: [program; 32],
+        path: [9; 32],
+        operation: OP_RESPONSE_REVOKE,
+        count: 1,
+        since: 1_700_000_100,
+        until: 1_700_000_100,
+        tree: Vec::new(),
+    };
+    let withdraw = |program: u8| {
+        let mut ledger = VaultLedger {
+            vault: &shared,
+            now: 1_700_000_100,
+        };
+        withdraw_on_emergency(&Direct(&admin), &mut ledger, uid, &summary(program))
+    };
+    let revocations = || {
+        the_log(&shared)
+            .iter()
+            .filter(|l| l.starts_with("PolicyChange") && l.contains("policy-tighten"))
+            .count()
+    };
+    assert_eq!(
+        withdraw(7),
+        Ok(false),
+        "the command line is never withdrawn"
+    );
+    assert_eq!(withdraw(9), Ok(false), "nothing to withdraw");
+    assert_eq!(revocations(), 0);
+    assert!(!file.exists());
+    assert_eq!(withdraw(1), Ok(true));
+    assert_eq!(revocations(), 1, "{:?}", the_log(&shared));
+    let written = String::from_utf8(std::fs::read(&file).expect("written")).expect("text");
+    assert!(!written.contains("src/a.rs") && written.contains("src/b.rs"));
+    let named = shared
+        .lock()
+        .expect("vault")
+        .as_ref()
+        .expect("held")
+        .latest_policy()
+        .expect("log");
+    assert_eq!(named, Some(policy_hash(written.as_bytes())));
+}
+
+#[test]
+fn a_restarted_decider_takes_the_guard_toml_only_while_it_matches_the_hash_the_log_names() {
+    use crypthix_policy::rules::policy_hash;
+    let (path, _) = make_vault("guardrestart");
+    let uid = me().uid;
+    let text = "[playbook]\nthrottle_score = 120\nfreeze_score = 200\nemergency_score = 300\n";
+    std::fs::write(path.join("guard.toml"), text).expect("file");
+    std::fs::set_permissions(
+        path.join("guard.toml"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("mode");
+    let register = |admin: &Admin| {
+        let user = admin.user(uid);
+        let decision = Arc::new(
+            PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+                .expect("resolver"),
+        );
+        user.register(decision, path.join("policy.toml"));
+        user
+    };
+    let default_score = register(&Admin::new(Box::new(Cli)))
+        .prompts
+        .playbook_config()
+        .freeze_score;
+    let again = Admin::new(Box::new(Cli));
+    again.handle(&AdminAsk::GuardConfig {
+        uid,
+        accepted: Some(policy_hash(text.as_bytes())),
+    });
+    let restarted = register(&again);
+    assert_eq!(restarted.prompts.playbook_config().freeze_score, 200);
+    // The file is changed behind the log's back: the next load does not use it.
+    std::fs::write(
+        path.join("guard.toml"),
+        "[playbook]\nthrottle_score = 10\nfreeze_score = 20\nemergency_score = 30\n",
+    )
+    .expect("tampered");
+    let third = Admin::new(Box::new(Cli));
+    third.handle(&AdminAsk::GuardConfig {
+        uid,
+        accepted: Some(policy_hash(text.as_bytes())),
+    });
+    let reloaded = register(&third);
+    assert_eq!(
+        reloaded.prompts.playbook_config().freeze_score,
+        default_score
+    );
+}
