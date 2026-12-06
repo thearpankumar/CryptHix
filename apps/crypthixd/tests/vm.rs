@@ -13,6 +13,7 @@
 mod common;
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -490,8 +491,8 @@ fn vm_the_mode_is_degraded_even_where_bpf_lsm_is_active_and_secret_memory_is_use
     // Nothing shows Full: the helper that would make it so does not exist in this item.
 }
 
-/// Not a test of its own: the program the mount test starts as ALICE. It is no `#[ignore]` test
-/// and takes no option, so the launch check sees a program with only an operand. It does nothing
+/// Not a test of its own: the program the mount test starts as ALICE. It is no `#[ignore]` test,
+/// so the binary started with no argument at all runs it, and the launch check reads no operand. It does nothing
 /// unless `CRYPTHIX_VM_ACTION` is `mount_io`.
 #[test]
 fn mount_io_helper() {
@@ -579,24 +580,68 @@ fn write_policy(guest: &Guest) {
     let config = vault.join("config");
     fs::create_dir_all(&config).expect("config folder");
     give(&config, DAEMON, 0o700);
-    let policy = config.join("policy.toml");
+    // A policy file is policy only if the vault's log names its hash: the seeding tool appends
+    // that entry as the daemon's user while the daemon holds no vault.
+    // The program lives outside the system folders, so the rule pins it by its hash.
+    let program = crypthix_policy::identity::hash_executable(
+        fs::File::open(guest.bin.join("vm")).expect("the test program"),
+    )
+    .expect("its hash");
+    let pin = program.as_bytes().iter().fold(String::new(), |mut hex, byte| {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+        hex
+    });
+    let text = guest.base.join("policy-seed.toml");
     fs::write(
-        &policy,
+        &text,
         format!(
-            "version = 1\n[[rule]]\npath = \"**\"\nallow = [\"{}\"]\n",
-            guest.bin.join("vm").display()
+            "version = 1\n[[program]]\nref = \"hash:{pin}\"\nkind = \"tool\"\n\
+             [[rule]]\npath = \"**\"\nallow = [\"hash:{pin}\"]\n"
         ),
     )
     .expect("policy");
-    give(&policy, DAEMON, 0o600);
+    give(&text, DAEMON, 0o600);
+    let seed = Path::new(common::BIN)
+        .with_file_name("examples")
+        .join("seed_policy");
+    assert!(
+        seed.exists(),
+        "build the seeding tool first (cargo build -p crypthixd --example seed_policy): {}",
+        seed.display()
+    );
+    let mut child = Command::new("setpriv")
+        .args([
+            "--reuid",
+            &DAEMON.to_string(),
+            "--regid",
+            &DAEMON.to_string(),
+            "--clear-groups",
+        ])
+        .arg(&seed)
+        .arg(&vault)
+        .arg(&text)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("seed_policy starts");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{}\n", common::PASSPHRASE).as_bytes())
+        .expect("passphrase");
+    assert!(
+        child.wait().expect("seed_policy ends").success(),
+        "seed_policy"
+    );
+    give(&config.join("policy.toml"), DAEMON, 0o600);
 }
 
 /// R-55 (9), W31: the mount served by the mount process under its filter and made by the root
 /// helper under its own: a user mounts, creates, writes, reads, renames and removes a file, and
 /// unmounts, and the mount process, the helper, the decider and the key holder all run under
 /// no new privileges and a seccomp allowlist while they do it. A call missing from a list makes
-/// every mount fail, which only this test sees. Needs the helper built beside the daemon
-/// (`cargo build -p crypthix-helper`).
+/// every mount fail, which only this test sees. Needs the helper and the seeding tool built beside
+/// the daemon (`cargo build -p crypthix-helper` and `cargo build -p crypthixd --example seed_policy`).
 #[test]
 #[ignore = "slow: run at phase end; needs root, /dev/fuse and a virtual machine"]
 fn vm_a_mount_works_with_every_process_under_its_filter() {
@@ -609,7 +654,9 @@ fn vm_a_mount_works_with_every_process_under_its_filter() {
         fs::create_dir_all(dir).expect("dir");
         give(dir, ALICE, 0o755);
     }
-    // As the unit starts it: the one capability the decider keeps.
+    // As the unit starts it, with `CAP_DAC_READ_SEARCH` besides the decider's `CAP_SYS_PTRACE`,
+    // as the demo does: the environment of ALICE's program is mode 0400 and hers, so without it
+    // the launch reads as unreadable and no rule grants anything (R-81).
     let mut daemon = Command::new("setpriv")
         .args([
             "--reuid",
@@ -617,9 +664,9 @@ fn vm_a_mount_works_with_every_process_under_its_filter() {
             "--regid",
             &DAEMON.to_string(),
             "--clear-groups",
-            "--inh-caps=+sys_ptrace",
-            "--ambient-caps=+sys_ptrace",
-            "--bounding-set=-all,+sys_ptrace",
+            "--inh-caps=+sys_ptrace,+dac_read_search",
+            "--ambient-caps=+sys_ptrace,+dac_read_search",
+            "--bounding-set=-all,+sys_ptrace,+dac_read_search",
             "--no-new-privs",
         ])
         .arg(guest.bin.join("crypthixd"))
@@ -648,8 +695,25 @@ fn vm_a_mount_works_with_every_process_under_its_filter() {
         assert_eq!(field(pid, "Seccomp"), "2", "{name} has no filter");
         assert_eq!(field(pid, "NoNewPrivs"), "1", "{name} can gain privileges");
     }
+    // No argument and a terminal for its input, as a user's shell starts it: a hash pin refuses
+    // a program whose arguments the launch check cannot read, and the test name would be one, as
+    // would an input that is not a terminal. The other tests the binary runs are pure checks.
+    let terminal =
+        rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
+            .expect("a pseudo-terminal");
+    rustix::pty::unlockpt(&terminal).expect("unlocks it");
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            rustix::pty::ptsname(&terminal, Vec::new())
+                .expect("its name")
+                .to_str()
+                .expect("a text name"),
+        )
+        .expect("its other end");
     let out = Command::new(guest.bin.join("vm"))
-        .arg("mount_io_helper")
+        .stdin(input)
         .env_clear()
         .env("CRYPTHIX_VM_SOCKET", &guest.socket)
         .env("CRYPTHIX_VM_WORK", &work)
