@@ -1,6 +1,8 @@
 //! What needs root and other users: run only in the throwaway virtual machine, never on a
 //! development machine (`cargo test -p crypthixd --test vm -- --ignored vm_`, as root, with
-//! `CRYPTHIX_VM_DIR` naming an empty folder on the guest's own tmpfs). The tests make users by
+//! `CRYPTHIX_VM_DIR` naming an empty folder on the guest's own tmpfs or on the disk image that
+//! `tests/bench/run-vm.sh tests/bench/run_tests.py` attaches). Every test removes its folder
+//! when it ends, so all four share one guest and a 725 MiB tmpfs does not fill. The tests make users by
 //! number only, start the daemon as one of them and connect as others.
 #![cfg(target_os = "linux")]
 #![expect(
@@ -41,9 +43,12 @@ fn guest() -> PathBuf {
             .lines()
             .any(|l| {
                 let mut f = l.split(' ');
-                f.next() == Some("tmpfs") && f.next().is_some_and(|m| dir.starts_with(m))
+                let (source, mount, kind) = (f.next(), f.next(), f.next());
+                mount.is_some_and(|m| m != "/" && dir.starts_with(m))
+                    && (kind == Some("tmpfs")
+                        || (kind == Some("ext4") && source.is_some_and(|s| s.starts_with("/dev/"))))
             }),
-        "CRYPTHIX_VM_DIR must be on a tmpfs of the guest"
+        "CRYPTHIX_VM_DIR must be on a tmpfs or on the disk of the guest"
     );
     fs::create_dir_all(&dir).expect("dir");
     dir
@@ -80,6 +85,9 @@ impl Drop for Guest {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // The copies of the daemon and this program are 190 MB: the next test of the guest needs
+        // the room.
+        let _ = fs::remove_dir_all(&self.base);
     }
 }
 

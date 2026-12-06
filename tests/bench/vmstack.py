@@ -33,19 +33,52 @@ def in_guest(cmdline):
     )
 
 
-def need_guest(work, cmdline_file="/proc/cmdline"):
+def work_mount(work, mounts_file="/proc/mounts"):
+    """The mount that holds `work` (the longest mount point that contains it): (source, type)."""
+    best = None
+    for line in open(mounts_file).read().splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        point = fields[1].rstrip("/")
+        if (work + "/").startswith(point + "/") and (best is None or len(point) > len(best[0])):
+            best = (point, fields[0], fields[2])
+    return best and best[1:]
+
+
+def need_guest(work, cmdline_file="/proc/cmdline", mounts_file="/proc/mounts"):
     with open(cmdline_file) as booted:
         if not in_guest(booted.read()):
             sys.exit("vmstack: runs only in the throwaway virtual machine of run-vm.sh, never on a host")
     if os.geteuid() != 0:
         sys.exit("vmstack: runs only as root in the throwaway virtual machine")
-    mounts = open("/proc/mounts").read().splitlines()
-    on_tmpfs = any(
-        line.split()[0] == "tmpfs" and work.startswith(line.split()[1].rstrip("/") + "/")
-        for line in mounts
-    )
-    if not on_tmpfs:
-        sys.exit("vmstack: the work folder must be on a tmpfs of the guest")
+    held = work_mount(work, mounts_file)
+    # The guest's memory, or the disk image the runner attached and formatted (a block device
+    # with its own file system): never the guest's shared root, which is the host's files.
+    if held is None or not (held[1] == "tmpfs" or (held[0].startswith("/dev/") and held[1] == "ext4")):
+        sys.exit("vmstack: the work folder must be on a tmpfs or on the disk of the guest")
+
+
+DISK_MOUNT = "/run/cxdisk"
+
+
+def attach_disk(device):
+    """Formats the disk image the runner attached (a file on the host, shown to the guest as a
+    block device) and mounts it. Returns the mount point."""
+    if not os.path.ismount(DISK_MOUNT):
+        os.makedirs(DISK_MOUNT, exist_ok=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", device], check=True)
+        subprocess.run(["mount", "-o", "noatime", device, DISK_MOUNT], check=True)
+    return DISK_MOUNT
+
+
+def work_dir(name):
+    """A folder for one run: on the guest's disk when the runner attached one
+    (CRYPTHIX_VM_DISK_DEV), else in the guest's memory (a 725 MiB tmpfs at 1.5 GB)."""
+    device = os.environ.get("CRYPTHIX_VM_DISK_DEV")
+    if device:
+        return attach_disk(device) + "/" + name
+    return "/dev/shm/" + name
 
 
 CGROUP = "/sys/fs/cgroup/human"

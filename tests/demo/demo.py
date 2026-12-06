@@ -54,7 +54,7 @@ def policy(tools):
 
 
 def main():
-    work = "/dev/shm/cx-demo"
+    work = v.work_dir("cx-demo")
     stack = v.Stack(os.environ["CRYPTHIX_BIN"], work)
     stack.prepare()
     tools = stack.stage_tools(("git", "cat", "node"))

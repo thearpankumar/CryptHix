@@ -11,7 +11,7 @@ from bench import policy  # noqa: E402
 
 
 def main():
-    work = "/dev/shm/cx-bench"
+    work = v.work_dir("cx-bench")
     stack = v.Stack(os.environ["CRYPTHIX_BIN"], work)
     stack.prepare()
     tools = stack.stage_tools(("git", "dd", "cat"))

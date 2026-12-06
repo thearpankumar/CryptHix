@@ -9,6 +9,10 @@
 # mounts on the host. Environment: CRYPTHIX_BIN (the folder with release builds of `crypthix`,
 # `crypthixd` and `crypthix-helper`; default target/release), CRYPTHIX_VM_OUT (the empty output
 # folder; default a new folder in $TMPDIR, outside the repository), CRYPTHIX_VM_TIMEOUT (seconds; default 1800).
+# The guest also gets one disk: a sparse image file (CRYPTHIX_VM_DISK_MB megabytes, default 8192,
+# in a new file next to the output folder, removed at the end) that QEMU shows it as a virtio block device (/dev/vda)
+# with no other access to the host. The guest formats it (ext4) and puts the store and the work
+# folders on it (vmstack.work_dir), so a full-size run does not fill the guest's 725 MiB /dev/shm.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -32,10 +36,14 @@ out=$(cd "$out" && pwd -P)
 cd "$repo" || exit 2
 [ -z "$(ls -A "$out")" ] || { echo "run-vm: $out is not empty" >&2; exit 2; }
 rm -f "$out/log" "$out/code"
+disk="$out.disk.img"
+rm -f "$disk"
+truncate -s "${CRYPTHIX_VM_DISK_MB:-8192}M" "$disk" || exit 2
+trap 'rm -f "$disk"' EXIT
 args=""
 for a in "$@"; do args="$args '$a'"; done
-timeout "${CRYPTHIX_VM_TIMEOUT:-1800}" vng --run "$kernel" --memory "${CRYPTHIX_VM_MEMORY:-1536M}" --cpus 4 --user root --rwdir "$out" \
-    -- sh -c "CRYPTHIX_BIN='$bin' CRYPTHIX_VM_OUT='$out' python3 '$script' $args > '$out/log' 2>&1; echo \$? > '$out/code'" \
+timeout "${CRYPTHIX_VM_TIMEOUT:-1800}" vng --run "$kernel" --memory "${CRYPTHIX_VM_MEMORY:-1536M}" --cpus 4 --user root --rwdir "$out" --disk "$disk" \
+    -- sh -c "CRYPTHIX_VM_DISK_DEV=/dev/vda CRYPTHIX_BIN='$bin' CRYPTHIX_VM_OUT='$out' python3 '$script' $args > '$out/log' 2>&1; echo \$? > '$out/code'" \
     < /dev/null > "$out/vng.out" 2>&1
 status=$?
 cat "$out/log" 2>/dev/null

@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vmstack  # noqa: E402
 
-stack = vmstack.Stack(os.environ["CRYPTHIX_BIN"], "/dev/shm/cx-smoke")
+stack = vmstack.Stack(os.environ["CRYPTHIX_BIN"], vmstack.work_dir("cx-smoke"))
 stack.prepare()
 vmstack.say("init: " + repr(stack.init_vault())[:600])
 stack.start()

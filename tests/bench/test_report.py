@@ -79,6 +79,48 @@ class Guard(unittest.TestCase):
         self.assertIn("never on a host", str(caught.exception))
 
 
+class Disk(unittest.TestCase):
+    """The work folder of a guest run: its own memory, or the disk image attached to the guest."""
+
+    GUEST = "virtme_hostname=virtme-ng nr_open=1 virtme.exec=`Y2F0` init=/x\n"
+
+    def need(self, work, mounts, env=None):
+        import tempfile
+
+        import vmstack
+
+        with tempfile.NamedTemporaryFile("w") as cmdline, tempfile.NamedTemporaryFile("w") as table:
+            cmdline.write(self.GUEST)
+            cmdline.flush()
+            table.write(mounts)
+            table.flush()
+            with mock.patch("os.geteuid", return_value=0):
+                vmstack.need_guest(work, cmdline.name, table.name)
+
+    def test_a_folder_on_a_tmpfs_or_on_the_guests_disk_is_accepted(self):
+        mounts = "/dev/root / 9p rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n/dev/vda /run/cxdisk ext4 rw 0 0\n"
+        self.need("/dev/shm/cx-bench", mounts)
+        self.need("/run/cxdisk/cx-bench", mounts)
+
+    def test_a_folder_on_the_guests_shared_root_is_refused(self):
+        mounts = "/dev/root / 9p rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n/dev/vda /run/cxdisk ext4 rw 0 0\n"
+        for work in ("/home/x/cx-bench", "/run/other/cx-bench", "/run/cxdisk-not/cx-bench"):
+            with self.assertRaises(SystemExit, msg=work) as caught:
+                self.need(work, mounts)
+            self.assertIn("tmpfs or on the disk", str(caught.exception))
+
+    def test_the_work_folder_follows_the_disk_the_runner_attached(self):
+        import vmstack
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CRYPTHIX_VM_DISK_DEV", None)
+            self.assertEqual(vmstack.work_dir("cx-x"), "/dev/shm/cx-x")
+        with mock.patch.dict(os.environ, {"CRYPTHIX_VM_DISK_DEV": "/dev/sda"}), mock.patch(
+            "vmstack.attach_disk", return_value="/run/cxdisk"
+        ):
+            self.assertEqual(vmstack.work_dir("cx-x"), "/run/cxdisk/cx-x")
+
+
 class Demo(unittest.TestCase):
     def setUp(self):
         demo.failures.clear()

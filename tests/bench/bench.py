@@ -39,7 +39,7 @@ def main():
     if "--size" in sys.argv:
         size = sys.argv[sys.argv.index("--size") + 1]
     cfg = SIZES[size]
-    work = "/dev/shm/cx-bench"
+    work = v.work_dir("cx-bench")
     stack = v.Stack(os.environ["CRYPTHIX_BIN"], work)
     stack.prepare()
     tools = stack.stage_tools(("git", "dd", "cat"))
