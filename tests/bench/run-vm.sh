@@ -43,7 +43,7 @@ trap 'rm -f "$disk"' EXIT
 args=""
 for a in "$@"; do args="$args '$a'"; done
 timeout "${CRYPTHIX_VM_TIMEOUT:-1800}" vng --run "$kernel" --memory "${CRYPTHIX_VM_MEMORY:-1536M}" --cpus 4 --user root --rwdir "$out" --disk "$disk" \
-    -- sh -c "CRYPTHIX_VM_DISK_DEV=/dev/vda CRYPTHIX_BIN='$bin' CRYPTHIX_VM_OUT='$out' python3 '$script' $args > '$out/log' 2>&1; echo \$? > '$out/code'" \
+    -- sh -c "CRYPTHIX_VM_DISK_DEV=/dev/vda CRYPTHIX_VM_STEP_TIMEOUT='${CRYPTHIX_VM_STEP_TIMEOUT:-1500}' CRYPTHIX_BIN='$bin' CRYPTHIX_VM_OUT='$out' python3 '$script' $args > '$out/log' 2>&1; echo \$? > '$out/code'" \
     < /dev/null > "$out/vng.out" 2>&1
 status=$?
 cat "$out/log" 2>/dev/null

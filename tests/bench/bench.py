@@ -85,7 +85,7 @@ def main():
             [tools + "/python3", scripts + "/workload.py", root, tarball, tools + "/dd", tools + "/git", rand, str(cfg["mib"])],
             v.HUMAN,
             [],
-            timeout=1500,
+            timeout=int(os.environ.get("CRYPTHIX_VM_STEP_TIMEOUT", "1500")),
         )
         line = next((l for l in text.replace("\r", "").split("\n") if l.startswith("RESULT ")), None)
         if status != 0 or line is None:
@@ -100,7 +100,8 @@ def main():
 def report(size, cfg, runs):
     plain, vault = runs["plain"], runs["vault"]
     v.say("benchmark size: %s (%d files, %.1f MiB of sources, %d MiB sequential)" % (size, plain["files"], plain["source_bytes"] / 2**20, cfg["mib"]))
-    v.say("plain disk = a folder on the guest's tmpfs; mounted vault = crypthix mount, its store on the same tmpfs")
+    where = "the disk image attached to the guest (ext4)" if os.environ.get("CRYPTHIX_VM_DISK_DEV") else "the guest's tmpfs"
+    v.say("plain disk = a folder on %s; mounted vault = crypthix mount, its store on the same" % where)
     v.say("%-14s %12s %12s %10s" % ("step", "plain (s)", "vault (s)", "vault/plain"))
     for key in ("extract", "stat", "read", "build", "git_init", "git_add", "git_commit", "git_status", "seq_write", "seq_read", "secret_write", "secret_read"):
         ratio = vault[key] / plain[key] if plain[key] else float("inf")

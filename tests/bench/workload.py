@@ -20,6 +20,7 @@ def clock(name, work):
     start = time.perf_counter()
     value = work()
     result[name] = round(time.perf_counter() - start, 4)
+    print("STEP %s %.2f s" % (name, result[name]), flush=True)
     return value
 
 
