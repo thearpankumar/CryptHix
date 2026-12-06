@@ -4,12 +4,13 @@
 use crypthix_keys::parse_slot;
 use crypthix_keys::tpm::{MAX_SIGNED_POLICIES, parse_tpm_slot};
 
-/// Parses `data` as a passphrase slot file, and as a TPM slot file, and checks what it accepts against a second reading of FS-41.
+/// Parses `data` as a passphrase slot file, and as a TPM slot file, and checks what it accepts
+/// against a second reading of FS-41 and FS-97.
 ///
 /// # Panics
 ///
 /// If a slot is accepted with Argon2id parameters outside the floors and ceilings, a threshold
-/// other than 1 or a share count outside 1 to 16.
+/// other than 1 or a share count outside 1 to 16, or a TPM slot whose map breaks a rule of FS-97.
 pub fn slot_parse(data: &[u8]) {
     tpm_slot_parse(data);
     let Ok((info, _wrap)) = parse_slot(data) else {
@@ -51,6 +52,11 @@ fn tpm_slot_parse(data: &[u8]) {
     assert!(info.blob.signed.len() <= MAX_SIGNED_POLICIES);
     assert_ne!(info.blob.signer, [0; 64], "a zero signer accepted");
     assert_ne!(info.blob.policy_ref, [0; 16], "a zero reference accepted");
+    assert_eq!(
+        &info.blob.policy_ref,
+        info.slot_id.as_bytes(),
+        "a reference that is not the slot ID accepted"
+    );
     assert!(!info.blob.public.is_empty() && info.blob.public.len() <= 256);
     assert!(!info.blob.private.is_empty() && info.blob.private.len() <= 256);
     assert!(
