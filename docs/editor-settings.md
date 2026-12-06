@@ -33,14 +33,14 @@ How sure each statement is: **documented** means a vendor page said it when this
 ## Python and build tools
 
 - `__pycache__/name.cpython-XY.pyc` beside a source in a vault is a shadow of the source. Do not set `PYTHONPYCACHEPREFIX` for work in a vault: it sends bytecode to a mirror tree outside it. `crypthix agent run` takes it away for an agent's tree and says so. `python -I` and `-E` ignore the variable (documented).
-- Build output outside the vault (a `CARGO_TARGET_DIR` elsewhere, a global cache) is not scanned: CryptHix does not know which tool made it.
+- With a vault mounted, the command counts what lies in `CARGO_TARGET_DIR`, `CCACHE_DIR` and ccache's default folders when they are outside the vault, and says they "may hold" code built from it. Other build output is not scanned: CryptHix does not know which tool made it. Put the folders inside the vault.
 
 ## Agents
 
 - Claude Code keeps transcripts in `~/.claude/projects/<project>/<session>.jsonl`, with tool results, and a history and file history beside them (documented). `crypthix agent run claude-code` starts it with `--settings '{"cleanupPeriodDays":1}'`. The `CLAUDE_CODE_SKIP_PROMPT_HISTORY` variable (documented) and `CLAUDE_CODE_TMPDIR` are not set for you: the first stops sessions from being resumed.
 - Codex keeps `history.jsonl` under `~/.codex` (documented); `crypthix agent run codex` passes `-c history.persistence="none"`.
 - Cursor has no option for this. Nothing keeps an agent from sending what it read to its provider: that is out of reach (threat model R-121).
-- `crypthix agent run` also gives the agent's tree a `TMPDIR` of its own (mode 0700, in your runtime directory) when you have not set one and the directory has 256 MiB free.
+- `crypthix agent run` also gives the agent's tree a `TMPDIR` of its own (mode 0700, in your runtime directory) when you have not set one and the directory has 256 MiB free. It cannot remove the folder when the agent ends, so the next `crypthix agent run` removes the folders of earlier launches that are over. Folder sizes are counts "at least N" when a limit cut the count.
 
 ## Swap
 
