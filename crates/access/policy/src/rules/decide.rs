@@ -129,18 +129,25 @@ impl Policy {
         path: &NormalPath,
         operation: Operation,
     ) -> Evaluation<'a> {
-        let own = self.evaluate_class(caller, path, operation, self.intrinsic_class(path));
         // A copy of a secret is judged by what the caller may do with the secret too, never
         // by the secret class alone, so an editor that may open the file can still make its
         // swap and backup files (M-26), and a program that may not cannot read them (T-70).
         // Making a copy needs the right to read the original, not to change it.
-        let Some(original) = self
-            .shadow
-            .originals(path)
+        let own_class = self.intrinsic_class(path);
+        let own = self.evaluate_class(caller, path, operation, own_class);
+        let originals = self.shadow.originals(path);
+        if originals.is_empty() {
+            return own;
+        }
+        let class = originals
+            .iter()
+            .map(|original| self.intrinsic_class(original))
+            .fold(own_class, PathClass::max);
+        let Some(original) = originals
             .into_iter()
             .find(|original| self.intrinsic_class(original) == PathClass::Secret)
         else {
-            return Self::with_class(own, self.class_of(path));
+            return Self::with_class(own, class);
         };
         let copied = match operation {
             Operation::Write => Operation::Read,

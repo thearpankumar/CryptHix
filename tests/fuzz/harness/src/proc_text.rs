@@ -1,13 +1,15 @@
 //! The parsers of `/proc` text never panic and keep their bounds.
 
+use crypthix_fs::leak::stores::{emacs_options_outside, vim_options_outside};
+use crypthix_fs::leak::swap::{MAX_SWAP_AREAS, parse_swaps};
 use crypthix_policy::identity::{
     IdentityError, LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN,
     MAX_STAT_LEN, MAX_STATUS_LEN, ProcStat, ProcStatus, parse_cgroup,
 };
 
 /// Parses `data[1..]` as the `/proc` file `data[0]` selects: 0 `stat`, 1 `status`, 2 `cgroup`,
-/// 3 `environ`, 4 `cmdline`, 6 the `PATH` entry of an `environ` (U2, M-25), anything else the
-/// executable's path.
+/// 3 `environ`, 4 `cmdline`, 6 the `PATH` entry of an `environ` (U2, M-25), 10 `/proc/swaps`,
+/// 11 a Vim script and 12 an Emacs script (A9, M-27), anything else the executable's path.
 ///
 /// # Panics
 ///
@@ -79,6 +81,25 @@ pub fn proc_text(data: &[u8]) {
             assert!(
                 unvouched.contains(LaunchFlag::UnsafeSearchPath),
                 "a search path with no protected folder must not be trusted"
+            );
+        }
+        10 => {
+            let text = String::from_utf8_lossy(body);
+            assert!(
+                parse_swaps(&text).len() <= MAX_SWAP_AREAS,
+                "swap areas bound"
+            );
+        }
+        11 => {
+            let text = String::from_utf8_lossy(body);
+            let found = vim_options_outside(&text);
+            assert!(found.len() <= 3, "each option is named once: {found:?}");
+        }
+        12 => {
+            let text = String::from_utf8_lossy(body);
+            assert!(
+                emacs_options_outside(&text).len() <= 2,
+                "each option is named once"
             );
         }
         _ => {

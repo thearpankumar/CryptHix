@@ -57,6 +57,10 @@ fn main() -> ExitCode {
         "home/u/projects/p5/src/main.rs",
         "home/u/.docker/config.json",
         "home/u/server.pem",
+        // The copies an editor and Python make are decided through the shadow list (A9).
+        "home/u/.ssh/.id_ed25519.swp",
+        "home/u/projects/p3/.env~",
+        "home/u/projects/p5/src/__pycache__/main.cpython-312.pyc",
     ]
     .iter()
     .map(|text| NormalPath::parse(text.as_bytes()).unwrap())

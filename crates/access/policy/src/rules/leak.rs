@@ -10,6 +10,9 @@
 //! `.{}.swp`, or `folder/prefix{}suffix` for a file in a folder beside the shadowed one
 //! (`.history/{}.old`). Matching ignores ASCII case, as every path rule does.
 
+use std::fmt;
+use std::mem;
+
 use crate::rules::NormalPath;
 
 /// The version of the shipped list. A change to the list raises it.
@@ -65,6 +68,14 @@ const PYCACHE: &[u8] = b"__pycache__";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BadShadow;
 
+impl fmt::Display for BadShadow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a shadow pattern is not one `{}` in a file name of at most 128 bytes")
+    }
+}
+
+impl std::error::Error for BadShadow {}
+
 #[derive(Debug)]
 enum Rule {
     /// `prefix{}suffix`, in the same folder as the original or in `folder` beside it.
@@ -104,8 +115,31 @@ impl Rule {
         })
     }
 
-    /// The file this rule says `path` is a copy of.
-    fn original(&self, path: &NormalPath) -> Option<NormalPath> {
+    /// The files this rule says `path` is a copy of: one, or two for a pattern that starts with a
+    /// dot, since Vim adds no second dot to the swap file of a dot-named file (`.netrc.swp`).
+    fn originals(&self, path: &NormalPath) -> Vec<NormalPath> {
+        let Some((core, base)) = self.split(path) else {
+            return Vec::new();
+        };
+        let mut cores = vec![core.clone()];
+        if matches!(self, Rule::Affix { prefix, .. } if prefix.first() == Some(&b'.')) {
+            let mut dotted = vec![b'.'];
+            dotted.extend_from_slice(&core);
+            cores.push(dotted);
+        }
+        let mut found = Vec::new();
+        for core in cores {
+            let mut original = base.clone();
+            original.extend_from_slice(&core);
+            if let Ok(original) = NormalPath::parse(&original) {
+                found.push(original);
+            }
+        }
+        found
+    }
+
+    /// The name inside the affixes, and the folder in front of the original.
+    fn split(&self, path: &NormalPath) -> Option<(Vec<u8>, Vec<u8>)> {
         let count = path.segment_count();
         let name = path.segment(count.checked_sub(1)?);
         let bytes = path.as_bytes();
@@ -158,9 +192,7 @@ impl Rule {
                 (core, bytes.get(..name_at - PYCACHE.len() - 1)?)
             }
         };
-        let mut original = base.to_vec();
-        original.extend_from_slice(&core);
-        NormalPath::parse(&original).ok()
+        Some((core, base.to_vec()))
     }
 }
 
@@ -173,9 +205,9 @@ pub struct ShadowSet {
 impl Default for ShadowSet {
     /// The shipped patterns alone.
     fn default() -> Self {
-        // The shipped list parses (a test pins it); an empty set is the fail-open fallback of a
-        // list that could not, which that test keeps from ever happening.
-        Self::new(&[]).unwrap_or(Self { rules: Vec::new() })
+        // Setup code: the shipped list parses (a test pins it), and an empty set would be a
+        // fail-open policy, so a list that did not parse stops the process instead.
+        Self::new(&[]).expect("the shipped shadow patterns parse")
     }
 }
 
@@ -204,27 +236,35 @@ impl ShadowSet {
     #[must_use]
     pub fn originals(&self, path: &NormalPath) -> Vec<NormalPath> {
         let mut found: Vec<NormalPath> = Vec::new();
-        let mut frontier: Vec<NormalPath> = vec![path.clone()];
-        for _ in 0..MAX_STEPS {
-            let mut next = Vec::new();
-            for from in &frontier {
-                for rule in &self.rules {
-                    if let Some(original) = rule.original(from)
-                        && original != *path
-                        && !found.contains(&original)
-                        && found.len() < MAX_ORIGINALS
-                    {
-                        found.push(original.clone());
-                        next.push(original);
-                    }
-                }
-            }
-            if next.is_empty() {
+        let mut frontier: Vec<NormalPath> = Vec::new();
+        self.step(path, path, &mut found, &mut frontier);
+        for _ in 1..MAX_STEPS {
+            if frontier.is_empty() {
                 break;
             }
-            frontier = next;
+            for from in mem::take(&mut frontier) {
+                self.step(&from, path, &mut found, &mut frontier);
+            }
         }
         found
+    }
+
+    /// One step: the files `from` copies, added to `found` and to the next `frontier`.
+    fn step(
+        &self,
+        from: &NormalPath,
+        path: &NormalPath,
+        found: &mut Vec<NormalPath>,
+        frontier: &mut Vec<NormalPath>,
+    ) {
+        for rule in &self.rules {
+            for original in rule.originals(from) {
+                if original != *path && !found.contains(&original) && found.len() < MAX_ORIGINALS {
+                    found.push(original.clone());
+                    frontier.push(original);
+                }
+            }
+        }
     }
 }
 
@@ -305,7 +345,8 @@ mod tests {
     fn a_shadow_of_a_shadow_is_followed_a_few_steps_and_no_further() {
         let set = shipped();
         let chain = originals(&set, "p/.a.txt~.swp");
-        assert_eq!(chain, vec!["p/a.txt~".to_owned(), "p/a.txt".to_owned()]);
+        assert_eq!(chain.first().map(String::as_str), Some("p/a.txt~"));
+        assert!(chain.contains(&"p/a.txt".to_owned()), "{chain:?}");
         let deep = originals(&set, "p/a~~~~~~~~");
         assert!(deep.len() <= 3, "{deep:?}");
     }
@@ -314,7 +355,10 @@ mod tests {
     fn a_policy_adds_patterns_with_a_folder_and_never_a_bad_one() {
         let extra = vec![".{}.mine".to_owned(), ".history/{}.old".to_owned()];
         let set = ShadowSet::new(&extra).expect("valid");
-        assert_eq!(originals(&set, "p/.a.mine"), vec!["p/a".to_owned()]);
+        assert_eq!(
+            originals(&set, "p/.a.mine").first().map(String::as_str),
+            Some("p/a")
+        );
         assert_eq!(originals(&set, "p/.history/a.old"), vec!["p/a".to_owned()]);
         for bad in [
             "",
@@ -334,13 +378,62 @@ mod tests {
                 "{bad:?}"
             );
         }
-        let long = format!("{}{{}}", "a".repeat(MAX_SHADOW_PATTERN));
+        // The longest pattern is exactly MAX_SHADOW_PATTERN bytes; one more is refused.
+        let exact = format!("{}{{}}", "a".repeat(MAX_SHADOW_PATTERN - 2));
+        assert_eq!(exact.len(), MAX_SHADOW_PATTERN);
+        assert!(ShadowSet::new(&[exact]).is_ok());
+        let long = format!("{}{{}}", "a".repeat(MAX_SHADOW_PATTERN - 1));
+        assert_eq!(long.len(), MAX_SHADOW_PATTERN + 1);
         assert!(ShadowSet::new(&[long]).is_err());
         let many: Vec<String> = (0..=MAX_SHADOW_EXTRAS)
             .map(|n| format!("{{}}.x{n}"))
             .collect();
         assert!(ShadowSet::new(&many).is_err());
         assert!(ShadowSet::new(&many[..MAX_SHADOW_EXTRAS]).is_ok());
+    }
+
+    #[test]
+    fn the_swap_and_undo_files_of_a_dot_named_secret_name_it_with_its_dot() {
+        // Vim adds no second dot when the name starts with one: `.netrc` is edited through
+        // `.netrc.swp` (T-187, M-137).
+        let set = shipped();
+        for (shadow, original) in [
+            ("home/u/.netrc.swp", "home/u/.netrc"),
+            (".pgpass.swp", ".pgpass"),
+            (".npmrc.un~", ".npmrc"),
+            (".git-credentials.swo", ".git-credentials"),
+            (".pypirc.kate-swp", ".pypirc"),
+        ] {
+            assert!(
+                originals(&set, shadow).contains(&original.to_owned()),
+                "{shadow}"
+            );
+        }
+        let policy = Policy::default();
+        for shadow in [
+            ".netrc.swp",
+            "home/u/.netrc.swp",
+            ".pgpass.swp",
+            ".npmrc.swp",
+            ".git-credentials.swp",
+            ".pypirc.swp",
+            ".netrc.un~",
+            ".netrc~",
+        ] {
+            assert_eq!(
+                policy.class_of(&path(shadow)),
+                PathClass::Secret,
+                "{shadow}"
+            );
+            let python = identity("/usr/bin/python3", 1);
+            assert_eq!(
+                policy
+                    .decide(&python, &path(shadow), Operation::Read)
+                    .verdict,
+                Verdict::Deny,
+                "{shadow}"
+            );
+        }
     }
 
     #[test]
