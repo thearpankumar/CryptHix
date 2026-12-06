@@ -347,6 +347,8 @@ pub(crate) struct Shared {
     pub(crate) tpm: Option<holder_tpm::Device>,
     // What the listener for the machine's sleep is doing, for `status` (M-11).
     pub(crate) sleep_wipe: Mutex<&'static str>,
+    /// How many times the key arenas were released (a lock, a sleep): `status` shows it.
+    pub(crate) key_wipes: std::sync::atomic::AtomicU64,
 }
 
 /// One look at the guard (O4, M-13, M-20): what the root helper says of it and, only while it
@@ -2162,6 +2164,10 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
         ),
         field("tpm_device", Field::Bool(shared.tpm.is_some())),
         field(
+            "key_wipes",
+            Field::Int(shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed)),
+        ),
+        field(
             "sleep_wipe",
             Field::Str(
                 (*shared
@@ -2231,6 +2237,14 @@ pub(crate) fn wipe_all(shared: &Shared) -> secure_mem::Released {
             .expect("the map lock is never poisoned")
             .remove(&uid);
     }
+    release_keys(shared)
+}
+
+/// Unmaps and wipes the key arenas no live key uses, after a lock or before a sleep (M-11).
+fn release_keys(shared: &Shared) -> secure_mem::Released {
+    shared
+        .key_wipes
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     secure_mem::release_key_arenas()
 }
 
@@ -2452,7 +2466,7 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
                     .remove(&uid);
                 // The vault, with its keys, is gone: the arenas no key lives in are unmapped and
                 // wiped, so no secret mapping stays behind a lock (M-11).
-                let _ = secure_mem::release_key_arenas();
+                let _ = release_keys(shared);
             }
             reply
         }
@@ -3273,6 +3287,7 @@ pub fn run_with(
         guard_look: Mutex::new(None),
         tpm,
         sleep_wipe: Mutex::new("starting"),
+        key_wipes: std::sync::atomic::AtomicU64::new(0),
     });
     watch_guard(&shared)?;
     crate::holder_sleep::start(&shared);
@@ -3431,6 +3446,7 @@ mod tests {
             guard_look: Mutex::new(None),
             tpm: None,
             sleep_wipe: Mutex::new("off"),
+            key_wipes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -3725,13 +3741,21 @@ mod tests {
                 if let Ok(Cmd::Lock(reply)) = rx.recv() {
                     drop(key);
                     let _ = reply.send(success(Vec::new()));
+                    true
+                } else {
+                    false
                 }
             })
         };
         let owners = [owner(1000), owner(1001)];
+        let wipes = || shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed);
         let released = wipe_all(&shared);
+        assert_eq!(wipes(), 1, "the arenas were released once");
         for owner in owners {
-            owner.join().expect("the owner ends");
+            assert!(
+                owner.join().expect("the owner ends"),
+                "the owner was told to lock"
+            );
         }
         assert!(
             shared.vaults.lock().expect("lock").is_empty(),
@@ -3752,7 +3776,11 @@ mod tests {
         let one = owner(1000);
         let reply = ask_holder(&shared, Request::Lock);
         assert!(reply.ok, "{reply:?}");
-        one.join().expect("the owner ends");
+        assert!(
+            one.join().expect("the owner ends"),
+            "the lock reached the owner"
+        );
+        assert_eq!(wipes(), 2, "a lock releases the arenas too");
         assert!(shared.vaults.lock().expect("lock").is_empty());
     }
 
@@ -4013,6 +4041,7 @@ mod tests {
             guard_look: Mutex::new(None),
             tpm: None,
             sleep_wipe: Mutex::new("off"),
+            key_wipes: std::sync::atomic::AtomicU64::new(0),
         });
         let _owners = (
             open_slot(&shared, 1000, true),
@@ -4423,6 +4452,7 @@ mod tests {
             guard_look: Mutex::new(None),
             tpm: None,
             sleep_wipe: Mutex::new("off"),
+            key_wipes: std::sync::atomic::AtomicU64::new(0),
         });
         let start = || {
             let (mine, theirs) = UnixStream::pair().expect("pair");

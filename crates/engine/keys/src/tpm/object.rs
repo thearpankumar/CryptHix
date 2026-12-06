@@ -219,6 +219,52 @@ mod tests {
         assert_eq!(failed, Err(TpmError::SignerInvalid));
     }
 
+    /// The chip is the check, not the caller's choice of a signed policy: asked directly for a
+    /// policy that was signed for another boot state, or signed by another signer, it refuses.
+    #[test]
+    fn the_chip_refuses_a_signed_policy_of_another_boot_state_or_another_signer() {
+        use crate::tpm::fake::FakeTpm;
+        let root = KdfKey::random().expect("key");
+        let vault = VaultId::try_from_bytes([7; 16]).expect("id");
+        let id = [9u8; 16];
+        let pcrs = PcrSelection::new(&DEFAULT_PCRS).expect("pcrs");
+        let mut tpm = FakeTpm::new();
+        let (_key, blob) = enrol_object(&mut tpm, &root, &vault, &id, &pcrs, None).expect("enrols");
+        let ask = |tpm: &mut FakeTpm, blob: &TpmBlob, signed: &SignedPolicy| {
+            tpm.unseal(&UnsealRequest {
+                public: &blob.public,
+                private: &blob.private,
+                pcrs: &blob.pcrs,
+                signer: &blob.signer,
+                policy_ref: &blob.policy_ref,
+                signed,
+                pin: None,
+            })
+        };
+        assert!(ask(&mut tpm, &blob, &blob.signed[0]).is_ok(), "this boot");
+        // The same signed policy after a boot that changed PCR 7: PolicyPCR does not match.
+        tpm.extend(7);
+        assert_eq!(
+            ask(&mut tpm, &blob, &blob.signed[0]).err(),
+            Some(TpmError::PolicyFailed)
+        );
+        // The policy of this boot signed by another signer: VerifySignature refuses it.
+        let values = tpm.read_pcrs(&pcrs).expect("reads");
+        let other = PolicySigner::derive(&root, &vault, &[8; 16]).expect("signer");
+        let forged = sign_policy(
+            &pcrs,
+            &values,
+            &id,
+            &other.public_point().expect("point"),
+            |hash| other.sign_digest(hash),
+        )
+        .expect("signed");
+        assert_eq!(
+            ask(&mut tpm, &blob, &forged).err(),
+            Some(TpmError::PolicyFailed)
+        );
+    }
+
     #[test]
     fn an_id_whose_signer_is_not_a_scalar_is_drawn_again_up_to_four_times() {
         let mut draws = 0usize;
