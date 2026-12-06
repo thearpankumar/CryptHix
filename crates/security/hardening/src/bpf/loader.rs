@@ -455,3 +455,50 @@ pub fn check_program(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn folder(name: &str, mode: u32) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crypthix-pin-{name}-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir(&dir).expect("makes");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("chmod");
+        dir
+    }
+
+    /// The pin folder is the guard's lock: a folder others can open, or one on an ordinary disk
+    /// (where a pin is only a file anyone with write access could replace), is refused.
+    #[test]
+    fn a_pin_folder_must_be_private_and_on_the_bpf_file_system() {
+        let open = folder("open", 0o755);
+        let why = check_pin_dir(&open).expect_err("mode 0755");
+        assert!(why.contains("mode 0700"), "{why}");
+        let private = folder("private", 0o700);
+        let why = check_pin_dir(&private).expect_err("not bpffs");
+        assert!(why.contains("bpf file system"), "{why}");
+        let missing = check_pin_dir(&private.join("none")).expect_err("missing");
+        assert_ne!(missing, "");
+        drop(fs::remove_dir_all(open));
+        drop(fs::remove_dir_all(private));
+    }
+
+    /// A program is protected only if root owns it and no one else can write it, and a link is
+    /// no program (T-128).
+    #[test]
+    fn a_protected_program_must_be_root_owned_and_not_a_link() {
+        let dir = folder("prog", 0o700);
+        let mine = dir.join("mine");
+        fs::write(&mine, b"x").expect("writes");
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert!(check_program(&mine).is_err(), "a user's own file");
+        }
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/bin/sh", &link).expect("links");
+        assert!(check_program(&link).is_err(), "a link");
+        assert!(check_program(&dir).is_err(), "a folder");
+        drop(fs::remove_dir_all(dir));
+    }
+}
