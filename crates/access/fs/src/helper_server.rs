@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use crypthix_api::fds;
 use crypthix_hardening::peer;
 
+use crate::guard_proto::{GuardQueries, Query, encode_record, encode_status};
 use crate::helper_proto::{MAX_REPLY, MAX_REQUEST, Operation, Request, Status};
 use crate::mountpoint::open_mountpoint;
 use crate::mounts::{MountOps, UnmountError};
@@ -93,6 +94,37 @@ pub fn admit(stream: &UnixStream, config: &HelperConfig) -> Result<Peer, Status>
     })
 }
 
+/// The answer to a question about the guard: the status byte and the payload.
+fn answer_query(body: &[u8], guard: Option<&mut dyn GuardQueries>) -> Vec<u8> {
+    let with = |status: Status, payload: Vec<u8>| [vec![status.code()], payload].concat();
+    let Ok(query) = Query::decode(body) else {
+        return with(Status::BadRequest, Vec::new());
+    };
+    let Some(guard) = guard else {
+        return match query {
+            Query::GuardStatus => with(
+                Status::Ok,
+                encode_status(false, "the root helper has no BPF guard"),
+            ),
+            _ => with(Status::NoGuard, Vec::new()),
+        };
+    };
+    match query {
+        Query::GuardStatus => {
+            let (whole, reason) = guard.guard_status();
+            with(Status::Ok, encode_status(whole, &reason))
+        }
+        Query::ExecRecord { tgid, start_ticks } => match guard.exec_record(tgid, start_ticks) {
+            Ok(record) => with(Status::Ok, encode_record(record.as_ref())),
+            Err(_) => with(Status::NoGuard, Vec::new()),
+        },
+        Query::Telemetry => match guard.telemetry() {
+            Ok(snapshot) => with(Status::Ok, snapshot.to_bytes()),
+            Err(_) => with(Status::NoGuard, Vec::new()),
+        },
+    }
+}
+
 /// The helper: the checks, and the system calls behind a [`MountOps`].
 pub struct Helper<M> {
     config: HelperConfig,
@@ -147,12 +179,27 @@ impl<M: MountOps> Helper<M> {
         }
     }
 
-    /// Takes one request from `stream` and answers it.
+    /// [`serve_with`](Self::serve_with) for a helper with no BPF guard.
     ///
     /// # Errors
     ///
     /// The connection's error, or a frame over the limit; the caller drops the connection.
     pub fn serve(&mut self, stream: &UnixStream) -> io::Result<()> {
+        self.serve_with(stream, None)
+    }
+
+    /// Takes one request from `stream` and answers it. A question about the BPF guard is
+    /// answered from `guard` (none: the helper has no guard), after the same check of the peer
+    /// as a mount; a stranger's bytes are not read.
+    ///
+    /// # Errors
+    ///
+    /// The connection's error, or a frame over the limit; the caller drops the connection.
+    pub fn serve_with(
+        &mut self,
+        stream: &UnixStream,
+        guard: Option<&mut dyn GuardQueries>,
+    ) -> io::Result<()> {
         let mut mounted: Option<(u32, Vec<u8>)> = None;
         let reply = match admit(stream, &self.config) {
             // A stranger's bytes are not read.
@@ -161,6 +208,9 @@ impl<M: MountOps> Helper<M> {
                 let (body, descriptors) = fds::recv_frame(stream, MAX_REQUEST, 0)
                     .map_err(|_| io::Error::other("a frame the helper does not take"))?;
                 debug_assert!(descriptors.is_empty());
+                if Query::is_query(&body) {
+                    return fds::send_frame(stream, &answer_query(&body, guard), &[]);
+                }
                 match Request::decode(&body) {
                     Ok(request) => {
                         let reply = self.handle(&peer, &request);

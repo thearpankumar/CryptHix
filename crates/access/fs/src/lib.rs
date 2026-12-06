@@ -21,6 +21,10 @@ pub mod decision;
 pub mod errno;
 #[cfg(all(target_os = "linux", feature = "server"))]
 pub mod fuse;
+#[cfg(target_os = "linux")]
+pub mod guard_client;
+#[cfg(target_os = "linux")]
+pub mod guard_proto;
 pub mod handlers;
 #[cfg(target_os = "linux")]
 pub mod helper_client;
