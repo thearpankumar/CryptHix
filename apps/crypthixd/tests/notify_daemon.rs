@@ -175,10 +175,52 @@ fn a_user_with_no_list_has_no_notice_line_and_a_notifier_that_is_stuck_never_hol
     assert!(client.call(&Request::Log, &[]).expect("answers").ok);
     assert!(client.call(&Request::Verify, &[]).expect("answers").ok);
     assert!(
-        started.elapsed() < Duration::from_secs(60),
+        started.elapsed() < Duration::from_secs(20),
         "a stuck destination must not slow the vault"
     );
     let status = client.call(&Request::Status, &[]).expect("answers");
     assert!(text(&status.fields, "notify").is_some(), "{status:?}");
+    drop(stuck);
+}
+
+/// M-31: a flood of events at a destination that never answers is all kept in its outbox and
+/// none of it holds up the vault. (The drop path, with a notifier that takes nothing, is tested
+/// in the key holder's `notice_sites`; the outbox is larger than any flood a vault can make.)
+#[test]
+fn a_flood_at_a_stuck_destination_is_all_queued_and_never_holds_up_the_vault() {
+    if !common::can_run("a_flood_at_a_stuck_destination_is_all_queued_and_never_holds_up_the_vault")
+    {
+        return;
+    }
+    let stuck = TcpListener::bind("127.0.0.1:0").expect("binds");
+    let env = make_store("notify-flood", me());
+    write_list(&env, stuck.local_addr().expect("address").port());
+    let server = serve();
+    let ca = env.root.parent().expect("base").join("ca.der");
+    fs::write(&ca, &server.ca).expect("ca");
+    let daemon = spawn_with(&env, &["--test-ca", ca.to_str().expect("utf8")]);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let started = Instant::now();
+    for _ in 0..60 {
+        let rotated = client.call(&Request::Rotate, &[]).expect("answers");
+        assert!(rotated.ok, "{}", rotated.message);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the flood must not slow the vault"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = client.call(&Request::Status, &[]).expect("answers");
+        let line = text(&status.fields, "notify").expect("the line");
+        if line.contains("60 queued") {
+            assert!(line.contains("0 delivered"), "{line}");
+            assert!(line.contains("0 dropped"), "{line}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{line}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     drop(stuck);
 }
