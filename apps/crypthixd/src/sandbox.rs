@@ -641,14 +641,31 @@ mod tests {
             .spawn()
             .expect("a caller");
         let pid = caller.id();
-        // Until the child has run `exec` its program is still this test's, and its environment
-        // changes under the resolver's second look.
-        for _ in 0..500 {
-            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
-            if exe.ends_with("sleep") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        // `spawn` returns while the child is still inside `exec`: the kernel names the new program
+        // before it lays out the command line and the environment, which the resolver reads again
+        // at its end and would find changed. Wait until all of them are the new program's, and
+        // the process is in its sleep; it yields and does not sleep, with a bound.
+        let settled = || {
+            let read = |name: &str| std::fs::read(format!("/proc/{pid}/{name}")).ok();
+            let stat = crypthix_policy::identity::ProcStat::parse(&read("stat")?).ok()?;
+            let [_, _, _, arg_start, arg_end, env_start, env_end] = stat.exec_layout;
+            let environ = read("environ")?;
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            Some(
+                stat.state == b'S'
+                    && exe.ends_with("sleep")
+                    && read("cmdline")? == b"sleep\x0030\x00"
+                    && arg_end - arg_start == 9
+                    && env_end - env_start == environ.len() as u64,
+            )
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while settled() != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the caller never settled"
+            );
+            std::thread::yield_now();
         }
         let (ours, theirs) = UnixStream::pair().expect("pair");
         // The inspector: this thread's sibling, in no Landlock domain.
