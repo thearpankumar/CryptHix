@@ -62,8 +62,13 @@ fn a_new_vault_opens_with_its_passphrase_and_with_its_recovery_sheet_and_not_oth
     let pass = passphrase("correct horse battery staple");
     let made = create_vault(&backend, &params(&pass, 1, 1)).expect("creates");
     let files = backend.files();
-    assert_eq!(files.len(), 4, "signing key, slot, keyring and epoch file");
+    assert_eq!(
+        files.len(),
+        5,
+        "signing key, log key, slot, keyring and epoch file"
+    );
     assert!(files.contains_key(&StoreKey::VaultSigningKey));
+    assert!(files.contains_key(&StoreKey::LogKey));
 
     let id = made.unlocked.vault_id;
     let by_pass = unlock(
@@ -366,7 +371,7 @@ fn rotation_reads_and_writes_the_same_whatever_the_size_of_the_vault() {
         rotate_root(&counting_new, &old.unlocked, &params(&new_pass, 2, 2)).expect("rotates");
         let elapsed = started.elapsed();
         // `rotate_root` is given no backend of the old vault, so it cannot read a shard of it;
-        // the new store sees only the four key files.
+        // the new store sees only the five key files.
         assert_eq!(counting_new.shard_reads.load(Ordering::SeqCst), 0);
         assert_eq!(counting_new.lists.load(Ordering::SeqCst), 0);
         (
@@ -382,7 +387,10 @@ fn rotation_reads_and_writes_the_same_whatever_the_size_of_the_vault() {
 
         "rotation of a vault of 1,000 and of 1,000,000 shards: {small_puts} and {large_puts} writes, {small_bytes} and {large_bytes} bytes, {small_time:?} and {large_time:?}"
     ).expect("stdout");
-    assert_eq!(small_puts, 4);
+    assert_eq!(
+        small_puts, 5,
+        "signing key, log key, slot, keyring and epoch file"
+    );
     assert_eq!(large_puts, small_puts, "the number of writes");
     let (low, high) = (small_bytes * 9 / 10, small_bytes * 11 / 10);
     assert!(
