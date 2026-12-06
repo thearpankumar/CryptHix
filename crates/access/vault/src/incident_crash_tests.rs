@@ -172,3 +172,40 @@ fn a_crash_at_every_step_of_an_incident_open_and_close_leaves_holds_that_agree_w
     })
     .unwrap_or_else(|message| panic!("{message}"));
 }
+
+fn tally(until: u64) -> Tally {
+    Tally {
+        anomalies: 1,
+        first: until,
+        last_until: until,
+        ..Tally::default()
+    }
+}
+
+#[test]
+fn the_tally_keeps_at_most_the_newest_offenders_and_none_older_than_the_window() {
+    let mut index = Index::default();
+    let now = NOW + 2 * RETENTION_SECS;
+    let count = MAX_TALLIES + 5;
+    for n in 0..count {
+        let mut key = [0_u8; 32];
+        key[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        index.tally.insert(key, tally(now - 100 + n as u64 % 50));
+    }
+    index
+        .tally
+        .insert([0xff; 32], tally(now - RETENTION_SECS - 1));
+    index.prune(now);
+    assert_eq!(
+        index.tally.len(),
+        MAX_TALLIES,
+        "the most, and the old one is gone"
+    );
+    assert!(!index.tally.contains_key(&[0xff; 32]));
+    // At the exact edge the entry stays, one second older it goes.
+    let mut edge = Index::default();
+    edge.tally.insert([1; 32], tally(now - RETENTION_SECS));
+    edge.tally.insert([2; 32], tally(now - RETENTION_SECS - 1));
+    edge.prune(now);
+    assert!(edge.tally.contains_key(&[1; 32]) && !edge.tally.contains_key(&[2; 32]));
+}

@@ -12,7 +12,7 @@ use crypthix_guard::incident::{
 use crypthix_log::{
     ACTION_REVOKE, ACTION_ROLLBACK, ACTION_ROTATE, ACTION_UNFREEZE, AdminRecord, DenySummary,
     Draft, Entry, IncidentClose, IncidentOpen, IncidentRecord, KIND_APPROVAL, KIND_GUARD_ALERT,
-    KIND_INCIDENT, KIND_RESTORE, MAX_ACTION_SEQS, OP_RESPONSE_FREEZE_TREE,
+    KIND_INCIDENT, KIND_POLICY_CHANGE, KIND_RESTORE, MAX_ACTION_SEQS, OP_RESPONSE_FREEZE_TREE,
     OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_REVOKE, OP_RESPONSE_ROTATE, Presence, ProtectedAction,
     RestoreRecord, Trigger,
 };
@@ -220,8 +220,11 @@ impl Index {
     /// [`MAX_TALLIES`] offenders. An open incident is never dropped: it holds snapshots.
     fn prune(&mut self, now: u64) {
         let cutoff = now.saturating_sub(RETENTION_SECS);
-        self.incidents
-            .retain(|_, info| info.closed.is_none() || info.time >= cutoff);
+        self.incidents.retain(|_, info| {
+            info.closed
+                .as_ref()
+                .is_none_or(|closed| closed.time >= cutoff)
+        });
         let closed: Vec<u64> = self
             .incidents
             .iter()
@@ -474,22 +477,18 @@ fn classify(
             let summary = DenySummary::decode(&entry.details).ok()?;
             let of_offender =
                 is_anomaly_of(offender, &summary.program, &summary.tree, summary.operation);
+            if !of_offender {
+                return None;
+            }
             if seq > id && summary.operation == OP_RESPONSE_ROTATE {
                 action = ACTION_ROTATE;
-            } else if !of_offender {
-                return None;
             }
             operation = summary.operation;
             count = summary.count;
-            if of_offender {
-                tree.insert(summary.program);
-                tree.extend(summary.tree.iter().copied());
-                if seq > id && summary.operation == OP_RESPONSE_REVOKE {
-                    action = ACTION_REVOKE;
-                }
-                while tree.len() > MAX_TREE {
-                    tree.pop_last();
-                }
+            tree.insert(summary.program);
+            tree.extend(summary.tree.iter().copied());
+            while tree.len() > MAX_TREE {
+                tree.pop_last();
             }
         }
         KIND_INCIDENT => {
@@ -504,6 +503,16 @@ fn classify(
             }
             action = ACTION_ROLLBACK;
         }
+        KIND_POLICY_CHANGE if seq > id => {
+            let change = AdminRecord::decode(&entry.details).ok()?;
+            if change.action != ProtectedAction::PolicyTighten
+                || change.presence == Presence::None
+                || change.subject_program != Some(*offender)
+            {
+                return None;
+            }
+            action = PRESENT_TIGHTENING;
+        }
         KIND_APPROVAL if seq > id => {
             let approval = AdminRecord::decode(&entry.details).ok()?;
             if approval.action != ProtectedAction::Unfreeze
@@ -517,6 +526,11 @@ fn classify(
     }
     Some((operation, count, action))
 }
+
+/// What `classify` says of a tightening of the policy for the offender with presence: it is a
+/// revocation of the incident only when the summary of operation 25 follows it in the same
+/// commit, which `detail_of` checks. Not a bit of a report.
+const PRESENT_TIGHTENING: u8 = 0x80;
 
 /// The programs of an incident's tree a view lists, the smallest hashes.
 const MAX_TREE: usize = 32;
@@ -542,6 +556,7 @@ fn detail_of(
     let mut action_seqs: Vec<u64> = Vec::new();
     let mut lifted = false;
     let mut vault_frozen: Option<bool> = None;
+    let mut revoked_at: Option<u64> = None;
     walk_chain_until(backend, opened, &mut |entry| {
         let seq = entry.seq.get();
         if seq < id && entry.time.saturating_add(SLACK_SECS) < info.open.first_anomaly {
@@ -551,6 +566,18 @@ fn detail_of(
         else {
             return ControlFlow::Continue(());
         };
+        let mut action = action;
+        if operation == OP_RESPONSE_REVOKE {
+            revoked_at = Some(seq);
+        }
+        if action == PRESENT_TIGHTENING {
+            // The summary of the revocation is the entry right after the tightening.
+            action = if revoked_at == Some(seq + 1) {
+                ACTION_REVOKE
+            } else {
+                0
+            };
+        }
         if action == ACTION_UNFREEZE
             && AdminRecord::decode(&entry.details).is_ok_and(|a| a.subject_program.is_none())
         {

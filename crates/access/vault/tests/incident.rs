@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use crypthix_crypto::argon2id::KdfParams;
 use crypthix_crypto::key::Passphrase;
-use crypthix_guard::incident::{ALERT_THRESHOLD, MAX_OPEN, MAX_TIMELINE};
+use crypthix_guard::incident::{
+    ALERT_THRESHOLD, MAX_OPEN, MAX_OPEN_ALERTS, MAX_TIMELINE, RETENTION_SECS,
+};
 use crypthix_guard::path_hash;
 use crypthix_keys::Credential;
 use crypthix_log::{
@@ -483,4 +485,137 @@ fn the_open_entry_and_its_holds_land_in_one_root() {
         lines.iter().find(|l| l.seq == close.seq).unwrap().root_seq,
         after + 1
     );
+}
+
+#[test]
+fn alerts_alone_leave_places_for_a_freeze_and_the_owner_is_told_what_was_withheld() {
+    let (path, id) = make("flood");
+    let mut vault = held(&path, &id);
+    commit(&mut vault, NOW + 10, vec![put("a", b"a", 0o644)]);
+    vault
+        .snapshot_create(NOW + 100, SnapshotOrigin::Timer)
+        .unwrap();
+    let programs = u8::try_from(MAX_OPEN_ALERTS + 3).unwrap();
+    for program in 1..=programs {
+        for n in 0..ALERT_THRESHOLD {
+            alert(&mut vault, NOW + 1_000 + n, [program; 32], 14);
+        }
+    }
+    let opened = vault.incident_open_due(NOW + 2_000).unwrap();
+    assert_eq!(
+        opened.len(),
+        MAX_OPEN_ALERTS,
+        "alerts take at most their share"
+    );
+    assert_eq!(vault.incidents_withheld(), 3, "and the rest is told");
+    // Freezes still open: the places the alerts could not take.
+    for n in 0..u8::try_from(MAX_OPEN - MAX_OPEN_ALERTS).unwrap() + 2 {
+        freeze(&mut vault, NOW + 2_100 + u64::from(n), [0xa0 + n; 32]);
+    }
+    let more = vault.incident_open_due(NOW + 3_000).unwrap();
+    assert_eq!(more.len(), MAX_OPEN - MAX_OPEN_ALERTS);
+    assert_eq!(vault.incidents(NOW + 3_000).unwrap().len(), MAX_OPEN);
+    assert_eq!(vault.incidents_withheld(), 3 + 2);
+    // Closing one makes room: the withheld ones open at the next flush.
+    vault
+        .incident_close(opened[0], NOW + 3_100, Presence::Passphrase)
+        .unwrap();
+    assert_eq!(vault.incident_open_due(NOW + 3_200).unwrap().len(), 1);
+}
+
+#[test]
+fn an_open_incident_older_than_the_window_is_found_again_after_a_restart() {
+    let (vault, path, id) = attacked_in("restart");
+    let mut vault = vault;
+    let opened = vault.incident_open_due(NOW + 3_200).unwrap()[0];
+    drop(vault);
+    // Much later a new key holder with no index reads the log: the open incident is still there
+    // and still holds its snapshots; a closed one of the same age is not listed.
+    let mut again = held(&path, &id);
+    let later = NOW + 3_200 + 2 * RETENTION_SECS;
+    let list = again.incidents(later).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, opened);
+    assert!(list[0].closed.is_none());
+    assert_eq!(again.snapshot_holds().len(), 2);
+    assert_eq!(again.incident_info(opened, later).unwrap().id, opened);
+    again
+        .incident_close(opened, later + 1, Presence::Passphrase)
+        .unwrap();
+    assert_eq!(
+        again.incidents(later + 2).unwrap().len(),
+        1,
+        "closed inside the window"
+    );
+    assert_eq!(
+        again.incidents(later + 2 + RETENTION_SECS).unwrap().len(),
+        0,
+        "a closed one leaves with the window"
+    );
+}
+
+/// A revocation as the key holder writes it: the tightening and the summary in one commit.
+fn revocation(vault: &mut HeldVault, now: u64, presence: Presence) {
+    let tighten = crypthix_log::AdminRecord {
+        action: crypthix_log::ProtectedAction::PolicyTighten,
+        answer: None,
+        presence,
+        approver_uid: 1000,
+        approver_program: [0; 32],
+        subject_program: Some(OFFENDER),
+        subject_path: None,
+        operation: None,
+        policy: Some([5; 32]),
+        previous_policy: Some([4; 32]),
+        taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
+    };
+    let summary = DenySummary {
+        program: OFFENDER,
+        path: [0; 32],
+        operation: crypthix_log::OP_RESPONSE_REVOKE,
+        count: 1,
+        since: now,
+        until: now,
+        tree: Vec::new(),
+    };
+    vault
+        .append_log(
+            vec![
+                Draft {
+                    kind: crypthix_log::KIND_POLICY_CHANGE,
+                    details: tighten.encode().unwrap(),
+                },
+                Draft {
+                    kind: KIND_GUARD_ALERT,
+                    details: summary.encode().unwrap(),
+                },
+            ],
+            now,
+        )
+        .unwrap();
+}
+
+#[test]
+fn only_a_revocation_with_presence_is_credited_and_a_forged_number_costs_nothing() {
+    let mut vault = attacked("revoke");
+    let id = vault.incident_open_due(NOW + 3_200).unwrap()[0];
+    // The playbook's own withdrawal has no presence: it is no action of the owner's.
+    revocation(&mut vault, NOW + 3_300, Presence::None);
+    assert_eq!(vault.incident_detail(id, NOW + 3_400).unwrap().actions, 0);
+    revocation(&mut vault, NOW + 3_350, Presence::Passphrase);
+    let detail = vault.incident_detail(id, NOW + 3_400).unwrap();
+    assert_eq!(detail.actions, crypthix_log::ACTION_REVOKE);
+    assert_eq!(detail.action_seqs.len(), 1);
+    let before = (vault.summary(), texts(&vault));
+    for forged in [0, id + 1, id + 1_000, u64::MAX] {
+        assert!(matches!(
+            vault.incident_info(forged, NOW + 3_500),
+            Err(VaultError::NotFound(_))
+        ));
+        assert!(vault.incident_detail(forged, NOW + 3_500).is_err());
+    }
+    assert_eq!((vault.summary(), texts(&vault)), before);
 }
