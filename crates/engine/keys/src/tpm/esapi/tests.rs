@@ -372,6 +372,21 @@ fn relay(target: u16) -> (u16, Arc<Mutex<Vec<u8>>>) {
     (port, log)
 }
 
+/// The salt key (`tpmKey`) of every `StartAuthSession` in `wire`: tag 0x8001, a size, command code
+/// 0x00000176 and the handle. A salted session names the storage primary, an unsalted one
+/// `TPM_RH_NULL` (0x40000007), whose session key the nonces alone give to anyone on the bus.
+fn salt_handles(wire: &[u8]) -> Vec<u32> {
+    let mut handles = Vec::new();
+    for at in 0..wire.len().saturating_sub(14) {
+        if wire[at..at + 2] == [0x80, 0x01] && wire[at + 6..at + 10] == [0, 0, 0x01, 0x76] {
+            handles.push(u32::from_be_bytes(
+                wire[at + 10..at + 14].try_into().expect("4"),
+            ));
+        }
+    }
+    handles
+}
+
 fn contains(haystack: &[u8], needle: &[u8; 32]) -> bool {
     haystack.windows(32).any(|window| window == needle)
 }
@@ -397,6 +412,14 @@ fn the_key_and_the_pin_cross_the_bus_only_inside_encrypted_parameters() {
         let seen = log.lock().expect("log").clone();
         assert_ne!(seen.len(), 0);
         let (key_seen, pin_seen) = (contains(&seen, &key_bytes), contains(&seen, &pin_bytes));
+        // The commands that carry `K` or the PIN (`Create` and the two unseals of this test) run
+        // in salted sessions. Those that start with no salt (the storage primary's creation and
+        // the loads) carry public templates and handles only.
+        let salted = salt_handles(&seen)
+            .into_iter()
+            .filter(|handle| *handle != 0x4000_0007)
+            .count();
+        assert!(salted >= 3, "only {salted} salted sessions seen");
         if protected {
             assert!(!key_seen, "the key crossed the bus in clear");
             assert!(!pin_seen, "the PIN crossed the bus in clear");
