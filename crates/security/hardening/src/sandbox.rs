@@ -23,6 +23,9 @@ pub enum Extra {
     /// `execve`, `wait4`, `waitid` and `kill`, and `clone` of a process in no new namespace:
     /// the decider, which runs `pkcheck`. Landlock still decides which file may be run.
     StartProgram,
+    /// `sendmmsg` and `recvmmsg`: the resolver's parallel queries. With
+    /// [`Profile::internet_sockets`], the one process that has the network (the webhook sender).
+    Network,
 }
 
 impl Extra {
@@ -32,6 +35,7 @@ impl Extra {
             Extra::DescriptorAttributes => &[libc::SYS_fgetxattr],
             Extra::Mounting => &[libc::SYS_mount, libc::SYS_umount2, libc::SYS_openat2],
             Extra::Bpf => &[libc::SYS_bpf],
+            Extra::Network => &[libc::SYS_sendmmsg, libc::SYS_recvmmsg],
             Extra::StartProgram => &[
                 libc::SYS_execve,
                 libc::SYS_wait4,
@@ -54,6 +58,9 @@ pub struct Profile {
     pub extra: &'static [Extra],
     /// Whether the process may make a socket of its own (a Unix socket only).
     pub unix_sockets: bool,
+    /// Whether the process may make `AF_INET` and `AF_INET6` sockets: only the webhook sender
+    /// (M-164).
+    pub internet_sockets: bool,
     /// Refuse to start where Landlock is not fully available (the unit or config says so).
     pub require_landlock: bool,
 }
@@ -117,7 +124,7 @@ pub fn apply(profile: &Profile) -> Result<Applied, String> {
         .flat_map(|e| e.calls())
         .copied()
         .collect();
-    crate::seccomp::allow_only(&calls, profile.unix_sockets)
+    crate::seccomp::allow_only_with(&calls, profile.unix_sockets, profile.internet_sockets)
         .map_err(|e| format!("{}: {e}", profile.name))?;
     Ok(Applied {
         landlock,
@@ -200,6 +207,7 @@ mod tests {
             }),
             extra: &[],
             unix_sockets,
+            internet_sockets: false,
             require_landlock,
         }
     }
@@ -259,6 +267,32 @@ mod tests {
     }
 
     #[test]
+    fn a_process_with_the_network_reaches_loopback_over_tcp_and_still_no_other_family_or_program() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let mut given = profile(
+                /* unix_sockets */ false, /* require_landlock */ false,
+            );
+            given.internet_sockets = true;
+            given.disk.as_mut().expect("disk").connect_tcp = true;
+            given.extra = &[Extra::Network];
+            apply(&given).expect("applies");
+            std::net::TcpStream::connect(address).expect("TCP to loopback is allowed");
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP, which a resolver uses");
+            let unix = socket(AddressFamily::UNIX, SocketType::STREAM, None);
+            assert_eq!(unix.expect_err("refused"), Errno::PERM);
+            let raw = socket(AddressFamily::NETLINK, SocketType::RAW, None);
+            assert_eq!(raw.expect_err("refused"), Errno::PERM);
+            let packet = socket(AddressFamily::PACKET, SocketType::RAW, None);
+            assert_eq!(packet.expect_err("refused"), Errno::PERM);
+            assert!(std::process::Command::new("/bin/true").spawn().is_err());
+        })
+        .join()
+        .expect("the sandboxed thread");
+    }
+
+    #[test]
     fn a_profile_that_requires_landlock_refuses_where_it_is_missing_and_never_runs_weaker() {
         std::thread::spawn(|| {
             let abi = landlock::abi_version();
@@ -310,6 +344,7 @@ mod tests {
             Extra::Mounting,
             Extra::Bpf,
             Extra::StartProgram,
+            Extra::Network,
         ];
         for each in all {
             match each {
@@ -317,7 +352,8 @@ mod tests {
                 | Extra::DescriptorAttributes
                 | Extra::Mounting
                 | Extra::Bpf
-                | Extra::StartProgram => {}
+                | Extra::StartProgram
+                | Extra::Network => {}
             }
         }
         all.to_vec()
@@ -332,7 +368,7 @@ mod tests {
             .flat_map(|e| e.calls())
             .copied()
             .collect();
-        let program = crate::seccomp::allowlist_program(&calls, true).expect("builds");
+        let program = crate::seccomp::allowlist_program_with(&calls, true, true).expect("builds");
         // BASE, the extras, the architecture and x32 checks, the clone and socket checks, and
         // four exits: under 255 instructions would not be the limit (the jump is relative to
         // each call's own place), so the farthest call is what is checked.

@@ -32,9 +32,11 @@ fn child() -> ExitCode {
             read: vec!["/".into()],
             read_execute: Vec::new(),
             read_write: vec![std::env::temp_dir()],
+            connect_tcp: false,
         }),
         extra: &[Extra::WaitForChildren],
         unix_sockets: true,
+        internet_sockets: false,
         require_landlock: false,
     };
     let start = Instant::now();

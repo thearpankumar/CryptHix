@@ -40,6 +40,9 @@ pub enum Role {
     MountProcess,
     /// Reads callers' identities from `/proc` for the mount's policy.
     Decider,
+    /// Sends the notices of webhooks and the SIEM bridge (M4): the one process with the
+    /// network, and with no key but the destinations' own, no store and no vault (M-164).
+    Notifier,
 }
 
 /// The calls the decider adds: the extended attributes of the executable it holds open (the IMA
@@ -55,6 +58,22 @@ const ELF_INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
 #[cfg(target_arch = "aarch64")]
 const ELF_INTERPRETER: &str = "/lib/ld-linux-aarch64.so.1";
 
+/// The calls the notifier adds: the resolver's parallel queries.
+const NOTIFIER_CALLS: &[Extra] = &[Extra::Network];
+
+/// What the notifier may read besides its outbox: the resolver's configuration and the
+/// libraries a name lookup loads (`/etc/resolv.conf`, `hosts`, `nsswitch.conf`, the NSS
+/// modules). shortcut: whole `/etc` and the library folders, since a distribution picks the
+/// modules; narrow them if a system's lookup is shown to need less.
+const NOTIFIER_READS: &[&str] = &["/etc", "/usr/lib", "/usr/lib64", "/lib", "/lib64"];
+
+/// The folder of the notifier's queues, one folder for each user and destination below it
+/// (`<store>/outbox`). The front makes it; it is the only part of the store the notifier reaches.
+#[must_use]
+pub fn outbox_dir(store_root: &Path) -> PathBuf {
+    store_root.join("outbox")
+}
+
 /// The calls the front adds: it waits for the processes it started.
 const FRONT_CALLS: &[Extra] = &[Extra::WaitForChildren];
 
@@ -67,6 +86,7 @@ impl Role {
             Role::KeyHolder => "the key holder",
             Role::MountProcess => "the mount process",
             Role::Decider => "the decider",
+            Role::Notifier => "the notifier",
         }
     }
 }
@@ -140,12 +160,21 @@ pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Re
             disk.read_write.extend(vault_configs(store_root));
             ("the decider", DECIDER_CALLS, true)
         }
+        Role::Notifier => {
+            // Its own folder of queues and what a name lookup reads: the resolver's files and
+            // the libraries it loads. Not the store, not a vault, not `/proc`, and no program.
+            disk.read_write.push(outbox_dir(store_root));
+            disk.read.extend(NOTIFIER_READS.iter().map(PathBuf::from));
+            disk.connect_tcp = true;
+            ("the notifier", NOTIFIER_CALLS, false)
+        }
     };
     Profile {
         name,
         disk: Some(disk),
         extra,
         unix_sockets,
+        internet_sockets: role == Role::Notifier,
         require_landlock: require.landlock,
     }
 }
@@ -332,6 +361,116 @@ mod tests {
                 &fs::read("/etc/hostname").expect_err("system files")
             ));
         });
+    }
+
+    /// The sender's grants, stated exactly (M-164): it reads `/etc` and the libraries a name
+    /// lookup loads, writes the outbox folder and nothing else, and has the network: TCP to any
+    /// port, UDP for a resolver, no other family, no program and no listening socket.
+    #[test]
+    fn the_notifier_writes_only_its_outbox_and_has_the_network_and_nothing_else() {
+        use rustix::net::{AddressFamily, SocketType, socket};
+        if !landlock_here(
+            "the_notifier_writes_only_its_outbox_and_has_the_network_and_nothing_else",
+        ) {
+            return;
+        }
+        let s = scratch("notifier");
+        fs::create_dir_all(outbox_dir(&s.root)).expect("outbox");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        let (root, outside) = (s.root.clone(), s.outside.clone());
+        sandboxed(Role::Notifier, &s, move || {
+            let outbox = outbox_dir(&root);
+            fs::create_dir(outbox.join("1000")).expect("makes a folder in the outbox");
+            fs::write(outbox.join("1000/job"), b"j").expect("writes the outbox");
+            fs::rename(outbox.join("1000/job"), outbox.join("1000/done")).expect("renames");
+            fs::remove_file(outbox.join("1000/done")).expect("removes");
+            // The store, the vaults and every other place are not its to read or write.
+            assert!(refused(
+                &fs::read(root.join("file")).expect_err("the store")
+            ));
+            assert!(refused(
+                &fs::write(root.join("x"), b"x").expect_err("the store")
+            ));
+            assert!(refused(
+                &fs::write(outside.join("x"), b"x").expect_err("elsewhere")
+            ));
+            assert!(refused(
+                &fs::read(outside.join("file")).expect_err("elsewhere")
+            ));
+            assert!(refused(&fs::read_dir("/proc/self").expect_err("no /proc")));
+            // A name lookup: `/etc/hosts` and the resolver's files are readable.
+            assert!(fs::read("/etc/hosts").is_ok() || !Path::new("/etc/hosts").exists());
+            std::net::TcpStream::connect(address).expect("TCP to any port");
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP for the resolver");
+            let unix = socket(AddressFamily::UNIX, SocketType::STREAM, None);
+            assert!(unix.is_err(), "a Unix socket of its own");
+            let listening = std::net::TcpListener::bind("127.0.0.1:0");
+            assert!(listening.is_err(), "it may not listen");
+            assert!(std::process::Command::new("/bin/true").spawn().is_err());
+        });
+    }
+
+    #[test]
+    fn the_notifier_is_the_only_role_with_the_network() {
+        use rustix::net::{AddressFamily, SocketType, socket};
+        for (role, may) in [
+            (Role::Notifier, true),
+            (Role::Front, false),
+            (Role::KeyHolder, false),
+            (Role::MountProcess, false),
+            (Role::Decider, false),
+        ] {
+            let s = scratch("network");
+            sandboxed(role, &s, move || {
+                let made = socket(AddressFamily::INET, SocketType::STREAM, None);
+                assert_eq!(made.is_ok(), may, "{role:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn the_notifier_holds_no_key_slot_and_no_store_path_in_its_profile() {
+        let given = profile(
+            Role::Notifier,
+            Path::new("/var/lib/crypthix"),
+            None,
+            Require::default(),
+        );
+        let disk = given.disk.expect("a disk profile");
+        assert_eq!(
+            disk.read_write,
+            vec![PathBuf::from("/var/lib/crypthix/outbox")]
+        );
+        assert!(
+            disk.read
+                .iter()
+                .chain(&disk.read_execute)
+                .all(|path| !path.starts_with("/var/lib/crypthix")),
+            "{:?}",
+            disk.read
+        );
+        assert_eq!(disk.read_execute, Vec::<PathBuf>::new());
+        assert!(given.internet_sockets && disk.connect_tcp && !given.unix_sockets);
+        for other in [
+            Role::Front,
+            Role::KeyHolder,
+            Role::MountProcess,
+            Role::Decider,
+        ] {
+            let other = profile(
+                other,
+                Path::new("/var/lib/crypthix"),
+                None,
+                Require::default(),
+            );
+            assert!(!other.internet_sockets, "{}", other.name);
+            assert!(
+                !other.disk.is_some_and(|disk| disk.connect_tcp),
+                "{}",
+                other.name
+            );
+        }
     }
 
     #[test]

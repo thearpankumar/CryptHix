@@ -304,6 +304,22 @@ pub fn allowlist_program(
     extra: &[libc::c_long],
     unix_sockets: bool,
 ) -> Result<Vec<libc::sock_filter>, String> {
+    allowlist_program_with(extra, unix_sockets, false)
+}
+
+/// [`allowlist_program`] that may also let `socket` make an `AF_INET` or `AF_INET6` socket
+/// (`internet_sockets`: the webhook sender, the one process with the network, M-164). The
+/// filter reads the family only; a raw or packet socket needs `CAP_NET_RAW`, which no process
+/// of the daemon holds.
+///
+/// # Errors
+///
+/// A jump that does not fit (too many calls).
+pub fn allowlist_program_with(
+    extra: &[libc::c_long],
+    unix_sockets: bool,
+    internet_sockets: bool,
+) -> Result<Vec<libc::sock_filter>, String> {
     // Layout: arch check, x32 check, one `JEQ` for each plain call, the argument-checked calls,
     // then four exits. A jump to an exit is relative and a byte wide: too many calls fail here.
     let plain: Vec<u32> = BASE.iter().chain(extra).map(|call| nr(*call)).collect();
@@ -343,10 +359,21 @@ pub fn allowlist_program(
         ));
     }
     code.push((JEQ_K, nr(libc::SYS_clone3), Target::To(Exit::NoSys, 0)));
-    if unix_sockets {
-        code.push((JEQ_K, nr(libc::SYS_socket), Target::Skip(0, 2)));
+    if unix_sockets || internet_sockets {
+        let domains: Vec<i32> = [
+            (unix_sockets, libc::AF_UNIX),
+            (internet_sockets, libc::AF_INET),
+            (internet_sockets, libc::AF_INET6),
+        ]
+        .into_iter()
+        .filter_map(|(wanted, domain)| wanted.then_some(domain))
+        .collect();
+        let after = u8::try_from(domains.len() + 1).map_err(|_| "too many domains".to_owned())?;
+        code.push((JEQ_K, nr(libc::SYS_socket), Target::Skip(0, after)));
         code.push((LD_W_ABS, ARG0_LOW, Target::Next));
-        code.push((JEQ_K, libc::AF_UNIX as u32, Target::To(Exit::Allow, 0)));
+        for domain in domains {
+            code.push((JEQ_K, domain.cast_unsigned(), Target::To(Exit::Allow, 0)));
+        }
     }
     // Falling off the end, and a failed argument check, land on the refusal.
     let deny_at = code.len();
@@ -405,11 +432,24 @@ enum Target {
 ///
 /// The system's error text, or an architecture the filter is not written for.
 pub fn allow_only(extra: &[libc::c_long], unix_sockets: bool) -> Result<(), String> {
+    allow_only_with(extra, unix_sockets, false)
+}
+
+/// [`allow_only`] with the choice of [`allowlist_program_with`].
+///
+/// # Errors
+///
+/// The system's error text, or an architecture the filter is not written for.
+pub fn allow_only_with(
+    extra: &[libc::c_long],
+    unix_sockets: bool,
+    internet_sockets: bool,
+) -> Result<(), String> {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     return Err("no allowlist is written for this architecture".to_owned());
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let filter = allowlist_program(extra, unix_sockets)?;
+        let filter = allowlist_program_with(extra, unix_sockets, internet_sockets)?;
         install(&filter)
     }
 }
@@ -649,6 +689,61 @@ mod tests {
         let without = allowlist_program(&[], false).expect("builds");
         assert_eq!(
             run(&without, nr(libc::SYS_socket), ARCH, libc::AF_UNIX as u64),
+            EPERM_RET
+        );
+    }
+
+    #[test]
+    fn internet_sockets_are_only_for_the_profile_that_says_so_and_never_other_families() {
+        let net = allowlist_program_with(&[], false, true).expect("builds");
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                run(
+                    &net,
+                    nr(libc::SYS_socket),
+                    ARCH,
+                    u64::from(family.cast_unsigned())
+                ),
+                libc::SECCOMP_RET_ALLOW,
+                "{family}"
+            );
+        }
+        for family in [
+            libc::AF_UNIX,
+            libc::AF_NETLINK,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+        ] {
+            assert_eq!(
+                run(
+                    &net,
+                    nr(libc::SYS_socket),
+                    ARCH,
+                    u64::from(family.cast_unsigned())
+                ),
+                EPERM_RET,
+                "{family}"
+            );
+        }
+        let plain = allowlist_program(&[], false).expect("builds");
+        assert_eq!(
+            run(&plain, nr(libc::SYS_socket), ARCH, libc::AF_INET as u64),
+            EPERM_RET
+        );
+        let both = allowlist_program_with(&[], true, true).expect("builds");
+        for family in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                run(
+                    &both,
+                    nr(libc::SYS_socket),
+                    ARCH,
+                    u64::from(family.cast_unsigned())
+                ),
+                libc::SECCOMP_RET_ALLOW
+            );
+        }
+        assert_eq!(
+            run(&both, nr(libc::SYS_socket), ARCH, libc::AF_NETLINK as u64),
             EPERM_RET
         );
     }

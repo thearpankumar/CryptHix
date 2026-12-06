@@ -56,6 +56,10 @@ pub struct Rules {
     pub read_execute: Vec<PathBuf>,
     /// Folders (or files) below which anything may be read, made, written and removed.
     pub read_write: Vec<PathBuf>,
+    /// Whether the process may connect over TCP to any port. Every other process of the daemon
+    /// is refused TCP connect and bind; the webhook sender's destinations name their own ports,
+    /// so it is the one that may connect, and it still may not bind or listen (M-164).
+    pub connect_tcp: bool,
 }
 
 const CREATE_RULESET_VERSION: libc::c_ulong = 1;
@@ -246,7 +250,11 @@ pub fn apply(rules: &Rules) -> Result<Enforcement, String> {
     let (fs, net, scoped) = handled(abi.min(NEWEST_USED));
     let attr = RulesetAttr {
         handled_access_fs: fs,
-        handled_access_net: net,
+        handled_access_net: if rules.connect_tcp {
+            net & !NET_CONNECT_TCP
+        } else {
+            net
+        },
         scoped,
     };
     // SAFETY: `attr` has the layout of the first three fields of the kernel's structure.
@@ -334,6 +342,7 @@ mod tests {
                 read: vec![work.join("readonly"), work.join("missing")],
                 read_execute: vec![],
                 read_write: vec![work.join("allowed")],
+                connect_tcp: false,
             })
             .expect("applies");
             assert_ne!(enforcement, Enforcement::Unavailable);

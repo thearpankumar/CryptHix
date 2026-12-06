@@ -130,6 +130,7 @@ fn sandbox_profile(bpf: bool) -> crypthix_hardening::sandbox::Profile {
             &[Extra::Mounting]
         },
         unix_sockets: false,
+        internet_sockets: false,
         require_landlock: false,
     }
 }
