@@ -525,7 +525,7 @@ impl Notify {
 
     /// Queues one test notice for `uid`: for the destination with that ID, or for all of the
     /// user's when none is named. A notice of kind test holds no data of the vault. False when the
-    /// user has no destination that is served, or when [`MAX_TESTS`] tests already wait.
+    /// user has no destination that is served, or when 8 tests already wait.
     #[must_use]
     pub fn test(&self, uid: u32, only: Option<[u8; 16]>, now: u64) -> bool {
         let notice = redact(&RawEvent::new(NoticeKind::Test, now));
