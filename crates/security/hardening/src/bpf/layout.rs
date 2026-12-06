@@ -298,6 +298,50 @@ mod tests {
         }
     }
 
+    /// A record the ring buffer cannot take is counted, never lost in silence (M-148): the
+    /// program that fails to reserve adds one to the drop counter before it gives up, and the
+    /// telemetry programs never refuse anything. The kernel's behaviour is shown in the virtual
+    /// machine; this keeps the lines that do it from going away unseen.
+    #[test]
+    fn a_record_the_ring_cannot_take_is_counted_and_no_telemetry_program_refuses() {
+        let source = include_str!("../../bpf/guard.bpf.c");
+        let start = source
+            .find("static __attribute__((always_inline)) void tele_event(")
+            .expect("tele_event is in the C file");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("the function ends")];
+        let reserve = body
+            .find("bpf_ringbuf_reserve(&tele_ring")
+            .expect("reserves");
+        let failed = body[reserve..]
+            .find("if (!ev)")
+            .expect("handles a full ring")
+            + reserve;
+        let lookup = body[failed..]
+            .find("bpf_map_lookup_elem(&tele_drops")
+            .expect("looks the counter up")
+            + failed;
+        let add = body[lookup..]
+            .find("__sync_fetch_and_add(drops, 1)")
+            .expect("adds one")
+            + lookup;
+        let give_up = body[add..].find("return;").expect("gives up") + add;
+        assert!(reserve < failed && failed < lookup && lookup < add && add < give_up);
+        // Every telemetry program returns 0 and nothing else: they count, they never refuse.
+        for (program, _, _) in TELE_PROGRAMS {
+            let at = source
+                .find(&format!("int {program}("))
+                .expect("the program is in the C file");
+            let text = &source[at..];
+            let text = &text[..text.find("\n}\n").expect("the program ends")];
+            assert!(text.contains("return 0;"), "{program}");
+            assert!(
+                !text.contains("-EPERM") && !text.contains("-EACCES"),
+                "{program}"
+            );
+        }
+    }
+
     /// The structs of the C header are the sizes the reader parses (the offsets are tied by the
     /// virtual-machine test, which reads the real bytes).
     #[test]
