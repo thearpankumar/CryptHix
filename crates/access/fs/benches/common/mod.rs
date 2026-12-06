@@ -26,7 +26,11 @@ pub(crate) fn pass() -> Passphrase {
 /// A new vault in a folder under the target directory (never `/tmp`, which is in memory).
 pub(crate) fn make(name: &str) -> (PathBuf, VaultId) {
     use std::os::unix::fs::DirBuilderExt;
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/bench-tmp");
+    // `CRYPTHIX_BENCH_TMP` moves the 1 GiB vaults of a run to a disk with room (the guest's).
+    let base = std::env::var_os("CRYPTHIX_BENCH_TMP").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/bench-tmp"),
+        PathBuf::from,
+    );
     let root = base.join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("folder");
@@ -127,5 +131,6 @@ pub(crate) fn config() -> crypthix_fs::handlers::FsConfig {
         staging_bytes: 2 << 30,
         max_file: 2 << 30,
         clock,
+        group: crypthix_fs::handlers::GroupCommit::OFF,
     }
 }

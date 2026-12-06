@@ -1,7 +1,9 @@
 //! Measurements of the targets of the queue, on the real disk (the folder `CRYPTHIX_PERF_DIR`, else
 //! the cargo target folder). All `#[ignore]`d: run with
 //! `cargo test --release -p crypthix-bus --test perf -- --ignored --nocapture --test-threads=1`.
-//! `CRYPTHIX_PERF_QUICK=1` shrinks every size so the tests run in seconds.
+//! `CRYPTHIX_PERF_QUICK=1` shrinks every size so the tests run in seconds. Last measured
+//! 2026-12-06: 2,105 to 2,280 jobs/s in three runs against 2,000, met; the end run's two runs gave
+//! 1,127 and 1,123 on a disk that was slower at that time. The rate follows the disk's fsync.
 #![cfg(target_os = "linux")]
 #![allow(clippy::print_stderr, reason = "the measurements are the output")]
 

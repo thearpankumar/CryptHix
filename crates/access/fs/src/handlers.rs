@@ -35,6 +35,46 @@ pub struct FsConfig {
     pub max_file: u64,
     /// The time, in nanoseconds since the Unix epoch.
     pub clock: fn() -> u64,
+    /// How the commits of changed files are grouped.
+    pub group: GroupCommit,
+}
+
+/// How long and how much the mount gathers before it commits the files that were written and
+/// closed, as one root. A window of 0 turns grouping off: a flush or a release commits at once.
+///
+/// A file is durable only when `fsync`, `fsyncdir` or the unmount returns, as on any file system;
+/// before that a crash loses it whole, never torn (R-36 (6), R-87). Only closed files wait: a
+/// file a program still has open is committed by its own `fsync`, by `fsyncdir` and by the
+/// unmount, never by the window.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupCommit {
+    /// The longest time, in nanoseconds of [`clock`](Self::clock), a closed file waits for its
+    /// commit, besides the time the commit takes.
+    pub window_ns: u64,
+    /// The most bytes of staged blocks held before the group is committed.
+    pub held_bytes: u64,
+    /// The most closed files that wait before the group is committed. A commit never holds
+    /// more than [`MAX_GROUP_FILES`] files: a larger group is committed in slices.
+    pub held_files: usize,
+    /// A clock that never goes back, in nanoseconds from any fixed start, for the window and
+    /// the delay after a failure. The wall clock of [`FsConfig::clock`] only stamps files: it
+    /// can be set back, which would stretch the window (T-77).
+    pub clock: fn() -> u64,
+}
+
+/// The most files one root of a group holds: a commit of the mount's channel takes at most
+/// 65,536 changes and 32 MiB of change heads, and 4,096 files of paths of 4 KiB are 17 MiB of
+/// heads. A group of more files is committed in slices of this many.
+pub const MAX_GROUP_FILES: usize = 4096;
+
+impl GroupCommit {
+    /// No grouping: every flush and release commits.
+    pub const OFF: Self = Self {
+        window_ns: 0,
+        held_bytes: 0,
+        held_files: 0,
+        clock: || 0,
+    };
 }
 
 /// An entry the kernel looked up or was just given.
@@ -739,6 +779,7 @@ mod tests {
                 staging_bytes: 1 << 20,
                 max_file: 1 << 20,
                 clock: || 0,
+                group: GroupCommit::OFF,
             },
         )
     }

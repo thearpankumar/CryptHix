@@ -22,6 +22,7 @@ use crypthix_hardening::bpf::exec_check::RecordVerdict;
 use crypthix_hardening::bpf::layout::KIND_DAEMON;
 use crypthix_hardening::bpf::telemetry::Snapshot;
 
+use crypthix_policy::agent::ScopeError;
 use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
@@ -95,6 +96,13 @@ pub struct Approver {
 /// what it changed.
 pub const CHANGED_DURING_REVIEW: &str = "the agent changed files while the review waited, so nothing was cleared; \
      look at the new list and run the review again";
+
+/// Why a scope is not registered: it is not a launcher scope of the user's, as the control group
+/// file system shows it.
+pub const NOT_A_SCOPE: &str = "that is not a control group of yours that crypthix agent run made";
+
+/// Why a scope is not registered when the registry holds its most: none is dropped for it.
+pub const TOO_MANY_SCOPES: &str = "too many agents are running: end one, then start this one again";
 
 /// The one reason that is given for every refusal of an approver: it does not tell a script from
 /// an editor from an unknown process.
@@ -416,7 +424,15 @@ impl UserState {
     ///
     /// If a thread panicked while it held them, which is a bug.
     pub fn register(&self, decision: Arc<PolicyDecision>, file: PathBuf) {
-        *self.decision.lock().expect("decision is not poisoned") = Some(decision);
+        let old = self
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .replace(decision);
+        // A mount that is replaced (the vault was locked and unlocked) leaves nothing behind.
+        if let Some(old) = old {
+            old.invalidate();
+        }
         *self.file.lock().expect("file is not poisoned") = Some(file);
         let _ = self.load_guard();
     }
@@ -434,6 +450,8 @@ pub struct Admin {
     leak_root: PathBuf,
     /// When the telemetry's losses were last told on standard error (M-155).
     loss_told: Mutex<Option<Instant>>,
+    /// The inode and owner of a control group's directory.
+    scope_dir: fn(&str) -> Option<(u64, u32)>,
 }
 
 /// The least time between two lines about what the telemetry shed.
@@ -458,6 +476,16 @@ fn loss_line(snapshot: &Snapshot) -> Option<String> {
             ""
         }
     ))
+}
+
+/// The inode and owner of the control group at `path`, from the control group file system.
+fn real_scope_dir(path: &str) -> Option<(u64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let id = crypthix_policy::agent::cgroup_dir_id(path)?;
+    let meta =
+        std::fs::symlink_metadata(format!("{}{path}", crypthix_policy::agent::CGROUP_ROOT)).ok()?;
+    Some((id, meta.uid()))
 }
 
 fn kind_is_known(exe_path: &[u8]) -> bool {
@@ -488,6 +516,7 @@ impl Admin {
             kind_known: kind_is_known,
             leak_root: PathBuf::from("/"),
             loss_told: Mutex::new(None),
+            scope_dir: real_scope_dir,
         }
     }
 
@@ -503,6 +532,18 @@ impl Admin {
     fn with_kind_check(approvers: Box<dyn Approvers>, kind_known: fn(&[u8]) -> bool) -> Self {
         Self {
             kind_known,
+            ..Self::new(approvers)
+        }
+    }
+
+    /// An admin that reads control group directories through `scope_dir`, for tests.
+    #[cfg(test)]
+    fn with_scope_dir(
+        approvers: Box<dyn Approvers>,
+        scope_dir: fn(&str) -> Option<(u64, u32)>,
+    ) -> Self {
+        Self {
+            scope_dir,
             ..Self::new(approvers)
         }
     }
@@ -668,6 +709,12 @@ impl Admin {
                 commit,
                 writes,
             } => self.review(uid, approver_pid, commit, writes),
+            AdminAsk::RegisterScope {
+                uid,
+                approver_pid,
+                ref cgroup,
+                id,
+            } => self.register_scope(uid, approver_pid, cgroup, id),
             AdminAsk::Feed { uid, ref agent } => AdminReply::Summaries(self.feed(uid, agent)),
             AdminAsk::GuardSet { uid, ref hashes } => {
                 self.user(uid).prompts.guard_set(hashes);
@@ -816,6 +863,48 @@ impl Admin {
             AdminReply::Done
         } else {
             AdminReply::Refused(CHANGED_DURING_REVIEW.to_owned())
+        }
+    }
+
+    /// Registers the launcher scope the installed command line made. The asker is an
+    /// approver as for a review and is outside every agent tree, since an agent must not make a
+    /// scope that grants it code. The path and inode are checked against the control group file
+    /// system here, and the directory must be the user's own, so the registry holds only a scope
+    /// that exists and that the user made.
+    fn register_scope(&self, uid: u32, approver_pid: u32, cgroup: &[u8], id: u64) -> AdminReply {
+        let approver = match self.approvers.check(approver_pid, uid) {
+            Ok(approver) => approver,
+            Err(why) => return AdminReply::Refused(why),
+        };
+        let user = self.user(uid);
+        let in_agent_tree = user
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .as_ref()
+            .map_or_else(
+                || Policy::default().in_agent_tree(&approver.identity),
+                |d| d.in_agent_tree(&approver.identity),
+            );
+        if in_agent_tree {
+            return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
+        }
+        let Ok(path) = std::str::from_utf8(cgroup) else {
+            return AdminReply::Refused(NOT_A_SCOPE.to_owned());
+        };
+        match (self.scope_dir)(path) {
+            Some((found, owner)) if found == id && owner == uid => {}
+            _ => return AdminReply::Refused(NOT_A_SCOPE.to_owned()),
+        }
+        // Scopes that ended, or whose inode is another cgroup's now, are forgotten first.
+        user.prompts
+            .scopes
+            .prune(|p, i| (self.scope_dir)(p).is_some_and(|(found, _)| found == i));
+        let launcher = (approver.identity.pid, approver.identity.start_ticks);
+        match user.prompts.scopes.register(path, id, launcher) {
+            Ok(()) => AdminReply::Done,
+            Err(ScopeError::Full) => AdminReply::Refused(TOO_MANY_SCOPES.to_owned()),
+            Err(_) => AdminReply::Refused(NOT_A_SCOPE.to_owned()),
         }
     }
 
@@ -1461,6 +1550,16 @@ impl Admin {
         };
         match user.prompts.queue.resolve(id, uid, how, now) {
             Ok(subject) => {
+                // An approval or a refusal changes what the program may do next: no answer
+                // worked out before it is used after it.
+                if let Some(decision) = user
+                    .decision
+                    .lock()
+                    .expect("decision is not poisoned")
+                    .as_ref()
+                {
+                    decision.invalidate();
+                }
                 if answer == Answer::Always {
                     user.prompts
                         .queue
@@ -1910,6 +2009,157 @@ mod tests {
 
     /// A process that the launcher's control group puts in an agent's tree.
     const IN_AGENT_TREE: u32 = 777;
+
+    /// A control group file system of three directories: `-1` is the user's with inode 7, `-2`
+    /// is another user's with inode 7, `-3` is the user's with inode 8 (a reused name), the rest
+    /// do not exist.
+    static FOUR_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn fake_dir(path: &str) -> Option<(u64, u32)> {
+        let mine = rustix::process::geteuid().as_raw();
+        if path.ends_with("-1.scope") {
+            Some((7, mine))
+        } else if path.ends_with("-2.scope") {
+            Some((7, mine.wrapping_add(1)))
+        } else if path.ends_with("-3.scope") {
+            Some((8, mine))
+        } else if path.ends_with("-4.scope") && !FOUR_GONE.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Some((9, mine))
+        } else {
+            None
+        }
+    }
+
+    fn scope_ask(rig: &Rig, pid: u32, cgroup: &str, id: u64) -> AdminReply {
+        rig.admin.handle(&AdminAsk::RegisterScope {
+            uid: rig.uid,
+            approver_pid: pid,
+            cgroup: cgroup.as_bytes().to_vec(),
+            id,
+        })
+    }
+
+    fn registered(rig: &Rig, cgroup: &str, id: u64) -> bool {
+        registered_under(rig, cgroup, id, 4242)
+    }
+
+    /// Whether a process that has `launcher` among its parents is vouched for.
+    fn registered_under(rig: &Rig, cgroup: &str, id: u64, launcher: u32) -> bool {
+        let mut evidence = crypthix_policy::identity::AgentEvidence {
+            cgroup: Some(cgroup.to_owned()),
+            scopes: vec![crypthix_policy::identity::LauncherScope {
+                path: cgroup.to_owned(),
+                id: Some(id),
+            }],
+            ..Default::default()
+        };
+        rig.admin
+            .user(rig.uid)
+            .prompts
+            .scopes
+            .vouch(&mut evidence, &[(launcher, 1)]);
+        evidence.registered
+    }
+
+    const GOOD: &str = "/app.slice/crypthix-agent-codex-1.scope";
+
+    #[test]
+    fn a_scope_is_registered_only_from_the_installed_command_line_outside_every_agent_tree() {
+        let mut rig = rig("scope-sender", Ok([1; 32]));
+        rig.admin = Admin::with_scope_dir(
+            Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())),
+            fake_dir,
+        );
+        let user = rig.admin.user(rig.uid);
+        user.register(Arc::clone(&rig.decision), rig.file.clone());
+        // A process that is no approver (pid 0 in the fixture): refused, nothing registered.
+        assert_eq!(
+            scope_ask(&rig, 0, GOOD, 7),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert!(!registered(&rig, GOOD, 7));
+        // An approver inside an agent's tree (it would grant itself code): refused.
+        assert_eq!(
+            scope_ask(&rig, IN_AGENT_TREE, GOOD, 7),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert!(!registered(&rig, GOOD, 7));
+        // The installed command line: registered.
+        assert_eq!(scope_ask(&rig, 4242, GOOD, 7), AdminReply::Done);
+        assert!(registered(&rig, GOOD, 7));
+        // The grant is to the launch that registered it: a process that only joined the scope
+        // has no such parent (R-80).
+        assert!(!registered_under(&rig, GOOD, 7, 4243));
+    }
+
+    #[test]
+    fn a_scope_that_is_not_the_users_or_not_as_claimed_is_refused() {
+        let mut rig = rig("scope-claim", Ok([1; 32]));
+        rig.admin = Admin::with_scope_dir(
+            Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())),
+            fake_dir,
+        );
+        let refused =
+            |reply: AdminReply| assert_eq!(reply, AdminReply::Refused(NOT_A_SCOPE.to_owned()));
+        // Another inode than the directory has, another user's directory, no such directory.
+        refused(scope_ask(&rig, 4242, GOOD, 9));
+        refused(scope_ask(
+            &rig,
+            4242,
+            "/app.slice/crypthix-agent-codex-2.scope",
+            7,
+        ));
+        refused(scope_ask(
+            &rig,
+            4242,
+            "/app.slice/crypthix-agent-codex-9.scope",
+            7,
+        ));
+        // A path that is no launcher scope, a link out of the tree, and bytes that are not text.
+        refused(scope_ask(&rig, 4242, "/app.slice/other-1.scope", 7));
+        refused(scope_ask(
+            &rig,
+            4242,
+            "/app.slice/../crypthix-agent-codex-1.scope",
+            7,
+        ));
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::RegisterScope {
+                uid: rig.uid,
+                approver_pid: 4242,
+                cgroup: vec![0xff, 0xfe],
+                id: 7
+            }),
+            AdminReply::Refused(NOT_A_SCOPE.to_owned())
+        );
+        assert!(!registered(&rig, GOOD, 7));
+    }
+
+    #[test]
+    fn an_inode_reused_by_another_scope_is_not_trusted() {
+        let mut rig = rig("scope-reuse", Ok([1; 32]));
+        rig.admin = Admin::with_scope_dir(
+            Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())),
+            fake_dir,
+        );
+        assert_eq!(scope_ask(&rig, 4242, GOOD, 7), AdminReply::Done);
+        assert!(registered(&rig, GOOD, 7));
+        // The scope ends; the next registration (of another scope) forgets it, and a scope that
+        // appears later under the same name with another inode is not the registered one.
+        let other = "/app.slice/crypthix-agent-codex-3.scope";
+        assert_eq!(scope_ask(&rig, 4242, other, 8), AdminReply::Done);
+        assert!(registered(&rig, other, 8));
+        assert!(!registered(&rig, other, 7), "same name, another inode");
+        assert!(registered(&rig, GOOD, 7), "a live scope stays");
+        // A scope whose directory is gone is forgotten at the next registration.
+        let gone = "/app.slice/crypthix-agent-codex-4.scope";
+        assert_eq!(scope_ask(&rig, 4242, gone, 9), AdminReply::Done);
+        assert!(registered(&rig, gone, 9));
+        FOUR_GONE.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(scope_ask(&rig, 4242, other, 8), AdminReply::Done);
+        assert!(!registered(&rig, gone, 9), "an ended scope is forgotten");
+    }
 
     /// An answer for every process but 0, with the given parents; the processes with the IDs of
     /// the third field are long-lived shared parents. `keep` is the set of programs an emergency
@@ -2440,6 +2690,42 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_revoke_and_a_committed_always_answer_each_drop_the_cached_answers() {
+        // M-107: what the cache kept was worked out under the policy that is gone.
+        let (rig, digest) = with_two_rules("revoke-cache", Ok([5; 32]));
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let AdminReply::Prepared(_) = revoke(&rig, 4242, 0, digest) else {
+            panic!("prepared");
+        };
+        assert_eq!(
+            rig.decision.cache_stats().entries,
+            1,
+            "a prepare changes nothing"
+        );
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Done
+        );
+        assert_eq!(rig.decision.cache_stats().entries, 0, "the revoke");
+        // The answer after it is the new policy's, worked out afresh.
+        let misses = rig.decision.cache_stats().misses;
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(rig.decision.cache_stats().misses, misses + 1);
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let id = rig.ask_for(b"always.txt");
+        let (_, committed) = rig.answer(id, Answer::Always);
+        assert_eq!(committed, AdminReply::Done);
+        assert_eq!(rig.decision.cache_stats().entries, 0, "the always answer");
+    }
+
+    #[test]
     fn a_revoke_from_a_non_approver_for_a_missing_rule_or_before_a_policy_is_refused_and_changes_nothing()
      {
         let (rig, digest) = with_two_rules("revoke-refused", Ok([5; 32]));
@@ -2746,6 +3032,40 @@ mod tests {
             rig.decision.decide(&me(), b"ro.txt", Operation::Create),
             Verdict::Ask
         );
+    }
+
+    #[test]
+    fn an_answer_to_a_prompt_and_a_replaced_decision_each_drop_the_cached_answers() {
+        let rig = rig("invalidate", Ok([5; 32]));
+        // A denial is kept; an ask is not.
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        let id = rig.ask_for(b"one.txt");
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let (_, committed) = rig.answer(id, Answer::Once);
+        assert_eq!(committed, AdminReply::Done);
+        assert_eq!(
+            rig.decision.cache_stats().entries,
+            0,
+            "an approval leaves no answer worked out before it"
+        );
+        // The mount is made again (a lock and an unlock): the old decision keeps nothing.
+        assert_eq!(
+            rig.decision.decide(&me(), b".env", Operation::Read),
+            Verdict::Deny
+        );
+        assert_eq!(rig.decision.cache_stats().entries, 1);
+        let fresh = Arc::new(
+            PolicyDecision::with_prompts(
+                Policy::default(),
+                Arc::clone(&rig.admin.user(rig.uid).prompts),
+            )
+            .expect("resolver"),
+        );
+        rig.admin.user(rig.uid).register(fresh, rig.file.clone());
+        assert_eq!(rig.decision.cache_stats().entries, 0);
     }
 
     #[test]

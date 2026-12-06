@@ -15,7 +15,8 @@ mod program_id;
 mod resolver;
 
 pub use agent_evidence::{
-    AgentEvidence, ENV_MARKERS, MAX_SCRIPT_ARG_LEN, MAX_SCRIPT_ARGS, env_markers, script_args,
+    AgentEvidence, ENV_MARKERS, LauncherScope, MAX_SCRIPT_ARG_LEN, MAX_SCRIPT_ARGS, env_markers,
+    script_args,
 };
 pub use cgroup::{MAX_CGROUP_LEN, parse_cgroup};
 pub use error::IdentityError;

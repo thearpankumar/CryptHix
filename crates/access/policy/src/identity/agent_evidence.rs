@@ -41,6 +41,21 @@ pub struct AgentEvidence {
     pub cmdline_unreadable: bool,
     /// The agent environment markers the process started with.
     pub markers: Vec<&'static str>,
+    /// Each launcher-named segment of `cgroup`, outermost first, with the cgroup's identity
+    /// (the inode of its directory) as read from the control group file system.
+    pub scopes: Vec<LauncherScope>,
+    /// Whether the outermost launcher scope in `scopes` is one the daemon registered:
+    /// set by `ScopeRegistry::vouch`, never by the resolver.
+    pub registered: bool,
+}
+
+/// One launcher-named control group of a process.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LauncherScope {
+    /// The cgroup path up to and including the segment.
+    pub path: String,
+    /// The inode of its directory, or `None` when it could not be read.
+    pub id: Option<u64>,
 }
 
 /// The arguments of `cmdline` (NUL separated, argument zero first) that can name a script, for a

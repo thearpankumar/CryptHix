@@ -207,6 +207,13 @@ pub fn systemd_args(plan: &Plan) -> Vec<OsString> {
 ///
 /// A text that says what is missing: the control group is not the user's to change.
 pub fn enter_cgroup(root: &Path, own: &str, scope: &str) -> Result<PathBuf, String> {
+    let made = make_cgroup(root, own, scope)?;
+    move_in(&made, scope)?;
+    Ok(made)
+}
+
+/// Makes the scope's directory below `own`.
+fn make_cgroup(root: &Path, own: &str, scope: &str) -> Result<PathBuf, String> {
     let plain = own.strip_prefix('/').is_some_and(|rest| {
         rest.is_empty()
             || rest
@@ -229,11 +236,81 @@ pub fn enter_cgroup(root: &Path, own: &str, scope: &str) -> Result<PathBuf, Stri
             "the control group {own} is not writable by you, so no scope can be made in it: {e}"
         )
     })?;
+    Ok(made)
+}
+
+/// Moves this process into the scope's directory, removing it again if that fails.
+fn move_in(made: &Path, scope: &str) -> Result<(), String> {
     if let Err(e) = std::fs::write(made.join("cgroup.procs"), std::process::id().to_string()) {
-        let _ = std::fs::remove_dir(&made);
+        let _ = std::fs::remove_dir(made);
         return Err(format!("this process cannot be moved into {scope}: {e}"));
     }
-    Ok(made)
+    Ok(())
+}
+
+/// Finds the scope `scope` that `systemd-run --user --scope` made for `uid`, below the user's own
+/// service manager under the mount `root`, and returns its path as `/proc/<pid>/cgroup` shows it
+/// with the inode of its directory. Links are never followed and the search is bounded.
+#[must_use]
+pub fn find_scope(root: &Path, uid: u32, scope: &str) -> Option<(String, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    if scope.is_empty() || scope.contains('/') || scope.starts_with('.') {
+        return None;
+    }
+    let base = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+    let mut pending = vec![(base, 0_u8)];
+    while let Some((path, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(path.trim_start_matches('/'))) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // `DirEntry::file_type` does not follow a link.
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let found = format!("{path}/{name}");
+            if name == scope {
+                return entry.metadata().ok().map(|meta| (found, meta.ino()));
+            }
+            if depth < MAX_SEARCH_DEPTH {
+                pending.push((found, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+/// How far below the user's service manager a scope is looked for.
+const MAX_SEARCH_DEPTH: u8 = 4;
+
+/// As [`enter_cgroup`], but calls `register` with the new directory's path (as the daemon
+/// sees control groups) and inode before this process moves in, because the daemon refuses a
+/// registration from inside an agent's tree. A registration that fails is returned as a warning:
+/// the agent still runs in its scope, which then grants nothing.
+///
+/// # Errors
+///
+/// As [`enter_cgroup`].
+pub fn enter_cgroup_registered(
+    root: &Path,
+    own: &str,
+    scope: &str,
+    register: impl FnOnce(&str, u64) -> Result<(), String>,
+) -> Result<(PathBuf, Option<String>), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let made = make_cgroup(root, own, scope)?;
+    let path = format!("{}/{scope}", own.trim_end_matches('/'));
+    let warning = made
+        .metadata()
+        .map_err(|e| format!("the new control group cannot be read: {e}"))
+        .and_then(|meta| register(&path, meta.ino()))
+        .err();
+    move_in(&made, scope)?;
+    Ok((made, warning))
 }
 
 /// The control group this process is in, from `/proc/self/cgroup` (the line of the unified
@@ -379,8 +456,90 @@ fn make_private_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Starts the agent in its scope and replaces this process with it, so it returns only with the
-/// reason that nothing was started.
+/// Tells the daemon at `socket` about the scope at `path` whose directory has inode `id`, so that
+/// the profile's code access grants to the tree in it. The daemon accepts this only from the
+/// installed command line on a terminal, outside every agent tree.
+fn register_with_daemon(socket: &Path, path: &str, id: u64) -> Result<(), String> {
+    let mut client = crypthix_api::client::Client::connect(socket)
+        .map_err(|e| format!("no daemon answers on {}: {:?}", socket.display(), e.kind()))?;
+    let answer = client
+        .call(
+            &crypthix_api::request::Request::AgentScope {
+                cgroup: path.to_owned(),
+                id,
+            },
+            &[],
+        )
+        .map_err(|e| format!("the daemon did not answer: {:?}", e.kind()))?;
+    if answer.ok {
+        Ok(())
+    } else {
+        Err(format!("the daemon refused: {}", answer.message))
+    }
+}
+
+/// What the launcher says when the scope is not registered.
+fn unregistered_note(why: &str) -> String {
+    format!(
+        "the agent's scope is not registered ({why}), so it gets no access to code from its \
+         profile: it is denied secrets and asked about every other file like an unknown \
+         program, and the tree grants nothing"
+    )
+}
+
+/// The exit code for how the agent ended: its own, or 128 plus the signal that ended it, as a
+/// shell reports it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
+}
+
+/// How long the launcher waits for `systemd-run` to make the scope.
+const SCOPE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs the agent under `systemd-run` as a child, registers its scope once the control group
+/// exists, and returns the agent's exit status. The launcher stays, outside the scope, because
+/// the daemon refuses a registration from inside an agent's tree.
+fn run_under_systemd(
+    plan: &Plan,
+    socket: &Path,
+    say: &mut dyn std::io::Write,
+) -> Result<i32, String> {
+    // If this launcher is killed the agent gets SIGTERM, so it never runs with nobody above it.
+    let mut command = std::process::Command::new("systemd-run");
+    command.args(systemd_args(plan));
+    let mut child = crypthix_hardening::child::die_with_parent(with_env(&mut command, plan))
+        .spawn()
+        .map_err(|e| format!("systemd-run cannot be started: {e}"))?;
+    let uid = rustix::process::geteuid().as_raw();
+    let start = std::time::Instant::now();
+    let mut registered = Err("the scope did not appear".to_owned());
+    while start.elapsed() < SCOPE_WAIT {
+        if let Some((path, id)) = find_scope(Path::new("/sys/fs/cgroup"), uid, &plan.scope) {
+            registered = register_with_daemon(socket, &path, id);
+            break;
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Err(why) = registered {
+        let _ = writeln!(say, "crypthix: {}", unregistered_note(&why));
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("the agent's status cannot be read: {e}"))?;
+    Ok(exit_code(status))
+}
+
+/// Starts the agent in its scope. Where the control group file interface is used, this process
+/// becomes the agent; under `systemd-run` it stays and returns the agent's exit status. It
+/// returns an error only with the reason that nothing was started.
 ///
 /// # Errors
 ///
@@ -388,8 +547,9 @@ fn make_private_dir(dir: &Path) -> Result<(), String> {
 pub fn run(
     agent: &str,
     user_args: &[OsString],
+    socket: &Path,
     say: &mut dyn std::io::Write,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
     let id = launch_id();
     let plan = with_environment(plan(agent, user_args, &id)?, agent, &id, &environment());
@@ -406,15 +566,21 @@ pub fn run(
     }
     let systemd = systemd_works(&id);
     if systemd.is_ok() {
-        let mut command = std::process::Command::new("systemd-run");
-        command.args(systemd_args(&plan));
-        let e = with_env(&mut command, &plan).exec();
-        return Err(format!("systemd-run cannot be started: {e}"));
+        return run_under_systemd(&plan, socket, say);
     }
-    let cgroup =
-        own_cgroup().and_then(|own| enter_cgroup(Path::new("/sys/fs/cgroup"), &own, &plan.scope));
+    let cgroup = own_cgroup().and_then(|own| {
+        enter_cgroup_registered(
+            Path::new("/sys/fs/cgroup"),
+            &own,
+            &plan.scope,
+            |path, id| register_with_daemon(socket, path, id),
+        )
+    });
     match cgroup {
-        Ok(_) => {
+        Ok((_, warning)) => {
+            if let Some(why) = warning {
+                let _ = writeln!(say, "crypthix: {}", unregistered_note(&why));
+            }
             let mut command = std::process::Command::new(&plan.program);
             command.args(&plan.args);
             let e = with_env(&mut command, &plan).exec();
@@ -679,6 +845,58 @@ mod tests {
         assert_eq!(found, vec![gone.clone()]);
         sweep(&root);
         assert!(running.exists() && !gone.exists());
+    }
+
+    #[test]
+    fn the_unregistered_note_is_one_plain_sentence() {
+        assert_eq!(
+            unregistered_note("no daemon"),
+            "the agent's scope is not registered (no daemon), so it gets no access to code from \
+             its profile: it is denied secrets and asked about every other file like an unknown \
+             program, and the tree grants nothing"
+        );
+        assert!(!unregistered_note("x").contains("  "));
+    }
+
+    #[test]
+    fn an_agent_that_a_signal_ended_gives_128_plus_the_signal() {
+        let run = |script: &str| {
+            exit_code(
+                std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .status()
+                    .expect("sh runs"),
+            )
+        };
+        assert_eq!(run("exit 3"), 3);
+        assert_eq!(run("kill -TERM $$"), 128 + 15);
+        // Not SIGHUP: a test run under `nohup` or from a script that ignores it passes that
+        // disposition on to `sh`, which cannot take it back, and the shell then exits 0.
+        assert_eq!(run("kill -USR1 $$"), 128 + 10);
+    }
+
+    #[test]
+    fn a_scope_is_found_below_four_folders_of_the_manager_and_not_below_five() {
+        let root = fake_root("depth");
+        let manager = "user.slice/user-1000.slice/user@1000.service";
+        let scope = "crypthix-agent-codex-ab12.scope";
+        for (levels, found) in [(MAX_SEARCH_DEPTH, true), (MAX_SEARCH_DEPTH + 1, false)] {
+            let mut path = PathBuf::from(manager);
+            for n in 0..levels {
+                path.push(format!("d{n}"));
+            }
+            // A directory of the right depth, one level shorter than the scope's parent.
+            let dir = root.join(&path);
+            std::fs::create_dir_all(&dir).expect("levels");
+            let there = dir.join(scope);
+            std::fs::create_dir(&there).expect("scope");
+            assert_eq!(
+                find_scope(&root, 1000, scope).is_some(),
+                found,
+                "{levels} levels"
+            );
+            std::fs::remove_dir_all(root.join(manager)).expect("clean");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -709,6 +927,42 @@ mod tests {
         let link = root.join("link");
         std::os::unix::fs::symlink(&root, &link).expect("link");
         assert!(make_private_dir(&link).is_err(), "a link");
+    }
+
+    #[test]
+    fn the_scope_systemd_made_is_found_below_the_users_own_manager_with_its_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let root = fake_root("find");
+        let base = "user.slice/user-1000.slice/user@1000.service/app.slice";
+        let scope = "crypthix-agent-codex-ab12.scope";
+        std::fs::create_dir_all(root.join(base).join(scope)).expect("scope");
+        let found = find_scope(&root, 1000, scope).expect("found");
+        assert_eq!(found.0, format!("/{base}/{scope}"));
+        assert_eq!(
+            found.1,
+            std::fs::metadata(root.join(base).join(scope))
+                .expect("meta")
+                .ino()
+        );
+        // Another user's manager, another name and a path that is not a plain name find nothing.
+        assert_eq!(find_scope(&root, 1001, scope), None);
+        assert_eq!(
+            find_scope(&root, 1000, "crypthix-agent-codex-ff.scope"),
+            None
+        );
+        for bad in ["", "..", "a/b", ".hidden"] {
+            assert_eq!(find_scope(&root, 1000, bad), None, "{bad:?}");
+        }
+        // A scope that lies elsewhere (another user's tree) is not taken for the user's.
+        std::fs::create_dir_all(
+            root.join("system.slice")
+                .join("crypthix-agent-codex-cd.scope"),
+        )
+        .expect("elsewhere");
+        assert_eq!(
+            find_scope(&root, 1000, "crypthix-agent-codex-cd.scope"),
+            None
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -733,6 +987,44 @@ mod tests {
     fn what_this_process_shows_of_its_surroundings_has_an_absolute_runtime_directory() {
         let seen = super::environment();
         assert!(seen.runtime_dir.is_none_or(|dir| dir.is_absolute()));
+    }
+
+    #[test]
+    fn the_scope_is_registered_before_this_process_moves_in_and_a_failure_is_only_a_warning() {
+        use std::os::unix::fs::MetadataExt;
+        let root = fake_root("register");
+        let scope = "crypthix-agent-codex-ab12.scope";
+        let dir = root.join("user.slice/session").join(scope);
+        let mut seen = None;
+        let (made, warning) =
+            enter_cgroup_registered(&root, "/user.slice/session", scope, |path, id| {
+                // The directory exists and this process is not in it yet.
+                let procs = std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+                seen = Some((path.to_owned(), id, procs));
+                Ok(())
+            })
+            .expect("entered");
+        assert_eq!(warning, None);
+        let (path, id, procs) = seen.expect("registered");
+        assert_eq!(path, format!("/user.slice/session/{scope}"));
+        assert_eq!(id, std::fs::metadata(&made).expect("meta").ino());
+        assert_eq!(procs, "", "registered before the move");
+        assert_eq!(
+            std::fs::read_to_string(made.join("cgroup.procs"))
+                .expect("procs")
+                .trim(),
+            std::process::id().to_string()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let root = fake_root("register-fails");
+        let (made, warning) =
+            enter_cgroup_registered(&root, "/user.slice/session", scope, |_, _| {
+                Err("the daemon refused".to_owned())
+            })
+            .expect("entered anyway");
+        assert!(warning.is_some_and(|w| w.contains("the daemon refused")));
+        assert!(made.join("cgroup.procs").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn fake_root(name: &str) -> PathBuf {

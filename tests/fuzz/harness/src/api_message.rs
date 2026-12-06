@@ -221,6 +221,7 @@ fn check_meaning(
             assert_eq!(Some(section.clone()), path("section"));
             assert_eq!(*polkit, flag("polkit"));
         }
+        Request::AgentScope { cgroup, id } => check_scope(object, method, cgroup, *id),
         Request::Rules => assert_eq!(method, "rules"),
         Request::GuardStatus => assert_eq!(method, "guard_status"),
         Request::GuardLearning => assert_eq!(method, "guard_learning"),
@@ -530,6 +531,24 @@ fn check_lock(
     }
 }
 
+/// A launcher scope names its control group and a scope number.
+fn check_scope(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    cgroup: &str,
+    id: u64,
+) {
+    assert_eq!(method, "agent_scope");
+    assert_eq!(
+        object.get("cgroup").and_then(serde_json::Value::as_str),
+        Some(cgroup)
+    );
+    assert_eq!(
+        object.get("scope_id").and_then(serde_json::Value::as_u64),
+        Some(id)
+    );
+}
+
 /// A revocation names a rule by a number and the policy by 64 hex digits.
 fn check_revoke(
     object: &serde_json::Map<String, serde_json::Value>,
@@ -598,6 +617,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::IncidentClose { .. }
         | Request::IncidentRotate { .. }
         | Request::IncidentRevoke { .. } => (&["incident", "polkit"], &["incident"]),
+        Request::AgentScope { .. } => (&["cgroup", "scope_id"], &["cgroup", "scope_id"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::TpmEnrol { .. } => (&["pcrs", "pin", "consent", "polkit"], &[]),
         Request::TpmReseal { .. } => (&["states", "pin", "polkit"], &[]),

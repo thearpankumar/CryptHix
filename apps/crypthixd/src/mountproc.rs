@@ -27,13 +27,14 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::request::{ErrorCode, Field, Request};
 use crypthix_fs::fuse::{FuseFs, session};
-use crypthix_fs::handlers::{FsConfig, FsCore};
+use crypthix_fs::handlers::{FsConfig, FsCore, GroupCommit};
 use crypthix_fs::remote::RemoteBackend;
 
 use crate::decider::AskedDecision;
@@ -41,6 +42,28 @@ use crate::mount::{MAX_FILE, STAGING_BYTES};
 
 /// The first message of the front: it carries the channel to the decider.
 pub const DECIDER_MARKER: &[u8] = b"d";
+
+/// How the mount groups the commits of the files that were written and closed (R-36 (6)): a
+/// file waits at most one second (and the time of the commit) for its root, and the group is
+/// committed as soon as it holds 64 MiB of staged blocks or 4,096 closed files, whichever comes
+/// first. `fsync`, `fsyncdir` and the unmount commit at
+/// once. One second is a tenth or less of the time a root costs (a root took 12 ms with the
+/// store on memory and about 100 ms on a disk), so grouping adds at most the cost of a root a
+/// second, and a crash loses at most the last second of files that were never `fsync`ed.
+pub const GROUP: GroupCommit = GroupCommit {
+    window_ns: 1_000_000_000,
+    held_bytes: 64 << 20,
+    held_files: 4096,
+    clock: monotonic_nanos,
+};
+
+/// Nanoseconds from the first call, on the clock that never goes back, so a clock set back
+/// cannot stretch the window of a group (T-77). The mount process is one process: the start is
+/// kept here, in the app, and not in a library.
+fn monotonic_nanos() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 fn fail(code: ErrorCode, message: &str) -> HolderReply {
     HolderReply::failure(code, message)
@@ -114,6 +137,7 @@ fn serve(
             staging_bytes: STAGING_BYTES,
             max_file: MAX_FILE,
             clock: unix_nanos,
+            group: GROUP,
         },
     );
     let Ok(kernel_session) = session(FuseFs::new(core), device) else {
@@ -196,5 +220,29 @@ pub fn run(store_root: PathBuf, require: crate::sandbox::Require) -> Result<(), 
             _ => return Err("the key holder sent a message that is not an order".to_owned()),
         };
         send_reply(&control, &reply).map_err(|e| format!("channel: {}", e.kind()))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_group_is_what_the_docs_say() {
+        // Threat model M-108, R-87 and the benchmark `mount_group_commit` quote these.
+        assert_eq!(GROUP.window_ns, 1_000_000_000);
+        assert_eq!(GROUP.held_bytes, 64 << 20);
+        assert_eq!(GROUP.held_files, 4096);
+        assert_eq!(GROUP.held_files, crypthix_fs::handlers::MAX_GROUP_FILES);
+    }
+
+    #[test]
+    fn the_groups_clock_never_goes_back() {
+        let mut last = (GROUP.clock)();
+        for _ in 0..1000 {
+            let now = (GROUP.clock)();
+            assert!(now >= last);
+            last = now;
+        }
     }
 }

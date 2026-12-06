@@ -331,7 +331,7 @@ const CLI_ARGS: [(&str, &str); 53] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 116] = [
+const API_MESSAGES: [(&str, &str); 122] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -691,6 +691,30 @@ const API_MESSAGES: [(&str, &str); 116] = [
     (
         "snapshot-restore-all-bad",
         r#"{"id":39,"method":"snapshot_restore_all","seq":0}"#,
+    ),
+    (
+        "agent-scope",
+        r#"{"id":49,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":5}"#,
+    ),
+    (
+        "agent-scope-id-at-max",
+        r#"{"id":50,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":9223372036854775807}"#,
+    ),
+    (
+        "agent-scope-id-over-max",
+        r#"{"id":51,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":9223372036854775808}"#,
+    ),
+    (
+        "agent-scope-negative-id",
+        r#"{"id":52,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":-1}"#,
+    ),
+    (
+        "agent-scope-no-id",
+        r#"{"id":53,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope"}"#,
+    ),
+    (
+        "agent-scope-names-approver",
+        r#"{"id":54,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":5,"uid":0}"#,
     ),
     ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
     ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
@@ -1544,6 +1568,7 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
         ("commit-policy", commit_policy),
         ("rules", rules),
         ("prepare-revoke", prepare_revoke),
+        ("register-scope", register_scope_seed()),
         ("restore", restore),
         ("taint", taint),
     ]) {
@@ -1558,6 +1583,18 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
             });
         }
     }
+}
+
+/// The admin channel's registration of a launcher scope (code 29): the user, the process that
+/// asked, the inode and the control group's path.
+fn register_scope_seed() -> Vec<u8> {
+    let mut register_scope = vec![29];
+    register_scope.extend_from_slice(&1000_u32.to_be_bytes());
+    register_scope.extend_from_slice(&4242_u32.to_be_bytes());
+    register_scope.extend_from_slice(&5u64.to_be_bytes());
+    register_scope.extend_from_slice(&[0, 31]);
+    register_scope.extend_from_slice(b"/a/crypthix-agent-codex-1.scope");
+    register_scope
 }
 
 /// The admin channel's messages of the response playbook (A8): an unfreeze of one tree, a new
@@ -1713,6 +1750,14 @@ fn internal_seeds(out: &mut Vec<Seed>) {
     text(&mut failure, "damage");
     text(&mut failure, "a check failed");
     failure.push(0);
+    // An agent scope: operation 49, the scope's path and the inode in the number field.
+    let scope = |id: u64| {
+        let path = "/a/crypthix-agent-codex-1.scope";
+        let mut b = request(49, 0, path);
+        let at = b.len() - path.len() - 2 - 8;
+        b[at..at + 8].copy_from_slice(&id.to_be_bytes());
+        b
+    };
     for (name, bytes) in [
         ("internal-incident-list", request(34, 0, "")),
         ("internal-incident-list-flag", request(34, 1, "")),
@@ -1721,6 +1766,12 @@ fn internal_seeds(out: &mut Vec<Seed>) {
         ("internal-incident-close-polkit", incident(36, 1, 41)),
         ("internal-incident-rotate", incident(37, 0, 41)),
         ("internal-incident-revoke-polkit", incident(38, 1, 41)),
+        ("internal-agent-scope", scope(12)),
+        ("internal-agent-scope-id-at-max", scope(i64::MAX as u64)),
+        (
+            "internal-agent-scope-id-over-max",
+            scope(i64::MAX as u64 + 1),
+        ),
         ("internal-put", request(4, 1, "a/b")),
         ("internal-status", request(1, 0, "")),
         ("internal-approve-always", approve(2, 7)),

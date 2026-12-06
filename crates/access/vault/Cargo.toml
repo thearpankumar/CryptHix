@@ -39,5 +39,9 @@ harness = false
 name = "incident_list"
 harness = false
 
+[[bench]]
+name = "small_commits"
+harness = false
+
 [lints]
 workspace = true

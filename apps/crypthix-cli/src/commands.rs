@@ -72,9 +72,13 @@ pub fn run(
     }
     match command {
         Command::Help => write_all(out, crate::args::USAGE.as_bytes()),
-        // Replaces this process with the agent; it returns only with the reason it did not.
+        // Under the control group interface this becomes the agent; under systemd-run it waits
+        // and leaves with the agent's exit status. It returns only when nothing was started.
         Command::AgentRun { agent, args } => {
-            crate::agent_run::run(agent, args, err).map_err(CliError::Failed)
+            let socket = crate::daemon::socket_path(global);
+            let code =
+                crate::agent_run::run(agent, args, &socket, err).map_err(CliError::Failed)?;
+            std::process::exit(code)
         }
         Command::DoctorLeaks => crate::doctor::leaks(out),
         Command::Init { generate } => init(global, /* generated */ *generate, out, err),

@@ -1,9 +1,11 @@
 //! Measurement: sequential write and read of a 1 GiB ordinary file through a mounted vault reach
 //! at least half of the engine's own throughput, measured in the same run (A1 targets 1 and 2).
-//! It needs a kernel mount, so it runs in the virtual machine at phase end: mount a vault of the
+//! It needs a kernel mount, so it runs in the virtual machine:
+//! `tests/bench/run-vm.sh tests/bench/mount_io.py <binary>`. By hand, mount a vault of the
 //! current user at a directory, then
 //! `CRYPTHIX_BENCH_MOUNT=<that directory> cargo bench -p crypthix-fs --bench mount_io`.
 //! Prints the measurement and exits non-zero when a target is missed or no mount is given.
+//! Last measured 2026-12-06: write 0.29 and read 0.14 of the engine's, MISSED.
 #![cfg(target_os = "linux")]
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
 

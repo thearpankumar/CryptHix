@@ -79,6 +79,58 @@ fn an_agent_is_started_in_a_scope_with_its_options_first_and_the_users_words_unt
 }
 
 #[test]
+fn the_agents_exit_status_is_the_launchers_and_a_scope_nobody_registered_is_said_to_grant_nothing()
+{
+    let dir = bin_dir("status");
+    script(&dir, "systemd-run", SYSTEMD);
+    script(&dir, "claude", "exit 3");
+    // No daemon answers on this socket, and the stand-in makes no real scope.
+    let out = Command::new(env!("CARGO_BIN_EXE_crypthix"))
+        .args(["--socket"])
+        .arg(dir.join("none.sock"))
+        .args(["agent", "run", "claude-code"])
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("LOG", dir.join("log"))
+        .env("HOME", &dir)
+        .output()
+        .expect("runs");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(
+            "the agent's scope is not registered (the scope did not appear), so it gets no \
+             access to code from its profile: it is denied secrets and asked about every other \
+             file like an unknown program, and the tree grants nothing"
+        ),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_that_a_signal_ended_gives_the_launcher_exit_status_128_plus_the_signal() {
+    let dir = bin_dir("signal");
+    script(&dir, "systemd-run", SYSTEMD);
+    script(&dir, "claude", "kill -TERM $$");
+    let out = Command::new(env!("CARGO_BIN_EXE_crypthix"))
+        .args(["--socket"])
+        .arg(dir.join("none.sock"))
+        .args(["agent", "run", "claude-code"])
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("LOG", dir.join("log"))
+        .env("HOME", &dir)
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(143), "{out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_name_that_is_not_a_profile_name_starts_nothing() {
     let dir = bin_dir("bad");
     script(&dir, "systemd-run", SYSTEMD);

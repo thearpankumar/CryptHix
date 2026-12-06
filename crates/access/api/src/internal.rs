@@ -189,6 +189,7 @@ impl HolderRequest {
                 (31, *polkit, scope_text.as_str(), 0, 0)
             }
             Request::GuardConfig { text, polkit } => (32, *polkit, text.as_str(), 0, 0),
+            Request::AgentScope { cgroup, id } => (49, false, cgroup.as_str(), 0, *id),
             Request::Revoke { rule, .. } => (18, false, revoke_text.as_str(), 0, u64::from(*rule)),
             Request::IncidentList => (34, false, "", 0, 0),
             Request::IncidentShow { incident } => (35, false, "", 0, *incident),
@@ -300,7 +301,7 @@ impl HolderRequest {
         // The two fields of an approval are zero in every other request: one reading only.
         if !matches!(
             op,
-            13 | 18 | 21 | 22 | 23 | 24 | 26 | 33 | 35 | 36 | 37 | 38
+            13 | 18 | 21 | 22 | 23 | 24 | 26 | 33 | 35 | 36 | 37 | 38 | 49
         ) && (id != 0 || (decision != 0 && !matches!(op, 27 | 33 | 40 | 42)))
         {
             return Err(InternalError);
@@ -444,6 +445,12 @@ impl HolderRequest {
                         polkit,
                     },
                 }
+            }
+            (49, false, _) => {
+                if id > crate::request::MAX_ID {
+                    return Err(InternalError);
+                }
+                Request::AgentScope { cgroup: path, id }
             }
             (18, false, false) => Request::Revoke {
                 rule: u32::try_from(id).map_err(|_| InternalError)?,
@@ -778,6 +785,19 @@ mod tests {
         ]
     }
 
+    fn scope_requests() -> Vec<Request> {
+        vec![
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: 12,
+            },
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: crate::request::MAX_ID,
+            },
+        ]
+    }
+
     fn tpm_requests() -> Vec<Request> {
         vec![
             Request::TpmStatus,
@@ -932,6 +952,30 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_inode_is_taken_at_the_wire_limit_and_refused_one_above() {
+        let message = |id: u64| HolderRequest {
+            uid: 1,
+            gid: 1,
+            pid: 2,
+            start_ticks: 3,
+            request: Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id,
+            },
+        };
+        let at = message(crate::request::MAX_ID);
+        assert_eq!(
+            HolderRequest::decode(&at.encode().expect("within the limits")),
+            Ok(at)
+        );
+        let over = message(crate::request::MAX_ID + 1);
+        assert_eq!(
+            HolderRequest::decode(&over.encode().expect("within the limits")),
+            Err(InternalError)
+        );
+    }
+
+    #[test]
     fn every_request_round_trips() {
         for request in requests()
             .into_iter()
@@ -939,6 +983,7 @@ mod tests {
             .chain(rollback_requests())
             .chain(incident_requests())
             .chain(tpm_requests())
+            .chain(scope_requests())
         {
             let message = HolderRequest {
                 uid: 1234,
@@ -956,7 +1001,11 @@ mod tests {
 
     #[test]
     fn no_request_needs_more_descriptors_than_the_front_and_the_key_holder_take() {
-        for request in requests().into_iter().chain(tpm_requests()) {
+        for request in requests()
+            .into_iter()
+            .chain(tpm_requests())
+            .chain(scope_requests())
+        {
             assert!(
                 request.descriptors() <= crate::fds::MAX_REQUEST_FDS,
                 "{request:?}"

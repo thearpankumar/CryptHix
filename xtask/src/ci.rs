@@ -207,6 +207,8 @@ fn clippy() -> Result<(), String> {
                 "crypthix-fuzz-harness",
                 "--package",
                 "crypthix-vector-gen",
+                "--package",
+                "crypthix-demo",
             ])
             .args(lint_args),
         "clippy found problems in tests/ (see above)",

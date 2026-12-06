@@ -16,7 +16,7 @@ use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::fs::{self, Mode, OFlags};
@@ -25,6 +25,10 @@ use rustix::process::{self, Pid, PidfdFlags};
 use crypthix_crypto::hash::Hasher;
 use crypthix_crypto::label::HashLabel;
 use crypthix_hardening::bpf::exec_check::{ExecRecords, RecordVerdict};
+
+mod revalidate;
+
+use revalidate::LiveCache;
 
 use crate::identity::{
     AgentEvidence, Ancestor, Ancestry, BinaryIntegrity, ExeHash, ExeStat, FileId, HardeningMode,
@@ -52,6 +56,9 @@ pub struct ResolverStats {
     pub cold_hashes: u64,
     /// Hashes taken from the cache.
     pub cache_hits: u64,
+    /// Callers answered from the cache of resolved callers after their descriptors were checked
+    /// again.
+    pub live_hits: u64,
 }
 
 /// Resolves callers. It holds the daemon's own namespaces and the cache of executable hashes.
@@ -61,6 +68,7 @@ pub struct Resolver {
     homes: HomeCache,
     search: SearchCache,
     stats: ResolverStats,
+    live: LiveCache,
     own: NamespaceIds,
     /// What the kernel's IMA does, read when the resolver is made.
     ima: crypthix_hardening::verity::Ima,
@@ -128,7 +136,7 @@ struct SearchCache {
 impl SearchCache {
     /// The most folders kept before the cache starts again.
     const MAX_DIRS: usize = 256;
-    const LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+    const LIFETIME: Duration = Duration::from_secs(2);
 
     fn protected(&mut self, dir: &[u8]) -> bool {
         let now = std::time::Instant::now();
@@ -148,6 +156,7 @@ impl SearchCache {
 
 /// A process held by its pidfd, with its `/proc` directory opened after it.
 struct Target {
+    pid: u32,
     pidfd: OwnedFd,
     dir: OwnedFd,
 }
@@ -158,6 +167,10 @@ struct Held {
     stat: ProcStat,
     status: ProcStatus,
     exe: FileId,
+    exe_stat: ExeStat,
+    program: ProgramId,
+    cgroup_raw: Option<Vec<u8>>,
+    namespaces: Option<NamespaceIds>,
     environ: Option<Vec<u8>>,
     cmdline: Option<Vec<u8>>,
 }
@@ -187,7 +200,7 @@ impl Target {
             Mode::empty(),
         )
         .map_err(no_such_process)?;
-        let target = Self { pidfd, dir };
+        let target = Self { pid, pidfd, dir };
         // The directory was opened after the pidfd: if the process has not exited, nothing else
         // can have been given its PID, so the directory is this process's.
         target.ensure_running()?;
@@ -459,6 +472,7 @@ impl Resolver {
             homes: HomeCache::default(),
             search: SearchCache::default(),
             stats: ResolverStats::default(),
+            live: LiveCache::default(),
             own,
             ima: crypthix_hardening::verity::system_ima(),
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
@@ -481,6 +495,68 @@ impl Resolver {
     #[must_use]
     pub const fn stats(&self) -> ResolverStats {
         self.stats
+    }
+
+    /// As [`resolve`](Self::resolve), answered from the cache of resolved callers when the
+    /// caller and every parent are as they were when they were resolved: each is checked again
+    /// through the pidfd and `/proc` descriptors held since then (still running, same start
+    /// time, parent, image layout, executable file, users, tracer and control group, and for
+    /// the caller its namespaces), and an entry is kept for a bounded time. A caller that
+    /// changed in any way is resolved afresh. Only a complete, fully readable chain is kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`resolve`](Self::resolve).
+    pub fn resolve_shared(&mut self, id: u32) -> Result<Arc<ProcessIdentity>, IdentityError> {
+        if let Some(identity) = self.live.hit(id) {
+            self.stats.live_hits += 1;
+            return Ok(identity);
+        }
+        let (identity, held, thread) = self.resolve_holding(id)?;
+        let identity = Arc::new(identity);
+        self.live.insert(id, &identity, held, thread);
+        Ok(identity)
+    }
+
+    /// Forgets every cached caller: the policy, an approval, a scope or the vault's lock state
+    /// changed.
+    pub fn invalidate(&mut self) {
+        self.live.clear();
+    }
+
+    /// Sets the bounds of the cache of resolved callers: the processes it holds descriptors
+    /// for and how old an entry may be.
+    #[must_use]
+    pub fn with_live_limits(mut self, max_procs: usize, max_age: Duration) -> Self {
+        self.live = LiveCache::with_limits(max_procs, max_age);
+        self
+    }
+
+    /// Sets the most resolved callers the cache holds, by request ID (default 1,024): each
+    /// thread that makes a request is one, and holds its `/proc` directory open.
+    #[must_use]
+    pub fn with_live_entries(mut self, max_entries: usize) -> Self {
+        self.live.set_max_entries(max_entries);
+        self
+    }
+
+    /// How many resolved callers the cache holds.
+    #[must_use]
+    pub fn live_entries(&self) -> usize {
+        self.live.entries()
+    }
+
+    /// Sets how often a cached process is read in full, a parent included (default 250 ms).
+    #[must_use]
+    pub fn with_full_recheck(mut self, every: Duration) -> Self {
+        self.live.set_full_recheck(every);
+        self
+    }
+
+    /// How many processes the cache of resolved callers holds descriptors for.
+    #[must_use]
+    pub fn live_procs(&self) -> usize {
+        self.live.procs()
     }
 
     /// The hardening mode for the verdict on an identity's exec-time record: `Full` only for a
@@ -517,6 +593,14 @@ impl Resolver {
     ///
     /// Any [`IdentityError`]; the caller must refuse the request.
     pub fn resolve(&mut self, id: u32) -> Result<ProcessIdentity, IdentityError> {
+        self.resolve_holding(id).map(|(identity, _, _)| identity)
+    }
+
+    /// Resolves `id` and returns what was held for the final check, for the cache.
+    fn resolve_holding(
+        &mut self,
+        id: u32,
+    ) -> Result<(ProcessIdentity, Vec<Held>, Option<OwnedFd>), IdentityError> {
         self.remaining = self.allowance;
         let (pid, thread) = thread_group(id)?;
         let target = Target::open(pid)?;
@@ -524,29 +608,28 @@ impl Resolver {
             .pidfd
             .try_clone()
             .map_err(|_| IdentityError::Denied)?;
-        self.resolve_held(pid, thread.as_ref(), target)
-            .map_err(|error| {
-                // A read that failed because the process was gone says so, whatever the kernel's
-                // error for the missing file was.
-                let mut fds = [PollFd::new(&watcher, PollFlags::IN)];
-                let zero = Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                };
-                match event::poll(&mut fds, Some(&zero)) {
-                    Ok(1..) => IdentityError::Exited,
-                    _ => error,
-                }
-            })
+        self.resolve_held(pid, thread, target).map_err(|error| {
+            // A read that failed because the process was gone says so, whatever the kernel's
+            // error for the missing file was.
+            let mut fds = [PollFd::new(&watcher, PollFlags::IN)];
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            match event::poll(&mut fds, Some(&zero)) {
+                Ok(1..) => IdentityError::Exited,
+                _ => error,
+            }
+        })
     }
 
     fn resolve_held(
         &mut self,
         pid: u32,
-        thread: Option<&OwnedFd>,
+        thread: Option<OwnedFd>,
         target: Target,
-    ) -> Result<ProcessIdentity, IdentityError> {
-        let inspected = self.inspect(pid, target, true)?;
+    ) -> Result<(ProcessIdentity, Vec<Held>, Option<OwnedFd>), IdentityError> {
+        let inspected = self.inspect(target, true)?;
         if inspected.cached {
             self.stats.cache_hits += 1;
         } else {
@@ -576,13 +659,13 @@ impl Resolver {
         #[cfg(test)]
         hook::run();
 
-        if let Some(thread) = thread {
+        if let Some(thread) = &thread {
             ensure_thread_in(thread, pid)?;
         }
         for link in &held {
             Self::recheck(link)?;
         }
-        Ok(ProcessIdentity {
+        let identity = ProcessIdentity {
             pid,
             start_ticks: stat.start_ticks,
             program,
@@ -599,7 +682,8 @@ impl Resolver {
             mode: Self::mode_of(&exec_record),
             exec_record,
             evidence,
-        })
+        };
+        Ok((identity, held, thread))
     }
 
     /// Reads what identifies the process `target` and how it was launched (M-3, M-17): its
@@ -607,12 +691,7 @@ impl Resolver {
     ///
     /// The helper is asked for the exec-time record of the caller only (`caller`): nothing reads an
     /// ancestor's, and a question for each of up to 16 parents would be a round trip each.
-    fn inspect(
-        &mut self,
-        pid: u32,
-        target: Target,
-        caller: bool,
-    ) -> Result<Inspected, IdentityError> {
+    fn inspect(&mut self, target: Target, caller: bool) -> Result<Inspected, IdentityError> {
         let stat = target.stat()?;
         let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
         if stat.state == b'Z' || stat.state == b'X' {
@@ -633,7 +712,13 @@ impl Resolver {
         } else {
             BinaryIntegrity::NONE
         };
-        let (hash, cached) = self.exe_hash(exe_file, exe_stat, trusted_fs)?;
+        // The same process instance, with the same file and the same image, was hashed when it
+        // was first held: its image cannot change while it runs, so it is not hashed again
+        // whatever file system it lives on (the file-system rule below is for another file).
+        let (hash, cached) = match self.live.known_hash(target.pid, &stat, &exe_stat) {
+            Some(hash) => (hash, true),
+            None => self.exe_hash(exe_file, exe_stat, trusted_fs)?,
+        };
 
         let mut launch = LaunchFlags::none();
         launch.add_exe_path(&exe_path);
@@ -661,13 +746,14 @@ impl Resolver {
             }),
             None => launch.insert(LaunchFlag::EnvironmentUnreadable),
         }
-        let (cgroup, cgroup_unreadable) = match target
-            .read("cgroup", MAX_CGROUP_LEN)
-            .and_then(|text| parse_cgroup(&text))
-        {
-            Ok(cgroup) => (cgroup, false),
-            Err(_) => (None, true),
+        let cgroup_raw = target.read("cgroup", MAX_CGROUP_LEN).ok();
+        let (cgroup, cgroup_unreadable) = match cgroup_raw.as_deref().map(parse_cgroup) {
+            Some(Ok(cgroup)) => (cgroup, false),
+            _ => (None, true),
         };
+        let cgroup_scopes = cgroup.as_deref().map_or_else(Vec::new, |path| {
+            crate::agent::launcher_scopes(path, crate::agent::cgroup_dir_id)
+        });
         let evidence = AgentEvidence {
             cgroup,
             cgroup_unreadable,
@@ -676,24 +762,32 @@ impl Resolver {
                 .map_or_else(Vec::new, |line| script_args(&exe_path, line)),
             cmdline_unreadable: cmdline.is_none(),
             markers: environ.as_deref().map_or_else(Vec::new, env_markers),
+            scopes: cgroup_scopes,
+            registered: false,
         };
-        let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
+        let namespaces = target.namespaces();
+        let placement = Placement::of(&self.own, namespaces.as_ref(), status.nspid_depth);
         let mode_bits = exe_meta.mode();
         let exec_record = if caller {
-            self.judge_record(pid, stat.start_ticks, &exe_meta)
+            self.judge_record(target.pid, stat.start_ticks, &exe_meta)
         } else {
             RecordVerdict::Missing
         };
+        let program = ProgramId { file: exe_id, hash };
         Ok(Inspected {
             held: Held {
                 target,
                 stat,
                 status,
                 exe: exe_id,
+                exe_stat,
+                program,
+                cgroup_raw,
+                namespaces,
                 environ,
                 cmdline,
             },
-            program: ProgramId { file: exe_id, hash },
+            program,
             exe_path,
             exe_protected: trusted_fs && exe_meta.uid() == 0 && mode_bits & 0o022 == 0,
             integrity,
@@ -750,8 +844,7 @@ impl Resolver {
                 Hop::Cut => return Ok((ancestors, Ancestry::TooDeep)),
                 Hop::Follow => {}
             }
-            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(ppid, target, false))
-            else {
+            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(target, false)) else {
                 return Ok((ancestors, Ancestry::Unreadable));
             };
             ancestors.push(Ancestor {
@@ -1461,11 +1554,7 @@ mod tests {
         let child = sleeper();
         let mut resolver = Resolver::new().expect("resolver");
         let first = resolver
-            .inspect(
-                child.0.id(),
-                Target::open(child.0.id()).expect("opens"),
-                true,
-            )
+            .inspect(Target::open(child.0.id()).expect("opens"), true)
             .expect("inspects")
             .held;
         let (stat, exe) = (first.stat, first.exe);
@@ -1474,6 +1563,10 @@ mod tests {
             stat,
             status: first.status,
             exe,
+            exe_stat: first.exe_stat,
+            program: first.program,
+            cgroup_raw: first.cgroup_raw.clone(),
+            namespaces: first.namespaces,
             environ: first.environ.clone(),
             cmdline: first.cmdline.clone(),
         };

@@ -180,6 +180,7 @@ fn the_copies_an_editor_and_python_make_next_to_a_file_are_in_the_vault_and_encr
             staging_bytes: 256 << 20,
             max_file: 1 << 30,
             clock: ns,
+            group: crypthix_fs::handlers::GroupCommit::OFF,
         },
     );
     let kernel_session = session(FuseFs::new(core), device).unwrap();

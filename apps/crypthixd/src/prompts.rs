@@ -12,7 +12,7 @@ use crypthix_log::{
     DenySummary, OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_REVOKE,
     OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, TaintSet,
 };
-use crypthix_policy::agent::{Feed, FeedEntry};
+use crypthix_policy::agent::{Feed, FeedEntry, ScopeRegistry};
 use crypthix_policy::denylog::{Denial, DenyAggregator};
 use crypthix_policy::prompts::PromptQueue;
 use crypthix_policy::rules::NormalPath;
@@ -38,6 +38,8 @@ pub const STATUS_SECONDS: u64 = crypthix_policy::denylog::WINDOW_SECS;
 pub struct PromptState {
     /// The pending prompts and the answers they got.
     pub queue: PromptQueue,
+    /// The launcher scopes the installed command line registered.
+    pub scopes: ScopeRegistry,
     denials: DenyAggregator,
     /// The guard's alerts in an aggregator of their own, so a flood of distinct denials cannot
     /// push a canary alert into the anonymous summary (T-162).
@@ -97,6 +99,7 @@ impl PromptState {
     ) -> Self {
         Self {
             queue: PromptQueue::new(),
+            scopes: ScopeRegistry::new(),
             denials: DenyAggregator::new(),
             alerts: DenyAggregator::new(),
             leaks: crate::leak_notice::LeakNotices::new(),

@@ -95,6 +95,7 @@ fn what_a_program_does_through_the_handlers_lands_in_the_vault() {
             staging_bytes: 64 << 20,
             max_file: 1 << 30,
             clock: ns,
+            group: crypthix_fs::handlers::GroupCommit::OFF,
         },
     );
     let who = owner();

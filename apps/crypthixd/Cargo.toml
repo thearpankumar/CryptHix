@@ -73,6 +73,10 @@ name = "group_commit"
 harness = false
 
 [[bench]]
+name = "decider_cache"
+harness = false
+
+[[bench]]
 name = "malformed"
 harness = false
 

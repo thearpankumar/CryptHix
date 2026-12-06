@@ -966,3 +966,38 @@ fn a_put_and_a_get_through_the_api_work_with_the_guard_watching() {
     assert_eq!(status.fields["programs"], Value::Int(0));
     assert_eq!(status.fields["alerts"], Value::Int(0));
 }
+
+#[test]
+fn a_scope_is_not_registered_for_a_caller_that_is_not_the_installed_command_line() {
+    if !common::can_run(
+        "a_scope_is_not_registered_for_a_caller_that_is_not_the_installed_command_line",
+    ) {
+        return;
+    }
+    let env = make_store("scope-refused", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    // This test program is not `crypthix` at a place only root can change, so the decider
+    // refuses, whatever the path and inode say.
+    for (cgroup, id) in [
+        ("/user.slice/crypthix-agent-codex-1.scope", 1),
+        ("/", 1),
+        ("/a/../crypthix-agent-codex-1.scope", 1),
+    ] {
+        let answer = client
+            .call(
+                &Request::AgentScope {
+                    cgroup: cgroup.to_owned(),
+                    id,
+                },
+                &[],
+            )
+            .expect("answers");
+        assert!(!answer.ok, "{cgroup}");
+        assert!(
+            answer.message.contains("installed crypthix command line"),
+            "{}",
+            answer.message
+        );
+    }
+}

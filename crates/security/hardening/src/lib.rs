@@ -10,6 +10,8 @@
 #[cfg(target_os = "linux")]
 pub mod bpf;
 #[cfg(target_os = "linux")]
+pub mod child;
+#[cfg(target_os = "linux")]
 pub mod integrity;
 #[cfg(target_os = "linux")]
 pub mod landlock;
