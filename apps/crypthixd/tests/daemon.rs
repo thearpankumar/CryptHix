@@ -809,6 +809,56 @@ fn guard_status_unfreeze_and_config_through_the_daemon_are_refused_from_a_test_s
     assert!(status.ok, "{status:?}");
 }
 
+/// A rollback through the real daemon (U3): locked it answers nothing, a dry run names no
+/// anomaly when the log holds none, the real one needs presence before anything else and writes
+/// nothing for a program the log has never flagged. The rollback itself, with clean edits kept
+/// and the same-commit log entry, runs on a real vault in `crypthix-vault/tests/rollback.rs`.
+#[test]
+fn a_rollback_through_the_daemon_needs_the_log_to_name_an_anomaly_and_presence_for_the_real_one() {
+    use crypthix_api::json::Value;
+    use rustix::fd::AsFd;
+
+    if !common::can_run(
+        "a_rollback_through_the_daemon_needs_the_log_to_name_an_anomaly_and_presence_for_the_real_one",
+    ) {
+        return;
+    }
+    let env = make_store("rollback", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    let dry = Request::Rollback {
+        offender: None,
+        whole: false,
+        dry_run: true,
+        polkit: false,
+    };
+    assert_eq!(client.call(&dry, &[]).expect("answers").code, "locked");
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let none = client.call(&dry, &[]).expect("answers");
+    assert!(!none.ok && none.code == "usage", "{none:?}");
+    assert!(none.message.contains("no anomaly"), "{}", none.message);
+    // The real one: a wrong passphrase is refused before the vault is looked at.
+    let real = Request::Rollback {
+        offender: Some([7; 32]),
+        whole: true,
+        dry_run: false,
+        polkit: false,
+    };
+    let wrong = common::credential("not the passphrase");
+    let refused = client.call(&real, &[wrong.as_fd()]).expect("answers");
+    assert!(!refused.ok && refused.code == "refused", "{refused:?}");
+    // With presence, a program the log never flagged has no clean point: nothing is written.
+    let right = common::credential(PASSPHRASE);
+    let unknown = client.call(&real, &[right.as_fd()]).expect("answers");
+    assert!(!unknown.ok && unknown.code == "failed", "{unknown:?}");
+    assert!(unknown.message.contains("anomaly"), "{}", unknown.message);
+    let log = client.call(&Request::Log, &[]).expect("answers");
+    let Value::Str(lines) = &log.fields["lines"] else {
+        panic!("{log:?}");
+    };
+    assert!(!lines.contains("Rollback"), "{lines}");
+}
+
 /// With enough real files the daemon places canaries and tells the decider's guard where they
 /// are, and a put and a get of real files through the API score nothing (A6, A7). That a touch of
 /// a canary alerts is shown at the decider's side (the admin tests): the paths of the canaries
