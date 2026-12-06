@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crypthix_hardening::logind::{Bus, SYSTEM_BUS, watch};
 
-use crate::holder::{Shared, eprintln_note, wipe_all};
+use crate::holder::{Shared, eprintln_note, resume, wipe_all};
 
 /// Where the listener is, as `status` shows it.
 pub(crate) const LISTENING: &str = "listening";
@@ -30,13 +30,17 @@ fn set(shared: &Shared, state: &'static str) {
 
 /// Holds the sleep lock on `bus` and wipes before each sleep, until the bus closes.
 pub(crate) fn serve_bus(shared: &Shared, bus: &mut Bus) -> std::io::Error {
-    watch(bus, || {
-        let released = wipe_all(shared);
-        eprintln_note(&format!(
-            "crypthixd: keys wiped before sleep ({} arenas released, {} kept)",
-            released.arenas, released.kept
-        ));
-    })
+    watch(
+        bus,
+        || {
+            let released = wipe_all(shared);
+            eprintln_note(&format!(
+                "crypthixd: keys wiped before sleep ({} arenas released, {} kept)",
+                released.arenas, released.kept
+            ));
+        },
+        || resume(shared),
+    )
 }
 
 /// The listener's thread: connects, listens, and connects again when the bus goes away.
@@ -50,6 +54,9 @@ fn listen(shared: &Shared, path: &Path) {
                 set(shared, LISTENING);
                 wait = Duration::from_secs(5);
                 let error = serve_bus(shared, &mut bus);
+                // A bus that went away has no resume to tell: vaults may open again, and the
+                // next connection holds the lock afresh.
+                resume(shared);
                 eprintln_note(&format!(
                     "crypthixd: the system bus listener ended: {}",
                     error.kind()

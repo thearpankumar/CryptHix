@@ -349,6 +349,12 @@ pub(crate) struct Shared {
     pub(crate) sleep_wipe: Mutex<&'static str>,
     /// How many times the key arenas were released (a lock, a sleep): `status` shows it.
     pub(crate) key_wipes: std::sync::atomic::AtomicU64,
+    /// How many key arenas the latest release had to leave mapped because a key still lives in
+    /// them (`status` shows it: above zero, hibernation stays blocked, M-11).
+    pub(crate) arenas_kept: std::sync::atomic::AtomicU64,
+    /// Set from the sleep wipe until the resume: no vault opens meanwhile, and one that was
+    /// opening is locked again when it finishes, so no key crosses the sleep (T-30).
+    pub(crate) asleep: std::sync::atomic::AtomicBool,
 }
 
 /// One look at the guard (O4, M-13, M-20): what the root helper says of it and, only while it
@@ -1965,8 +1971,21 @@ fn open_handle(shared: &Shared, uid: u32) -> Option<(u64, Sender<Cmd>, SharedSum
 }
 
 fn ask(shared: &Shared, uid: u32, make: impl FnOnce(Sender<HolderReply>) -> Cmd) -> HolderReply {
+    ask_as(shared, uid, make).1
+}
+
+/// As [`ask`], with the ID of the handle that was asked (none when the vault is locked), so that
+/// a caller who removes the slot afterwards removes only that handle's.
+fn ask_as(
+    shared: &Shared,
+    uid: u32,
+    make: impl FnOnce(Sender<HolderReply>) -> Cmd,
+) -> (Option<u64>, HolderReply) {
     let Some((id, tx, _)) = open_handle(shared, uid) else {
-        return fail(ErrorCode::Locked, "the vault is locked: unlock it first");
+        return (
+            None,
+            fail(ErrorCode::Locked, "the vault is locked: unlock it first"),
+        );
     };
     let (reply_tx, reply_rx) = mpsc::channel();
     let answer = if tx.send(make(reply_tx)).is_ok() {
@@ -1974,20 +1993,37 @@ fn ask(shared: &Shared, uid: u32, make: impl FnOnce(Sender<HolderReply>) -> Cmd)
     } else {
         None
     };
-    answer.unwrap_or_else(|| {
+    let reply = answer.unwrap_or_else(|| {
         // The owner stopped (a write it could not follow, FS-81): the vault is locked now.
-        let mut map = shared
-            .vaults
-            .lock()
-            .expect("the map lock is never poisoned");
-        if matches!(map.get(&uid), Some(Slot::Open(h)) if h.id == id) {
-            map.remove(&uid);
-        }
+        remove_handle(shared, uid, id);
         fail(
             ErrorCode::Locked,
             "the vault was locked after a write it could not follow: unlock it again",
         )
-    })
+    });
+    (Some(id), reply)
+}
+
+/// Takes the user's slot out of the map if it still holds handle `id`: a vault unlocked again
+/// meanwhile has another ID and stays.
+fn remove_handle(shared: &Shared, uid: u32, id: u64) {
+    let mut map = shared
+        .vaults
+        .lock()
+        .expect("the map lock is never poisoned");
+    if matches!(map.get(&uid), Some(Slot::Open(h)) if h.id == id) {
+        map.remove(&uid);
+    }
+}
+
+/// Locks the user's vault: the owner thread drops it, with its keys, before it answers, and the
+/// slot goes. The one way to give a vault up, for a `lock` request and for the sleep wipe.
+fn lock_user(shared: &Shared, uid: u32) -> HolderReply {
+    let (id, reply) = ask_as(shared, uid, Cmd::Lock);
+    if let (Some(id), true) = (id, reply.ok) {
+        remove_handle(shared, uid, id);
+    }
+    reply
 }
 
 fn unlock(shared: &Arc<Shared>, uid: u32, recovery: bool, fd: OwnedFd) -> HolderReply {
@@ -2037,6 +2073,12 @@ fn unlock_by(
             .vaults
             .lock()
             .expect("the map lock is never poisoned");
+        if shared.asleep.load(std::sync::atomic::Ordering::SeqCst) {
+            return fail(
+                ErrorCode::Busy,
+                "the machine is going to sleep: unlock again after it wakes",
+            );
+        }
         if map.contains_key(&uid) {
             return fail(ErrorCode::Usage, "the vault is already unlocked");
         }
@@ -2067,7 +2109,19 @@ fn unlock_by(
         .expect("the map lock is never poisoned");
     match result {
         Ok((handle, summary)) => {
+            // A sleep began while the vault was opening: the wipe found no open slot, so this
+            // one gives the vault up again before the machine sleeps with its keys.
+            let slept = shared.asleep.load(std::sync::atomic::Ordering::SeqCst);
             map.insert(uid, Slot::Open(handle));
+            if slept {
+                drop(map);
+                let _ = lock_user(shared, uid);
+                let _ = release_keys(shared);
+                return fail(
+                    ErrorCode::Busy,
+                    "the machine is going to sleep: unlock again after it wakes",
+                );
+            }
             success(summary_fields(&summary))
         }
         Err(reply) => {
@@ -2167,12 +2221,15 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
         field(
             "sleep_wipe",
             Field::Str(format!(
-                "{}, {} wipes",
+                "{}, {} wipes, {} arenas kept",
                 *shared
                     .sleep_wipe
                     .lock()
                     .expect("the sleep state lock is never poisoned"),
-                shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed)
+                shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed),
+                shared
+                    .arenas_kept
+                    .load(std::sync::atomic::Ordering::Relaxed)
             )),
         ),
     ];
@@ -2216,26 +2273,41 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
 
 /// Gives up every open vault and releases the key arenas, for the sleep of the machine (M-11). A
 /// mounted vault is given up as well: its mount then answers errors and is taken down at the
-/// user's next request (`reap`).
+/// user's next request (`reap`). From here until [`resume`] no vault opens, and one that is
+/// opening when this runs is locked again as soon as it has opened (`unlock_by`), so no key
+/// crosses the sleep. The users are locked side by side: an owner thread busy with a long
+/// commit delays only its own user, and logind waits for the lock only a few seconds (R-144).
 pub(crate) fn wipe_all(shared: &Shared) -> secure_mem::Released {
-    let users: Vec<u32> = shared
-        .vaults
-        .lock()
-        .expect("the map lock is never poisoned")
-        .iter()
-        .filter(|(_, slot)| matches!(slot, Slot::Open(_)))
-        .map(|(uid, _)| *uid)
-        .collect();
-    for uid in users {
-        // The owner thread drops the vault, with its keys, before it answers.
-        let _ = ask(shared, uid, Cmd::Lock);
-        shared
+    let users: Vec<u32> = {
+        // The flag is set with the map held, so an unlock that is about to begin either sees it
+        // or has already put its slot in the map.
+        let map = shared
             .vaults
             .lock()
-            .expect("the map lock is never poisoned")
-            .remove(&uid);
-    }
+            .expect("the map lock is never poisoned");
+        shared
+            .asleep
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        map.iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Open(_)))
+            .map(|(uid, _)| *uid)
+            .collect()
+    };
+    std::thread::scope(|scope| {
+        for uid in users {
+            scope.spawn(move || {
+                let _ = lock_user(shared, uid);
+            });
+        }
+    });
     release_keys(shared)
+}
+
+/// The machine is awake again (or the sleep did not happen): vaults may be opened.
+pub(crate) fn resume(shared: &Shared) {
+    shared
+        .asleep
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Unmaps and wipes the key arenas no live key uses, after a lock or before a sleep (M-11).
@@ -2243,7 +2315,11 @@ fn release_keys(shared: &Shared) -> secure_mem::Released {
     shared
         .key_wipes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    secure_mem::release_key_arenas()
+    let released = secure_mem::release_key_arenas();
+    shared
+        .arenas_kept
+        .store(released.kept as u64, std::sync::atomic::Ordering::Relaxed);
+    released
 }
 
 fn mounts(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, MountSlot>> {
@@ -2455,13 +2531,8 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             {
                 return fail(ErrorCode::Usage, "the vault is mounted: unmount it first");
             }
-            let reply = ask(shared, uid, Cmd::Lock);
+            let reply = lock_user(shared, uid);
             if reply.ok {
-                shared
-                    .vaults
-                    .lock()
-                    .expect("the map lock is never poisoned")
-                    .remove(&uid);
                 // The vault, with its keys, is gone: the arenas no key lives in are unmapped and
                 // wiped, so no secret mapping stays behind a lock (M-11).
                 let _ = release_keys(shared);
@@ -2661,46 +2732,26 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
                 Ok(lines) => lines,
                 Err(refusal) => return refusal,
             };
-            let (who, polkit, credential) =
-                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
-                    Ok(parts) => parts,
-                    Err(refusal) => return refusal,
-                };
-            ask(shared, uid, |reply| {
-                Cmd::Tpm(holder_tpm::TpmCmd::Change(
-                    ApproveCmd {
-                        who,
-                        polkit,
-                        credential,
-                        reply,
-                    },
-                    holder_tpm::Change::Enrol {
-                        pcrs: pcrs.clone(),
-                        consent,
-                        has_pin: pin,
-                        secrets,
-                    },
-                ))
-            })
+            tpm_command(
+                shared,
+                &request,
+                polkit,
+                fds.pop(),
+                holder_tpm::Change::Enrol {
+                    pcrs: pcrs.clone(),
+                    consent,
+                    has_pin: pin,
+                    secrets,
+                },
+            )
         }
-        Request::TpmRemove { polkit } => {
-            let (who, polkit, credential) =
-                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
-                    Ok(parts) => parts,
-                    Err(refusal) => return refusal,
-                };
-            ask(shared, uid, |reply| {
-                Cmd::Tpm(holder_tpm::TpmCmd::Change(
-                    ApproveCmd {
-                        who,
-                        polkit,
-                        credential,
-                        reply,
-                    },
-                    holder_tpm::Change::Remove,
-                ))
-            })
-        }
+        Request::TpmRemove { polkit } => tpm_command(
+            shared,
+            &request,
+            polkit,
+            fds.pop(),
+            holder_tpm::Change::Remove,
+        ),
         Request::TpmReseal {
             ref states,
             pin,
@@ -2717,26 +2768,17 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             } else {
                 holder_tpm::Lines::empty()
             };
-            let (who, polkit, credential) =
-                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
-                    Ok(parts) => parts,
-                    Err(refusal) => return refusal,
-                };
-            ask(shared, uid, |reply| {
-                Cmd::Tpm(holder_tpm::TpmCmd::Change(
-                    ApproveCmd {
-                        who,
-                        polkit,
-                        credential,
-                        reply,
-                    },
-                    holder_tpm::Change::Reseal {
-                        states: states.clone(),
-                        has_pin: pin,
-                        secrets,
-                    },
-                ))
-            })
+            tpm_command(
+                shared,
+                &request,
+                polkit,
+                fds.pop(),
+                holder_tpm::Change::Reseal {
+                    states: states.clone(),
+                    has_pin: pin,
+                    secrets,
+                },
+            )
         }
         Request::Rules => rules_request(shared, uid),
         Request::GuardStatus => match shared.admin.call(&AdminAsk::GuardStatus { uid }) {
@@ -2854,6 +2896,33 @@ fn revoke_request(
 /// pidfd showed the process alive; a caller whose start time is not known, zero, is never
 /// authorised by polkit, CVE-2013-4288) and the passphrase, read here in the holder from the pipe
 /// the caller filled, if that is how presence is shown (A14).
+/// Sends one protected change of the TPM slot to the owner thread, with who asks and the
+/// presence it shows (A14): the passphrase on `presence_fd`, or polkit.
+fn tpm_command(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    polkit: bool,
+    presence_fd: Option<OwnedFd>,
+    change: holder_tpm::Change,
+) -> HolderReply {
+    let (who, polkit, credential) =
+        match protected_parts(shared, request, (0, Answer::Always, polkit), presence_fd) {
+            Ok(parts) => parts,
+            Err(refusal) => return refusal,
+        };
+    ask(shared, request.uid, |reply| {
+        Cmd::Tpm(holder_tpm::TpmCmd::Change(
+            ApproveCmd {
+                who,
+                polkit,
+                credential,
+                reply,
+            },
+            change,
+        ))
+    })
+}
+
 fn protected_parts(
     shared: &Arc<Shared>,
     request: &HolderRequest,
@@ -3286,6 +3355,8 @@ pub fn run_with(
         tpm,
         sleep_wipe: Mutex::new("starting"),
         key_wipes: std::sync::atomic::AtomicU64::new(0),
+        arenas_kept: std::sync::atomic::AtomicU64::new(0),
+        asleep: std::sync::atomic::AtomicBool::new(false),
     });
     watch_guard(&shared)?;
     crate::holder_sleep::start(&shared);
@@ -3408,6 +3479,11 @@ mod tests {
 
     /// As [`shared_with`], with the root helper at `helper`.
     fn shared_with_helper(mount_process: bool, helper: PathBuf) -> Arc<Shared> {
+        shared_in(mount_process, helper, std::env::temp_dir())
+    }
+
+    /// As [`shared_with_helper`], with the store root at `root`.
+    fn shared_in(mount_process: bool, helper: PathBuf, root: PathBuf) -> Arc<Shared> {
         let uid = rustix::process::geteuid().as_raw();
         let mounter = Mounter::default();
         if mount_process {
@@ -3430,7 +3506,7 @@ mod tests {
             });
         }
         Arc::new(Shared {
-            root: StoreRoot::new(std::env::temp_dir(), uid),
+            root: StoreRoot::new(root, uid),
             vaults: Mutex::new(HashMap::new()),
             guesses: Mutex::new(Backoff::default()),
             mounter,
@@ -3445,6 +3521,8 @@ mod tests {
             tpm: None,
             sleep_wipe: Mutex::new("off"),
             key_wipes: std::sync::atomic::AtomicU64::new(0),
+            arenas_kept: std::sync::atomic::AtomicU64::new(0),
+            asleep: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -3747,7 +3825,27 @@ mod tests {
         };
         let owners = [owner(1000), owner(1001)];
         let wipes = || shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed);
+        // A key of the test's own, alive through the wipe: its arena cannot be unmapped, so the
+        // release has to look at it and report it kept, whatever other tests release meanwhile.
+        let anchor = SealKey::random().expect("a key");
         let released = wipe_all(&shared);
+        assert!(
+            released.kept >= 1,
+            "the release looked at the arenas and kept the one with a live key: {released:?}"
+        );
+        assert_eq!(
+            shared
+                .arenas_kept
+                .load(std::sync::atomic::Ordering::Relaxed),
+            released.kept as u64,
+            "status shows what was kept"
+        );
+        drop(anchor);
+        assert!(
+            shared.asleep.load(std::sync::atomic::Ordering::SeqCst),
+            "no vault opens until the resume"
+        );
+        resume(&shared);
         assert_eq!(wipes(), 1, "the arenas were released once");
         for owner in owners {
             assert!(
@@ -3767,9 +3865,7 @@ mod tests {
             Some(ErrorCode::Locked),
             "the vault needs an unlock"
         );
-        // Other tests of this process hold keys, so what the release kept is not counted here;
-        // that no secret mapping stays is checked in a process of its own (`crypthix-crypto`).
-        let _ = released;
+        // That no secret mapping stays is checked in a process of its own (`crypthix-crypto`).
         // The lock request does the same for one vault.
         let one = owner(1000);
         let reply = ask_holder(&shared, Request::Lock);
@@ -3780,6 +3876,145 @@ mod tests {
         );
         assert_eq!(wipes(), 2, "a lock releases the arenas too");
         assert!(shared.vaults.lock().expect("lock").is_empty());
+    }
+
+    /// A store tree with one vault folder for the user, as `unlock_by` finds it.
+    fn store_with_a_vault(name: &str) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!("target/tmp-tests/h-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let uid = rustix::process::geteuid().as_raw();
+        let user = root.join(uid.to_string());
+        let vault = user.join("00112233445566778899aabbccddeeff");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(vault.join("store"))
+            .expect("folders");
+        for dir in [&root, &user, &vault, &vault.join("store")] {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .expect("mode");
+        }
+        root
+    }
+
+    /// M-157, T-208, T-51: the unlock limiter counts a wrong PIN and nothing else the chip, the
+    /// slot or the store says, so a flaky, cleared or locked-out chip never slows the passphrase.
+    #[test]
+    fn only_a_wrong_pin_counts_as_a_failed_unlock() {
+        use crypthix_keys::KeysError;
+        use crypthix_keys::tpm::TpmError;
+        use crypthix_types::format_error::FormatError;
+        let root = store_with_a_vault("limiter");
+        let shared = shared_in(false, PathBuf::from("/nonexistent"), root);
+        let uid = rustix::process::geteuid().as_raw();
+        let count = || {
+            shared
+                .guesses
+                .lock()
+                .expect("lock")
+                .users
+                .get(&uid)
+                .map_or(0, |entry| entry.0)
+        };
+        let uncounted = [
+            TpmError::NotEnrolled,
+            TpmError::Unavailable,
+            TpmError::PinMismatch,
+            TpmError::LockedOut,
+            TpmError::PolicyFailed,
+            TpmError::NoSignedPolicy,
+            TpmError::PinTooShort,
+            TpmError::RecoveryMismatch,
+            TpmError::SignerInvalid,
+            TpmError::SingleFactor,
+            TpmError::AlreadyEnrolled,
+            // The code a cleared chip answers with, and an unnamed one.
+            TpmError::Device(u32::MAX),
+            TpmError::Device(0x921),
+            TpmError::Keys(KeysError::Format(FormatError::Schema)),
+            TpmError::Keys(KeysError::AlreadyExists),
+            TpmError::Keys(KeysError::ArgonMemory),
+        ];
+        for error in uncounted {
+            let failure = holder_tpm::tpm_failure(&error);
+            let reply = unlock_by(&shared, uid, |_, _| {
+                Err(fail(failure.code, failure.message.clone()))
+            });
+            assert!(!reply.ok, "{error:?}");
+            assert_eq!(reply.code, Some(failure.code), "{error:?}");
+            assert_eq!(count(), 0, "{error:?} counted as a failed unlock");
+            assert!(
+                shared.vaults.lock().expect("lock").is_empty(),
+                "a failed unlock leaves no slot"
+            );
+        }
+        let wrong = holder_tpm::tpm_failure(&TpmError::PinWrong);
+        let reply = unlock_by(&shared, uid, |_, _| {
+            Err(fail(wrong.code, wrong.message.clone()))
+        });
+        assert!(!reply.ok);
+        assert_eq!(count(), 1, "a wrong PIN is a failed try");
+    }
+
+    /// No vault opens between the sleep wipe and the resume; after it one opens again (T-30).
+    #[test]
+    fn no_vault_opens_while_the_machine_is_going_to_sleep() {
+        let root = store_with_a_vault("asleep");
+        let shared = shared_in(false, PathBuf::from("/nonexistent"), root);
+        let uid = rustix::process::geteuid().as_raw();
+        let _ = wipe_all(&shared);
+        let mut asked = false;
+        let reply = unlock_by(&shared, uid, |_, _| {
+            asked = true;
+            Err(fail(ErrorCode::Usage, "stand-in"))
+        });
+        assert_eq!(reply.code, Some(ErrorCode::Busy), "{reply:?}");
+        assert!(!asked, "no secret is read for an unlock that is refused");
+        resume(&shared);
+        let reply = unlock_by(&shared, uid, |_, _| Err(fail(ErrorCode::Usage, "stand-in")));
+        assert_eq!(
+            reply.code,
+            Some(ErrorCode::Usage),
+            "it tries again after the resume"
+        );
+    }
+
+    /// A vault unlocked again while the lock request is answered keeps its slot: only the slot of
+    /// the handle that was asked is taken out (the owner may answer late).
+    #[test]
+    fn a_lock_takes_out_only_the_slot_of_the_handle_it_asked() {
+        let shared = shared_with(false);
+        let rx = open_slot(&shared, 1000, true);
+        let again = Arc::clone(&shared);
+        let owner = std::thread::spawn(move || {
+            let Ok(Cmd::Lock(reply)) = rx.recv() else {
+                return false;
+            };
+            // The user unlocks again before the lock is answered.
+            let (tx, _keep) = mpsc::channel();
+            again.vaults.lock().expect("lock").insert(
+                1000,
+                Slot::Open(Handle {
+                    id: 2,
+                    tx,
+                    summary: Arc::new(Mutex::new(None)),
+                }),
+            );
+            let _ = reply.send(success(Vec::new()));
+            true
+        });
+        let reply = lock_user(&shared, 1000);
+        assert!(reply.ok, "{reply:?}");
+        assert!(owner.join().expect("the owner"));
+        assert!(
+            matches!(shared.vaults.lock().expect("lock").get(&1000), Some(Slot::Open(h)) if h.id == 2),
+            "the newer vault stays"
+        );
     }
 
     /// A status or a change of the slot of a locked vault is a locked vault, not a TPM error; the
@@ -4040,6 +4275,8 @@ mod tests {
             tpm: None,
             sleep_wipe: Mutex::new("off"),
             key_wipes: std::sync::atomic::AtomicU64::new(0),
+            arenas_kept: std::sync::atomic::AtomicU64::new(0),
+            asleep: std::sync::atomic::AtomicBool::new(false),
         });
         let _owners = (
             open_slot(&shared, 1000, true),
@@ -4451,6 +4688,8 @@ mod tests {
             tpm: None,
             sleep_wipe: Mutex::new("off"),
             key_wipes: std::sync::atomic::AtomicU64::new(0),
+            arenas_kept: std::sync::atomic::AtomicU64::new(0),
+            asleep: std::sync::atomic::AtomicBool::new(false),
         });
         let start = || {
             let (mine, theirs) = UnixStream::pair().expect("pair");

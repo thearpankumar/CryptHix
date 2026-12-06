@@ -44,6 +44,11 @@ pub enum ErrorCode {
     /// The request is understood and the daemon cannot do it in this build or state: nothing
     /// the caller can fix by asking differently.
     Unavailable,
+    /// The vault has no TPM slot, or the daemon has no TPM: the passphrase is the way in, and
+    /// nothing counts as a failed unlock (T-51).
+    NoTpm,
+    /// The TPM slot needs a PIN, or has none and was given one (the caller asks again).
+    TpmPin,
 }
 
 impl ErrorCode {
@@ -61,6 +66,8 @@ impl ErrorCode {
             ErrorCode::Internal => "internal",
             ErrorCode::Startup => "startup",
             ErrorCode::Unavailable => "unavailable",
+            ErrorCode::NoTpm => "no_tpm",
+            ErrorCode::TpmPin => "tpm_pin",
         }
     }
 }
@@ -98,6 +105,8 @@ impl std::str::FromStr for ErrorCode {
             ErrorCode::Internal,
             ErrorCode::Startup,
             ErrorCode::Unavailable,
+            ErrorCode::NoTpm,
+            ErrorCode::TpmPin,
         ]
         .into_iter()
         .find(|code| code.as_str() == text)
@@ -1160,7 +1169,8 @@ fn tpm_method(request: &Request) -> (&'static str, Vec<(&'static str, Field)>) {
             ],
         ),
         Request::UnlockTpm { pin } => ("unlock_tpm", vec![("pin", Field::Bool(*pin))]),
-        _ => ("tpm_status", vec![]),
+        Request::TpmStatus => ("tpm_status", vec![]),
+        _ => unreachable!("render_request sends only TPM requests here"),
     }
 }
 
@@ -1972,6 +1982,26 @@ mod tests {
             1
         );
         assert_eq!(ok(r#"{"id":1,"method":"unlock_tpm"}"#).descriptors(), 0);
+        // Each limit at its value, which is taken (one past it is in the list below): eight
+        // PCRs and number 23, four states of eight values.
+        assert_eq!(
+            ok(r#"{"id":1,"method":"tpm_enrol","pcrs":"16,17,18,19,20,21,22,23"}"#),
+            Request::TpmEnrol {
+                pcrs: (16..=23).collect(),
+                pin: false,
+                consent: false,
+                polkit: false
+            }
+        );
+        let eight = [hash.as_str(); 8].join(",");
+        let four = [eight.as_str(); 4].join(";");
+        let Request::TpmReseal { states, .. } = ok(&format!(
+            r#"{{"id":1,"method":"tpm_reseal","states":"{four}"}}"#
+        )) else {
+            panic!("a reseal");
+        };
+        assert_eq!(states.len(), 4);
+        assert!(states.iter().all(|state| state.len() == 8));
         for bad in [
             r#"{"id":1,"method":"tpm_enrol","pcrs":"4,,7"}"#.to_owned(),
             r#"{"id":1,"method":"tpm_enrol","pcrs":"24"}"#.to_owned(),
@@ -2008,6 +2038,9 @@ mod tests {
             ErrorCode::Busy,
             ErrorCode::Internal,
             ErrorCode::Startup,
+            ErrorCode::Unavailable,
+            ErrorCode::NoTpm,
+            ErrorCode::TpmPin,
         ] {
             assert_eq!(code.as_str().parse::<ErrorCode>(), Ok(code));
             assert_eq!(code.to_string(), code.as_str());

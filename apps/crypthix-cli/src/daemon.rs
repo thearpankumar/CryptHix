@@ -72,7 +72,7 @@ fn answer_error(answer: &Answer) -> CliError {
             answer.message
         )),
         Ok(ErrorCode::Damage) => CliError::Damage(text),
-        Ok(ErrorCode::Usage) => CliError::Usage(text),
+        Ok(ErrorCode::Usage | ErrorCode::NoTpm | ErrorCode::TpmPin) => CliError::Usage(text),
         _ => CliError::Failed(text),
     }
 }
@@ -1090,8 +1090,18 @@ fn revoke(client: &mut Client, rule: Option<u32>, out: &mut dyn Write) -> Result
     )
 }
 
-/// The text a pipe carries to the daemon: each line of `lines`, wiped here once written.
-fn secrets_pipe(lines: Vec<String>) -> Result<std::os::fd::OwnedFd, CliError> {
+/// Secret text that is wiped when it is dropped, whichever way the function leaves (R-28).
+struct Wiping(String);
+
+impl Drop for Wiping {
+    fn drop(&mut self) {
+        wipe_string(std::mem::take(&mut self.0));
+    }
+}
+
+/// The text a pipe carries to the daemon: each line of `lines`, wiped here once written or when
+/// the write fails.
+fn secrets_pipe(lines: &[Wiping]) -> Result<std::os::fd::OwnedFd, CliError> {
     let (read_end, write_end) =
         rustix::pipe::pipe().map_err(|e| CliError::Failed(format!("pipe: {e}")))?;
     let mut writer = File::from(write_end);
@@ -1099,11 +1109,10 @@ fn secrets_pipe(lines: Vec<String>) -> Result<std::os::fd::OwnedFd, CliError> {
     for line in lines {
         if failed.is_none() {
             failed = writer
-                .write_all(line.as_bytes())
+                .write_all(line.0.as_bytes())
                 .and_then(|()| writer.write_all(b"\n"))
                 .err();
         }
-        wipe_string(line);
     }
     failed.map_or(Ok(read_end), |e| Err(io_failed("the secrets pipe", &e)))
 }
@@ -1111,6 +1120,11 @@ fn secrets_pipe(lines: Vec<String>) -> Result<std::os::fd::OwnedFd, CliError> {
 /// A line of text for the user to answer, or an error that says there was no input.
 fn ask_line(prompt: &str) -> Result<String, CliError> {
     secret_input::prompt(prompt).map_err(|e| CliError::Failed(format!("no input: {e:?}")))
+}
+
+/// As [`ask_line`], for a secret: the answer is wiped on every path.
+fn ask_secret(prompt: &str) -> Result<Wiping, CliError> {
+    ask_line(prompt).map(Wiping)
 }
 
 /// Sends a protected TPM request: the presence pipe first (none for polkit), then the secrets.
@@ -1202,20 +1216,16 @@ fn tpm_enrol(
         out,
         "Type the recovery text from your printed sheet. The TPM slot is made only when it matches.\n",
     )?;
-    let mut lines = vec![ask_line("Recovery text: ")?];
+    let mut lines = vec![ask_secret("Recovery text: ")?];
     if pin {
-        let first = ask_line("New TPM PIN: ")?;
-        let again = ask_line("TPM PIN again: ")?;
-        let same = first == again;
-        wipe_string(again);
-        if !same {
-            wipe_string(first);
-            wipe_string(std::mem::take(&mut lines[0]));
+        let first = ask_secret("New TPM PIN: ")?;
+        let again = ask_secret("TPM PIN again: ")?;
+        if first.0 != again.0 {
             return Err(CliError::Usage("the two PINs differ".to_owned()));
         }
         lines.push(first);
     }
-    let secrets = secrets_pipe(lines)?;
+    let secrets = secrets_pipe(&lines)?;
     tpm_call(
         client,
         &Request::TpmEnrol {
@@ -1240,7 +1250,7 @@ fn tpm_reseal(
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     let secrets = if pin {
-        Some(secrets_pipe(vec![ask_line("TPM PIN: ")?])?)
+        Some(secrets_pipe(&[ask_secret("TPM PIN: ")?])?)
     } else {
         None
     };
@@ -1281,11 +1291,13 @@ fn unlock_with_tpm(
         if answer.ok {
             return Ok(Some(answer));
         }
-        if answer.message == crypthix_api::request::TPM_NOT_AVAILABLE {
+        // The code decides, never the text: the text is for the user and may be reworded.
+        let code = answer.code.parse::<ErrorCode>();
+        if code == Ok(ErrorCode::NoTpm) {
             return Ok(None);
         }
-        if answer.message == crypthix_api::request::TPM_NEEDS_PIN && pin.is_none() {
-            pin = Some(secrets_pipe(vec![ask_line("TPM PIN: ")?])?);
+        if code == Ok(ErrorCode::TpmPin) && pin.is_none() {
+            pin = Some(secrets_pipe(&[ask_secret("TPM PIN: ")?])?);
             continue;
         }
         say(

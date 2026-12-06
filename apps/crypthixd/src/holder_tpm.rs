@@ -186,26 +186,37 @@ pub fn read_lines(fd: OwnedFd, wanted: usize) -> Result<Lines, HolderReply> {
     lines.map_err(|message| fail(ErrorCode::Usage, message))
 }
 
-/// What a TPM error tells the caller. A wrong PIN is a failed try; everything else the chip or
-/// the slot says is not a guess, so it never counts against the unlock limiter.
+/// What a TPM error tells the caller. Only a wrong PIN is a failed try (`Failed`, which the
+/// unlock limiter counts, M-157, T-208); every other thing the chip, the slot or the store says
+/// has a code that `unlock_by` leaves uncounted, so a flaky or cleared chip never slows the
+/// passphrase (T-51).
 #[must_use]
 pub fn tpm_failure(error: &TpmError) -> Failure {
     let (code, text) = match error {
-        TpmError::NotEnrolled | TpmError::Unavailable => (ErrorCode::Usage, NOT_AVAILABLE),
-        TpmError::PinMismatch => (ErrorCode::Usage, crypthix_api::request::TPM_NEEDS_PIN),
+        TpmError::NotEnrolled | TpmError::Unavailable => (ErrorCode::NoTpm, NOT_AVAILABLE),
+        TpmError::PinMismatch => (ErrorCode::TpmPin, crypthix_api::request::TPM_NEEDS_PIN),
         TpmError::PinWrong => (
             ErrorCode::Failed,
             "the TPM PIN is wrong; the chip counted the try",
         ),
         TpmError::LockedOut => (
-            ErrorCode::Refused,
+            ErrorCode::Unavailable,
             "the TPM is locked out after too many wrong PINs: wait for it to recover, or use the \
              passphrase or the recovery text",
         ),
         TpmError::NoSignedPolicy | TpmError::PolicyFailed => (
-            ErrorCode::Refused,
+            ErrorCode::Unavailable,
             "the TPM does not accept this boot state: use the passphrase or the recovery text, \
              then remove the slot and enrol again",
+        ),
+        TpmError::SignerInvalid => (
+            ErrorCode::Unavailable,
+            "the policy signer of this slot is not a valid key: remove the slot and enrol again",
+        ),
+        TpmError::Device(_) => (
+            ErrorCode::Unavailable,
+            "the TPM answered with an error (it may be cleared or failing): use the passphrase \
+             or the recovery text",
         ),
         TpmError::PinTooShort => (ErrorCode::Usage, "the PIN is too short"),
         TpmError::RecoveryMismatch => (
@@ -221,14 +232,33 @@ pub fn tpm_failure(error: &TpmError) -> Failure {
             "the vault already has a TPM slot: remove it first",
         ),
         TpmError::Keys(KeysError::Format(_)) => (
-            ErrorCode::Failed,
-            "the recovery text or a key file did not pass its checks",
+            ErrorCode::Unavailable,
+            "the TPM slot or a key file did not pass its checks: use the passphrase or the \
+             recovery text",
         ),
-        _ => (ErrorCode::Failed, "the TPM did not do it"),
+        TpmError::Keys(KeysError::Memory(_) | KeysError::Random(_)) => (
+            ErrorCode::Unavailable,
+            "no protected memory or randomness for the TPM's key",
+        ),
+        TpmError::Keys(KeysError::Backend(_)) => (
+            ErrorCode::Unavailable,
+            "the store failed while the slot was read or written",
+        ),
+        // Later kinds of either enum: not a guess either.
+        _ => (ErrorCode::Unavailable, "the TPM did not do it"),
     };
     Failure {
         code,
         message: text.to_owned(),
+    }
+}
+
+/// Secret text that is wiped when it is dropped, whatever path leaves the function.
+struct Wiping(String);
+
+impl Drop for Wiping {
+    fn drop(&mut self) {
+        wipe_string(std::mem::take(&mut self.0));
     }
 }
 
@@ -265,8 +295,21 @@ fn keys<R>(
     with_vault(vault, |v| v.with_key_files(f)).ok_or_else(locked)
 }
 
-/// The checks of a change that need no presence and change nothing.
-fn prepare(vault: &SharedVault, change: &mut Change) -> Result<Prepared, Failure> {
+/// The digest of what a change will change, for the action polkit is asked about (R-77): the
+/// slot or the PCRs and the PIN and consent flags of a new one, the slot, its PCRs, the PIN flag
+/// and every boot state of a re-sign.
+fn change_digest(action: ProtectedAction, parts: &[&[u8]]) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    for part in parts {
+        // Each part is length-prefixed, so two lists of parts never join to the same bytes.
+        bytes.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
+        bytes.extend_from_slice(part);
+    }
+    crate::holder::tagged_hash(action.name(), &bytes)
+}
+
+/// The checks of a change that need no presence and change nothing, and the digest of the change.
+fn prepare(vault: &SharedVault, change: &mut Change) -> Result<(Prepared, [u8; 32]), Failure> {
     let slots =
         keys(vault, |backend, _| tpm_slots(backend))?.map_err(|error| tpm_failure(&error))?;
     let vault_id = keys(vault, |_, unlocked| unlocked.vault_id)?;
@@ -276,87 +319,136 @@ fn prepare(vault: &SharedVault, change: &mut Change) -> Result<Prepared, Failure
             consent,
             has_pin,
             secrets,
-        } => {
-            if !slots.is_empty() {
-                return Err(tpm_failure(&TpmError::AlreadyEnrolled));
-            }
-            let selection = if pcrs.is_empty() {
-                PcrSelection::new(&DEFAULT_PCRS)
-            } else {
-                PcrSelection::new(pcrs)
-            }
-            .map_err(|_| Failure {
-                code: ErrorCode::Usage,
-                message: "the PCRs must be at most 8 numbers from 0 to 23, in ascending order"
-                    .to_owned(),
-            })?;
-            let text = secrets.take(0);
-            let pin = if *has_pin {
-                Some(pin_of(secrets.take(1), &vault_id)?)
-            } else {
-                None
-            };
-            let consent = (!*has_pin && *consent)
-                .then(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault);
-            if pin.is_none() && consent.is_none() {
-                return Err(tpm_failure(&TpmError::SingleFactor));
-            }
-            let proof = keys(vault, |_, unlocked| {
-                RecoveryProof::confirm(&text, &unlocked.vault_id, &unlocked.root)
-            })?;
-            wipe_string(text);
-            Ok(Prepared::Enrol {
-                pcrs: selection,
-                pin,
-                // A text that does not decode and one that decodes to another secret are the same
-                // to the user: check it against the printed sheet.
-                proof: proof.map_err(|_| tpm_failure(&TpmError::RecoveryMismatch))?,
-                consent,
-            })
-        }
+        } => prepare_enrol(vault, &slots, &vault_id, pcrs, *consent, *has_pin, secrets),
         Change::Remove => {
             if slots.is_empty() {
                 return Err(tpm_failure(&TpmError::NotEnrolled));
             }
-            Ok(Prepared::Remove)
+            let ids: Vec<&[u8]> = slots
+                .iter()
+                .map(|slot| slot.slot_id.as_bytes().as_slice())
+                .collect();
+            Ok((
+                Prepared::Remove,
+                change_digest(ProtectedAction::TpmRemove, &ids),
+            ))
         }
         Change::Reseal {
             states,
             has_pin,
             secrets,
-        } => {
-            let slot = slots
-                .first()
-                .ok_or_else(|| tpm_failure(&TpmError::NotEnrolled))?;
-            if slot.blob.pin != *has_pin {
-                return Err(tpm_failure(&TpmError::PinMismatch));
-            }
-            if states.is_empty() {
-                return Err(Failure {
-                    code: ErrorCode::Usage,
-                    message: "name at least one boot state to sign".to_owned(),
-                });
-            }
-            let wanted = slot.blob.pcrs.as_slice().len();
-            if states.iter().any(|state| state.len() != wanted) {
-                return Err(Failure {
-                    code: ErrorCode::Usage,
-                    message: format!(
-                        "each boot state needs the values of the slot's {wanted} PCRs"
-                    ),
-                });
-            }
-            let pin = if *has_pin {
-                Some(pin_of(secrets.take(0), &vault_id)?)
-            } else {
-                None
-            };
-            Ok(Prepared::Reseal {
-                pin,
-                states: std::mem::take(states),
-            })
-        }
+        } => prepare_reseal(&slots, &vault_id, states, *has_pin, secrets),
     }
+}
+
+/// The checks and the digest of an enrolment.
+fn prepare_enrol(
+    vault: &SharedVault,
+    slots: &[crypthix_keys::tpm::TpmSlotInfo],
+    vault_id: &VaultId,
+    pcrs: &[u8],
+    consent: bool,
+    has_pin: bool,
+    secrets: &mut Lines,
+) -> Result<(Prepared, [u8; 32]), Failure> {
+    if !slots.is_empty() {
+        return Err(tpm_failure(&TpmError::AlreadyEnrolled));
+    }
+    let selection = if pcrs.is_empty() {
+        PcrSelection::new(&DEFAULT_PCRS)
+    } else {
+        PcrSelection::new(pcrs)
+    }
+    .map_err(|_| Failure {
+        code: ErrorCode::Usage,
+        message: "the PCRs must be at most 8 numbers from 0 to 23, in ascending order".to_owned(),
+    })?;
+    let text = Wiping(secrets.take(0));
+    let pin = if has_pin {
+        Some(pin_of(secrets.take(1), vault_id)?)
+    } else {
+        None
+    };
+    let consent =
+        (!has_pin && consent).then(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault);
+    if pin.is_none() && consent.is_none() {
+        return Err(tpm_failure(&TpmError::SingleFactor));
+    }
+    let proof = keys(vault, |_, unlocked| {
+        RecoveryProof::confirm(&text.0, &unlocked.vault_id, &unlocked.root)
+    })?;
+    let digest = change_digest(
+        ProtectedAction::TpmEnrol,
+        &[
+            selection.as_slice(),
+            &[u8::from(pin.is_some()), u8::from(consent.is_some())],
+        ],
+    );
+    Ok((
+        Prepared::Enrol {
+            pcrs: selection,
+            pin,
+            // A text that does not decode and one that decodes to another secret are the
+            // same to the user: check it against the printed sheet.
+            proof: proof.map_err(|_| tpm_failure(&TpmError::RecoveryMismatch))?,
+            consent,
+        },
+        digest,
+    ))
+}
+
+/// The checks and the digest of a re-sign.
+fn prepare_reseal(
+    slots: &[crypthix_keys::tpm::TpmSlotInfo],
+    vault_id: &VaultId,
+    states: &mut Vec<Vec<[u8; 32]>>,
+    has_pin: bool,
+    secrets: &mut Lines,
+) -> Result<(Prepared, [u8; 32]), Failure> {
+    let slot = slots
+        .first()
+        .ok_or_else(|| tpm_failure(&TpmError::NotEnrolled))?;
+    if slot.blob.pin != has_pin {
+        return Err(tpm_failure(&TpmError::PinMismatch));
+    }
+    if states.is_empty() {
+        return Err(Failure {
+            code: ErrorCode::Usage,
+            message: "name at least one boot state to sign".to_owned(),
+        });
+    }
+    let wanted = slot.blob.pcrs.as_slice().len();
+    if states.iter().any(|state| state.len() != wanted) {
+        return Err(Failure {
+            code: ErrorCode::Usage,
+            message: format!("each boot state needs the values of the slot's {wanted} PCRs"),
+        });
+    }
+    let pin = if has_pin {
+        Some(pin_of(secrets.take(0), vault_id)?)
+    } else {
+        None
+    };
+    let flat: Vec<u8> = states
+        .iter()
+        .flat_map(|state| state.iter().flatten().copied())
+        .collect();
+    let digest = change_digest(
+        ProtectedAction::TpmReseal,
+        &[
+            slot.slot_id.as_bytes(),
+            slot.blob.pcrs.as_slice(),
+            &[u8::from(has_pin)],
+            &flat,
+        ],
+    );
+    Ok((
+        Prepared::Reseal {
+            pin,
+            states: std::mem::take(states),
+        },
+        digest,
+    ))
 }
 
 /// Makes the change after the log has it.
@@ -385,7 +477,7 @@ fn apply(vault: &SharedVault, device: Option<&Device>, prepared: &Prepared) -> R
                 None => Err(TpmError::Unavailable),
             }
         }
-        Prepared::Remove => remove_tpm(backend, unlocked).map(|_| ()),
+        Prepared::Remove => remove_tpm(backend).map(|_| ()),
         Prepared::Reseal { pin, states } => match held.as_deref_mut() {
             Some(tpm) => reseal_tpm(backend, unlocked, tpm, pin.as_ref(), states),
             None => Err(TpmError::Unavailable),
@@ -464,7 +556,7 @@ pub fn run_change(
     let action = change.action();
     if device.is_none() && !matches!(change, Change::Remove) {
         return Err(Failure {
-            code: ErrorCode::Usage,
+            code: ErrorCode::NoTpm,
             message: NOT_AVAILABLE.to_owned(),
         });
     }
@@ -533,13 +625,13 @@ pub fn unlock_text(
 ) -> Result<SecretBuf, HolderReply> {
     let failed = |failure: Failure| fail(failure.code, failure.message);
     let Some(device) = device else {
-        return Err(fail(ErrorCode::Usage, NOT_AVAILABLE));
+        return Err(fail(ErrorCode::NoTpm, NOT_AVAILABLE));
     };
     let backend = crypthix_vault::held::key_file_backend(path)
-        .map_err(|_| fail(ErrorCode::Usage, NOT_AVAILABLE))?;
+        .map_err(|_| fail(ErrorCode::NoTpm, NOT_AVAILABLE))?;
     let slots = tpm_slots(&backend).map_err(|error| failed(tpm_failure(&error)))?;
     let Some(slot) = slots.first() else {
-        return Err(fail(ErrorCode::Usage, NOT_AVAILABLE));
+        return Err(fail(ErrorCode::NoTpm, NOT_AVAILABLE));
     };
     if slot.blob.pin != pin_fd.is_some() {
         return Err(failed(tpm_failure(&TpmError::PinMismatch)));

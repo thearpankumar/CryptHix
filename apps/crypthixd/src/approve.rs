@@ -770,9 +770,12 @@ pub fn change_guard_settings(
 /// Changes the vault's TPM slot (O3, M-16, M-19, A14): a protected action, so the decider checks
 /// who asks (the installed command line on a terminal, outside every agent's tree), `prepare`
 /// runs the checks that need no presence and change nothing (the recovery text typed back, a TPM
-/// that answers), presence is shown, the log gets a signed approval that names the action, and
-/// only then does `apply` change the slot. A change that is not in the log is not made, and a
-/// text that does not match costs no passphrase.
+/// that answers) and gives the digest of what will change (the PCRs, the PIN flag, the consent,
+/// the boot states, the slot), presence is shown, the log gets a signed approval that names the
+/// action, and only then does `apply` change the slot. The digest goes into the action hash that
+/// polkit shows, so a verdict holds for that one change and not for another of its kind (R-77,
+/// M-74); the log entry names the kind and the slot file holds the rest. A change that is not in
+/// the log is not made, and a text that does not match costs no passphrase.
 ///
 /// # Errors
 ///
@@ -794,7 +797,7 @@ pub fn tpm_change<T>(
     who: &Who,
     offer: &Offer<'_>,
     action: ProtectedAction,
-    prepare: impl FnOnce() -> Result<T, Failure>,
+    prepare: impl FnOnce() -> Result<(T, [u8; 32]), Failure>,
     apply: impl FnOnce(T) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     // The decider's check of the asker is the review's, which only reads when `commit` is off.
@@ -819,8 +822,8 @@ pub fn tpm_change<T>(
         AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
         _ => return Err(protocol()),
     }
-    let prepared = prepare()?;
-    let hash = tagged_hash(action.name(), b"vault tpm slot");
+    let (prepared, change) = prepare()?;
+    let hash = tagged_hash(action.name(), &change);
     let presence = show_presence(ledger, gate, polkit, who, offer, &hash)?;
     let entry = playbook_record(who, [0; 32], action, presence, None, None);
     ledger
@@ -1900,7 +1903,7 @@ mod tests {
                         "the recovery text is not this vault's",
                     ))
                 } else {
-                    Ok(7_u8)
+                    Ok((7_u8, [9; 32]))
                 }
             },
             |seven| {
@@ -1915,6 +1918,59 @@ mod tests {
         );
         let calls = log.borrow().clone();
         (result, calls, ledger.drafts)
+    }
+
+    /// A polkit that remembers the action hash it was asked about.
+    struct Seeing<'a>(&'a RefCell<Vec<[u8; 32]>>);
+
+    impl PolkitCheck for Seeing<'_> {
+        fn check(&self, _: &PolkitSubject, action: &[u8; 32]) -> PolkitAnswer {
+            self.0.borrow_mut().push(*action);
+            PolkitAnswer::Authorized
+        }
+    }
+
+    /// R-77: the verdict of polkit names the change. Two enrolments that differ in what they
+    /// change (here the digest `prepare` gives) are two actions, and so are two kinds.
+    #[test]
+    fn the_polkit_action_of_a_tpm_change_names_what_it_changes() {
+        let seen = RefCell::new(Vec::new());
+        let run = |action: ProtectedAction, digest: [u8; 32]| {
+            let log = RefCell::new(Vec::new());
+            let decider = FakeDecider {
+                log: &log,
+                prepare: good(),
+                commit: AdminReply::Done,
+            };
+            let mut ledger = Recording {
+                log: &log,
+                drafts: Vec::new(),
+            };
+            tpm_change(
+                &decider,
+                &mut ledger,
+                &gate(),
+                &Seeing(&seen),
+                &who(Answer::Always),
+                &Offer::Polkit(PolkitSubject {
+                    pid: 5,
+                    start_ticks: 6,
+                    uid: 1000,
+                }),
+                action,
+                || Ok(((), digest)),
+                |()| Ok(()),
+            )
+            .expect("changes");
+        };
+        run(ProtectedAction::TpmEnrol, [1; 32]);
+        run(ProtectedAction::TpmEnrol, [1; 32]);
+        run(ProtectedAction::TpmEnrol, [2; 32]);
+        run(ProtectedAction::TpmReseal, [1; 32]);
+        let seen = seen.into_inner();
+        assert_eq!(seen[0], seen[1], "the same change is the same action");
+        assert_ne!(seen[0], seen[2], "another change is another action");
+        assert_ne!(seen[0], seen[3], "another kind is another action");
     }
 
     #[test]

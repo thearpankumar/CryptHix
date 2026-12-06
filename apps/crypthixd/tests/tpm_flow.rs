@@ -376,7 +376,7 @@ fn a_daemon_with_no_tpm_refuses_before_it_asks_for_presence() {
     ));
     assert_eq!(
         (refused.code, refused.message.as_str()),
-        (ErrorCode::Usage, NOT_AVAILABLE)
+        (ErrorCode::NoTpm, NOT_AVAILABLE)
     );
     assert!(!asked.get(), "the passphrase was not checked");
     let refused = unlock_text(None, &w.path, &w.id, None).expect_err("no device");
@@ -392,6 +392,7 @@ fn a_pin_counts_its_wrong_tries_and_a_lockout_leaves_the_passphrase_and_the_text
     // A PIN is needed, and a PIN is not wanted by a slot that has none: both are said.
     let missing = unlock_text(Some(&w.tpm), &w.path, &w.id, None).expect_err("needs the PIN");
     assert_eq!(missing.message, crypthix_api::request::TPM_NEEDS_PIN);
+    assert_eq!(missing.code, Some(ErrorCode::TpmPin));
     w.unlock(Some(PIN)).unwrap_or_else(|r| panic!("{r:?}"));
     for _ in 0..MAX_TRIES {
         let wrong = unlock_text(
@@ -406,7 +407,11 @@ fn a_pin_counts_its_wrong_tries_and_a_lockout_leaves_the_passphrase_and_the_text
     // Locked out: even the right PIN is refused, and the refusal is not a failed try.
     let locked =
         unlock_text(Some(&w.tpm), &w.path, &w.id, Some(pipe_with(PIN))).expect_err("locked out");
-    assert_eq!(locked.code, Some(ErrorCode::Refused), "{locked:?}");
+    assert_eq!(
+        locked.code,
+        Some(ErrorCode::Unavailable),
+        "not a failed try: {locked:?}"
+    );
     for credential in [
         Credential::Passphrase(&pass()),
         Credential::Recovery(&w.sheet),
@@ -453,6 +458,7 @@ fn a_boot_change_needs_the_slot_signed_for_it_and_a_cleared_tpm_leaves_the_other
         },
     ));
     assert_eq!(refused.message, crypthix_api::request::TPM_NEEDS_PIN);
+    assert_eq!(refused.code, ErrorCode::TpmPin);
     // Signing the next boot, before it happens, is a protected change of its own.
     w.change(
         4242,
@@ -474,11 +480,17 @@ fn a_boot_change_needs_the_slot_signed_for_it_and_a_cleared_tpm_leaves_the_other
     w.unlock(None).unwrap_or_else(|r| panic!("{r:?}"));
     w.chip.with(|chip| chip.extend(7));
     let unsigned = unlock_text(Some(&w.tpm), &w.path, &w.id, None).expect_err("unsigned boot");
-    assert_eq!(unsigned.code, Some(ErrorCode::Refused), "{unsigned:?}");
-    // A cleared TPM: the object is gone.
+    assert_eq!(unsigned.code, Some(ErrorCode::Unavailable), "{unsigned:?}");
+    // A cleared TPM: the object is gone, and that is no failed try either.
     w.chip.with(|chip| *chip = chip.cleared());
     let gone = unlock_text(Some(&w.tpm), &w.path, &w.id, None).expect_err("cleared");
-    assert_ne!(gone.code, None);
+    assert!(
+        !matches!(
+            gone.code,
+            None | Some(ErrorCode::Failed | ErrorCode::Damage)
+        ),
+        "a cleared chip is not a guess: {gone:?}"
+    );
     for credential in [
         Credential::Passphrase(&pass()),
         Credential::Recovery(&w.sheet),
@@ -494,7 +506,7 @@ fn a_removal_is_logged_and_leaves_the_passphrase_and_the_text() {
     let nothing = failure(w.change(4242, &Offer::Passphrase(YES), true, Change::Remove));
     assert_eq!(
         nothing.code,
-        ErrorCode::Usage,
+        ErrorCode::NoTpm,
         "no slot to remove: {nothing:?}"
     );
     w.enrol(4242, &Offer::Passphrase(YES), false, true)
@@ -541,6 +553,15 @@ fn the_secrets_pipe_is_read_within_its_limits() {
     }
     let exact = "y".repeat(1024);
     read_lines(pipe_with(&exact), 1).expect("a line at its limit");
+    // The whole pipe at its limit of 2,048 bytes (two lines and the line end between them), and
+    // one byte more.
+    let total = |second: usize| format!("{exact}\n{}", "z".repeat(second));
+    assert_eq!(total(1023).len(), 2048);
+    read_lines(pipe_with(&total(1023)), 2).expect("the pipe at its limit");
+    let over = read_lines(pipe_with(&total(1024)), 2)
+        .err()
+        .expect("one over");
+    assert_eq!(over.code, Some(ErrorCode::Usage));
     // A file is no pipe, and a pipe whose writer is still there is not waited for.
     let file = std::fs::File::open("/dev/null").expect("opens");
     assert!(read_lines(OwnedFd::from(file), 1).is_err());
