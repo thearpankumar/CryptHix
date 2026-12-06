@@ -541,7 +541,7 @@ impl Notify {
     /// Queues one test notice for `uid`: for the destination with that ID, or for all of the
     /// user's when none is named. A notice of kind test holds no data of the vault. False when the
     /// user has no destination that is served, when the user asked for another less than
-    /// [`TEST_EVERY`] ago, or when the user's share or the whole queue of waiting tests is full.
+    /// 10 seconds ago, or when the user's share or the whole queue of waiting tests is full.
     /// A test is sent after every real notice that waits and, at the destination, only into the
     /// few places an outbox keeps for tests.
     #[must_use]
