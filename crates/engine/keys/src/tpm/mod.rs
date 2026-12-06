@@ -43,8 +43,7 @@ pub use slot::{
     reseal_tpm_slot, seal_tpm_slot,
 };
 pub use store::{
-    EnrolParams, enrol_tpm, recovery_text, remove_tpm, reseal_tpm, tpm_credential, tpm_slots,
-    unlock_tpm,
+    EnrolParams, enrol_tpm, remove_tpm, reseal_tpm, tpm_credential, tpm_slots, unlock_tpm,
 };
 #[cfg(all(feature = "tpm-device", target_os = "linux"))]
 pub use tss_esapi::TctiNameConf;

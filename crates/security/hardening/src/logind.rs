@@ -6,8 +6,12 @@
 //! the lock, calls the wipe on `true`, releases the lock after it, and takes it again on `false`.
 //!
 //! This is a small client of the D-Bus wire protocol: the SASL `EXTERNAL` handshake, `Hello`,
-//! `AddMatch` (for the signal, from the sender `org.freedesktop.login1` only, so another program
-//! on the bus cannot make the daemon wipe), `Inhibit` and the signal. It reads messages with
+//! `AddMatch` (for the signal, from the sender `org.freedesktop.login1`), `GetNameOwner` and
+//! `NameOwnerChanged` (the unique name that owns logind's name now) and `Inhibit`. A match rule
+//! filters only broadcasts: a signal that another program addresses to this connection is
+//! delivered whatever the rules say. So an event counts only when the `SENDER` the bus put on
+//! the message (a program cannot choose it) is the unique name that owns `org.freedesktop.login1`
+//! at that moment, and another program on the bus cannot make the daemon wipe (T-207, M-158). It reads messages with
 //! every length checked before anything is allocated ([`MAX_MESSAGE`]) and ignores what it does
 //! not understand, so a fuzz target runs [`parse`] on arbitrary bytes. No new privilege: it makes
 //! one Unix connection, which the process that calls it may already make.
@@ -19,6 +23,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 
@@ -457,13 +462,67 @@ pub fn auth_line(uid: u32) -> Vec<u8> {
     format!("\0AUTH EXTERNAL {hex}\r\n").into_bytes()
 }
 
+/// `AddMatch` for the changes of the owner of logind's name.
+#[must_use]
+pub fn add_owner_match(serial: u32) -> Vec<u8> {
+    let rule = format!(
+        "type='signal',sender='{BUS}',interface='{BUS}',member='NameOwnerChanged',arg0='{LOGIN1}'"
+    );
+    call(serial, BUS, BUS_PATH, BUS, "AddMatch", &[&rule])
+}
+
+/// `GetNameOwner` of logind's name: the unique name that holds it.
+#[must_use]
+pub fn get_name_owner(serial: u32) -> Vec<u8> {
+    call(serial, BUS, BUS_PATH, BUS, "GetNameOwner", &[LOGIN1])
+}
+
+/// Whether the message is the bus daemon's own `NameOwnerChanged` signal (its sender is the
+/// bus's name, which no other connection can send as).
+fn is_owner_change(message: &Message) -> bool {
+    message.kind == Kind::Signal
+        && message.sender.as_deref() == Some(BUS)
+        && message.path.as_deref() == Some(BUS_PATH)
+        && message.interface.as_deref() == Some(BUS)
+        && message.member.as_deref() == Some("NameOwnerChanged")
+}
+
+/// The body of `message` as `count` strings, and nothing else.
+fn body_strings(message: &Message, count: usize) -> Option<Vec<String>> {
+    if message.signature != "s".repeat(count) {
+        return None;
+    }
+    let mut cursor = Cursor {
+        data: &message.body,
+        pos: 0,
+        little: message.little,
+    };
+    let strings: Vec<String> = (0..count)
+        .map(|_| cursor.string().ok())
+        .collect::<Option<_>>()?;
+    (cursor.pos == message.body.len()).then_some(strings)
+}
+
 /// A connection to the bus, authenticated and said hello.
 pub struct Bus {
     stream: UnixStream,
     serial: u32,
     fds: VecDeque<OwnedFd>,
     pending: Vec<u8>,
+    /// The unique name that owns [`LOGIN1`] now; no sleep signal counts without it.
+    owner: Option<String>,
+    /// Events that came while a reply was awaited, in order, so none is lost (a sleep announced
+    /// during the `Inhibit` call is still a sleep).
+    events: VecDeque<Event>,
+    /// How long a call waits for its reply. A reply that does not come ends the connection.
+    reply_timeout: Duration,
 }
+
+/// The most events kept while a reply is awaited; the bus sends few, and a flood beyond this
+/// drops the oldest.
+const MAX_EVENTS: usize = 16;
+/// How long a call to the bus or logind waits for its answer.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn bad(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text.to_owned())
@@ -485,6 +544,7 @@ impl Bus {
     ///
     /// As [`connect`](Self::connect).
     pub fn over(mut stream: UnixStream, uid: u32) -> io::Result<Self> {
+        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
         stream.write_all(&auth_line(uid))?;
         if !line(&mut stream)?.starts_with("OK ") {
             return Err(bad("the bus refused the authentication"));
@@ -494,16 +554,23 @@ impl Bus {
             return Err(bad("the bus does not pass descriptors"));
         }
         stream.write_all(b"BEGIN\r\n")?;
-        let mut bus = Self {
-            stream,
-            serial: 0,
-            fds: VecDeque::new(),
-            pending: Vec::new(),
-        };
+        let mut bus = Self::new(stream);
         let serial = bus.next_serial();
         bus.stream.write_all(&hello(serial))?;
         bus.wait_for_reply(serial)?;
         Ok(bus)
+    }
+
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            serial: 0,
+            fds: VecDeque::new(),
+            pending: Vec::new(),
+            owner: None,
+            events: VecDeque::new(),
+            reply_timeout: REPLY_TIMEOUT,
+        }
     }
 
     fn next_serial(&mut self) -> u32 {
@@ -511,15 +578,28 @@ impl Bus {
         self.serial
     }
 
-    /// Asks for the sleep signal.
+    /// Asks for the sleep signal and for the changes of logind's owner, then learns who owns
+    /// logind's name now (the matches come first, so a change between the two is not missed).
+    /// Where logind has no owner yet, no sleep signal counts until one appears.
     ///
     /// # Errors
     ///
-    /// The system's error, or `InvalidData` for an error reply.
+    /// The system's error, or `InvalidData` for an error reply to a match.
     pub fn watch_sleep(&mut self) -> io::Result<()> {
+        for rule in [add_match, add_owner_match] {
+            let serial = self.next_serial();
+            self.stream.write_all(&rule(serial))?;
+            self.wait_for_reply(serial)?;
+        }
         let serial = self.next_serial();
-        self.stream.write_all(&add_match(serial))?;
-        self.wait_for_reply(serial).map(|_| ())
+        self.stream.write_all(&get_name_owner(serial))?;
+        // An error reply is a name nobody owns: the owner stays unset.
+        self.owner = match self.wait_for_reply(serial) {
+            Ok(reply) => body_strings(&reply, 1).and_then(|mut names| names.pop()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
+            Err(error) => return Err(error),
+        };
+        Ok(())
     }
 
     /// Takes the delay lock for sleep; dropping the descriptor releases it.
@@ -540,17 +620,43 @@ impl Bus {
             .ok_or_else(|| bad("the descriptor did not arrive"))
     }
 
-    /// The next message that is not a reply, blocking.
+    /// The next event, blocking: one that came while a reply was awaited first.
     ///
     /// # Errors
     ///
     /// The system's error (a closed bus is `UnexpectedEof`), or `InvalidData`.
     pub fn next_event(&mut self) -> io::Result<Event> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(event);
+        }
+        self.stream.set_read_timeout(None)?;
         let message = self.read_message()?;
-        Ok(classify(&message))
+        Ok(self.event_of(&message))
+    }
+
+    /// What a message means, given who owns logind's name: a change of owner updates it, and a
+    /// sleep signal counts only from that owner (a directed signal from another program has
+    /// another sender).
+    fn event_of(&mut self, message: &Message) -> Event {
+        if is_owner_change(message) {
+            if let Some([name, _, new]) = body_strings(message, 3).as_deref()
+                && name == LOGIN1
+            {
+                self.owner = (!new.is_empty()).then(|| new.clone());
+            }
+            return Event::Other;
+        }
+        match classify(message) {
+            Event::Sleep(value) => match (&self.owner, &message.sender) {
+                (Some(owner), Some(sender)) if owner == sender => Event::Sleep(value),
+                _ => Event::Other,
+            },
+            other => other,
+        }
     }
 
     fn wait_for_reply(&mut self, serial: u32) -> io::Result<Message> {
+        self.stream.set_read_timeout(Some(self.reply_timeout))?;
         loop {
             let message = self.read_message()?;
             if message.reply_serial == Some(serial) {
@@ -558,6 +664,13 @@ impl Bus {
                     Kind::MethodReturn => Ok(message),
                     _ => Err(bad("the bus answered with an error")),
                 };
+            }
+            // Not the reply: a signal that matters waits for `next_event`.
+            if let event @ Event::Sleep(_) = self.event_of(&message) {
+                if self.events.len() == MAX_EVENTS {
+                    self.events.pop_front();
+                }
+                self.events.push_back(event);
             }
         }
     }
@@ -622,12 +735,13 @@ fn line(stream: &mut UnixStream) -> io::Result<String> {
 
 /// Holds the sleep lock and calls `wipe` when the machine is about to sleep, until the bus
 /// closes. On `PrepareForSleep(true)` the order is: `wipe`, then the lock is released (so logind
-/// sleeps only after the keys are gone); on `false` the lock is taken again.
+/// sleeps only after the keys are gone); on `false` `resumed` is called and the lock is taken
+/// again.
 ///
 /// # Errors
 ///
 /// What ended the loop: the bus closed, or a call failed.
-pub fn watch(bus: &mut Bus, mut wipe: impl FnMut()) -> io::Error {
+pub fn watch(bus: &mut Bus, mut wipe: impl FnMut(), mut resumed: impl FnMut()) -> io::Error {
     let mut lock: Option<OwnedFd> = match bus.take_sleep_lock() {
         Ok(fd) => Some(fd),
         Err(error) => return error,
@@ -639,6 +753,7 @@ pub fn watch(bus: &mut Bus, mut wipe: impl FnMut()) -> io::Error {
                 lock = None;
             }
             Ok(Event::Sleep(false)) => {
+                resumed();
                 if lock.is_none() {
                     match bus.take_sleep_lock() {
                         Ok(fd) => lock = Some(fd),
@@ -670,6 +785,11 @@ mod tests {
     /// The signal as logind's bus would send it, laid out byte by byte from the spec and not with
     /// this module's writer: header `l 4 1 1`, body 4, serial 7, fields of 0x6e bytes.
     fn signal(value: u32) -> Vec<u8> {
+        signal_from(value, None)
+    }
+
+    /// The same signal with the `SENDER` the bus would put on it.
+    fn signal_from(value: u32, sender: Option<&str>) -> Vec<u8> {
         let mut m = vec![b'l', 4, 1, 1];
         m.extend_from_slice(&4_u32.to_le_bytes());
         m.extend_from_slice(&7_u32.to_le_bytes());
@@ -691,6 +811,15 @@ mod tests {
         fields.extend_from_slice(&[3, 1, b's', 0]);
         fields.extend_from_slice(&15_u32.to_le_bytes());
         fields.extend_from_slice(b"PrepareForSleep\0");
+        if let Some(sender) = sender {
+            while fields.len() % 8 != 0 {
+                fields.push(0);
+            }
+            fields.extend_from_slice(&[7, 1, b's', 0]);
+            fields.extend_from_slice(&u32::try_from(sender.len()).expect("small").to_le_bytes());
+            fields.extend_from_slice(sender.as_bytes());
+            fields.push(0);
+        }
         while fields.len() % 8 != 0 {
             fields.push(0);
         }
@@ -790,30 +919,39 @@ mod tests {
         assert_eq!(auth_line(1000), b"\0AUTH EXTERNAL 31303030\r\n");
     }
 
-    /// A method return to `to`, with the descriptor if there is one.
+    /// A method return to `to`, with the descriptor or the string answer if there is one.
     fn reply(server: &mut UnixStream, to: u32, fd: Option<&OwnedFd>) {
+        reply_with(server, to, fd, None);
+    }
+
+    fn reply_with(server: &mut UnixStream, to: u32, fd: Option<&OwnedFd>, text: Option<&str>) {
         let mut fields = Writer(Vec::new());
         fields.align(8);
         fields.0.extend_from_slice(&[5, 1, b'u', 0]);
         fields.0.extend_from_slice(&to.to_le_bytes());
+        let mut body = Writer(Vec::new());
         if fd.is_some() {
             fields.align(8);
             fields.0.extend_from_slice(&[9, 1, b'u', 0]);
             fields.0.extend_from_slice(&1_u32.to_le_bytes());
             fields.align(8);
             fields.0.extend_from_slice(&[8, 1, b'g', 0, 1, b'h', 0]);
+            body.u32(0);
+        }
+        if let Some(text) = text {
+            fields.align(8);
+            fields.0.extend_from_slice(&[8, 1, b'g', 0, 1, b's', 0]);
+            body.string(text);
         }
         let mut m = vec![b'l', 2, 0, 1];
-        m.extend_from_slice(&u32::from(fd.is_some()).wrapping_mul(4).to_le_bytes());
+        m.extend_from_slice(&u32::try_from(body.0.len()).expect("small").to_le_bytes());
         m.extend_from_slice(&99_u32.to_le_bytes());
         m.extend_from_slice(&u32::try_from(fields.0.len()).expect("small").to_le_bytes());
         m.extend_from_slice(&fields.0);
         while m.len() % 8 != 0 {
             m.push(0);
         }
-        if fd.is_some() {
-            m.extend_from_slice(&0_u32.to_le_bytes());
-        }
+        m.extend_from_slice(&body.0);
         match fd {
             Some(fd) => {
                 let borrowed = [fd.as_fd()];
@@ -832,9 +970,61 @@ mod tests {
         }
     }
 
-    /// A bus on the other end of a socket pair: the handshake, `Hello`, `AddMatch`, an `Inhibit`
-    /// that returns the write end of a pipe, the sleep signal, and a check that the lock is still
-    /// held when the wipe runs and released only after it.
+    /// The next call the client made, read from the fake bus's end.
+    fn next_call(server: &mut UnixStream) -> Message {
+        let mut head = [0_u8; 16];
+        server.read_exact(&mut head).expect("head");
+        let total = message_len(&head).expect("len");
+        let mut all = head.to_vec();
+        all.resize(total, 0);
+        server.read_exact(&mut all[16..]).expect("rest");
+        parse(&all).expect("a call")
+    }
+
+    /// The bus's side of the handshake, `Hello` and the three calls of `watch_sleep`, with
+    /// logind owned by `owner`.
+    fn greet(server: &mut UnixStream, owner: Option<&str>) {
+        let mut first = [0_u8; 1];
+        server.read_exact(&mut first).expect("nul");
+        assert_eq!(line(server).expect("auth"), "AUTH EXTERNAL 31303030");
+        server.write_all(b"OK 00112233\r\n").expect("ok");
+        assert_eq!(line(server).expect("neg"), "NEGOTIATE_UNIX_FD");
+        server.write_all(b"AGREE_UNIX_FD\r\n").expect("agree");
+        assert_eq!(line(server).expect("begin"), "BEGIN");
+        let hello = next_call(server);
+        assert_eq!(hello.member.as_deref(), Some("Hello"));
+        reply_with(server, hello.serial, None, Some(":1.1"));
+        for member in ["AddMatch", "AddMatch"] {
+            let add = next_call(server);
+            assert_eq!(add.member.as_deref(), Some(member));
+            reply(server, add.serial, None);
+        }
+        let get = next_call(server);
+        assert_eq!(get.member.as_deref(), Some("GetNameOwner"));
+        match owner {
+            Some(owner) => reply_with(server, get.serial, None, Some(owner)),
+            None => reply_error(server, get.serial),
+        }
+    }
+
+    fn reply_error(server: &mut UnixStream, to: u32) {
+        let mut fields = Writer(Vec::new());
+        fields.align(8);
+        fields.0.extend_from_slice(&[5, 1, b'u', 0]);
+        fields.0.extend_from_slice(&to.to_le_bytes());
+        let mut m = vec![b'l', 3, 0, 1, 0, 0, 0, 0];
+        m.extend_from_slice(&99_u32.to_le_bytes());
+        m.extend_from_slice(&u32::try_from(fields.0.len()).expect("small").to_le_bytes());
+        m.extend_from_slice(&fields.0);
+        while m.len() % 8 != 0 {
+            m.push(0);
+        }
+        server.write_all(&m).expect("send");
+    }
+
+    /// A bus on the other end of a socket pair: the handshake, `Hello`, the matches, the owner,
+    /// an `Inhibit` that returns the write end of a pipe, the sleep signal from the owner, and a
+    /// check that the lock is still held when the wipe runs and released only after it.
     #[test]
     fn the_wipe_runs_before_the_lock_is_released_and_the_lock_comes_back_after_resume() {
         let (client, server) = UnixStream::pair().expect("pair");
@@ -849,28 +1039,7 @@ mod tests {
         let bus = thread::spawn(move || {
             let (wiped, released_after_wipe, locks) = flags;
             let mut server = server;
-            let mut first = [0_u8; 1];
-            server.read_exact(&mut first).expect("nul");
-            assert_eq!(line(&mut server).expect("auth"), "AUTH EXTERNAL 31303030");
-            server.write_all(b"OK 00112233\r\n").expect("ok");
-            assert_eq!(line(&mut server).expect("neg"), "NEGOTIATE_UNIX_FD");
-            server.write_all(b"AGREE_UNIX_FD\r\n").expect("agree");
-            assert_eq!(line(&mut server).expect("begin"), "BEGIN");
-            let next_call = |server: &mut UnixStream| -> Message {
-                let mut head = [0_u8; 16];
-                server.read_exact(&mut head).expect("head");
-                let total = message_len(&head).expect("len");
-                let mut all = head.to_vec();
-                all.resize(total, 0);
-                server.read_exact(&mut all[16..]).expect("rest");
-                parse(&all).expect("a call")
-            };
-            let hello = next_call(&mut server);
-            assert_eq!(hello.member.as_deref(), Some("Hello"));
-            reply(&mut server, hello.serial, None);
-            let add = next_call(&mut server);
-            assert_eq!(add.member.as_deref(), Some("AddMatch"));
-            reply(&mut server, add.serial, None);
+            greet(&mut server, Some(":1.5"));
             let mut watched = None;
             for round in 0..2 {
                 let inhibit = next_call(&mut server);
@@ -881,13 +1050,17 @@ mod tests {
                 reply(&mut server, inhibit.serial, Some(&write_end));
                 drop(write_end);
                 if round == 0 {
-                    server.write_all(&signal(1)).expect("sleep");
+                    server
+                        .write_all(&signal_from(1, Some(":1.5")))
+                        .expect("sleep");
                     // Held until the client lets go: end of file on the read end.
                     let mut byte = [0_u8; 1];
                     let n = read_end.read(&mut byte).expect("read");
                     assert_eq!(n, 0, "the lock is released");
                     released_after_wipe.store(wiped.load(Ordering::SeqCst), Ordering::SeqCst);
-                    server.write_all(&signal(0)).expect("resume");
+                    server
+                        .write_all(&signal_from(0, Some(":1.5")))
+                        .expect("resume");
                 } else {
                     watched = Some(read_end);
                 }
@@ -898,10 +1071,16 @@ mod tests {
         let mut bus_client = Bus::over(client, 1000).expect("handshake");
         bus_client.watch_sleep().expect("match");
         let sleeps = std::cell::Cell::new(0);
-        let error = watch(&mut bus_client, || {
-            sleeps.set(sleeps.get() + 1);
-            wiped.store(true, Ordering::SeqCst);
-        });
+        let resumes = std::cell::Cell::new(0);
+        let error = watch(
+            &mut bus_client,
+            || {
+                sleeps.set(sleeps.get() + 1);
+                wiped.store(true, Ordering::SeqCst);
+            },
+            || resumes.set(resumes.get() + 1),
+        );
+        assert_eq!(resumes.get(), 1, "the resume was told");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "the bus closed");
         assert_eq!(sleeps.get(), 1);
         assert!(
@@ -910,5 +1089,144 @@ mod tests {
         );
         assert_eq!(locks.load(Ordering::SeqCst), 2, "taken again after resume");
         let _ = bus.join().expect("the bus thread");
+    }
+
+    /// A match rule filters broadcasts only: a signal that another program addresses to the
+    /// daemon has that program's name as its sender, and must wipe nothing (M-158).
+    #[test]
+    fn a_sleep_signal_from_another_sender_or_before_an_owner_is_known_is_nothing() {
+        let (client, _server) = UnixStream::pair().expect("pair");
+        let mut bus = Bus::new(client);
+        let from =
+            |value: u32, sender: Option<&str>| parse(&signal_from(value, sender)).expect("reads");
+        // No owner known yet: nothing counts, whoever sends.
+        assert_eq!(bus.event_of(&from(1, Some(":1.5"))), Event::Other);
+        bus.owner = Some(":1.5".to_owned());
+        assert_eq!(bus.event_of(&from(1, Some(":1.5"))), Event::Sleep(true));
+        assert_eq!(bus.event_of(&from(0, Some(":1.5"))), Event::Sleep(false));
+        assert_eq!(
+            bus.event_of(&from(1, Some(":1.9"))),
+            Event::Other,
+            "another program"
+        );
+        assert_eq!(
+            bus.event_of(&from(1, Some(":1.50"))),
+            Event::Other,
+            "a longer name"
+        );
+        assert_eq!(bus.event_of(&from(1, None)), Event::Other, "no sender");
+        assert_eq!(
+            bus.event_of(&from(1, Some("org.freedesktop.login1"))),
+            Event::Other,
+            "only the unique name of the owner"
+        );
+    }
+
+    /// The owner changes when logind restarts: the bus daemon says so, and only the bus daemon.
+    #[test]
+    fn a_change_of_logind_s_owner_is_followed_and_only_the_bus_daemon_may_tell_it() {
+        let (client, _server) = UnixStream::pair().expect("pair");
+        let mut bus = Bus::new(client);
+        bus.owner = Some(":1.5".to_owned());
+        let change = |sender: &str, name: &str, new: &str| {
+            let mut fields = Writer(Vec::new());
+            fields.field(1, "o", BUS_PATH);
+            fields.field(2, "s", BUS);
+            fields.field(3, "s", "NameOwnerChanged");
+            fields.field(7, "s", sender);
+            fields.field(8, "g", "sss");
+            let mut body = Writer(Vec::new());
+            for text in [name, ":1.5", new] {
+                body.string(text);
+            }
+            let mut m = vec![b'l', 4, 1, 1];
+            m.extend_from_slice(&u32::try_from(body.0.len()).expect("small").to_le_bytes());
+            m.extend_from_slice(&3_u32.to_le_bytes());
+            m.extend_from_slice(&u32::try_from(fields.0.len()).expect("small").to_le_bytes());
+            m.extend_from_slice(&fields.0);
+            while m.len() % 8 != 0 {
+                m.push(0);
+            }
+            m.extend_from_slice(&body.0);
+            parse(&m).expect("reads")
+        };
+        let from =
+            |value: u32, sender: &str| parse(&signal_from(value, Some(sender))).expect("reads");
+        // A program that is not the bus daemon cannot name an owner.
+        assert_eq!(bus.event_of(&change(":1.9", LOGIN1, ":1.9")), Event::Other);
+        assert_eq!(bus.event_of(&from(1, ":1.9")), Event::Other);
+        // Another name's change is not logind's.
+        assert_eq!(
+            bus.event_of(&change(BUS, "org.example", ":1.9")),
+            Event::Other
+        );
+        assert_eq!(bus.event_of(&from(1, ":1.9")), Event::Other);
+        // The bus daemon's word: logind moved to :1.9, then went away.
+        assert_eq!(bus.event_of(&change(BUS, LOGIN1, ":1.9")), Event::Other);
+        assert_eq!(bus.event_of(&from(1, ":1.9")), Event::Sleep(true));
+        assert_eq!(
+            bus.event_of(&from(1, ":1.5")),
+            Event::Other,
+            "the old owner"
+        );
+        assert_eq!(bus.event_of(&change(BUS, LOGIN1, "")), Event::Other);
+        assert_eq!(bus.event_of(&from(1, ":1.9")), Event::Other, "no owner");
+    }
+
+    /// A sleep announced while the `Inhibit` reply is awaited (after a resume, or before the first
+    /// lock) is kept for `next_event`: logind does not wait for a lock not yet held, so a lost
+    /// signal is a sleep with the keys in memory (T-30).
+    #[test]
+    fn a_sleep_that_comes_before_the_lock_reply_is_not_lost() {
+        let (client, server) = UnixStream::pair().expect("pair");
+        let bus_thread = thread::spawn(move || {
+            let mut server = server;
+            greet(&mut server, Some(":1.5"));
+            let inhibit = next_call(&mut server);
+            // The sleep first, from the owner, then a stranger's, then the reply.
+            server
+                .write_all(&signal_from(1, Some(":1.5")))
+                .expect("sleep");
+            server
+                .write_all(&signal_from(1, Some(":1.9")))
+                .expect("stranger");
+            let (_read_end, held) = UnixStream::pair().expect("pair");
+            let write_end = OwnedFd::from(held);
+            reply(&mut server, inhibit.serial, Some(&write_end));
+            server
+        });
+        let mut bus = Bus::over(client, 1000).expect("handshake");
+        bus.watch_sleep().expect("match");
+        let lock = bus.take_sleep_lock().expect("the lock");
+        assert_eq!(bus.next_event().expect("queued"), Event::Sleep(true));
+        assert_eq!(bus.events.len(), 0, "the stranger's was not kept");
+        drop(lock);
+        drop(bus_thread.join().expect("the bus thread"));
+    }
+
+    /// A bus that never answers ends the call instead of hanging the listener for good.
+    #[test]
+    fn a_reply_that_never_comes_ends_the_call() {
+        let (client, mut server) = UnixStream::pair().expect("pair");
+        let silent = thread::spawn(move || {
+            let mut byte = [0_u8; 1];
+            server.read_exact(&mut byte).expect("nul");
+            // Say nothing for longer than the client waits.
+            thread::sleep(Duration::from_millis(600));
+            server
+        });
+        let mut bus = Bus::new(client);
+        bus.reply_timeout = Duration::from_millis(100);
+        let serial = bus.next_serial();
+        bus.stream.write_all(&hello(serial)).expect("sent");
+        let error = bus.wait_for_reply(serial).expect_err("no reply");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{error:?}"
+        );
+        drop(silent.join().expect("the thread"));
     }
 }

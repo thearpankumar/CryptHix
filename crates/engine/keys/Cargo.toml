@@ -12,10 +12,10 @@ publish.workspace = true
 # TPM 2.0 sealing of the root share and the device key (O3, M-19): the slot and protector
 # formats, the policy digests and the signer, over a `TpmDevice` trait. Off by default.
 tpm = ["crypthix-crypto/tpm"]
-# The real chip behind that trait, through the ESAPI of libtss2 (tpm2-tss), which a default build
-# and the parsers need not link. Linux only: `--all-features` on another system builds without it.
 # A model of a TPM for the tests of other crates (the daemon's). Never in a release build.
 test-support = ["tpm"]
+# The real chip behind that trait, through the ESAPI of libtss2 (tpm2-tss), which a default build
+# and the parsers need not link. Linux only: `--all-features` on another system builds without it.
 tpm-device = ["tpm", "dep:tss-esapi"]
 
 [dependencies]

@@ -10,6 +10,7 @@ use std::num::NonZeroU8;
 
 use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::recovery::{self, RecoveryMeta};
+use crypthix_crypto::root_secret::OpenedShare;
 use crypthix_crypto::secure_mem::SecretBuf;
 use crypthix_types::backend::{Backend, DeleteOutcome, PutMode, PutOutcome};
 use crypthix_types::format_error::FormatError;
@@ -72,24 +73,17 @@ fn slots(backend: &dyn Backend) -> Result<Slots, TpmError> {
     Ok(found)
 }
 
-/// The recovery text of the vault, to print at enrolment (M-16). At t = 1 the sheet is the root
-/// and is the one printed at `init`, so printing it again discloses nothing new to the user who
-/// holds the unlocked vault.
-///
-/// # Errors
-///
-/// [`TpmError`] for a store with no passphrase slot to take the share set from.
-pub fn recovery_text(backend: &dyn Backend, unlocked: &Unlocked) -> Result<SecretBuf, TpmError> {
-    let (set, version, n) = slots(backend)?.set.ok_or(FormatError::MissingKey)?;
-    let meta = RecoveryMeta {
-        share_set_id: set,
+/// The recovery share of a share set: the one `init` printed, `x` 2 of 1 of `n` (FS-44, FS-45).
+fn recovery_meta(
+    (share_set_id, version, n): (ShareSetId, ShareSetVersion, u8),
+) -> Result<RecoveryMeta, FormatError> {
+    Ok(RecoveryMeta {
+        share_set_id,
         version,
         x: RECOVERY_X,
         t: NonZeroU8::MIN,
         n: NonZeroU8::new(n).ok_or(FormatError::Schema)?,
-    };
-    Ok(recovery::encode(&unlocked.root, &meta, &unlocked.vault_id)
-        .map_err(crate::KeysError::from)?)
+    })
 }
 
 /// The TPM slots the store holds, checked.
@@ -151,7 +145,7 @@ pub fn enrol_tpm(
 /// # Errors
 ///
 /// [`TpmError::NotEnrolled`] or a backend failure.
-pub fn remove_tpm(backend: &dyn Backend, _unlocked: &Unlocked) -> Result<usize, TpmError> {
+pub fn remove_tpm(backend: &dyn Backend) -> Result<usize, TpmError> {
     let found = slots(backend)?;
     if found.tpm.is_empty() {
         return Err(TpmError::NotEnrolled);
@@ -198,7 +192,27 @@ pub fn reseal_tpm(
     Ok(())
 }
 
+/// Opens the first TPM slot the store holds that the chip opens, or says why the last one did
+/// not.
+fn open_first(
+    found: &Slots,
+    tpm: &mut impl TpmDevice,
+    vault_id: &VaultId,
+    pin: Option<&Pin>,
+) -> Result<OpenedShare, TpmError> {
+    let mut last = TpmError::NotEnrolled;
+    for (_, file) in &found.tpm {
+        match open_tpm_slot(tpm, file, vault_id, pin) {
+            Ok((_, share)) => return Ok(share),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
 /// Opens the vault through its TPM slot; the passphrase and the recovery text stay as they are.
+/// The daemon uses [`tpm_credential`] instead, which gives the text and so the vault's own
+/// opening path; this is the library's direct one.
 ///
 /// # Errors
 ///
@@ -213,25 +227,17 @@ pub fn unlock_tpm(
     hints: &UnlockHints<'_>,
 ) -> Result<Unlocked, TpmError> {
     let found = slots(backend)?;
-    let mut last = TpmError::NotEnrolled;
-    for (_, file) in &found.tpm {
-        match open_tpm_slot(tpm, file, vault_id, pin) {
-            Ok((_, share)) => {
-                let files = list_keys(backend, hints)?;
-                return Ok(finish_unlock(
-                    backend,
-                    vault_id,
-                    root_commit,
-                    &files,
-                    hints,
-                    share.secret,
-                    None,
-                )?);
-            }
-            Err(error) => last = error,
-        }
-    }
-    Err(last)
+    let share = open_first(&found, tpm, vault_id, pin)?;
+    let files = list_keys(backend, hints)?;
+    Ok(finish_unlock(
+        backend,
+        vault_id,
+        root_commit,
+        &files,
+        hints,
+        share.secret,
+        None,
+    )?)
 }
 
 /// Opens the TPM slot and returns the root secret as the recovery text that decodes to it, for a
@@ -249,25 +255,12 @@ pub fn tpm_credential(
     pin: Option<&Pin>,
 ) -> Result<SecretBuf, TpmError> {
     let found = slots(backend)?;
-    let (set, version, n) = found.set.ok_or(TpmError::NotEnrolled)?;
-    let mut last = TpmError::NotEnrolled;
-    for (_, file) in &found.tpm {
-        match open_tpm_slot(tpm, file, vault_id, pin) {
-            Ok((_, share)) => {
-                let meta = RecoveryMeta {
-                    share_set_id: set,
-                    version,
-                    x: RECOVERY_X,
-                    t: NonZeroU8::MIN,
-                    n: NonZeroU8::new(n).ok_or(FormatError::Schema)?,
-                };
-                return Ok(recovery::encode(&share.secret, &meta, vault_id)
-                    .map_err(crate::KeysError::from)?);
-            }
-            Err(error) => last = error,
-        }
-    }
-    Err(last)
+    let set = found.set.ok_or(TpmError::NotEnrolled)?;
+    let share = open_first(&found, tpm, vault_id, pin)?;
+    Ok(
+        recovery::encode(&share.secret, &recovery_meta(set)?, vault_id)
+            .map_err(crate::KeysError::from)?,
+    )
 }
 
 #[cfg(test)]
@@ -276,7 +269,7 @@ mod tests {
 
     use crypthix_crypto::argon2id::KdfParams;
     use crypthix_crypto::key::Passphrase;
-    use crypthix_testkit::{MemoryBackend, for_each_crash_point};
+    use crypthix_testkit::{MemoryBackend, for_each_crash_point, for_each_crash_point_shaped};
     use crypthix_types::backend::PutMode;
     use crypthix_types::id::{Epoch, KeyringGen, ShareSetVersion};
     use crypthix_types::store_key::StoreKey;
@@ -284,6 +277,17 @@ mod tests {
     use super::*;
     use crate::hierarchy::{CreateParams, Credential, NewVault, create_vault, unlock_with};
     use crate::tpm::fake::{FakeTpm, MAX_TRIES};
+
+    /// The sheet `init` printed, rebuilt from the unlocked vault as the CLI shows it at enrolment
+    /// (M-16). At t = 1 the sheet is the root, so it discloses nothing to the holder of the
+    /// unlocked vault.
+    fn recovery_text(backend: &dyn Backend, unlocked: &Unlocked) -> Result<SecretBuf, TpmError> {
+        let set = slots(backend)?.set.ok_or(FormatError::MissingKey)?;
+        Ok(
+            recovery::encode(&unlocked.root, &recovery_meta(set)?, &unlocked.vault_id)
+                .map_err(crate::KeysError::from)?,
+        )
+    }
 
     fn made(backend: &dyn Backend) -> (NewVault, Passphrase) {
         let pass =
@@ -431,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_enrolment_is_refused_and_a_full_slot_folder_refuses_the_first() {
+    fn a_second_enrolment_is_refused() {
         let backend = MemoryBackend::new();
         let (vault, _) = made(&backend);
         let mut tpm = FakeTpm::new();
@@ -440,18 +444,6 @@ mod tests {
             enrol(&backend, &vault.unlocked, &mut tpm, None).err(),
             Some(TpmError::AlreadyEnrolled)
         );
-        let full = MemoryBackend::new();
-        let (other, _) = made(&full);
-        for n in 0..15u8 {
-            let id = SlotId::try_from_bytes([n + 100; 16]).expect("id");
-            let _ = full
-                .put(&StoreKey::Slot(id), b"x", PutMode::IfAbsent)
-                .expect("put");
-        }
-        assert!(matches!(
-            enrol(&full, &other.unlocked, &mut tpm, None),
-            Err(TpmError::Keys(_))
-        ));
     }
 
     #[test]
@@ -528,10 +520,7 @@ mod tests {
         let backend = MemoryBackend::new();
         let (vault, pass) = made(&backend);
         let mut tpm = FakeTpm::new();
-        assert_eq!(
-            remove_tpm(&backend, &vault.unlocked).err(),
-            Some(TpmError::NotEnrolled)
-        );
+        assert_eq!(remove_tpm(&backend).err(), Some(TpmError::NotEnrolled));
         assert_eq!(
             unlock_tpm(
                 &backend,
@@ -545,7 +534,7 @@ mod tests {
             Some(TpmError::NotEnrolled)
         );
         enrol(&backend, &vault.unlocked, &mut tpm, None).expect("enrols");
-        assert_eq!(remove_tpm(&backend, &vault.unlocked), Ok(1));
+        assert_eq!(remove_tpm(&backend), Ok(1));
         assert_eq!(tpm_slots(&backend).expect("status"), Vec::new());
         assert_eq!(
             commit(&by_passphrase(&backend, &vault, &pass)),
@@ -586,12 +575,49 @@ mod tests {
         );
     }
 
+    /// What every crash point must leave: the passphrase and the printed sheet open the vault,
+    /// whatever became of the slot (T-51, M-16).
+    fn the_other_ways_in_open(
+        survivor: &MemoryBackend,
+        vault: &NewVault,
+        pass: &Passphrase,
+    ) -> Result<(), String> {
+        let id = &vault.unlocked.vault_id;
+        let sheet = String::from_utf8(vault.recovery_sheet.as_slice().to_vec()).expect("words");
+        for (name, credential) in [
+            ("the passphrase", Credential::Passphrase(pass)),
+            ("the recovery text", Credential::Recovery(&sheet)),
+        ] {
+            let opened = unlock_with(
+                survivor,
+                id,
+                &vault.root_commit,
+                &credential,
+                &UnlockHints::default(),
+                |m, t, p| Ok(KdfParams::new_for_tests(m, t, p)),
+            )
+            .map_err(|e| format!("{name} does not open the vault after the crash: {e:?}"))?;
+            if commit(&opened) != vault.root_commit {
+                return Err(format!("{name} opens another root"));
+            }
+        }
+        Ok(())
+    }
+
+    fn backend_only(error: TpmError) -> crypthix_types::backend::BackendError {
+        match error {
+            TpmError::Keys(crate::KeysError::Backend(backend)) => backend,
+            other => panic!("only the backend fails: {other:?}"),
+        }
+    }
+
     /// Every crash point of a reseal leaves the old file or the new one, each opening on this
-    /// boot (T-51).
+    /// boot, and the passphrase and the sheet open the vault (T-51). The workload is exactly 5
+    /// store operations, each crashed after, the write and its read back among them.
     #[test]
     fn a_reseal_cut_short_at_any_step_leaves_a_slot_that_opens() {
         let setup = MemoryBackend::new();
-        let (vault, _) = made(&setup);
+        let (vault, pass) = made(&setup);
         let tpm = Mutex::new(FakeTpm::new());
         let slot = enrol(
             &setup,
@@ -615,10 +641,7 @@ mod tests {
                     None,
                     std::slice::from_ref(&predicted),
                 )
-                .map_err(|error| match error {
-                    TpmError::Keys(crate::KeysError::Backend(backend)) => backend,
-                    other => panic!("only the backend fails: {other:?}"),
-                })
+                .map_err(backend_only)
             },
             |_, survivor| {
                 let file = survivor
@@ -636,6 +659,7 @@ mod tests {
                 if !opens {
                     return Err(format!("a slot of {} bytes does not open", file.len()));
                 }
+                the_other_ways_in_open(survivor, &vault, &pass)?;
                 let old = file == before;
                 let new = {
                     let (info, _) =
@@ -650,6 +674,122 @@ mod tests {
             },
         )
         .expect("every crash point holds");
-        assert!(steps >= 1, "the reseal writes at least once");
+        assert_eq!(
+            steps, 5,
+            "the reseal's operations: reads, the write, the read back"
+        );
+    }
+
+    /// Every crash point of an enrolment leaves no slot or a whole one that opens, and never costs
+    /// a way in. The slot's name is random, so the runs are told apart by the kind of file.
+    #[test]
+    fn an_enrolment_cut_short_at_any_step_leaves_no_slot_or_a_whole_one() {
+        let setup = MemoryBackend::new();
+        let (vault, pass) = made(&setup);
+        let files = setup.files();
+        let tpm = Mutex::new(FakeTpm::new());
+        let steps = for_each_crash_point_shaped(
+            || MemoryBackend::from_files(files.clone()),
+            |backend| {
+                enrol(
+                    backend,
+                    &vault.unlocked,
+                    &mut tpm.lock().expect("lock"),
+                    None,
+                )
+                .map_err(backend_only)
+            },
+            |_, survivor| {
+                the_other_ways_in_open(survivor, &vault, &pass)?;
+                let slots = tpm_slots(survivor).map_err(|e| format!("{e:?}"))?;
+                match slots.len() {
+                    0 => Ok(()),
+                    1 => unlock_tpm(
+                        survivor,
+                        &vault.unlocked.vault_id,
+                        &vault.root_commit,
+                        &mut *tpm.lock().expect("lock"),
+                        None,
+                        &UnlockHints::default(),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| format!("a slot that does not open: {e:?}")),
+                    n => Err(format!("{n} slots")),
+                }
+            },
+        )
+        .expect("every crash point holds");
+        assert_eq!(
+            steps, 5,
+            "the enrolment's operations: reads and the one write"
+        );
+    }
+
+    /// Every crash point of a removal leaves the slot whole or gone, and the other ways in open.
+    #[test]
+    fn a_removal_cut_short_at_any_step_leaves_the_slot_whole_or_gone() {
+        let setup = MemoryBackend::new();
+        let (vault, pass) = made(&setup);
+        let tpm = Mutex::new(FakeTpm::new());
+        enrol(
+            &setup,
+            &vault.unlocked,
+            &mut tpm.lock().expect("lock"),
+            None,
+        )
+        .expect("enrols");
+        let files = setup.files();
+        let steps = for_each_crash_point(
+            || MemoryBackend::from_files(files.clone()),
+            |backend| remove_tpm(backend).map_err(backend_only),
+            |_, survivor| {
+                the_other_ways_in_open(survivor, &vault, &pass)?;
+                let slots = tpm_slots(survivor).map_err(|e| format!("{e:?}"))?;
+                match slots.len() {
+                    0 => Ok(()),
+                    1 => unlock_tpm(
+                        survivor,
+                        &vault.unlocked.vault_id,
+                        &vault.root_commit,
+                        &mut *tpm.lock().expect("lock"),
+                        None,
+                        &UnlockHints::default(),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| format!("a slot that does not open: {e:?}")),
+                    n => Err(format!("{n} slots")),
+                }
+            },
+        )
+        .expect("every crash point holds");
+        assert_eq!(
+            steps, 4,
+            "the removal's operations: reads and the one delete"
+        );
+    }
+
+    /// The slot cap at its value and one past: with 14 other slot files an enrolment makes the
+    /// 15th and then the 16th is still allowed, and it is the 17th file that is refused with
+    /// `Limit` (the unlock path reads at most 16, FS-93).
+    #[test]
+    fn the_slot_cap_lets_the_sixteenth_file_in_and_refuses_the_seventeenth() {
+        let at = |others: u8| {
+            let backend = MemoryBackend::new();
+            let (vault, _) = made(&backend);
+            // `made` wrote the passphrase slot: the others fill the folder up to `others + 1`.
+            for n in 0..others {
+                let id = SlotId::try_from_bytes([n + 100; 16]).expect("id");
+                let _ = backend
+                    .put(&StoreKey::Slot(id), b"x", PutMode::IfAbsent)
+                    .expect("put");
+            }
+            enrol(&backend, &vault.unlocked, &mut FakeTpm::new(), None).map(|_| ())
+        };
+        assert_eq!(at(14), Ok(()), "the 16th file is allowed");
+        assert_eq!(
+            at(15),
+            Err(TpmError::Keys(crate::KeysError::Format(FormatError::Limit))),
+            "the 17th is refused"
+        );
     }
 }

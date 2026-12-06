@@ -3,6 +3,7 @@
 //! (M-11).
 
 use crypthix_fuzz_harness::logind_message;
+use crypthix_hardening::logind::{MAX_MESSAGE, ParseError, message_len};
 
 fn signal(value: u32) -> Vec<u8> {
     let mut m = vec![b'l', 4, 1, 1];
@@ -56,18 +57,28 @@ fn the_limits_at_their_value_and_one_over() {
     head[0] = b'l';
     head[1] = 4;
     head[3] = 1;
-    for (body, fields) in [
-        (0_u32, 4096_u32),
-        (0, 4097),
-        (65_520, 0),
-        (65_521, 0),
-        (u32::MAX, 0),
-        (0, u32::MAX),
+    let room = u32::try_from(MAX_MESSAGE - 16).expect("small");
+    for (body, fields, taken) in [
+        (0_u32, 4096_u32, true),
+        (0, 4097, false),
+        (room, 0, true),
+        (room + 1, 0, false),
+        (u32::MAX, 0, false),
+        (0, u32::MAX, false),
     ] {
         let mut input = head.to_vec();
         input[4..8].copy_from_slice(&body.to_le_bytes());
         input[8..12].copy_from_slice(&1_u32.to_le_bytes());
         input[12..16].copy_from_slice(&fields.to_le_bytes());
+        let first: [u8; 16] = input[..16].try_into().expect("head");
+        assert_eq!(
+            message_len(&first).is_ok(),
+            taken,
+            "body {body} and fields {fields}"
+        );
+        if !taken {
+            assert_eq!(message_len(&first), Err(ParseError::Limit));
+        }
         logind_message(&input);
         input.resize(16 + 4096 + 8, 0);
         logind_message(&input);
