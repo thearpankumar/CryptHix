@@ -103,6 +103,9 @@ pub enum SeedTarget {
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
     /// key, a vault ID and a certificate or a device set.
     TrustFile,
+    /// A stream of length-prefixed frames of the link between the key holder and the notifier
+    /// (M4, M-164): four bytes of big-endian length, then the body.
+    NotifierLink,
 }
 
 impl SeedTarget {
@@ -146,6 +149,7 @@ impl SeedTarget {
             SeedTarget::QueueJob => &["job_open"],
             SeedTarget::RecoveryText => &["recovery_decode"],
             SeedTarget::TrustFile => &["trust_open"],
+            SeedTarget::NotifierLink => &["notifier_link"],
             SeedTarget::LogSegment => &["log_segment"],
             SeedTarget::SnapshotOpen => &["snapshot_open"],
             SeedTarget::SnapshotLock => &["snapshot_lock"],
@@ -1760,6 +1764,7 @@ fn fixed_seeds() -> Vec<Seed> {
     helper_seeds(&mut out);
     admin_seeds(&mut out);
     guard_toml_seeds(&mut out);
+    notifier_link_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,
@@ -1768,6 +1773,50 @@ fn fixed_seeds() -> Vec<Seed> {
         });
     }
     out
+}
+
+/// The frames of the notifier link (M-164): a length of four bytes and a body, at 0, 1 and the
+/// limit of 24 KiB and one over, two frames in a row, and streams that are cut or claim a length
+/// far past the limit. The bodies are the one-byte messages of the wire (a status question, a
+/// done reply with a count, a refusal) written by hand here, not by the code under test.
+fn notifier_link_seeds(out: &mut Vec<Seed>) {
+    let frame = |body: &[u8]| {
+        let length = u32::try_from(body.len()).expect("short");
+        [length.to_be_bytes().to_vec(), body.to_vec()].concat()
+    };
+    let limit: u32 = 24 * 1024;
+    let seeds: Vec<(&str, Vec<u8>)> = vec![
+        ("empty-stream", Vec::new()),
+        ("empty-frame", frame(&[])),
+        ("one-byte", frame(&[0])),
+        ("status-question", frame(&[3])),
+        ("done-reply", frame(&[1, 1])),
+        ("refused-reply", frame(&[3])),
+        ("two-frames", [frame(&[3]), frame(&[1, 2])].concat()),
+        ("at-the-limit", frame(&vec![3; limit as usize])),
+        (
+            "one-over-the-limit",
+            [(limit + 1).to_be_bytes().to_vec(), vec![3; 8]].concat(),
+        ),
+        ("two-to-the-24", vec![1, 0, 0, 0]),
+        ("largest-length", vec![255, 255, 255, 255]),
+        ("cut-header", vec![0, 0, 1]),
+        (
+            "cut-body",
+            [10_u32.to_be_bytes().to_vec(), vec![3; 3]].concat(),
+        ),
+        (
+            "frame-then-cut",
+            [frame(&[3]), 7_u32.to_be_bytes().to_vec()].concat(),
+        ),
+    ];
+    for (name, bytes) in seeds {
+        out.push(Seed {
+            target: SeedTarget::NotifierLink,
+            name: format!("notifier-{name}"),
+            bytes,
+        });
+    }
 }
 
 /// The texts of `guard.toml`, and the file at its size limit of 4,096 bytes and one byte over.

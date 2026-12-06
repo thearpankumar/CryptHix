@@ -114,7 +114,9 @@ const MIN_SEEDS: [(&str, usize); 50] = [
     // The webhook sender's stored notice, URL, status line and signature headers have no vector
     // files: `tests/webhook_replay.rs` gives them their own inputs, at their limits and one over.
     ("notice_decode", 0),
-    ("notifier_link", 0),
+    // The notifier link's frames: the generator's streams at 0, 1 and 24 KiB bytes and one over,
+    // two frames, a length of 2^24 and of 2^32 - 1, and cuts.
+    ("notifier_link", 14),
     ("webhook_text", 0),
 ];
 

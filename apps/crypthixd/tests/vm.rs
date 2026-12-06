@@ -380,6 +380,54 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
     let _ = Value::Null;
 }
 
+/// M4 (M-164): the notifier is the one process with a network, and under the unit's bounding set
+/// it holds no capability, no new privileges can be gained and its filter is on. Its sockets and
+/// the real network were exercised on loopback only (R-156): a destination on a real network is
+/// for the maintainer's own run.
+#[test]
+#[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
+fn vm_the_notifier_holds_no_capability_under_the_units_bounding_set_and_runs_under_its_filter() {
+    let guest = store("notifier-caps", ALICE);
+    let mut child = Command::new("setpriv")
+        .args([
+            "--reuid",
+            &DAEMON.to_string(),
+            "--regid",
+            &DAEMON.to_string(),
+            "--clear-groups",
+            "--inh-caps=+sys_ptrace",
+            "--ambient-caps=+sys_ptrace",
+            "--bounding-set=-all,+sys_ptrace",
+            "--no-new-privs",
+        ])
+        .arg(guest.bin.join("crypthixd"))
+        .arg("--store-root")
+        .arg(&guest.root)
+        .arg("--socket")
+        .arg(&guest.socket)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("setpriv starts the daemon");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Client::connect(&guest.socket).is_err() {
+        assert!(Instant::now() < deadline, "no socket");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let notifier = common::child_as(child.id(), "notifier");
+    for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(
+            field(notifier, set),
+            "0000000000000000",
+            "the notifier holds a capability ({set})"
+        );
+    }
+    assert_eq!(field(notifier, "Seccomp"), "2");
+    assert_eq!(field(notifier, "NoNewPrivs"), "1");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
 fn vm_the_mode_is_degraded_even_where_bpf_lsm_is_active_and_secret_memory_is_used() {

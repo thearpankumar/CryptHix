@@ -6,7 +6,8 @@
 use std::io::{self, Read};
 
 use crypthix_bus::webhooks::wire::{
-    MAX_MESSAGE, decode_from_notifier, decode_to_notifier, read_frame, write_frame,
+    MAX_MESSAGE, decode_from_notifier, decode_to_notifier, encode_from_notifier,
+    encode_to_notifier, read_frame, write_frame,
 };
 
 /// A reader that gives one byte at a time, as a socket may.
@@ -33,7 +34,7 @@ impl Read for Stutter<'_> {
 /// If a frame over [`MAX_MESSAGE`] is taken or is refused with another error than `InvalidData`,
 /// if a stuttering reader reads another frame than a whole one, if a frame does not write back
 /// to the bytes it was read from, or if a body that is read as a message does not read the same
-/// way twice.
+/// way twice or does not write back to the bytes it was read from.
 pub fn notifier_link(data: &[u8]) {
     let mut whole = data;
     let mut stutter = Stutter(data);
@@ -77,8 +78,37 @@ pub fn notifier_link(data: &[u8]) {
             start.get(..used),
             "a frame writes back to other bytes"
         );
-        let _ = decode_to_notifier(bytes);
-        let _ = decode_from_notifier(bytes);
+        // A parser takes only what the writer writes: a body that reads writes back to itself,
+        // and reads the same way each time.
+        if let Ok(message) = decode_to_notifier(bytes) {
+            let again = decode_to_notifier(bytes).expect("a body that read, reads again");
+            let first = encode_to_notifier(&message).expect("a message that was read is written");
+            let second = encode_to_notifier(&again).expect("and so is the second reading");
+            assert_eq!(
+                first.as_slice(),
+                bytes,
+                "a message writes back to other bytes"
+            );
+            assert_eq!(
+                second.as_slice(),
+                bytes,
+                "the second reading wrote other bytes"
+            );
+        }
+        if let Ok(message) = decode_from_notifier(bytes) {
+            assert_eq!(
+                decode_from_notifier(bytes),
+                Ok(message.clone()),
+                "an answer read twice gave two answers"
+            );
+            let written =
+                encode_from_notifier(&message).expect("an answer that was read is written");
+            assert_eq!(
+                written.as_slice(),
+                bytes,
+                "an answer writes back to other bytes"
+            );
+        }
     }
 }
 
