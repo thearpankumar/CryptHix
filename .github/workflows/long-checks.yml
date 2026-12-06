@@ -93,6 +93,7 @@ jobs:
           - guard_text
           - guard_answer
           - notice_decode
+          - notifier_link
           - webhook_text
           - cli_args
     steps:

@@ -26,8 +26,8 @@ use crypthix_bus::webhooks::sender::{Destination, DestinationConfig, Sender, Tic
 use crypthix_bus::webhooks::target::{AddrPolicy, parse_https_url};
 use crypthix_bus::webhooks::transport::{Limits, Timeouts, TlsTrust};
 use crypthix_bus::webhooks::wire::{
-    FromNotifier, Handout, MAX_MESSAGE, MAX_USERS, ToNotifier, UserStatus, decode_to_notifier,
-    encode_from_notifier,
+    FromNotifier, Handout, MAX_USERS, ToNotifier, UserStatus, decode_to_notifier,
+    encode_from_notifier, read_frame, write_frame,
 };
 use crypthix_bus::{
     BusError, Clock, EmbeddedQueue, QueueIdentity, QueueLimits, RealQueueFs, SystemClock,
@@ -468,47 +468,32 @@ pub fn run(
     }
 }
 
-/// Writes one message to the channel: four bytes of length and the body.
+/// Writes one message to the channel: four bytes of length and the body. The framing is
+/// `crypthix_bus::webhooks::wire::write_frame`, which the fuzz target `notifier_link` reaches.
 ///
 /// # Errors
 ///
-/// The channel's error, or `InvalidInput` for a body over [`MAX_MESSAGE`].
+/// The channel's error, or `InvalidInput` for a body over [`MAX_MESSAGE`](crypthix_bus::webhooks::wire::MAX_MESSAGE).
 pub fn write_message(stream: &UnixStream, body: &SecretBuf) -> io::Result<()> {
-    use std::io::Write;
-    let bytes = body.as_slice();
-    let length = u32::try_from(bytes.len())
-        .ok()
-        .filter(|_| bytes.len() <= MAX_MESSAGE)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "message over the limit"))?;
     let mut out = stream;
-    out.write_all(&length.to_be_bytes())?;
-    out.write_all(bytes)
+    write_frame(&mut out, body.as_slice())
 }
 
 /// Reads one message into protected memory, since keys cross in it.
 ///
 /// # Errors
 ///
-/// The channel's error, `InvalidData` for a length over [`MAX_MESSAGE`] (nothing is allocated
+/// The channel's error, `InvalidData` for a length over [`MAX_MESSAGE`](crypthix_bus::webhooks::wire::MAX_MESSAGE) (nothing is allocated
 /// for it) or `OutOfMemory` when no protected buffer is free.
 pub fn read_message(stream: &UnixStream) -> io::Result<SecretBuf> {
-    use std::io::Read;
     let mut input = stream;
-    let mut head = [0_u8; 4];
-    input.read_exact(&mut head)?;
-    let length = usize::try_from(u32::from_be_bytes(head))
-        .ok()
-        .filter(|length| *length <= MAX_MESSAGE)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "message over the limit"))?;
-    let mut buffer = SecretBuf::try_zeroed(length)
-        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "no protected buffer"))?;
-    input.read_exact(buffer.as_mut_slice())?;
-    Ok(buffer)
+    read_frame(&mut input)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crypthix_bus::webhooks::wire::MAX_MESSAGE;
 
     #[test]
     fn a_message_crosses_the_channel_whole_and_in_protected_memory() {

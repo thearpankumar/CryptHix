@@ -9,6 +9,7 @@
 //! [`MAX_MESSAGE`] bytes.
 
 use std::fmt;
+use std::io::{self, Read, Write};
 
 use crypthix_crypto::handout::{HANDOUT_LEN, WebhookKeys};
 use crypthix_crypto::secure_mem::{MemError, SecretBuf};
@@ -418,10 +419,99 @@ pub fn decode_from_notifier(bytes: &[u8]) -> Result<FromNotifier, BadMessage> {
     Ok(message)
 }
 
+/// Writes one message to a channel: four bytes of length and the body.
+///
+/// # Errors
+///
+/// The channel's error, or `InvalidInput` for a body over [`MAX_MESSAGE`].
+pub fn write_frame(out: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(body.len())
+        .ok()
+        .filter(|_| body.len() <= MAX_MESSAGE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "message over the limit"))?;
+    out.write_all(&length.to_be_bytes())?;
+    out.write_all(body)
+}
+
+/// Reads one message into protected memory, since keys cross in it.
+///
+/// # Errors
+///
+/// The channel's error, `InvalidData` for a length over [`MAX_MESSAGE`] (nothing is allocated
+/// for it) or `OutOfMemory` when no protected buffer is free.
+pub fn read_frame(input: &mut impl Read) -> io::Result<SecretBuf> {
+    let mut head = [0_u8; 4];
+    input.read_exact(&mut head)?;
+    let length = usize::try_from(u32::from_be_bytes(head))
+        .ok()
+        .filter(|length| *length <= MAX_MESSAGE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "message over the limit"))?;
+    let mut buffer = SecretBuf::try_zeroed(length)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "no protected buffer"))?;
+    input.read_exact(buffer.as_mut_slice())?;
+    Ok(buffer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::notice::{NoticeKind, RawEvent, redact};
     use super::*;
+
+    #[test]
+    fn a_frame_crosses_whole_and_in_protected_memory() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &[9; 1_000]).expect("writes");
+        assert_eq!(wire.len(), 1_004);
+        assert_eq!(&wire[..4], &1_000_u32.to_be_bytes());
+        let got = read_frame(&mut wire.as_slice()).expect("reads");
+        assert_eq!(got.as_slice(), &[9; 1_000][..]);
+    }
+
+    #[test]
+    fn a_length_over_the_limit_is_refused_before_a_buffer_is_made_and_the_limit_itself_is_taken() {
+        let mut over = (u32::try_from(MAX_MESSAGE).expect("fits") + 1)
+            .to_be_bytes()
+            .to_vec();
+        // No body follows: a reader that tried to take one would fail with a short read, not
+        // with InvalidData.
+        let error = read_frame(&mut over.as_slice()).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        over = u32::MAX.to_be_bytes().to_vec();
+        assert_eq!(
+            read_frame(&mut over.as_slice())
+                .expect_err("refused")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut exact = Vec::new();
+        write_frame(&mut exact, &vec![1; MAX_MESSAGE]).expect("the limit is written");
+        assert_eq!(
+            read_frame(&mut exact.as_slice())
+                .expect("the limit is read")
+                .as_slice()
+                .len(),
+            MAX_MESSAGE
+        );
+        let mut sink = Vec::new();
+        let refused = write_frame(&mut sink, &vec![1; MAX_MESSAGE + 1]).expect_err("refused");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert!(sink.is_empty(), "nothing of a refused body is written");
+    }
+
+    #[test]
+    fn a_frame_that_ends_early_or_has_no_length_is_an_error_and_never_a_short_message() {
+        assert!(read_frame(&mut [0_u8, 0, 0].as_slice()).is_err());
+        assert!(read_frame(&mut [0_u8, 0, 0, 10, 1, 2, 3].as_slice()).is_err());
+        let empty = read_frame(&mut [0_u8, 0, 0, 0].as_slice()).expect("an empty body");
+        assert_eq!(empty.as_slice(), &[] as &[u8]);
+        // Bytes after one frame are the next frame's.
+        let mut two = Vec::new();
+        write_frame(&mut two, &[1, 2]).expect("writes");
+        write_frame(&mut two, &[3]).expect("writes");
+        let mut input = two.as_slice();
+        assert_eq!(read_frame(&mut input).expect("first").as_slice(), &[1, 2]);
+        assert_eq!(read_frame(&mut input).expect("second").as_slice(), &[3]);
+    }
 
     fn keys(byte: u8) -> WebhookKeys {
         let mut bytes = [byte; HANDOUT_LEN];

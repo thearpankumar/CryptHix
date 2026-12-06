@@ -362,6 +362,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "notifier_link"
+path = "fuzz_targets/notifier_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "webhook_text"
 path = "fuzz_targets/webhook_text.rs"
 test = false

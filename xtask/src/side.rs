@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 50] = [
+const FUZZ_TARGETS: [FuzzTarget; 51] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -103,6 +103,12 @@ const FUZZ_TARGETS: [FuzzTarget; 50] = [
         name: "notice_decode",
         dictionary: None,
         max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "notifier_link",
+        dictionary: None,
+        // Frames of at most 24 KiB; a seed one over is for the limit.
+        max_len: 32 * 1024,
     },
     FuzzTarget {
         name: "webhook_text",

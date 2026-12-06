@@ -186,3 +186,45 @@ fn lists_and_messages_between_the_key_holder_and_the_notifier() {
     webhook_text(&text(5, &[2, 1, 0, 0, 3, 232, 1]));
     webhook_text(&text(4, &[]));
 }
+
+#[test]
+fn the_notifier_link_takes_a_frame_of_the_limit_and_refuses_one_over_it() {
+    use crypthix_bus::webhooks::wire::{MAX_MESSAGE, write_frame};
+    use crypthix_fuzz_harness::{notifier_link, notifier_link_accepts};
+    let frame = |length: usize| {
+        let mut out = Vec::new();
+        write_frame(&mut out, &vec![0xab; length]).expect("within the limit");
+        out
+    };
+    for length in [0, 1, 3, 4_096, MAX_MESSAGE - 1, MAX_MESSAGE] {
+        let bytes = frame(length);
+        assert!(notifier_link_accepts(&bytes), "{length} bytes");
+        notifier_link(&bytes);
+        // Two frames and a cut third.
+        let mut two = bytes.clone();
+        two.extend_from_slice(&frame(2));
+        two.extend_from_slice(&[0, 0, 1]);
+        notifier_link(&two);
+        // Every cut of the short ones.
+        if length <= 4 {
+            for cut in 0..bytes.len() {
+                notifier_link(&bytes[..cut]);
+            }
+        }
+    }
+    // One over the limit, a length that wraps a 32-bit count and the largest: refused with no
+    // body behind them, which a reader that allocated first would try to read.
+    for claimed in [
+        MAX_MESSAGE + 1,
+        1 << 24,
+        usize::try_from(u32::MAX).expect("fits"),
+    ] {
+        let mut bytes = u32::try_from(claimed).expect("fits").to_be_bytes().to_vec();
+        assert!(!notifier_link_accepts(&bytes));
+        notifier_link(&bytes);
+        bytes.extend_from_slice(&[0; 64]);
+        notifier_link(&bytes);
+    }
+    assert!(!notifier_link_accepts(&[]));
+    assert!(!notifier_link_accepts(&[0, 0, 0, 5, 1]));
+}
