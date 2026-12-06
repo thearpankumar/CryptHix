@@ -463,6 +463,110 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// The vault's TPM slot: whether there is one, the boot states it is sealed to and whether it
+    /// has a PIN (O3, M-19). No presence: it reads the slot file, which holds no secret.
+    TpmStatus,
+    /// Seals the vault's root share to this machine's TPM (O3, M-16, M-19), a protected action.
+    /// Descriptors: the presence passphrase unless `polkit`, then one more, the read end of a
+    /// pipe with the recovery text typed back on its first line and the PIN on a second line
+    /// when `pin`. Without a PIN the user must say `consent`: the TPM alone then opens the vault
+    /// (FS-97).
+    TpmEnrol {
+        /// The PCRs to seal to, ascending; none means the default (4 and 7).
+        pcrs: Vec<u8>,
+        /// Whether the slot has a PIN.
+        pin: bool,
+        /// The user agreed that the TPM alone may open the vault (needed without a PIN).
+        consent: bool,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Removes the vault's TPM slot: a protected action, with presence. The passphrase and the
+    /// recovery text still open the vault.
+    TpmRemove {
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Signs the boot states in `states` for the TPM slot, so that a kernel or firmware update
+    /// that changes the PCRs does not lock the TPM out (T-29): a protected action. Descriptors:
+    /// the presence passphrase unless `polkit`, then one more with the PIN when `pin`.
+    TpmReseal {
+        /// The states to sign, each the values of the slot's PCRs, at most [`MAX_TPM_STATES`].
+        states: Vec<Vec<[u8; 32]>>,
+        /// Whether the slot has a PIN, which the pipe holds.
+        pin: bool,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Unlocks the caller's vault through its TPM slot, falling back to nothing: the caller asks
+    /// for the passphrase when this fails. One descriptor with the PIN when `pin`, else none.
+    UnlockTpm {
+        /// Whether the slot has a PIN, which the pipe holds.
+        pin: bool,
+    },
+}
+
+/// The most boot states one re-sign names.
+pub const MAX_TPM_STATES: usize = 4;
+/// The most PCRs of one state (the slot's own limit).
+pub const MAX_TPM_PCRS: usize = 8;
+
+/// The PCR numbers as text: `4,7`, or nothing for the default.
+#[must_use]
+pub fn pcrs_text(pcrs: &[u8]) -> String {
+    let parts: Vec<String> = pcrs.iter().map(u8::to_string).collect();
+    parts.join(",")
+}
+
+/// The PCR numbers from [`pcrs_text`]: at most [`MAX_TPM_PCRS`], each 0 to 23; whether they ascend
+/// is the key crate's check. `None` for anything else.
+#[must_use]
+pub fn pcrs_from_text(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let pcrs: Option<Vec<u8>> = text
+        .split(',')
+        .map(|part| {
+            let well_formed = !part.is_empty()
+                && part.len() <= 2
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'));
+            part.parse::<u8>().ok().filter(|n| well_formed && *n <= 23)
+        })
+        .collect();
+    pcrs.filter(|list| list.len() <= MAX_TPM_PCRS)
+}
+
+/// The boot states as text: the states divided by `;`, each the hex of its PCR values divided by
+/// `,`.
+#[must_use]
+pub fn states_text(states: &[Vec<[u8; 32]>]) -> String {
+    let each: Vec<String> = states
+        .iter()
+        .map(|state| {
+            let hashes: Vec<String> = state.iter().map(hash_hex).collect();
+            hashes.join(",")
+        })
+        .collect();
+    each.join(";")
+}
+
+/// The boot states from [`states_text`]: at most [`MAX_TPM_STATES`] of 1 to [`MAX_TPM_PCRS`]
+/// values. `None` for anything else; no text is no states.
+#[must_use]
+pub fn states_from_text(text: &str) -> Option<Vec<Vec<[u8; 32]>>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let states: Option<Vec<Vec<[u8; 32]>>> = text
+        .split(';')
+        .map(|state| {
+            let hashes: Option<Vec<[u8; 32]>> = state.split(',').map(hash_from_hex).collect();
+            hashes.filter(|list| (1..=MAX_TPM_PCRS).contains(&list.len()))
+        })
+        .collect();
+    states.filter(|list| list.len() <= MAX_TPM_STATES)
 }
 
 /// A hash as 64 lowercase hex digits.
@@ -537,7 +641,32 @@ impl Request {
             | Request::IncidentRotate { polkit: false, .. }
             | Request::IncidentRevoke { polkit: false, .. }
             | Request::AgentAdd { polkit: false, .. } => 1,
+            Request::TpmEnrol { polkit, .. } => {
+                if *polkit {
+                    1
+                } else {
+                    2
+                }
+            }
+            Request::TpmRemove { polkit } => {
+                if *polkit {
+                    0
+                } else {
+                    1
+                }
+            }
+            Request::TpmReseal { pin, polkit, .. } => {
+                (if *polkit { 0 } else { 1 }) + (if *pin { 1 } else { 0 })
+            }
+            Request::UnlockTpm { pin } => {
+                if *pin {
+                    1
+                } else {
+                    0
+                }
+            }
             Request::Status
+            | Request::TpmStatus
             | Request::Lock
             | Request::Verify
             | Request::Log
@@ -641,12 +770,24 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RequestError> {
     }
 }
 
+/// A string key that may be absent; any other kind of value is a schema error.
+fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, RequestError> {
+    match value {
+        Value::Object(m) => match m.get(key) {
+            None => Ok(None),
+            Some(Value::Str(s)) => Ok(Some(s)),
+            Some(_) => Err(RequestError::Schema),
+        },
+        _ => Err(RequestError::Schema),
+    }
+}
+
 /// The keys a method takes besides `id` and `method`; `None` for a method there is not.
 fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
     Some(match method {
         "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
         | "snapshot_list" | "snapshot_create" | "snapshot_pending" | "guard_status"
-        | "guard_learning" | "incident_list" => &[],
+        | "guard_learning" | "incident_list" | "tpm_status" => &[],
         "guard_except" => &["program", "polkit"],
         "guard_unfreeze" => &["scope", "polkit"],
         "guard_config" => &["text", "polkit"],
@@ -656,9 +797,12 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "snapshot_cancel" => &["pending"],
         "approve" => &["prompt", "answer", "polkit"],
         "agent_feed" => &["agent"],
-        "review" => &["polkit"],
+        "review" | "tpm_remove" => &["polkit"],
         "agent_add" => &["section", "polkit"],
         "unlock" => &["recovery"],
+        "tpm_enrol" => &["pcrs", "pin", "consent", "polkit"],
+        "tpm_reseal" => &["states", "pin", "polkit"],
+        "unlock_tpm" => &["pin"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
         "snapshot_restore" => &["path", "seq", "time"],
@@ -950,6 +1094,26 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "unlock" => Request::Unlock {
             recovery: flag("recovery")?,
         },
+        "tpm_status" => Request::TpmStatus,
+        "tpm_enrol" => Request::TpmEnrol {
+            pcrs: optional_text(&value, "pcrs")?
+                .map_or(Some(Vec::new()), pcrs_from_text)
+                .ok_or(RequestError::Schema)?,
+            pin: flag("pin")?,
+            consent: flag("consent")?,
+            polkit: flag("polkit")?,
+        },
+        "tpm_remove" => Request::TpmRemove {
+            polkit: flag("polkit")?,
+        },
+        "tpm_reseal" => Request::TpmReseal {
+            states: optional_text(&value, "states")?
+                .map_or(Some(Vec::new()), states_from_text)
+                .ok_or(RequestError::Schema)?,
+            pin: flag("pin")?,
+            polkit: flag("polkit")?,
+        },
+        "unlock_tpm" => Request::UnlockTpm { pin: flag("pin")? },
         "put" => Request::Put {
             path: path()?,
             secret: flag("secret")?,
@@ -957,6 +1121,41 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         _ => Request::Get { path: path()? },
     };
     Ok((id, request))
+}
+
+/// The method and the keys of a TPM request (O3); `render_request` sends the rest.
+fn tpm_method(request: &Request) -> (&'static str, Vec<(&'static str, Field)>) {
+    match request {
+        Request::TpmEnrol {
+            pcrs,
+            pin,
+            consent,
+            polkit,
+        } => (
+            "tpm_enrol",
+            vec![
+                ("pcrs", Field::Str(pcrs_text(pcrs))),
+                ("pin", Field::Bool(*pin)),
+                ("consent", Field::Bool(*consent)),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::TpmRemove { polkit } => ("tpm_remove", vec![("polkit", Field::Bool(*polkit))]),
+        Request::TpmReseal {
+            states,
+            pin,
+            polkit,
+        } => (
+            "tpm_reseal",
+            vec![
+                ("states", Field::Str(states_text(states))),
+                ("pin", Field::Bool(*pin)),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::UnlockTpm { pin } => ("unlock_tpm", vec![("pin", Field::Bool(*pin))]),
+        _ => ("tpm_status", vec![]),
+    }
 }
 
 /// The method and the keys of a snapshot request (E11, E17); `render_request` sends the rest.
@@ -1072,6 +1271,7 @@ fn incident_method(request: &Request) -> (&'static str, Vec<(&'static str, Field
 /// Renders a request as a caller sends it. An `id` above [`MAX_ID`] is sent as [`MAX_ID`], the
 /// largest the parser reads.
 #[must_use]
+#[expect(clippy::too_many_lines, reason = "a flat match over every method")]
 pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
     let id = id.min(MAX_ID);
     let mut out = format!("{{\"id\":{id},\"method\":");
@@ -1092,6 +1292,11 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         | Request::SnapshotRestoreAll { .. }
         | Request::Rollback { .. } => snapshot_method(request),
         Request::Unlock { recovery } => ("unlock", vec![("recovery", Field::Bool(*recovery))]),
+        Request::TpmStatus
+        | Request::TpmEnrol { .. }
+        | Request::TpmRemove { .. }
+        | Request::TpmReseal { .. }
+        | Request::UnlockTpm { .. } => tpm_method(request),
         Request::Put { path, secret } => (
             "put",
             vec![
@@ -1725,6 +1930,64 @@ mod tests {
             let bytes = render_request(id, &Request::Status);
             assert_eq!(parse_request(&bytes), Ok((id.min(MAX_ID), Request::Status)));
         }
+    }
+
+    #[test]
+    fn the_tpm_requests_take_their_keys_and_their_descriptors() {
+        let ok = |text: &str| parse_request(text.as_bytes()).expect("parses").1;
+        assert_eq!(ok(r#"{"id":1,"method":"tpm_status"}"#), Request::TpmStatus);
+        let enrol = ok(
+            r#"{"id":1,"method":"tpm_enrol","pcrs":"4,7","pin":true,"consent":false,"polkit":true}"#,
+        );
+        assert_eq!(
+            enrol,
+            Request::TpmEnrol {
+                pcrs: vec![4, 7],
+                pin: true,
+                consent: false,
+                polkit: true
+            }
+        );
+        assert_eq!(enrol.descriptors(), 1, "polkit: only the secrets pipe");
+        let by_pass = ok(r#"{"id":1,"method":"tpm_enrol","consent":true}"#);
+        assert_eq!(by_pass.descriptors(), 2, "the passphrase and the secrets");
+        assert_eq!(ok(r#"{"id":1,"method":"tpm_remove"}"#).descriptors(), 1);
+        assert_eq!(
+            ok(r#"{"id":1,"method":"tpm_remove","polkit":true}"#).descriptors(),
+            0
+        );
+        let hash = "ab".repeat(32);
+        let reseal = ok(&format!(
+            r#"{{"id":1,"method":"tpm_reseal","states":"{hash},{hash};{hash}","pin":true}}"#
+        ));
+        assert_eq!(reseal.descriptors(), 2);
+        assert_eq!(
+            ok(r#"{"id":1,"method":"unlock_tpm","pin":true}"#).descriptors(),
+            1
+        );
+        assert_eq!(ok(r#"{"id":1,"method":"unlock_tpm"}"#).descriptors(), 0);
+        for bad in [
+            r#"{"id":1,"method":"tpm_enrol","pcrs":"4,,7"}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_enrol","pcrs":"24"}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_enrol","pcrs":"04"}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_enrol","pcrs":"1,2,3,4,5,6,7,8,9"}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_enrol","pcrs":4}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_enrol","pin":"yes"}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_enrol","recovery":"words"}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_status","polkit":true}"#.to_owned(),
+            r#"{"id":1,"method":"tpm_reseal","states":"zz"}"#.to_owned(),
+            format!(
+                r#"{{"id":1,"method":"tpm_reseal","states":"{hash};{hash};{hash};{hash};{hash}"}}"#
+            ),
+            format!(
+                r#"{{"id":1,"method":"tpm_reseal","states":"{},"}}"#,
+                "ab".repeat(32)
+            ),
+        ] {
+            assert!(parse_request(bad.as_bytes()).is_err(), "{bad}");
+        }
+        let nine = vec![[1_u8; 32]; 9];
+        assert_eq!(states_from_text(&states_text(&[nine])), None);
     }
 
     #[test]

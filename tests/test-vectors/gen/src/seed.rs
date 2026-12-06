@@ -284,7 +284,7 @@ const CLI_ARGS: [(&str, &str); 38] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 88] = [
+const API_MESSAGES: [(&str, &str); 102] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -407,6 +407,53 @@ const API_MESSAGES: [(&str, &str); 88] = [
     (
         "guard-config-extra-key",
         r#"{"id":49,"method":"guard_config","text":"x","uid":0}"#,
+    ),
+    ("tpm-status", r#"{"id":51,"method":"tpm_status"}"#),
+    (
+        "tpm-enrol-default",
+        r#"{"id":51,"method":"tpm_enrol","consent":true}"#,
+    ),
+    (
+        "tpm-enrol-pin-polkit",
+        r#"{"id":51,"method":"tpm_enrol","pcrs":"0,4,7,23","pin":true,"polkit":true}"#,
+    ),
+    (
+        "tpm-enrol-pcr-24",
+        r#"{"id":51,"method":"tpm_enrol","pcrs":"24"}"#,
+    ),
+    (
+        "tpm-enrol-pcrs-nine",
+        r#"{"id":51,"method":"tpm_enrol","pcrs":"0,1,2,3,4,5,6,7,8"}"#,
+    ),
+    (
+        "tpm-enrol-leading-zero",
+        r#"{"id":51,"method":"tpm_enrol","pcrs":"04"}"#,
+    ),
+    (
+        "tpm-enrol-recovery-key",
+        r#"{"id":51,"method":"tpm_enrol","recovery":"a b c"}"#,
+    ),
+    ("tpm-remove", r#"{"id":51,"method":"tpm_remove"}"#),
+    (
+        "tpm-reseal-two-states",
+        r#"{"id":51,"method":"tpm_reseal","states":"abababababababababababababababababababababababababababababababab,abababababababababababababababababababababababababababababababab;abababababababababababababababababababababababababababababababab,abababababababababababababababababababababababababababababababab","pin":true}"#,
+    ),
+    (
+        "tpm-reseal-five-states",
+        r#"{"id":51,"method":"tpm_reseal","states":"abababababababababababababababababababababababababababababababab;abababababababababababababababababababababababababababababababab;abababababababababababababababababababababababababababababababab;abababababababababababababababababababababababababababababababab;abababababababababababababababababababababababababababababababab"}"#,
+    ),
+    (
+        "tpm-reseal-short-hash",
+        r#"{"id":51,"method":"tpm_reseal","states":"abab"}"#,
+    ),
+    ("unlock-tpm", r#"{"id":51,"method":"unlock_tpm"}"#),
+    (
+        "unlock-tpm-pin",
+        r#"{"id":51,"method":"unlock_tpm","pin":true}"#,
+    ),
+    (
+        "unlock-tpm-extra-key",
+        r#"{"id":51,"method":"unlock_tpm","recovery":true}"#,
     ),
     (
         "guard-status-extra-key",

@@ -109,6 +109,7 @@ impl HolderRequest {
         };
         let windows;
         let scope_text;
+        let tpm_text;
         let (op, flag, path, decision, id) = match &self.request {
             Request::Status => (1_u8, false, "", 0, 0),
             Request::Unlock { recovery } => (2, *recovery, "", 0, 0),
@@ -193,6 +194,32 @@ impl HolderRequest {
             Request::IncidentClose { incident, polkit } => (36, *polkit, "", 0, *incident),
             Request::IncidentRotate { incident, polkit } => (37, *polkit, "", 0, *incident),
             Request::IncidentRevoke { incident, polkit } => (38, *polkit, "", 0, *incident),
+            Request::TpmStatus => (39, false, "", 0, 0),
+            Request::TpmEnrol {
+                pcrs,
+                pin,
+                consent,
+                polkit,
+            } => {
+                tpm_text = crate::request::pcrs_text(pcrs);
+                (
+                    40,
+                    *polkit,
+                    tpm_text.as_str(),
+                    u8::from(*pin) | (u8::from(*consent) << 1),
+                    0,
+                )
+            }
+            Request::TpmRemove { polkit } => (41, *polkit, "", 0, 0),
+            Request::TpmReseal {
+                states,
+                pin,
+                polkit,
+            } => {
+                tpm_text = crate::request::states_text(states);
+                (42, *polkit, tpm_text.as_str(), u8::from(*pin), 0)
+            }
+            Request::UnlockTpm { pin } => (43, *pin, "", 0, 0),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -250,7 +277,7 @@ impl HolderRequest {
         if !matches!(
             op,
             13 | 18 | 21 | 22 | 23 | 24 | 26 | 33 | 35 | 36 | 37 | 38
-        ) && (id != 0 || (decision != 0 && !matches!(op, 27 | 33)))
+        ) && (id != 0 || (decision != 0 && !matches!(op, 27 | 33 | 40 | 42)))
         {
             return Err(InternalError);
         }
@@ -332,6 +359,20 @@ impl HolderRequest {
             },
             (32, polkit, _) => Request::GuardConfig { text: path, polkit },
             (34, false, true) => Request::IncidentList,
+            (39, false, true) => Request::TpmStatus,
+            (40, polkit, _) if decision <= 3 => Request::TpmEnrol {
+                pcrs: crate::request::pcrs_from_text(&path).ok_or(InternalError)?,
+                pin: decision & 1 != 0,
+                consent: decision & 2 != 0,
+                polkit,
+            },
+            (41, polkit, true) => Request::TpmRemove { polkit },
+            (42, polkit, _) if decision <= 1 => Request::TpmReseal {
+                states: crate::request::states_from_text(&path).ok_or(InternalError)?,
+                pin: decision == 1,
+                polkit,
+            },
+            (43, pin, true) => Request::UnlockTpm { pin },
             (35, false, true) if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) => {
                 Request::IncidentShow { incident: id }
             }
@@ -686,6 +727,38 @@ mod tests {
         ]
     }
 
+    fn tpm_requests() -> Vec<Request> {
+        vec![
+            Request::TpmStatus,
+            Request::TpmEnrol {
+                pcrs: vec![],
+                pin: false,
+                consent: true,
+                polkit: false,
+            },
+            Request::TpmEnrol {
+                pcrs: vec![0, 4, 7, 23],
+                pin: true,
+                consent: false,
+                polkit: true,
+            },
+            Request::TpmRemove { polkit: false },
+            Request::TpmRemove { polkit: true },
+            Request::TpmReseal {
+                states: vec![vec![[1; 32], [2; 32]], vec![[3; 32]]],
+                pin: true,
+                polkit: false,
+            },
+            Request::TpmReseal {
+                states: vec![],
+                pin: false,
+                polkit: true,
+            },
+            Request::UnlockTpm { pin: true },
+            Request::UnlockTpm { pin: false },
+        ]
+    }
+
     fn requests() -> Vec<Request> {
         vec![
             Request::SnapshotList,
@@ -794,6 +867,7 @@ mod tests {
             .chain(guard_requests())
             .chain(rollback_requests())
             .chain(incident_requests())
+            .chain(tpm_requests())
         {
             let message = HolderRequest {
                 uid: 1234,

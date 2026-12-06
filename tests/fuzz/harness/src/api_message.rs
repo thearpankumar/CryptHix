@@ -156,6 +156,7 @@ fn check_incident(
 }
 
 /// What an accepted request means, read from the oracle's object: its method and each value.
+#[expect(clippy::too_many_lines, reason = "a flat match over every method")]
 fn check_meaning(
     object: &serde_json::Map<String, serde_json::Value>,
     method: &str,
@@ -258,7 +259,101 @@ fn check_meaning(
         | Request::IncidentClose { .. }
         | Request::IncidentRotate { .. }
         | Request::IncidentRevoke { .. } => check_incident(object, method, request),
+        Request::TpmStatus
+        | Request::TpmEnrol { .. }
+        | Request::TpmRemove { .. }
+        | Request::TpmReseal { .. }
+        | Request::UnlockTpm { .. } => check_tpm(object, method, request),
         _ => panic!("a request the harness does not know"),
+    }
+}
+
+/// The meaning of an accepted TPM request (O3), read from the oracle's object and a second
+/// reading of the PCR list and the boot states: at most 8 PCRs, each 0 to 23 with no leading
+/// zero, at most 4 states of 1 to 8 values of exactly 64 hex digits.
+fn check_tpm(object: &serde_json::Map<String, serde_json::Value>, method: &str, request: &Request) {
+    let flag = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    match request {
+        Request::TpmStatus => assert_eq!(method, "tpm_status"),
+        Request::TpmEnrol {
+            pcrs,
+            pin,
+            consent,
+            polkit,
+        } => {
+            assert_eq!(method, "tpm_enrol");
+            let given = text("pcrs");
+            let again: Vec<u8> = if given.is_empty() {
+                Vec::new()
+            } else {
+                given
+                    .split(',')
+                    .map(|part| {
+                        assert!(!part.is_empty() && (part.len() == 1 || !part.starts_with('0')));
+                        part.parse::<u8>().expect("a number")
+                    })
+                    .collect()
+            };
+            assert_eq!(&again, pcrs);
+            assert!(pcrs.len() <= 8 && pcrs.iter().all(|pcr| *pcr <= 23));
+            assert_eq!(
+                (*pin, *consent, *polkit),
+                (flag("pin"), flag("consent"), flag("polkit"))
+            );
+        }
+        Request::TpmRemove { polkit } => {
+            assert_eq!(method, "tpm_remove");
+            assert_eq!(*polkit, flag("polkit"));
+        }
+        Request::TpmReseal {
+            states,
+            pin,
+            polkit,
+        } => {
+            assert_eq!(method, "tpm_reseal");
+            let given = text("states");
+            let again: Vec<Vec<[u8; 32]>> = if given.is_empty() {
+                Vec::new()
+            } else {
+                given
+                    .split(';')
+                    .map(|state| {
+                        state
+                            .split(',')
+                            .map(|hash| {
+                                assert_eq!(hash.len(), 64);
+                                let mut out = [0_u8; 32];
+                                for (at, byte) in out.iter_mut().enumerate() {
+                                    *byte = u8::from_str_radix(&hash[at * 2..at * 2 + 2], 16)
+                                        .expect("hex");
+                                }
+                                out
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            assert_eq!(&again, states);
+            assert!(states.len() <= 4 && states.iter().all(|s| (1..=8).contains(&s.len())));
+            assert_eq!((*pin, *polkit), (flag("pin"), flag("polkit")));
+        }
+        Request::UnlockTpm { pin } => {
+            assert_eq!(method, "unlock_tpm");
+            assert_eq!(*pin, flag("pin"));
+        }
+        _ => unreachable!("only the TPM requests come here"),
     }
 }
 
@@ -406,6 +501,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::MountStatus
         | Request::SnapshotList
         | Request::IncidentList
+        | Request::TpmStatus
         | Request::SnapshotCreate => (&[], &[]),
         Request::SnapshotRestore { at, .. } => match at {
             SnapshotAt::Seq(_) => (&["path", "seq"], &["path", "seq"]),
@@ -424,7 +520,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::RetentionSet { .. } => (&["hourly", "daily", "weekly", "presence"], &[]),
         Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
         Request::AgentFeed { .. } => (&["agent"], &[]),
-        Request::Review { .. } => (&["polkit"], &[]),
+        Request::Review { .. } | Request::TpmRemove { .. } => (&["polkit"], &[]),
         Request::AgentAdd { .. } => (&["section", "polkit"], &["section"]),
         Request::GuardExcept { .. } => (&["program", "polkit"], &["program"]),
         Request::GuardUnfreeze { .. } => (&["scope", "polkit"], &["scope"]),
@@ -434,6 +530,9 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::IncidentRotate { .. }
         | Request::IncidentRevoke { .. } => (&["incident", "polkit"], &["incident"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
+        Request::TpmEnrol { .. } => (&["pcrs", "pin", "consent", "polkit"], &[]),
+        Request::TpmReseal { .. } => (&["states", "pin", "polkit"], &[]),
+        Request::UnlockTpm { .. } => (&["pin"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {
             (&["path"], &["path"])
