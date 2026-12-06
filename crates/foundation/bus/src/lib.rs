@@ -14,6 +14,8 @@ mod queue;
 pub mod queue_fs;
 mod queue_key;
 pub mod queue_name;
+#[cfg(feature = "webhooks")]
+pub mod webhooks;
 
 pub use bus::{
     AckToken, Bus, BusError, Delivery, FullKind, JobId, PresenceWitness, Publish, Received, Refusal,
