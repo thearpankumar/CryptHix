@@ -1,4 +1,4 @@
-//! Process context for the guard (O6, M-148): what the telemetry programs write to the ring
+//! Process context for the guard (O6, M-155): what the telemetry programs write to the ring
 //! buffer and the rate table, and the bounded model the root helper keeps of it.
 //!
 //! The kernel side counts, for each process, its opens, renames and removals, and writes one
@@ -203,7 +203,7 @@ pub struct Snapshot {
     pub programs: Vec<ProgramRates>,
     /// Programs left out of `programs` by the cap.
     pub folded: u64,
-    /// Events the ring buffer could not take since the last tick (never silent, M-148).
+    /// Events the ring buffer could not take since the last tick (never silent, M-155).
     pub new_drops: u64,
     /// Events dropped since the programs were loaded.
     pub total_drops: u64,

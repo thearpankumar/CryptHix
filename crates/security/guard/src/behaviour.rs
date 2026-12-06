@@ -61,7 +61,7 @@ pub enum Observation {
     /// A removal.
     Remove,
     /// What the kernel's telemetry counted for a program and its tree in an interval (O6,
-    /// M-148): opens, renames and removals anywhere on the machine, not only in the vault.
+    /// M-155): opens, renames and removals anywhere on the machine, not only in the vault.
     Process {
         /// Files opened.
         opens: u32,
@@ -91,7 +91,7 @@ pub enum Metric {
     /// Files whose format changed.
     FormatChanges,
     /// Files opened by a program and its tree anywhere on the machine, as the kernel's telemetry
-    /// counts them (O6, M-148): context for the guard, with floors far above the vault's own.
+    /// counts them (O6, M-155): context for the guard, with floors far above the vault's own.
     ProcOpens,
     /// Renames by a program and its tree anywhere on the machine (O6).
     ProcRenames,
@@ -646,7 +646,7 @@ mod tests {
 
     /// What the machine's telemetry counts has floors far above the vault's own: a build that
     /// opens thousands of files a minute raises nothing, and a program past the floor raises the
-    /// signal of its kind once for the window (O6, M-148).
+    /// signal of its kind once for the window (O6, M-155).
     #[test]
     fn process_counts_raise_their_signal_once_past_a_high_floor() {
         let mut b = Behaviour::new();

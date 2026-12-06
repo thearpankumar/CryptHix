@@ -432,7 +432,7 @@ pub struct Admin {
     kind_known: fn(&[u8]) -> bool,
     /// The root of the tree that holds `proc` and `sys`, for the leak check (A9).
     leak_root: PathBuf,
-    /// When the telemetry's losses were last told on standard error (M-148).
+    /// When the telemetry's losses were last told on standard error (M-155).
     loss_told: Mutex<Option<Instant>>,
 }
 
@@ -441,7 +441,7 @@ const LOSS_EVERY: Duration = Duration::from_secs(60);
 
 /// The line for standard error about what one snapshot shed: events the ring could not take
 /// (and the total), programs left out of the snapshot and processes forgotten by the table. No
-/// path and no program name (M-148, never silent). `None` when nothing was lost.
+/// path and no program name (M-155, never silent). `None` when nothing was lost.
 fn loss_line(snapshot: &Snapshot) -> Option<String> {
     if snapshot.new_drops == 0 && snapshot.folded == 0 && snapshot.evicted == 0 {
         return None;
@@ -534,7 +534,7 @@ impl Admin {
     }
 
     /// What the helper's telemetry saw, asked on `socket` and joined to the guard of every user
-    /// that has a policy loaded (O6, M-148). The telemetry is the machine's, so each user's guard
+    /// that has a policy loaded (O6, M-155). The telemetry is the machine's, so each user's guard
     /// weighs it against that user's own baselines and exceptions. A helper that cannot be
     /// asked, or has no telemetry, changes nothing and the daemon serves as before. Returns the
     /// programs joined and the programs that did not check out.

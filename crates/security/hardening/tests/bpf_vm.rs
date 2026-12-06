@@ -756,7 +756,7 @@ fn load_for_telemetry() -> Guard {
     guard
 }
 
-/// The telemetry against the real kernel (O6, M-148): it names the process by the executable's
+/// The telemetry against the real kernel (O6, M-155): it names the process by the executable's
 /// file, counts opens, renames and removals of the process and of its tree, sees exec, fork and
 /// exit, never blocks anything, and counts what the ring buffer could not take (never silent).
 #[test]

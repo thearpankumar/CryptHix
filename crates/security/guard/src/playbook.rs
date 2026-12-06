@@ -546,7 +546,7 @@ mod tests {
         }
     }
 
-    /// The telemetry's alerts are context: a score of any size acts on nothing (T-75, M-148).
+    /// The telemetry's alerts are context: a score of any size acts on nothing (T-75, M-155).
     #[test]
     fn an_alert_of_the_telemetry_acts_on_nothing_whatever_its_score() {
         let mut book = Playbook::new(Config::default());

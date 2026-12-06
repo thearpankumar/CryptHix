@@ -1,5 +1,5 @@
 //! What crosses the root helper's socket about its BPF guard and what the kernel's programs hand
-//! up (O4, O6, M-20, M-148): the daemon's questions, the helper's answers, and the telemetry's
+//! up (O4, O6, M-20, M-155): the daemon's questions, the helper's answers, and the telemetry's
 //! ring and map records. No input panics; what is accepted re-reads to the same value and stays
 //! inside its bounds.
 

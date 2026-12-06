@@ -73,7 +73,7 @@ pub struct Guard {
     registry: CanaryRegistry,
     board: Scoreboard,
     // What the telemetry scored: apart from `board`, so a count anyone can make adds nothing to
-    // a score that the playbook reads (M-148, T-75).
+    // a score that the playbook reads (M-155, T-75).
     context: Scoreboard,
     // And its own alert bound, so a flood of context cannot use up the tokens of a behaviour
     // alert.
@@ -188,7 +188,7 @@ impl Guard {
     }
 
     /// What the kernel's telemetry counted for the program and its tree in an interval (O6,
-    /// M-148): opens, renames and removals anywhere on the machine. It joins the program's
+    /// M-155): opens, renames and removals anywhere on the machine. It joins the program's
     /// behaviour by the same identity, with floors of its own far above the vault's, but it is
     /// context and not evidence: it is scored on a board of its own, at its plain weight (never
     /// the double of a hard ceiling), for the program alone and not its tree, and the alert it
@@ -709,7 +709,7 @@ mod tests {
     }
 
     /// Any process can make these counts, so they never escalate and never add to the score
-    /// that the vault's own behaviour reads (T-75, M-148).
+    /// that the vault's own behaviour reads (T-75, M-155).
     #[test]
     fn a_telemetry_flood_is_context_that_never_escalates_and_adds_to_no_other_score() {
         let mut guard = Guard::new();
@@ -746,7 +746,7 @@ mod tests {
         assert!(alert.learning && !alert.escalates());
     }
 
-    /// The forks and execs of a program reach its context score by its identity (O6, M-148):
+    /// The forks and execs of a program reach its context score by its identity (O6, M-155):
     /// a build under the floor leaves nothing, a program past it alerts once the flood lasts,
     /// as context that never escalates, and the same count by another file is another score.
     #[test]

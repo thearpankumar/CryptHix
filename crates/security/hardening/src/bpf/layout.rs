@@ -332,7 +332,7 @@ mod tests {
         }
     }
 
-    /// A record the ring buffer cannot take is counted, never lost in silence (M-148): the
+    /// A record the ring buffer cannot take is counted, never lost in silence (M-155): the
     /// program that fails to reserve adds one to the drop counter before it gives up, and the
     /// telemetry programs never refuse anything. The kernel's behaviour is shown in the virtual
     /// machine; this keeps the lines that do it from going away unseen.

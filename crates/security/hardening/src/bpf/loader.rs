@@ -436,7 +436,7 @@ impl Guard {
         Ok(newest)
     }
 
-    /// Loads and attaches the telemetry programs (O6, M-148). They only count and never refuse,
+    /// Loads and attaches the telemetry programs (O6, M-155). They only count and never refuse,
     /// are not pinned (they end with the helper, which is when their counts stop meaning
     /// anything) and are held by this value.
     ///

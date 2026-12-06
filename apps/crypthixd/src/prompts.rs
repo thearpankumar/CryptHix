@@ -244,7 +244,7 @@ impl PromptState {
         self.record_alert(alert, hash, now);
     }
 
-    /// What the kernel's telemetry counted for a program and its tree (O6, M-148), joined to its
+    /// What the kernel's telemetry counted for a program and its tree (O6, M-155), joined to its
     /// behaviour by the identity the daemon read from the process itself.
     pub fn guard_telemetry(
         &self,

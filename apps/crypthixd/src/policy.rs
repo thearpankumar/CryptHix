@@ -41,7 +41,7 @@ use crate::prompts::PromptState;
 use crypthix_guard::playbook::Op as PlaybookOp;
 use crypthix_guard::{Guard, Signal as GuardSignal, Subject as GuardSubject, Touch};
 
-/// The most programs of one telemetry snapshot that a pass reads for a user (M-148).
+/// The most programs of one telemetry snapshot that a pass reads for a user (M-155).
 pub const TELEMETRY_PROGRAMS: usize = 16;
 /// The most executables a pass hashes from their bytes before it stops, so what the busiest
 /// programs are cannot make the decider read without bound: 4 of at most 1 GiB (R-34 (10)).
@@ -575,7 +575,7 @@ impl PolicyDecision {
             .expect("resolves")
     }
 
-    /// What the helper's telemetry saw (O6, M-148): for each program in `snapshot` that belongs
+    /// What the helper's telemetry saw (O6, M-155): for each program in `snapshot` that belongs
     /// to user `uid`, the daemon reads the process the helper named itself and uses its counts
     /// only if that process runs the very file the kernel named (device and inode) and started
     /// when the kernel says. A program is the file and its content hash, never the name the
@@ -1691,7 +1691,7 @@ mod tests {
     /// The forks and execs of a program (exec, fork and exit events of the helper's ring) reach
     /// its score by the identity the daemon read, with the floor and the cap of the metric: a
     /// flood that lasts is an alert of its own signal, a count under the floor is nothing, and
-    /// a process whose file or start time does not check out scores nothing (O6, M-148).
+    /// a process whose file or start time does not check out scores nothing (O6, M-155).
     #[test]
     fn a_flood_of_forks_and_execs_reaches_the_guard_by_identity_and_a_busy_build_does_not() {
         use std::sync::atomic::{AtomicU64, Ordering};
