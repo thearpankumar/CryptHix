@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, Prepared, PromptRecord};
+use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, ApiTouch, Prepared, PromptRecord};
 use crypthix_api::presence::PolkitCheck;
 use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
@@ -238,6 +238,31 @@ impl UserState {
         }
     }
 
+    /// The program as the guard names it: in its agent's tree if the policy of a mount says it
+    /// is in one, and alone where no mount has registered a policy yet.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the decision, which is a bug.
+    #[must_use]
+    pub fn guard_subject(&self, identity: &ProcessIdentity) -> GuardSubject {
+        let decision = self
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .clone();
+        decision.map_or_else(
+            || GuardSubject {
+                program: *identity.program.hash.as_bytes(),
+                device: identity.program.file.dev,
+                inode: identity.program.file.ino,
+                start_ticks: identity.start_ticks,
+                tree: None,
+            },
+            |decision| decision.guard_subject(identity),
+        )
+    }
+
     /// The hash the log names as the current policy, as the key holder last said.
     ///
     /// # Panics
@@ -323,30 +348,32 @@ impl Admin {
         )
     }
 
-    /// A get, a put or a restore of the process `pid`: one touch of the path for its program.
-    fn guard_api(&self, uid: u32, pid: u32, path: &[u8; 32], touch: u8) -> AdminReply {
-        if let Some(identity) = self.approvers.resolve(pid, uid) {
-            let touch = match touch {
-                1 => Touch::Read,
-                2 => Touch::Create,
-                _ => Touch::Write,
-            };
-            self.user(uid).prompts.guard_touch(
-                GuardSubject {
-                    program: *identity.program.hash.as_bytes(),
-                    device: identity.program.file.dev,
-                    inode: identity.program.file.ino,
-                    start_ticks: identity.start_ticks,
-                    tree: identity
-                        .ancestors
-                        .last()
-                        .map(|a| *a.program.hash.as_bytes()),
-                },
-                path,
-                touch,
-            );
-        }
-        AdminReply::Done
+    /// A get, a put or a restore of the process `pid`: one touch of the path for its program. A
+    /// process that cannot be read (it exited first), or whose start time is not the one the
+    /// front saw, is an unknown program: the touch of a canary is still an alert and no other
+    /// program is blamed for it (a reused process ID).
+    fn guard_api(&self, uid: u32, pid: u32, start_ticks: u64, path: &[u8; 32], touch: ApiTouch) {
+        let touch = match touch {
+            ApiTouch::Get => Touch::Read,
+            ApiTouch::Put => Touch::Create,
+            _ => Touch::Write,
+        };
+        let state = self.user(uid);
+        let known = self
+            .approvers
+            .resolve(pid, uid)
+            .filter(|who| start_ticks == 0 || who.start_ticks == start_ticks);
+        let subject = match known {
+            Some(identity) => state.guard_subject(&identity),
+            None => GuardSubject {
+                program: [0; 32],
+                device: 0,
+                inode: 0,
+                start_ticks,
+                tree: None,
+            },
+        };
+        state.prompts.guard_touch(subject, path, touch);
     }
 
     /// The learning state of `uid`'s guard, as four big-endian numbers.
@@ -446,9 +473,13 @@ impl Admin {
             AdminAsk::GuardApi {
                 uid,
                 pid,
+                start_ticks,
                 path,
                 touch,
-            } => self.guard_api(uid, pid, &path, touch),
+            } => {
+                self.guard_api(uid, pid, start_ticks, &path, touch);
+                AdminReply::Done
+            }
             AdminAsk::GuardLearning { uid } => self.guard_learning(uid),
             AdminAsk::Summaries { uid } => AdminReply::Summaries(
                 self.user(uid)
@@ -977,41 +1008,57 @@ mod tests {
     }
 
     #[test]
-    fn an_api_touch_of_a_canary_counts_for_the_program_that_made_it_and_an_unknown_one_for_none() {
-        let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
-        let canary = [7_u8; 32];
-        assert_eq!(
-            admin.handle(&AdminAsk::GuardSet {
-                uid: 1,
-                hashes: vec![canary]
-            }),
-            AdminReply::Done
-        );
-        let touch = |pid, path, touch| {
-            admin.handle(&AdminAsk::GuardApi {
-                uid: 1,
-                pid,
-                path,
-                touch,
-            })
+    fn an_api_touch_of_a_canary_counts_for_the_program_that_made_it_and_an_unknown_one_still_alerts()
+     {
+        let alerts = |admin: &Admin| -> Vec<u8> {
+            admin
+                .user(1)
+                .prompts
+                .take_summaries_at(u64::MAX / 2)
+                .iter()
+                .map(|s| s.operation)
+                .filter(|op| *op >= 10)
+                .collect()
         };
-        // A process that cannot be read counts for no one.
-        assert_eq!(touch(0, canary, 1), AdminReply::Done);
-        assert_eq!(admin.user(1).prompts.guard_status().programs, 0);
+        let watching = || {
+            let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
+            let canary = [7_u8; 32];
+            assert_eq!(
+                admin.handle(&AdminAsk::GuardSet {
+                    uid: 1,
+                    hashes: vec![canary]
+                }),
+                AdminReply::Done
+            );
+            (admin, canary)
+        };
+        let touch = |admin: &Admin, pid, start_ticks, path, touch| {
+            admin.guard_api(1, pid, start_ticks, &path, touch);
+        };
         // A get of a canary and a put over one are the signals of a read and a change.
-        assert_eq!(touch(5, canary, 1), AdminReply::Done);
-        assert_eq!(touch(5, canary, 2), AdminReply::Done);
-        assert_eq!(touch(5, [8; 32], 1), AdminReply::Done);
-        let ops: Vec<u8> = admin
-            .user(1)
-            .prompts
-            .take_summaries_at(u64::MAX / 2)
-            .iter()
-            .map(|s| s.operation)
-            .filter(|op| *op >= 10)
-            .collect();
-        assert!(ops.contains(&10) || ops.contains(&11), "{ops:?}");
+        let (admin, canary) = watching();
+        touch(&admin, 5, 0, canary, ApiTouch::Get);
+        touch(&admin, 5, 0, [8; 32], ApiTouch::Get);
+        assert_eq!(alerts(&admin), [10]);
         assert_eq!(admin.user(1).prompts.guard_status().programs, 1);
+        let (admin, canary) = watching();
+        touch(&admin, 5, 0, canary, ApiTouch::Put);
+        assert_eq!(alerts(&admin), [11]);
+        // A process that cannot be read (it exited first) is an unknown program, and the touch
+        // of a canary is not lost; so is a process whose start time is not the one the front saw
+        // (a reused process ID is no other program's touch).
+        for (pid, start_ticks) in [(0, 0), (5, 99)] {
+            let (admin, canary) = watching();
+            touch(&admin, pid, start_ticks, canary, ApiTouch::Get);
+            assert_eq!(alerts(&admin), [10], "pid {pid} start {start_ticks}");
+        }
+    }
+
+    #[test]
+    fn the_limits_of_the_exceptions_agree_in_every_crate_that_holds_one() {
+        let held = crypthix_guard::guard::MAX_EXCEPTIONS;
+        assert_eq!(held, crypthix_log::MAX_EXCEPTIONS);
+        assert_eq!(held, crypthix_api::admin_channel::MAX_GUARD_HASHES);
     }
 
     #[test]

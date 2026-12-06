@@ -36,6 +36,41 @@ pub const MAX_GUARD_HASHES: usize = 32;
 /// What the user answered: the one type of the request, the key holder and the decider.
 pub use crate::request::Decision as Answer;
 
+/// What a request of the API did to a path, for [`AdminAsk::GuardApi`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApiTouch {
+    /// A read (`get`).
+    Get,
+    /// A create or overwrite (`put`).
+    Put,
+    /// A restore of a path.
+    Restore,
+}
+
+impl ApiTouch {
+    /// The code on the wire.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Get => 1,
+            Self::Put => 2,
+            Self::Restore => 3,
+        }
+    }
+
+    /// The touch a code names, `None` for any other.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Get),
+            2 => Some(Self::Put),
+            3 => Some(Self::Restore),
+            _ => None,
+        }
+    }
+}
+
 /// What the key holder asks the decider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminAsk {
@@ -186,17 +221,23 @@ pub enum AdminAsk {
     },
     /// A get, a put or a restore that process `pid` asked the key holder for, as the guard sees
     /// it (A6, A7): the decider works out the program from `pid` and counts one touch of the
-    /// path, named by its hash. The API reaches the vault without the mount, so this is how a
-    /// program that reads canaries through it is seen. Numbers and hashes only.
+    /// path, named by its hash; a process it cannot read, or whose start time is not
+    /// `start_ticks`, is counted as an unknown program and the touch is not lost. The API
+    /// reaches the vault without the mount, so this is how a program that reads canaries through
+    /// it is seen. Numbers and hashes only. **It has no answer**: the key holder sends it and
+    /// goes on, and a decider that is slow costs a request nothing.
     GuardApi {
         /// The user.
         uid: u32,
         /// The process that made the request, from the kernel's record, never from the request.
         pid: u32,
+        /// Its start time in clock ticks as the front read it while the pidfd showed it alive,
+        /// zero where it was not read.
+        start_ticks: u64,
         /// The hash of the vault path, as the guard hashes mount paths.
         path: [u8; 32],
-        /// What it did: 1 a read (get), 2 a create or overwrite (put), 3 a restore.
-        touch: u8,
+        /// What it did.
+        touch: ApiTouch,
     },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
@@ -353,30 +394,26 @@ fn put_guard_state(
 fn put_guard_api(
     out: &mut Vec<u8>,
     ids: [u32; 2],
+    start_ticks: u64,
     path: &[u8; 32],
-    touch: u8,
-) -> Result<(), InternalError> {
-    if !(1..=3).contains(&touch) {
-        return Err(InternalError);
-    }
+    touch: ApiTouch,
+) {
     out.push(20);
     for id in ids {
         out.extend_from_slice(&id.to_be_bytes());
     }
+    out.extend_from_slice(&start_ticks.to_be_bytes());
     out.extend_from_slice(path);
-    out.push(touch);
-    Ok(())
+    out.push(touch.code());
 }
 
 fn read_guard_api(r: &mut Reader<'_>) -> Result<AdminAsk, InternalError> {
     Ok(AdminAsk::GuardApi {
         uid: r.u32()?,
         pid: r.u32()?,
+        start_ticks: r.u64()?,
         path: array(r)?,
-        touch: match r.u8()? {
-            touch @ 1..=3 => touch,
-            _ => return Err(InternalError),
-        },
+        touch: ApiTouch::from_code(r.u8()?).ok_or(InternalError)?,
     })
 }
 
@@ -443,9 +480,10 @@ impl AdminAsk {
             AdminAsk::GuardApi {
                 uid,
                 pid,
+                start_ticks,
                 path,
                 touch,
-            } => put_guard_api(&mut out, [*uid, *pid], path, *touch)?,
+            } => put_guard_api(&mut out, [*uid, *pid], *start_ticks, path, *touch),
             AdminAsk::GuardState {
                 uid,
                 started,
@@ -871,8 +909,9 @@ mod tests {
             AdminAsk::GuardApi {
                 uid: 3,
                 pid: u32::MAX,
+                start_ticks: u64::MAX,
                 path: [9; 32],
-                touch: 3,
+                touch: ApiTouch::Restore,
             },
             AdminAsk::PrepareRevoke {
                 uid: 3,
@@ -944,8 +983,9 @@ mod tests {
         let mut bytes = AdminAsk::GuardApi {
             uid: 3,
             pid: 4,
+            start_ticks: 5,
             path: [1; 32],
-            touch: 1,
+            touch: ApiTouch::Get,
         }
         .encode()
         .expect("fits");
@@ -959,13 +999,11 @@ mod tests {
             bytes[at] = bad;
             assert!(AdminAsk::decode(&bytes).is_err(), "touch {bad}");
         }
-        let over = AdminAsk::GuardApi {
-            uid: 3,
-            pid: 4,
-            path: [1; 32],
-            touch: 4,
-        };
-        assert!(over.encode().is_err());
+        for touch in [ApiTouch::Get, ApiTouch::Put, ApiTouch::Restore] {
+            assert_eq!(ApiTouch::from_code(touch.code()), Some(touch));
+        }
+        assert_eq!(ApiTouch::from_code(0), None);
+        assert_eq!(ApiTouch::from_code(4), None);
     }
 
     #[test]

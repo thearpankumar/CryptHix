@@ -381,17 +381,8 @@ impl PolicyDecision {
     /// work does not depend on whether the path is a canary (M-23).
     fn watch(&self, identity: &ProcessIdentity, path: &[u8], touch: Touch) {
         let hash = Guard::hash_of(path);
-        self.prompts.guard_touch(
-            GuardSubject {
-                program: *identity.program.hash.as_bytes(),
-                device: identity.program.file.dev,
-                inode: identity.program.file.ino,
-                start_ticks: identity.start_ticks,
-                tree: None,
-            },
-            &hash,
-            touch,
-        );
+        self.prompts
+            .guard_touch(self.guard_subject(identity), &hash, touch);
     }
 
     /// Counts a guard signal of an agent tree's program, by hashes only.
@@ -493,23 +484,34 @@ impl PolicyDecision {
         self.join(identity, path, GuardSignal::RepeatedDenials);
     }
 
-    /// Adds a signal to the program's score in the guard, with the outermost known ancestor as
-    /// its tree, so the programs of one agent session add up together.
+    /// The program as the guard names it. Its tree is set only when the policy matched an agent
+    /// profile, named by a hash of the profile, and never by an ancestor: every process has
+    /// `init` or a shell above it, and unrelated programs must not add up under that (A7, M-119).
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the policy, which is a bug.
+    #[must_use]
+    pub fn guard_subject(&self, identity: &ProcessIdentity) -> GuardSubject {
+        let agent = self
+            .policy
+            .read()
+            .expect("the policy is not poisoned")
+            .agent_name(identity);
+        GuardSubject {
+            program: *identity.program.hash.as_bytes(),
+            device: identity.program.file.dev,
+            inode: identity.program.file.ino,
+            start_ticks: identity.start_ticks,
+            tree: agent.map(|name| tagged_hash("agent", name.as_bytes())),
+        }
+    }
+
+    /// Adds a signal to the program's score in the guard, in its agent's tree if it has one, so
+    /// the programs of one agent session add up together.
     fn join(&self, identity: &ProcessIdentity, path: &[u8], signal: GuardSignal) {
-        self.prompts.guard_signal(
-            GuardSubject {
-                program: *identity.program.hash.as_bytes(),
-                device: identity.program.file.dev,
-                inode: identity.program.file.ino,
-                start_ticks: identity.start_ticks,
-                tree: identity
-                    .ancestors
-                    .last()
-                    .map(|a| *a.program.hash.as_bytes()),
-            },
-            &Guard::hash_of(path),
-            signal,
-        );
+        self.prompts
+            .guard_signal(self.guard_subject(identity), &Guard::hash_of(path), signal);
     }
 }
 
@@ -546,13 +548,7 @@ impl Decision for PolicyDecision {
             return;
         }
         self.prompts.guard_data(
-            GuardSubject {
-                program: *identity.program.hash.as_bytes(),
-                device: identity.program.file.dev,
-                inode: identity.program.file.ino,
-                start_ticks: identity.start_ticks,
-                tree: None,
-            },
+            self.guard_subject(&identity),
             &Guard::hash_of(path),
             crypthix_guard::entropy::BlockStats { blocks, high },
             format_changed,
@@ -966,6 +962,70 @@ mod tests {
         // An exception changes no verdict either.
         prompts.guard_state(now, &[[1; 32]]);
         assert_eq!(never, verdicts(&decision));
+    }
+
+    /// The operations of the alerts the guard wrote, with the program each names (a tree is
+    /// named by its own hash).
+    fn alert_trees(prompts: &PromptState) -> Vec<(u8, [u8; 32])> {
+        prompts
+            .take_summaries_at(u64::MAX / 2)
+            .iter()
+            .filter(|s| s.operation >= GuardSignal::MassReads.alert_code())
+            .map(|s| (s.operation, s.program))
+            .collect()
+    }
+
+    #[test]
+    fn unrelated_programs_under_one_parent_do_not_share_a_guard_score() {
+        let d = agents_on("version = 1\n");
+        // Two programs with the same init above them, each under the alert on its own: the
+        // outermost ancestor is not an agent, so nothing adds them up (A7).
+        let init = identity("/usr/lib/systemd/systemd", 9, false);
+        let above =
+            crypthix_policy::identity::Ancestor::new(1, 1, init.program, init.exe_path.clone());
+        for byte in [1, 2] {
+            let mut who = identity("/usr/bin/cat", byte, false);
+            who.ancestors = vec![above.clone()];
+            for n in 0..6 {
+                let path = format!("app/{byte}/{n}/.env");
+                let normal = NormalPath::parse(path.as_bytes()).expect("path");
+                d.denied(
+                    &who,
+                    path.as_bytes(),
+                    operation(Operation::Read).expect("known"),
+                );
+                let _ = normal;
+            }
+        }
+        assert_eq!(alert_trees(&d.prompts), [], "60 points each, no alert");
+        assert_eq!(
+            d.guard_subject(&identity("/usr/bin/cat", 1, false)).tree,
+            None
+        );
+    }
+
+    #[test]
+    fn programs_of_one_agent_add_up_under_the_agent_and_the_alert_names_it() {
+        let d = agents_on("version = 1\n");
+        for byte in [1, 2] {
+            let who = identity("/usr/bin/cat", byte, true);
+            for n in 0..6 {
+                let path = format!("app/{byte}/{n}/.env");
+                d.denied(
+                    &who,
+                    path.as_bytes(),
+                    operation(Operation::Read).expect("known"),
+                );
+            }
+        }
+        let tree = tagged_hash("agent", b"claude-code");
+        let alerts = alert_trees(&d.prompts);
+        assert!(
+            alerts.iter().any(
+                |(op, trees)| *op == GuardSignal::RepeatedDenials.alert_code() && *trees == tree
+            ),
+            "twelve denials of one agent's programs alert and name the agent: {alerts:?}"
+        );
     }
 
     #[test]

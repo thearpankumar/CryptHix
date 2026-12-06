@@ -62,11 +62,16 @@ impl AlertLimiter {
     pub fn admit(&mut self, crossing: Crossing, learning: bool, now: u64) -> Option<Alert> {
         self.refill(now);
         let class = crossing.immediate;
-        let key = (crossing.subject.program, class);
-        let quiet = self
-            .last
-            .get(&key)
-            .is_none_or(|at| now >= at.saturating_add(COOLDOWN_SECONDS));
+        let program = crossing.subject.program;
+        let expired = |last: &HashMap<([u8; 32], bool), u64>, class: bool| {
+            last.get(&(program, class))
+                .is_none_or(|at| now >= at.saturating_add(COOLDOWN_SECONDS))
+        };
+        // A canary alert waits for no behaviour alert of the same program; a behaviour alert
+        // waits for any alert of it, so a program already alerting at level 3 is not told again
+        // by every small signal that follows.
+        let quiet = expired(&self.last, true) && (class || expired(&self.last, false));
+        let key = (program, class);
         let bucket = usize::from(class);
         if !quiet || self.tokens[bucket] == 0 {
             self.suppressed = self.suppressed.saturating_add(1);
@@ -224,6 +229,21 @@ mod tests {
             .admit(crossing(200), false, 1000)
             .expect("a canary alert after the flood");
         assert!(canary.crossing.immediate);
+    }
+
+    #[test]
+    fn a_behaviour_alert_does_not_hold_back_a_canary_alert_of_the_same_program_and_not_the_reverse()
+    {
+        let mut limiter = AlertLimiter::new();
+        assert!(limiter.admit(behaviour_crossing(1), false, 1000).is_some());
+        assert!(
+            limiter.admit(crossing(1), false, 1001).is_some(),
+            "the canary alert comes through"
+        );
+        assert!(
+            limiter.admit(behaviour_crossing(1), false, 1002).is_none(),
+            "and the next small signal of an alerting program does not"
+        );
     }
 
     #[test]

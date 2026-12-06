@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 use std::os::unix::net::UnixStream;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, MAX_ADMIN, PromptRecord};
@@ -44,6 +44,8 @@ impl Default for AdminLink {
     }
 }
 
+/// The longest message `notify` sends: small enough for the socket to take whole or refuse.
+const MAX_NOTIFY: usize = 128;
 /// The most late answers waited for: past this the channel is closed for good.
 const MAX_OWED: u32 = 8;
 
@@ -65,6 +67,44 @@ impl AdminLink {
         }
         *held = (Some(stream), 0);
         true
+    }
+}
+
+impl AdminLink {
+    /// Tells the decider something that needs no answer, without waiting for anything: dropped
+    /// (`false`) when the channel is busy with a call, has none, or has no room for the message.
+    /// The channel is made non-blocking for the one send under the same lock every call takes,
+    /// and a message of this kind is a few dozen bytes sent in one piece, so it is written whole
+    /// or not at all and never leaves half a frame for the next call to trip over.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the link, which is a bug.
+    pub fn notify(&self, ask: &AdminAsk) -> bool {
+        let mut held = match self.link.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(_)) => panic!("the admin link is not poisoned"),
+        };
+        let Some(stream) = held.0.as_ref() else {
+            return false;
+        };
+        let Ok(bytes) = ask.encode() else {
+            return false;
+        };
+        if bytes.len() > MAX_NOTIFY || stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let sent = send_frame(stream, &bytes, &[]);
+        let back = stream.set_nonblocking(false);
+        match (sent, back) {
+            (Ok(()), Ok(())) => true,
+            (Err(e), Ok(())) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            _ => {
+                held.0 = None;
+                false
+            }
+        }
     }
 }
 
@@ -1177,6 +1217,67 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(link.call(&AdminAsk::List { uid: 1 }), Ok(AdminReply::Done));
         decider.join().expect("decider");
+    }
+
+    fn touch_ask() -> AdminAsk {
+        AdminAsk::GuardApi {
+            uid: 1,
+            pid: 2,
+            start_ticks: 3,
+            path: [4; 32],
+            touch: crypthix_api::admin_channel::ApiTouch::Get,
+        }
+    }
+
+    #[test]
+    fn a_touch_is_sent_without_waiting_and_a_decider_that_never_reads_costs_nothing() {
+        let link = quick_link(10_000);
+        assert!(!link.notify(&touch_ask()), "no channel: dropped");
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let started = Instant::now();
+        let mut sent = 0_usize;
+        for _ in 0..200_000 {
+            if link.notify(&touch_ask()) {
+                sent += 1;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a decider that reads nothing never makes the sender wait"
+        );
+        assert!(
+            sent > 0 && sent < 200_000,
+            "the socket fills and the rest are dropped: {sent}"
+        );
+        // The channel is whole: the decider reads every frame that was sent, each one intact,
+        // and the next call is answered as any call is.
+        for _ in 0..sent {
+            let (body, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("a frame");
+            assert_eq!(AdminAsk::decode(&body), Ok(touch_ask()));
+        }
+        let answerer = std::thread::spawn(move || {
+            let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("the call");
+            send_frame(&theirs, &AdminReply::Done.encode().expect("done"), &[]).expect("sent");
+        });
+        assert_eq!(link.call(&AdminAsk::List { uid: 1 }), Ok(AdminReply::Done));
+        answerer.join().expect("answerer");
+    }
+
+    #[test]
+    fn a_touch_while_a_call_waits_is_dropped_at_once_and_ends_nothing() {
+        let link = std::sync::Arc::new(quick_link(2_000));
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let calling = std::sync::Arc::clone(&link);
+        let call = std::thread::spawn(move || calling.call(&AdminAsk::List { uid: 1 }));
+        let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("the call arrived");
+        let started = Instant::now();
+        assert!(!link.notify(&touch_ask()), "the link is busy");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        send_frame(&theirs, &AdminReply::Done.encode().expect("done"), &[]).expect("sent");
+        assert_eq!(call.join().expect("call"), Ok(AdminReply::Done));
+        assert!(link.notify(&touch_ask()), "free again");
     }
 
     #[test]

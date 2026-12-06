@@ -19,8 +19,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crypthix_api::admin_channel::AdminAsk;
 use crypthix_api::admin_channel::Answer;
+use crypthix_api::admin_channel::{AdminAsk, ApiTouch};
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME, MAX_TEXT};
@@ -2037,18 +2037,21 @@ fn mount_status(shared: &Arc<Shared>, uid: u32) -> HolderReply {
 /// Tells the decider's guard that the process behind a get, a put or a restore of a path touched
 /// it: the API reaches the vault without the mount, so this is the only way the guard sees it
 /// (A6, A7). The path goes as a hash and the program is the decider's to read from the process
-/// ID. The decider being down, or slow to answer, costs the request nothing: the touch is lost
-/// and the request is served (the guard is a detector, not a gate).
+/// ID, with the start time the front saw, so a reused ID is no one else's touch. The touch is
+/// sent and not waited for: a decider that is down, slow or flooded costs the request nothing,
+/// and the touch is dropped when the channel is busy or full (the guard is a detector, not a
+/// gate). It shares neither the owed answers nor the wait of the prompts, which it never reads.
 fn note_touch(shared: &Arc<Shared>, request: &HolderRequest) {
     let (path, touch) = match &request.request {
-        Request::Get { path } => (path, 1),
-        Request::Put { path, .. } => (path, 2),
-        Request::SnapshotRestore { path, .. } => (path, 3),
+        Request::Get { path } => (path, ApiTouch::Get),
+        Request::Put { path, .. } => (path, ApiTouch::Put),
+        Request::SnapshotRestore { path, .. } => (path, ApiTouch::Restore),
         _ => return,
     };
-    let _ = shared.admin.call(&AdminAsk::GuardApi {
+    shared.admin.notify(&AdminAsk::GuardApi {
         uid: request.uid,
         pid: request.pid,
+        start_ticks: request.start_ticks,
         path: crypthix_guard::Guard::hash_of(path.as_bytes()),
         touch,
     });

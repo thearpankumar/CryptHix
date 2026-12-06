@@ -100,6 +100,14 @@ impl Policy {
         crate::agent::find(&self.agents, &self.generic_agent, caller).is_some()
     }
 
+    /// The name of the agent profile the caller's tree matched, if it did (U1, A7): what the
+    /// guard names a tree by, so only the programs of one agent add up together.
+    #[must_use]
+    pub fn agent_name(&self, caller: &ProcessIdentity) -> Option<String> {
+        crate::agent::find(&self.agents, &self.generic_agent, caller)
+            .map(|hit| hit.profile.name().to_owned())
+    }
+
     /// As [`decide`](Self::decide), also naming the agent profile the caller's tree matched, if
     /// it did (U1, M-4).
     #[must_use]

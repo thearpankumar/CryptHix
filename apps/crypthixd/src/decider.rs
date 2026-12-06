@@ -106,6 +106,10 @@ pub fn serve_admin(stream: &UnixStream, admin: &Admin) -> io::Result<()> {
         let ask =
             AdminAsk::decode(&body).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         let reply = admin.handle(&ask);
+        // A touch of the API is told and not asked: nothing waits for an answer to it.
+        if matches!(ask, AdminAsk::GuardApi { .. }) {
+            continue;
+        }
         let bytes = reply
             .encode()
             .or_else(|_| AdminReply::Refused("the answer was over a limit".to_owned()).encode())
@@ -831,6 +835,43 @@ mod tests {
         let body = Question::Classify(b"a".to_vec()).encode().expect("encodes");
         send_frame(&ours, &body, &[]).expect("sent");
         assert!(server.join().expect("joins").is_err());
+    }
+
+    #[test]
+    fn a_touch_of_the_api_gets_no_answer_and_the_next_question_gets_its_own() {
+        struct No;
+        impl crate::admin::Approvers for No {
+            fn check(&self, _: u32, _: u32) -> Result<crate::admin::Approver, String> {
+                Err("no".to_owned())
+            }
+
+            fn long_lived(&self, _: u32, _: u64) -> bool {
+                false
+            }
+        }
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let server = std::thread::spawn(move || serve_admin(&theirs, &Admin::new(Box::new(No))));
+        let touch = AdminAsk::GuardApi {
+            uid: 1,
+            pid: 2,
+            start_ticks: 3,
+            path: [4; 32],
+            touch: crypthix_api::admin_channel::ApiTouch::Put,
+        };
+        send_frame(&ours, &touch.encode().expect("encodes"), &[]).expect("sent");
+        let next = AdminAsk::Expect {
+            uid: 1,
+            policy: None,
+        };
+        send_frame(&ours, &next.encode().expect("encodes"), &[]).expect("sent");
+        let (body, _) = recv_frame(&ours, MAX_ADMIN, 0).expect("an answer");
+        assert_eq!(
+            AdminReply::decode(&body).expect("decodes"),
+            AdminReply::Done,
+            "the first answer is the answer to the second question"
+        );
+        drop(ours);
+        server.join().expect("joins").expect("ends cleanly");
     }
 
     #[test]
