@@ -126,9 +126,9 @@ const SYS_MEMFD_SECRET: libc::c_long = 447;
 /// `epoll`, `dup`, `fcntl`, messages and descriptor passing on sockets it has), and opening,
 /// making and removing files, which the Landlock rules bound by path. Not here: `execve`, `fork`,
 /// `ptrace`, `mount`, `bpf`, `keyctl`, `io_uring`, `perf_event_open`, `unshare`, `setns`,
-/// `kill` (`tgkill` is allowed whole: the filter does not check its arguments, so a process can
-/// signal a thread of another process of its user, which R-36 and R-55 accept) and the calls that make a socket (a profile adds
-/// `socket` for Unix sockets only). `ioctl` is allowed whole: the calls the daemon makes are
+/// `kill` and the calls that make a socket (a profile adds `socket` for Unix sockets only).
+/// `tgkill` is allowed for the process's own thread group only: the filter compares the group
+/// with the process ID it was built in, so no process can signal a thread of another. `ioctl` is allowed whole: the calls the daemon makes are
 /// `FIONREAD`, `FIOCLEX` and the FUSE device's, and an argument filter on them would break with
 /// a library's next release; Landlock's `IOCTL_DEV` right bounds it on devices.
 pub const BASE: &[libc::c_long] = &[
@@ -206,7 +206,6 @@ pub const BASE: &[libc::c_long] = &[
     libc::SYS_rt_sigprocmask,
     libc::SYS_rt_sigreturn,
     libc::SYS_sigaltstack,
-    libc::SYS_tgkill,
     libc::SYS_getpid,
     libc::SYS_gettid,
     libc::SYS_getppid,
@@ -333,6 +332,12 @@ pub fn allowlist_program_with(
     for call in plain {
         code.push((JEQ_K, call, Target::To(Exit::Allow, 0)));
     }
+    // `tgkill` only to a thread of this process (its group is the first argument): a signal to
+    // any other process goes through a pidfd, and only a profile that has `pidfd_send_signal`
+    // may send one.
+    code.push((JEQ_K, nr(libc::SYS_tgkill), Target::Skip(0, 2)));
+    code.push((LD_W_ABS, ARG0_LOW, Target::Next));
+    code.push((JEQ_K, std::process::id(), Target::To(Exit::Allow, 1)));
     // `clone` for a thread only: a new process (`fork`, `vfork`, a `clone` with no
     // `CLONE_THREAD`) is refused. `clone3` cannot be checked (its flags are in memory), so it is
     // refused with `ENOSYS`, which makes the C library use `clone`. A profile that may `execve`

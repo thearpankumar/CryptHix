@@ -24,7 +24,8 @@ pub const PKCHECK: &str = "/usr/bin/pkcheck";
 /// The most checks the decider keeps at once, running or waiting to be polled.
 pub const MAX_JOBS: usize = 8;
 
-/// `pkcheck` run as a child process with an empty environment, killed after a time limit.
+/// `pkcheck` run as a child process with an empty environment, killed through its pidfd after a
+/// time limit.
 pub struct Pkcheck {
     program: std::path::PathBuf,
     wait: Duration,
@@ -73,6 +74,20 @@ impl PolkitCheck for Pkcheck {
         else {
             return PolkitAnswer::Unavailable;
         };
+        // A handle on the child itself: the decider's filter has no `kill`, and a signal through
+        // the pidfd can reach this child and no other process. The child is ours and not yet
+        // waited for, so its number cannot name another process here.
+        let Ok(pidfd) = i32::try_from(child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or(rustix::io::Errno::INVAL)
+            .and_then(|pid| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
+        else {
+            // shortcut: with no pidfd (no descriptors left) a hung child is left to end on its
+            // own; the unit's limits bound how many there can be.
+            let _ = child.try_wait();
+            return PolkitAnswer::Unavailable;
+        };
         let started = Instant::now();
         loop {
             match child.try_wait() {
@@ -81,7 +96,8 @@ impl PolkitCheck for Pkcheck {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 _ => {
-                    let _ = child.kill();
+                    let _ =
+                        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
                     let _ = child.wait();
                     return PolkitAnswer::Unavailable;
                 }
