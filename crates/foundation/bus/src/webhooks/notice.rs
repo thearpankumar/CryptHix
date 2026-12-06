@@ -31,6 +31,45 @@ pub enum NoticeKind {
 }
 
 impl NoticeKind {
+    /// The code in a stored notice (1 to 12).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            NoticeKind::GuardAlert => 1,
+            NoticeKind::Throttle => 2,
+            NoticeKind::FreezeTree => 3,
+            NoticeKind::FreezeVault => 4,
+            NoticeKind::EmergencyRotation => 5,
+            NoticeKind::Revoke => 6,
+            NoticeKind::IncidentOpened => 7,
+            NoticeKind::IncidentClosed => 8,
+            NoticeKind::Rollback => 9,
+            NoticeKind::KekRotation => 10,
+            NoticeKind::OutboxDrops => 11,
+            NoticeKind::Test => 12,
+        }
+    }
+
+    /// The kind of a code, or `None` outside 1 to 12.
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            1 => NoticeKind::GuardAlert,
+            2 => NoticeKind::Throttle,
+            3 => NoticeKind::FreezeTree,
+            4 => NoticeKind::FreezeVault,
+            5 => NoticeKind::EmergencyRotation,
+            6 => NoticeKind::Revoke,
+            7 => NoticeKind::IncidentOpened,
+            8 => NoticeKind::IncidentClosed,
+            9 => NoticeKind::Rollback,
+            10 => NoticeKind::KekRotation,
+            11 => NoticeKind::OutboxDrops,
+            12 => NoticeKind::Test,
+            _ => return None,
+        })
+    }
+
     /// The name in a body.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -179,6 +218,15 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), ALL.len(), "names are unique");
         assert!(ALL.iter().all(|kind| kind.severity() <= 6));
+    }
+
+    #[test]
+    fn codes_round_trip_and_nothing_else_decodes() {
+        for kind in ALL {
+            assert_eq!(NoticeKind::from_code(u64::from(kind.code())), Some(kind));
+        }
+        assert_eq!(NoticeKind::from_code(0), None);
+        assert_eq!(NoticeKind::from_code(13), None);
     }
 
     #[test]
