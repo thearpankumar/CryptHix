@@ -214,54 +214,61 @@ fn close(
         credential,
         reply,
     } = given;
-    // The log decides first: an incident it does not show open gets no prompt, no attempt on the
-    // presence limiter and no write, whoever asks.
-    let Some(found) = with_vault(vault, |v| v.incident_detail(incident)) else {
+    let answered = close_incident(vault, incident, now(), &mut || {
+        show_presence(
+            duty,
+            vault,
+            uid,
+            now_ms,
+            polkit,
+            credential.as_ref(),
+            &close_action(incident),
+        )
+    });
+    drop(credential);
+    let Some((answer, behind)) = answered else {
         let _ = reply.send(unusable());
         return false;
     };
-    match found {
-        Err(error) => {
-            let _ = reply.send(from_vault_error(&error));
-            return true;
-        }
+    if let Some(summed) = with_vault(vault, |v| v.summary()) {
+        set_summary(summary, Some(summed));
+    }
+    let _ = reply.send(answer);
+    !behind
+}
+
+/// Closes an incident in three steps, in this order (A15): the log is asked first, so an incident
+/// it does not show open gets no prompt, no attempt on the presence limiter and no write; then
+/// `present` shows presence, whose refusal writes nothing; then the close is written with the
+/// presence that was shown. Returns the answer and whether the vault fell behind, or none when
+/// the vault cannot be used.
+pub fn close_incident(
+    vault: &SharedVault,
+    incident: u64,
+    at: u64,
+    present: &mut dyn FnMut() -> Result<crypthix_log::Presence, String>,
+) -> Option<(HolderReply, bool)> {
+    match with_vault(vault, |v| v.incident_detail(incident))? {
+        Err(error) => return Some((from_vault_error(&error), false)),
         Ok(detail) if detail.info.closed.is_some() => {
-            let _ = reply.send(fail(
-                ErrorCode::Refused,
-                format!("incident {incident} is already closed"),
+            return Some((
+                fail(
+                    ErrorCode::Refused,
+                    format!("incident {incident} is already closed"),
+                ),
+                false,
             ));
-            return true;
         }
         Ok(_) => {}
     }
-    let presence = match show_presence(
-        duty,
-        vault,
-        uid,
-        now_ms,
-        polkit,
-        credential.as_ref(),
-        &close_action(incident),
-    ) {
+    let presence = match present() {
         Ok(presence) => presence,
-        Err(why) => {
-            let _ = reply.send(fail(ErrorCode::Refused, why));
-            return true;
-        }
+        Err(why) => return Some((fail(ErrorCode::Refused, why), false)),
     };
-    drop(credential);
-    let Some((done, summed, behind)) = with_vault(vault, |v| {
-        (
-            v.incident_close(incident, now(), presence),
-            v.summary(),
-            v.is_behind(),
-        )
-    }) else {
-        let _ = reply.send(unusable());
-        return false;
-    };
-    set_summary(summary, Some(summed));
-    let _ = reply.send(done.map_or_else(
+    let (done, behind) = with_vault(vault, |v| {
+        (v.incident_close(incident, at, presence), v.is_behind())
+    })?;
+    let answer = done.map_or_else(
         |error| from_vault_error(&error),
         |closed| {
             success(vec![
@@ -270,8 +277,8 @@ fn close(
                 field("actions", Field::Int(u64::from(closed.report.actions))),
             ])
         },
-    ));
-    !behind
+    );
+    Some((answer, behind))
 }
 
 #[cfg(test)]

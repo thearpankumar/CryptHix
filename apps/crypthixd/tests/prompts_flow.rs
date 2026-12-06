@@ -1004,3 +1004,105 @@ fn the_flush_opens_an_incident_for_a_freeze_the_log_shows_and_for_nothing_else()
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].open.offender, [1; 32]);
 }
+
+/// A close goes through three steps in this order (A15): the log is asked first, so a made-up or
+/// closed incident never reaches presence; then presence, whose refusal writes nothing; then the
+/// close with the presence that was shown.
+#[test]
+fn a_close_asks_the_log_first_then_presence_and_writes_only_with_it() {
+    use crypthix_log::Presence;
+    use crypthix_types::registry::SnapshotOrigin;
+    use crypthix_vault::snapshot::Response;
+    use crypthixd::holder_admin::open_incidents;
+    use crypthixd::holder_incident::close_incident;
+
+    let (path, id) = make_vault("incident-close");
+    let shared = open_shared(&path, &id);
+    {
+        let mut guard = shared.lock().expect("lock");
+        let vault = guard.as_mut().expect("vault");
+        vault
+            .snapshot_create(1_700_000_000, SnapshotOrigin::Timer)
+            .expect("a snapshot");
+        vault
+            .apply_responses(
+                1_700_001_000,
+                &[Response {
+                    operation: crypthix_log::OP_RESPONSE_FREEZE_TREE,
+                    program: [1; 32],
+                    path: [1; 32],
+                    tree: Vec::new(),
+                }],
+            )
+            .expect("a freeze");
+    }
+    assert!(open_incidents(&shared, 1_700_001_100));
+    let incident = shared
+        .lock()
+        .expect("lock")
+        .as_ref()
+        .expect("vault")
+        .incidents(1_700_001_200)
+        .expect("lists")[0]
+        .id;
+    let state = |shared: &SharedVault| {
+        let guard = shared.lock().expect("lock");
+        let vault = guard.as_ref().expect("vault");
+        (vault.summary(), vault.snapshot_holds().len())
+    };
+    // A number the log does not show, and the first entry: presence is never asked.
+    for made_up in [incident + 7, 1, 4_000_000] {
+        let before = state(&shared);
+        let mut asked = 0;
+        let (reply, _) = close_incident(&shared, made_up, 1_700_002_000, &mut || {
+            asked += 1;
+            Ok(Presence::Passphrase)
+        })
+        .expect("answers");
+        assert!(!reply.ok, "{made_up}: {reply:?}");
+        assert_eq!(
+            asked, 0,
+            "{made_up}: presence is asked for what the log shows"
+        );
+        assert_eq!(state(&shared), before, "{made_up}: nothing is written");
+    }
+    // A refusal of presence writes nothing, and the incident stays open.
+    let before = state(&shared);
+    let (reply, _) = close_incident(&shared, incident, 1_700_002_100, &mut || {
+        Err("no presence".to_owned())
+    })
+    .expect("answers");
+    assert!(
+        !reply.ok && reply.code == Some(crypthix_api::request::ErrorCode::Refused),
+        "{reply:?}"
+    );
+    assert_eq!(state(&shared), before);
+    // With presence it closes, and the presence in the report is the one that was shown.
+    let mut asked = 0;
+    let (reply, _) = close_incident(&shared, incident, 1_700_002_200, &mut || {
+        asked += 1;
+        Ok(Presence::Polkit)
+    })
+    .expect("answers");
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(asked, 1);
+    {
+        let guard = shared.lock().expect("lock");
+        let vault = guard.as_ref().expect("vault");
+        let closed = vault.incidents(1_700_002_300).expect("lists")[0]
+            .closed
+            .clone()
+            .expect("closed");
+        assert_eq!(closed.report.presence, Presence::Polkit);
+        assert_eq!(vault.snapshot_holds().len(), 0);
+    }
+    // A second close of the same incident gets no prompt either.
+    let mut asked = 0;
+    let (reply, _) = close_incident(&shared, incident, 1_700_002_400, &mut || {
+        asked += 1;
+        Ok(Presence::Passphrase)
+    })
+    .expect("answers");
+    assert!(!reply.ok);
+    assert_eq!(asked, 0, "an incident the log shows closed gets no prompt");
+}

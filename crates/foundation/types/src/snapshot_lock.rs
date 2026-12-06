@@ -78,7 +78,8 @@ pub struct PendingChange {
     pub presence: u8,
 }
 
-/// A hold on one snapshot: set by the incident workflow (A15), which has no producer yet.
+/// A hold on one snapshot: set by the incident workflow (A15) when it opens an incident and
+/// removed when it closes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SnapshotHold {
     /// The held snapshot.
