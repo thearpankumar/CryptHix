@@ -815,6 +815,154 @@ fn set_tests() -> Vec<TestCase> {
     ]
 }
 
+/// A record file as a snapshot tree lists it: the number in its name and the entry's hash, time
+/// and origin, which are the good record's unless a case changes them.
+struct Listing {
+    name: u64,
+    hash: Vec<u8>,
+    created_at: u64,
+    origin: u64,
+}
+
+fn file_hash(file: &[u8]) -> Vec<u8> {
+    cx::h(full("hash", "file"), file).to_vec()
+}
+
+fn file_case(
+    comment: &'static str,
+    flags: &[&'static str],
+    expect: &'static str,
+    record: &Record,
+    edit: impl FnOnce(&mut Listing),
+) -> TestCase {
+    let file = record.file();
+    let f = &record.fields;
+    let mut listing = Listing {
+        name: f.seq,
+        hash: file_hash(&file),
+        created_at: f.created_at,
+        origin: f.origin,
+    };
+    edit(&mut listing);
+    TestCase::new(
+        comment,
+        flags,
+        expect,
+        vec![
+            ("file", Input::Bytes(file)),
+            ("name", Input::Text(listing.name.to_string())),
+            ("recordHash", Input::Bytes(listing.hash)),
+            (
+                "entryCreatedAt",
+                Input::Text(listing.created_at.to_string()),
+            ),
+            (
+                "entryOrigin",
+                Input::Int(i64::try_from(listing.origin).expect("small")),
+            ),
+            ("vaultId", Input::bytes(&VAULT)),
+            ("signerKey", Input::Bytes(public(&SIGNER_SEED).to_vec())),
+            ("deviceId", Input::bytes(&DEVICE)),
+            ("lookup", Input::text("certified")),
+        ],
+    )
+}
+
+/// A record file against the entry of the snapshot tree that lists it (format spec 14.1): the
+/// file's hash before anything is decoded, then the opening of FS-93, then the number in the
+/// name, then the entry's time and origin.
+fn file_tests() -> Vec<TestCase> {
+    let good = Record::good();
+    let none = |_: &mut Listing| {};
+    let preamble = |comment, expect, fault| {
+        file_case(comment, &["Listed"], expect, &Record::faulty(fault), none)
+    };
+    vec![
+        file_case("a record the entry lists", &["Listed"], "Ok", &good, none),
+        file_case(
+            "the name has another number than the record",
+            &["Listed"],
+            "NameMismatch",
+            &good,
+            |l| l.name = 8,
+        ),
+        file_case(
+            "a hash of another file",
+            &["Listed"],
+            "Binding",
+            &good,
+            |l| l.hash = file_hash(b"another file"),
+        ),
+        file_case(
+            "a time that is not the record's",
+            &["Listed"],
+            "Binding",
+            &good,
+            |l| l.created_at += 1,
+        ),
+        file_case(
+            "an origin that is not the record's",
+            &["Listed"],
+            "Binding",
+            &good,
+            |l| l.origin = 1,
+        ),
+        file_case(
+            "a hand-made record listed as a pin",
+            &["Listed"],
+            "Binding",
+            &Record::edit(|f| f.origin = 2),
+            |l| l.origin = 1,
+        ),
+        file_case(
+            "the name and the time both wrong: the name decides",
+            &["Listed"],
+            "NameMismatch",
+            &good,
+            |l| {
+                l.name = 8;
+                l.created_at += 1;
+            },
+        ),
+        file_case(
+            "a bad hash and a changed body: the hash decides, before the signature",
+            &["Listed"],
+            "Binding",
+            &Record::faulty(Fault::FlipBody),
+            |l| l.hash = file_hash(&good.file()),
+        ),
+        file_case(
+            "a bad hash and non-zero flags: the hash decides, before the preamble",
+            &["Listed"],
+            "Binding",
+            &Record::faulty(Fault::Flags),
+            |l| l.hash = file_hash(&good.file()),
+        ),
+        preamble("a wrong magic under its own hash", "Magic", Fault::Magic),
+        preamble("non-zero flags under their own hash", "Flags", Fault::Flags),
+        preamble(
+            "a byte too many under its own hash",
+            "TrailingBytes",
+            Fault::Trailing,
+        ),
+        preamble(
+            "a file one byte short under its own hash",
+            "Truncated",
+            Fault::Short,
+        ),
+        preamble(
+            "a file of 4,097 bytes under its own hash",
+            "Limit",
+            Fault::Padded,
+        ),
+        preamble(
+            "a log segment's type under its own hash",
+            "NameMismatch",
+            Fault::Type(0x0B),
+        ),
+    ]
+}
+
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-23-snapshots.json",
@@ -892,6 +1040,11 @@ pub(crate) fn set() -> VectorSet {
                 "A node of exactly 4,096 entries reads, one of 4,097 is refused from the head of its array.",
             ),
             (
+                "Listed",
+                &["FS-07", "FS-92", "FS-93", "M-80", "M-81"],
+                "A record file read as the snapshot tree lists it: the hash of the file before anything is decoded, the opening of the record, the number in the name, and the entry's time and origin.",
+            ),
+            (
                 "Set",
                 &["FS-21", "M-81", "T-131"],
                 "The count a root names for the snapshot tree is 1 to 4,096, and the tree holds exactly that many entries.",
@@ -901,6 +1054,7 @@ pub(crate) fn set() -> VectorSet {
             ("SnapshotRecord", record_tests()),
             ("SnapshotNode", node_tests()),
             ("SnapshotSet", set_tests()),
+            ("SnapshotFile", file_tests()),
         ],
     }
 }

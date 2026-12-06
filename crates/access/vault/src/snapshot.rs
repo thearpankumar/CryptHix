@@ -22,7 +22,7 @@ use crypthix_log::{
     snapshot_restore_details,
 };
 use crypthix_snapshot::{
-    CertifiedKey, MAX_PINNED, Policy, RECORD_FILE_LIMIT, SnapshotRecord, plan_prune_except,
+    CertifiedKey, Listed, MAX_PINNED, Policy, RECORD_FILE_LIMIT, SnapshotRecord, plan_prune_except,
     record_hash, seal_record,
 };
 use crypthix_store::{Fs, WriterLock};
@@ -218,17 +218,15 @@ pub(crate) fn record_of(
             ReadMode::Uncached,
         )
         .map_err(|e| VaultError::damage("snapshot record", &e))?;
-    if record_hash(&file) != entry.record_hash {
-        return Err(VaultError::damage("snapshot record", &FormatError::Binding));
-    }
-    let record = SnapshotRecord::open(&file, &ctx.vault_id, |id| certified(ctx, id))
-        .map_err(|e| VaultError::damage("snapshot record", &e))?;
-    if record.seq != entry.seq
-        || record.created_at != entry.created_at
-        || record.origin != entry.origin
-    {
-        return Err(VaultError::damage("snapshot record", &FormatError::Binding));
-    }
+    let listed = Listed {
+        name: entry.seq,
+        record_hash: entry.record_hash,
+        created_at: entry.created_at,
+        origin: entry.origin,
+    };
+    let record =
+        SnapshotRecord::open_listed(&file, &listed, &ctx.vault_id, |id| certified(ctx, id))
+            .map_err(|e| VaultError::damage("snapshot record", &e))?;
     // A device revoked at a root signs nothing that names that root or a later one.
     let revoked = ctx
         .set

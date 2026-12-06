@@ -4,10 +4,12 @@
 
 use std::path::Path;
 
+use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::sign::VerifyingKey;
-use crypthix_snapshot::{CertifiedKey, SnapshotRecord};
+use crypthix_snapshot::{CertifiedKey, Listed, SnapshotRecord};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, KeyId, VaultId};
+use crypthix_types::id::{DeviceId, KeyId, SnapshotSeq, VaultId};
+use crypthix_types::registry::SnapshotOrigin;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,11 +27,12 @@ struct Group {
     tests: Vec<Value>,
 }
 
-/// The groups of TV-23 and their sizes; the other two are run by `crypthix-core`.
-const GROUPS: [(&str, usize); 3] = [
+/// The groups of TV-23 and their sizes; the node and set groups are run by `crypthix-core`.
+const GROUPS: [(&str, usize); 4] = [
     ("SnapshotRecord", 46),
     ("SnapshotNode", 22),
     ("SnapshotSet", 7),
+    ("SnapshotFile", 15),
 ];
 
 fn load() -> Set {
@@ -71,7 +74,19 @@ fn number(test: &Value, name: &str) -> u64 {
         .expect("a decimal text")
 }
 
+fn input_number(test: &Value, name: &str) -> u64 {
+    test["inputs"][name]
+        .as_str()
+        .unwrap_or_else(|| panic!("input {name}"))
+        .parse()
+        .expect("a decimal text")
+}
+
 fn run(test: &Value) -> Result<SnapshotRecord, FormatError> {
+    run_as(test, None)
+}
+
+fn run_as(test: &Value, listed: Option<&Listed>) -> Result<SnapshotRecord, FormatError> {
     let vault =
         VaultId::try_from_bytes(bytes(test, "vaultId").try_into().expect("16")).expect("an ID");
     let key =
@@ -79,7 +94,7 @@ fn run(test: &Value) -> Result<SnapshotRecord, FormatError> {
     let device =
         DeviceId::try_from_bytes(bytes(test, "deviceId").try_into().expect("16")).expect("an ID");
     let known = test["inputs"]["lookup"].as_str() == Some("certified");
-    SnapshotRecord::open(&bytes(test, "file"), &vault, |signer: &KeyId| {
+    let certified = |signer: &KeyId| {
         if known && *signer == key.key_id() {
             Ok(CertifiedKey {
                 key,
@@ -88,7 +103,23 @@ fn run(test: &Value) -> Result<SnapshotRecord, FormatError> {
         } else {
             Err(FormatError::CertChain)
         }
-    })
+    };
+    let file = bytes(test, "file");
+    match listed {
+        Some(listed) => SnapshotRecord::open_listed(&file, listed, &vault, certified),
+        None => SnapshotRecord::open(&file, &vault, certified),
+    }
+}
+
+fn listed(test: &Value) -> Listed {
+    Listed {
+        name: SnapshotSeq::try_new(input_number(test, "name")).expect("non-zero"),
+        record_hash: Hash32::try_from_bytes(bytes(test, "recordHash").try_into().expect("32"))
+            .expect("a hash"),
+        created_at: input_number(test, "entryCreatedAt"),
+        origin: SnapshotOrigin::from_code(test["inputs"]["entryOrigin"].as_u64().expect("origin"))
+            .expect("a known origin"),
+    }
 }
 
 #[test]
@@ -125,6 +156,22 @@ fn every_record_opens_or_fails_as_the_vector_says() {
                     "tc {id}: {comment}"
                 );
             }
+            Err(error) => assert_eq!(format!("{error:?}"), expect, "tc {id}: {comment}"),
+        }
+    }
+}
+
+#[test]
+fn every_file_opens_or_fails_as_the_tree_that_lists_it_says() {
+    let set = load();
+    for test in &set.test_groups[3].tests {
+        let (id, comment) = (
+            test["tcId"].as_u64().expect("tcId"),
+            test["comment"].as_str().expect("comment"),
+        );
+        let expect = test["expect"].as_str().expect("expect");
+        match run_as(test, Some(&listed(test))) {
+            Ok(_) => assert_eq!(expect, "Ok", "tc {id}: {comment}"),
             Err(error) => assert_eq!(format!("{error:?}"), expect, "tc {id}: {comment}"),
         }
     }

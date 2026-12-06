@@ -116,6 +116,19 @@ pub fn seal_record(record: &SnapshotRecord, signer: &SigningKey) -> Result<Vec<u
     Ok(file)
 }
 
+/// What the snapshot tree says of a record file: the number in its name and the entry's fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// The number in the file's name.
+    pub name: SnapshotSeq,
+    /// `H(hash/file, file)` the entry holds.
+    pub record_hash: Hash32,
+    /// The entry's time.
+    pub created_at: u64,
+    /// The entry's origin.
+    pub origin: SnapshotOrigin,
+}
+
 impl SnapshotRecord {
     /// Opens a record file in the order of FS-93: the size (`Limit`), the preamble, the
     /// envelope's three items (`Schema`), the signer asked from `certified` by its key ID
@@ -154,6 +167,34 @@ impl SnapshotRecord {
             .map_err(|_| FormatError::Signature)?;
         let record = Self::decode(inner)?;
         if record.vault_id != *vault_id || record.device_id != key.device_id {
+            return Err(FormatError::Binding);
+        }
+        Ok(record)
+    }
+
+    /// Opens a record file that a snapshot tree lists under the name `name` with this
+    /// `record_hash`, `created_at` and `origin` (format spec 14.1): the file's hash first
+    /// (`Binding`, before anything is decoded), then [`Self::open`], then that the number in the
+    /// name is the record's (`NameMismatch`, FS-92), then that its time and origin are the
+    /// entry's (`Binding`).
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub fn open_listed(
+        file: &[u8],
+        listed: &Listed,
+        vault_id: &VaultId,
+        certified: impl FnOnce(&KeyId) -> Result<CertifiedKey, FormatError>,
+    ) -> Result<Self, FormatError> {
+        if record_hash(file) != listed.record_hash {
+            return Err(FormatError::Binding);
+        }
+        let record = Self::open(file, vault_id, certified)?;
+        if record.seq != listed.name {
+            return Err(FormatError::NameMismatch);
+        }
+        if record.created_at != listed.created_at || record.origin != listed.origin {
             return Err(FormatError::Binding);
         }
         Ok(record)

@@ -1070,9 +1070,11 @@ const META_KINDS: [(u8, &str); 5] = [
 
 /// `K_kind_e = KDF(KEK_e, -, label, vault_id ‖ u32be(e))`.
 pub(crate) fn meta_key(kek: &[u8; 32], vault_id: &[u8; 16], kind: u8, epoch: u32) -> [u8; 32] {
+    // The snapshot node (0x07) is sealed under the location key, with its own kind byte in the AAD.
+    let kind_of_key = if kind == 0x07 { 0x05 } else { kind };
     let (_, purpose) = META_KINDS
         .iter()
-        .find(|(code, _)| *code == kind)
+        .find(|(code, _)| *code == kind_of_key)
         .expect("a meta kind");
     let context = [&vault_id[..], &epoch.to_be_bytes()].concat();
     cx::kdf(kek, None, labels::full("kdf", purpose), &context)

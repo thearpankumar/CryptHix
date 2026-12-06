@@ -1,6 +1,6 @@
 //! Runs the `SnapshotNode` and `SnapshotSet` groups of TV-23 (format spec 10.5 and 14.1, v0.53):
 //! a node of the snapshot tree (kind 0x07) read on its own at a level, and the count a root names
-//! for the tree against the entries it holds. `SnapshotRecord` is run by `crypthix-snapshot`.
+//! for the tree against the entries it holds. `SnapshotRecord` and `SnapshotFile` are run by `crypthix-snapshot`.
 //!
 //! A node of the pattern `snapshot-sequence` has `count` entries, entry `i` (from 1) being
 //! `[i, [i % 250 + 1; 32], 1700000000 + i, i % 5 == 0]`. A set test gives the node and the
@@ -24,10 +24,11 @@ use crypthix_types::registry::SnapshotOrigin;
 use serde_json::Value;
 
 const FILE: &str = "crypthix/v0/tv-23-snapshots.json";
-const GROUPS: [(&str, usize); 3] = [
+const GROUPS: [(&str, usize); 4] = [
     ("SnapshotRecord", 46),
     ("SnapshotNode", 22),
     ("SnapshotSet", 7),
+    ("SnapshotFile", 15),
 ];
 
 /// The CBOR of a leaf of `count` entries of the pattern.

@@ -22,7 +22,9 @@ pub use policy::{
     MAX_DAILY_DAYS, MAX_HAND, MAX_HOURLY_HOURS, MAX_PINNED, MAX_WEEKLY_WEEKS, Policy, PolicyError,
     plan_prune, plan_prune_except,
 };
-pub use record::{CertifiedKey, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record};
+pub use record::{
+    CertifiedKey, Listed, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record,
+};
 pub use rollback::{
     Attribution, DETECTION_MARGIN_SECS, Decision, EPISODE_GAP_SECS, Episode,
     FIRST_ANOMALY_OPERATION, LAST_ANOMALY_OPERATION, Point, Scope, clean_point, is_anomaly_of,

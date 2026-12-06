@@ -3027,6 +3027,39 @@ fn located_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "Ok",
         Some(vec![0x33; 16]),
     ));
+
+    // A snapshot node (kind 0x07) shares the key K_loc_e with the location node: in the pack under
+    // the location key of kind 0x05, only the kind byte of the AAD says it is not one.
+    let as_snapshot = forest.seal_as(&leaf_of(&entries), 7, 2, &k1, 2);
+    let snapshot_key = [&[5u8][..], &as_snapshot.id].concat();
+    let snapshot_pack = packed(
+        &mut stream,
+        &kek,
+        &ctx_l,
+        &[(snapshot_key, as_snapshot.bytes.clone())],
+        2,
+    );
+    tests.push(load_case(
+        "a node sealed as a snapshot node (kind 0x07, the same key K_loc_e) does not open as a location node",
+        "LocatedKind",
+        &Load {
+            kind: "location",
+            kek: &kek,
+            packs: vec![&snapshot_pack],
+            root: located_ref(
+                &as_snapshot,
+                Some(2),
+                &snapshot_pack.record,
+                snapshot_pack.at[0],
+            ),
+            level: 0,
+            count: 2,
+            records: vec![snapshot_pack.record.clone()],
+            lookup: Some(k1.clone()),
+        },
+        "Decrypt",
+        None,
+    ));
     tests
 }
 
@@ -3476,6 +3509,11 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "CandidateKind",
             &["FS-57", "FS-91", "M-8", "T-35", "T-86"],
             "a candidate node and a location node are sealed under the same key K_loc_e (10.4): only the kind byte of the AAD (FS-57) tells them apart, so a node sealed as another kind does not open as a candidate node (Decrypt)",
+        ),
+        (
+            "LocatedKind",
+            &["FS-57", "FS-58", "M-8", "T-35", "T-86"],
+            "a snapshot node (kind 0x07) is sealed under the same key K_loc_e as a location node, so a node sealed as one does not open as the other: only the kind byte of the AAD tells them apart (Decrypt)",
         ),
         (
             "CandidateEdit",

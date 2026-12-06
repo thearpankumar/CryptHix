@@ -684,5 +684,18 @@ pub(crate) fn tree_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "ZeroValue",
         None,
     ));
+    let as_snapshot = leaf(&mut forest, &[2, 4, 6], 0x07, 2);
+    tests.push(tree_case(
+        &forest,
+        (
+            "a node sealed as a snapshot node (kind 0x07, the same key K_loc_e) does not open as a candidate node",
+            "CandidateKind",
+        ),
+        &Root::of(&as_snapshot, 0),
+        std::slice::from_ref(&as_snapshot),
+        "iterate",
+        "Decrypt",
+        None,
+    ));
     tests
 }

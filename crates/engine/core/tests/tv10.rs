@@ -65,10 +65,10 @@ const GROUPS: [(&str, usize); 5] = [
 
 /// The groups of TV-22, which part 7d4 moved out of TV-10 (the same cases) and their sizes.
 const READ_GROUPS: [(&str, usize); 4] = [
-    ("TreeRead", 53),
+    ("TreeRead", 54),
     ("PackResolve", 19),
     ("InlineRecord", 11),
-    ("LocatedTree", 15),
+    ("LocatedTree", 16),
 ];
 
 fn name(error: ReadError) -> &'static str {
