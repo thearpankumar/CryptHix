@@ -708,3 +708,159 @@ fn vm_guard_refuses_shard_opens_and_injection_and_lets_the_daemon_work() {
     );
     let _ = std::io::stdout().flush();
 }
+
+fn load_for_telemetry() -> Guard {
+    let mut guard = Guard::load(&LoadConfig {
+        pin_dir: "/sys/fs/bpf/crypthix-tele".into(),
+        daemon_uid: DAEMON_UID,
+        helper_tgid: std::process::id(),
+    })
+    .expect("the guard loads and attaches in the guest");
+    guard.start_telemetry().expect("the telemetry starts");
+    guard
+}
+
+/// The telemetry against the real kernel (O6, M-148): it names the process by the executable's
+/// file, counts opens, renames and removals of the process and of its tree, sees exec, fork and
+/// exit, never blocks anything, and counts what the ring buffer could not take (never silent).
+#[test]
+#[ignore = "slow: run at phase end; needs a VM"]
+#[expect(clippy::too_many_lines, reason = "one scene, read top to bottom")]
+fn vm_telemetry_counts_by_program_and_counts_what_it_drops() {
+    use crypthix_hardening::bpf::layout::TELE_RING_BYTES;
+    use crypthix_hardening::bpf::telemetry::{EVENT_EXEC, EVENT_EXIT, EVENT_FORK, EVENT_SIZE};
+
+    prepare_host();
+    let dir = vm_dir().join("telemetry");
+    drop(fs::remove_dir_all(&dir));
+    fs::create_dir_all(&dir).expect("folder");
+    let mut guard = load_for_telemetry();
+    let me = std::process::id();
+    let my_exe = fs::metadata("/proc/self/exe").expect("exe");
+    let mine = FileKey {
+        dev: kernel_dev(my_exe.dev()).expect("a device the kernel can number"),
+        ino: my_exe.ino(),
+    };
+    // Drain what the load left in the ring.
+    drop(guard.read_telemetry().expect("reads"));
+
+    // 1. Exec, fork and exit of a short program, named by its file, with this process as parent.
+    let true_exe = fs::metadata("/usr/bin/true").expect("true");
+    let true_key = FileKey {
+        dev: kernel_dev(true_exe.dev()).expect("device"),
+        ino: true_exe.ino(),
+    };
+    for _ in 0..10 {
+        assert!(
+            Command::new("/usr/bin/true")
+                .status()
+                .expect("runs")
+                .success()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let read = guard.read_telemetry().expect("reads");
+    let kinds = |kind: u32| read.events.iter().filter(|e| e.kind == kind).count();
+    println!(
+        "events: exec {} fork {} exit {}, drops {}",
+        kinds(EVENT_EXEC),
+        kinds(EVENT_FORK),
+        kinds(EVENT_EXIT),
+        read.drops
+    );
+    assert!(kinds(EVENT_EXEC) >= 10 && kinds(EVENT_FORK) >= 10 && kinds(EVENT_EXIT) >= 10);
+    assert!(
+        read.events
+            .iter()
+            .any(|e| e.kind == EVENT_EXEC && e.exe == true_key && e.ptgid == me),
+        "an exec of /usr/bin/true is named by its file, with this process as its parent"
+    );
+    assert_eq!(read.drops, 0, "nothing was lost at this rate");
+
+    // 2. Counts of this process: opens, renames and removals, by the file of its executable.
+    for n in 0..200 {
+        let from = dir.join(format!("a{n}"));
+        fs::write(&from, b"x").expect("writes");
+        drop(fs::read(&from));
+        let to = dir.join(format!("b{n}"));
+        fs::rename(&from, &to).expect("renames");
+        fs::remove_file(&to).expect("removes");
+    }
+    let read = guard.read_telemetry().expect("reads");
+    let row = read
+        .rates
+        .iter()
+        .find(|r| r.tgid == me)
+        .expect("this process has a row in the rate table");
+    println!("my row: {row:?}");
+    assert_eq!(row.exe, mine, "named by the file of its executable");
+    assert!(row.counts.opens >= 400, "opens: {:?}", row.counts);
+    assert!(row.counts.renames >= 200, "renames: {:?}", row.counts);
+    assert!(row.counts.unlinks >= 200, "removals: {:?}", row.counts);
+
+    // 3. The programs only count: the same calls succeed with the telemetry running (above), and
+    // a process of another name with the same file is still that file. A hard link is the same
+    // inode: the telemetry names no program by its path.
+    let link = dir.join("not-true");
+    fs::hard_link("/usr/bin/true", &link)
+        .or_else(|_| fs::copy("/usr/bin/true", &link).map(|_| ()))
+        .expect("a second name");
+    if fs::metadata(&link).expect("meta").ino() == true_exe.ino() {
+        assert!(Command::new(&link).status().expect("runs").success());
+        std::thread::sleep(Duration::from_millis(100));
+        let read = guard.read_telemetry().expect("reads");
+        assert!(
+            read.events
+                .iter()
+                .any(|e| e.kind == EVENT_EXEC && e.exe == true_key),
+            "a second name of the file is the same program"
+        );
+    }
+
+    // 4. A flood nobody reads: the ring takes its size in events and the rest is counted as
+    // drops, reported by the read (and never silent). The reads that follow work again.
+    // A record takes its 56 bytes and the ring's 8-byte header.
+    let capacity = TELE_RING_BYTES as usize / (EVENT_SIZE + 8);
+    let starts = capacity / 3 + 600;
+    for _ in 0..starts {
+        // A fork and an exit are two events, an exec a third.
+        assert!(
+            Command::new("/usr/bin/true")
+                .status()
+                .expect("runs")
+                .success()
+        );
+    }
+    let read = guard.read_telemetry().expect("reads");
+    println!(
+        "flood of {starts} programs: events read {}, left in ring {}, drops {}",
+        read.events.len(),
+        read.left_in_ring,
+        read.drops
+    );
+    assert!(
+        read.events.len() <= crypthix_hardening::bpf::telemetry::MAX_EVENTS_PER_TICK,
+        "one read is bounded"
+    );
+    assert!(
+        read.drops > 0,
+        "{starts} programs without a read overran a ring of {capacity} events: the loss is counted"
+    );
+    // Drain the rest in reads of bounded size; the ring serves again.
+    for _ in 0..10 {
+        if guard.read_telemetry().expect("reads").left_in_ring == 0 {
+            break;
+        }
+    }
+    drop(Command::new("/usr/bin/true").status());
+    std::thread::sleep(Duration::from_millis(100));
+    let after = guard.read_telemetry().expect("reads");
+    assert!(
+        after.events.iter().any(|e| e.kind == EVENT_EXEC),
+        "the ring takes events again after it was read"
+    );
+    assert!(after.drops >= read.drops, "the drop count never goes down");
+
+    guard.unpin_all();
+    drop(fs::remove_dir_all(&dir));
+}
