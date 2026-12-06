@@ -17,6 +17,7 @@ mod details;
 mod entry;
 mod error;
 mod guard_state;
+mod incident_record;
 mod kind;
 mod restore_record;
 mod segment;
@@ -42,9 +43,13 @@ pub use details::{
 pub use entry::{Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_LEN, SignerLookup};
 pub use error::{Cause, LogError};
 pub use guard_state::{GuardState, MAX_EXCEPTIONS};
+pub use incident_record::{
+    ACTION_REVOKE, ACTION_ROLLBACK, ACTION_ROTATE, ACTION_UNFREEZE, ACTIONS_ALL, IncidentClose,
+    IncidentOpen, IncidentRecord, MAX_ACTION_SEQS, Trigger,
+};
 pub use kind::{
-    Class, KIND_APPROVAL, KIND_COMMIT, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, KIND_PUT,
-    KIND_RESTORE, KIND_ROTATE, KIND_SNAPSHOT,
+    Class, KIND_APPROVAL, KIND_COMMIT, KIND_GUARD_ALERT, KIND_INCIDENT, KIND_POLICY_CHANGE,
+    KIND_PUT, KIND_RESTORE, KIND_ROTATE, KIND_SNAPSHOT,
 };
 pub use kind::{class_of, is_grease, name};
 pub use restore_record::{MAX_FLAGGED, RestoreRecord, RestoreScope};

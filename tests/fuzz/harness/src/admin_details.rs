@@ -2,9 +2,10 @@
 //! hostile bytes (FS-84, FS-09, FS-20, M-31).
 
 use crypthix_log::{
-    AdminRecord, CanarySet, DenySummary, GuardState, KIND_APPROVAL, KIND_GUARD_ALERT,
-    KIND_POLICY_CHANGE, KIND_RESTORE, MAX_CANARIES, MAX_EXCEPTIONS, MAX_FLAGGED, MAX_TAINT_DEPTH,
-    MAX_TAINT_PROJECTS, MAX_TREE, ProtectedAction, RestoreRecord, describe, describe_admin,
+    AdminRecord, CanarySet, DenySummary, GuardState, IncidentRecord, KIND_APPROVAL,
+    KIND_GUARD_ALERT, KIND_INCIDENT, KIND_POLICY_CHANGE, KIND_RESTORE, MAX_ACTION_SEQS,
+    MAX_CANARIES, MAX_EXCEPTIONS, MAX_FLAGGED, MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS, MAX_TREE,
+    ProtectedAction, RestoreRecord, describe, describe_admin,
 };
 
 use crate::oracle::{OracleLimits, accepts};
@@ -18,19 +19,22 @@ use crate::oracle::{OracleLimits, accepts};
 /// back as themselves, or write longer than they were read (a writer only drops unknown
 /// keys); if a summary names more than 16 tree members; if a record and a summary both read
 /// from the same bytes; or if a reader panics.
+#[expect(clippy::too_many_lines, reason = "one check for each kind of details")]
 pub fn admin_details(data: &[u8]) {
     let record = AdminRecord::decode(data);
     let summary = DenySummary::decode(data);
     let set = CanarySet::decode(data);
     let state = GuardState::decode(data);
     let restore = RestoreRecord::decode(data);
+    let incident = check_incident_details(data);
     assert!(
         [
             record.is_ok(),
             summary.is_ok(),
             set.is_ok(),
             state.is_ok(),
-            restore.is_ok()
+            restore.is_ok(),
+            incident
         ]
         .into_iter()
         .filter(|reads| *reads)
@@ -155,6 +159,66 @@ fn check_restore(restore: &RestoreRecord, data: &[u8]) {
         RestoreRecord::decode(&written).as_ref(),
         Ok(restore),
         "a restore does not survive a write"
+    );
+}
+
+/// Reads `data` as an incident entry's details, checks what reads and its line, and says whether
+/// it read.
+fn check_incident_details(data: &[u8]) -> bool {
+    let incident = IncidentRecord::decode(data);
+    if let Ok(incident) = &incident {
+        check_incident(incident, data);
+    }
+    let line = describe(KIND_INCIDENT, data);
+    assert_eq!(
+        line.starts_with("Incident ") && line != "Incident",
+        incident.is_ok(),
+        "an incident line that does not follow its details"
+    );
+    incident.is_ok()
+}
+
+/// What an incident entry's details that read must be (kind 11, FS-84): numbers from 1, close
+/// reports with presence, known action bits and at most 16 strictly increasing entry numbers
+/// after the incident, and a write that reads back as the same record and never grows.
+fn check_incident(incident: &IncidentRecord, data: &[u8]) {
+    assert!(
+        accepts(data, &OracleLimits::FS_11),
+        "an incident read from a document the oracle refuses"
+    );
+    match incident {
+        IncidentRecord::Open(open) => {
+            assert!(open.first_anomaly >= 1, "a first anomaly of 0");
+            assert!(
+                open.clean != Some(0) && open.pinned != Some(0),
+                "snapshot 0"
+            );
+        }
+        IncidentRecord::Close(close) => {
+            assert!(close.incident >= 1, "an incident of 0");
+            assert!(close.actions <= 15, "an unknown action bit");
+            assert!(
+                close.action_seqs.len() <= MAX_ACTION_SEQS,
+                "too many numbers"
+            );
+            assert!(
+                close.action_seqs.windows(2).all(|pair| pair[0] < pair[1]),
+                "numbers out of order"
+            );
+            assert!(
+                close.action_seqs.iter().all(|seq| *seq > close.incident),
+                "an action before its incident"
+            );
+        }
+    }
+    let written = incident
+        .encode()
+        .expect("an incident that was read can be written");
+    assert!(written.len() <= data.len(), "a written incident grew");
+    assert_eq!(
+        IncidentRecord::decode(&written).as_ref(),
+        Ok(incident),
+        "an incident does not survive a write"
     );
 }
 

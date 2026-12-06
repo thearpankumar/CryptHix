@@ -278,6 +278,8 @@ pub fn describe(kind: u64, details: &[u8]) -> String {
     }
     let said = if kind == crate::KIND_RESTORE {
         said_restore(details)
+    } else if kind == crate::KIND_INCIDENT {
+        said_incident(details)
     } else {
         Document::parse(details, &Limits::FORMAT_0)
             .ok()
@@ -288,6 +290,39 @@ pub fn describe(kind: u64, details: &[u8]) -> String {
         (KIND_PUT | KIND_ROTATE | KIND_COMMIT, None) => format!("{label} (details not understood)"),
         _ => label.to_owned(),
     }
+}
+
+fn said_incident(details: &[u8]) -> Option<String> {
+    Some(match crate::IncidentRecord::decode(details).ok()? {
+        crate::IncidentRecord::Open(open) => {
+            let why = match open.trigger {
+                crate::Trigger::Freeze => "a freeze",
+                crate::Trigger::Alerts => "alerts",
+            };
+            let clean = open
+                .clean
+                .map_or_else(String::new, |seq| format!(", clean snapshot {seq}"));
+            format!("Incident opened by {why}: {} anomalies{clean}", open.alerts)
+        }
+        crate::IncidentRecord::Close(close) => {
+            let names: Vec<&str> = [
+                (crate::ACTION_ROLLBACK, "rollback"),
+                (crate::ACTION_ROTATE, "rotate"),
+                (crate::ACTION_REVOKE, "revoke"),
+                (crate::ACTION_UNFREEZE, "unfreeze"),
+            ]
+            .iter()
+            .filter(|(bit, _)| close.actions & bit != 0)
+            .map(|(_, name)| *name)
+            .collect();
+            let taken = if names.is_empty() {
+                "no action".to_owned()
+            } else {
+                names.join(", ")
+            };
+            format!("Incident {} closed: {taken}", close.incident)
+        }
+    })
 }
 
 fn said_restore(details: &[u8]) -> Option<String> {
@@ -439,6 +474,33 @@ mod tests {
              40 clean edits kept, 3 flagged for review"
         );
         assert_eq!(describe(crate::KIND_RESTORE, &[0xa0]), "Restore");
+    }
+
+    #[test]
+    fn an_incident_line_says_the_number_the_trigger_and_the_actions_and_no_hash() {
+        let open = crate::IncidentRecord::Open(crate::IncidentOpen {
+            trigger: crate::Trigger::Freeze,
+            offender: [9; 32],
+            first_anomaly: 100,
+            alerts: 4,
+            clean: Some(3),
+            pinned: None,
+        });
+        assert_eq!(
+            describe(crate::KIND_INCIDENT, &open.encode().expect("encodes")),
+            "Incident opened by a freeze: 4 anomalies, clean snapshot 3"
+        );
+        let close = crate::IncidentRecord::Close(crate::IncidentClose {
+            incident: 40,
+            presence: crate::Presence::Passphrase,
+            actions: crate::ACTION_ROLLBACK | crate::ACTION_REVOKE,
+            action_seqs: vec![41],
+        });
+        assert_eq!(
+            describe(crate::KIND_INCIDENT, &close.encode().expect("encodes")),
+            "Incident 40 closed: rollback, revoke"
+        );
+        assert_eq!(describe(crate::KIND_INCIDENT, &[0xa0]), "Incident");
     }
 
     #[test]
