@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use crypthix_api::admin_channel::MAX_CHANGED;
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
 #[cfg(test)]
+use crypthix_log::{OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_THROTTLE};
+#[cfg(test)]
 use crypthix_log::{OP_SIGNAL_CANARY_CHANGED, OP_SIGNAL_CANARY_READ};
 use crypthix_log::{OP_SIGNAL_LOCKFILE, OP_SIGNAL_MANIFEST, OP_SIGNAL_STEERING};
 use crypthix_policy::agent::FeedEntry;
@@ -31,6 +33,7 @@ use crypthix_policy::rules::{
 };
 
 use crate::prompts::PromptState;
+use crypthix_guard::playbook::Op as PlaybookOp;
 use crypthix_guard::{Guard, Signal as GuardSignal, Subject as GuardSubject, Touch};
 
 /// The policy of one user's mount, with the resolver of its callers.
@@ -289,6 +292,28 @@ impl PolicyDecision {
             self.denied(&identity, path, op);
             return Verdict::Deny;
         };
+        // The playbook's freeze and throttle (A8): a frozen tree or vault is refused every write
+        // and every read of a secret class, a throttled program waits. Metadata is not gated, so
+        // a frozen user can still look around and read ordinary files.
+        let gated = match op {
+            rules::Operation::Read => Some(PlaybookOp::Read),
+            rules::Operation::Write => Some(PlaybookOp::Write),
+            _ => None,
+        };
+        if let Some(gated) = gated {
+            let secret = self
+                .policy
+                .read()
+                .expect("the policy is not poisoned")
+                .class_of(&normal)
+                == rules::PathClass::Secret;
+            if !self
+                .prompts
+                .response_gate(&self.guard_subject(&identity), gated, secret)
+            {
+                return Verdict::Deny;
+            }
+        }
         self.judge(&identity, caller, path, &normal, op, register)
     }
 
@@ -904,7 +929,7 @@ mod tests {
         let mut ops: Vec<(u8, u64)> = prompts
             .take_summaries_at(u64::MAX / 2)
             .iter()
-            .filter(|s| s.operation >= OP_SIGNAL_CANARY_READ)
+            .filter(|s| (OP_SIGNAL_CANARY_READ..OP_RESPONSE_THROTTLE).contains(&s.operation))
             .map(|s| (s.operation, s.count))
             .collect();
         ops.sort_unstable();
@@ -1306,5 +1331,88 @@ mod tests {
         let bad = rules::policy_hash(b"version = 7\n");
         assert!(PolicyDecision::load_approved(&file, owner, Some(bad), prompts()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn responses(prompts: &PromptState) -> Vec<(u8, u64)> {
+        let mut ops: Vec<(u8, u64)> = prompts
+            .take_summaries_at(u64::MAX / 2)
+            .iter()
+            .filter(|s| s.operation >= OP_RESPONSE_THROTTLE)
+            .map(|s| (s.operation, s.count))
+            .collect();
+        ops.sort_unstable();
+        ops
+    }
+
+    #[test]
+    fn a_canary_read_freezes_the_program_even_in_learning_mode_and_the_freeze_is_logged() {
+        let (decision, prompts) = with_prompts();
+        prompts.guard_set(&[tagged_hash("path", b"app/.env")]);
+        // Learning mode is on (no start recorded): a canary is never held back.
+        assert!(prompts.guard_learning().1);
+        // The default policy asks about a write, so only the freeze can turn it into a refusal.
+        assert_eq!(
+            decision.decide(&me(), b"app/main.rs", Operation::Write),
+            Verdict::Ask
+        );
+        let _ = decision.decide(&me(), b"app/.env", Operation::Read);
+        // Frozen: every write is refused; an ordinary read and a lookup are the policy's own.
+        assert_eq!(
+            decision.decide(&me(), b"app/main.rs", Operation::Write),
+            Verdict::Deny
+        );
+        assert_eq!(
+            decision.decide(&me(), b"app/main.rs", Operation::Create),
+            Verdict::Deny
+        );
+        assert_eq!(
+            decision.decide(&me(), b"app/main.rs", Operation::Read),
+            Verdict::Ask
+        );
+        assert_eq!(responses(&prompts), [(OP_RESPONSE_FREEZE_TREE, 1)]);
+    }
+
+    #[test]
+    fn a_throttled_program_waits_before_each_read_and_other_programs_do_not() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let waited = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&waited);
+        let prompts = Arc::new(PromptState::new().with_pause(Box::new(move |ms| {
+            seen.fetch_add(ms, Ordering::SeqCst);
+        })));
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let me_subject = {
+            let identity = decision
+                .resolver
+                .lock()
+                .expect("not poisoned")
+                .resolve(me().pid)
+                .expect("resolves");
+            decision.guard_subject(&identity)
+        };
+        prompts.respond_to(
+            &crypthix_guard::Alert {
+                crossing: crypthix_guard::Crossing {
+                    subject: me_subject,
+                    signal: GuardSignal::MassReads,
+                    score: 160,
+                    immediate: false,
+                },
+                at: 0,
+                suppressed: 0,
+                learning: false,
+            },
+            &[0; 32],
+        );
+        assert_eq!(
+            decision.decide(&me(), b"app/a.rs", Operation::Read),
+            Verdict::Ask
+        );
+        assert_eq!(waited.load(Ordering::SeqCst), 50);
+        // Metadata is never delayed.
+        let _ = decision.decide(&me(), b"app/a.rs", Operation::GetAttr);
+        assert_eq!(waited.load(Ordering::SeqCst), 50);
+        assert_eq!(responses(&prompts), [(OP_RESPONSE_THROTTLE, 1)]);
     }
 }

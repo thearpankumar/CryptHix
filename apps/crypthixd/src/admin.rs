@@ -1017,7 +1017,7 @@ mod tests {
                 .take_summaries_at(u64::MAX / 2)
                 .iter()
                 .map(|s| s.operation)
-                .filter(|op| *op >= 10)
+                .filter(|op| (10..crypthix_log::OP_RESPONSE_THROTTLE).contains(op))
                 .collect()
         };
         let watching = || {

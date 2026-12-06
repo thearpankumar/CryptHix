@@ -5,8 +5,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::Mutex;
 
+use crypthix_guard::playbook::{Action, Config as PlaybookConfig, Gate, Op, Playbook};
 use crypthix_guard::{Guard, Status as GuardStatus, Subject, Touch};
-use crypthix_log::{DenySummary, TaintSet};
+use crypthix_log::{
+    DenySummary, OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_REVOKE,
+    OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, TaintSet,
+};
 use crypthix_policy::agent::{Feed, FeedEntry};
 use crypthix_policy::denylog::{Denial, DenyAggregator};
 use crypthix_policy::prompts::PromptQueue;
@@ -39,6 +43,12 @@ pub struct PromptState {
     alerts: DenyAggregator,
     agent: Mutex<AgentState>,
     guard: Mutex<Guard>,
+    /// The response playbook: what is frozen and throttled, in memory like the scores (A8).
+    playbook: Mutex<Playbook>,
+    /// The playbook's actions as summaries, in an aggregator of their own so a flood of alerts
+    /// cannot hide a freeze (M-31).
+    responses: DenyAggregator,
+    pause: Box<dyn Fn(u64) + Send + Sync>,
     /// The counters the API shows and when they were read (see [`PromptState::guard_status_shown`]).
     shown: Mutex<(u64, GuardStatus)>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -93,6 +103,9 @@ impl PromptState {
                 writes: 0,
             }),
             guard: Mutex::new(Guard::new()),
+            playbook: Mutex::new(Playbook::new(PlaybookConfig::default())),
+            responses: DenyAggregator::new(),
+            pause: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
             shown: Mutex::new((0, GuardStatus::default())),
             clock,
             wall,
@@ -229,10 +242,78 @@ impl PromptState {
         self.record_alert(alert, hash, now);
     }
 
+    /// Replaces the wait of a throttled program (tests do not sleep).
+    #[must_use]
+    pub fn with_pause(mut self, pause: Box<dyn Fn(u64) + Send + Sync>) -> Self {
+        self.pause = pause;
+        self
+    }
+
+    /// What the playbook says of a request of `subject`: a freeze refuses, a throttle waits
+    /// (here, outside every lock) and then lets the policy decide. Only the mount's requests
+    /// come here, never the key holder's own work or a user's unlock (A8, M-30).
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the playbook, which is a bug.
+    #[must_use]
+    pub fn response_gate(&self, subject: &Subject, op: Op, protected: bool) -> bool {
+        let now = (self.wall)();
+        let gate = self
+            .playbook
+            .lock()
+            .expect("the playbook is not poisoned")
+            .gate(subject.tree, subject.program, op, protected, now);
+        match gate {
+            Gate::Pass => true,
+            Gate::Delay(ms) => {
+                (self.pause)(ms);
+                true
+            }
+            Gate::Deny => false,
+        }
+    }
+
+    /// Lets the playbook act on an alert: what it decides is applied at once in memory and
+    /// counted as a summary for the log, where the key holder pins the snapshot of a freeze in
+    /// the same commit (FS-87).
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the playbook, which is a bug.
+    pub fn respond_to(&self, alert: &crypthix_guard::Alert, hash: &[u8; 32]) {
+        let now = (self.wall)();
+        let actions = self
+            .playbook
+            .lock()
+            .expect("the playbook is not poisoned")
+            .on_alert(alert, now);
+        let subject = alert.crossing.subject;
+        for action in actions {
+            let (operation, program) = match action {
+                Action::Throttle { key, .. } => (OP_RESPONSE_THROTTLE, key),
+                Action::FreezeTree { key } => (OP_RESPONSE_FREEZE_TREE, key),
+                Action::FreezeVault => (OP_RESPONSE_FREEZE_VAULT, subject.program),
+                Action::Rotate => (OP_RESPONSE_ROTATE, subject.program),
+                Action::Revoke { program } => (OP_RESPONSE_REVOKE, program),
+            };
+            self.responses.record(
+                &Denial {
+                    program,
+                    path: *hash,
+                    operation,
+                    tree: &[],
+                },
+                now,
+            );
+        }
+    }
+
     fn record_alert(&self, alert: Option<crypthix_guard::Alert>, hash: &[u8; 32], now: u64) {
         let Some(alert) = alert else {
             return;
         };
+        self.respond_to(&alert, hash);
         let tree: Vec<[u8; 32]> = alert.crossing.subject.tree.into_iter().collect();
         self.alerts.record(
             &Denial {
@@ -322,12 +403,14 @@ impl PromptState {
     #[must_use]
     pub fn take_summaries_at(&self, seconds: u64) -> Vec<DenySummary> {
         let mut out = self.alerts.drain(seconds);
+        out.extend(self.responses.drain(seconds));
         out.extend(self.denials.drain(seconds));
         // Alerts the guard's own aggregator dropped are counted too, so a flood leaves a trace.
         let lost = self
             .denials
             .take_lost()
-            .saturating_add(self.alerts.take_lost());
+            .saturating_add(self.alerts.take_lost())
+            .saturating_add(self.responses.take_lost());
         if lost > 0 {
             out.push(DenySummary {
                 program: [0; 32],
