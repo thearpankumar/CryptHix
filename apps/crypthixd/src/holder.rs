@@ -493,7 +493,7 @@ fn owner_thread(
     set_summary(summary, Some(opened_vault.summary()));
     let _ = opened.send(Ok(opened_vault.summary()));
     let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
-    let mut canaries = tell_decider(duty, &vault);
+    let (mut canaries, mut learned) = tell_decider(duty, &vault);
     refresh_summary(&vault, summary);
     // The canaries wait for enough real files to imitate; the owner thread asks again until
     // they are placed.
@@ -512,8 +512,14 @@ fn owner_thread(
         if !poll_snapshot(&vault, summary, &mut snapshot_at, &mut ticks) {
             return give_up(summary, &vault);
         }
-        if !canaries && Instant::now() >= canary_at {
-            canaries = holder_admin::push_canaries(&duty.shared.admin, duty.uid, &vault, now());
+        if !(canaries && learned) && Instant::now() >= canary_at {
+            if !learned {
+                learned =
+                    holder_admin::push_guard_state(&duty.shared.admin, duty.uid, &vault, now());
+            }
+            if !canaries {
+                canaries = holder_admin::push_canaries(&duty.shared.admin, duty.uid, &vault, now());
+            }
             refresh_summary(&vault, summary);
             canary_tried = Instant::now();
             canary_at = canary_tried + CANARY_RETRY;
@@ -521,7 +527,7 @@ fn owner_thread(
         let mut wake = flushes
             .wake()
             .min(snapshot_at.saturating_duration_since(Instant::now()));
-        if !canaries {
+        if !(canaries && learned) {
             wake = wake.min(canary_at.saturating_duration_since(Instant::now()));
         }
         let next = match pending.pop_front() {
@@ -1104,7 +1110,9 @@ fn serve_protected(
         tighten.made(Instant::now());
     }
     if matches!(change, LockChange::GuardException(_)) && answer.is_ok() {
-        holder_admin::push_guard_state(&duty.shared.admin, uid, vault, now());
+        // A failed push is told on standard error; the exception is in the log either way and
+        // the guard has it at the next unlock.
+        let _ = holder_admin::push_guard_state(&duty.shared.admin, uid, vault, now());
     }
     let _ = reply.send(answer.unwrap_or_else(|error| from_vault_error(&error)));
     !behind
@@ -1170,10 +1178,11 @@ impl Flushes {
 /// holds a policy file to before any mount can ask for it (M-7), and the projects that hold an
 /// agent's unreviewed changes, which survive a restart in the log (M-24).
 ///
-/// Returns whether the vault holds canaries now (A6): false for one with too few files.
-fn tell_decider(duty: &Duty, vault: &SharedVault) -> bool {
+/// Returns whether the vault holds canaries now (A6), false for one with too few files, and
+/// whether the decider has the learning state (A16), false when it could not be read or told.
+fn tell_decider(duty: &Duty, vault: &SharedVault) -> (bool, bool) {
     holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
-    holder_admin::push_guard_state(&duty.shared.admin, duty.uid, vault, now());
+    let learned = holder_admin::push_guard_state(&duty.shared.admin, duty.uid, vault, now());
     let canaries = holder_admin::push_canaries(&duty.shared.admin, duty.uid, vault, now());
     let read = with_vault(vault, |v| v.latest_taint());
     // A call that fails here means the channel to the decider is down, and then no mount can be
@@ -1183,7 +1192,7 @@ fn tell_decider(duty: &Duty, vault: &SharedVault) -> bool {
         duty.uid,
         taint_to_restore(read).as_ref(),
     );
-    canaries
+    (canaries, learned)
 }
 
 /// Shows the vault's current root to `status` after something the owner thread did on its own.

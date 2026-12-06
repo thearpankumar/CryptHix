@@ -740,9 +740,10 @@ fn learning_starts_at_unlock_and_an_exception_needs_presence_and_survives_a_relo
     assert_eq!(int(&again, "exceptions"), 1);
 }
 
-/// A put and a get still work with the guard told of each, and a few touches score nothing
-/// (A6, A7). That the touch reaches the guard is shown at the decider's side by an admin message
-/// of its own; no counter of the daemon moves for one touch, so this side has no observer.
+/// With enough real files the daemon places canaries and tells the decider's guard where they
+/// are, and a put and a get of real files through the API score nothing (A6, A7). That a touch of
+/// a canary alerts is shown at the decider's side (the admin tests): the paths of the canaries
+/// are known to the vault alone, so no client of the API can name one.
 #[test]
 fn a_put_and_a_get_through_the_api_work_with_the_guard_watching() {
     use crypthix_api::json::Value;
@@ -759,6 +760,32 @@ fn a_put_and_a_get_through_the_api_work_with_the_guard_watching() {
     assert!(put(&mut client, &work, "docs/a.txt", b"one").ok);
     let (answer, bytes) = get(&mut client, &work, "docs/a.txt");
     assert!(answer.ok && bytes == b"one");
+    let int = |a: &crypthix_api::request::Answer, key: &str| match a.fields[key] {
+        Value::Int(n) => u64::try_from(n).unwrap(),
+        ref other => panic!("{other:?}"),
+    };
+    let none = client.call(&Request::GuardStatus, &[]).expect("answers");
+    assert_eq!(int(&none, "canaries"), 0, "too few real files to imitate");
+    // Enough real files: the owner thread places the canaries soon after the puts and tells the
+    // decider, which counts them.
+    for n in 0..10 {
+        let name = format!("docs/file-{n}.txt");
+        assert!(put(&mut client, &work, &name, format!("content {n}").as_bytes()).ok);
+    }
+    let mut status = client.call(&Request::GuardStatus, &[]).expect("answers");
+    for _ in 0..400 {
+        if int(&status, "canaries") > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        status = client.call(&Request::GuardStatus, &[]).expect("answers");
+    }
+    assert!(
+        int(&status, "canaries") > 0,
+        "the canaries were placed and told"
+    );
+    let (answer, bytes) = get(&mut client, &work, "docs/file-3.txt");
+    assert!(answer.ok && bytes == b"content 3");
     let status = client.call(&Request::GuardStatus, &[]).expect("answers");
     assert_eq!(status.fields["programs"], Value::Int(0));
     assert_eq!(status.fields["alerts"], Value::Int(0));

@@ -455,15 +455,15 @@ pub fn push_canaries(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) 
 /// start and the exceptions the log names (A16, W7). A vault that cannot be read tells the guard
 /// nothing: it stays in learning mode, which only holds alerts back from escalating and changes
 /// no verdict. A failed call is told on standard error without any program or path.
-pub fn push_guard_state(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) {
+pub fn push_guard_state(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) -> bool {
     use std::io::Write as _;
 
     let state = {
         let Ok(mut held) = vault.lock() else {
-            return;
+            return false;
         };
         let Some(held) = held.as_mut() else {
-            return;
+            return false;
         };
         match held.begin_learning(now) {
             Ok(state) => state,
@@ -472,7 +472,7 @@ pub fn push_guard_state(link: &AdminLink, uid: u32, vault: &SharedVault, now: u6
                     std::io::stderr(),
                     "crypthixd: learning mode was not started for user {uid}: {error}"
                 );
-                return;
+                return false;
             }
         }
     };
@@ -488,7 +488,9 @@ pub fn push_guard_state(link: &AdminLink, uid: u32, vault: &SharedVault, now: u6
             std::io::stderr(),
             "crypthixd: the decider was not told the learning state of user {uid}"
         );
+        return false;
     }
+    true
 }
 
 /// The start time of process `pid` in clock ticks (field 22 of `/proc/PID/stat`), which with the
