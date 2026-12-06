@@ -96,11 +96,16 @@ pub enum ProtectedAction {
     /// A per-program exception of the guard that lowers the weight of the program's behaviour
     /// signals (A16): it loosens, so it needs presence. The program is in key -6.
     GuardException,
+    /// A change of the accepted `guard.toml` (A8): the levels and budgets of the response
+    /// playbook. It can loosen them, so it needs presence. Key -9 is the hash of the new text,
+    /// key -10 the hash of the one before (all absent for none). Written as an approval (kind
+    /// 18), never as a policy change, so the policy hash of M-7 never reads it.
+    GuardSettings,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -116,6 +121,7 @@ impl ProtectedAction {
         Self::ShortenRetention,
         Self::BackendRetention,
         Self::GuardException,
+        Self::GuardSettings,
     ];
 
     /// The code in a log entry and on the API.
@@ -137,6 +143,7 @@ impl ProtectedAction {
             Self::ShortenRetention => 13,
             Self::BackendRetention => 14,
             Self::GuardException => 15,
+            Self::GuardSettings => 16,
         }
     }
 
@@ -175,6 +182,7 @@ impl ProtectedAction {
             Self::ShortenRetention => "shorten-retention",
             Self::BackendRetention => "backend-retention",
             Self::GuardException => "guard-exception",
+            Self::GuardSettings => "guard-settings",
         }
     }
 }
@@ -775,7 +783,7 @@ mod tests {
         let mut bytes = bad.encode().expect("encodes");
         // Key -1 holds the action code at bytes[2]; 0x0f is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 16;
+        bytes[2] = 17;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
@@ -797,7 +805,11 @@ mod tests {
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(16), None);
+        assert_eq!(ProtectedAction::from_code(17), None);
+        assert_eq!(
+            ProtectedAction::from_code(16),
+            Some(ProtectedAction::GuardSettings)
+        );
         assert_eq!(
             ProtectedAction::from_code(15),
             Some(ProtectedAction::GuardException)
@@ -805,7 +817,7 @@ mod tests {
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 15);
+        assert_eq!(codes.len(), 16);
     }
 
     fn taint_record(action: ProtectedAction, taint: TaintSet) -> AdminRecord {
@@ -1076,6 +1088,19 @@ mod tests {
         let line =
             describe_admin(KIND_GUARD_ALERT, &state.encode().expect("encodes")).expect("described");
         assert_eq!(line, "GuardAlert learning mode from 5, 1 exceptions");
+    }
+
+    #[test]
+    fn a_guard_settings_change_needs_presence_and_names_the_text_by_its_hash() {
+        assert!(ProtectedAction::GuardSettings.requires_presence());
+        let mut r = record();
+        r.action = ProtectedAction::GuardSettings;
+        r.policy = Some([4; 32]);
+        r.previous_policy = Some([3; 32]);
+        let bytes = r.encode().expect("encodes");
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
+        let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
+        assert!(line.starts_with("Approval guard-settings"), "{line}");
     }
 
     #[test]

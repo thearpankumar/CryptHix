@@ -963,7 +963,8 @@ fn admin_seeds(out: &mut Vec<Seed>) {
     for (name, bytes) in [
         ("approval", full.clone()),
         ("once-no-presence", record(9, 0, false)),
-        ("unknown-action", record(16, 1, false)),
+        ("unknown-action", record(17, 1, false)),
+        ("guard-settings", record(16, 1, false)),
         ("taint-set", taint(10, 0, &[1, 2], false)),
         ("taint-review-empty", taint(11, 1, &[], false)),
         ("taint-whole-vault", taint(10, 0, &[], true)),
