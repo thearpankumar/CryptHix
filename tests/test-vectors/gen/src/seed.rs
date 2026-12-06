@@ -1154,7 +1154,7 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
     learning.extend(be32(1000));
     let mut guard_status = vec![17];
     guard_status.extend(be32(1000));
-    for (name, bytes) in [
+    for (name, bytes) in playbook_message_seeds().into_iter().chain([
         ("guard-set", guard_set),
         ("guard-set-over", guard_set_over),
         ("guard-status", guard_status),
@@ -1173,7 +1173,7 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
         ("prepare-revoke", prepare_revoke),
         ("restore", restore),
         ("taint", taint),
-    ] {
+    ]) {
         let mut long = bytes.clone();
         long.push(0);
         let cut = bytes[..bytes.len() - 1].to_vec();
@@ -1185,6 +1185,39 @@ fn admin_channel_seeds(out: &mut Vec<Seed>) {
             });
         }
     }
+}
+
+/// The admin channel's messages of the response playbook (A8): an unfreeze of one tree, a new
+/// guard.toml, the accepted hash, a withdrawal of a program's approvals and the status.
+fn playbook_message_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let be32 = |n: u32| n.to_be_bytes().to_vec();
+    let mut unfreeze = vec![21];
+    unfreeze.extend(be32(1000));
+    unfreeze.extend(be32(4242));
+    unfreeze.push(1);
+    unfreeze.extend_from_slice(&[6; 32]);
+    unfreeze.push(1);
+    let mut prepare_guard = vec![22];
+    prepare_guard.extend(be32(1000));
+    prepare_guard.extend(be32(4242));
+    prepare_guard.extend_from_slice(&[0, 10]);
+    prepare_guard.extend_from_slice(b"[playbook]");
+    let mut guard_config = vec![23];
+    guard_config.extend(be32(1000));
+    guard_config.push(1);
+    guard_config.extend_from_slice(&[2; 32]);
+    let mut withdraw = vec![24];
+    withdraw.extend(be32(1000));
+    withdraw.extend_from_slice(&[5; 32]);
+    let mut playbook_status = vec![25];
+    playbook_status.extend(be32(1000));
+    vec![
+        ("unfreeze", unfreeze),
+        ("prepare-guard", prepare_guard),
+        ("guard-config", guard_config),
+        ("prepare-withdraw", withdraw),
+        ("playbook-status", playbook_status),
+    ]
 }
 
 /// The seeds of the API target: the requests, the answers a caller reads and the messages between

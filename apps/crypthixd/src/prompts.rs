@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use crypthix_guard::playbook::{Action, Config as PlaybookConfig, Gate, Op, Playbook};
 use crypthix_guard::{Guard, Status as GuardStatus, Subject, Touch};
 use crypthix_log::{
-    DenySummary, OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_ROTATE,
-    OP_RESPONSE_THROTTLE, TaintSet,
+    DenySummary, OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_REVOKE,
+    OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, TaintSet,
 };
 use crypthix_policy::agent::{Feed, FeedEntry};
 use crypthix_policy::denylog::{Denial, DenyAggregator};
@@ -274,6 +274,75 @@ impl PromptState {
         }
     }
 
+    /// What the playbook holds against each scope now: the vault, then each tree, with its level
+    /// and the seconds left of its cooldown. Hashes and numbers only (A8).
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the playbook, which is a bug.
+    #[must_use]
+    pub fn playbook_status(&self) -> Vec<crypthix_guard::playbook::ScopeStatus> {
+        let now = (self.wall)();
+        self.playbook
+            .lock()
+            .expect("the playbook is not poisoned")
+            .status(now)
+    }
+
+    /// Lifts the freeze of one tree (`Some`) or of the vault and every tree (`None`), after the
+    /// key holder saw presence and logged it (W29). False when nothing was frozen there.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the playbook, which is a bug.
+    pub fn unfreeze(&self, scope: Option<[u8; 32]>) -> bool {
+        let now = (self.wall)();
+        let mut playbook = self.playbook.lock().expect("the playbook is not poisoned");
+        match scope {
+            Some(key) => playbook.unfreeze_tree(&key, now),
+            None => playbook.unfreeze_vault(now),
+        }
+    }
+
+    /// Whether this tree (or program) is frozen on its own, whatever the vault is.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the playbook, which is a bug.
+    #[must_use]
+    pub fn identity_frozen_alone(&self, tree: Option<[u8; 32]>, program: [u8; 32]) -> bool {
+        self.playbook
+            .lock()
+            .expect("the playbook is not poisoned")
+            .is_frozen_alone(tree, program)
+    }
+
+    /// The numbers of the ladder in force.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the playbook, which is a bug.
+    #[must_use]
+    pub fn playbook_config(&self) -> PlaybookConfig {
+        self.playbook
+            .lock()
+            .expect("the playbook is not poisoned")
+            .config()
+            .to_owned()
+    }
+
+    /// Puts the accepted `guard.toml` numbers in force; what is frozen stays frozen.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the playbook, which is a bug.
+    pub fn reconfigure(&self, config: PlaybookConfig) {
+        self.playbook
+            .lock()
+            .expect("the playbook is not poisoned")
+            .reconfigure(config);
+    }
+
     /// Lets the playbook act on an alert: what it decides is applied at once in memory and
     /// counted as a summary for the log, where the key holder pins the snapshot of a freeze in
     /// the same commit (FS-87).
@@ -303,8 +372,9 @@ impl PromptState {
                 Action::FreezeTree { key } => (OP_RESPONSE_FREEZE_TREE, key),
                 Action::FreezeVault => (OP_RESPONSE_FREEZE_VAULT, subject.program),
                 Action::Rotate => (OP_RESPONSE_ROTATE, subject.program),
-                // Revocation is not applied by anything yet, so no summary may say it was.
-                Action::Revoke { .. } => continue,
+                // The summary asks the key holder to withdraw the program's approvals; it logs
+                // the revocation only when it applied it, so no entry says what did not happen.
+                Action::Revoke { program } => (OP_RESPONSE_REVOKE, program),
             };
             self.responses.record(
                 &Denial {
@@ -590,5 +660,84 @@ mod tests {
                 .any(|s| s.program == [0; 32] && s.path == [0; 32]),
             "the denials did overflow into the anonymous summary"
         );
+    }
+
+    fn canary_alert(program: u8) -> crypthix_guard::Alert {
+        crypthix_guard::Alert {
+            crossing: crypthix_guard::Crossing {
+                subject: Subject {
+                    program: [program; 32],
+                    device: 1,
+                    inode: 1,
+                    start_ticks: 1,
+                    tree: None,
+                },
+                signal: crypthix_guard::Signal::CanaryRead,
+                score: 1000,
+                immediate: true,
+            },
+            at: 0,
+            suppressed: 0,
+            learning: false,
+        }
+    }
+
+    #[test]
+    fn an_unfreeze_lifts_one_tree_or_the_vault_and_the_status_shows_it_without_a_path() {
+        let state = PromptState::with_clocks(Box::new(|| 5), Box::new(|| 1_800_000_000));
+        assert_eq!(state.playbook_status().len(), 0);
+        state.respond_to(&canary_alert(1), &[9; 32]);
+        state.respond_to(&canary_alert(2), &[9; 32]);
+        let shown = state.playbook_status();
+        assert_eq!(shown.len(), 2);
+        assert!(
+            !state.unfreeze(Some([7; 32])),
+            "nothing frozen under that hash"
+        );
+        assert!(state.unfreeze(Some([1; 32])));
+        assert_eq!(state.playbook_status().len(), 2, "one frozen, one quiet");
+        assert!(state.unfreeze(None));
+        assert!(
+            state
+                .playbook_status()
+                .iter()
+                .all(|s| s.level == crypthix_guard::playbook::Level::Alert),
+            "only quiet periods are left"
+        );
+        assert!(!state.unfreeze(None), "nothing is frozen now");
+    }
+
+    #[test]
+    fn an_emergency_revoke_is_counted_as_a_summary_for_the_key_holder_to_apply() {
+        let state = PromptState::with_clocks(Box::new(|| 5), Box::new(|| 1_800_000_000));
+        for n in 1..=3 {
+            state.respond_to(&canary_alert(n), &[9; 32]);
+        }
+        let mut behaviour = canary_alert(4);
+        behaviour.crossing.signal = crypthix_guard::Signal::MassWrites;
+        behaviour.crossing.score = 500;
+        behaviour.crossing.immediate = false;
+        state.respond_to(&behaviour, &[9; 32]);
+        let operations: Vec<u8> = state
+            .take_summaries_at(u64::MAX / 2)
+            .iter()
+            .map(|s| s.operation)
+            .collect();
+        assert!(
+            operations.contains(&crypthix_log::OP_RESPONSE_REVOKE),
+            "{operations:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_configuration_changes_the_ladder_and_keeps_what_is_frozen() {
+        let state = PromptState::with_clocks(Box::new(|| 5), Box::new(|| 1_800_000_000));
+        state.respond_to(&canary_alert(1), &[9; 32]);
+        state.reconfigure(PlaybookConfig {
+            freeze_score: 400,
+            ..PlaybookConfig::default()
+        });
+        assert!(state.identity_frozen_alone(None, [1; 32]));
+        assert_eq!(state.playbook_status().len(), 1);
     }
 }

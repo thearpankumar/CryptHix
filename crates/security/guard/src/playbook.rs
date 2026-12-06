@@ -466,6 +466,13 @@ impl Playbook {
         self.is_frozen(&tree.unwrap_or(program))
     }
 
+    /// Whether `tree` (or `program` when it has none) is frozen on its own, whatever the vault
+    /// is: the one who unfreezes must not be what is frozen (W29).
+    #[must_use]
+    pub fn is_frozen_alone(&self, tree: Option<[u8; 32]>, program: [u8; 32]) -> bool {
+        self.frozen.contains_key(&tree.unwrap_or(program))
+    }
+
     /// The identities the playbook holds anything for (throttles, freezes, quiet periods).
     #[must_use]
     pub fn tracked(&self) -> usize {
@@ -856,5 +863,21 @@ mod tests {
         // Past the throttle (600 s): the next alert prunes them.
         p.on_alert(&behaviour(99, 100), 10 + 601);
         assert_eq!(p.tracked(), 0);
+    }
+
+    #[test]
+    fn being_frozen_alone_is_not_the_vault_being_frozen() {
+        let mut p = pb();
+        p.on_alert(&canary(1, None), 10);
+        assert!(p.is_frozen_alone(None, [1; 32]));
+        assert!(!p.is_frozen_alone(None, [2; 32]));
+        for n in 2..=3 {
+            p.on_alert(&canary(n, None), 11);
+        }
+        assert!(p.frozen().0);
+        assert!(
+            !p.is_frozen_alone(None, [77; 32]),
+            "only the vault is frozen for it"
+        );
     }
 }

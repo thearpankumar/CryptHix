@@ -239,6 +239,61 @@ pub enum AdminAsk {
         /// What it did.
         touch: ApiTouch,
     },
+    /// The check and the commit of an unfreeze (A8, W29): the decider checks that the process
+    /// `approver_pid` may answer for the user, is not in an agent's tree and is not itself
+    /// frozen, and that something is frozen under `scope`; with `commit` it lifts the freeze,
+    /// after the key holder saw presence and logged the unfreeze. The check answers with one
+    /// [`AdminReply::Summaries`] entry holding the hash of the approver's program.
+    Unfreeze {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The tree's hash, or none for the whole vault.
+        scope: Option<[u8; 32]>,
+        /// Whether to lift the freeze, not only to check.
+        commit: bool,
+    },
+    /// Check who proposes a new `guard.toml` (an approver outside every agent's tree) and that
+    /// `text` is one the guard accepts, and keep it for [`AdminAsk::GuardConfig`]; the answer is
+    /// [`AdminReply::Prepared`] with the hash of the text in `new_policy` and the hash of the
+    /// accepted one (zero for the defaults) in `old_policy` (A8).
+    PrepareGuard {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The text, at most [`MAX_NAME`] bytes.
+        text: Vec<u8>,
+    },
+    /// The hash of the `guard.toml` the log names as accepted (none: the safe defaults), pushed
+    /// at each unlock and after each change. The decider writes the text kept by
+    /// [`AdminAsk::PrepareGuard`] when its hash is `accepted`, and then loads the file held to
+    /// that hash; a file that is missing, does not match or does not read gives the defaults
+    /// and never fails open (A8).
+    GuardConfig {
+        /// The user.
+        uid: u32,
+        /// The accepted hash, if the log holds one.
+        accepted: Option<[u8; 32]>,
+    },
+    /// Work out the policy without the standing approvals of `program` (an emergency, A8): the
+    /// answer is [`AdminReply::Prepared`], or a refusal when the program is the user's own
+    /// command line or the key holder, or has nothing to withdraw. Written by
+    /// [`AdminAsk::CommitPolicy`] once the key holder has logged it.
+    PrepareWithdraw {
+        /// The user.
+        uid: u32,
+        /// The program, by hash.
+        program: [u8; 32],
+    },
+    /// What the playbook holds of `uid`'s scopes: one [`AdminReply::Summaries`] entry for each,
+    /// the vault first: a code (0 vault, 1 tree), the tree's hash (zero for the vault), the level
+    /// code and the seconds left (a big-endian u64). Hashes and numbers only, never a path.
+    PlaybookStatus {
+        /// The user.
+        uid: u32,
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -363,6 +418,21 @@ fn array(r: &mut Reader<'_>) -> Result<[u8; 32], InternalError> {
     r.take(32)?.try_into().map_err(|_| InternalError)
 }
 
+fn put_flag_hash(out: &mut Vec<u8>, hash: Option<&[u8; 32]>) {
+    out.push(u8::from(hash.is_some()));
+    if let Some(hash) = hash {
+        out.extend_from_slice(hash);
+    }
+}
+
+fn read_flag_hash(r: &mut Reader<'_>) -> Result<Option<[u8; 32]>, InternalError> {
+    if r.flag()? {
+        Ok(Some(array(r)?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn put_uid(out: &mut Vec<u8>, code: u8, uid: u32) {
     out.push(code);
     out.extend_from_slice(&uid.to_be_bytes());
@@ -405,6 +475,32 @@ fn put_guard_api(
     out.extend_from_slice(&start_ticks.to_be_bytes());
     out.extend_from_slice(path);
     out.push(touch.code());
+}
+
+/// The asks of the response playbook (A8), codes 21 to 25.
+fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError> {
+    Ok(match code {
+        21 => AdminAsk::Unfreeze {
+            uid: r.u32()?,
+            approver_pid: r.u32()?,
+            scope: read_flag_hash(r)?,
+            commit: r.flag()?,
+        },
+        22 => AdminAsk::PrepareGuard {
+            uid: r.u32()?,
+            approver_pid: r.u32()?,
+            text: r.bytes(MAX_NAME)?,
+        },
+        23 => AdminAsk::GuardConfig {
+            uid: r.u32()?,
+            accepted: read_flag_hash(r)?,
+        },
+        24 => AdminAsk::PrepareWithdraw {
+            uid: r.u32()?,
+            program: array(r)?,
+        },
+        _ => AdminAsk::PlaybookStatus { uid: r.u32()? },
+    })
 }
 
 fn read_guard_api(r: &mut Reader<'_>) -> Result<AdminAsk, InternalError> {
@@ -477,6 +573,35 @@ impl AdminAsk {
             AdminAsk::GuardSet { uid, hashes } => put_guard_set(&mut out, *uid, hashes)?,
             AdminAsk::GuardStatus { uid } => put_uid(&mut out, 17, *uid),
             AdminAsk::GuardLearning { uid } => put_uid(&mut out, 19, *uid),
+            AdminAsk::Unfreeze {
+                uid,
+                approver_pid,
+                scope,
+                commit,
+            } => {
+                put_uid(&mut out, 21, *uid);
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+                put_flag_hash(&mut out, scope.as_ref());
+                out.push(u8::from(*commit));
+            }
+            AdminAsk::PrepareGuard {
+                uid,
+                approver_pid,
+                text,
+            } => {
+                put_uid(&mut out, 22, *uid);
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+                put_bytes(&mut out, text, MAX_NAME)?;
+            }
+            AdminAsk::GuardConfig { uid, accepted } => {
+                put_uid(&mut out, 23, *uid);
+                put_flag_hash(&mut out, accepted.as_ref());
+            }
+            AdminAsk::PrepareWithdraw { uid, program } => {
+                put_uid(&mut out, 24, *uid);
+                out.extend_from_slice(program);
+            }
+            AdminAsk::PlaybookStatus { uid } => put_uid(&mut out, 25, *uid),
             AdminAsk::GuardApi {
                 uid,
                 pid,
@@ -650,6 +775,7 @@ impl AdminAsk {
             }
             19 => AdminAsk::GuardLearning { uid: r.u32()? },
             20 => read_guard_api(&mut r)?,
+            code @ 21..=25 => read_playbook(code, &mut r)?,
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -844,6 +970,46 @@ mod tests {
             operation: 5,
             changed: b"src/b.rs, src/c.rs".to_vec(),
         }
+    }
+
+    fn playbook_asks() -> Vec<AdminAsk> {
+        vec![
+            AdminAsk::Unfreeze {
+                uid: 3,
+                approver_pid: 31,
+                scope: None,
+                commit: false,
+            },
+            AdminAsk::Unfreeze {
+                uid: 3,
+                approver_pid: 31,
+                scope: Some([6; 32]),
+                commit: true,
+            },
+            AdminAsk::PrepareGuard {
+                uid: 3,
+                approver_pid: 31,
+                text: b"[playbook]\nfreeze_score = 250\n".to_vec(),
+            },
+            AdminAsk::PrepareGuard {
+                uid: 3,
+                approver_pid: 31,
+                text: vec![b'#'; MAX_NAME],
+            },
+            AdminAsk::GuardConfig {
+                uid: 3,
+                accepted: None,
+            },
+            AdminAsk::GuardConfig {
+                uid: 3,
+                accepted: Some([2; 32]),
+            },
+            AdminAsk::PrepareWithdraw {
+                uid: 3,
+                program: [5; 32],
+            },
+            AdminAsk::PlaybookStatus { uid: 3 },
+        ]
     }
 
     fn asks() -> Vec<AdminAsk> {
@@ -1056,7 +1222,7 @@ mod tests {
 
     #[test]
     fn every_message_has_one_reading_and_no_prefix_or_extra_byte_decodes() {
-        for ask in asks() {
+        for ask in asks().into_iter().chain(playbook_asks()) {
             let good = ask.encode().expect("fits");
             assert_eq!(AdminAsk::decode(&good).as_ref(), Ok(&ask));
             for n in 0..good.len() {
