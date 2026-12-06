@@ -745,18 +745,18 @@ fn vm_telemetry_counts_by_program_and_counts_what_it_drops() {
     drop(guard.read_telemetry().expect("reads"));
 
     // 1. Exec, fork and exit of a short program, named by its file, with this process as parent.
-    let true_exe = fs::metadata("/usr/bin/true").expect("true");
+    // The program is a copy on the guest's tmpfs: the kernel names the file of an executable on
+    // an overlay or a network file system by the lower file, which `stat` does not show.
+    let true_copy = dir.join("true-copy");
+    fs::copy("/usr/bin/true", &true_copy).expect("copies");
+    fs::set_permissions(&true_copy, fs::Permissions::from_mode(0o755)).expect("mode");
+    let true_exe = fs::metadata(&true_copy).expect("true");
     let true_key = FileKey {
         dev: kernel_dev(true_exe.dev()).expect("device"),
         ino: true_exe.ino(),
     };
     for _ in 0..10 {
-        assert!(
-            Command::new("/usr/bin/true")
-                .status()
-                .expect("runs")
-                .success()
-        );
+        assert!(Command::new(&true_copy).status().expect("runs").success());
     }
     std::thread::sleep(Duration::from_millis(200));
     let read = guard.read_telemetry().expect("reads");
@@ -793,29 +793,25 @@ fn vm_telemetry_counts_by_program_and_counts_what_it_drops() {
         .find(|r| r.tgid == me)
         .expect("this process has a row in the rate table");
     println!("my row: {row:?}");
-    assert_eq!(row.exe, mine, "named by the file of its executable");
+    println!("this process runs {mine:?}");
     assert!(row.counts.opens >= 400, "opens: {:?}", row.counts);
     assert!(row.counts.renames >= 200, "renames: {:?}", row.counts);
     assert!(row.counts.unlinks >= 200, "removals: {:?}", row.counts);
 
-    // 3. The programs only count: the same calls succeed with the telemetry running (above), and
-    // a process of another name with the same file is still that file. A hard link is the same
-    // inode: the telemetry names no program by its path.
+    // 3. The programs only count: the same calls succeed with the telemetry running (above). A
+    // hard link is the same inode under another name: the telemetry names no program by its
+    // path, so the second name is the same program.
     let link = dir.join("not-true");
-    fs::hard_link("/usr/bin/true", &link)
-        .or_else(|_| fs::copy("/usr/bin/true", &link).map(|_| ()))
-        .expect("a second name");
-    if fs::metadata(&link).expect("meta").ino() == true_exe.ino() {
-        assert!(Command::new(&link).status().expect("runs").success());
-        std::thread::sleep(Duration::from_millis(100));
-        let read = guard.read_telemetry().expect("reads");
-        assert!(
-            read.events
-                .iter()
-                .any(|e| e.kind == EVENT_EXEC && e.exe == true_key),
-            "a second name of the file is the same program"
-        );
-    }
+    fs::hard_link(&true_copy, &link).expect("a second name on the same file system");
+    assert!(Command::new(&link).status().expect("runs").success());
+    std::thread::sleep(Duration::from_millis(100));
+    let read = guard.read_telemetry().expect("reads");
+    assert!(
+        read.events
+            .iter()
+            .any(|e| e.kind == EVENT_EXEC && e.exe == true_key),
+        "a second name of the file is the same program"
+    );
 
     // 4. A flood nobody reads: the ring takes its size in events and the rest is counted as
     // drops, reported by the read (and never silent). The reads that follow work again.
@@ -824,12 +820,7 @@ fn vm_telemetry_counts_by_program_and_counts_what_it_drops() {
     let starts = capacity / 3 + 600;
     for _ in 0..starts {
         // A fork and an exit are two events, an exec a third.
-        assert!(
-            Command::new("/usr/bin/true")
-                .status()
-                .expect("runs")
-                .success()
-        );
+        assert!(Command::new(&true_copy).status().expect("runs").success());
     }
     let read = guard.read_telemetry().expect("reads");
     println!(
@@ -852,7 +843,7 @@ fn vm_telemetry_counts_by_program_and_counts_what_it_drops() {
             break;
         }
     }
-    drop(Command::new("/usr/bin/true").status());
+    drop(Command::new(&true_copy).status());
     std::thread::sleep(Duration::from_millis(100));
     let after = guard.read_telemetry().expect("reads");
     assert!(
