@@ -41,6 +41,10 @@ pub const OP_RESPONSE_REVOKE: u8 = 25;
 /// The operation code of a summary that counts the times the BPF guard was lost: the hardening
 /// mode went from Full to Degraded (O4, M-28, v0.65). `program` and `path` are zero.
 pub const OP_GUARD_LOST: u8 = 26;
+/// The operation code of a summary that counts the notices the webhook outbox dropped (M4, M-31,
+/// v0.70): `count` is the number dropped, `since` and `until` the Unix seconds of the first and
+/// the last report, `program` and `path` are zero. Kept here and nowhere else.
+pub const OP_NOTIFY_DROPS: u8 = 27;
 /// The operation code of a summary that counts an agent tree's writes to a lockfile (M-6)
 /// instead of denials: a guard signal.
 pub const OP_SIGNAL_LOCKFILE: u8 = 7;
@@ -668,6 +672,12 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
             if kind == KIND_GUARD_ALERT
                 && let Ok(d) = DenySummary::decode(details)
             {
+                if d.operation == OP_NOTIFY_DROPS {
+                    return Some(format!(
+                        "{} notices dropped before they were sent from {} to {}",
+                        d.count, d.since, d.until
+                    ));
+                }
                 let Some(what) = summary_text(d.operation) else {
                     return Some(format!(
                         "{} losses of the BPF guard from {} to {}",
@@ -1073,6 +1083,34 @@ mod tests {
         );
         s.tree.push([8; 32]);
         assert_eq!(s.encode(), Err(FormatError::Limit));
+    }
+
+    /// M-31, v0.70: the notifier's drops are one summary of operation 27, with no program, no
+    /// path and no destination, so the log says that notices were lost and how many, and the
+    /// operation code is kept here and nowhere else.
+    #[test]
+    fn a_summary_of_dropped_notices_is_described_without_a_program_or_a_path() {
+        let bytes = DenySummary {
+            program: [0; 32],
+            path: [0; 32],
+            operation: OP_NOTIFY_DROPS,
+            count: 12,
+            since: 100,
+            until: 160,
+            tree: Vec::new(),
+        }
+        .encode()
+        .expect("encodes");
+        let line = describe_admin(KIND_GUARD_ALERT, &bytes).expect("described");
+        assert_eq!(OP_NOTIFY_DROPS, 27);
+        assert!(
+            line.starts_with("12 notices dropped before they were sent"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("program") && !line.contains("path"),
+            "{line}"
+        );
     }
 
     #[test]
