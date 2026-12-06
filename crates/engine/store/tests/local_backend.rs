@@ -293,7 +293,7 @@ fn only_a_share_slot_is_replaced_and_every_other_file_is_written_once() {
 }
 
 #[test]
-fn only_a_shard_is_deleted_a_root_and_the_other_files_never_are() {
+fn only_a_shard_and_a_slot_are_deleted_a_root_and_the_other_files_never_are() {
     // FS-80: a root sequence is never reused, so a delete of one must not succeed.
     let (b, _) = backend("delete-refused");
     let key = root(4);
@@ -308,7 +308,11 @@ fn only_a_shard_is_deleted_a_root_and_the_other_files_never_are() {
         b.get(&key, all(), ReadMode::Cached).as_deref(),
         Ok(&b"signed root"[..])
     );
-    assert_eq!(b.delete(&slot(1)), Err(BackendError::Unsupported));
+    // A share slot is deleted (a TPM slot taken away), once; the second delete finds nothing.
+    let _ = b.put(&slot(1), b"a slot", PutMode::IfAbsent).expect("put");
+    assert_eq!(b.delete(&slot(1)), Ok(DeleteOutcome::Deleted));
+    assert_eq!(b.delete(&slot(1)), Ok(DeleteOutcome::NotFound));
+    assert!(b.get(&slot(1), all(), ReadMode::Cached).is_err());
 }
 
 #[test]
