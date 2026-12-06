@@ -43,11 +43,14 @@ pub enum Signal {
     MassDeletes,
     /// A7, S3: files whose first bytes changed from a known format to high-entropy data.
     MagicChange,
+    /// O6: a program's processes started far more processes and programs in a minute than is
+    /// normal (context from the kernel's telemetry, never an alert of the vault's own).
+    MassSpawns,
 }
 
 impl Signal {
     /// Every signal.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::CanaryRead,
         Self::CanaryChanged,
         Self::HoneyKeyUsed,
@@ -65,6 +68,7 @@ impl Signal {
         Self::MassRenames,
         Self::MassDeletes,
         Self::MagicChange,
+        Self::MassSpawns,
     ];
 
     /// The points the signal adds to a program's score. A signal the vision says has almost no
@@ -85,7 +89,7 @@ impl Signal {
             Self::EntropyRewrite => 30,
             Self::MassReads => 20,
             Self::LockfileWrite | Self::ManifestWrite => 15,
-            Self::RepeatedDenials | Self::MassWrites => 10,
+            Self::RepeatedDenials | Self::MassWrites | Self::MassSpawns => 10,
         }
     }
 
@@ -117,6 +121,7 @@ impl Signal {
                 | Self::MassRenames
                 | Self::MassDeletes
                 | Self::MagicChange
+                | Self::MassSpawns
         )
     }
 
@@ -153,6 +158,7 @@ impl Signal {
                 | Self::MassRenames
                 | Self::MassDeletes
                 | Self::MagicChange
+                | Self::MassSpawns
                 | Self::RepeatedDenials
         )
     }
@@ -203,6 +209,7 @@ mod tests {
             Signal::MassRenames,
             Signal::MassDeletes,
             Signal::MagicChange,
+            Signal::MassSpawns,
         ] {
             assert!(!signal.immediate(), "{signal:?}");
             assert!(
@@ -250,6 +257,7 @@ mod tests {
         assert_eq!(Signal::MassRenames.alert_code(), 16);
         assert_eq!(Signal::MassDeletes.alert_code(), 17);
         assert_eq!(Signal::MagicChange.alert_code(), 18);
+        assert_eq!(Signal::MassSpawns.alert_code(), 20, "any other");
         for signal in [
             Signal::SteeringWrite,
             Signal::LockfileWrite,

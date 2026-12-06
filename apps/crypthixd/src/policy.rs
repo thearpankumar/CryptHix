@@ -616,6 +616,7 @@ impl PolicyDecision {
                         opens: rates.tree.opens,
                         renames: rates.tree.renames,
                         removals: rates.tree.unlinks,
+                        spawns: rates.spawns,
                     },
                     identity.program.hash.as_bytes(),
                 );
@@ -1683,6 +1684,59 @@ mod tests {
         assert!(
             summaries.iter().any(|s| (13..=20).contains(&s.operation)),
             "an alert: {summaries:?}"
+        );
+    }
+
+    /// The forks and execs of a program (exec, fork and exit events of the helper's ring) reach
+    /// its score by the identity the daemon read, with the floor and the cap of the metric: a
+    /// flood that lasts is an alert of its own signal, a count under the floor is nothing, and
+    /// a process whose file or start time does not check out scores nothing (O6, M-148).
+    #[test]
+    fn a_flood_of_forks_and_execs_reaches_the_guard_by_identity_and_a_busy_build_does_not() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let minute = Arc::new(AtomicU64::new(1_000));
+        let clock = Arc::clone(&minute);
+        let prompts = Arc::new(PromptState::with_clocks(
+            Box::new(|| 0),
+            Box::new(move || clock.load(Ordering::Relaxed)),
+        ));
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let child = sleeper();
+        let (floor, _, ceiling) = crypthix_guard::behaviour::Metric::ProcSpawns.limits();
+        let mut build = rates_of(&decision, &child, 0);
+        build.spawns = floor;
+        let mut storm = build;
+        storm.spawns = ceiling + 1;
+        for _ in 0..3 {
+            assert_eq!(
+                decision.feed_telemetry(&snapshot_of(build), my_uid()),
+                (1, 0)
+            );
+            minute.fetch_add(60, Ordering::Relaxed);
+        }
+        assert!(
+            prompts.take_summaries_at(u64::MAX / 2).is_empty(),
+            "a build"
+        );
+        let mut other_file = storm;
+        other_file.exe.ino += 1;
+        assert_eq!(
+            decision.feed_telemetry(&snapshot_of(other_file), my_uid()),
+            (0, 1),
+            "a file that is not the process's scores nothing"
+        );
+        for _ in 0..12 {
+            assert_eq!(
+                decision.feed_telemetry(&snapshot_of(storm), my_uid()),
+                (1, 0)
+            );
+            minute.fetch_add(60, Ordering::Relaxed);
+        }
+        let summaries = prompts.take_summaries_at(u64::MAX / 2);
+        assert!(
+            summaries.iter().any(|s| s.operation == 20),
+            "an alert of the signal that spawns raise (any other, 20): {summaries:?}"
         );
     }
 

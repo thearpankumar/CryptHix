@@ -69,6 +69,9 @@ pub enum Observation {
         renames: u32,
         /// Removals.
         removals: u32,
+        /// Processes started and programs run by the program's own processes (forks and
+        /// execs).
+        spawns: u32,
     },
 }
 
@@ -94,11 +97,13 @@ pub enum Metric {
     ProcRenames,
     /// Removals by a program and its tree anywhere on the machine (O6).
     ProcRemovals,
+    /// Processes started and programs run (forks and execs) by a program's own processes (O6).
+    ProcSpawns,
 }
 
 impl Metric {
     /// Every metric.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Reads,
         Self::Writes,
         Self::Renames,
@@ -108,6 +113,7 @@ impl Metric {
         Self::ProcOpens,
         Self::ProcRenames,
         Self::ProcRemovals,
+        Self::ProcSpawns,
     ];
 
     /// The limit a window may reach with no baseline, the multiple of a settled baseline that is
@@ -122,6 +128,10 @@ impl Metric {
             Self::FormatChanges => (3, 0, 50),
             Self::ProcOpens => (30_000, MULTIPLE, 600_000),
             Self::ProcRenames | Self::ProcRemovals => (3_000, MULTIPLE, 30_000),
+            // The helper reads at most 4,096 events a pass, so a count cannot pass that: the
+            // ceiling is the cap, and a build that starts a process for each file stays under
+            // the floor.
+            Self::ProcSpawns => (2_000, MULTIPLE, 4_000),
         }
     }
 
@@ -133,6 +143,7 @@ impl Metric {
             Self::Writes => Signal::MassWrites,
             Self::Renames | Self::ProcRenames => Signal::MassRenames,
             Self::Removals | Self::ProcRemovals => Signal::MassDeletes,
+            Self::ProcSpawns => Signal::MassSpawns,
             Self::HighBlocks => Signal::EntropyRewrite,
             Self::FormatChanges => Signal::MagicChange,
         }
@@ -155,8 +166,8 @@ pub struct Raised {
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     window: u64,
-    current: [u32; 9],
-    base: [u32; 9],
+    current: [u32; Metric::ALL.len()],
+    base: [u32; Metric::ALL.len()],
     settled: u32,
     raised: u16,
     hard: u16,
@@ -167,8 +178,8 @@ impl Entry {
     fn new(window: u64, now: u64) -> Self {
         Self {
             window,
-            current: [0; 9],
-            base: [0; 9],
+            current: [0; Metric::ALL.len()],
+            base: [0; Metric::ALL.len()],
             settled: 0,
             raised: 0,
             hard: 0,
@@ -201,7 +212,7 @@ impl Entry {
         if active {
             self.settled = self.settled.saturating_add(1);
         }
-        self.current = [0; 9];
+        self.current = [0; Metric::ALL.len()];
         self.raised = 0;
         self.hard = 0;
         self.window = window;
@@ -263,20 +274,21 @@ impl Behaviour {
         entry.roll(now / WINDOW_SECONDS);
         entry.last_seen = entry.last_seen.max(now);
         // The count each metric gains, in the order of `Metric::ALL`.
-        let adds: [u32; 9] = match what {
-            Observation::Read => [1, 0, 0, 0, 0, 0, 0, 0, 0],
-            Observation::Write => [0, 1, 0, 0, 0, 0, 0, 0, 0],
+        let adds: [u32; Metric::ALL.len()] = match what {
+            Observation::Read => [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            Observation::Write => [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
             Observation::Data {
                 high,
                 magic_changed,
-            } => [0, 0, 0, 0, high, u32::from(magic_changed), 0, 0, 0],
-            Observation::Rename => [0, 0, 1, 0, 0, 0, 0, 0, 0],
-            Observation::Remove => [0, 0, 0, 1, 0, 0, 0, 0, 0],
+            } => [0, 0, 0, 0, high, u32::from(magic_changed), 0, 0, 0, 0],
+            Observation::Rename => [0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            Observation::Remove => [0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
             Observation::Process {
                 opens,
                 renames,
                 removals,
-            } => [0, 0, 0, 0, 0, 0, opens, renames, removals],
+                spawns,
+            } => [0, 0, 0, 0, 0, 0, opens, renames, removals, spawns],
         };
         let mut out = Vec::new();
         for (metric, add) in Metric::ALL.into_iter().zip(adds) {
@@ -603,7 +615,33 @@ mod tests {
             opens,
             renames,
             removals,
+            spawns: 0,
         }
+    }
+
+    /// The forks and execs of the telemetry are a metric of their own, with a floor a build
+    /// stays under and a ceiling that one pass of the helper can reach (O6).
+    #[test]
+    fn spawns_are_a_metric_of_their_own() {
+        let mut b = Behaviour::new();
+        let (floor, _, hard) = Metric::ProcSpawns.limits();
+        let spawn = |n| Observation::Process {
+            opens: 0,
+            renames: 0,
+            removals: 0,
+            spawns: n,
+        };
+        assert_eq!(b.observe(id(6), spawn(floor), 100), none(), "at the floor");
+        assert_eq!(
+            b.observe(id(6), spawn(1), 100),
+            [Raised {
+                signal: Signal::MassSpawns,
+                hard: false
+            }]
+        );
+        assert!(b.observe(id(6), spawn(hard), 101).iter().any(|r| r.hard));
+        // Not the vault's own counts: none of the other metrics moved.
+        assert_eq!(b.baseline(&id(6), Metric::Reads), Some(0));
     }
 
     /// What the machine's telemetry counts has floors far above the vault's own: a build that

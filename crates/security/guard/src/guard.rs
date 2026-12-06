@@ -54,7 +54,7 @@ pub struct Status {
     pub programs: u32,
 }
 
-/// Opens, renames and removals the telemetry counted for one program's tree in an interval.
+/// Opens, renames, removals and spawns the telemetry counted for one program's tree in an interval.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct ProcessCounts {
     /// Files opened.
@@ -63,6 +63,8 @@ pub struct ProcessCounts {
     pub renames: u32,
     /// Removals.
     pub removals: u32,
+    /// Processes started and programs run (forks and execs) by the program's own processes.
+    pub spawns: u32,
 }
 
 /// The guard of one vault.
@@ -216,6 +218,7 @@ impl Guard {
                 opens: counts.opens,
                 renames: counts.renames,
                 removals: counts.removals,
+                spawns: counts.spawns,
             },
             now,
         ) {
@@ -681,6 +684,7 @@ mod tests {
             opens: 20_000,
             renames: 100,
             removals: 100,
+            spawns: 100,
         };
         assert!(guard.telemetry(who(1), quiet, 100).is_none());
         assert_eq!(
@@ -692,6 +696,7 @@ mod tests {
             opens: 700_000,
             renames: 40_000,
             removals: 40_000,
+            spawns: 0,
         };
         let alert = guard.telemetry(who(2), flood, 100).expect("a flood alerts");
         assert_eq!(alert.crossing.subject, who(2));
@@ -712,6 +717,7 @@ mod tests {
             opens: 700_000,
             renames: 40_000,
             removals: 40_000,
+            spawns: 0,
         };
         let mut seen = 0;
         for minute in 0..10 {
@@ -734,8 +740,44 @@ mod tests {
             opens: 700_000,
             renames: 40_000,
             removals: 40_000,
+            spawns: 0,
         };
         let alert = guard.telemetry(who(2), flood, 100).expect("alert");
         assert!(alert.learning && !alert.escalates());
+    }
+
+    /// The forks and execs of a program reach its context score by its identity (O6, M-148):
+    /// a build under the floor leaves nothing, a program past it alerts once the flood lasts,
+    /// as context that never escalates, and the same count by another file is another score.
+    #[test]
+    fn spawns_are_context_by_program_identity_under_a_floor_and_a_cap() {
+        use crate::behaviour::Metric;
+        let (floor, _, ceiling) = Metric::ProcSpawns.limits();
+        assert!(
+            ceiling < 4_096,
+            "the helper reads 4,096 events a pass: a higher ceiling is never reached"
+        );
+        let mut guard = Guard::new();
+        let under = ProcessCounts {
+            spawns: floor,
+            ..ProcessCounts::default()
+        };
+        assert!(guard.telemetry(who(1), under, 100).is_none());
+        assert_eq!(guard.status().programs, 0, "a busy build leaves no score");
+        let over = ProcessCounts {
+            spawns: ceiling + 1,
+            ..ProcessCounts::default()
+        };
+        let alerts: Vec<_> = (0..12)
+            .filter_map(|minute| guard.telemetry(who(2), over, 100 + minute * 60))
+            .collect();
+        assert!(!alerts.is_empty(), "a fork flood that lasts alerts");
+        for alert in &alerts {
+            assert!(alert.context && !alert.escalates(), "context only");
+            assert_eq!(alert.crossing.signal, Signal::MassSpawns);
+            assert_eq!(alert.crossing.subject, who(2), "by the program's identity");
+        }
+        // The same count by another file is its own score and starts from nothing.
+        assert!(guard.telemetry(who(3), over, 100).is_none());
     }
 }
