@@ -145,7 +145,7 @@ fn plant(rig: &Rig, opened: &mut Opened, record: &SnapshotRecord) {
         created_at: record.created_at,
         origin: record.origin,
     });
-    let log = draft(snapshot_create_details(
+    let log = draft_of(snapshot_create_details(
         record.seq.get(),
         record.root_seq,
         SnapshotOrigin::Hand,
@@ -399,7 +399,7 @@ fn the_set_takes_4096_snapshots_and_a_4097th_is_refused_by_create_and_by_a_whole
             origin: SnapshotOrigin::Hand,
         })
         .collect();
-    let log = draft(snapshot_create_details(1, 1, SnapshotOrigin::Hand)).unwrap();
+    let log = draft_of(snapshot_create_details(1, 1, SnapshotOrigin::Hand)).unwrap();
     let landed = flow::commit_extras(
         &opened,
         &rig.lock,
@@ -458,7 +458,7 @@ fn the_set_takes_4096_snapshots_and_a_4097th_is_refused_by_create_and_by_a_whole
 /// Commits a set of invented entries (the writer's to give; only a reader of records would find
 /// the hashes are not any file's), through the production commit.
 fn commit_set(rig: &Rig, opened: &mut Opened, entries: &[SnapshotEntry], now: u64) {
-    let log = draft(snapshot_create_details(1, 1, SnapshotOrigin::Hand)).unwrap();
+    let log = draft_of(snapshot_create_details(1, 1, SnapshotOrigin::Hand)).unwrap();
     let landed = flow::commit_extras(
         opened,
         &rig.lock,

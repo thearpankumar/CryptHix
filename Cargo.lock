@@ -617,6 +617,7 @@ dependencies = [
  "crypthix-guard",
  "crypthix-keys",
  "crypthix-log",
+ "crypthix-policy",
  "crypthix-snapshot",
  "crypthix-store",
  "crypthix-testkit",

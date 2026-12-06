@@ -16,6 +16,12 @@ pub const FIRST_ANOMALY_OPERATION: u8 = 7;
 /// The highest operation of a response of the playbook.
 pub const LAST_ANOMALY_OPERATION: u8 = 25;
 
+/// How long before the first logged anomaly a snapshot must have been taken to count as clean
+/// (seconds). The guard alerts when a window of 60 seconds is over its limit, and the alert is
+/// logged after its aggregation window, so the attack began before the first entry. A snapshot a
+/// little older costs nothing: clean edits are kept whatever snapshot is restored from.
+pub const DETECTION_MARGIN_SECS: u64 = 300;
+
 /// One snapshot, as the choice of a clean point needs it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Point {
@@ -35,6 +41,13 @@ pub fn clean_point(points: &[Point], first_anomaly: u64) -> Option<Point> {
         .filter(|point| point.created_at < first_anomaly)
         .max_by_key(|point| (point.created_at, point.seq))
         .copied()
+}
+
+/// The last clean snapshot for an attack the guard first logged at `first_anomaly`: the newest
+/// one taken [`DETECTION_MARGIN_SECS`] before it, strictly.
+#[must_use]
+pub fn last_clean(points: &[Point], first_anomaly: u64) -> Option<Point> {
+    clean_point(points, first_anomaly.saturating_sub(DETECTION_MARGIN_SECS))
 }
 
 /// When `subject` first looked anomalous in one summary of the log: the summary's `since` if its
@@ -133,6 +146,24 @@ mod tests {
         // The order of the list never matters, and the higher number wins a tie.
         let shuffled = [point(4, 400), point(2, 300), point(1, 100), point(3, 300)];
         assert_eq!(clean_point(&shuffled, 350), Some(point(3, 300)));
+    }
+
+    #[test]
+    fn the_last_clean_snapshot_is_one_detection_margin_older_than_the_first_alert() {
+        let all = [point(1, 1_000), point(2, 2_000), point(3, 2_800)];
+        // The alert was logged at 3,000: the attack may have begun five minutes earlier.
+        assert_eq!(last_clean(&all, 3_000), Some(point(2, 2_000)));
+        assert_eq!(
+            last_clean(&all, 3_100),
+            Some(point(2, 2_000)),
+            "strictly before"
+        );
+        assert_eq!(last_clean(&all, 3_101), Some(point(3, 2_800)));
+        assert_eq!(
+            last_clean(&all, 100),
+            None,
+            "the margin never wraps below zero"
+        );
     }
 
     #[test]

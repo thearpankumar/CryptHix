@@ -21,6 +21,6 @@ pub use policy::{
 };
 pub use record::{CertifiedKey, RECORD_FILE_LIMIT, SnapshotRecord, record_hash, seal_record};
 pub use rollback::{
-    Attribution, Decision, FIRST_ANOMALY_OPERATION, LAST_ANOMALY_OPERATION, Point, Scope,
-    anomaly_since, clean_point, needs_review,
+    Attribution, DETECTION_MARGIN_SECS, Decision, FIRST_ANOMALY_OPERATION, LAST_ANOMALY_OPERATION,
+    Point, Scope, anomaly_since, clean_point, last_clean, needs_review,
 };

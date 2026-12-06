@@ -329,7 +329,7 @@ impl LogReport {
 
 /// Walks the whole chain as [`verify_log`] checks it and calls `visit` with each entry, newest
 /// first.
-fn walk_chain(
+pub(crate) fn walk_chain(
     backend: &dyn Backend,
     opened: &Opened,
     visit: &mut dyn FnMut(&crypthix_log::Entry),

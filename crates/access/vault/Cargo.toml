@@ -17,6 +17,7 @@ crypthix-log.workspace = true
 crypthix-snapshot.workspace = true
 crypthix-store.workspace = true
 crypthix-guard.workspace = true
+crypthix-policy.workspace = true
 
 [dev-dependencies]
 crypthix-testkit.workspace = true
