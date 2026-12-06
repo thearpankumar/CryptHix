@@ -210,6 +210,45 @@ fn the_tally_keeps_at_most_the_newest_offenders_and_none_older_than_the_window()
     assert!(edge.tally.contains_key(&[1; 32]) && !edge.tally.contains_key(&[2; 32]));
 }
 
+#[test]
+fn a_flood_of_new_offenders_never_pushes_out_one_that_is_due() {
+    let mut index = Index::default();
+    let now = NOW + 2 * RETENTION_SECS;
+    // The oldest offender froze, so it is due an incident; the flood after it is not.
+    let mut frozen = tally(now - 1_000);
+    frozen.froze = true;
+    index.tally.insert(OFFENDER, frozen);
+    for n in 0..MAX_TALLIES + 5 {
+        let mut key = [0_u8; 32];
+        key[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        index.tally.insert(key, tally(now - 100));
+    }
+    index.prune(now);
+    assert_eq!(index.tally.len(), MAX_TALLIES);
+    assert!(
+        index.tally.contains_key(&OFFENDER),
+        "an offender that is due stays while one that is not can go"
+    );
+    assert_eq!(index.dropped_due, 0);
+
+    // With more due offenders than room, the ones dropped are counted as withheld.
+    let mut full = Index::default();
+    for n in 0..MAX_TALLIES + 3 {
+        let mut key = [0_u8; 32];
+        key[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        let mut due = tally(now - 100);
+        due.froze = true;
+        full.tally.insert(key, due);
+    }
+    full.prune(now);
+    assert_eq!(full.tally.len(), MAX_TALLIES);
+    assert_eq!(full.dropped_due, 3);
+    assert!(
+        full.withheld() >= 3,
+        "a dropped offender that was due is still counted"
+    );
+}
+
 fn closed_info(id: u64, closed_at: u64) -> IncidentInfo {
     IncidentInfo {
         id,

@@ -126,6 +126,9 @@ pub struct Index {
     scanned: u64,
     incidents: BTreeMap<u64, IncidentInfo>,
     tally: BTreeMap<[u8; 32], Tally>,
+    /// Offenders that were due an incident and were dropped because more were due than the
+    /// tally holds; they stay in the withheld count.
+    dropped_due: usize,
 }
 
 fn event_of(entry: &Entry) -> Option<Event> {
@@ -236,13 +239,18 @@ impl Index {
         }
         self.tally.retain(|_, tally| tally.last_until >= cutoff);
         if self.tally.len() > MAX_TALLIES {
-            let mut seen: Vec<(u64, [u8; 32])> = self
+            // Offenders that are not due go first, oldest first, so a flood of new programs
+            // cannot push out one that froze or passed the threshold before its incident opens.
+            let mut seen: Vec<(bool, u64, [u8; 32])> = self
                 .tally
                 .iter()
-                .map(|(key, tally)| (tally.last_until, *key))
+                .map(|(key, tally)| (is_due(tally.froze, tally.anomalies), tally.last_until, *key))
                 .collect();
             seen.sort_unstable();
-            for (_, key) in seen.iter().take(seen.len() - MAX_TALLIES) {
+            for (due, _, key) in seen.iter().take(seen.len() - MAX_TALLIES) {
+                if *due {
+                    self.dropped_due = self.dropped_due.saturating_add(1);
+                }
                 self.tally.remove(key);
             }
         }
@@ -309,7 +317,8 @@ impl Index {
         (open.count(), alerts)
     }
 
-    /// How many offenders have what an incident needs and have none, because of the limits.
+    /// How many offenders have what an incident needs and have none, because of the limits,
+    /// counting those the tally had to drop.
     fn withheld(&self) -> usize {
         let (open, alerts) = self.open_counts();
         self.tally
@@ -318,6 +327,7 @@ impl Index {
                 is_due(t.froze, t.anomalies) && opens(t.froze, t.anomalies, open, alerts).is_none()
             })
             .count()
+            .saturating_add(self.dropped_due)
     }
 }
 
