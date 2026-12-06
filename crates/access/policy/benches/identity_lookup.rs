@@ -4,7 +4,8 @@
 //! The caller is a child `sleep`, resolved once with `resolve_shared` and then 10,000 times: each
 //! lookup is a hit of the cache of resolved callers, which reads the caller's start, parent,
 //! image, executable, users and tracer again through the descriptors it holds and checks that
-//! every parent still runs (a full read of every file follows each 250 ms). Before the speed
+//! every parent still runs (a full read of every file follows each 250 ms; the lookups are
+//! spaced 100 µs apart so that several of those full reads fall inside the run). Before the speed
 //! item the bench called `resolve`, which reads every `/proc` file of the caller and of each of
 //! its parents twice (it never uses that cache, and the daemon never calls it for a request):
 //! that full resolution is still timed and printed (median 1.5 ms through 7 parents, measured on
@@ -63,6 +64,9 @@ fn main() -> ExitCode {
         let identity = shared.resolve_shared(pid).unwrap();
         times.push(start.elapsed());
         std::hint::black_box(identity);
+        // Requests arrive spread out: over the 1.5 s or so of the run the cache reads the whole
+        // chain again every 250 ms, which a tight loop of 0.2 s would never reach.
+        std::thread::sleep(Duration::from_micros(100));
     }
     let mut full = Vec::new();
     for _ in 0..1000 {
@@ -89,7 +93,8 @@ fn main() -> ExitCode {
     let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
     eprintln!(
-        "identity_lookup: median {median:?} (limit {MEDIAN_LIMIT:?}), p99 {p99:?} (limit {P99_LIMIT:?}), cache {:?}; {cpus} CPUs, load {}",
+        "identity_lookup: median {median:?} (limit {MEDIAN_LIMIT:?}), p99 {p99:?} (limit {P99_LIMIT:?}), slowest {:?} (a full recheck), cache {:?}; {cpus} CPUs, load {}",
+        times[LOOKUPS - 1],
         shared.stats(),
         load.trim()
     );
