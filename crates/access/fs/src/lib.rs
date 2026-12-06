@@ -29,6 +29,8 @@ pub mod helper_proto;
 #[cfg(target_os = "linux")]
 pub mod helper_server;
 #[cfg(target_os = "linux")]
+pub mod leak;
+#[cfg(target_os = "linux")]
 pub mod mountpoint;
 #[cfg(target_os = "linux")]
 pub mod mounts;
