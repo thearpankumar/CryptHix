@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -19,8 +21,9 @@ use crypthix_bus::webhooks::outbox::{Outbox, RetryPolicy, Route};
 use crypthix_bus::webhooks::sender::{Destination, DestinationConfig, Sender, TickReport};
 use crypthix_bus::webhooks::target::{AddrPolicy, parse_https_url};
 use crypthix_bus::webhooks::transport::{Limits, TlsTrust};
-use crypthix_bus::webhooks::wire::{FromNotifier, Handout, ToNotifier, UserStatus};
+use crypthix_bus::webhooks::wire::{FromNotifier, Handout, MAX_MESSAGE, ToNotifier, UserStatus};
 use crypthix_bus::{EmbeddedQueue, QueueIdentity, QueueLimits, RealQueueFs, SystemClock};
+use crypthix_crypto::secure_mem::SecretBuf;
 use crypthix_types::id::{Epoch, SenderId, VaultId};
 
 /// The jobs, bytes and senders of one destination's queue: a notice is at most about a kilobyte,
@@ -189,4 +192,86 @@ fn raw_of(notice: &Notice) -> RawEvent {
     raw.programs.clone_from(&notice.programs);
     raw.incident = notice.incident;
     raw
+}
+
+/// Writes one message to the channel: four bytes of length and the body.
+///
+/// # Errors
+///
+/// The channel's error, or `InvalidInput` for a body over [`MAX_MESSAGE`].
+pub fn write_message(stream: &UnixStream, body: &SecretBuf) -> io::Result<()> {
+    use std::io::Write;
+    let bytes = body.as_slice();
+    let length = u32::try_from(bytes.len())
+        .ok()
+        .filter(|_| bytes.len() <= MAX_MESSAGE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "message over the limit"))?;
+    let mut out = stream;
+    out.write_all(&length.to_be_bytes())?;
+    out.write_all(bytes)
+}
+
+/// Reads one message into protected memory, since keys cross in it.
+///
+/// # Errors
+///
+/// The channel's error, `InvalidData` for a length over [`MAX_MESSAGE`] (nothing is allocated
+/// for it) or `OutOfMemory` when no protected buffer is free.
+pub fn read_message(stream: &UnixStream) -> io::Result<SecretBuf> {
+    use std::io::Read;
+    let mut input = stream;
+    let mut head = [0_u8; 4];
+    input.read_exact(&mut head)?;
+    let length = usize::try_from(u32::from_be_bytes(head))
+        .ok()
+        .filter(|length| *length <= MAX_MESSAGE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "message over the limit"))?;
+    let mut buffer = SecretBuf::try_zeroed(length)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "no protected buffer"))?;
+    input.read_exact(buffer.as_mut_slice())?;
+    Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_crosses_the_channel_whole_and_in_protected_memory() {
+        let (a, b) = UnixStream::pair().expect("pair");
+        let body = SecretBuf::try_copy_from(&[9; 1_000]).expect("buffer");
+        write_message(&a, &body).expect("writes");
+        let got = read_message(&b).expect("reads");
+        assert_eq!(got.as_slice(), body.as_slice());
+    }
+
+    #[test]
+    fn a_length_over_the_limit_is_refused_before_anything_is_allocated_or_read() {
+        use std::io::Write;
+        let (a, b) = UnixStream::pair().expect("pair");
+        let too_long = u32::try_from(MAX_MESSAGE + 1).expect("fits");
+        (&a).write_all(&too_long.to_be_bytes()).expect("writes");
+        let error = read_message(&b).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // And exactly the limit is taken.
+        let (c, d) = UnixStream::pair().expect("pair");
+        let body = SecretBuf::try_zeroed(MAX_MESSAGE).expect("buffer");
+        let writer = std::thread::spawn(move || write_message(&c, &body));
+        assert_eq!(
+            read_message(&d).expect("reads").as_slice().len(),
+            MAX_MESSAGE
+        );
+        writer.join().expect("joins").expect("writes");
+        let over = SecretBuf::try_zeroed(MAX_MESSAGE + 1).expect("buffer");
+        assert!(write_message(&a, &over).is_err(), "a writer refuses too");
+    }
+
+    #[test]
+    fn a_channel_that_ends_mid_message_is_an_error_and_not_a_short_message() {
+        use std::io::Write;
+        let (a, b) = UnixStream::pair().expect("pair");
+        (&a).write_all(&[0, 0, 0, 10, 1, 2, 3]).expect("writes");
+        drop(a);
+        assert!(read_message(&b).is_err());
+    }
 }
