@@ -1,6 +1,6 @@
 """The MVP benchmark, run in the guest of a throwaway virtual machine by run-vm.sh (see
-tests/bench/README.md). It measures plain disk (a folder on the guest's tmpfs) and the mounted
-vault (its store on the same tmpfs) with the same workload: unpacking a copy of this
+tests/bench/README.md). It measures plain disk (a folder on the guest's disk image, or its tmpfs when none is attached) and
+the mounted vault (its store in the same place) with the same workload: unpacking a copy of this
 repository's sources, stat and read of every file, an offline build, sequential write and read,
 the same for a secret-class file (direct I/O), and `git init`, `add`, `commit` and `status`.
 gocryptfs is not measured: the runner has no driver for it. Exits 1 when a target is missed."""

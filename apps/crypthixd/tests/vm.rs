@@ -1,9 +1,9 @@
 //! What needs root and other users: run only in the throwaway virtual machine, never on a
 //! development machine (`cargo test -p crypthixd --test vm -- --ignored vm_`, as root, with
 //! `CRYPTHIX_VM_DIR` naming an empty folder on the guest's own tmpfs or on the disk image that
-//! `tests/bench/run-vm.sh tests/bench/run_tests.py` attaches). Every test removes its folder
-//! when it ends, so all four share one guest and a 725 MiB tmpfs does not fill. The tests make users by
-//! number only, start the daemon as one of them and connect as others.
+//! `tests/bench/run-vm.sh tests/bench/run_tests.py` attaches). A test that passes removes its
+//! folder, so all four share one guest and a 725 MiB tmpfs does not fill. The tests make users
+//! by number only, start the daemon as one of them and connect as others.
 #![cfg(target_os = "linux")]
 #![expect(
     clippy::print_stdout,
@@ -28,6 +28,28 @@ const DAEMON: u32 = 1001;
 const ALICE: u32 = 1002;
 const BOB: u32 = 1003;
 
+/// Whether `dir` may hold the guest's test folders: this is a `vng` guest (its own kernel command
+/// line, which no process can change) and the longest mount that holds `dir` is a tmpfs or the
+/// disk image `run-vm.sh` attaches (`/dev/vda` at `/run/cxdisk`), never a host file system.
+fn allowed_folder(cmdline: &str, mounts: &str, dir: &Path) -> bool {
+    let has = |prefix: &str| cmdline.split_whitespace().any(|w| w.starts_with(prefix));
+    if !(has("virtme_hostname=") && has("virtme.exec=")) {
+        return false;
+    }
+    let held = mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            Some((f.next()?, f.next()?, f.next()?))
+        })
+        .filter(|(_, mount, _)| dir.starts_with(mount))
+        .max_by_key(|(_, mount, _)| mount.len());
+    matches!(
+        held,
+        Some((_, _, "tmpfs") | ("/dev/vda", "/run/cxdisk", "ext4"))
+    )
+}
+
 fn guest() -> PathBuf {
     assert_eq!(
         rustix::process::geteuid().as_raw(),
@@ -38,20 +60,31 @@ fn guest() -> PathBuf {
         std::env::var_os("CRYPTHIX_VM_DIR").expect("CRYPTHIX_VM_DIR names a folder in the guest"),
     );
     assert!(
-        fs::read_to_string("/proc/mounts")
-            .expect("mounts")
-            .lines()
-            .any(|l| {
-                let mut f = l.split(' ');
-                let (source, mount, kind) = (f.next(), f.next(), f.next());
-                mount.is_some_and(|m| m != "/" && dir.starts_with(m))
-                    && (kind == Some("tmpfs")
-                        || (kind == Some("ext4") && source.is_some_and(|s| s.starts_with("/dev/"))))
-            }),
-        "CRYPTHIX_VM_DIR must be on a tmpfs or on the disk of the guest"
+        allowed_folder(
+            &fs::read_to_string("/proc/cmdline").expect("cmdline"),
+            &fs::read_to_string("/proc/mounts").expect("mounts"),
+            &dir,
+        ),
+        "CRYPTHIX_VM_DIR must be in a virtme-ng guest, on its tmpfs or on its disk image"
     );
     fs::create_dir_all(&dir).expect("dir");
     dir
+}
+
+#[test]
+fn only_a_guests_tmpfs_or_disk_image_may_hold_the_folders() {
+    let guest = "virtme_hostname=virtme-ng nr_open=1 virtme.exec=`Y2F0` init=/x";
+    let mounts = "/dev/root / 9p rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n\
+                  /dev/vda /run/cxdisk ext4 rw 0 0\n/dev/sda2 /home ext4 rw 0 0\n";
+    let host = "BOOT_IMAGE=/vmlinuz root=/dev/sda2 ro";
+    assert!(allowed_folder(guest, mounts, Path::new("/dev/shm/x")));
+    assert!(allowed_folder(guest, mounts, Path::new("/run/cxdisk/x")));
+    for dir in ["/home/x", "/run/cxdisk-not/x", "/run/other", "/"] {
+        assert!(!allowed_folder(guest, mounts, Path::new(dir)), "{dir}");
+    }
+    // A host with a tmpfs or a disk of the same shape is refused: no guest marker.
+    assert!(!allowed_folder(host, mounts, Path::new("/dev/shm/x")));
+    assert!(!allowed_folder(host, mounts, Path::new("/run/cxdisk/x")));
 }
 
 fn give(path: &Path, uid: u32, mode: u32) {
@@ -86,8 +119,15 @@ impl Drop for Guest {
             let _ = child.wait();
         }
         // The copies of the daemon and this program are 190 MB: the next test of the guest needs
-        // the room.
-        let _ = fs::remove_dir_all(&self.base);
+        // the room. A failed test keeps its folder, so its logs can be read.
+        if std::thread::panicking() {
+            println!(
+                "the folder of the failed test is kept: {}",
+                self.base.display()
+            );
+        } else {
+            let _ = fs::remove_dir_all(&self.base);
+        }
     }
 }
 

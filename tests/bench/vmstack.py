@@ -33,10 +33,16 @@ def in_guest(cmdline):
     )
 
 
+DISK_MOUNT = "/run/cxdisk"
+DISK_DEVICE = "/dev/vda"
+
+
 def work_mount(work, mounts_file="/proc/mounts"):
     """The mount that holds `work` (the longest mount point that contains it): (source, type)."""
     best = None
-    for line in open(mounts_file).read().splitlines():
+    with open(mounts_file) as table:
+        lines = table.read().splitlines()
+    for line in lines:
         fields = line.split()
         if len(fields) < 3:
             continue
@@ -46,26 +52,36 @@ def work_mount(work, mounts_file="/proc/mounts"):
     return best and best[1:]
 
 
-def need_guest(work, cmdline_file="/proc/cmdline", mounts_file="/proc/mounts"):
+def need_root_guest(cmdline_file="/proc/cmdline"):
+    """Exits unless this is the root user of a virtme-ng guest. Nothing destructive runs before it."""
     with open(cmdline_file) as booted:
         if not in_guest(booted.read()):
             sys.exit("vmstack: runs only in the throwaway virtual machine of run-vm.sh, never on a host")
     if os.geteuid() != 0:
         sys.exit("vmstack: runs only as root in the throwaway virtual machine")
+
+
+def need_guest(work, cmdline_file="/proc/cmdline", mounts_file="/proc/mounts"):
+    need_root_guest(cmdline_file)
     held = work_mount(work, mounts_file)
     # The guest's memory, or the disk image the runner attached and formatted (a block device
     # with its own file system): never the guest's shared root, which is the host's files.
-    if held is None or not (held[1] == "tmpfs" or (held[0].startswith("/dev/") and held[1] == "ext4")):
+    if held is None or not (held[1] == "tmpfs" or (held[0] == DISK_DEVICE and held[1] == "ext4")):
         sys.exit("vmstack: the work folder must be on a tmpfs or on the disk of the guest")
 
 
-DISK_MOUNT = "/run/cxdisk"
-
-
-def attach_disk(device):
+def attach_disk(device, cmdline_file="/proc/cmdline"):
     """Formats the disk image the runner attached (a file on the host, shown to the guest as a
-    block device) and mounts it. Returns the mount point."""
+    block device) and mounts it. Returns the mount point. It checks first that this is the guest
+    and that the device is the one virtual disk, still empty (the first MiB is zeros): an
+    environment variable left on a host must never make it format a real device."""
+    need_root_guest(cmdline_file)
+    if device != DISK_DEVICE:
+        sys.exit("vmstack: the only disk the guest may format is " + DISK_DEVICE)
     if not os.path.ismount(DISK_MOUNT):
+        with open(device, "rb") as disk:
+            if any(disk.read(1 << 20)):
+                sys.exit("vmstack: " + device + " already holds data: not formatting it")
         os.makedirs(DISK_MOUNT, exist_ok=True)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", device], check=True)
         subprocess.run(["mount", "-o", "noatime", device, DISK_MOUNT], check=True)

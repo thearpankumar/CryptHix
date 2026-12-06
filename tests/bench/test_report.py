@@ -121,6 +121,56 @@ class Disk(unittest.TestCase):
             self.assertEqual(vmstack.work_dir("cx-x"), "/run/cxdisk/cx-x")
 
 
+class DiskGuard(unittest.TestCase):
+    """Nothing is formatted or mounted before the guest, the user and the device are checked."""
+
+    def test_a_host_exits_before_it_formats_anything(self):
+        import tempfile
+
+        import vmstack
+
+        with tempfile.NamedTemporaryFile("w") as cmdline:
+            cmdline.write("BOOT_IMAGE=/vmlinuz root=/dev/sda2 ro\n")
+            cmdline.flush()
+            with mock.patch("subprocess.run") as run, mock.patch("os.geteuid", return_value=0):
+                with self.assertRaises(SystemExit) as caught:
+                    vmstack.attach_disk("/dev/vda", cmdline.name)
+                self.assertIn("never on a host", str(caught.exception))
+                run.assert_not_called()
+
+    def test_a_guest_refuses_any_device_but_the_virtual_disk(self):
+        import tempfile
+
+        import vmstack
+
+        with tempfile.NamedTemporaryFile("w") as cmdline:
+            cmdline.write(Disk.GUEST)
+            cmdline.flush()
+            with mock.patch("subprocess.run") as run, mock.patch("os.geteuid", return_value=0):
+                with self.assertRaises(SystemExit) as caught:
+                    vmstack.attach_disk("/dev/sda", cmdline.name)
+                self.assertIn("/dev/vda", str(caught.exception))
+                run.assert_not_called()
+
+    def test_a_disk_that_holds_data_is_not_formatted(self):
+        import tempfile
+
+        import vmstack
+
+        with tempfile.NamedTemporaryFile("w") as cmdline, tempfile.NamedTemporaryFile() as disk:
+            cmdline.write(Disk.GUEST)
+            cmdline.flush()
+            disk.write(b"\x00" * 1000 + b"x")
+            disk.flush()
+            with mock.patch("subprocess.run") as run, mock.patch("os.geteuid", return_value=0), mock.patch(
+                "os.path.ismount", return_value=False
+            ), mock.patch("os.makedirs"), mock.patch.object(vmstack, "DISK_DEVICE", disk.name):
+                with self.assertRaises(SystemExit) as caught:
+                    vmstack.attach_disk(disk.name, cmdline.name)
+                self.assertIn("already holds data", str(caught.exception))
+                run.assert_not_called()
+
+
 class Demo(unittest.TestCase):
     def setUp(self):
         demo.failures.clear()
