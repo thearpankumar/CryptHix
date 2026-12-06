@@ -61,6 +61,45 @@ pub fn check(
     check_meaning(object, method, request);
 }
 
+/// A rollback: its flags as `serde_json` reads them, and the hash of the program in 64 hex digits
+/// in any case.
+fn check_rollback(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    request: &Request,
+) {
+    use std::fmt::Write;
+    let Request::Rollback {
+        offender,
+        whole,
+        dry_run,
+        polkit,
+    } = request
+    else {
+        unreachable!("called for a rollback");
+    };
+    assert_eq!(method, "rollback");
+    let on = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    assert_eq!(
+        (*whole, *dry_run, *polkit),
+        (on("whole"), on("dry_run"), on("polkit"))
+    );
+    let named = object.get("program").and_then(serde_json::Value::as_str);
+    let written = offender.map(|h| {
+        h.iter().fold(String::new(), |mut text, b| {
+            let _ = write!(text, "{b:02x}");
+            text
+        })
+    });
+    assert_eq!(written, named.map(str::to_ascii_lowercase));
+    assert!(!(*dry_run && *polkit), "a dry run offers no presence");
+}
+
 /// What an accepted request means, read from the oracle's object: its method and each value.
 fn check_meaning(
     object: &serde_json::Map<String, serde_json::Value>,
@@ -143,6 +182,7 @@ fn check_meaning(
         Request::SnapshotList => assert_eq!(method, "snapshot_list"),
         Request::SnapshotCreate => assert_eq!(method, "snapshot_create"),
         Request::SnapshotRestore { path: p, at } => check_restore(object, method, p, at),
+        Request::Rollback { .. } => check_rollback(object, method, request),
         Request::SnapshotRestoreAll { at, polkit } => {
             assert_eq!(method, "snapshot_restore_all");
             let number = |key: &str| object.get(key).and_then(serde_json::Value::as_u64);
@@ -315,6 +355,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
             SnapshotAt::Seq(_) => (&["seq", "polkit"], &["seq"]),
             SnapshotAt::Time(_) => (&["time", "polkit"], &["time"]),
         },
+        Request::Rollback { .. } => (&["program", "whole", "dry_run", "polkit"], &[]),
         Request::SnapshotCancel { .. } => (&["pending"], &["pending"]),
         Request::SnapshotDelete { .. } | Request::SnapshotUnpin { .. } => {
             (&["seq", "polkit"], &["seq"])
@@ -600,6 +641,12 @@ mod tests {
             Request::SnapshotCreate,
             Request::SnapshotRestoreAll {
                 at: SnapshotAt::Seq(3),
+                polkit: true,
+            },
+            Request::Rollback {
+                offender: Some([3; 32]),
+                whole: true,
+                dry_run: false,
                 polkit: true,
             },
             Request::SnapshotRestore {

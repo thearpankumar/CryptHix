@@ -255,7 +255,7 @@ const CLI_ARGS: [(&str, &str); 27] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 76] = [
+const API_MESSAGES: [(&str, &str); 80] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -469,6 +469,22 @@ const API_MESSAGES: [(&str, &str); 76] = [
     (
         "snapshot-restore-all-polkit",
         r#"{"id":38,"method":"snapshot_restore_all","time":1700000000,"polkit":true}"#,
+    ),
+    (
+        "rollback-newest-dry-run",
+        r#"{"id":40,"method":"rollback","dry_run":true}"#,
+    ),
+    (
+        "rollback-program-whole-polkit",
+        r#"{"id":41,"method":"rollback","program":"abababababababababababababababababababababababababababababababab","whole":true,"polkit":true}"#,
+    ),
+    (
+        "rollback-dry-run-with-polkit",
+        r#"{"id":42,"method":"rollback","dry_run":true,"polkit":true}"#,
+    ),
+    (
+        "rollback-short-program",
+        r#"{"id":43,"method":"rollback","program":"abab"}"#,
     ),
     (
         "snapshot-restore-all-bad",

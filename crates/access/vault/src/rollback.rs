@@ -16,9 +16,8 @@ use crypthix_log::{
     DenySummary, Draft, KIND_GUARD_ALERT, KIND_RESTORE, MAX_FLAGGED, Presence, RestoreRecord,
 };
 use crypthix_policy::rules::{NormalPath, Policy};
-use crypthix_snapshot::{
-    Attribution, Decision, Point, Scope, anomaly_since, last_clean, needs_review,
-};
+pub use crypthix_snapshot::{Attribution, Scope};
+use crypthix_snapshot::{Decision, Point, anomaly_since, last_clean, needs_review};
 use crypthix_store::{Fs, WriterLock};
 use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::registry::SnapshotOrigin;

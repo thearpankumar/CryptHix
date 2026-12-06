@@ -94,10 +94,11 @@ impl HolderRequest {
     ///
     /// [`InternalError`] for a path over [`MAX_PATH`]: nothing is written with a length that
     /// does not match its body.
+    #[expect(clippy::too_many_lines, reason = "a flat match over every request")]
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
         // A revocation names the policy it is for as hex in the text field, and its rule in the
         // number field.
-        let revoke_text = match &self.request {
+        let mut revoke_text = match &self.request {
             Request::Revoke { policy: hash, .. } | Request::GuardExcept { program: hash, .. } => {
                 crate::request::hash_hex(hash)
             }
@@ -127,6 +128,23 @@ impl HolderRequest {
                 SnapshotAt::Seq(n) => (22, *polkit, "", 1, *n),
                 SnapshotAt::Time(n) => (22, *polkit, "", 2, *n),
             },
+            Request::Rollback {
+                offender,
+                whole,
+                dry_run,
+                polkit,
+            } => {
+                revoke_text = offender
+                    .as_ref()
+                    .map_or_else(String::new, crate::request::hash_hex);
+                (
+                    33,
+                    *polkit,
+                    revoke_text.as_str(),
+                    u8::from(*whole) | u8::from(*dry_run) << 1,
+                    0,
+                )
+            }
             Request::SnapshotDelete { seq, polkit } => (23, *polkit, "", 0, *seq),
             Request::SnapshotUnpin { seq, polkit } => (24, *polkit, "", 0, *seq),
             Request::SnapshotPending => (25, false, "", 0, 0),
@@ -190,6 +208,7 @@ impl HolderRequest {
     /// # Errors
     ///
     /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    #[expect(clippy::too_many_lines, reason = "a flat match over every request")]
     pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
         let mut cursor = Cursor(bytes);
         if cursor.u8()? != VERSION {
@@ -220,7 +239,7 @@ impl HolderRequest {
         }
         // The two fields of an approval are zero in every other request: one reading only.
         if !matches!(op, 13 | 18 | 21 | 22 | 23 | 24 | 26)
-            && (id != 0 || (decision != 0 && op != 27))
+            && (id != 0 || (decision != 0 && !matches!(op, 27 | 33)))
         {
             return Err(InternalError);
         }
@@ -247,6 +266,22 @@ impl HolderRequest {
                 at: snapshot_at(decision, id)?,
                 polkit,
             },
+            (33, polkit, _) => {
+                let dry_run = decision & 2 != 0;
+                if decision > 3 || (dry_run && polkit) {
+                    return Err(InternalError);
+                }
+                Request::Rollback {
+                    offender: if path.is_empty() {
+                        None
+                    } else {
+                        Some(crate::request::hash_from_hex(&path).ok_or(InternalError)?)
+                    },
+                    whole: decision & 1 != 0,
+                    dry_run,
+                    polkit,
+                }
+            }
             (23..=27, ..) => lock_request(op, flag, &path, decision, id)?,
             (13, polkit, true) => {
                 let decision = Decision::from_code(decision).ok_or(InternalError)?;
@@ -526,6 +561,23 @@ mod tests {
         ]
     }
 
+    fn rollback_requests() -> Vec<Request> {
+        vec![
+            Request::Rollback {
+                offender: Some([7; 32]),
+                whole: true,
+                dry_run: false,
+                polkit: false,
+            },
+            Request::Rollback {
+                offender: None,
+                whole: false,
+                dry_run: true,
+                polkit: false,
+            },
+        ]
+    }
+
     fn requests() -> Vec<Request> {
         vec![
             Request::SnapshotList,
@@ -629,7 +681,11 @@ mod tests {
 
     #[test]
     fn every_request_round_trips() {
-        for request in requests().into_iter().chain(guard_requests()) {
+        for request in requests()
+            .into_iter()
+            .chain(guard_requests())
+            .chain(rollback_requests())
+        {
             let message = HolderRequest {
                 uid: 1234,
                 gid: 77,

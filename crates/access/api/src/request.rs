@@ -225,6 +225,21 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Rolls the vault back after an attack (U3): the files the offender changed since the last
+    /// clean snapshot are put back, what other programs changed is kept and a file both changed
+    /// is reported and left. A dry run lists what would change and needs no presence; the real
+    /// one is a protected action and comes with presence like [`Request::SnapshotRestoreAll`].
+    Rollback {
+        /// The program or agent tree, by hash; none for the newest anomaly of the log.
+        offender: Option<[u8; 32]>,
+        /// Every file that differs from the clean snapshot (clean edits kept), not only the
+        /// files the offender is known to have changed.
+        whole: bool,
+        /// Only list what would change.
+        dry_run: bool,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Asks for the deletion of a snapshot (E17). It is a protected action: it comes with
     /// presence (one descriptor, or `polkit`), is logged, and waits seven days on the vault's
     /// two counters before it happens. A pin is not deleted this way, and a held one never.
@@ -409,6 +424,11 @@ impl Request {
             | Request::Put { .. }
             | Request::Get { .. }
             | Request::SnapshotRestoreAll { polkit: false, .. }
+            | Request::Rollback {
+                dry_run: false,
+                polkit: false,
+                ..
+            }
             | Request::SnapshotDelete { polkit: false, .. }
             | Request::SnapshotUnpin { polkit: false, .. }
             | Request::RetentionSet {
@@ -434,6 +454,8 @@ impl Request {
             | Request::SnapshotCreate
             | Request::SnapshotRestore { .. }
             | Request::SnapshotRestoreAll { polkit: true, .. }
+            | Request::Rollback { dry_run: true, .. }
+            | Request::Rollback { polkit: true, .. }
             | Request::SnapshotDelete { polkit: true, .. }
             | Request::SnapshotUnpin { polkit: true, .. }
             | Request::RetentionSet { .. }
@@ -542,6 +564,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "get" | "mount" | "unmount" => &["path"],
         "snapshot_restore" => &["path", "seq", "time"],
         "snapshot_restore_all" => &["seq", "time", "polkit"],
+        "rollback" => &["program", "whole", "dry_run", "polkit"],
         _ => return None,
     })
 }
@@ -668,6 +691,7 @@ fn lock_request(method: &str, value: &Value) -> Result<Request, RequestError> {
 /// # Errors
 ///
 /// [`RequestError`].
+#[expect(clippy::too_many_lines, reason = "a flat match over every method")]
 pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
     let value = json::parse(bytes, &JsonLimits::API).map_err(RequestError::Json)?;
     let Value::Object(members) = &value else {
@@ -749,6 +773,25 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
             at: snapshot_at()?,
             polkit: flag("polkit")?,
         },
+        "rollback" => {
+            let offender = match members.get("program") {
+                None => None,
+                Some(_) => {
+                    Some(hash_from_hex(text(&value, "program")?).ok_or(RequestError::Schema)?)
+                }
+            };
+            let (dry_run, polkit) = (flag("dry_run")?, flag("polkit")?);
+            // A dry run changes nothing and shows no presence: one that offers it is a mistake.
+            if dry_run && polkit {
+                return Err(RequestError::Schema);
+            }
+            Request::Rollback {
+                offender,
+                whole: flag("whole")?,
+                dry_run,
+                polkit,
+            }
+        }
         "snapshot_restore" => {
             let at = snapshot_at()?;
             // The root has no entry: a restore of it is the whole vault, which is its own
@@ -828,6 +871,22 @@ fn snapshot_method(request: &Request) -> (&'static str, Vec<(&'static str, Field
                 ("polkit", Field::Bool(*polkit)),
             ],
         ),
+        Request::Rollback {
+            offender,
+            whole,
+            dry_run,
+            polkit,
+        } => {
+            let mut fields = vec![
+                ("whole", Field::Bool(*whole)),
+                ("dry_run", Field::Bool(*dry_run)),
+                ("polkit", Field::Bool(*polkit)),
+            ];
+            if let Some(hash) = offender {
+                fields.push(("program", Field::Str(hash_hex(hash))));
+            }
+            ("rollback", fields)
+        }
         _ => unreachable!("render_request sends only snapshot requests here"),
     }
 }
@@ -852,7 +911,8 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         | Request::SnapshotUnpin { .. }
         | Request::RetentionSet { .. }
         | Request::SnapshotRestore { .. }
-        | Request::SnapshotRestoreAll { .. } => snapshot_method(request),
+        | Request::SnapshotRestoreAll { .. }
+        | Request::Rollback { .. } => snapshot_method(request),
         Request::Unlock { recovery } => ("unlock", vec![("recovery", Field::Bool(*recovery))]),
         Request::Put { path, secret } => (
             "put",
@@ -1595,6 +1655,49 @@ mod tests {
     }
 
     #[test]
+    fn a_rollback_parses_with_its_offender_scope_and_presence_and_refuses_the_rest() {
+        let parse = |text: &str| parse_request(text.as_bytes());
+        // A rollback: the offender by hash or the newest anomaly, the whole vault or the affected
+        // files, a dry run (no presence) or the real one (passphrase descriptor or polkit).
+        let roll = |offender, whole, dry_run, polkit| Request::Rollback {
+            offender,
+            whole,
+            dry_run,
+            polkit,
+        };
+        let hex = "ab".repeat(32);
+        assert_eq!(
+            parse(&format!(
+                r#"{{"id":3,"method":"rollback","program":"{hex}","whole":true}}"#
+            )),
+            Ok((3, roll(Some([0xab; 32]), true, false, false)))
+        );
+        assert_eq!(
+            parse(r#"{"id":3,"method":"rollback","dry_run":true}"#),
+            Ok((3, roll(None, false, true, false)))
+        );
+        assert_eq!(
+            parse(r#"{"id":3,"method":"rollback","polkit":true}"#),
+            Ok((3, roll(None, false, false, true)))
+        );
+        assert_eq!(roll(None, false, false, false).descriptors(), 1);
+        assert_eq!(roll(None, false, false, true).descriptors(), 0);
+        assert_eq!(
+            roll(None, true, true, false).descriptors(),
+            0,
+            "a dry run needs none"
+        );
+        for bad in [
+            r#"{"id":1,"method":"rollback","program":"zz"}"#,
+            r#"{"id":1,"method":"rollback","dry_run":true,"polkit":true}"#,
+            r#"{"id":1,"method":"rollback","whole":1}"#,
+            r#"{"id":1,"method":"rollback","seq":1}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_snapshot_methods_parse_and_refuse_every_other_shape() {
         assert_eq!(
             parse(r#"{"id":1,"method":"snapshot_list"}"#),
@@ -1786,6 +1889,27 @@ mod tests {
             },
             Request::GuardExcept {
                 program: [0; 32],
+                polkit: false,
+            },
+        ] {
+            let bytes = render_request(9, &request);
+            assert_eq!(parse_request(&bytes), Ok((9, request)));
+        }
+    }
+
+    #[test]
+    fn a_rendered_rollback_parses_back_to_itself() {
+        for request in [
+            Request::Rollback {
+                offender: Some([0x5a; 32]),
+                whole: true,
+                dry_run: false,
+                polkit: true,
+            },
+            Request::Rollback {
+                offender: None,
+                whole: false,
+                dry_run: true,
                 polkit: false,
             },
         ] {

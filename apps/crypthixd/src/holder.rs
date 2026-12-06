@@ -106,6 +106,8 @@ enum Cmd {
     Snapshot(SnapshotJob, Sender<HolderReply>),
     // A restore of the whole vault, which needs presence (E11, A14).
     RestoreAll(RestoreAllCmd),
+    // A rollback after an attack: a dry run needs no presence, the real one does (U3, A14).
+    Rollback(rollback_serve::RollbackCmd),
     // A delete, an unpin or a retention change (E17): presence when it is a protected action.
     Protected(ProtectedCmd),
     Lock(Sender<HolderReply>),
@@ -611,6 +613,11 @@ fn owner_thread(
             }
             Cmd::RestoreAll(given) => {
                 if !serve_restore_all(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Rollback(given) => {
+                if !rollback_serve::serve_rollback(duty, &vault, summary, given) {
                     return give_up(summary, &vault);
                 }
             }
@@ -2290,6 +2297,17 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         Request::SnapshotRestoreAll { at, polkit } => {
             restore_all_request(shared, &request, at, polkit, fds.pop())
         }
+        Request::Rollback {
+            offender,
+            whole,
+            dry_run,
+            polkit,
+        } => rollback_request(
+            shared,
+            &request,
+            (offender, whole, dry_run, polkit),
+            fds.pop(),
+        ),
         Request::Mount { path } => mount_vault(shared, uid, request.gid, &path),
         Request::Unmount { path } => unmount_vault(shared, uid, request.gid, &path),
         Request::MountStatus => mount_status(shared, uid),
@@ -2548,6 +2566,46 @@ fn restore_all_request(
     })
 }
 
+/// A rollback of a caller the front admitted: a dry run needs no presence; the real one comes
+/// with the passphrase from a pipe, read here in the holder, or polkit for the calling process.
+fn rollback_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    (offender, whole, dry_run, polkit): (Option<[u8; 32]>, bool, bool, bool),
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let credential = match fd {
+        Some(fd) => {
+            if !is_pipe(&fd) {
+                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+            }
+            match read_credential(fd, false) {
+                Ok(secret) => Some(secret),
+                Err(message) => return fail(ErrorCode::Usage, message),
+            }
+        }
+        None => None,
+    };
+    let polkit = polkit.then_some(PolkitSubject {
+        pid: request.pid,
+        start_ticks: request.start_ticks,
+        uid: request.uid,
+    });
+    let now_ms = u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    ask(shared, request.uid, |reply| {
+        Cmd::Rollback(rollback_serve::RollbackCmd {
+            uid: request.uid,
+            now_ms,
+            offender,
+            whole,
+            dry_run,
+            polkit,
+            credential,
+            reply,
+        })
+    })
+}
+
 /// A protected request of the snapshot lock from a caller the front admitted: its presence, if
 /// it has any, is the passphrase from a pipe, read here in the holder, or polkit (E17, A14).
 fn protected_request(
@@ -2776,6 +2834,9 @@ pub fn run_with(
         }
     }
 }
+
+#[path = "holder_rollback.rs"]
+mod rollback_serve;
 
 #[cfg(test)]
 mod tests {
