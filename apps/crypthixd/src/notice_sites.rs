@@ -118,11 +118,8 @@ fn rig(name: &str, notifier: (UnixStream, Receiver<ToNotifier>)) -> Rig {
         .mode(0o700)
         .create(&config)
         .expect("config");
-    std::fs::write(
-        config.join("notify.list"),
-        "0123456789abcdef0123456789abcdef generic https://siem.example.org/in\n",
-    )
-    .expect("list");
+    let list = "0123456789abcdef0123456789abcdef generic https://siem.example.org/in\n";
+    std::fs::write(config.join("notify.list"), list).expect("list");
     let held = HeldVault::open(
         &path,
         &id,
@@ -134,6 +131,8 @@ fn rig(name: &str, notifier: (UnixStream, Receiver<ToNotifier>)) -> Rig {
     let (stream, seen) = notifier;
     assert!(shared.notify.attach(stream));
     let vault: SharedVault = Arc::new(Mutex::new(Some(held)));
+    // The list is used only while the log names it, as the protected change leaves it.
+    crate::holder_notify::approve_for_test(&vault, list);
     let token = shared.notify.opened(UID, &vault, &path);
     assert_ne!(token, 0, "the notifier was given the user's destination");
     Rig {

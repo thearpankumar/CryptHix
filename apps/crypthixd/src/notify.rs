@@ -23,7 +23,7 @@ use crypthix_log::{
     OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE,
 };
 
-use crate::holder::with_vault;
+use crate::holder::{tagged_hash, with_vault};
 use crate::notifier::{read_message, write_message};
 pub use crate::notify_event::Event;
 use crypthix_fs::vault_backend::SharedVault;
@@ -148,15 +148,38 @@ pub const POLICY: AddrPolicy = if cfg!(feature = "test-tls") {
 /// The file of a user's destinations in the vault's `config` folder.
 pub const LIST_FILE: &str = "notify.list";
 
-/// Reads the destinations in `config_dir`, the one place the key holder takes them from. No file
-/// is no destinations. A file that is a link, has a second name, is owned by another user, can
+/// What a user's signed log holds for a list of destinations: the action's name over the hash of
+/// the list's text, which is what the protected change of the list logs (M-163). The list is used
+/// only while its text has this hash, so a file that a process of the same user wrote is no list.
+#[must_use]
+pub fn approved_hash(text: &[u8]) -> [u8; 32] {
+    tagged_hash(
+        crypthix_log::ProtectedAction::NotifyConfig.name(),
+        &list_digest(text),
+    )
+}
+
+/// The digest of a list's text that the protected change shows presence for.
+#[must_use]
+pub fn list_digest(text: &[u8]) -> [u8; 32] {
+    tagged_hash("notify-list", text)
+}
+
+/// Reads the destinations in `config_dir`, the one place the key holder takes them from, and only
+/// while the log names the list: `approved` is the hash the newest approval holds ([`approved_hash`]
+/// of the text), none when the user never approved a list. No approval and no file is no
+/// destinations; a file without an approval, or one that does not have the approved hash, is an
+/// error and no destination, and is not even read as a list. A file that is a link, has a second name, is owned by another user, can
 /// be written by its group or others, is over the limit or is not a list that
 /// [`parse_list`] accepts is an error and no destination (the owner's list is never half read).
 ///
 /// # Errors
 ///
 /// [`ListError`].
-pub fn load_list(config_dir: &Path) -> Result<Vec<DestinationSpec>, ListError> {
+pub fn load_list(
+    config_dir: &Path,
+    approved: Option<[u8; 32]>,
+) -> Result<Vec<DestinationSpec>, ListError> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
@@ -166,7 +189,14 @@ pub fn load_list(config_dir: &Path) -> Result<Vec<DestinationSpec>, ListError> {
         .open(config_dir.join(LIST_FILE));
     let file = match opened {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A list the log names and that is gone is damage, not an empty list.
+            return if approved.is_none() {
+                Ok(Vec::new())
+            } else {
+                Err(ListError::File)
+            };
+        }
         Err(_) => return Err(ListError::File),
     };
     // The list is read as the daemon's own file (M-15): a plain file with one name that only the
@@ -191,6 +221,9 @@ pub fn load_list(config_dir: &Path) -> Result<Vec<DestinationSpec>, ListError> {
     if bytes.len() > MAX_LIST_LEN {
         return Err(ListError::File);
     }
+    if approved != Some(approved_hash(&bytes)) {
+        return Err(ListError::Unapproved);
+    }
     let text = String::from_utf8(bytes).map_err(|_| ListError::File)?;
     parse_list(&text, POLICY).map_err(|_| ListError::Form)
 }
@@ -202,6 +235,8 @@ pub enum ListError {
     File,
     /// The text is not a list.
     Form,
+    /// The log names no list, or names another: the file is not what the user approved.
+    Unapproved,
 }
 
 /// What the link says of one user's destinations, from the notifier and from this side.
@@ -287,7 +322,13 @@ struct State {
     refused: HashMap<u32, u64>,
     /// How each user's last list went.
     setup: HashMap<u32, Setup>,
+    /// Test notices that wait to be sent, in the order they were asked: at most [`MAX_TESTS`].
+    tests: VecDeque<(u32, Option<[u8; 16]>, Notice)>,
 }
+
+/// The most test notices that wait at once, over all users: a test is a command of the user, so
+/// a flood of them is a user's own, and it never holds a place a real notice would have.
+const MAX_TESTS: usize = 8;
 
 /// How long a notifier may take to answer one message.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
@@ -363,7 +404,12 @@ impl Notify {
         if !self.attached() {
             return 0;
         }
-        let list = load_list(&path.join("config")).unwrap_or_else(|why| {
+        // The newest approval of the list, from the signed log: with none, there is no list.
+        let approved = with_vault(vault, |v| v.latest_notify_settings())
+            .and_then(Result::ok)
+            .flatten()
+            .flatten();
+        let list = load_list(&path.join("config"), approved).unwrap_or_else(|why| {
             say(&format!(
                 "the notice destinations of user {uid} were not read ({why:?}); none are used"
             ));
@@ -475,6 +521,21 @@ impl Notify {
             state.lanes.push(uid, notice);
             self.inner.wake.notify_one();
         }
+    }
+
+    /// Queues one test notice for `uid`: for the destination with that ID, or for all of the
+    /// user's when none is named. A notice of kind test holds no data of the vault. False when the
+    /// user has no destination that is served, or when [`MAX_TESTS`] tests already wait.
+    #[must_use]
+    pub fn test(&self, uid: u32, only: Option<[u8; 16]>, now: u64) -> bool {
+        let notice = redact(&RawEvent::new(NoticeKind::Test, now));
+        let mut state = self.state();
+        if !state.served.contains_key(&uid) || state.tests.len() >= MAX_TESTS {
+            return false;
+        }
+        state.tests.push_back((uid, only, notice));
+        self.inner.wake.notify_one();
+        true
     }
 
     /// The notifier's counters for `uid` and the drops on this side; none for a user with no
@@ -613,6 +674,10 @@ impl State {
         if due && !self.served.is_empty() {
             self.refreshed = Some(Instant::now());
             return Some(ToNotifier::Status);
+        }
+        // The tests of the owner come before the notices that wait, and never more than a few.
+        if let Some((uid, only, notice)) = self.tests.pop_front() {
+            return Some(ToNotifier::Notice { uid, only, notice });
         }
         let (uid, notice) = self.lanes.pop()?;
         Some(ToNotifier::Notice {
@@ -969,6 +1034,69 @@ mod tests {
         }
         assert_eq!(list[0].spec, specs(2)[0]);
         let _: &Handout = &list[0];
+    }
+
+    #[test]
+    fn a_test_notice_goes_to_one_destination_or_to_all_and_only_to_a_user_who_has_them() {
+        let (stream, seen) = fake(done);
+        let notify = Notify::new();
+        assert!(notify.attach(stream));
+        assert!(
+            !notify.test(1000, None, 9),
+            "a user with no destinations has nothing to test"
+        );
+        notify.vault_opened(1000, [9; 16], &specs(2), &mut keys);
+        assert!(matches!(next(&seen), ToNotifier::Destinations { .. }));
+        assert!(notify.test(1000, Some([2; 16]), 11));
+        let ToNotifier::Notice { uid, only, notice } = next(&seen) else {
+            panic!("a notice");
+        };
+        assert_eq!((uid, only), (1000, Some([2; 16])));
+        assert_eq!((notice.kind, notice.time), (NoticeKind::Test, 11));
+        assert!(notice.programs.is_empty() && notice.incident.is_none() && notice.count == 0);
+        assert!(notify.test(1000, None, 12));
+        let ToNotifier::Notice { only, .. } = next(&seen) else {
+            panic!("a notice");
+        };
+        assert_eq!(only, None);
+        assert!(
+            !notify.test(2000, None, 13),
+            "another user has no destination here"
+        );
+    }
+
+    #[test]
+    fn the_waiting_test_notices_are_bounded_and_go_before_the_other_notices() {
+        // A notifier that answers nothing until the test lets it, so everything waits.
+        let (mine, theirs) = UnixStream::pair().expect("pair");
+        let notify = Notify::new();
+        assert!(notify.attach(mine));
+        notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        // The first message is on the wire, and the writer waits for its answer.
+        let first = {
+            let bytes = read_message(&theirs).expect("the destinations");
+            decode_to_notifier(bytes.as_slice()).expect("decodes")
+        };
+        assert!(matches!(first, ToNotifier::Destinations { .. }));
+        notify.event(1000, &Event::KekRotation, 1);
+        let taken = (0..1000).filter(|_| notify.test(1000, None, 2)).count();
+        assert_eq!(
+            taken, MAX_TESTS,
+            "the queue of tests holds {MAX_TESTS} and no more"
+        );
+        assert!(!notify.test(1000, None, 3), "a full queue is a no");
+        let answer = encode_from_notifier(&FromNotifier::Done { took: 1 }).expect("encodes");
+        write_message(&theirs, &answer).expect("answers");
+        let next_kind = |theirs: &UnixStream| loop {
+            let bytes = read_message(theirs).expect("a message");
+            match decode_to_notifier(bytes.as_slice()).expect("decodes") {
+                ToNotifier::Notice { notice, .. } => return notice.kind,
+                _ => {
+                    write_message(theirs, &answer).expect("answers");
+                }
+            }
+        };
+        assert_eq!(next_kind(&theirs), NoticeKind::Test, "tests come first");
     }
 
     #[test]
@@ -1380,12 +1508,47 @@ mod tests {
         dir
     }
 
+    /// The list as the log would name it: the hash of the file's own bytes, when it reads.
+    fn load_approved(dir: &std::path::Path) -> Result<Vec<DestinationSpec>, ListError> {
+        let named = std::fs::read(dir.join(LIST_FILE))
+            .ok()
+            .map(|bytes| approved_hash(&bytes));
+        load_list(dir, named)
+    }
+
+    #[test]
+    fn a_list_is_used_only_while_the_log_names_its_hash() {
+        let dir = config("approved");
+        let file = dir.join(LIST_FILE);
+        let text = render_list(&specs(2));
+        std::fs::write(&file, &text).expect("writes");
+        let named = approved_hash(text.as_bytes());
+        assert_eq!(load_list(&dir, Some(named)), Ok(specs(2)));
+        // No approval, whatever the file says: no destination, and the file is not even parsed.
+        assert_eq!(load_list(&dir, None), Err(ListError::Unapproved));
+        // Another hash: the file was changed, or it is for another list.
+        let other = approved_hash(render_list(&specs(1)).as_bytes());
+        assert_eq!(load_list(&dir, Some(other)), Err(ListError::Unapproved));
+        // One byte changed is another hash.
+        let mut changed = text.clone().into_bytes();
+        changed[40] ^= 1;
+        std::fs::write(&file, &changed).expect("writes");
+        assert_eq!(load_list(&dir, Some(named)), Err(ListError::Unapproved));
+        // The hash of the list is not the hash of the text alone: it names the action.
+        assert_ne!(named, tagged_hash("notify-list", text.as_bytes()));
+        assert_ne!(named, tagged_hash("", text.as_bytes()));
+        // A list that was approved and is gone is no list; none approved and none there is none.
+        std::fs::remove_file(&file).expect("removes");
+        assert_eq!(load_list(&dir, Some(named)), Err(ListError::File));
+        assert_eq!(load_list(&dir, None), Ok(Vec::new()));
+    }
+
     #[test]
     fn no_file_is_no_destinations_and_a_list_is_read_as_written() {
         let dir = config("plain");
-        assert_eq!(load_list(&dir), Ok(Vec::new()));
+        assert_eq!(load_approved(&dir), Ok(Vec::new()));
         std::fs::write(dir.join(LIST_FILE), render_list(&specs(2))).expect("writes");
-        assert_eq!(load_list(&dir), Ok(specs(2)));
+        assert_eq!(load_approved(&dir), Ok(specs(2)));
     }
 
     #[test]
@@ -1393,16 +1556,16 @@ mod tests {
         let dir = config("bad");
         let file = dir.join(LIST_FILE);
         std::fs::write(&file, "not a list\n").expect("writes");
-        assert_eq!(load_list(&dir), Err(ListError::Form));
+        assert_eq!(load_approved(&dir), Err(ListError::Form));
         std::fs::write(
             &file,
             render_list(&specs(2)).replace(" generic ", " Generic "),
         )
         .expect("writes");
-        assert_eq!(load_list(&dir), Err(ListError::Form));
+        assert_eq!(load_approved(&dir), Err(ListError::Form));
         std::fs::write(&file, vec![b'a'; MAX_LIST_LEN + 1]).expect("writes");
         assert_eq!(
-            load_list(&dir),
+            load_approved(&dir),
             Err(ListError::File),
             "one byte over the limit"
         );
@@ -1411,14 +1574,14 @@ mod tests {
         std::fs::write(&real, render_list(&specs(1))).expect("writes");
         std::os::unix::fs::symlink(&real, &file).expect("links");
         assert_eq!(
-            load_list(&dir),
+            load_approved(&dir),
             Err(ListError::File),
             "a link is never followed"
         );
         std::fs::remove_file(&file).expect("removes");
         std::fs::create_dir(&file).expect("folder");
         assert_eq!(
-            load_list(&dir),
+            load_approved(&dir),
             Err(ListError::File),
             "a folder is not a list"
         );
@@ -1430,7 +1593,7 @@ mod tests {
         let text = render_list(&specs(8));
         assert!(text.len() <= MAX_LIST_LEN);
         std::fs::write(dir.join(LIST_FILE), &text).expect("writes");
-        assert_eq!(load_list(&dir).expect("read").len(), 8);
+        assert_eq!(load_approved(&dir).expect("read").len(), 8);
     }
 
     #[test]
@@ -1448,12 +1611,12 @@ mod tests {
             (0o602, false),
         ] {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("mode");
-            assert_eq!(load_list(&dir).is_ok(), taken, "mode {mode:o}");
+            assert_eq!(load_approved(&dir).is_ok(), taken, "mode {mode:o}");
         }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
         std::fs::hard_link(&file, dir.join("second")).expect("links");
         assert_eq!(
-            load_list(&dir),
+            load_approved(&dir),
             Err(ListError::File),
             "a second name could be written through"
         );

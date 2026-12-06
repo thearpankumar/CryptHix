@@ -23,6 +23,9 @@ pub mod holder_admin;
 #[cfg(target_os = "linux")]
 /// The incident workflow, in the key holder (A15).
 pub mod holder_incident;
+/// The notice destinations in the key holder (M4).
+#[cfg(all(target_os = "linux", feature = "webhooks"))]
+pub mod holder_notify;
 #[cfg(target_os = "linux")]
 /// A rollback after an attack, in the key holder (U3).
 pub mod holder_rollback;

@@ -123,6 +123,9 @@ enum Cmd {
     Protected(ProtectedCmd),
     // The vault's TPM slot: its state, or a protected change (O3).
     Tpm(holder_tpm::TpmCmd),
+    // The list of notice destinations, a protected change of it, or a test notice (M4).
+    #[cfg(feature = "webhooks")]
+    Notify(crate::holder_notify::NotifyCmd),
     Lock(Sender<HolderReply>),
     // The vault itself, for the thread that serves a mount: the owner thread and that thread
     // take turns on it through the lock.
@@ -634,7 +637,15 @@ fn owner_thread(
     let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
     // The notifier gets this user's destinations and keys now, and forgets them on every way out
     // of this function: a lock, a give-up and a disconnect alike.
-    let _notices = NoticeKeys {
+    #[cfg_attr(
+        not(feature = "webhooks"),
+        expect(
+            unused_mut,
+            unused_variables,
+            reason = "only a change of the list replaces the token, and a build without notices has none"
+        )
+    )]
+    let mut notices = NoticeKeys {
         duty,
         token: duty.shared.notify.opened(duty.uid, &vault, path),
     };
@@ -772,6 +783,24 @@ fn owner_thread(
             }
             Cmd::Tpm(given) => {
                 if !holder_tpm::serve_tpm(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+            }
+            #[cfg(feature = "webhooks")]
+            Cmd::Notify(given) => {
+                // A change of the list gives the notifier the new one at once; the token of the
+                // older unlock then closes nothing.
+                let mut renew = || {
+                    notices.token = duty.shared.notify.opened(duty.uid, &vault, path);
+                };
+                if !crate::holder_notify::serve_notify(
+                    duty,
+                    &vault,
+                    summary,
+                    &path.join("config"),
+                    given,
+                    &mut renew,
+                ) {
                     return give_up(summary, &vault);
                 }
             }
@@ -2843,6 +2872,10 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         Request::UnlockTpm { pin } => {
             unlock_through_tpm(shared, uid, if pin { fds.pop() } else { None })
         }
+        Request::NotifyList
+        | Request::NotifyAdd { .. }
+        | Request::NotifyRemove { .. }
+        | Request::NotifyTest { .. } => notify_request(shared, &request, fds.pop()),
         Request::TpmEnrol {
             ref pcrs,
             pin,
@@ -3046,6 +3079,72 @@ fn tpm_command(
             change,
         ))
     })
+}
+
+/// A request about the notice destinations (M4): the list and the test go to the owner thread
+/// as they are, and a change of the list is a protected action, like the TPM slot's.
+#[cfg(feature = "webhooks")]
+fn notify_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    presence_fd: Option<OwnedFd>,
+) -> HolderReply {
+    use crate::holder_notify::{Change, NotifyCmd};
+    let change = match &request.request {
+        Request::NotifyList => {
+            return ask(shared, request.uid, |reply| {
+                Cmd::Notify(NotifyCmd::List(reply))
+            });
+        }
+        Request::NotifyTest { id } => {
+            let id = *id;
+            return ask(shared, request.uid, |reply| {
+                Cmd::Notify(NotifyCmd::Test(id, reply))
+            });
+        }
+        Request::NotifyAdd {
+            format,
+            url,
+            polkit,
+        } => (
+            *polkit,
+            Change::Add {
+                format: format.clone(),
+                url: url.clone(),
+            },
+        ),
+        Request::NotifyRemove { id, polkit } => (*polkit, Change::Remove { id: *id }),
+        _ => return fail(ErrorCode::Internal, "not a notice request"),
+    };
+    let (who, polkit, credential) =
+        match protected_parts(shared, request, (0, Answer::Always, change.0), presence_fd) {
+            Ok(parts) => parts,
+            Err(refusal) => return refusal,
+        };
+    ask(shared, request.uid, |reply| {
+        Cmd::Notify(NotifyCmd::Change(
+            ApproveCmd {
+                who,
+                polkit,
+                credential,
+                reply,
+            },
+            change.1,
+        ))
+    })
+}
+
+/// A build without notices has no destinations to list or change.
+#[cfg(not(feature = "webhooks"))]
+fn notify_request(
+    _shared: &Arc<Shared>,
+    _request: &HolderRequest,
+    _presence_fd: Option<OwnedFd>,
+) -> HolderReply {
+    fail(
+        ErrorCode::Unavailable,
+        "this build of the daemon sends no notices",
+    )
 }
 
 fn protected_parts(
