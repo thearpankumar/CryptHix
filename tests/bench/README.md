@@ -24,7 +24,7 @@ cargo build --release -p crypthixd --example seed_policy
 
 - **The programs the policy names are copies on a tmpfs** (`/usr/lib/cxdemo/bin`). The guest's root is a shared host file system, which the policy refuses to trust to say what a program is, so no rule matches a program that lives there.
 - **The policy is written offline** by `apps/crypthixd/examples/seed_policy.rs` (it needs the passphrase and logs the change like any other). With the built-in defaults the mount refuses a lookup that the policy would ask about, so no program ever reaches a prompt (an open is the only call that waits).
-- **The decider has `CAP_DAC_READ_SEARCH` in the guest.** The kernel checks file permission before it asks about `ptrace`, and `/proc/<pid>/environ` is mode 0400 and the user's own, so a decider with only `CAP_SYS_PTRACE` (what `deploy/crypthixd.service` grants) cannot read another user's environment and sees every program as launched in an unreadable way. The deployed unit has not changed; this is recorded in the threat model.
+- **The inspector has `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, as the deployed unit grants.** The kernel checks file permission before it asks about `ptrace`, and `/proc/<pid>/environ` is mode 0400 and the user's own, so without `CAP_DAC_READ_SEARCH` another user's environment cannot be read and every program looks launched in an unreadable way (R-81). The inspector is the only daemon process that holds either capability; it opens a caller's files for the decider.
 
 ## What `bench.py` measures
 
