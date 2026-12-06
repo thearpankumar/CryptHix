@@ -3,8 +3,8 @@
 
 use crypthix_log::{
     AdminRecord, CanarySet, DenySummary, GuardState, KIND_APPROVAL, KIND_GUARD_ALERT,
-    KIND_POLICY_CHANGE, MAX_CANARIES, MAX_EXCEPTIONS, MAX_TAINT_DEPTH, MAX_TAINT_PROJECTS,
-    MAX_TREE, ProtectedAction, describe_admin,
+    KIND_POLICY_CHANGE, KIND_RESTORE, MAX_CANARIES, MAX_EXCEPTIONS, MAX_FLAGGED, MAX_TAINT_DEPTH,
+    MAX_TAINT_PROJECTS, MAX_TREE, ProtectedAction, RestoreRecord, describe, describe_admin,
 };
 
 use crate::oracle::{OracleLimits, accepts};
@@ -23,11 +23,18 @@ pub fn admin_details(data: &[u8]) {
     let summary = DenySummary::decode(data);
     let set = CanarySet::decode(data);
     let state = GuardState::decode(data);
+    let restore = RestoreRecord::decode(data);
     assert!(
-        [record.is_ok(), summary.is_ok(), set.is_ok(), state.is_ok()]
-            .into_iter()
-            .filter(|reads| *reads)
-            .count()
+        [
+            record.is_ok(),
+            summary.is_ok(),
+            set.is_ok(),
+            state.is_ok(),
+            restore.is_ok()
+        ]
+        .into_iter()
+        .filter(|reads| *reads)
+        .count()
             <= 1,
         "one map read as two kinds of details"
     );
@@ -46,6 +53,9 @@ pub fn admin_details(data: &[u8]) {
     }
     if let Ok(state) = &state {
         check_state(state, data);
+    }
+    if let Ok(restore) = &restore {
+        check_restore(restore, data);
     }
     if let Ok(record) = &record {
         assert!(
@@ -99,6 +109,7 @@ pub fn admin_details(data: &[u8]) {
             "a summary does not survive a write"
         );
     }
+    check_restore_line(restore.is_ok(), data);
     // A line of a list is made for what decodes and for nothing else.
     for kind in [KIND_APPROVAL, KIND_POLICY_CHANGE, KIND_GUARD_ALERT, 1] {
         let line = describe_admin(kind, data);
@@ -109,6 +120,54 @@ pub fn admin_details(data: &[u8]) {
         };
         assert_eq!(line.is_some(), reads, "a line for details that do not read");
     }
+}
+
+/// What a restore entry's details that read must be (kind 12, FS-84, M-47): a snapshot, a scope
+/// of 1 or 2 and presence that is not none, flagged hashes strictly increasing, at most 32 and no
+/// more than the count says, and a write that reads back as the same record and never grows.
+fn check_restore(restore: &RestoreRecord, data: &[u8]) {
+    assert!(
+        accepts(data, &OracleLimits::FS_11),
+        "a restore read from a document the oracle refuses"
+    );
+    assert!(restore.snapshot >= 1, "a snapshot of 0");
+    assert!(matches!(restore.scope, 1 | 2), "a scope that is not named");
+    assert!(
+        restore.flagged_paths.len() <= MAX_FLAGGED,
+        "too many hashes"
+    );
+    assert!(
+        u64::try_from(restore.flagged_paths.len()).is_ok_and(|n| n <= restore.flagged),
+        "more hashes than the count"
+    );
+    assert!(
+        restore
+            .flagged_paths
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]),
+        "hashes out of order"
+    );
+    let written = restore
+        .encode()
+        .expect("a restore that was read can be written");
+    assert!(written.len() <= data.len(), "a written restore grew");
+    assert_eq!(
+        RestoreRecord::decode(&written).as_ref(),
+        Ok(restore),
+        "a restore does not survive a write"
+    );
+}
+
+/// A restore entry always has a line: the rollback in words when its details read, and the bare
+/// name when they do not, so that no number is shown for details that were not read.
+fn check_restore_line(reads: bool, data: &[u8]) {
+    let line = describe(KIND_RESTORE, data);
+    assert_eq!(
+        line.starts_with("Rollback of"),
+        reads,
+        "a restore line that does not follow its details"
+    );
+    assert!(reads || line == "Restore", "{line}");
 }
 
 /// What a guard state that reads must be.

@@ -1041,6 +1041,30 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         b.extend_from_slice(tail);
         b
     };
+    // {-1 snapshot 7, -2 scope, -3 presence, -4 changes 500, -5 collisions 2, -6 kept 40,
+    // -7 flagged, -8 [hashes], [-9 offender], [-10 pinned 9]}: a restore entry (kind 12, U3).
+    let restore = |scope: u8, presence: u8, flagged: u8, fills: &[u8], whole: bool| {
+        let mut b = vec![0xa0 | (8 + 2 * u8::from(whole))];
+        b.extend_from_slice(&[0x20, 7, 0x21, scope, 0x22, presence]);
+        b.extend_from_slice(&[
+            0x23, 0x19, 0x01, 0xf4, 0x24, 2, 0x25, 0x18, 40, 0x26, flagged,
+        ]);
+        b.push(0x27);
+        match u8::try_from(fills.len()) {
+            Ok(n) if n < 24 => b.push(0x80 | n),
+            Ok(n) => b.extend_from_slice(&[0x98, n]),
+            Err(_) => unreachable!("a short list"),
+        }
+        for fill in fills {
+            b.extend_from_slice(&[0x58, 0x20]);
+            b.extend_from_slice(&[*fill; 32]);
+        }
+        if whole {
+            hash(&mut b, 0x28, 9);
+            b.extend_from_slice(&[0x29, 9]);
+        }
+        b
+    };
     let full = record(3, 1, true);
     let tree = summary(16);
     for (name, bytes) in [
@@ -1117,6 +1141,31 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         ),
         ("backend-retention", lock(14, 0, 0, &[])),
         ("snapshot-text", lock(6, 1, 1, &[0x2c, 0x41, 3])),
+        // The restore entry of a rollback, kind 12: none flagged, one, 32 (the cap), 33, out of
+        // order, fewer hashes than the count, a scope or presence not named, the whole vault.
+        ("restore-none-flagged", restore(1, 1, 0, &[], false)),
+        ("restore-one-flagged", restore(1, 2, 1, &[1], false)),
+        (
+            "restore-32-flagged",
+            restore(1, 1, 32, &(1..=32).collect::<Vec<u8>>(), false),
+        ),
+        (
+            "restore-33-flagged",
+            restore(1, 1, 33, &(1..=33).collect::<Vec<u8>>(), false),
+        ),
+        ("restore-unsorted", restore(1, 1, 2, &[2, 1], false)),
+        ("restore-count-short", restore(1, 1, 2, &[1, 2, 3], false)),
+        ("restore-scope-3", restore(3, 1, 0, &[], false)),
+        ("restore-no-presence", restore(1, 0, 0, &[], false)),
+        ("restore-whole-vault", restore(2, 1, 1, &[1], true)),
+        (
+            "restore-unknown-critical",
+            with(&restore(1, 1, 0, &[], false), false),
+        ),
+        (
+            "restore-unknown-ordinary",
+            with(&restore(1, 1, 0, &[], false), true),
+        ),
     ] {
         out.push(Seed {
             target: SeedTarget::AdminDetails,
