@@ -42,5 +42,7 @@ pub use program_ref::{
     launch_is_untrusted_for_secrets, launch_is_untrusted_for_steering,
 };
 pub(crate) use program_ref::{program_stem, search_dir_is_protected};
-pub use revoke::{RevokeError, StandingRule, revoke_rule, standing_rules};
+pub use revoke::{
+    RevokeError, StandingRule, Withdrawn, revoke_rule, standing_rules, withdraw_program,
+};
 pub use signal::{Signal, dependency_file};
