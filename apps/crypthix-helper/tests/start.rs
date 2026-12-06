@@ -64,6 +64,22 @@ fn start(store: &Path, socket: &Path) -> Running {
     Running(child)
 }
 
+/// The exit code of the child that began in the helper's own start tick.
+const SAME_TICK: i32 = 3;
+
+/// When process `pid` ("self" for this one) started, in clock ticks since boot.
+fn start_ticks(pid: &str) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    stat.rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 /// The mode of this test binary that plays the key holder: it runs as a child of the test, so it
 /// began after the helper did, registers, and makes the requests. It does nothing unless the
 /// test started it with the environment set.
@@ -79,6 +95,14 @@ fn key_holder_child_mode() {
         .unwrap();
     let point = std::env::var("CRYPTHIX_TEST_POINT").unwrap();
     let path = point.as_bytes();
+    // Begun in the helper's own tick it could not register: stop with a code the test knows.
+    let after: u64 = std::env::var("CRYPTHIX_TEST_AFTER")
+        .unwrap()
+        .parse()
+        .unwrap();
+    if start_ticks("self") <= after {
+        std::process::exit(SAME_TICK);
+    }
     register_holder(&socket).unwrap();
     // A mount point the human does not own is refused, with the reason.
     let refused = request_mount(&socket, human, 100, path).unwrap_err();
@@ -102,20 +126,28 @@ fn key_holder_child_mode() {
 
 /// Runs `key_holder_child_mode` in a child of this test (so it began after the helper) and
 /// expects it to pass; and checks that this process, which never registered, gets no mount.
-fn requests_as_key_holder(socket: &Path, human: u32, point: &Path) {
+fn requests_as_key_holder(socket: &Path, helper_pid: u32, human: u32, point: &Path) {
     let path = point.to_str().unwrap().as_bytes();
     let refused = request_mount(socket, human, 100, path).unwrap_err();
     assert!(
         matches!(refused, ClientError::Refused(Status::NotAllowed)),
         "{refused:?}"
     );
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "key_holder_child_mode", "--nocapture"])
-        .env("CRYPTHIX_TEST_SOCKET", socket)
-        .env("CRYPTHIX_TEST_HUMAN", human.to_string())
-        .env("CRYPTHIX_TEST_POINT", point)
-        .output()
-        .unwrap();
+    let after = start_ticks(&helper_pid.to_string());
+    // A child that began in the helper's own tick is run again.
+    let out = loop {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "key_holder_child_mode", "--nocapture"])
+            .env("CRYPTHIX_TEST_SOCKET", socket)
+            .env("CRYPTHIX_TEST_HUMAN", human.to_string())
+            .env("CRYPTHIX_TEST_POINT", point)
+            .env("CRYPTHIX_TEST_AFTER", after.to_string())
+            .output()
+            .unwrap();
+        if out.status.code() != Some(SAME_TICK) {
+            break out;
+        }
+    };
     assert!(
         out.status.success(),
         "{}{}",
@@ -147,7 +179,7 @@ fn the_helper_serves_only_its_socket_refuses_what_is_not_the_users_and_runs_once
     let point = root.join("vault");
     fs::create_dir(&point).unwrap();
     // The checks run in a process that registered as the key holder.
-    requests_as_key_holder(&socket, human, &point);
+    requests_as_key_holder(&socket, helper.0.id(), human, &point);
     // A second helper on the same socket refuses to start and leaves the first alone.
     let second = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
         .args([
@@ -304,7 +336,7 @@ fn the_helper_runs_under_no_new_privs_and_a_filter_and_still_answers() {
     .unwrap();
     let point = dir.join("vault");
     fs::create_dir(&point).unwrap();
-    requests_as_key_holder(&socket, human, &point);
+    requests_as_key_holder(&socket, helper.0.id(), human, &point);
     let source = include_str!("../src/run.rs");
     let listen = source.find("let listener = listen(").unwrap();
     let sandbox = source.find("sandbox::apply").unwrap();
