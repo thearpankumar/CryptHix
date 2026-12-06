@@ -641,6 +641,15 @@ mod tests {
             .spawn()
             .expect("a caller");
         let pid = caller.id();
+        // Until the child has run `exec` its program is still this test's, and its environment
+        // changes under the resolver's second look.
+        for _ in 0..500 {
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+            if exe.ends_with("sleep") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let (ours, theirs) = UnixStream::pair().expect("pair");
         // The inspector: this thread's sibling, in no Landlock domain.
         let inspector = std::thread::spawn(move || proc_inspect::serve(&theirs));

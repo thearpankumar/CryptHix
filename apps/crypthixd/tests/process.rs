@@ -316,9 +316,15 @@ fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threa
         .expect("start_children");
     before(
         children,
-        "start_child(\"decider\"",
+        "start_inspector_and_decider(config)",
         "start_child(\"key-holder\"",
     );
+    let pair = front
+        .split("fn start_inspector_and_decider(")
+        .nth(1)
+        .expect("start_inspector_and_decider");
+    before(pair, "start_child(\"inspector\"", "drop_all_capabilities");
+    before(pair, "drop_all_capabilities", "start_child(\"decider\"");
     before(
         children,
         "start_notifier(config)",
