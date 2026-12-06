@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crypthix_fs::helper_client::{ClientError, request_mount, request_unmount};
+use crypthix_fs::helper_client::{ClientError, register_holder, request_mount, request_unmount};
 use crypthix_fs::helper_proto::Status;
 
 fn me() -> u32 {
@@ -64,6 +64,66 @@ fn start(store: &Path, socket: &Path) -> Running {
     Running(child)
 }
 
+/// The mode of this test binary that plays the key holder: it runs as a child of the test, so it
+/// began after the helper did, registers, and makes the requests. It does nothing unless the
+/// test started it with the environment set.
+#[test]
+fn key_holder_child_mode() {
+    let Some(socket) = std::env::var_os("CRYPTHIX_TEST_SOCKET") else {
+        return;
+    };
+    let socket = PathBuf::from(socket);
+    let human: u32 = std::env::var("CRYPTHIX_TEST_HUMAN")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let point = std::env::var("CRYPTHIX_TEST_POINT").unwrap();
+    let path = point.as_bytes();
+    register_holder(&socket).unwrap();
+    // A mount point the human does not own is refused, with the reason.
+    let refused = request_mount(&socket, human, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::BadMountpoint)),
+        "{refused:?}"
+    );
+    // A user with no folder.
+    let refused = request_mount(&socket, human + 1, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::NoVault)),
+        "{refused:?}"
+    );
+    // Nothing of the helper's is mounted there.
+    let refused = request_unmount(&socket, human, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::NotMounted)),
+        "{refused:?}"
+    );
+}
+
+/// Runs `key_holder_child_mode` in a child of this test (so it began after the helper) and
+/// expects it to pass; and checks that this process, which never registered, gets no mount.
+fn requests_as_key_holder(socket: &Path, human: u32, point: &Path) {
+    let path = point.to_str().unwrap().as_bytes();
+    let refused = request_mount(socket, human, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::NotAllowed)),
+        "{refused:?}"
+    );
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "key_holder_child_mode", "--nocapture"])
+        .env("CRYPTHIX_TEST_SOCKET", socket)
+        .env("CRYPTHIX_TEST_HUMAN", human.to_string())
+        .env("CRYPTHIX_TEST_POINT", point)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn the_helper_serves_only_its_socket_refuses_what_is_not_the_users_and_runs_once() {
     let root = scratch("start");
@@ -86,24 +146,8 @@ fn the_helper_serves_only_its_socket_refuses_what_is_not_the_users_and_runs_once
     // the daemon here is this user, which owns the store.
     let point = root.join("vault");
     fs::create_dir(&point).unwrap();
-    let path = point.to_str().unwrap().as_bytes();
-    let refused = request_mount(&socket, human, 100, path).unwrap_err();
-    assert!(
-        matches!(refused, ClientError::Refused(Status::BadMountpoint)),
-        "{refused:?}"
-    );
-    // A user with no folder.
-    let refused = request_mount(&socket, human + 1, 100, path).unwrap_err();
-    assert!(
-        matches!(refused, ClientError::Refused(Status::NoVault)),
-        "{refused:?}"
-    );
-    // Nothing of the helper's is mounted there.
-    let refused = request_unmount(&socket, human, 100, path).unwrap_err();
-    assert!(
-        matches!(refused, ClientError::Refused(Status::NotMounted)),
-        "{refused:?}"
-    );
+    // The checks run in a process that registered as the key holder.
+    requests_as_key_holder(&socket, human, &point);
     // A second helper on the same socket refuses to start and leaves the first alone.
     let second = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
         .args([
@@ -260,17 +304,7 @@ fn the_helper_runs_under_no_new_privs_and_a_filter_and_still_answers() {
     .unwrap();
     let point = dir.join("vault");
     fs::create_dir(&point).unwrap();
-    let path = point.to_str().unwrap().as_bytes();
-    let refused = request_mount(&socket, human, 100, path).unwrap_err();
-    assert!(
-        matches!(refused, ClientError::Refused(Status::BadMountpoint)),
-        "{refused:?}"
-    );
-    let refused = request_unmount(&socket, human, 100, path).unwrap_err();
-    assert!(
-        matches!(refused, ClientError::Refused(Status::NotMounted)),
-        "{refused:?}"
-    );
+    requests_as_key_holder(&socket, human, &point);
     let source = include_str!("../src/run.rs");
     let listen = source.find("let listener = listen(").unwrap();
     let sandbox = source.find("sandbox::apply").unwrap();
