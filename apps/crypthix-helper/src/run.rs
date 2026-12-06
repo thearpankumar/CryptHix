@@ -4,22 +4,30 @@ use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(feature = "bpf-lsm")]
+use crate::guard;
 use crypthix_fs::helper_server::{Helper, HelperConfig};
 use crypthix_fs::mounts::KernelMounts;
 
 /// How long one connection may take to say its one thing.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How often the guard's maps and heartbeat are looked at.
+const TICK: Duration = Duration::from_secs(1);
+
 struct Args {
     store: PathBuf,
     socket: PathBuf,
     daemon_exe: Option<PathBuf>,
+    bpf_guard: bool,
+    protect: Vec<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut store, mut socket, mut daemon_exe) = (None, None, None);
+    let (mut bpf_guard, mut protect) = (false, Vec::new());
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = |name: &str| {
@@ -32,6 +40,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--store" => store = Some(value("--store")?),
             "--socket" => socket = Some(value("--socket")?),
             "--daemon-exe" => daemon_exe = Some(value("--daemon-exe")?),
+            "--bpf-guard" => bpf_guard = true,
+            "--protect" => protect.push(value("--protect")?),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -39,6 +49,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         store: store.ok_or("--store is required")?,
         socket: socket.ok_or("--socket is required")?,
         daemon_exe,
+        bpf_guard,
+        protect,
     })
 }
 
@@ -107,15 +119,66 @@ fn listen(args: &Args, owner: u32) -> Result<UnixListener, String> {
 }
 
 /// The helper's sandbox: no disk rules, the mount calls, no socket of its own.
-fn sandbox_profile() -> crypthix_hardening::sandbox::Profile {
+fn sandbox_profile(bpf: bool) -> crypthix_hardening::sandbox::Profile {
+    use crypthix_hardening::sandbox::Extra;
     crypthix_hardening::sandbox::Profile {
         name: "the root helper",
         disk: None,
-        extra: &[crypthix_hardening::sandbox::Extra::Mounting],
+        extra: if bpf {
+            &[Extra::Mounting, Extra::Bpf]
+        } else {
+            &[Extra::Mounting]
+        },
         unix_sockets: false,
         require_landlock: false,
     }
 }
+
+#[cfg(feature = "bpf-lsm")]
+type Running = Option<guard::Running>;
+#[cfg(not(feature = "bpf-lsm"))]
+type Running = Option<std::convert::Infallible>;
+
+#[cfg(feature = "bpf-lsm")]
+fn start_guard(args: &Args, owner: u32) -> Result<Running, String> {
+    if !args.bpf_guard {
+        return Ok(None);
+    }
+    guard::start(
+        &args.store,
+        &args.socket,
+        owner,
+        args.daemon_exe.as_deref(),
+        &args.protect,
+    )
+    .map(Some)
+}
+
+#[cfg(not(feature = "bpf-lsm"))]
+fn start_guard(args: &Args, _owner: u32) -> Result<Running, String> {
+    if args.bpf_guard || !args.protect.is_empty() {
+        return Err("this helper was built without the `bpf-lsm` feature".to_owned());
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "bpf-lsm")]
+fn tick_guard(running: &mut Running) {
+    if let Some(guard) = running {
+        match guard.tick() {
+            Ok(Some(change)) => {
+                let _ = writeln!(std::io::stderr(), "crypthix-helper: the guard: {change:?}");
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "crypthix-helper: the guard: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "bpf-lsm"))]
+fn tick_guard(_running: &mut Running) {}
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let args = parse(args)?;
@@ -130,11 +193,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Err("the store belongs to root: the daemon has a user of its own".to_owned());
     }
     let listener = listen(&args, owner)?;
+    // The guard is loaded before the sandbox takes `bpf` away from every other process.
+    let mut running = start_guard(&args, owner)?;
     // After the setup that needs more (the socket) and before the first request. No Landlock: it
     // refuses the mount calls of a sandboxed process, so the helper has no disk rules; the
     // allowlist takes away `execve`, `fork`, `ptrace`, `bpf` and everything else it does not use,
     // and keeps `mount`, `umount2` and `openat2` (O2, M-57).
-    crypthix_hardening::sandbox::apply(&sandbox_profile())?;
+    crypthix_hardening::sandbox::apply(&sandbox_profile(args.bpf_guard))?;
     let mut helper = Helper::new(
         HelperConfig {
             store_root: args.store,
@@ -144,22 +209,40 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         },
         KernelMounts,
     );
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        if stream.set_read_timeout(Some(PATIENCE)).is_err()
-            || stream.set_write_timeout(Some(PATIENCE)).is_err()
-        {
-            continue;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("cannot poll the socket: {e}"))?;
+    let mut last_tick = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_read_timeout(Some(PATIENCE)).is_err()
+                    || stream.set_write_timeout(Some(PATIENCE)).is_err()
+                {
+                    continue;
+                }
+                // Nothing about the request is logged: not the path, not the user.
+                if let Err(error) = helper.serve(&stream) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "crypthix-helper: a connection ended: {error}"
+                    );
+                }
+                // The mount table changed: the guard follows at once.
+                last_tick = Instant::now()
+                    .checked_sub(TICK)
+                    .unwrap_or_else(Instant::now);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {}
         }
-        // Nothing about the request is logged: not the path, not the user.
-        if let Err(error) = helper.serve(&stream) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "crypthix-helper: a connection ended: {error}"
-            );
+        if last_tick.elapsed() >= TICK {
+            last_tick = Instant::now();
+            tick_guard(&mut running);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -171,7 +254,7 @@ mod tests {
     #[test]
     fn the_helpers_profile_refuses_a_program_and_a_socket_of_its_own() {
         std::thread::spawn(|| {
-            crypthix_hardening::sandbox::apply(&sandbox_profile()).expect("applies");
+            crypthix_hardening::sandbox::apply(&sandbox_profile(false)).expect("applies");
             let program = std::process::Command::new("/bin/true").spawn();
             assert!(program.is_err(), "the helper started a program");
             let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect_err("a network socket");

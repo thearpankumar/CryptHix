@@ -268,7 +268,7 @@ fn the_helper_runs_under_no_new_privs_and_a_filter_and_still_answers() {
     let source = include_str!("../src/run.rs");
     let listen = source.find("let listener = listen(").unwrap();
     let sandbox = source.find("sandbox::apply").unwrap();
-    let accept = source.find("listener.incoming()").unwrap();
+    let accept = source.find("listener.accept()").unwrap();
     assert!(
         listen < sandbox && sandbox < accept,
         "the sandbox comes after the setup and before the first request"

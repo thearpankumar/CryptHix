@@ -16,6 +16,10 @@ pub enum Extra {
     /// `mount`, `umount2` and `openat2`: the root helper, which mounts a user's vault and
     /// opens its mount point through no link.
     Mounting,
+    /// `bpf`: the root helper, which keeps the BPF-LSM guard's maps and reads its heartbeat
+    /// after the sandbox is on (O4). The guard is loaded before the filter; this is only for
+    /// the map calls that follow.
+    Bpf,
     /// `execve`, `wait4`, `waitid` and `kill`, and `clone` of a process in no new namespace:
     /// the decider, which runs `pkcheck`. Landlock still decides which file may be run.
     StartProgram,
@@ -27,6 +31,7 @@ impl Extra {
             Extra::WaitForChildren => &[libc::SYS_wait4, libc::SYS_waitid],
             Extra::DescriptorAttributes => &[libc::SYS_fgetxattr],
             Extra::Mounting => &[libc::SYS_mount, libc::SYS_umount2, libc::SYS_openat2],
+            Extra::Bpf => &[libc::SYS_bpf],
             Extra::StartProgram => &[
                 libc::SYS_execve,
                 libc::SYS_wait4,
@@ -303,6 +308,7 @@ mod tests {
             Extra::WaitForChildren,
             Extra::DescriptorAttributes,
             Extra::Mounting,
+            Extra::Bpf,
             Extra::StartProgram,
         ];
         for each in all {
@@ -310,6 +316,7 @@ mod tests {
                 Extra::WaitForChildren
                 | Extra::DescriptorAttributes
                 | Extra::Mounting
+                | Extra::Bpf
                 | Extra::StartProgram => {}
             }
         }

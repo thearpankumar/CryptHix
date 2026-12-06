@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The BPF-LSM guard (O4): needs clang at build time and the kernel's BPF-LSM at run time.
+bpf-lsm = ["crypthix-hardening/bpf-lsm"]
+
 [dependencies]
 crypthix-fs.workspace = true
 crypthix-hardening.workspace = true

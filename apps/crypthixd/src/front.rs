@@ -27,7 +27,7 @@ use crypthix_api::request::{
 
 use crate::holder::{MOUNT_MARKER, SESSION_MARKER};
 use crate::layout::StoreRoot;
-use crate::mode::{Evidence, determine};
+use crate::mode::{Evidence, determine, read_status};
 
 /// The most bytes of a request.
 pub const MAX_REQUEST: usize = 64 * 1024;
@@ -394,6 +394,9 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
         .collect();
     let report = determine(&Evidence {
         bpf_lsm_active: bpf,
+        guard: read_status(
+            &std::path::Path::new(crate::holder::HELPER_SOCKET).with_file_name("guard.status"),
+        ),
         sandbox_gaps: gaps,
     });
     let mut fields = vec![
