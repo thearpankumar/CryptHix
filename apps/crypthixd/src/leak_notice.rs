@@ -7,11 +7,13 @@
 //! device or an agent's profile name, and a command; never a file, a vault path or a byte of
 //! content. The user runs `crypthix doctor leaks` for the places and the fixes.
 
-use std::collections::HashSet;
 use std::sync::Mutex;
 
 use crypthix_fs::leak::{Category, Finding};
 use crypthix_policy::agent::is_agent_name;
+
+/// The most swap devices a notice names.
+pub const MAX_SWAP_DEVICES: usize = 4;
 
 /// The most agent names remembered for one unlock.
 pub const MAX_AGENTS: usize = 64;
@@ -27,7 +29,6 @@ pub struct LeakNotices {
 #[derive(Default)]
 struct State {
     swap: Option<String>,
-    told: HashSet<String>,
     agents: Vec<String>,
 }
 
@@ -61,7 +62,7 @@ impl LeakNotices {
             .filter(|finding| finding.category == Category::Swap)
             .filter_map(|finding| finding.subject.strip_prefix("swap area "))
             .filter(|device| device.len() <= 64 && device.bytes().all(|b| b.is_ascii_graphic()))
-            .take(4)
+            .take(MAX_SWAP_DEVICES)
             .collect();
         let swap = (!devices.is_empty()).then(|| {
             format!(
@@ -92,7 +93,7 @@ impl LeakNotices {
         }
         let line = {
             let mut state = self.state.lock().expect("the notices are not poisoned");
-            if state.agents.len() >= MAX_AGENTS || !state.told.insert(name.to_owned()) {
+            if state.agents.len() >= MAX_AGENTS || state.agents.iter().any(|told| told == name) {
                 return;
             }
             state.agents.push(name.to_owned());
@@ -118,8 +119,8 @@ impl LeakNotices {
 /// What is said of an agent: its profile name, where its transcripts probably are, the command.
 fn agent_line(name: &str) -> String {
     format!(
-        "agent {name} keeps its transcripts and history outside the vault, as plain text; run \
-         `crypthix doctor leaks`"
+        "agent {name} may keep its transcripts and history outside the vault, as plain text \
+         (this process cannot read your home to check); run `crypthix doctor leaks`"
     )
 }
 
@@ -216,13 +217,32 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_names_at_most_four_swap_devices() {
+        let (notices, _) = notices();
+        let areas = |count: usize| -> Vec<Finding> {
+            (0..count)
+                .map(|n| swap(&format!("swap area /dev/sd{n}")))
+                .collect()
+        };
+        notices.begin_unlock(&areas(MAX_SWAP_DEVICES));
+        let four = notices.text();
+        assert!(four.contains("/dev/sd3"), "{four}");
+        notices.begin_unlock(&areas(MAX_SWAP_DEVICES + 1));
+        let five = notices.text();
+        assert!(
+            five.contains("/dev/sd3") && !five.contains("/dev/sd4"),
+            "{five}"
+        );
+    }
+
+    #[test]
     fn the_names_kept_for_one_unlock_are_bounded() {
         let (notices, lines) = notices();
         notices.begin_unlock(&[]);
         for n in 0..(MAX_AGENTS * 3) {
             notices.agent_seen(&format!("agent-{n}"));
         }
-        assert!(lines.lock().expect("lines").len() <= MAX_AGENTS);
+        assert_eq!(lines.lock().expect("lines").len(), MAX_AGENTS);
         assert!(notices.text().len() < 64 * 1024);
     }
 }

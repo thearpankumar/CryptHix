@@ -28,20 +28,51 @@ const MOUNTINFO: &str = "/proc/self/mountinfo";
 ///
 /// [`CliError`] if the output fails.
 pub fn leaks(out: &mut dyn Write) -> Result<(), CliError> {
+    with_machine(true, |scan| leaks_of(scan, out))
+}
+
+/// A line that says how many places outside the vault may hold copies, or nothing: printed after
+/// a mount, so a user who never runs `doctor leaks` hears of the editor and agent folders (A9,
+/// M-27). The temporary folders are left out; the full command counts them.
+#[must_use]
+pub fn hint() -> Option<String> {
+    with_machine(false, |scan| hint_of(&scan_all(scan)))
+}
+
+/// The hint for `findings`.
+pub(crate) fn hint_of(findings: &[Finding]) -> Option<String> {
+    (!findings.is_empty()).then(|| {
+        format!(
+            "{} place(s) outside the vault may hold copies of protected files: run \
+             `crypthix doctor leaks`",
+            findings.len()
+        )
+    })
+}
+
+/// Runs `with` on the scan of this machine, the temporary folders included or not.
+fn with_machine<T>(temporary: bool, with: impl FnOnce(&Scan<'_>) -> T) -> T {
     let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
     let vaults = vault_mounts();
-    let mut tmp_dirs = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
-    tmp_dirs.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
+    let mut tmp_dirs = Vec::new();
+    if temporary {
+        tmp_dirs.extend([PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
+        tmp_dirs.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
+    }
     let prefix = std::env::var_os("PYTHONPYCACHEPREFIX").map(PathBuf::from);
-    let scan = Scan {
+    let build_dirs: Vec<PathBuf> = ["CARGO_TARGET_DIR", "CCACHE_DIR"]
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .collect();
+    with(&Scan {
         root: Path::new("/"),
         home: &home,
         vaults: &vaults,
         tmp_dirs: &tmp_dirs,
         pycache_prefix: prefix.as_deref(),
+        build_dirs: &build_dirs,
         is_shadow_name: &shadow_name,
-    };
-    leaks_of(&scan, out)
+    })
 }
 
 /// Where the vaults of this machine are mounted, from the mount table of this process.
@@ -56,7 +87,9 @@ pub(crate) fn vault_mounts() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether `name` is one a tool makes next to a file, by the shipped list and its patterns.
+/// Whether `name` is one a tool makes next to a file, by the shipped list. A user's own `shadow`
+/// patterns are in the policy file of the daemon's user folder (mode 0700, M-15), which this
+/// command cannot read, so they are not counted here (they still apply in the mount).
 pub(crate) fn shadow_name(name: &str) -> bool {
     static SET: OnceLock<ShadowSet> = OnceLock::new();
     let set = SET.get_or_init(ShadowSet::default);
@@ -135,6 +168,20 @@ mod tests {
     }
 
     #[test]
+    fn the_hint_after_a_mount_counts_the_places_and_says_nothing_when_there_are_none() {
+        assert_eq!(hint_of(&[]), None);
+        let one = Finding {
+            category: Category::AgentStore,
+            subject: "x".to_owned(),
+            detail: "y".to_owned(),
+            fix: "z".to_owned(),
+        };
+        let hint = hint_of(&[one.clone(), one]).expect("hint");
+        assert!(hint.starts_with("2 place(s)") && hint.contains("crypthix doctor leaks"));
+        assert!(!hint.contains('\n'));
+    }
+
+    #[test]
     fn the_scan_of_a_machine_uses_the_shipped_list_for_names_in_temporary_folders() {
         let base =
             std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
@@ -152,6 +199,7 @@ mod tests {
             vaults: &[],
             tmp_dirs: &tmp,
             pycache_prefix: None,
+            build_dirs: &[],
             is_shadow_name: &super::shadow_name,
         };
         let mut out = Vec::new();

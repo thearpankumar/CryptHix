@@ -381,7 +381,7 @@ pub struct Admin {
     /// Whether the kind a program's name gives is one a policy may declare for it.
     kind_known: fn(&[u8]) -> bool,
     /// The root of the tree that holds `proc` and `sys`, for the leak check (A9).
-    leak_root: Mutex<PathBuf>,
+    leak_root: PathBuf,
 }
 
 fn kind_is_known(exe_path: &[u8]) -> bool {
@@ -410,14 +410,14 @@ impl Admin {
             approvers,
             polkit: PolkitJobs::new(polkit),
             kind_known: kind_is_known,
-            leak_root: Mutex::new(PathBuf::from("/")),
+            leak_root: PathBuf::from("/"),
         }
     }
 
     /// Looks for `proc` and `sys` below `root` in the leak check, for tests.
     #[cfg(test)]
-    fn set_leak_root(&self, root: PathBuf) {
-        *self.leak_root.lock().expect("the root is not poisoned") = root;
+    fn set_leak_root(&mut self, root: PathBuf) {
+        self.leak_root = root;
     }
 
     /// An admin whose idea of a known program kind is `kind_known`, for tests whose programs
@@ -592,12 +592,7 @@ impl Admin {
     /// An unlock of `uid`: looks at the machine's swap and starts the notices of this unlock
     /// afresh (A9, M-27). What it finds is shown as a notice, never sent back.
     fn leak_check(&self, uid: u32) -> AdminReply {
-        let root = self
-            .leak_root
-            .lock()
-            .expect("the root is not poisoned")
-            .clone();
-        let found = crypthix_fs::leak::swap::findings(&root);
+        let found = crypthix_fs::leak::swap::findings(&self.leak_root);
         self.user(uid).prompts.leaks.begin_unlock(&found);
         AdminReply::Done
     }
@@ -1840,7 +1835,7 @@ mod tests {
 
     #[test]
     fn a_leak_check_tells_of_an_unencrypted_swap_in_the_prompts_notice_once_per_unlock() {
-        let rig = rig("leak", Err("no approver".to_owned()));
+        let mut rig = rig("leak", Err("no approver".to_owned()));
         let root = rig.dir.join("leakroot");
         std::fs::create_dir_all(root.join("proc")).expect("proc");
         std::fs::write(

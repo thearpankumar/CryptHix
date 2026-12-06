@@ -631,6 +631,28 @@ mod tests {
     }
 
     #[test]
+    fn the_copies_of_a_secret_are_secret_and_are_refused_to_a_caller_with_no_grant() {
+        let decision = PolicyDecision::new(Policy::default()).expect("resolver");
+        for copy in [
+            b"keys/.a.pem.swp".as_slice(),
+            b"keys/a.pem~",
+            b"keys/.a.pem.un~",
+            b".netrc.swp",
+            b".pgpass.swp",
+            b"w/.env.bak",
+        ] {
+            assert_eq!(decision.class_of(copy), PathClass::Secret, "{copy:?}");
+            for op in [Operation::Read, Operation::Write, Operation::Lookup] {
+                assert_eq!(decision.decide(&me(), copy, op), Verdict::Deny, "{copy:?}");
+            }
+        }
+        for plain in [b"src/.main.rs.swp".as_slice(), b"src/main.rs~"] {
+            assert_eq!(decision.class_of(plain), PathClass::Ordinary);
+            assert_eq!(decision.decide(&me(), plain, Operation::Read), Verdict::Ask);
+        }
+    }
+
+    #[test]
     fn a_caller_that_is_gone_another_user_or_a_bad_path_is_refused() {
         let decision = PolicyDecision::new(Policy::default()).expect("resolver");
         let mut gone = std::process::Command::new("true").spawn().expect("starts");

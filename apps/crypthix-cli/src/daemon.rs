@@ -457,7 +457,11 @@ fn mount_text(path: &std::path::Path) -> Result<String, CliError> {
 fn mount(client: &mut Client, path: &std::path::Path, out: &mut dyn Write) -> Result<(), CliError> {
     let text = mount_text(path)?;
     call(client, &Request::Mount { path: text.clone() }, &[])?;
-    say(out, &format!("mounted at {text}\n"))
+    say(out, &format!("mounted at {text}\n"))?;
+    match crate::doctor::hint() {
+        Some(hint) => say(out, &format!("{hint}\n")),
+        None => Ok(()),
+    }
 }
 
 fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {

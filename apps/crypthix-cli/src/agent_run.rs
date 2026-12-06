@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crypthix_fs::leak::inside;
-use crypthix_fs::leak::stores::{AGENT_STORES, MEASURE_LIMIT, files_text, measure};
+use crypthix_fs::leak::stores::{AGENT_STORES, store_measure};
 use crypthix_policy::agent::{MAX_AGENT_NAME, is_agent_name};
 
 /// What to run and in which scope.
@@ -101,32 +101,21 @@ pub fn with_environment(mut plan: Plan, agent: &str, id: &str, env: &Environment
             ),
         }
     }
-    let name = match agent {
-        "claude-code" => "Claude Code",
-        "codex" => "Codex",
-        _ => return plan,
-    };
-    if let Some(store) = AGENT_STORES.iter().find(|store| store.agent == name) {
-        let (mut bytes, mut files) = (0u64, 0usize);
-        for place in store.places {
-            let path = env.home.join(place);
-            if inside(&env.vaults, &path) {
-                continue;
-            }
-            let (more_bytes, more_files) = measure(&path, MEASURE_LIMIT);
-            bytes += more_bytes;
-            files += more_files;
-        }
-        if files > 0 {
+    if !env.home.is_absolute() {
+        return plan;
+    }
+    if let Some(store) = AGENT_STORES.iter().find(|store| store.id == agent) {
+        let measured = store_measure(*store, &env.home, &env.vaults);
+        if measured.files > 0 {
             plan.notes.push(format!(
-                "{agent}: its transcripts and history are kept under ~/{} ({}, {bytes} bytes), \
-                 outside the vault, as plain text; `crypthix doctor leaks` lists the fix",
+                "{agent}: its transcripts and history are kept under ~/{} ({}), outside the \
+                 vault, as plain text; `crypthix doctor leaks` lists the fix",
                 store
                     .places
                     .first()
                     .and_then(|p| p.split('/').next())
                     .unwrap_or(""),
-                files_text(files),
+                measured.text(),
             ));
         }
     }
@@ -175,7 +164,7 @@ pub fn plan(agent: &str, user_args: &[OsString], id: &str) -> Result<Plan, Strin
             "cursor-agent",
             &[],
             "cursor: the agent has no option that keeps its history from holding what it read; \
-             a scan for these stores is a later part of crypthix (leak-path control)",
+             `crypthix doctor leaks` lists the folders of the agents it knows",
         ),
         other => (
             other,
@@ -258,11 +247,59 @@ fn own_cgroup() -> Result<String, String> {
         .ok_or_else(|| "this system has no unified (v2) control group hierarchy".to_owned())
 }
 
+/// The id of a launch: the process ID in 8 hex digits and 6 more that tell two launches of one
+/// process apart. The next launch reads the process ID to know whether a temporary folder is
+/// left behind (`stale_folders`).
 fn launch_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    format!("{:x}{:x}", std::process::id(), nanos & 0xff_ffff)
+    format!("{:08x}{:06x}", std::process::id(), nanos & 0xff_ffff)
+}
+
+/// The folders `crypthix-agent-<agent>-<id>` of `runtime` that an earlier launch left: owned by
+/// the user, private, not a link, and named for a process that no longer exists. The launcher
+/// replaces itself with the agent, so it never gets to remove its folder; the next launch does
+/// (A9, T-190).
+fn stale_folders(runtime: &Path, alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(runtime) else {
+        return Vec::new();
+    };
+    let me = rustix::process::getuid().as_raw();
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("crypthix-agent-"))
+                .and_then(|rest| rest.rsplit_once('-'))
+                .map(|(_, id)| id)
+            else {
+                return false;
+            };
+            let Some(pid) = id
+                .get(..8)
+                .filter(|_| id.len() == 14 && id.chars().all(|c| c.is_ascii_hexdigit()))
+                .and_then(|pid| u32::from_str_radix(pid, 16).ok())
+            else {
+                return false;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            meta.is_dir() && meta.uid() == me && meta.mode().trailing_zeros() >= 6 && !alive(pid)
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Removes the folders of launches that are over.
+fn sweep(runtime: &Path) {
+    for dir in stale_folders(runtime, |pid| Path::new(&format!("/proc/{pid}")).exists()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Whether `systemd-run --user --scope` can make a scope here: it runs `true` in one.
@@ -356,6 +393,11 @@ pub fn run(
     use std::os::unix::process::CommandExt;
     let id = launch_id();
     let plan = with_environment(plan(agent, user_args, &id)?, agent, &id, &environment());
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && runtime.is_absolute()
+    {
+        sweep(&runtime);
+    }
     for dir in &plan.make_dirs {
         make_private_dir(dir)?;
     }
@@ -477,6 +519,11 @@ mod tests {
             "{:?}",
             taken.notes
         );
+        // A prefix that climbs out of the vault and back is outside it.
+        let mut climbing = environment(&home);
+        climbing.pycache_prefix = Some(PathBuf::from("/mnt/vault/../out"));
+        let climbed = with_environment(base("claude-code"), "claude-code", "ab12", &climbing);
+        assert_eq!(climbed.unset, vec![OsString::from("PYTHONPYCACHEPREFIX")]);
         let mut inside = environment(&home);
         inside.pycache_prefix = Some(PathBuf::from("/mnt/vault/.pyc"));
         let kept = with_environment(base("claude-code"), "claude-code", "ab12", &inside);
@@ -529,6 +576,11 @@ mod tests {
         );
         let other = with_environment(base("mybot"), "mybot", "ab12", &environment(&home));
         assert!(!other.notes.iter().any(|n| n.contains("plain text")));
+        // No home (HOME unset) means nothing is read from the working folder.
+        let mut homeless = environment(&home);
+        homeless.home = PathBuf::new();
+        let silent = with_environment(base("claude-code"), "claude-code", "ab12", &homeless);
+        assert!(!silent.notes.iter().any(|n| n.contains("plain text")));
     }
 
     #[test]
@@ -599,6 +651,88 @@ mod tests {
         let dash = args.iter().position(|a| a == "--").expect("a separator");
         assert_eq!(args[dash + 1], OsString::from("codex"));
         assert_eq!(args.last(), Some(&OsString::from("x")));
+    }
+
+    #[test]
+    fn a_folder_of_a_launch_that_is_over_is_found_and_one_that_runs_or_is_not_ours_is_left() {
+        let root = fake_root("sweep");
+        let mk = |name: &str, mode: u32| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).expect("dir");
+            std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .expect("mode");
+            dir
+        };
+        // 0x7ffffff0 is above every process ID the kernel gives out.
+        let gone = mk("crypthix-agent-codex-7ffffff0123456", 0o700);
+        let running = mk(
+            &format!("crypthix-agent-codex-{:08x}123456", std::process::id()),
+            0o700,
+        );
+        let _open = mk("crypthix-agent-codex-7ffffff1123456", 0o755);
+        let _short = mk("crypthix-agent-codex-ab12", 0o700);
+        let _other = mk("somebody-else-7ffffff2123456", 0o700);
+        std::fs::write(root.join("crypthix-agent-codex-7ffffff3123456"), b"").expect("file");
+        std::os::unix::fs::symlink(&gone, root.join("crypthix-agent-codex-7ffffff4123456"))
+            .expect("link");
+        let found = stale_folders(&root, |pid| pid == std::process::id());
+        assert_eq!(found, vec![gone.clone()]);
+        sweep(&root);
+        assert!(running.exists() && !gone.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_launch_id_names_the_process_so_the_next_launch_can_tell_it_is_over() {
+        let id = launch_id();
+        assert_eq!(id.len(), 14);
+        assert_eq!(
+            u32::from_str_radix(&id[..8], 16).expect("hex"),
+            std::process::id()
+        );
+        assert!(plan("codex", &[], &id).is_ok());
+    }
+
+    #[test]
+    fn a_private_folder_is_made_or_found_the_users_and_a_link_or_an_open_one_is_refused() {
+        let root = fake_root("private");
+        let dir = root.join("mine");
+        make_private_dir(&dir).expect("made");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&dir).expect("meta")) & 0o777,
+            0o700
+        );
+        make_private_dir(&dir).expect("again");
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("mode");
+        assert!(make_private_dir(&dir).is_err(), "readable by others");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).expect("link");
+        assert!(make_private_dir(&link).is_err(), "a link");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_variables_of_a_plan_are_set_and_taken_away_on_the_command() {
+        let mut plan = base("codex");
+        plan.env
+            .push((OsString::from("TMPDIR"), OsString::from("/x")));
+        plan.unset.push(OsString::from("PYTHONPYCACHEPREFIX"));
+        let mut command = std::process::Command::new("true");
+        command.env("PYTHONPYCACHEPREFIX", "/out");
+        with_env(&mut command, &plan);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("TMPDIR"),
+            Some(std::ffi::OsStr::new("/x"))
+        )));
+        assert!(envs.contains(&(std::ffi::OsStr::new("PYTHONPYCACHEPREFIX"), None)));
+    }
+
+    #[test]
+    fn what_this_process_shows_of_its_surroundings_has_an_absolute_runtime_directory() {
+        let seen = super::environment();
+        assert!(seen.runtime_dir.is_none_or(|dir| dir.is_absolute()));
     }
 
     fn fake_root(name: &str) -> PathBuf {
