@@ -333,8 +333,8 @@ fn exchange_as_is(
 /// The same, after this process has registered as the key holder, the one process that asks for
 /// mounts.
 fn exchange(helper: Helper<Recorder>, body: &[u8]) -> (io::Result<()>, Option<(Status, bool)>) {
-    let mut helper = helper;
-    // A stranger's registration is refused, and so is what follows.
+    // This process plays the key holder, which began before this helper did.
+    let mut helper = helper.with_holder_start_after(0);
     let _ = exchange_as_is(&mut helper, &Query::RegisterHolder.encode());
     exchange_as_is(&mut helper, body)
 }
@@ -415,8 +415,25 @@ fn another_process() -> (std::process::Child, OwnedFd, u32) {
 fn only_the_process_that_registered_as_the_key_holder_asks_for_mounts() {
     // The decider is a process of the daemon's user and of its executable, and it may ask the
     // helper what it asks of the guard: it may not ask for a mount or an unmount.
+    // This process plays the decider: it began before the helper did.
+    std::thread::sleep(std::time::Duration::from_millis(30));
     let (mut s, point) = wire_setup("holder", me());
     let body = mount(&point, me() + 1).encode().unwrap();
+    // A process that began before the helper is not taken as the key holder, nobody's place is
+    // held, and still its registration is refused: a helper that restarted under a running
+    // daemon takes no key holder from the daemon's processes.
+    let (_, answer) = exchange_as_is(&mut s.helper, &Query::RegisterHolder.encode());
+    assert_eq!(
+        answer,
+        Some((Status::NotAllowed, false)),
+        "a decider registering"
+    );
+    let (_, answer) = exchange_as_is(&mut s.helper, &body);
+    assert_eq!(
+        answer,
+        Some((Status::NotAllowed, false)),
+        "and then mounting"
+    );
     // Nobody registered: a mount is refused whoever asks.
     let (_, answer) = exchange_as_is(&mut s.helper, &body);
     assert_eq!(answer, Some((Status::NotAllowed, false)));
@@ -446,16 +463,12 @@ fn only_the_process_that_registered_as_the_key_holder_asks_for_mounts() {
     let (_, answer) = exchange_as_is(&mut s.helper, &body);
     assert_eq!(answer, Some((Status::NotAllowed, false)));
     assert!(s.calls.0.lock().unwrap().mounts.is_empty());
-    // The key holder's own number, once it is gone, is no longer admitted for a mount, and the
-    // next key holder registers.
+    // Once the key holder is gone its number is no longer admitted; this process, which began
+    // before the helper, still cannot take its place.
     holder.kill().unwrap();
     holder.wait().unwrap();
     let (_, answer) = exchange_as_is(&mut s.helper, &Query::RegisterHolder.encode());
-    assert_eq!(answer, Some((Status::Ok, false)));
+    assert_eq!(answer, Some((Status::NotAllowed, false)));
     let (_, answer) = exchange_as_is(&mut s.helper, &body);
-    assert_eq!(
-        answer,
-        Some((Status::BadMountpoint, false)),
-        "the registered process gets as far as the checks of the mount point"
-    );
+    assert_eq!(answer, Some((Status::NotAllowed, false)));
 }

@@ -3591,10 +3591,18 @@ pub fn run_with(
     send_reply(&control, &ready).map_err(|e| format!("control channel: {}", e.kind()))?;
     started?;
     // The helper takes mounts from this process alone (R-36 (11)): the decider and the front run
-    // as the same user from the same executable. A helper that is not there yet or that does not
-    // answer is no reason to stop: a mount then asks again and is refused if it is still not
-    // registered.
-    let _ = crypthix_fs::helper_client::register_holder(&helper);
+    // as the same user from the same executable, so it is told now, before the decider reads
+    // any input. No helper on the machine is no reason to stop (nothing can be mounted); a helper
+    // that answers and refuses is (another process holds the place, or this one began before the
+    // helper did), and the daemon does not run with a helper that trusts nobody.
+    match crypthix_fs::helper_client::register_holder(&helper) {
+        Ok(()) | Err(crypthix_fs::helper_client::ClientError::Io(_)) => {}
+        Err(error) => {
+            return Err(format!(
+                "the root helper does not take the key holder: {error}"
+            ));
+        }
+    }
     let daemon_uid = rustix::process::geteuid().as_raw();
     let shared = Arc::new(Shared {
         root: StoreRoot::new(store_root, daemon_uid),

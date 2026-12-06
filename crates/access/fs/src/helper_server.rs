@@ -148,16 +148,43 @@ pub struct Helper<M> {
     /// the executable tells them from the key holder, and the decider, which reads every caller's
     /// identity, must not be able to mount anything.
     holder: Option<(OwnedFd, u32)>,
+    /// The helper's own start, in clock ticks since boot: only a process that began after it (a
+    /// later tick) may register. A helper that restarted under a running daemon therefore takes no key holder
+    /// from that daemon's processes (the decider among them), and mounts are refused until the
+    /// daemon restarts and its new key holder registers at its start.
+    since: Option<u64>,
+}
+
+/// When process `pid` started, in clock ticks since boot (`/proc/<pid>/stat`, field 22).
+fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 impl<M: MountOps> Helper<M> {
     /// A helper with `config`, acting through `mounts`.
-    pub const fn new(config: HelperConfig, mounts: M) -> Self {
+    pub fn new(config: HelperConfig, mounts: M) -> Self {
         Self {
             config,
             mounts,
             holder: None,
+            since: start_ticks(std::process::id()),
         }
+    }
+
+    /// The same helper taking a key holder from any process that began after the tick `since`
+    /// (clock ticks since boot): for tests that play the key holder from the test's own process,
+    /// which began before the helper they build.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn with_holder_start_after(mut self, since: u64) -> Self {
+        self.since = Some(since);
+        self
     }
 
     /// Whether the process `pid` is the registered key holder, and is still the process it was
@@ -169,7 +196,8 @@ impl<M: MountOps> Helper<M> {
     }
 
     /// Takes `peer` (admitted as the daemon's, `pidfd` taken from its connection) as the key
-    /// holder, if none is alive and the pidfd names the process the connection named. The
+    /// holder, if none is alive, the pidfd names the process the connection named and that
+    /// process began after the helper did. The
     /// registered holder registering again is answered `Ok` and changes nothing.
     pub fn register_holder(&mut self, peer: &Peer, pidfd: OwnedFd) -> Status {
         let names_peer = peer::pidfd_pid(pidfd.as_fd()).is_ok_and(|pid| pid == Some(peer.pid));
@@ -177,7 +205,12 @@ impl<M: MountOps> Helper<M> {
             .holder
             .as_ref()
             .is_some_and(|(_, holder)| *holder != peer.pid && self.is_holder(*holder));
-        if peer.uid != self.config.daemon_uid || !names_peer || held_by_another {
+        // Unreadable times refuse: a registration that cannot be dated is not taken.
+        let after_start = self
+            .since
+            .zip(start_ticks(peer.pid))
+            .is_some_and(|(since, began)| began > since);
+        if peer.uid != self.config.daemon_uid || !names_peer || held_by_another || !after_start {
             return Status::NotAllowed;
         }
         self.holder = Some((pidfd, peer.pid));

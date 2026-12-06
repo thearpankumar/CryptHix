@@ -1,7 +1,8 @@
 [Unit]
 Description=CryptHix daemon (keys, vaults and the local API)
 Documentation=https://github.com/thearpankumar/CryptHix/blob/master/docs/threat-model.md
-After=local-fs.target
+After=local-fs.target crypthix-helper.service
+Wants=crypthix-helper.service
 
 [Service]
 Type=simple
