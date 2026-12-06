@@ -672,3 +672,115 @@ fn a_snapshot_is_shown_as_one_line_with_its_number_root_and_utc_time() {
         "snapshot 1  root 12  2100-01-01 00:00:00 UTC"
     );
 }
+
+fn what(operation: u8) -> Response {
+    Response {
+        operation,
+        program: [3; 32],
+        path: [4; 32],
+        tree: vec![[5; 32]],
+    }
+}
+
+/// The log lines of the entries that belong to the root `root_seq`.
+fn lines_of(rig: &Rig, opened: &Opened, root_seq: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    crate::log::verify_log(&rig.backend, opened, &mut |line| {
+        if line.root_seq == root_seq {
+            out.push(line.text.clone());
+        }
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    out
+}
+
+fn seqs(rig: &Rig, opened: &Opened) -> Vec<(u64, SnapshotOrigin)> {
+    read_set(&rig.backend, opened)
+        .unwrap()
+        .iter()
+        .map(|e| (e.seq.get(), e.origin))
+        .collect()
+}
+
+#[test]
+fn a_freeze_pins_a_snapshot_and_logs_it_in_the_same_commit() {
+    let (rig, mut opened) = rig("freeze_pin");
+    commit(&rig, &mut opened, vec![put("a.txt", 10)], NOW + 1);
+    let before = opened.root.root_seq().get();
+    let done = respond(
+        &mut opened,
+        &rig.lock,
+        &rig.backend,
+        rig.backend.fs(),
+        NOW + 5,
+        &what(crypthix_log::OP_RESPONSE_FREEZE_TREE),
+        true,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(opened.root.root_seq().get(), before + 1, "one commit");
+    let pin = done.pinned.expect("a pin");
+    assert!(!done.pin_refused);
+    assert_eq!(seqs(&rig, &opened), vec![(pin.seq, SnapshotOrigin::Pin)]);
+    let lines = lines_of(&rig, &opened, before + 1);
+    assert!(
+        lines.iter().any(|l| l.contains("freezes of the tree")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|l| l.starts_with("Snapshot")), "{lines:?}");
+}
+
+#[test]
+fn a_response_that_pins_nothing_still_logs_in_one_commit() {
+    let (rig, mut opened) = rig("response_nopin");
+    let before = opened.root.root_seq().get();
+    let done = respond(
+        &mut opened,
+        &rig.lock,
+        &rig.backend,
+        rig.backend.fs(),
+        NOW + 5,
+        &what(crypthix_log::OP_RESPONSE_THROTTLE),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(done.pinned.is_none() && !done.pin_refused);
+    assert_eq!(opened.root.root_seq().get(), before + 1);
+    assert_eq!(seqs(&rig, &opened).len(), 0);
+    let lines = lines_of(&rig, &opened, before + 1);
+    assert!(
+        lines.iter().any(|l| l.contains("throttles of program")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_pin_past_the_cap_is_refused_and_the_freeze_is_still_logged() {
+    let (rig, mut opened) = rig("freeze_cap");
+    for n in 0..MAX_PINNED {
+        snap_as(&rig, &mut opened, NOW + 10 + n, SnapshotOrigin::Pin);
+    }
+    let before = opened.root.root_seq().get();
+    let done = respond(
+        &mut opened,
+        &rig.lock,
+        &rig.backend,
+        rig.backend.fs(),
+        NOW + 500,
+        &what(crypthix_log::OP_RESPONSE_FREEZE_VAULT),
+        true,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(done.pinned.is_none());
+    assert!(done.pin_refused, "refused, never silently dropped");
+    assert_eq!(
+        opened.root.root_seq().get(),
+        before + 1,
+        "the log still lands"
+    );
+    assert_eq!(seqs(&rig, &opened).len() as u64, MAX_PINNED);
+    let lines = lines_of(&rig, &opened, before + 1);
+    assert!(
+        lines.iter().any(|l| l.contains("freezes of the vault")),
+        "{lines:?}"
+    );
+}

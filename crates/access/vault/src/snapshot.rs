@@ -411,6 +411,109 @@ pub fn create(
     Ok(info_of(&record))
 }
 
+/// What a response of the playbook logs (A8): a summary of kind 8 whose operation says what was
+/// done. Names programs and paths by hashes only (FS-84).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Response {
+    /// One of the `OP_RESPONSE_*` codes.
+    pub operation: u8,
+    /// The program the response is about.
+    pub program: [u8; 32],
+    /// The hash of the path that raised it.
+    pub path: [u8; 32],
+    /// The program hashes of the tree.
+    pub tree: Vec<[u8; 32]>,
+}
+
+/// What [`respond`] did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Responded {
+    /// The pin the same commit made.
+    pub pinned: Option<SnapshotInfo>,
+    /// A pin was wanted and refused because the vault holds the most pins; the response is logged
+    /// all the same.
+    pub pin_refused: bool,
+}
+
+/// Logs a response of the playbook in one commit and, for a freeze, pins a snapshot in the same
+/// commit (FS-87, FS-88). A pin past the cap is refused and said so (`pin_refused`), never
+/// dropped silently; the log entry lands either way.
+///
+/// # Errors
+///
+/// [`VaultError`]; nothing changes when it fails.
+pub fn respond(
+    opened: &mut Opened,
+    lock: &WriterLock,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    now: u64,
+    what: &Response,
+    pin: bool,
+) -> Result<Responded, VaultError> {
+    let summary = |count: u64| -> Result<Draft, VaultError> {
+        Ok(Draft {
+            kind: crypthix_log::KIND_GUARD_ALERT,
+            details: crypthix_log::DenySummary {
+                program: what.program,
+                path: what.path,
+                operation: what.operation,
+                count,
+                since: now,
+                until: now,
+                tree: what.tree.clone(),
+            }
+            .encode()
+            .map_err(|e| VaultError::failed("log details", &e))?,
+        })
+    };
+    if pin {
+        need_snapshots(&opened.ctx)?;
+        let mut entries = read_set(backend, opened)?;
+        match write_record(opened, backend, &entries, now, SnapshotOrigin::Pin) {
+            Ok((record, entry)) => {
+                entries.push(entry);
+                let log = draft(snapshot_create_details(
+                    record.seq.get(),
+                    record.root_seq,
+                    SnapshotOrigin::Pin,
+                ))?;
+                let landed = flow::commit_extras(
+                    opened,
+                    lock,
+                    backend,
+                    fs,
+                    Vec::<Change<'static>>::new(),
+                    now,
+                    vec![log, summary(record.seq.get())?],
+                    Extras::Snapshots(&entries),
+                )?;
+                flow::advance(opened, landed);
+                return Ok(Responded {
+                    pinned: Some(info_of(&record)),
+                    pin_refused: false,
+                });
+            }
+            Err(VaultError::Refused(_)) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    let landed = flow::commit_with_entries(
+        opened,
+        lock,
+        backend,
+        fs,
+        Vec::<Change<'static>>::new(),
+        now,
+        vec![summary(0)?],
+    )?;
+    flow::advance(opened, landed);
+    Ok(Responded {
+        pinned: None,
+        pin_refused: pin,
+    })
+}
+
 /// The log entries of one prune: its numbers, at most [`MAX_PRUNED_PER_ENTRY`] to an entry
 /// (an entry's details are at most 4,096 bytes).
 pub(crate) fn prune_drafts(numbers: &[u64]) -> Result<Vec<Draft>, VaultError> {
@@ -926,6 +1029,34 @@ impl crate::held::HeldVault {
             &self.fs,
             now,
             origin,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
+    }
+
+    /// Logs a response of the playbook and, for a freeze, pins a snapshot in the same commit, see
+    /// [`respond`].
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]; the vault stays as it was when it fails.
+    pub fn respond(
+        &mut self,
+        now: u64,
+        what: &Response,
+        pin: bool,
+    ) -> Result<Responded, VaultError> {
+        self.check_current()?;
+        let result = respond(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            what,
+            pin,
         );
         if let Err(error) = &result {
             self.note(error);

@@ -27,6 +27,17 @@ pub struct TaintSet {
     pub projects: Vec<Vec<[u8; 32]>>,
 }
 
+/// The operation code of the playbook's throttle (A8, v0.62): `program` is the program throttled.
+pub const OP_RESPONSE_THROTTLE: u8 = 21;
+/// A freeze of the offending process tree (A8, v0.62); `count` is the number of the snapshot the
+/// same commit pinned, 0 when the pin was refused because the vault holds 64 pins.
+pub const OP_RESPONSE_FREEZE_TREE: u8 = 22;
+/// A freeze of the whole vault; `count` as for [`OP_RESPONSE_FREEZE_TREE`].
+pub const OP_RESPONSE_FREEZE_VAULT: u8 = 23;
+/// An emergency KEK rotation the playbook started.
+pub const OP_RESPONSE_ROTATE: u8 = 24;
+/// The approvals of a program were withdrawn by the playbook.
+pub const OP_RESPONSE_REVOKE: u8 = 25;
 /// The operation code of a summary that counts an agent tree's writes to a lockfile (M-6)
 /// instead of denials: a guard signal.
 pub const OP_SIGNAL_LOCKFILE: u8 = 7;
@@ -617,6 +628,11 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
                     18 => "alerts for files that changed format by program",
                     19 => "alerts for an agent tree's signals by program",
                     20 => "alerts for other signals by program",
+                    OP_RESPONSE_THROTTLE => "throttles of program",
+                    OP_RESPONSE_FREEZE_TREE => "freezes of the tree of program",
+                    OP_RESPONSE_FREEZE_VAULT => "freezes of the vault by program",
+                    OP_RESPONSE_ROTATE => "emergency rotations after program",
+                    OP_RESPONSE_REVOKE => "withdrawn approvals of program",
                     _ => "denials of program",
                 };
                 return Some(format!(
@@ -1038,6 +1054,11 @@ mod tests {
             (18, "alerts for files that changed format by program"),
             (19, "alerts for an agent tree's signals by program"),
             (20, "alerts for other signals by program"),
+            (OP_RESPONSE_THROTTLE, "throttles of program"),
+            (OP_RESPONSE_FREEZE_TREE, "freezes of the tree of program"),
+            (OP_RESPONSE_FREEZE_VAULT, "freezes of the vault by program"),
+            (OP_RESPONSE_ROTATE, "emergency rotations after program"),
+            (OP_RESPONSE_REVOKE, "withdrawn approvals of program"),
         ] {
             let line = describe_admin(KIND_GUARD_ALERT, &make(op)).expect("described");
             assert!(line.contains(text), "{line}");
