@@ -2791,6 +2791,10 @@ mod tests {
                 },
             );
         };
+        // A touch that is never sent fails the test after two seconds and does not hang it.
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
         let told = || {
             let (body, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("a touch");
             AdminAsk::decode(&body).expect("an ask")
@@ -2818,7 +2822,9 @@ mod tests {
             at: crypthix_api::request::SnapshotAt::Seq(1),
         });
         assert_eq!(told(), expect(ApiTouch::Restore));
-        theirs.set_nonblocking(true).expect("nonblocking");
+        theirs
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("timeout");
         assert!(
             recv_frame(&theirs, MAX_ADMIN, 0).is_err(),
             "the status request told nothing"
