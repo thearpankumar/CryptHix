@@ -163,6 +163,28 @@ impl Config {
     }
 }
 
+/// A scope a response applies to (A8): a tree or program by its hash, or the whole vault. Never
+/// a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    /// The whole vault.
+    Vault,
+    /// One process tree (or program), named by its hash.
+    Tree([u8; 32]),
+}
+
+/// One scope the playbook holds something against: what `crypthix guard status` shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScopeStatus {
+    /// The scope.
+    pub scope: Scope,
+    /// The rung it is on.
+    pub level: Level,
+    /// Seconds left of the throttle or of the quiet period after an unfreeze; 0 for a freeze,
+    /// which ends only by a protected unfreeze.
+    pub cooldown_secs: u64,
+}
+
 /// What a request of the decider is told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Gate {
@@ -196,6 +218,7 @@ pub struct Playbook {
     last_rotation: Option<u64>,
     withheld: u64,
     seen: u64,
+    pruned_at: u64,
 }
 
 impl Playbook {
@@ -213,6 +236,7 @@ impl Playbook {
             last_rotation: None,
             withheld: 0,
             seen: 0,
+            pruned_at: u64::MAX,
         }
     }
 
@@ -249,7 +273,7 @@ impl Playbook {
         let subject = alert.crossing.subject;
         let key = subject.tree.unwrap_or(subject.program);
         let mut out = Vec::new();
-        self.throttled.retain(|_, until| *until > now);
+        self.prune(now);
         if level >= Level::Throttle
             && level < Level::Freeze
             && !self.throttled.contains_key(&key)
@@ -379,6 +403,89 @@ impl Playbook {
     #[must_use]
     pub fn frozen(&self) -> (bool, usize) {
         (self.vault_frozen.is_some(), self.frozen.len())
+    }
+
+    /// What the playbook holds against each scope, vault first, then trees by hash; at `now`.
+    #[must_use]
+    pub fn status(&self, now: u64) -> Vec<ScopeStatus> {
+        let mut out = Vec::new();
+        if self.vault_frozen.is_some() {
+            out.push(ScopeStatus {
+                scope: Scope::Vault,
+                level: if self.rotating
+                    || self
+                        .last_rotation
+                        .is_some_and(|at| now < at.saturating_add(self.config.rotation_gap_secs))
+                {
+                    Level::Emergency
+                } else {
+                    Level::Freeze
+                },
+                cooldown_secs: 0,
+            });
+        }
+        let mut trees: Vec<ScopeStatus> = Vec::new();
+        for key in self.frozen.keys() {
+            trees.push(ScopeStatus {
+                scope: Scope::Tree(*key),
+                level: Level::Freeze,
+                cooldown_secs: 0,
+            });
+        }
+        let left = |until: &u64| until.saturating_sub(now);
+        for (key, until) in &self.throttled {
+            if *until > now && !self.frozen.contains_key(key) {
+                trees.push(ScopeStatus {
+                    scope: Scope::Tree(*key),
+                    level: Level::Throttle,
+                    cooldown_secs: left(until),
+                });
+            }
+        }
+        for (key, until) in &self.quiet {
+            if *until > now && !self.frozen.contains_key(key) && !self.throttled.contains_key(key) {
+                trees.push(ScopeStatus {
+                    scope: Scope::Tree(*key),
+                    level: Level::Alert,
+                    cooldown_secs: left(until),
+                });
+            }
+        }
+        trees.sort_by_key(|s| match s.scope {
+            Scope::Tree(key) => key,
+            Scope::Vault => [0; 32],
+        });
+        out.extend(trees);
+        out
+    }
+
+    /// Whether a request of `tree` (or `program`) would be refused as frozen: the vault is
+    /// frozen, or that identity is.
+    #[must_use]
+    pub fn is_frozen_identity(&self, tree: Option<[u8; 32]>, program: [u8; 32]) -> bool {
+        self.is_frozen(&tree.unwrap_or(program))
+    }
+
+    /// The identities the playbook holds anything for (throttles, freezes, quiet periods).
+    #[must_use]
+    pub fn tracked(&self) -> usize {
+        self.frozen.len() + self.throttled.len() + self.quiet.len()
+    }
+
+    /// Drops the throttles and quiet periods that ended, at most once a second so that a step
+    /// costs nothing that grows with the identities held.
+    fn prune(&mut self, now: u64) {
+        if now == self.pruned_at {
+            return;
+        }
+        self.pruned_at = now;
+        self.throttled.retain(|_, until| *until > now);
+        self.quiet.retain(|_, until| *until > now);
+    }
+
+    /// Replaces the numbers in force (the accepted `guard.toml`) and keeps what is frozen.
+    pub fn reconfigure(&mut self, config: Config) {
+        self.config = config;
     }
 
     /// Freezes the budget or the corroboration held back.
@@ -667,5 +774,87 @@ mod tests {
             assert!(!ok, "{bad:.40}");
             assert_eq!(c, Config::default());
         }
+    }
+
+    #[test]
+    fn status_shows_each_scope_with_its_level_and_cooldown_and_never_a_path() {
+        let mut p = pb();
+        assert_eq!(p.status(0).len(), 0);
+        p.on_alert(&behaviour(3, 160), 10);
+        p.on_alert(&canary(1, None), 10);
+        let shown = p.status(100);
+        assert!(shown.contains(&ScopeStatus {
+            scope: Scope::Tree([3; 32]),
+            level: Level::Throttle,
+            cooldown_secs: 510
+        }));
+        assert!(shown.contains(&ScopeStatus {
+            scope: Scope::Tree([1; 32]),
+            level: Level::Freeze,
+            cooldown_secs: 0
+        }));
+        assert_eq!(shown.len(), 2);
+        for n in 2..=3 {
+            p.on_alert(&canary(n, None), 11);
+        }
+        assert_eq!(p.status(100)[0].scope, Scope::Vault, "the vault is first");
+        assert_eq!(p.status(100)[0].level, Level::Freeze);
+    }
+
+    #[test]
+    fn status_shows_the_quiet_period_after_an_unfreeze_and_then_nothing() {
+        let mut p = pb();
+        p.on_alert(&canary(1, None), 10);
+        assert!(p.unfreeze_tree(&[1; 32], 100));
+        assert_eq!(
+            p.status(150),
+            vec![ScopeStatus {
+                scope: Scope::Tree([1; 32]),
+                level: Level::Alert,
+                cooldown_secs: 250
+            }]
+        );
+        assert_eq!(p.status(400).len(), 0, "the period is over");
+    }
+
+    #[test]
+    fn a_frozen_identity_is_told_from_one_that_is_not() {
+        let mut p = pb();
+        p.on_alert(&canary(1, Some(9)), 10);
+        assert!(p.is_frozen_identity(Some([9; 32]), [5; 32]), "by its tree");
+        assert!(
+            !p.is_frozen_identity(Some([8; 32]), [1; 32]),
+            "another tree"
+        );
+        assert!(!p.is_frozen_identity(None, [1; 32]), "the tree is the key");
+        for n in 2..=3 {
+            p.on_alert(&canary(n, None), 11);
+        }
+        assert!(p.is_frozen_identity(None, [77; 32]), "the whole vault");
+    }
+
+    #[test]
+    fn a_new_configuration_keeps_what_is_frozen_and_changes_the_ladder() {
+        let mut p = pb();
+        p.on_alert(&canary(1, None), 10);
+        p.reconfigure(Config {
+            freeze_score: 300,
+            ..Config::default()
+        });
+        assert!(p.is_frozen_identity(None, [1; 32]));
+        assert_eq!(p.level_of(&behaviour(2, 250)), Level::Throttle);
+        assert_eq!(p.config().freeze_score, 300);
+    }
+
+    #[test]
+    fn expired_throttles_and_quiet_periods_are_dropped_and_the_table_stays_bounded() {
+        let mut p = pb();
+        for n in 0..50_u8 {
+            p.on_alert(&behaviour(n, 160), 10);
+        }
+        assert_eq!(p.tracked(), 50);
+        // Past the throttle (600 s): the next alert prunes them.
+        p.on_alert(&behaviour(99, 100), 10 + 601);
+        assert_eq!(p.tracked(), 0);
     }
 }

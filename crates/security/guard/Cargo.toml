@@ -20,3 +20,7 @@ workspace = true
 [[bench]]
 name = "touch"
 harness = false
+
+[[bench]]
+name = "playbook_step"
+harness = false
