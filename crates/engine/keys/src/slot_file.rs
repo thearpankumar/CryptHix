@@ -121,6 +121,7 @@ pub(crate) fn peek_slot_kind(file: &[u8]) -> Option<u64> {
 
 /// The share set, its version and `n` of a slot file whose clear fields read, with none of the
 /// checks of a parse: enough to say which set a new slot joins, not to trust a slot.
+#[cfg(feature = "tpm")]
 pub(crate) fn peek_share_set(file: &[u8]) -> Option<(ShareSetId, ShareSetVersion, u8)> {
     let document = document(unframe(file, FileType::ShareSlot).ok()?).ok()?;
     let mut map = document.root().map().ok()?;

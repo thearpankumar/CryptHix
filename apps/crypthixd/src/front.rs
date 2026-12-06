@@ -63,6 +63,8 @@ pub struct Config {
     pub helper_exe: PathBuf,
     /// What the unit or command line requires of every process (O2, O5).
     pub require: crate::sandbox::Require,
+    /// The TCTI of the TPM the key holder opens (`--tpm-device`), if the operator gives one (O3).
+    pub tpm_device: Option<String>,
 }
 
 /// Who holds the connection slots: one pool for all connections and a share of it for each user.
@@ -257,6 +259,7 @@ fn start_child(
     root: &Path,
     require: crate::sandbox::Require,
     peers: &[u32],
+    tpm_device: Option<&str>,
 ) -> Result<Started, String> {
     let name = match role {
         "key-holder" => "the key holder",
@@ -276,6 +279,10 @@ fn start_child(
     if !peers.is_empty() {
         let ids: Vec<String> = peers.iter().map(u32::to_string).collect();
         command.arg("--peers").arg(ids.join(","));
+    }
+    // Only the key holder holds keys and opens the chip; no other process is given the name.
+    if let (Some(name), "key-holder") = (tpm_device, role) {
+        command.arg("--tpm-device").arg(name);
     }
     let mut child = command
         .env_clear()
@@ -592,6 +599,9 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
                 | Request::GuardExcept { polkit: true, .. }
                 | Request::GuardUnfreeze { polkit: true, .. }
                 | Request::GuardConfig { polkit: true, .. }
+                | Request::TpmEnrol { polkit: true, .. }
+                | Request::TpmRemove { polkit: true }
+                | Request::TpmReseal { polkit: true, .. }
                 | Request::IncidentClose { polkit: true, .. }
                 | Request::IncidentRotate { polkit: true, .. }
                 | Request::IncidentRevoke { polkit: true, .. }
@@ -772,7 +782,7 @@ fn accept_loop(front: &Arc<Front>, listener: &UnixListener) {
 /// the decider and the mount process; on an error the ones started are stopped.
 fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), String> {
     let require = config.require;
-    let mut decider = start_child("decider", &config.store_root, require, &[])?;
+    let mut decider = start_child("decider", &config.store_root, require, &[], None)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
         stop_all(&mut [&mut decider.child]);
         return Err(reason);
@@ -784,7 +794,7 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
             return Err(reason);
         }
     };
-    let mut mounter = match start_child("mount-server", &config.store_root, require, &[]) {
+    let mut mounter = match start_child("mount-server", &config.store_root, require, &[], None) {
         Ok(started) => started,
         Err(reason) => {
             stop_all(&mut [&mut decider.child]);
@@ -804,7 +814,13 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
     // The key holder is told which processes are the daemon's: the front (this one), the decider
     // and the mount process, which the decider checks against the helper's records (M-20).
     let peers = [std::process::id(), decider.child.id(), mounter.child.id()];
-    let mut holder = match start_child("key-holder", &config.store_root, require, &peers) {
+    let mut holder = match start_child(
+        "key-holder",
+        &config.store_root,
+        require,
+        &peers,
+        config.tpm_device.as_deref(),
+    ) {
         Ok(started) => started,
         Err(reason) => {
             stop_all(&mut [&mut decider.child, &mut mounter.child]);

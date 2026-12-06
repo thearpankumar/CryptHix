@@ -767,6 +767,79 @@ pub fn change_guard_settings(
     }
 }
 
+/// Changes the vault's TPM slot (O3, M-16, M-19, A14): a protected action, so the decider checks
+/// who asks (the installed command line on a terminal, outside every agent's tree), `prepare`
+/// runs the checks that need no presence and change nothing (the recovery text typed back, a TPM
+/// that answers), presence is shown, the log gets a signed approval that names the action, and
+/// only then does `apply` change the slot. A change that is not in the log is not made, and a
+/// text that does not match costs no passphrase.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the slot is as it was unless the text says the change is
+/// logged and then failed.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one protected action, each of a different kind"
+)]
+pub fn tpm_change<T>(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
+    who: &Who,
+    offer: &Offer<'_>,
+    action: ProtectedAction,
+    prepare: impl FnOnce() -> Result<T, Failure>,
+    apply: impl FnOnce(T) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    // The decider's check of the asker is the review's, which only reads when `commit` is off.
+    match decider
+        .call(&AdminAsk::Review {
+            uid: who.uid,
+            approver_pid: who.pid,
+            commit: false,
+            writes: 0,
+        })
+        .map_err(unanswered)?
+    {
+        AdminReply::Summaries(_) => {}
+        AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
+            let refusals = gate
+                .lock()
+                .expect("the presence gate is not poisoned")
+                .count_refusal(who.uid);
+            log_attempt(ledger, who, refusals);
+            return Err(fail(ErrorCode::Refused, why));
+        }
+        AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
+        _ => return Err(protocol()),
+    }
+    let prepared = prepare()?;
+    let hash = tagged_hash(action.name(), b"vault tpm slot");
+    let presence = show_presence(ledger, gate, polkit, who, offer, &hash)?;
+    let entry = playbook_record(who, [0; 32], action, presence, None, None);
+    ledger
+        .append(vec![draft(KIND_APPROVAL, &entry)?])
+        .map_err(|why| {
+            fail(
+                ErrorCode::Failed,
+                format!("the change could not be logged, so nothing was changed: {why}"),
+            )
+        })?;
+    apply(prepared).map_err(|failure| Failure {
+        code: failure.code,
+        message: format!(
+            "{} The change is logged, but the TPM slot was not changed.",
+            failure.message
+        ),
+    })
+}
+
 /// Withdraws a program's standing approvals on an emergency (A8): the decider works out the
 /// policy without them, refusing the user's own command line and the key holder; the log gets,
 /// in one commit, a signed policy change (a tightening, with the `presence` it was asked with: none
@@ -1777,5 +1850,152 @@ mod tests {
                 .contains("defaults apply")
         );
         assert_eq!(calls.len(), 4);
+    }
+
+    /// A ledger that keeps what it was given, to read the entry back.
+    struct Recording<'a> {
+        log: &'a RefCell<Vec<String>>,
+        drafts: Vec<Draft>,
+    }
+
+    impl Ledger for Recording<'_> {
+        fn append(&mut self, drafts: Vec<Draft>) -> Result<(), String> {
+            self.log.borrow_mut().push("append".to_owned());
+            self.drafts.extend(drafts);
+            Ok(())
+        }
+    }
+
+    type TpmRun = (Result<(), Failure>, Vec<String>, Vec<Draft>);
+
+    fn tpm_run(
+        offer: &Offer<'_>,
+        check: AdminReply,
+        prepare_fails: bool,
+        apply_fails: bool,
+    ) -> TpmRun {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare: good(),
+            commit: check,
+        };
+        let mut ledger = Recording {
+            log: &log,
+            drafts: Vec::new(),
+        };
+        let result = tpm_change(
+            &decider,
+            &mut ledger,
+            &gate(),
+            &Mock(PolkitAnswer::Refused),
+            &who(Answer::Always),
+            offer,
+            ProtectedAction::TpmEnrol,
+            || {
+                log.borrow_mut().push("prepare".to_owned());
+                if prepare_fails {
+                    Err(fail(
+                        ErrorCode::Usage,
+                        "the recovery text is not this vault's",
+                    ))
+                } else {
+                    Ok(7_u8)
+                }
+            },
+            |seven| {
+                assert_eq!(seven, 7, "what prepare made goes to apply");
+                log.borrow_mut().push("apply".to_owned());
+                if apply_fails {
+                    Err(fail(ErrorCode::Failed, "the TPM is locked out"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let calls = log.borrow().clone();
+        (result, calls, ledger.drafts)
+    }
+
+    #[test]
+    fn a_tpm_change_checks_the_asker_prepares_shows_presence_logs_and_only_then_applies() {
+        let (result, calls, drafts) =
+            tpm_run(&Offer::Passphrase(&|| true), AdminReply::Done, false, false);
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, ["check", "prepare", "append", "apply"]);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].kind, KIND_APPROVAL, "a protected entry");
+        let record = AdminRecord::decode(&drafts[0].details).expect("reads");
+        assert_eq!(record.action, ProtectedAction::TpmEnrol);
+        assert_eq!(record.presence, Presence::Passphrase);
+        assert_eq!(record.approver_uid, 1000);
+    }
+
+    #[test]
+    fn a_tpm_change_without_presence_or_with_a_wrong_passphrase_applies_nothing() {
+        let (result, calls, drafts) = tpm_run(&Offer::Nothing, AdminReply::Done, false, false);
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Usage);
+        assert_eq!(calls, ["check", "prepare"]);
+        assert_eq!(drafts.len(), 0);
+        let (result, calls, drafts) = tpm_run(
+            &Offer::Passphrase(&|| false),
+            AdminReply::Done,
+            false,
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert!(!calls.contains(&"apply".to_owned()), "{calls:?}");
+        assert!(
+            drafts.iter().all(|d| d.kind != KIND_APPROVAL),
+            "no approval for a presence that failed"
+        );
+    }
+
+    #[test]
+    fn a_tpm_change_from_what_is_not_an_approver_runs_nothing() {
+        let (result, calls, drafts) = tpm_run(
+            &Offer::Passphrase(&|| true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            false,
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        // The refused attempt is logged in the ordinary quota, as for a prompt; nothing else runs.
+        assert_eq!(
+            calls,
+            ["check", "append"],
+            "not even the vault's checks run"
+        );
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].kind, KIND_GUARD_ALERT);
+    }
+
+    #[test]
+    fn a_tpm_change_that_fails_its_checks_asks_for_no_presence() {
+        let asked = std::cell::Cell::new(false);
+        let (result, calls, drafts) = tpm_run(
+            &Offer::Passphrase(&|| {
+                asked.set(true);
+                true
+            }),
+            AdminReply::Done,
+            true,
+            false,
+        );
+        assert!(result.is_err());
+        assert!(!asked.get(), "the passphrase is not checked for a bad text");
+        assert_eq!(calls, ["check", "prepare"]);
+        assert_eq!(drafts.len(), 0);
+    }
+
+    #[test]
+    fn a_tpm_change_that_fails_after_the_log_says_the_entry_is_there() {
+        let (result, calls, drafts) =
+            tpm_run(&Offer::Passphrase(&|| true), AdminReply::Done, false, true);
+        let failure = result.expect_err("failed");
+        assert_eq!(failure.code, ErrorCode::Failed);
+        assert!(failure.message.contains("is logged"), "{}", failure.message);
+        assert_eq!(calls, ["check", "prepare", "append", "apply"]);
+        assert_eq!(drafts.len(), 1);
     }
 }

@@ -85,6 +85,21 @@ pub struct HeldVault {
     pub(crate) incident_index: crate::incident::Index,
 }
 
+/// The backend of the vault folder at `path`, for reading key files before the vault is open
+/// (the TPM slot says whether it has a PIN, and gives the root secret to a TPM that agrees).
+/// It takes no lock and opens nothing else.
+///
+/// # Errors
+///
+/// [`VaultError::Failed`] if the folder cannot be opened.
+pub fn key_file_backend(
+    path: &Path,
+) -> Result<impl crypthix_types::backend::Backend + use<>, VaultError> {
+    VaultDir::open(path)
+        .map(|dir| dir.backend())
+        .map_err(|e| VaultError::failed("the vault folder", &e.kind()))
+}
+
 impl HeldVault {
     /// Opens the vault at `path`: lock first, then every check of [`open_vault`], then brings a
     /// device state that is one root behind up to date.
@@ -353,6 +368,15 @@ impl HeldVault {
             &Trust::Strict,
         )
         .map(|_| ())
+    }
+
+    /// Runs `f` with the vault's backend and what the unlock opened: the key files of the TPM slot
+    /// (O3) are read and written there, and they are not part of any root, so they need no commit.
+    pub fn with_key_files<R>(
+        &self,
+        f: impl FnOnce(&dyn crypthix_types::backend::Backend, &crypthix_keys::Unlocked) -> R,
+    ) -> R {
+        f(&self.backend, &self.opened.ctx.unlocked)
     }
 
     /// The folder of the vault.

@@ -1,4 +1,5 @@
-//! `crypthixd`: the daemon. `crypthixd [--store-root DIR] [--socket PATH] [--helper-exe PATH]`
+//! `crypthixd`: the daemon. `crypthixd [--store-root DIR] [--socket PATH] [--helper-exe PATH]
+//! [--tpm-device TCTI]`
 //! runs the front process, which starts the decider (`crypthixd decider --store-root DIR`), the mount process
 //! (`crypthixd mount-server --store-root DIR`) and the key holder
 //! (`crypthixd key-holder --store-root DIR --peers FRONT,DECIDER,MOUNT`) itself.
@@ -23,6 +24,7 @@ struct Options {
     helper_exe: PathBuf,
     require: Require,
     peers: Vec<u32>,
+    tpm_device: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -32,6 +34,7 @@ fn parse(args: &[String], takes_socket: bool) -> Result<Options, String> {
     let mut helper_exe = PathBuf::from(crypthixd::binary::HELPER_EXE);
     let mut require = Require::default();
     let mut peers = Vec::new();
+    let mut tpm_device = None;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = |name: &str| words.next().ok_or_else(|| format!("{name} needs a value"));
@@ -45,6 +48,7 @@ fn parse(args: &[String], takes_socket: bool) -> Result<Options, String> {
             }
             "--socket" if takes_socket => socket = PathBuf::from(value("--socket")?),
             "--helper-exe" if takes_socket => helper_exe = PathBuf::from(value("--helper-exe")?),
+            "--tpm-device" => tpm_device = Some(value("--tpm-device")?.clone()),
             crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT => require.landlock = true,
             crypthixd::binary::REQUIRE_BINARY_ARGUMENT => require.binary = true,
             other => return Err(format!("unknown argument {other}")),
@@ -56,6 +60,7 @@ fn parse(args: &[String], takes_socket: bool) -> Result<Options, String> {
         helper_exe,
         require,
         peers,
+        tpm_device,
     })
 }
 
@@ -71,7 +76,12 @@ fn main() -> ExitCode {
     };
     let result = if let Some(run) = child {
         match parse(&args[1..], false) {
-            Ok(options) => run(options.store_root, options.require, &options.peers),
+            Ok(options) => {
+                if let Some(name) = options.tpm_device {
+                    let _ = holder::TPM_DEVICE.set(name);
+                }
+                run(options.store_root, options.require, &options.peers)
+            }
             Err(e) => Err(e),
         }
     } else {
@@ -81,6 +91,7 @@ fn main() -> ExitCode {
                 socket: options.socket,
                 helper_exe: options.helper_exe,
                 require: options.require,
+                tpm_device: options.tpm_device,
             }),
             Err(e) => Err(e),
         }

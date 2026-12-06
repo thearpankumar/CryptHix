@@ -506,6 +506,12 @@ pub enum Request {
     },
 }
 
+/// What the daemon says when it has no TPM or the vault has no TPM slot: no fault of the user, and
+/// the caller goes on to ask for the passphrase.
+pub const TPM_NOT_AVAILABLE: &str = "no TPM slot is available for this vault";
+/// What the daemon says when the TPM slot has a PIN and none came with the request, or the reverse.
+pub const TPM_NEEDS_PIN: &str = "the PIN given does not match the slot: it has one or has none";
+
 /// The most boot states one re-sign names.
 pub const MAX_TPM_STATES: usize = 4;
 /// The most PCRs of one state (the slot's own limit).

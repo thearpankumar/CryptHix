@@ -26,6 +26,10 @@ pub mod holder_incident;
 #[cfg(target_os = "linux")]
 /// A rollback after an attack, in the key holder (U3).
 pub mod holder_rollback;
+/// The wipe of keys before the machine sleeps (M-11).
+pub mod holder_sleep;
+/// The vault's TPM slot in the key holder (O3).
+pub mod holder_tpm;
 #[cfg(target_os = "linux")]
 pub mod layout;
 #[cfg(target_os = "linux")]

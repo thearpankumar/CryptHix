@@ -8,11 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The real chip behind the TPM slot, through libtss2 (O3): `--tpm-device` then names the TCTI to
+# open. Off by default: a build without it answers every TPM request that the build has no TPM.
+tpm-device = ["crypthix-keys/tpm-device"]
+
 [dependencies]
 crypthix-types.workspace = true
 crypthix-crypto.workspace = true
 crypthix-core.workspace = true
-crypthix-keys.workspace = true
+crypthix-keys = { workspace = true, features = ["tpm"] }
 crypthix-vault.workspace = true
 crypthix-hardening.workspace = true
 crypthix-api.workspace = true
@@ -24,6 +29,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "fs",
 
 [dev-dependencies]
 crypthix-store.workspace = true
+crypthix-keys = { workspace = true, features = ["test-support"] }
 crypthix-policy = { workspace = true, features = ["test-support"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net", "process", "pipe"] }
 

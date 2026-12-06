@@ -468,3 +468,15 @@ impl EsapiTpm {
 
 #[cfg(test)]
 mod tests;
+
+/// The daemon keeps the device behind a mutex that its owner threads share, so the device must be
+/// `Send`; a change of the ESAPI wrapper that took that away fails here, not in the daemon.
+#[cfg(test)]
+mod send_check {
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn the_device_can_move_to_another_thread() {
+        assert_send::<super::EsapiTpm>();
+    }
+}

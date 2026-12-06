@@ -61,3 +61,19 @@ pub trait TpmDevice {
     /// codes of the TPM.
     fn unseal(&mut self, request: &UnsealRequest<'_>) -> Result<SealKey, TpmError>;
 }
+
+/// A boxed device is a device, so a holder that keeps one behind a trait object and a mutex can
+/// pass it to every function here.
+impl<T: TpmDevice + ?Sized> TpmDevice for Box<T> {
+    fn read_pcrs(&mut self, selection: &PcrSelection) -> Result<Vec<[u8; 32]>, TpmError> {
+        (**self).read_pcrs(selection)
+    }
+
+    fn seal(&mut self, request: &SealRequest<'_>) -> Result<(Vec<u8>, Vec<u8>), TpmError> {
+        (**self).seal(request)
+    }
+
+    fn unseal(&mut self, request: &UnsealRequest<'_>) -> Result<SealKey, TpmError> {
+        (**self).unseal(request)
+    }
+}

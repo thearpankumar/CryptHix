@@ -54,6 +54,7 @@ use crate::approve::{self, Decider, Offer, Who};
 use crate::holder_admin::{self, AdminLink, Clocks, VaultLedger};
 use crate::holder_incident;
 use crate::holder_rollback;
+use crate::holder_tpm;
 use crate::mode::{GuardView, read_guard};
 use crate::mount::{self, Mounted, Mounter};
 use crate::startup;
@@ -117,6 +118,8 @@ enum Cmd {
     Incident(holder_incident::IncidentCmd),
     // A delete, an unpin or a retention change (E17): presence when it is a protected action.
     Protected(ProtectedCmd),
+    // The vault's TPM slot: its state, or a protected change (O3).
+    Tpm(holder_tpm::TpmCmd),
     Lock(Sender<HolderReply>),
     // The vault itself, for the thread that serves a mount: the owner thread and that thread
     // take turns on it through the lock.
@@ -340,6 +343,10 @@ pub(crate) struct Shared {
     peers: Vec<u32>,
     /// The newest look at the guard, which `status` reads and never refreshes.
     guard_look: Mutex<Option<GuardLook>>,
+    // The TPM, where the build and the command line give one (O3).
+    pub(crate) tpm: Option<holder_tpm::Device>,
+    // What the listener for the machine's sleep is doing, for `status` (M-11).
+    pub(crate) sleep_wipe: Mutex<&'static str>,
 }
 
 /// One look at the guard (O4, M-13, M-20): what the root helper says of it and, only while it
@@ -505,7 +512,7 @@ pub(crate) fn from_vault_error(error: &VaultError) -> HolderReply {
     fail(code, error.to_string())
 }
 
-fn eprintln_note(text: &str) {
+pub(crate) fn eprintln_note(text: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{text}");
 }
@@ -687,6 +694,11 @@ fn owner_thread(
             }
             Cmd::Protected(given) => {
                 if !serve_protected(duty, &vault, summary, &mut tighten, given) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Tpm(given) => {
+                if !holder_tpm::serve_tpm(duty, &vault, summary, given) {
                     return give_up(summary, &vault);
                 }
             }
@@ -1436,11 +1448,11 @@ fn flush_taint(
 }
 
 /// An answer to a prompt, with where its reply goes.
-struct ApproveCmd {
-    who: Who,
-    polkit: Option<PolkitSubject>,
-    credential: Option<Secret>,
-    reply: Sender<HolderReply>,
+pub(crate) struct ApproveCmd {
+    pub(crate) who: Who,
+    pub(crate) polkit: Option<PolkitSubject>,
+    pub(crate) credential: Option<Secret>,
+    pub(crate) reply: Sender<HolderReply>,
 }
 
 /// A change of the policy that a person asked for (`[[agent]]` tables or taking back an approval).
@@ -1461,7 +1473,7 @@ fn serve_policy_change(
 
 /// Sends the reply of a protected action and keeps the vault's summary current; false when the
 /// vault is gone or fell behind its device state and must be given up.
-fn finish_protected(
+pub(crate) fn finish_protected(
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
     reply: &Sender<HolderReply>,
@@ -1681,7 +1693,7 @@ pub(crate) struct Duty {
 }
 
 /// The check of a passphrase against the vault, run only when the user may try.
-fn passphrase_check<'a>(
+pub(crate) fn passphrase_check<'a>(
     vault: &'a SharedVault,
     credential: Option<&'a Secret>,
 ) -> impl Fn() -> bool + 'a {
@@ -1934,7 +1946,7 @@ fn is_local(fd: &OwnedFd) -> bool {
     rustix::fs::fstatfs(fd).is_ok_and(|s| !can_stall(u64::try_from(s.f_type).unwrap_or(0)))
 }
 
-fn is_pipe(fd: &OwnedFd) -> bool {
+pub(crate) fn is_pipe(fd: &OwnedFd) -> bool {
     rustix::fs::fstat(fd)
         .is_ok_and(|s| rustix::fs::FileType::from_raw_mode(s.st_mode) == rustix::fs::FileType::Fifo)
 }
@@ -1980,6 +1992,30 @@ fn unlock(shared: &Arc<Shared>, uid: u32, recovery: bool, fd: OwnedFd) -> Holder
     if !is_pipe(&fd) {
         return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
     }
+    unlock_by(shared, uid, move |_, _| {
+        read_credential(fd, recovery).map_err(|m| fail(ErrorCode::Usage, m))
+    })
+}
+
+/// Unlocks through the vault's TPM slot (O3): the chip gives the root, which opens the vault as
+/// the recovery text does. A wrong PIN counts as a failed try; nothing else the chip says does.
+fn unlock_through_tpm(shared: &Arc<Shared>, uid: u32, fd: Option<OwnedFd>) -> HolderReply {
+    unlock_by(shared, uid, move |path, vault_id| {
+        let text = holder_tpm::unlock_text(shared.tpm.as_ref(), path, vault_id, fd)?;
+        // The text is the one buffer's; the string the vault opens with is wiped by `Secret`.
+        std::str::from_utf8(text.as_slice())
+            .map(|words| Secret::Recovery(words.to_owned()))
+            .map_err(|_| fail(ErrorCode::Failed, "the recovery text is not text"))
+    })
+}
+
+/// The unlock, whatever supplies the secret: one at a time for a user, the failed tries counted,
+/// the slot of the map held while the vault opens.
+fn unlock_by(
+    shared: &Arc<Shared>,
+    uid: u32,
+    secret: impl FnOnce(&Path, &VaultId) -> Result<Secret, HolderReply>,
+) -> HolderReply {
     let wait = shared
         .guesses
         .lock()
@@ -2004,7 +2040,7 @@ fn unlock(shared: &Arc<Shared>, uid: u32, recovery: bool, fd: OwnedFd) -> Holder
         }
         map.insert(uid, Slot::Unlocking);
     }
-    let result = unlock_inner(shared, uid, recovery, fd);
+    let result = unlock_inner(shared, uid, secret);
     {
         // Only a failure to open the vault counts: a bad descriptor or an unusable folder is not
         // a guess. The log line holds the user and a count, never a credential.
@@ -2042,8 +2078,7 @@ fn unlock(shared: &Arc<Shared>, uid: u32, recovery: bool, fd: OwnedFd) -> Holder
 fn unlock_inner(
     shared: &Arc<Shared>,
     uid: u32,
-    recovery: bool,
-    fd: OwnedFd,
+    secret: impl FnOnce(&Path, &VaultId) -> Result<Secret, HolderReply>,
 ) -> Result<(Handle, Summary), HolderReply> {
     let layout = |e: LayoutError| {
         fail(
@@ -2057,7 +2092,7 @@ fn unlock_inner(
         .ok_or_else(|| fail(ErrorCode::Failed, "the vault folder name is not an ID"))?;
     let vault_id = VaultId::try_from_bytes(bytes)
         .map_err(|_| fail(ErrorCode::Failed, "the vault ID is not valid"))?;
-    let secret = read_credential(fd, recovery).map_err(|m| fail(ErrorCode::Usage, m))?;
+    let secret = secret(&path, &vault_id)?;
     let (tx, rx) = mpsc::channel();
     let summary = Arc::new(Mutex::new(None));
     let (opened_tx, opened_rx) = mpsc::channel();
@@ -2125,6 +2160,17 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
             DAEMON_RECORDS_FIELD,
             Field::Str(process_gap_for_status(shared)),
         ),
+        field("tpm_device", Field::Bool(shared.tpm.is_some())),
+        field(
+            "sleep_wipe",
+            Field::Str(
+                (*shared
+                    .sleep_wipe
+                    .lock()
+                    .expect("the sleep state lock is never poisoned"))
+                .to_owned(),
+            ),
+        ),
     ];
     // What the mount process holds, which is no key: only the fields it is asked for are taken.
     if shared.mounter.present()
@@ -2162,6 +2208,30 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
         None => fields.push(field("unlocked", Field::Bool(false))),
     }
     success(fields)
+}
+
+/// Gives up every open vault and releases the key arenas, for the sleep of the machine (M-11). A
+/// mounted vault is given up as well: its mount then answers errors and is taken down at the
+/// user's next request (`reap`).
+pub(crate) fn wipe_all(shared: &Shared) -> secure_mem::Released {
+    let users: Vec<u32> = shared
+        .vaults
+        .lock()
+        .expect("the map lock is never poisoned")
+        .iter()
+        .filter(|(_, slot)| matches!(slot, Slot::Open(_)))
+        .map(|(uid, _)| *uid)
+        .collect();
+    for uid in users {
+        // The owner thread drops the vault, with its keys, before it answers.
+        let _ = ask(shared, uid, Cmd::Lock);
+        shared
+            .vaults
+            .lock()
+            .expect("the map lock is never poisoned")
+            .remove(&uid);
+    }
+    secure_mem::release_key_arenas()
 }
 
 fn mounts(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, MountSlot>> {
@@ -2380,6 +2450,9 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
                     .lock()
                     .expect("the map lock is never poisoned")
                     .remove(&uid);
+                // The vault, with its keys, is gone: the arenas no key lives in are unmapped and
+                // wiped, so no secret mapping stays behind a lock (M-11).
+                let _ = secure_mem::release_key_arenas();
             }
             reply
         }
@@ -2554,6 +2627,103 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
                     },
                     text.clone().into_bytes(),
                 )
+            })
+        }
+        Request::TpmStatus => ask(shared, uid, |reply| {
+            Cmd::Tpm(holder_tpm::TpmCmd::Status(reply))
+        }),
+        Request::UnlockTpm { pin } => {
+            unlock_through_tpm(shared, uid, if pin { fds.pop() } else { None })
+        }
+        Request::TpmEnrol {
+            ref pcrs,
+            pin,
+            consent,
+            polkit,
+        } => {
+            // The descriptors are the presence passphrase, unless polkit, then the secrets.
+            let Some(secrets_fd) = fds.pop() else {
+                return fail(ErrorCode::Usage, "wrong number of descriptors");
+            };
+            let secrets = match holder_tpm::read_lines(secrets_fd, 1 + usize::from(pin)) {
+                Ok(lines) => lines,
+                Err(refusal) => return refusal,
+            };
+            let (who, polkit, credential) =
+                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
+                    Ok(parts) => parts,
+                    Err(refusal) => return refusal,
+                };
+            ask(shared, uid, |reply| {
+                Cmd::Tpm(holder_tpm::TpmCmd::Change(
+                    ApproveCmd {
+                        who,
+                        polkit,
+                        credential,
+                        reply,
+                    },
+                    holder_tpm::Change::Enrol {
+                        pcrs: pcrs.clone(),
+                        consent,
+                        has_pin: pin,
+                        secrets,
+                    },
+                ))
+            })
+        }
+        Request::TpmRemove { polkit } => {
+            let (who, polkit, credential) =
+                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
+                    Ok(parts) => parts,
+                    Err(refusal) => return refusal,
+                };
+            ask(shared, uid, |reply| {
+                Cmd::Tpm(holder_tpm::TpmCmd::Change(
+                    ApproveCmd {
+                        who,
+                        polkit,
+                        credential,
+                        reply,
+                    },
+                    holder_tpm::Change::Remove,
+                ))
+            })
+        }
+        Request::TpmReseal {
+            ref states,
+            pin,
+            polkit,
+        } => {
+            let secrets = if pin {
+                let Some(secrets_fd) = fds.pop() else {
+                    return fail(ErrorCode::Usage, "wrong number of descriptors");
+                };
+                match holder_tpm::read_lines(secrets_fd, 1) {
+                    Ok(lines) => lines,
+                    Err(refusal) => return refusal,
+                }
+            } else {
+                holder_tpm::Lines::empty()
+            };
+            let (who, polkit, credential) =
+                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
+                    Ok(parts) => parts,
+                    Err(refusal) => return refusal,
+                };
+            ask(shared, uid, |reply| {
+                Cmd::Tpm(holder_tpm::TpmCmd::Change(
+                    ApproveCmd {
+                        who,
+                        polkit,
+                        credential,
+                        reply,
+                    },
+                    holder_tpm::Change::Reseal {
+                        states: states.clone(),
+                        has_pin: pin,
+                        secrets,
+                    },
+                ))
             })
         }
         Request::Rules => rules_request(shared, uid),
@@ -2999,6 +3169,37 @@ fn watch_guard(shared: &Arc<Shared>) -> Result<(), String> {
         .map_err(|e| format!("cannot start the guard watch: {}", e.kind()))
 }
 
+/// The TCTI the key holder opens its TPM through (`--tpm-device`), set by `main` before the
+/// holder runs. Nothing is opened without it.
+pub static TPM_DEVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The TPM of this process, opened before the sandbox is set (the context keeps its descriptor);
+/// `None` without the `tpm-device` feature, without `--tpm-device`, or when the chip does not
+/// answer, which is said on standard error.
+#[cfg(feature = "tpm-device")]
+fn open_tpm() -> Option<holder_tpm::Device> {
+    use crypthix_keys::tpm::{EsapiTpm, TctiNameConf};
+    let name = TPM_DEVICE.get()?;
+    let Ok(tcti) = name.parse::<TctiNameConf>() else {
+        eprintln_note("crypthixd: --tpm-device is not a TCTI name: no TPM slot is available");
+        return None;
+    };
+    if let Ok(tpm) = EsapiTpm::open(tcti) {
+        Some(Mutex::new(Box::new(tpm)))
+    } else {
+        eprintln_note("crypthixd: the TPM did not answer: no TPM slot is available");
+        None
+    }
+}
+
+#[cfg(not(feature = "tpm-device"))]
+fn open_tpm() -> Option<holder_tpm::Device> {
+    if TPM_DEVICE.get().is_some() {
+        eprintln_note("crypthixd: this build has no TPM support: --tpm-device is ignored");
+    }
+    None
+}
+
 /// The key holder's main. Its control channel is its standard input; it returns when that
 /// closes.
 ///
@@ -3042,6 +3243,8 @@ pub fn run_with(
             .try_clone_to_owned()
             .map_err(|e| format!("no control channel: {}", e.kind()))?,
     );
+    // The TPM first of all: its context keeps the descriptor the sandbox would not let it open.
+    let tpm = open_tpm();
     // Secret memory first, then the sandbox: it refuses the calls and files that setup needs.
     let started = crypthix_hardening::process::drop_all_capabilities()
         .and_then(|()| startup::begin().map(|_| ()).map_err(|e| e.0))
@@ -3068,8 +3271,11 @@ pub fn run_with(
         started: Instant::now(),
         peers: peers.to_vec(),
         guard_look: Mutex::new(None),
+        tpm,
+        sleep_wipe: Mutex::new("starting"),
     });
     watch_guard(&shared)?;
+    crate::holder_sleep::start(&shared);
     loop {
         match recv_frame(&control, 64, 1) {
             Ok((body, mut fds)) => {
@@ -3223,6 +3429,8 @@ mod tests {
             started: Instant::now(),
             peers: Vec::new(),
             guard_look: Mutex::new(None),
+            tpm: None,
+            sleep_wipe: Mutex::new("off"),
         })
     }
 
@@ -3501,6 +3709,72 @@ mod tests {
         rx
     }
 
+    /// The wipe for a sleep and the wipe for a lock, without a suspend: every open vault is given
+    /// up (the owner answers, its keys are dropped), its slot leaves the table, and the arenas no
+    /// key lives in are released (M-11). The key stands for the vault's: it is held by the owner
+    /// thread and dropped when the owner is told to lock.
+    #[test]
+    fn a_wipe_gives_up_every_open_vault_and_releases_the_arenas_and_a_lock_does_the_same() {
+        use crypthix_crypto::key::SealKey;
+        let shared = shared_with(false);
+        let owner = |uid: u32| {
+            let rx = open_slot(&shared, uid, true);
+            let key = SealKey::random().expect("a key");
+            std::thread::spawn(move || {
+                // The owner holds the key until it is told to lock, as it holds the vault's.
+                if let Ok(Cmd::Lock(reply)) = rx.recv() {
+                    drop(key);
+                    let _ = reply.send(success(Vec::new()));
+                }
+            })
+        };
+        let owners = [owner(1000), owner(1001)];
+        let released = wipe_all(&shared);
+        for owner in owners {
+            owner.join().expect("the owner ends");
+        }
+        assert!(
+            shared.vaults.lock().expect("lock").is_empty(),
+            "no slot stays"
+        );
+        let reply = ask_holder(&shared, Request::Status);
+        assert!(reply.ok, "{reply:?}");
+        let again = ask(&shared, 1000, Cmd::Lock);
+        assert_eq!(
+            again.code,
+            Some(ErrorCode::Locked),
+            "the vault needs an unlock"
+        );
+        // Other tests of this process hold keys, so what the release kept is not counted here;
+        // that no secret mapping stays is checked in a process of its own (`crypthix-crypto`).
+        let _ = released;
+        // The lock request does the same for one vault.
+        let one = owner(1000);
+        let reply = ask_holder(&shared, Request::Lock);
+        assert!(reply.ok, "{reply:?}");
+        one.join().expect("the owner ends");
+        assert!(shared.vaults.lock().expect("lock").is_empty());
+    }
+
+    /// A status or a change of the slot of a locked vault is a locked vault, not a TPM error; the
+    /// unlock through a daemon with no TPM is in `tests/tpm_flow.rs` (T-51).
+    #[test]
+    fn the_tpm_requests_of_a_locked_vault_say_locked_and_change_nothing() {
+        let shared = shared_with(false);
+        for request in [
+            Request::TpmStatus,
+            Request::TpmRemove { polkit: true },
+            Request::TpmReseal {
+                states: vec![vec![[0; 32]]],
+                pin: false,
+                polkit: true,
+            },
+        ] {
+            let reply = ask_holder(&shared, request);
+            assert_eq!(reply.code, Some(ErrorCode::Locked), "{reply:?}");
+        }
+    }
+
     fn ask_holder(shared: &Arc<Shared>, request: Request) -> HolderReply {
         handle(
             shared,
@@ -3737,6 +4011,8 @@ mod tests {
             started: Instant::now(),
             peers: Vec::new(),
             guard_look: Mutex::new(None),
+            tpm: None,
+            sleep_wipe: Mutex::new("off"),
         });
         let _owners = (
             open_slot(&shared, 1000, true),
@@ -4145,6 +4421,8 @@ mod tests {
             started: Instant::now(),
             peers: Vec::new(),
             guard_look: Mutex::new(None),
+            tpm: None,
+            sleep_wipe: Mutex::new("off"),
         });
         let start = || {
             let (mine, theirs) = UnixStream::pair().expect("pair");
