@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crypthix_guard::{Guard, Subject, Touch};
 
-const TARGET_MICROS: u128 = 20;
+const TARGET_NANOS: u128 = 20_000;
 const IDENTITIES: u64 = 10_000;
 const TOUCHES: usize = 200_000;
 
@@ -64,8 +64,33 @@ fn main() {
         "a touch with {IDENTITIES} tracked programs: median {median} ns, p99 {} ns",
         times[times.len() * 99 / 100]
     );
-    if median / 1000 > TARGET_MICROS {
-        println!("MISSED: the median must be at most {TARGET_MICROS} microseconds");
-        std::process::exit(1);
+    // A flood of new programs with the table full: each one at the cap evicts a batch, so the
+    // cost of the scan is shared and the median of a touch of a new program is measured too.
+    let mut flood: Vec<u128> = Vec::with_capacity(TOUCHES);
+    let base = IDENTITIES + 1_000_000;
+    for i in 0..TOUCHES {
+        let n = base + u64::try_from(i).unwrap_or(0);
+        now += u64::from(i % 20_000 == 0);
+        let started = Instant::now();
+        let alert = guard.touch(
+            subject(n),
+            &Guard::hash_of(&paths[i % paths.len()]),
+            Touch::Read,
+            now,
+        );
+        flood.push(started.elapsed().as_nanos());
+        std::hint::black_box(alert);
+    }
+    flood.sort_unstable();
+    let flood_median = flood[flood.len() / 2];
+    println!(
+        "a touch of a new program with the table full: median {flood_median} ns, p99 {} ns",
+        flood[flood.len() * 99 / 100]
+    );
+    for (what, got) in [("tracked", median), ("new", flood_median)] {
+        if got > TARGET_NANOS {
+            println!("MISSED ({what}): the median must be at most 20 microseconds, was {got} ns");
+            std::process::exit(1);
+        }
     }
 }

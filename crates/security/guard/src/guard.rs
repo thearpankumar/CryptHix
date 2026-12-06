@@ -33,6 +33,12 @@ pub const LEARNING_SECONDS: u64 = 7 * 24 * 3600;
 pub const MAX_EXCEPTIONS: usize = 32;
 /// The share of its points that a behaviour signal of a program with an exception keeps.
 pub const EXCEPTION_PERCENT: u32 = 25;
+/// The share of its points that a count over a hard ceiling keeps for a program with an
+/// exception: never nothing, and not so much that a build tool at a high but plausible rate
+/// alerts in its first minutes. A program without an exception keeps 200 percent.
+pub const EXCEPTION_HARD_PERCENT: u32 = 40;
+/// Seconds between two passes that forget the baselines of programs not seen for 30 days (M-49).
+const PRUNE_SECONDS: u64 = 3600;
 
 /// What the guard counts, for `crypthix guard status`.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -58,6 +64,7 @@ pub struct Guard {
     held_back: u64,
     learning_started: Option<u64>,
     exceptions: Vec<[u8; 32]>,
+    pruned: u64,
 }
 
 impl Guard {
@@ -153,7 +160,6 @@ impl Guard {
         now: u64,
     ) -> Option<Alert> {
         let what = Observation::Data {
-            blocks: stats.blocks,
             high: stats.high,
             magic_changed,
         };
@@ -173,16 +179,21 @@ impl Guard {
             inode: subject.inode,
         };
         let excepted = self.exceptions.contains(&subject.program);
+        if now >= self.pruned.saturating_add(PRUNE_SECONDS) {
+            self.pruned = now;
+            self.behaviour.prune(now);
+        }
         let mut alert = None;
         for raised in self.behaviour.observe(id, what, now) {
-            // An exception lowers the weight of a count over the limit its baseline allows; a
-            // count over the hard ceiling is never excused (T-23).
-            let percent = if raised.hard {
-                200
-            } else if excepted && raised.signal.excusable() {
-                EXCEPTION_PERCENT
-            } else {
-                100
+            // An exception lowers the weight of a count over the limit its baseline allows and
+            // of one over the hard ceiling, which keeps a share of its own; it never touches a
+            // canary, which is scored in `touch` at full weight (T-23).
+            let excused = excepted && raised.signal.excusable();
+            let percent = match (raised.hard, excused) {
+                (true, true) => EXCEPTION_HARD_PERCENT,
+                (true, false) => 200,
+                (false, true) => EXCEPTION_PERCENT,
+                (false, false) => 100,
             };
             alert = alert.or(self.score(subject, raised.signal, percent, now));
         }
@@ -408,6 +419,22 @@ mod tests {
     }
 
     #[test]
+    fn the_signals_of_an_agent_tree_alert_at_once_in_learning_mode() {
+        let mut guard = Guard::new();
+        guard.set_learning(Some(100));
+        let tree = Some([7; 32]);
+        let mut alert = None;
+        for _ in 0..3 {
+            alert = guard
+                .signal(Subject { tree, ..who(1) }, Signal::SteeringWrite, 200)
+                .or(alert);
+        }
+        let alert = alert.expect("three steering writes cross the score");
+        assert!(guard.learning(200));
+        assert!(!alert.learning && alert.escalates(), "M-117: never marked");
+    }
+
+    #[test]
     fn no_recorded_start_is_learning_mode() {
         let guard = Guard::new();
         assert!(guard.learning(10_000_000_000));
@@ -437,26 +464,71 @@ mod tests {
             "full weight for a canary: {}",
             read.crossing.score
         );
-        // A tool with an exception that goes over every hard ceiling still alerts.
+        // A tool with an exception that goes over every hard ceiling for long enough still
+        // alerts: the exception lowers a weight and does not silence the ceiling.
+        let storm = |guard: &mut Guard, minutes: u64| {
+            let mut got = None;
+            for minute in 0..minutes {
+                let now = 100 * 86_400 + minute * 60;
+                for n in 0..3000_u32 {
+                    let h = Guard::hash_of(&n.to_be_bytes());
+                    got = guard.touch(who(1), &h, Touch::Remove, now).or(got);
+                    got = guard
+                        .data(who(1), BlockStats { blocks: 1, high: 1 }, true, now)
+                        .or(got);
+                }
+            }
+            got
+        };
         let mut hard = Guard::new();
         hard.set_learning(Some(0));
         hard.set_exceptions(&[who(1).program]);
-        let mut got = None;
-        for n in 0..3000_u32 {
-            let h = Guard::hash_of(&n.to_be_bytes());
-            got = hard.touch(who(1), &h, Touch::Remove, 100 * 86_400).or(got);
-            got = hard
-                .data(
-                    who(1),
-                    BlockStats { blocks: 1, high: 1 },
-                    true,
-                    100 * 86_400,
-                )
-                .or(got);
-        }
-        assert!(
-            got.is_some(),
-            "an exception lowers a weight; it does not silence the ceiling"
+        assert!(storm(&mut hard, 20).is_some(), "not silenced");
+        let mut plain = Guard::new();
+        plain.set_learning(Some(0));
+        assert!(storm(&mut plain, 1).is_some(), "at once without");
+    }
+
+    #[test]
+    fn a_build_tool_with_an_exception_stays_quiet_at_a_high_but_plausible_rate() {
+        // 5,000 reads and 2,500 writes a minute for three minutes: over every soft limit and the
+        // reads' and writes' hard ceilings, as a build of a large project can be.
+        let run = |excepted: bool| {
+            let mut guard = Guard::new();
+            guard.set_learning(Some(0));
+            if excepted {
+                guard.set_exceptions(&[who(1).program]);
+            }
+            let hash = Guard::hash_of(b"proj/src/lib.rs");
+            let mut got = None;
+            for minute in 0..3_u64 {
+                let now = 100 * 86_400 + minute * 60;
+                for _ in 0..5000 {
+                    got = guard.touch(who(1), &hash, Touch::Read, now).or(got);
+                }
+                for _ in 0..2500 {
+                    got = guard.touch(who(1), &hash, Touch::Write, now).or(got);
+                }
+            }
+            got
+        };
+        assert!(run(true).is_none(), "the tool with an exception is quiet");
+        assert!(run(false).is_some(), "the same rate without one alerts");
+    }
+
+    #[test]
+    fn baselines_unseen_for_thirty_days_are_forgotten_by_the_guard_itself() {
+        use crate::behaviour::{RETENTION_SECONDS, WINDOW_SECONDS};
+        let mut guard = Guard::new();
+        let hash = Guard::hash_of(b"f");
+        guard.touch(who(1), &hash, Touch::Read, 1000);
+        assert_eq!(guard.behaviour.len(), 1);
+        let later = 1000 + RETENTION_SECONDS + PRUNE_SECONDS + WINDOW_SECONDS;
+        guard.touch(who(2), &hash, Touch::Read, later);
+        assert_eq!(
+            guard.behaviour.len(),
+            1,
+            "only the program just seen is left"
         );
     }
 

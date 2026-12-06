@@ -104,6 +104,22 @@ impl Signal {
         )
     }
 
+    /// Whether this is a behaviour signal of A7, the only kind that learning mode marks (W7,
+    /// M-117): the signals of the agent guard (M-6 and the denials), a retired key, a canary and
+    /// the rest alert at once and are never marked.
+    #[must_use]
+    pub const fn behaviour(self) -> bool {
+        matches!(
+            self,
+            Self::MassReads
+                | Self::EntropyRewrite
+                | Self::MassWrites
+                | Self::MassRenames
+                | Self::MassDeletes
+                | Self::MagicChange
+        )
+    }
+
     /// The operation code an alert about this signal is counted under in the log. The counts of
     /// U1 keep 7, 8 and 9; an alert that those signals made cross the score is 19, so the two
     /// are not one summary twice.

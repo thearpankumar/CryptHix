@@ -20,6 +20,8 @@ use crate::signal::Signal;
 pub const WINDOW_SECONDS: u64 = 60;
 /// The most programs whose baseline is kept.
 pub const MAX_IDENTITIES: usize = 16_384;
+/// How many of the least recently seen programs go at once when the table is full.
+pub const EVICT_BATCH: usize = MAX_IDENTITIES / 16;
 /// Seconds without a touch after which a program's baseline is dropped (30 days, M-49).
 pub const RETENTION_SECONDS: u64 = 30 * 24 * 3600;
 /// Windows with activity after which a baseline counts as settled and may raise a limit.
@@ -45,13 +47,11 @@ pub enum Observation {
     Read,
     /// A write request (a count only: what it held is [`Observation::Data`]).
     Write,
-    /// What a write held: the blocks judged and how many were high-entropy, and whether it
-    /// changed the file's first bytes from a known format to high-entropy data. It adds to no
-    /// write count, so a write is counted once.
+    /// What a write held: how many blocks were high-entropy, and whether it changed the file's
+    /// first bytes from a known format to high-entropy data. It adds to no write count, so a
+    /// write is counted once.
     Data {
-        /// Blocks judged.
-        blocks: u32,
-        /// Of those, the high-entropy ones.
+        /// High-entropy blocks.
         high: u32,
         /// A format change.
         magic_changed: bool,
@@ -231,16 +231,13 @@ impl Behaviour {
     /// Counts one thing `id` did at `now` (Unix seconds) and says which limits the window is now
     /// over; each limit is raised once for a window (once more when the hard ceiling is passed).
     pub fn observe(&mut self, id: Identity, what: Observation, now: u64) -> Vec<Raised> {
-        if !self.entries.contains_key(&id) {
-            if self.entries.len() >= MAX_IDENTITIES {
-                self.evict();
-            }
-            self.entries
-                .insert(id, Entry::new(now / WINDOW_SECONDS, now));
+        if self.entries.len() >= MAX_IDENTITIES && !self.entries.contains_key(&id) {
+            self.evict();
         }
-        let Some(entry) = self.entries.get_mut(&id) else {
-            return Vec::new();
-        };
+        let entry = self
+            .entries
+            .entry(id)
+            .or_insert_with(|| Entry::new(now / WINDOW_SECONDS, now));
         entry.roll(now / WINDOW_SECONDS);
         entry.last_seen = entry.last_seen.max(now);
         let (reads, writes, high, magic, renames, removals) = match what {
@@ -249,7 +246,6 @@ impl Behaviour {
             Observation::Data {
                 high,
                 magic_changed,
-                ..
             } => (0, 0, high, u32::from(magic_changed), 0, 0),
             Observation::Rename => (0, 0, 0, 0, 1, 0),
             Observation::Remove => (0, 0, 0, 0, 0, 1),
@@ -270,15 +266,21 @@ impl Behaviour {
         out
     }
 
-    /// Drops the one program touched longest ago.
+    /// Drops the [`EVICT_BATCH`] programs touched longest ago, in one pass over the table, so a
+    /// flood of new programs at the cap costs one scan for every batch and not one for each.
     fn evict(&mut self) {
-        let oldest = self
+        let mut seen: Vec<(u64, Identity)> = self
             .entries
             .iter()
-            .min_by_key(|(_, e)| e.last_seen)
-            .map(|(id, _)| *id);
-        if let Some(id) = oldest {
-            self.entries.remove(&id);
+            .map(|(id, e)| (e.last_seen, *id))
+            .collect();
+        let take = EVICT_BATCH.min(seen.len());
+        if take == 0 {
+            return;
+        }
+        seen.select_nth_unstable_by_key(take - 1, |(at, _)| *at);
+        for (_, id) in &seen[..take] {
+            self.entries.remove(id);
         }
     }
 
@@ -337,9 +339,8 @@ mod tests {
         out
     }
 
-    fn write(blocks: u32, high: u32) -> Observation {
+    fn write(high: u32) -> Observation {
         Observation::Data {
-            blocks,
             high,
             magic_changed: false,
         }
@@ -454,7 +455,7 @@ mod tests {
         // High-entropy blocks: 64 are fine, the 65th is over, in as many writes as it takes.
         let mut seen = Vec::new();
         for _ in 0..65 {
-            seen.extend(b.observe(id(4), write(1, 1), 5000));
+            seen.extend(b.observe(id(4), write(1), 5000));
         }
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].signal, Signal::EntropyRewrite);
@@ -463,12 +464,8 @@ mod tests {
     #[test]
     fn a_few_high_entropy_blocks_among_many_plain_ones_do_not_raise() {
         let mut b = Behaviour::new();
-        for _ in 0..100 {
-            b.observe(id(1), write(8, 1), 5000);
-        }
-        let mut b = Behaviour::new();
         let raised: usize = (0..10)
-            .map(|_| b.observe(id(1), write(8, 1), 5000).len())
+            .map(|_| b.observe(id(1), write(1), 5000).len())
             .sum();
         assert_eq!(raised, 0, "ten writes with one random block each");
     }
@@ -476,7 +473,6 @@ mod tests {
     #[test]
     fn format_changes_raise_from_the_third_file() {
         let change = Observation::Data {
-            blocks: 1,
             high: 0,
             magic_changed: true,
         };
@@ -522,15 +518,35 @@ mod tests {
             Observation::Read,
             1000 + MAX_IDENTITIES as u64,
         );
-        assert_eq!(b.len(), MAX_IDENTITIES, "one more does not grow it");
-        assert!(
-            b.baseline(&Identity { inode: 0, ..id(1) }, Metric::Reads)
-                .is_none(),
-            "oldest gone"
+        assert_eq!(
+            b.len(),
+            MAX_IDENTITIES - EVICT_BATCH + 1,
+            "one more evicts a batch of the oldest and adds itself"
         );
+        let last_gone = u64::try_from(EVICT_BATCH).expect("small") - 1;
+        for gone in [0, last_gone] {
+            assert!(
+                b.baseline(
+                    &Identity {
+                        inode: gone,
+                        ..id(1)
+                    },
+                    Metric::Reads
+                )
+                .is_none(),
+                "oldest gone: {gone}"
+            );
+        }
         assert!(
-            b.baseline(&Identity { inode: 1, ..id(1) }, Metric::Reads)
-                .is_some()
+            b.baseline(
+                &Identity {
+                    inode: last_gone + 1,
+                    ..id(1)
+                },
+                Metric::Reads
+            )
+            .is_some(),
+            "the next oldest stays"
         );
     }
 
