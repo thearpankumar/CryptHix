@@ -360,7 +360,6 @@ fn snapshot_restore_all(client: &mut Client, at: At, out: &mut dyn Write) -> Res
     )
 }
 
-/// A delete or an unpin: the presence is the passphrase as a pipe, or polkit (A14).
 /// Sends a protected request with the presence it needs: the passphrase on a pipe, or none for
 /// polkit.
 fn with_presence(client: &mut Client, request: &Request) -> Result<Answer, CliError> {
@@ -373,14 +372,9 @@ fn with_presence(client: &mut Client, request: &Request) -> Result<Answer, CliEr
     call(client, request, &fds)
 }
 
+/// A delete or an unpin: the presence is the passphrase as a pipe, or polkit (A14).
 fn protected(client: &mut Client, request: &Request, out: &mut dyn Write) -> Result<(), CliError> {
-    let pipe = if request.descriptors() == 1 {
-        Some(credential_pipe("Passphrase: ")?)
-    } else {
-        None
-    };
-    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
-    let a = call(client, request, &fds)?;
+    let a = with_presence(client, request)?;
     say(
         out,
         &crate::commands::requested_text(number(&a, "pending"), text(&a, "text")),

@@ -278,6 +278,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "guard_toml"
+path = "fuzz_targets/guard_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "policy_toml"
 path = "fuzz_targets/policy_toml.rs"
 test = false

@@ -17,6 +17,7 @@ crypthix-core = { version = "0.0.0", path = "../../../crates/engine/core", featu
 crypthix-crypto = { path = "../../../crates/foundation/crypto", features = ["vectors"] }
 crypthix-policy = { version = "0.0.0", path = "../../../crates/access/policy" }
 crypthix-hardening = { version = "0.0.0", path = "../../../crates/security/hardening" }
+crypthix-guard = { version = "0.0.0", path = "../../../crates/security/guard" }
 crypthix-fs = { version = "0.0.0", path = "../../../crates/access/fs" }
 crypthix-keys = { version = "0.0.0", path = "../../../crates/engine/keys" }
 crypthix-log = { version = "0.0.0", path = "../../../crates/engine/log" }

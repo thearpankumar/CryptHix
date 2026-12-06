@@ -336,6 +336,7 @@ dependencies = [
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-fs",
+ "crypthix-guard",
  "crypthix-hardening",
  "crypthix-keys",
  "crypthix-log",

@@ -14,6 +14,8 @@ pub enum SeedTarget {
     StoreKey,
     /// A TOML config file.
     Config,
+    /// The text of the guard's `guard.toml` (A8).
+    GuardToml,
     /// The text form of an ID or counter.
     IdText,
     /// The arguments of the `crypthix` program, split at NUL bytes.
@@ -118,6 +120,7 @@ impl SeedTarget {
             SeedTarget::HelperRequest => &["helper_request"],
             SeedTarget::AdminDetails => &["admin_details"],
             SeedTarget::Config => &["config_toml"],
+            SeedTarget::GuardToml => &["guard_toml"],
             SeedTarget::Sealed => &["cx_open", "data_blob_open"],
             SeedTarget::Signed => &["verifying_key"],
             SeedTarget::Inner => &["inner_plaintext", "data_blob_open"],
@@ -171,6 +174,41 @@ const CONFIGS: [(&str, &str); 5] = [
     ("relative-root", "[local]\nstore_root = \"store\"\n"),
     ("unknown-key", "[local]\nstore_root = \"/x\"\ncolour = 1\n"),
     ("wrong-type", "local = 3\n"),
+];
+
+/// The texts of `guard.toml` (A8): the file the daemon reads, every key, each bound at its value
+/// and one over, and the mistakes the parser must refuse (the file's own size limit is built in
+/// `guard_toml_seeds`).
+const GUARD_TOMLS: [(&str, &str); 14] = [
+    ("empty", ""),
+    ("header-only", "[playbook]\n"),
+    (
+        "every-key",
+        "[playbook]\nthrottle_score = 100\nfreeze_score = 200\nemergency_score = 300\nthrottle_per_second = 5\nvault_after_trees = 2\nfreeze_budget = 4\ncorroboration_secs = 300\nbudget_secs = 1800\nquiet_secs = 60\nrotation_gap_secs = 7200\nthrottle_secs = 120\n",
+    ),
+    (
+        "comments",
+        "# a note\n[playbook] # the table\nfreeze_score = 260 # more\n",
+    ),
+    (
+        "rate-at-the-limit",
+        "[playbook]\nthrottle_per_second = 10000\n",
+    ),
+    (
+        "rate-over-the-limit",
+        "[playbook]\nthrottle_per_second = 10001\n",
+    ),
+    ("rate-zero", "[playbook]\nthrottle_per_second = 0\n"),
+    ("ladder-out-of-order", "[playbook]\nthrottle_score = 300\n"),
+    ("ladder-equal", "[playbook]\nfreeze_score = 150\n"),
+    (
+        "score-too-large",
+        "[playbook]\nemergency_score = 4294967296\n",
+    ),
+    ("unknown-key", "[playbook]\nunknown = 1\n"),
+    ("key-outside-the-table", "freeze_score = 250\n"),
+    ("second-table", "[playbook]\n[playbook]\n"),
+    ("other-table", "[other]\nfreeze_score = 250\n"),
 ];
 
 /// ID and counter texts at the edges of FS-92: zero, leading zeros, the largest counters,
@@ -1425,6 +1463,7 @@ fn fixed_seeds() -> Vec<Seed> {
     fuse_seeds(&mut out);
     helper_seeds(&mut out);
     admin_seeds(&mut out);
+    guard_toml_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,
@@ -1433,6 +1472,31 @@ fn fixed_seeds() -> Vec<Seed> {
         });
     }
     out
+}
+
+/// The texts of `guard.toml`, and the file at its size limit of 4,096 bytes and one byte over.
+fn guard_toml_seeds(out: &mut Vec<Seed>) {
+    for (name, text) in GUARD_TOMLS {
+        out.push(Seed {
+            target: SeedTarget::GuardToml,
+            name: format!("guard-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    // A comment pads the one-key file to the length.
+    let padded = |len: usize| {
+        let head = "[playbook]\nfreeze_score = 260\n#";
+        let mut text = head.to_owned();
+        text.push_str(&"x".repeat(len - head.len()));
+        text.into_bytes()
+    };
+    for (name, len) in [("size-at-the-limit", 4096), ("size-over-the-limit", 4097)] {
+        out.push(Seed {
+            target: SeedTarget::GuardToml,
+            name: format!("guard-{name}"),
+            bytes: padded(len),
+        });
+    }
 }
 
 /// Every vector input that a fuzz target can start from, plus a few configs, ID texts and

@@ -312,6 +312,85 @@ pub enum AdminAsk {
     },
 }
 
+/// What the playbook holds against one scope, as one line of [`AdminAsk::PlaybookStatus`]'s
+/// answer: the one place the layout is written and read, so the decider and the key holder
+/// cannot drift apart (A8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeLine {
+    /// The tree's hash, or `None` for the whole vault.
+    pub tree: Option<[u8; 32]>,
+    /// The level's code: [`ScopeLine::ALERT`] to [`ScopeLine::EMERGENCY`].
+    pub level: u8,
+    /// The seconds left of the cooldown.
+    pub seconds: u64,
+}
+
+impl ScopeLine {
+    /// The length of an encoded line: a scope code, the tree's hash, a level code and the seconds.
+    pub const LEN: usize = 1 + 32 + 1 + 8;
+    /// The scope code of the vault.
+    pub const VAULT: u8 = 0;
+    /// The scope code of a tree.
+    pub const TREE: u8 = 1;
+    /// The level code of an alert.
+    pub const ALERT: u8 = 1;
+    /// The level code of a throttle.
+    pub const THROTTLE: u8 = 2;
+    /// The level code of a freeze.
+    pub const FREEZE: u8 = 3;
+    /// The level code of an emergency.
+    pub const EMERGENCY: u8 = 4;
+
+    /// The line's bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.push(self.tree.map_or(Self::VAULT, |_| Self::TREE));
+        out.extend_from_slice(&self.tree.unwrap_or([0; 32]));
+        out.push(self.level);
+        out.extend_from_slice(&self.seconds.to_be_bytes());
+        out
+    }
+
+    /// The line `bytes` hold, or `None` for anything that is not exactly one: a wrong length, a
+    /// scope or level code that is not named, or a hash on the vault's line.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let [scope, rest @ ..] = bytes else {
+            return None;
+        };
+        let (key, tail) = rest.split_first_chunk::<32>()?;
+        let [level, seconds @ ..] = tail else {
+            return None;
+        };
+        let seconds = u64::from_be_bytes(<[u8; 8]>::try_from(seconds).ok()?);
+        if !(Self::ALERT..=Self::EMERGENCY).contains(level) {
+            return None;
+        }
+        let tree = match *scope {
+            Self::VAULT if *key == [0; 32] => None,
+            Self::TREE => Some(*key),
+            _ => return None,
+        };
+        Some(Self {
+            tree,
+            level: *level,
+            seconds,
+        })
+    }
+
+    /// The level's word.
+    #[must_use]
+    pub const fn level_name(&self) -> &'static str {
+        match self.level {
+            Self::ALERT => "alert",
+            Self::THROTTLE => "throttle",
+            Self::FREEZE => "freeze",
+            _ => "emergency",
+        }
+    }
+}
+
 /// One open prompt, as the list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptRecord {
@@ -956,6 +1035,51 @@ impl AdminReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scope_line_has_one_reading_and_refuses_what_is_not_one() {
+        for level in ScopeLine::ALERT..=ScopeLine::EMERGENCY {
+            for tree in [None, Some([7; 32])] {
+                let line = ScopeLine {
+                    tree,
+                    level,
+                    seconds: u64::from(level) * 1000,
+                };
+                let bytes = line.encode();
+                assert_eq!(bytes.len(), ScopeLine::LEN);
+                assert_eq!(ScopeLine::decode(&bytes), Some(line));
+            }
+        }
+        let good = ScopeLine {
+            tree: Some([1; 32]),
+            level: ScopeLine::FREEZE,
+            seconds: 5,
+        }
+        .encode();
+        assert_eq!(ScopeLine::decode(&good[..good.len() - 1]), None, "short");
+        assert_eq!(
+            ScopeLine::decode(&[good.clone(), vec![0]].concat()),
+            None,
+            "long"
+        );
+        for (at, bad) in [(0, 2), (0, 255), (33, 0), (33, 5)] {
+            let mut line = good.clone();
+            line[at] = bad;
+            assert_eq!(ScopeLine::decode(&line), None, "byte {at} = {bad}");
+        }
+        let mut vault = ScopeLine {
+            tree: None,
+            level: 1,
+            seconds: 0,
+        }
+        .encode();
+        vault[5] = 1;
+        assert_eq!(
+            ScopeLine::decode(&vault),
+            None,
+            "a hash on the vault's line"
+        );
+    }
 
     fn record(n: u8) -> PromptRecord {
         PromptRecord {

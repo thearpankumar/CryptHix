@@ -21,7 +21,7 @@ fn key(n: u64) -> [u8; 32] {
     out
 }
 
-fn alert(n: u64, score: u32) -> Alert {
+fn alert(n: u64, score: u32, immediate: bool) -> Alert {
     Alert {
         crossing: Crossing {
             subject: Subject {
@@ -33,7 +33,7 @@ fn alert(n: u64, score: u32) -> Alert {
             },
             signal: Signal::MassWrites,
             score,
-            immediate: false,
+            immediate,
         },
         at: 0,
         suppressed: 0,
@@ -41,33 +41,51 @@ fn alert(n: u64, score: u32) -> Alert {
     }
 }
 
+/// The scores of the three kinds of step: an alert that stays one (below the throttle score),
+/// a throttle and a freeze (past the freeze score, held back by the budget most of the time).
+const KINDS: [(&str, u32); 3] = [("alert", 100), ("throttle", 160), ("freeze", 300)];
+
 fn main() {
     let mut playbook = Playbook::new(Config::default());
-    let now = 1_800_000_000_u64;
-    // 10,000 identities the playbook tracks: each one throttled once, so the table is full.
+    let base = 1_800_000_000_u64;
+    // 10,000 identities the playbook tracks: each one throttled once, two of them frozen and
+    // lifted again so that the table holds quiet periods too.
     for n in 0..IDENTITIES {
-        playbook.on_alert(&alert(n, 160), now);
+        playbook.on_alert(&alert(n, 160, false), base);
     }
-    let mut steps: Vec<u128> = Vec::with_capacity(STEPS);
+    for n in 0..2 {
+        playbook.on_alert(&alert(n, 0, true), base);
+        playbook.unfreeze_tree(&key(n), base);
+    }
+    let mut steps: [Vec<u128>; 3] = std::array::from_fn(|_| Vec::with_capacity(STEPS));
     for i in 0..STEPS {
         let n = u64::try_from(i).unwrap_or(0) % IDENTITIES;
-        // An alert that stays an alert and a gate for the request: the per-signal step.
-        let signal = alert(n, 100);
+        // The clock moves a second every 20 steps, so the throttles end and the pruning scan of
+        // the whole table, the budget window and the rethrottling all happen inside the
+        // measured steps.
+        let now = base + u64::try_from(i / 20).unwrap_or(0);
+        let kind = i % KINDS.len();
+        let signal = alert(n, KINDS[kind].1, false);
         let started = Instant::now();
-        let actions = playbook.on_alert(&signal, now + 1);
-        let gate = playbook.gate(None, key(n), Op::Write, false, now + 1);
-        steps.push(started.elapsed().as_nanos());
+        let actions = playbook.on_alert(&signal, now);
+        let gate = playbook.gate(None, key(n), Op::Write, false, now);
+        steps[kind].push(started.elapsed().as_nanos());
         std::hint::black_box((actions, gate));
     }
-    steps.sort_unstable();
-    let median = steps[steps.len() / 2];
-    println!(
-        "a playbook step with {IDENTITIES} tracked identities: median {median} ns, p99 {} ns \
-         (target {TARGET_NANOS} ns)",
-        steps[steps.len() * 99 / 100]
-    );
-    if median > TARGET_NANOS {
-        println!("MISSED: the median is over the target");
+    let mut missed = false;
+    for ((name, _), times) in KINDS.iter().zip(&mut steps) {
+        times.sort_unstable();
+        let median = times[times.len() / 2];
+        println!(
+            "a {name} step with {IDENTITIES} tracked identities: median {median} ns, p99 {} ns, \
+             max {} ns (target {TARGET_NANOS} ns at the median)",
+            times[times.len() * 99 / 100],
+            times[times.len() - 1]
+        );
+        missed |= median > TARGET_NANOS;
+    }
+    if missed {
+        println!("MISSED: a median is over the target");
         std::process::exit(1);
     }
 }

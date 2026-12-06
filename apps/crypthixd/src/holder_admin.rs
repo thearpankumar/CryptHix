@@ -811,45 +811,35 @@ pub fn guard_reply(reply: &AdminReply) -> HolderReply {
 }
 
 /// The scopes the playbook holds, as one text of lines: `vault <level> <seconds>` or
-/// `tree <hash> <level> <seconds>`, and never a path. A decider that sends anything else gets
-/// nothing in the text (A8).
+/// `tree <hash> <level> <seconds>`, and never a path, with a last line that says how many more
+/// there were when the list was cut. A decider that sends anything else gets nothing in the text
+/// (A8).
 #[must_use]
 pub fn scopes_text(reply: &AdminReply) -> String {
+    use crypthix_api::admin_channel::ScopeLine;
     use std::fmt::Write as _;
     let AdminReply::Summaries(list) = reply else {
         return String::new();
     };
     let mut text = String::new();
-    for line in list.iter().take(MAX_SCOPE_LINES) {
-        let [code, rest @ ..] = line.as_slice() else {
-            continue;
-        };
-        let (Some((key, tail)), true) = (rest.split_first_chunk::<32>(), rest.len() == 41) else {
-            continue;
-        };
-        let [level, secs @ ..] = tail else {
-            continue;
-        };
-        let name = match level {
-            1 => "alert",
-            2 => "throttle",
-            3 => "freeze",
-            4 => "emergency",
-            _ => continue,
-        };
-        let Ok(secs) = <[u8; 8]>::try_from(secs) else {
-            continue;
-        };
-        let secs = u64::from_be_bytes(secs);
-        let _ = match code {
-            0 => writeln!(text, "vault {name} {secs}"),
-            1 => writeln!(
+    let lines: Vec<ScopeLine> = list
+        .iter()
+        .filter_map(|bytes| ScopeLine::decode(bytes))
+        .collect();
+    for line in lines.iter().take(MAX_SCOPE_LINES) {
+        let _ = match line.tree {
+            None => writeln!(text, "vault {} {}", line.level_name(), line.seconds),
+            Some(key) => writeln!(
                 text,
-                "tree {} {name} {secs}",
-                crypthix_api::request::hash_hex(key)
+                "tree {} {} {}",
+                crypthix_api::request::hash_hex(&key),
+                line.level_name(),
+                line.seconds
             ),
-            _ => continue,
         };
+    }
+    if lines.len() > MAX_SCOPE_LINES {
+        let _ = writeln!(text, "and {} more not shown", lines.len() - MAX_SCOPE_LINES);
     }
     text
 }
@@ -1728,7 +1718,15 @@ mod tests {
         );
         assert_eq!(scopes_text(&AdminReply::Done), "");
         let many = AdminReply::Summaries(vec![line(1, 5, 3, 0); 63]);
-        assert_eq!(scopes_text(&many).lines().count(), MAX_SCOPE_LINES);
+        let cut = scopes_text(&many);
+        assert_eq!(cut.lines().count(), MAX_SCOPE_LINES + 1);
+        assert!(cut.ends_with("and 23 more not shown\n"), "{cut}");
+        let exact = AdminReply::Summaries(vec![line(1, 5, 3, 0); MAX_SCOPE_LINES]);
+        assert_eq!(
+            scopes_text(&exact).lines().count(),
+            MAX_SCOPE_LINES,
+            "not cut"
+        );
     }
 
     #[test]

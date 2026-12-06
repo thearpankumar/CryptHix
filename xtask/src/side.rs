@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 44] = [
+const FUZZ_TARGETS: [FuzzTarget; 45] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -252,6 +252,12 @@ const FUZZ_TARGETS: [FuzzTarget; 44] = [
         name: "snapshot_open",
         dictionary: None,
         // A record file over its 4,096-byte limit is a seed, with the mode byte in front.
+        max_len: 8 * 1024,
+    },
+    FuzzTarget {
+        name: "guard_toml",
+        dictionary: None,
+        // A file is at most 4,096 bytes; a seed one over it is for the limit's own branch.
         max_len: 8 * 1024,
     },
     FuzzTarget {

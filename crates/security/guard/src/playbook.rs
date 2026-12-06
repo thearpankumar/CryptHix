@@ -405,7 +405,8 @@ impl Playbook {
         (self.vault_frozen.is_some(), self.frozen.len())
     }
 
-    /// What the playbook holds against each scope, vault first, then trees by hash; at `now`.
+    /// What the playbook holds against each scope, vault first, then trees by level (highest
+    /// first) and hash; at `now`.
     #[must_use]
     pub fn status(&self, now: u64) -> Vec<ScopeStatus> {
         let mut out = Vec::new();
@@ -451,9 +452,15 @@ impl Playbook {
                 });
             }
         }
-        trees.sort_by_key(|s| match s.scope {
-            Scope::Tree(key) => key,
-            Scope::Vault => [0; 32],
+        // Frozen first, so a list that is cut shows the scopes the user must lift (W29).
+        trees.sort_by_key(|s| {
+            (
+                std::cmp::Reverse(s.level),
+                match s.scope {
+                    Scope::Tree(key) => key,
+                    Scope::Vault => [0; 32],
+                },
+            )
         });
         out.extend(trees);
         out
@@ -479,8 +486,8 @@ impl Playbook {
         self.frozen.len() + self.throttled.len() + self.quiet.len()
     }
 
-    /// Drops the throttles and quiet periods that ended, at most once a second so that a step
-    /// costs nothing that grows with the identities held.
+    /// Drops the throttles and quiet periods that ended, at most once a second: the scan costs
+    /// as much as the identities held, and the steps of the same second do not pay it again.
     fn prune(&mut self, now: u64) {
         if now == self.pruned_at {
             return;
@@ -784,6 +791,31 @@ mod tests {
     }
 
     #[test]
+    fn guard_toml_limits_hold_at_their_value_and_one_above() {
+        // The size: a comment pads a one-key file to the length.
+        let head = "[playbook]\nfreeze_score = 260\n#";
+        let padded = |len: usize| format!("{head}{}", "x".repeat(len - head.len()));
+        let (config, ok) = Config::parse(&padded(MAX_FILE));
+        assert!(
+            ok && config.freeze_score == 260,
+            "a file of exactly the limit"
+        );
+        let (config, ok) = Config::parse(&padded(MAX_FILE + 1));
+        assert!(!ok && config == Config::default(), "one byte over");
+        // The rate.
+        let rate = |n: u32| format!("[playbook]\nthrottle_per_second = {n}\n");
+        let (config, ok) = Config::parse(&rate(MAX_RATE));
+        assert!(ok && config.throttle_per_second == MAX_RATE);
+        assert!(!Config::parse(&rate(MAX_RATE + 1)).1);
+        let (config, ok) = Config::parse(&rate(1));
+        assert!(ok && config.throttle_per_second == 1);
+        assert!(!Config::parse(&rate(0)).1);
+        // A score that does not fit 32 bits is refused, not cut.
+        assert!(Config::parse("[playbook]\nemergency_score = 4294967295\n").1);
+        assert!(!Config::parse("[playbook]\nemergency_score = 4294967296\n").1);
+    }
+
+    #[test]
     fn status_shows_each_scope_with_its_level_and_cooldown_and_never_a_path() {
         let mut p = pb();
         assert_eq!(p.status(0).len(), 0);
@@ -804,6 +836,11 @@ mod tests {
         for n in 2..=3 {
             p.on_alert(&canary(n, None), 11);
         }
+        let levels: Vec<Level> = p.status(100).iter().map(|s| s.level).collect();
+        assert!(
+            levels.windows(2).all(|pair| pair[0] >= pair[1]),
+            "the highest level first, so a cut list keeps the freezes: {levels:?}"
+        );
         assert_eq!(p.status(100)[0].scope, Scope::Vault, "the vault is first");
         assert_eq!(p.status(100)[0].level, Level::Freeze);
     }

@@ -570,21 +570,21 @@ fn guard_request(method: &str, value: &Value) -> Result<Request, RequestError> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(RequestError::Schema),
     };
-    Ok(if method == "guard_except" {
-        Request::GuardExcept {
+    Ok(match method {
+        "guard_except" => Request::GuardExcept {
             program: hash_from_hex(text(value, "program")?).ok_or(RequestError::Schema)?,
             polkit,
-        }
-    } else if method == "guard_unfreeze" {
-        Request::GuardUnfreeze {
+        },
+        "guard_unfreeze" => Request::GuardUnfreeze {
             scope: scope_from_text(text(value, "scope")?).ok_or(RequestError::Schema)?,
             polkit,
-        }
-    } else {
-        Request::GuardConfig {
+        },
+        "guard_config" => Request::GuardConfig {
             text: text(value, "text")?.to_owned(),
             polkit,
-        }
+        },
+        // A method added to the caller's list without a branch here is no protected request.
+        _ => return Err(RequestError::Schema),
     })
 }
 

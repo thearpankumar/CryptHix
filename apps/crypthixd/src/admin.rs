@@ -136,6 +136,19 @@ fn is_approver(
         && name == b"crypthix"
 }
 
+/// The code a level has on the admin channel: every level named, so a new one does not compile
+/// until the channel says what it is.
+fn level_code(level: crypthix_guard::playbook::Level) -> u8 {
+    use crypthix_api::admin_channel::ScopeLine;
+    use crypthix_guard::playbook::Level;
+    match level {
+        Level::Alert => ScopeLine::ALERT,
+        Level::Throttle => ScopeLine::THROTTLE,
+        Level::Freeze => ScopeLine::FREEZE,
+        Level::Emergency => ScopeLine::EMERGENCY,
+    }
+}
+
 impl Approvers for ProcApprovers {
     fn resolve(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
         let identity = self.0.lock().ok()?.resolve(pid).ok()?;
@@ -282,25 +295,34 @@ impl UserState {
     /// Puts the settings the log names in force: the file's text when its hash is the one the
     /// log holds and it reads, the safe defaults for anything else (no hash, no file, a file
     /// that someone else may write, a text that does not match or does not parse). It never
-    /// fails open.
-    fn load_guard(&self) {
+    /// fails open. Returns false, and says so on standard error without a path or a hash, when
+    /// the log names a hash that no readable file meets, so that a damaged or replaced file is
+    /// not taken for the settings the user approved (W61).
+    fn load_guard(&self) -> bool {
         let accepted = *self
             .guard_accepted
             .lock()
             .expect("guard_accepted is not poisoned");
         let owner = rustix::process::geteuid().as_raw();
-        let config = accepted
-            .zip(self.guard_file())
-            .and_then(|(hash, file)| {
-                let text = crypthix_policy::rules::read_policy_file(&file, owner).ok()?;
-                (policy_hash(&text) == hash)
-                    .then(|| String::from_utf8(text).ok())
-                    .flatten()
-            })
-            .map_or_else(crypthix_guard::playbook::Config::default, |text| {
+        let text = accepted.zip(self.guard_file()).and_then(|(hash, file)| {
+            let text = crypthix_policy::rules::read_policy_file(&file, owner).ok()?;
+            (policy_hash(&text) == hash)
+                .then(|| String::from_utf8(text).ok())
+                .flatten()
+        });
+        let met = text.is_some() || accepted.is_none();
+        if !met {
+            let _ = writeln!(
+                std::io::stderr(),
+                "crypthixd: guard.toml is not the file the log names, so the default thresholds run"
+            );
+        }
+        self.prompts.reconfigure(
+            text.map_or_else(crypthix_guard::playbook::Config::default, |text| {
                 crypthix_guard::playbook::Config::parse(&text).0
-            });
-        self.prompts.reconfigure(config);
+            }),
+        );
+        met
     }
 
     /// The program as the guard names it: in its agent's tree if the policy of a mount says it
@@ -346,7 +368,7 @@ impl UserState {
     pub fn register(&self, decision: Arc<PolicyDecision>, file: PathBuf) {
         *self.decision.lock().expect("decision is not poisoned") = Some(decision);
         *self.file.lock().expect("file is not poisoned") = Some(file);
-        self.load_guard();
+        let _ = self.load_guard();
     }
 }
 
@@ -791,6 +813,7 @@ impl Admin {
     /// What the playbook holds of the user's scopes, one line each (see
     /// [`AdminAsk::PlaybookStatus`]): hashes and numbers, never a path.
     fn playbook_status(&self, uid: u32) -> AdminReply {
+        use crypthix_api::admin_channel::ScopeLine;
         use crypthix_guard::playbook::Scope;
         AdminReply::Summaries(
             self.user(uid)
@@ -799,15 +822,15 @@ impl Admin {
                 .iter()
                 .take(crypthix_api::admin_channel::MAX_SUMMARIES)
                 .map(|scope| {
-                    let (code, key) = match scope.scope {
-                        Scope::Vault => (0_u8, [0_u8; 32]),
-                        Scope::Tree(key) => (1, key),
-                    };
-                    let mut line = vec![code];
-                    line.extend_from_slice(&key);
-                    line.push(scope.level as u8);
-                    line.extend_from_slice(&scope.cooldown_secs.to_be_bytes());
-                    line
+                    ScopeLine {
+                        tree: match scope.scope {
+                            Scope::Vault => None,
+                            Scope::Tree(key) => Some(key),
+                        },
+                        level: level_code(scope.level),
+                        seconds: scope.cooldown_secs,
+                    }
+                    .encode()
                 })
                 .collect(),
         )
@@ -827,7 +850,7 @@ impl Admin {
                 || Policy::default().in_agent_tree(&approver.identity),
                 |d| d.in_agent_tree(&approver.identity),
             );
-        if in_agent_tree {
+        if in_agent_tree || self.approver_is_frozen(&user, &approver) {
             return Err(NOT_AN_APPROVER.to_owned());
         }
         user.answered
@@ -837,8 +860,28 @@ impl Admin {
         Ok((approver, user))
     }
 
-    /// An unfreeze (A8, W29): the sender is an approver outside every agent's tree and is not
-    /// itself frozen, so a program the guard froze cannot lift its own freeze; something is
+    /// Whether the sender, or a program above it that is no shared long-lived parent, is frozen
+    /// on its own (W29, R-54): a frozen program that starts the installed command line in a
+    /// terminal of its own would lift its own freeze with the user's passphrase phished (W27),
+    /// as a prompt's answer from the waiting program's own family is refused (R-51). The
+    /// installed command line and the daemon are never counted: a same-user program that makes
+    /// the guard freeze them (`crypthix get` of a guessed canary) must not block every unfreeze.
+    fn approver_is_frozen(&self, user: &UserState, approver: &Approver) -> bool {
+        let protected = self.approvers.protected();
+        let frozen = |tree: Option<[u8; 32]>, program: [u8; 32]| {
+            !protected.contains(&program) && user.prompts.identity_frozen_alone(tree, program)
+        };
+        let own = user.guard_subject(&approver.identity);
+        frozen(own.tree, own.program)
+            || approver.identity.ancestors.iter().any(|above| {
+                frozen(None, *above.program.hash.as_bytes())
+                    && !self.approvers.long_lived(above.pid, above.start_ticks)
+            })
+    }
+
+    /// An unfreeze (A8, W29): the sender is an approver outside every agent's tree and neither
+    /// it nor a program above it is frozen, so a program the guard froze cannot lift its own
+    /// freeze; something is
     /// frozen under `scope`; with `commit` the freeze is lifted, after the key holder saw
     /// presence and logged it.
     fn unfreeze(
@@ -853,13 +896,6 @@ impl Admin {
             Ok(checked) => checked,
             Err(why) => return AdminReply::Refused(why),
         };
-        let subject = user.guard_subject(&approver.identity);
-        if user
-            .prompts
-            .identity_frozen_alone(subject.tree, subject.program)
-        {
-            return AdminReply::Refused(NOT_AN_APPROVER.to_owned());
-        }
         let frozen = user.prompts.playbook_status().iter().any(|s| {
             s.level >= Level::Freeze
                 && match scope {
@@ -945,9 +981,13 @@ impl Admin {
             (Some(pending), Some(file)) => write_file(&file, &pending.text),
             _ => Ok(()),
         };
-        user.load_guard();
+        let loaded = user.load_guard();
         match wrote {
-            Ok(()) => AdminReply::Done,
+            Ok(()) if loaded => AdminReply::Done,
+            Ok(()) => AdminReply::Refused(
+                "the change is logged but its file could not be read back, so the default thresholds run"
+                    .to_owned(),
+            ),
             Err(why) => AdminReply::Refused(why),
         }
     }
@@ -1292,7 +1332,7 @@ mod tests {
 
     #[test]
     fn the_guard_takes_a_set_of_hashes_per_user_and_reports_counts_only() {
-        let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
         let set = |uid, hashes: Vec<[u8; 32]>| admin.handle(&AdminAsk::GuardSet { uid, hashes });
         assert_eq!(set(1, vec![[1; 32], [2; 32]]), AdminReply::Done);
         let status = |uid| match admin.handle(&AdminAsk::GuardStatus { uid }) {
@@ -1324,7 +1364,7 @@ mod tests {
                 .collect()
         };
         let watching = || {
-            let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
+            let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
             let canary = [7_u8; 32];
             assert_eq!(
                 admin.handle(&AdminAsk::GuardSet {
@@ -1366,7 +1406,7 @@ mod tests {
 
     #[test]
     fn learning_state_is_pushed_per_user_and_read_back_as_four_numbers() {
-        let admin = Admin::new(Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())));
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
         let learning = |uid| match admin.handle(&AdminAsk::GuardLearning { uid }) {
             AdminReply::Summaries(list) => list,
             other => panic!("{other:?}"),
@@ -1634,8 +1674,27 @@ mod tests {
     const IN_AGENT_TREE: u32 = 777;
 
     /// An answer for every process but 0, with the given parents; the processes with the IDs of
-    /// the third field are long-lived shared parents.
-    struct Fixed(Result<[u8; 32], String>, Vec<Member>, Vec<u32>);
+    /// the third field are long-lived shared parents. `keep` is the set of programs an emergency
+    /// spares and `above` the programs above the approver, as `(pid, program)`.
+    struct Fixed {
+        answer: Result<[u8; 32], String>,
+        family: Vec<Member>,
+        long_lived: Vec<u32>,
+        keep: Vec<[u8; 32]>,
+        above: Vec<(u32, [u8; 32])>,
+    }
+
+    impl Fixed {
+        fn of(answer: Result<[u8; 32], String>, family: Vec<Member>, long_lived: Vec<u32>) -> Self {
+            Self {
+                answer,
+                family,
+                long_lived,
+                keep: Vec::new(),
+                above: Vec::new(),
+            }
+        }
+    }
 
     impl Approvers for Fixed {
         fn resolve(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
@@ -1646,7 +1705,7 @@ mod tests {
             if pid == 0 {
                 return Err(NOT_AN_APPROVER.to_owned());
             }
-            self.0.clone().map(|program| {
+            self.answer.clone().map(|program| {
                 let mut identity = ProcessIdentity::new(
                     crypthix_policy::identity::ProgramId::new(
                         crypthix_policy::identity::FileId::new(1, 1),
@@ -1655,20 +1714,39 @@ mod tests {
                     b"/usr/bin/crypthix".to_vec(),
                 );
                 identity.pid = pid;
+                identity.ancestors = self
+                    .above
+                    .iter()
+                    .map(|(pid, program)| {
+                        crypthix_policy::identity::Ancestor::new(
+                            *pid,
+                            1,
+                            crypthix_policy::identity::ProgramId::new(
+                                crypthix_policy::identity::FileId::new(1, 2),
+                                ExeHash::from_bytes(*program),
+                            ),
+                            b"/usr/bin/bash".to_vec(),
+                        )
+                    })
+                    .collect();
                 if pid == IN_AGENT_TREE {
                     identity.evidence.cgroup =
                         Some("/app.slice/crypthix-agent-claude-code-1a2b.scope".to_owned());
                 }
                 Approver {
                     program,
-                    family: self.1.clone(),
+                    family: self.family.clone(),
                     identity,
                 }
             })
         }
 
         fn long_lived(&self, pid: u32, _: u64) -> bool {
-            self.2.contains(&pid)
+            self.long_lived.contains(&pid)
+        }
+
+        fn protected(&self) -> Vec<[u8; 32]> {
+            self.keep.clone()
         }
     }
 
@@ -1699,6 +1777,10 @@ mod tests {
         long_lived: Vec<u32>,
         kind_known: fn(&[u8]) -> bool,
     ) -> Rig {
+        rig_around(name, Fixed::of(approver, family, long_lived), kind_known)
+    }
+
+    fn rig_around(name: &str, fixed: Fixed, kind_known: fn(&[u8]) -> bool) -> Rig {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
@@ -1710,8 +1792,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let uid = me().uid;
-        let admin =
-            Admin::with_kind_check(Box::new(Fixed(approver, family, long_lived)), kind_known);
+        let admin = Admin::with_kind_check(Box::new(fixed), kind_known);
         let user = admin.user(uid);
         let decision = Arc::new(
             PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
@@ -1970,10 +2051,10 @@ mod tests {
     fn agent_tables_before_any_policy_was_loaded_are_refused_before_anything_can_be_logged() {
         // M-7, R-52: with no mount there is no policy file that is known, so a change the log
         // named could never be written and the next load would drop the user's rules.
-        let admin =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let admin = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         let reply = admin.handle(&AdminAsk::PreparePolicy {
             uid: me().uid,
             approver_pid: 4242,
@@ -2041,10 +2122,10 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&list[1][4..]).contains("(reads only)"));
         // Before any policy is loaded the list is empty and the hash is zero.
-        let empty =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let empty = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         assert_eq!(
             empty.handle(&AdminAsk::Rules { uid: me().uid }),
             AdminReply::Summaries(vec![vec![0; 32]])
@@ -2101,10 +2182,10 @@ mod tests {
             AdminReply::Refused(_)
         ));
         assert!(!other.file.exists() && !tree.file.exists() && !rig.file.exists());
-        let bare =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let bare = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         let AdminReply::Refused(why) = bare.handle(&AdminAsk::PrepareRevoke {
             uid: me().uid,
             approver_pid: 4242,
@@ -2388,7 +2469,7 @@ mod tests {
 
     #[test]
     fn the_expected_hash_is_kept_for_the_loader() {
-        let admin = Admin::new(Box::new(Fixed(Ok([0; 32]), Vec::new(), Vec::new())));
+        let admin = Admin::new(Box::new(Fixed::of(Ok([0; 32]), Vec::new(), Vec::new())));
         assert_eq!(admin.user(1).approved(), None);
         let hash = Some([3; 32]);
         assert_eq!(
@@ -2519,6 +2600,149 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_same_user_program_that_gets_the_installed_command_line_frozen_blocks_no_unfreeze() {
+        // `crypthix get <guessed canary>` makes the guard name the command line's own hash.
+        let fixed = Fixed {
+            keep: vec![[5; 32]],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("unfreeze-cli", fixed, |_| true);
+        freeze_program(&rig, 5);
+        freeze_program(&rig, 1);
+        assert_eq!(
+            unfreeze(&rig, 4242, Some([1; 32]), true),
+            AdminReply::Done,
+            "the command line is frozen and still lifts another freeze"
+        );
+        // Guard settings are no different.
+        assert!(matches!(
+            prepare_guard(&rig, 4242, GUARD_TEXT),
+            AdminReply::Prepared(_)
+        ));
+    }
+
+    #[test]
+    fn a_program_above_the_approver_that_the_guard_froze_cannot_have_the_command_line_lift_it() {
+        // A frozen `python` starts `crypthix guard unfreeze` in a terminal of its own (W27).
+        let fixed = Fixed {
+            above: vec![(300, [7; 32])],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("unfreeze-above", fixed, |_| true);
+        freeze_program(&rig, 1);
+        assert_eq!(
+            unfreeze(&rig, 4242, Some([1; 32]), true),
+            AdminReply::Done,
+            "a parent that is not frozen"
+        );
+        freeze_program(&rig, 2);
+        freeze_program(&rig, 7);
+        assert_eq!(
+            unfreeze(&rig, 4242, Some([2; 32]), true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            "the parent is frozen"
+        );
+        assert_eq!(
+            prepare_guard(&rig, 4242, GUARD_TEXT),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            "and may not change the settings either"
+        );
+        // The user's own long-lived parent (a terminal, the service manager) is no reason.
+        let fixed = Fixed {
+            above: vec![(300, [7; 32])],
+            long_lived: vec![300],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("unfreeze-above-long", fixed, |_| true);
+        freeze_program(&rig, 7);
+        freeze_program(&rig, 2);
+        assert_eq!(unfreeze(&rig, 4242, Some([2; 32]), true), AdminReply::Done);
+    }
+
+    #[test]
+    fn the_installed_programs_are_spared_by_a_withdrawal_even_after_a_restart_of_the_decider() {
+        // `answered` is empty here: only the installed set stands between 2 and its withdrawal.
+        let fixed = Fixed {
+            keep: vec![[2; 32]],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("withdraw-installed", fixed, |_| true);
+        let text = {
+            let hash =
+                |byte: u8| ExeHash::from_hex(&format!("{byte:02x}").repeat(32)).expect("hex");
+            let one =
+                add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", true).expect("one");
+            add_always_rule(&one, &hash(2), ProgramKind::Tool, b"src/b.rs", false).expect("two")
+        };
+        let digest = policy_hash(text.as_bytes());
+        rig.decision
+            .replace_policy(Policy::parse(text.as_bytes()).expect("parses"));
+        rig.decision.set_text(text.into_bytes(), digest);
+        assert!(
+            matches!(withdraw(&rig, 2), AdminReply::Refused(why) if why.contains("own command line"))
+        );
+        assert!(matches!(withdraw(&rig, 1), AdminReply::Prepared(_)));
+    }
+
+    #[test]
+    fn the_real_protected_set_holds_the_hash_of_the_running_daemon_and_nothing_empty() {
+        let approvers = ProcApprovers::new().expect("resolver");
+        let mine = crypthix_policy::identity::hash_executable(
+            std::fs::File::open(std::env::current_exe().expect("exe")).expect("open"),
+        )
+        .expect("hash");
+        let protected = approvers.protected();
+        assert!(
+            protected.contains(mine.as_bytes()),
+            "the daemon's own file is never withdrawn"
+        );
+        assert!(protected.iter().all(|hash| *hash != [0; 32]));
+    }
+
+    #[test]
+    fn every_level_has_its_own_code_and_word_on_the_admin_channel() {
+        use crypthix_api::admin_channel::ScopeLine;
+        use crypthix_guard::playbook::Level;
+        let all = [
+            (Level::Alert, "alert"),
+            (Level::Throttle, "throttle"),
+            (Level::Freeze, "freeze"),
+            (Level::Emergency, "emergency"),
+        ];
+        for (level, word) in all {
+            let line = ScopeLine {
+                tree: Some([1; 32]),
+                level: level_code(level),
+                seconds: 3,
+            };
+            let reply = AdminReply::Summaries(vec![line.encode()]);
+            let text = crate::holder_admin::scopes_text(&reply);
+            assert_eq!(text, format!("tree {} {word} 3\n", "01".repeat(32)));
+        }
+        let codes: std::collections::HashSet<u8> =
+            all.iter().map(|(level, _)| level_code(*level)).collect();
+        assert_eq!(codes.len(), all.len());
+    }
+
+    #[test]
+    fn a_change_whose_file_cannot_be_read_back_is_told_and_the_defaults_run() {
+        let rig = rig("guard-unreadable", Ok([5; 32]));
+        let user = rig.admin.user(rig.uid);
+        // The log names a hash that no file meets.
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::GuardConfig {
+                uid: rig.uid,
+                accepted: Some([9; 32])
+            }),
+            AdminReply::Refused(why) if why.contains("default thresholds")
+        ));
+        assert_eq!(
+            user.prompts.playbook_config(),
+            crypthix_guard::playbook::Config::default()
+        );
+    }
+
     const GUARD_TEXT: &str =
         "[playbook]\nthrottle_score = 120\nfreeze_score = 200\nemergency_score = 300\n";
 
@@ -2561,7 +2785,10 @@ mod tests {
         assert!(!guard_file(&rig).exists(), "prepare writes nothing");
         assert_eq!(freeze_score(&rig), defaults, "and changes nothing");
         // A hash the log does not name for this text writes nothing.
-        assert_eq!(accepted(&rig, Some([1; 32])), AdminReply::Done);
+        assert!(matches!(
+            accepted(&rig, Some([1; 32])),
+            AdminReply::Refused(_)
+        ));
         assert!(!guard_file(&rig).exists());
         assert_eq!(freeze_score(&rig), defaults);
         // The log names the prepared hash: the file is written and the numbers are in force.
@@ -2603,10 +2830,10 @@ mod tests {
         });
         assert!(matches!(not_text, AdminReply::Refused(_)));
         // Nothing was kept: a hash of any of them writes no file.
-        assert_eq!(
+        assert!(matches!(
             accepted(&rig, Some(policy_hash(GUARD_TEXT.as_bytes()))),
-            AdminReply::Done
-        );
+            AdminReply::Refused(_)
+        ));
         assert!(!guard_file(&rig).exists());
     }
 
@@ -2651,10 +2878,10 @@ mod tests {
 
     #[test]
     fn the_settings_the_log_names_load_when_the_policy_is_registered_after_them() {
-        let admin =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let admin = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         let uid = me().uid;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -2736,10 +2963,10 @@ mod tests {
 
     #[test]
     fn a_withdrawal_before_any_policy_is_loaded_is_refused() {
-        let admin =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let admin = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         assert!(matches!(
             admin.handle(&AdminAsk::PrepareWithdraw {
                 uid: me().uid,

@@ -82,6 +82,7 @@ jobs:
           - vault_read
           - api_message
           - policy_toml
+          - guard_toml
           - policy_path
           - proc_text
           - fuse_request
