@@ -28,10 +28,12 @@ pub enum NoticeKind {
     OutboxDrops,
     /// A test notice (`crypthix notify test`).
     Test,
+    /// The BPF guard was lost: the hardening mode went from Full to Degraded (O4, M-28).
+    GuardLost,
 }
 
 impl NoticeKind {
-    /// The code in a stored notice (1 to 12).
+    /// The code in a stored notice (1 to 13).
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -47,10 +49,11 @@ impl NoticeKind {
             NoticeKind::KekRotation => 10,
             NoticeKind::OutboxDrops => 11,
             NoticeKind::Test => 12,
+            NoticeKind::GuardLost => 13,
         }
     }
 
-    /// The kind of a code, or `None` outside 1 to 12.
+    /// The kind of a code, or `None` outside 1 to 13.
     #[must_use]
     pub const fn from_code(code: u64) -> Option<Self> {
         Some(match code {
@@ -66,6 +69,7 @@ impl NoticeKind {
             10 => NoticeKind::KekRotation,
             11 => NoticeKind::OutboxDrops,
             12 => NoticeKind::Test,
+            13 => NoticeKind::GuardLost,
             _ => return None,
         })
     }
@@ -86,6 +90,7 @@ impl NoticeKind {
             NoticeKind::KekRotation => "kek_rotation",
             NoticeKind::OutboxDrops => "outbox_drops",
             NoticeKind::Test => "test",
+            NoticeKind::GuardLost => "guard_lost",
         }
     }
 
@@ -94,7 +99,10 @@ impl NoticeKind {
     pub const fn severity(self) -> u8 {
         match self {
             NoticeKind::FreezeVault | NoticeKind::EmergencyRotation => 1,
-            NoticeKind::FreezeTree | NoticeKind::IncidentOpened | NoticeKind::Rollback => 2,
+            NoticeKind::FreezeTree
+            | NoticeKind::IncidentOpened
+            | NoticeKind::Rollback
+            | NoticeKind::GuardLost => 2,
             NoticeKind::GuardAlert | NoticeKind::Revoke | NoticeKind::OutboxDrops => 3,
             NoticeKind::Throttle => 4,
             NoticeKind::IncidentClosed | NoticeKind::KekRotation => 5,
@@ -195,7 +203,7 @@ pub fn redact(raw: &RawEvent) -> Notice {
 mod tests {
     use super::*;
 
-    const ALL: [NoticeKind; 12] = [
+    const ALL: [NoticeKind; 13] = [
         NoticeKind::GuardAlert,
         NoticeKind::Throttle,
         NoticeKind::FreezeTree,
@@ -208,6 +216,7 @@ mod tests {
         NoticeKind::KekRotation,
         NoticeKind::OutboxDrops,
         NoticeKind::Test,
+        NoticeKind::GuardLost,
     ];
 
     #[test]
@@ -226,7 +235,8 @@ mod tests {
             assert_eq!(NoticeKind::from_code(u64::from(kind.code())), Some(kind));
         }
         assert_eq!(NoticeKind::from_code(0), None);
-        assert_eq!(NoticeKind::from_code(13), None);
+        assert_eq!(NoticeKind::from_code(13), Some(NoticeKind::GuardLost));
+        assert_eq!(NoticeKind::from_code(14), None);
     }
 
     #[test]

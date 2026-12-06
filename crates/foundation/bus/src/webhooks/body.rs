@@ -14,6 +14,47 @@ pub enum Format {
     Siem,
 }
 
+impl Format {
+    /// The name the owner types and the list shows.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Format::Generic => "generic",
+            Format::Slack => "slack",
+            Format::Siem => "siem",
+        }
+    }
+
+    /// The format of a name, or `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Format::Generic, Format::Slack, Format::Siem]
+            .into_iter()
+            .find(|format| format.name() == name)
+    }
+
+    /// The byte of a format in a message between processes (1 to 3).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Format::Generic => 1,
+            Format::Slack => 2,
+            Format::Siem => 3,
+        }
+    }
+
+    /// The format of a byte, or `None`.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Format::Generic),
+            2 => Some(Format::Slack),
+            3 => Some(Format::Siem),
+            _ => None,
+        }
+    }
+}
+
 /// The body of `notice` in `format`, with the notice's `id`. Every byte comes from an enum name,
 /// a number or lower-case hex, so nothing needs escaping.
 #[must_use]
@@ -80,6 +121,18 @@ mod tests {
             programs: vec![[0xab; 32]],
             incident: Some(42),
         }
+    }
+
+    #[test]
+    fn a_format_has_a_name_and_a_code_that_read_back_and_nothing_else_does() {
+        for format in [Format::Generic, Format::Slack, Format::Siem] {
+            assert_eq!(Format::from_name(format.name()), Some(format));
+            assert_eq!(Format::from_code(format.code()), Some(format));
+        }
+        assert_eq!(Format::from_name("Generic"), None);
+        assert_eq!(Format::from_name(""), None);
+        assert_eq!(Format::from_code(0), None);
+        assert_eq!(Format::from_code(4), None);
     }
 
     #[test]

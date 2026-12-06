@@ -5,30 +5,83 @@
 use std::io::Read;
 use std::net::IpAddr;
 
+use crypthix_bus::webhooks::config::{MAX_DESTINATIONS, parse_list, render_list};
 use crypthix_bus::webhooks::sign::{SignedHeaders, Window, sign, verify};
 use crypthix_bus::webhooks::target::{AddrPolicy, MAX_URL_LEN, addr_allowed, parse_https_url};
 use crypthix_bus::webhooks::transport::{MAX_REPLY_LINE, SendError, read_status};
+use crypthix_bus::webhooks::wire::{
+    decode_from_notifier, decode_to_notifier, encode_from_notifier, encode_to_notifier,
+};
 use crypthix_crypto::key::MacKey;
 
-/// `data[0] % 3` selects the reader: 0 the URL, 1 the status line, 2 the signature headers (the
-/// rest is `id`, `timestamp` and `signature` in three lines, then the body).
+/// `data[0] % 6` selects the reader: 0 the URL, 1 the status line, 2 the signature headers (the
+/// rest is `id`, `timestamp` and `signature` in three lines, then the body), 3 the list of
+/// destinations, 4 a message to the notifier and 5 an answer of the notifier.
 ///
 /// # Panics
 ///
 /// If a URL is accepted that has no host, a zero port, a path that does not start with `/`, a
 /// literal address the sender would never dial or a second reading that differs; if a status
 /// line is accepted that is not `HTTP/1.0 ` or `HTTP/1.1 ` and three digits, or the reader takes
-/// more than the bound; or if a signature is accepted for a body, id or time that the signer
-/// did not sign.
+/// more than the bound; if a signature is accepted for a body, id or time that the signer
+/// did not sign; if a list is accepted that is not in its canonical text or holds more than the
+/// bound; or if a message between the key holder and the notifier is accepted that does not
+/// encode back to the same bytes.
 pub fn webhook_text(data: &[u8]) {
     let Some((selector, body)) = data.split_first() else {
         return;
     };
-    match selector % 3 {
+    match selector % 6 {
         0 => url(body),
         1 => status_line(body),
-        _ => headers(body),
+        2 => headers(body),
+        3 => destination_list(body),
+        4 => to_notifier(body),
+        _ => from_notifier(body),
     }
+}
+
+fn destination_list(body: &[u8]) {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return;
+    };
+    let Ok(list) = parse_list(text, AddrPolicy::Internet) else {
+        return;
+    };
+    assert!(
+        list.len() <= MAX_DESTINATIONS,
+        "{} destinations",
+        list.len()
+    );
+    assert_eq!(
+        render_list(&list),
+        text,
+        "a list that is not canonical was taken"
+    );
+}
+
+fn to_notifier(body: &[u8]) {
+    let Ok(message) = decode_to_notifier(body) else {
+        return;
+    };
+    let again = encode_to_notifier(&message).expect("a message that was read encodes");
+    assert_eq!(
+        again.as_slice(),
+        body,
+        "a message read differently than written"
+    );
+}
+
+fn from_notifier(body: &[u8]) {
+    let Ok(message) = decode_from_notifier(body) else {
+        return;
+    };
+    let again = encode_from_notifier(&message).expect("an answer that was read encodes");
+    assert_eq!(
+        again.as_slice(),
+        body,
+        "an answer read differently than written"
+    );
 }
 
 fn url(body: &[u8]) {

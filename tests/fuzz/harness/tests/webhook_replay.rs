@@ -18,7 +18,7 @@ fn text(selector: u8, body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn stored_notices_of_every_kind_and_at_the_program_bound() {
-    for code in 1..=12u64 {
+    for code in 1..=13u64 {
         let kind = NoticeKind::from_code(code).expect("a kind");
         let mut raw = RawEvent::new(kind, 1_700_000_000);
         raw.count = code * 1_000_000;
@@ -143,4 +143,46 @@ fn headers_that_verify_and_headers_that_nearly_do() {
     ));
     webhook_text(&wire(&signed.id, "1700000000", "v1=", body));
     webhook_text(&[2]);
+}
+
+#[test]
+fn lists_and_messages_between_the_key_holder_and_the_notifier() {
+    use crypthix_bus::webhooks::body::Format;
+    use crypthix_bus::webhooks::config::{DestinationSpec, render_list};
+    use crypthix_bus::webhooks::wire::{
+        FromNotifier, Handout, ToNotifier, encode_from_notifier, encode_to_notifier,
+    };
+    let spec = |n: u8| DestinationSpec {
+        id: [n; 16],
+        format: Format::Siem,
+        url: format!("https://siem.example.org/{n}"),
+    };
+    let list = render_list(&[spec(1), spec(2)]);
+    webhook_text(&text(3, list.as_bytes()));
+    for bit in 0..list.len() * 8 {
+        let mut flipped = list.clone().into_bytes();
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        webhook_text(&text(3, &flipped));
+    }
+    let handout = |n: u8| Handout {
+        spec: spec(n),
+        signing: MacKey::from_bytes([n; 32]).expect("key"),
+        queue: MacKey::from_bytes([n + 1; 32]).expect("key"),
+    };
+    let message = encode_to_notifier(&ToNotifier::Destinations {
+        uid: 1000,
+        vault: [9; 16],
+        list: vec![handout(1), handout(2)],
+    })
+    .expect("encodes");
+    webhook_text(&text(4, message.as_slice()));
+    for bit in 0..message.as_slice().len() * 8 {
+        let mut flipped = message.as_slice().to_vec();
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        webhook_text(&text(4, &flipped));
+    }
+    let answer = encode_from_notifier(&FromNotifier::Done { took: 2 }).expect("encodes");
+    webhook_text(&text(5, answer.as_slice()));
+    webhook_text(&text(5, &[2, 1, 0, 0, 3, 232, 1]));
+    webhook_text(&text(4, &[]));
 }
