@@ -141,6 +141,7 @@ fn derived_key_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         derived("K_state", "MacKey", &rk, None, "device-state", &vd),
         derived("K_queue", "MacKey", &rk, None, "queue-mac", &vd),
         derived("K_cfg", "SealKey", &rk, None, "config-seal", v),
+        derived("K_webhook", "MacKey", &rk, None, "webhook-secret", &vd),
         derived("K_canary", "KdfKey", &rk, None, "canary-seed", v),
         derived("K_tpmsign", "SealKey", &rk, None, "tpm-signer", &cat(&[v, &i.slot_id])),
         derived("K_logkey", "SealKey", &rk, None, "log-key-wrap", v),

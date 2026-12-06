@@ -192,6 +192,18 @@
         },
         {
           "tcId": 12,
+          "comment": "crypthix/v0/kdf/webhook-secret",
+          "flags": [
+            "LabelRegistry"
+          ],
+          "inputs": {
+            "label": "crypthix/v0/kdf/webhook-secret"
+          },
+          "expect": "Ok",
+          "prefix": "1e63727970746869782f76302f6b64662f776562686f6f6b2d736563726574"
+        },
+        {
+          "tcId": 13,
           "comment": "crypthix/v0/kdf/dek-wrap",
           "flags": [
             "LabelRegistry"
@@ -203,7 +215,7 @@
           "prefix": "1863727970746869782f76302f6b64662f64656b2d77726170"
         },
         {
-          "tcId": 13,
+          "tcId": 14,
           "comment": "crypthix/v0/kdf/pack-key-wrap",
           "flags": [
             "LabelRegistry"
@@ -215,7 +227,7 @@
           "prefix": "1d63727970746869782f76302f6b64662f7061636b2d6b65792d77726170"
         },
         {
-          "tcId": 14,
+          "tcId": 15,
           "comment": "crypthix/v0/kdf/index-key",
           "flags": [
             "LabelRegistry"
@@ -227,7 +239,7 @@
           "prefix": "1963727970746869782f76302f6b64662f696e6465782d6b6579"
         },
         {
-          "tcId": 15,
+          "tcId": 16,
           "comment": "crypthix/v0/kdf/key-table-key",
           "flags": [
             "LabelRegistry"
@@ -239,7 +251,7 @@
           "prefix": "1d63727970746869782f76302f6b64662f6b65792d7461626c652d6b6579"
         },
         {
-          "tcId": 16,
+          "tcId": 17,
           "comment": "crypthix/v0/kdf/location-key",
           "flags": [
             "LabelRegistry"
@@ -251,7 +263,7 @@
           "prefix": "1c63727970746869782f76302f6b64662f6c6f636174696f6e2d6b6579"
         },
         {
-          "tcId": 17,
+          "tcId": 18,
           "comment": "crypthix/v0/kdf/pack-table-key",
           "flags": [
             "LabelRegistry"
@@ -263,7 +275,7 @@
           "prefix": "1e63727970746869782f76302f6b64662f7061636b2d7461626c652d6b6579"
         },
         {
-          "tcId": 18,
+          "tcId": 19,
           "comment": "crypthix/v0/kdf/tree-split-key",
           "flags": [
             "LabelRegistry"
@@ -275,7 +287,7 @@
           "prefix": "1e63727970746869782f76302f6b64662f747265652d73706c69742d6b6579"
         },
         {
-          "tcId": 19,
+          "tcId": 20,
           "comment": "crypthix/v0/kdf/root-seal",
           "flags": [
             "LabelRegistry"
@@ -287,7 +299,7 @@
           "prefix": "1963727970746869782f76302f6b64662f726f6f742d7365616c"
         },
         {
-          "tcId": 20,
+          "tcId": 21,
           "comment": "crypthix/v0/kdf/manifest-key",
           "flags": [
             "LabelRegistry"
@@ -299,7 +311,7 @@
           "prefix": "1c63727970746869782f76302f6b64662f6d616e69666573742d6b6579"
         },
         {
-          "tcId": 21,
+          "tcId": 22,
           "comment": "crypthix/v0/kdf/chunk-key",
           "flags": [
             "LabelRegistry"
@@ -311,7 +323,7 @@
           "prefix": "1963727970746869782f76302f6b64662f6368756e6b2d6b6579"
         },
         {
-          "tcId": 22,
+          "tcId": 23,
           "comment": "crypthix/v0/kdf/blob-id-key",
           "flags": [
             "LabelRegistry"
@@ -323,7 +335,7 @@
           "prefix": "1b63727970746869782f76302f6b64662f626c6f622d69642d6b6579"
         },
         {
-          "tcId": 23,
+          "tcId": 24,
           "comment": "crypthix/v0/kdf/plaintext-mac-key",
           "flags": [
             "LabelRegistry"
@@ -335,7 +347,7 @@
           "prefix": "2163727970746869782f76302f6b64662f706c61696e746578742d6d61632d6b6579"
         },
         {
-          "tcId": 24,
+          "tcId": 25,
           "comment": "crypthix/v0/kdf/pack-header-key",
           "flags": [
             "LabelRegistry"
@@ -347,7 +359,7 @@
           "prefix": "1f63727970746869782f76302f6b64662f7061636b2d6865616465722d6b6579"
         },
         {
-          "tcId": 25,
+          "tcId": 26,
           "comment": "crypthix/v0/kdf/shard-header-key",
           "flags": [
             "LabelRegistry"
@@ -359,7 +371,7 @@
           "prefix": "2063727970746869782f76302f6b64662f73686172642d6865616465722d6b6579"
         },
         {
-          "tcId": 26,
+          "tcId": 27,
           "comment": "crypthix/v0/kdf/shard-nonce",
           "flags": [
             "LabelRegistry"
@@ -371,7 +383,7 @@
           "prefix": "1b63727970746869782f76302f6b64662f73686172642d6e6f6e6365"
         },
         {
-          "tcId": 27,
+          "tcId": 28,
           "comment": "crypthix/v0/kdf/tpm-signer",
           "flags": [
             "LabelRegistry"
@@ -383,7 +395,7 @@
           "prefix": "1a63727970746869782f76302f6b64662f74706d2d7369676e6572"
         },
         {
-          "tcId": 28,
+          "tcId": 29,
           "comment": "crypthix/v0/kdf/cx-key",
           "flags": [
             "LabelRegistry"
@@ -395,7 +407,7 @@
           "prefix": "1663727970746869782f76302f6b64662f63782d6b6579"
         },
         {
-          "tcId": 29,
+          "tcId": 30,
           "comment": "crypthix/v0/kdf/cx-commit",
           "flags": [
             "LabelRegistry"
@@ -407,7 +419,7 @@
           "prefix": "1963727970746869782f76302f6b64662f63782d636f6d6d6974"
         },
         {
-          "tcId": 30,
+          "tcId": 31,
           "comment": "crypthix/v0/kdf/cx-nonce",
           "flags": [
             "LabelRegistry"
@@ -419,7 +431,7 @@
           "prefix": "1863727970746869782f76302f6b64662f63782d6e6f6e6365"
         },
         {
-          "tcId": 31,
+          "tcId": 32,
           "comment": "crypthix/v0/aad/share-slot",
           "flags": [
             "LabelRegistry"
@@ -431,7 +443,7 @@
           "prefix": "1a63727970746869782f76302f6161642f73686172652d736c6f74"
         },
         {
-          "tcId": 32,
+          "tcId": 33,
           "comment": "crypthix/v0/aad/keyring",
           "flags": [
             "LabelRegistry"
@@ -443,7 +455,7 @@
           "prefix": "1763727970746869782f76302f6161642f6b657972696e67"
         },
         {
-          "tcId": 33,
+          "tcId": 34,
           "comment": "crypthix/v0/aad/epoch",
           "flags": [
             "LabelRegistry"
@@ -455,7 +467,7 @@
           "prefix": "1563727970746869782f76302f6161642f65706f6368"
         },
         {
-          "tcId": 34,
+          "tcId": 35,
           "comment": "crypthix/v0/aad/vault-sign-key",
           "flags": [
             "LabelRegistry"
@@ -467,7 +479,7 @@
           "prefix": "1e63727970746869782f76302f6161642f7661756c742d7369676e2d6b6579"
         },
         {
-          "tcId": 35,
+          "tcId": 36,
           "comment": "crypthix/v0/aad/device-key",
           "flags": [
             "LabelRegistry"
@@ -479,7 +491,7 @@
           "prefix": "1a63727970746869782f76302f6161642f6465766963652d6b6579"
         },
         {
-          "tcId": 36,
+          "tcId": 37,
           "comment": "crypthix/v0/aad/dek-wrap",
           "flags": [
             "LabelRegistry"
@@ -491,7 +503,7 @@
           "prefix": "1863727970746869782f76302f6161642f64656b2d77726170"
         },
         {
-          "tcId": 37,
+          "tcId": 38,
           "comment": "crypthix/v0/aad/pack-key-wrap",
           "flags": [
             "LabelRegistry"
@@ -503,7 +515,7 @@
           "prefix": "1d63727970746869782f76302f6161642f7061636b2d6b65792d77726170"
         },
         {
-          "tcId": 38,
+          "tcId": 39,
           "comment": "crypthix/v0/aad/blob-data",
           "flags": [
             "LabelRegistry"
@@ -515,7 +527,7 @@
           "prefix": "1963727970746869782f76302f6161642f626c6f622d64617461"
         },
         {
-          "tcId": 39,
+          "tcId": 40,
           "comment": "crypthix/v0/aad/blob-meta",
           "flags": [
             "LabelRegistry"
@@ -527,7 +539,7 @@
           "prefix": "1963727970746869782f76302f6161642f626c6f622d6d657461"
         },
         {
-          "tcId": 40,
+          "tcId": 41,
           "comment": "crypthix/v0/aad/manifest",
           "flags": [
             "LabelRegistry"
@@ -539,7 +551,7 @@
           "prefix": "1863727970746869782f76302f6161642f6d616e6966657374"
         },
         {
-          "tcId": 41,
+          "tcId": 42,
           "comment": "crypthix/v0/aad/pack-header",
           "flags": [
             "LabelRegistry"
@@ -551,7 +563,7 @@
           "prefix": "1b63727970746869782f76302f6161642f7061636b2d686561646572"
         },
         {
-          "tcId": 42,
+          "tcId": 43,
           "comment": "crypthix/v0/aad/shard-header",
           "flags": [
             "LabelRegistry"
@@ -563,7 +575,7 @@
           "prefix": "1c63727970746869782f76302f6161642f73686172642d686561646572"
         },
         {
-          "tcId": 43,
+          "tcId": 44,
           "comment": "crypthix/v0/aad/config-seal",
           "flags": [
             "LabelRegistry"
@@ -575,7 +587,7 @@
           "prefix": "1b63727970746869782f76302f6161642f636f6e6669672d7365616c"
         },
         {
-          "tcId": 44,
+          "tcId": 45,
           "comment": "crypthix/v0/aad/root-seal",
           "flags": [
             "LabelRegistry"
@@ -587,7 +599,7 @@
           "prefix": "1963727970746869782f76302f6161642f726f6f742d7365616c"
         },
         {
-          "tcId": 45,
+          "tcId": 46,
           "comment": "crypthix/v0/aad/log-details",
           "flags": [
             "LabelRegistry"
@@ -599,7 +611,7 @@
           "prefix": "1b63727970746869782f76302f6161642f6c6f672d64657461696c73"
         },
         {
-          "tcId": 46,
+          "tcId": 47,
           "comment": "crypthix/v0/aad/log-key",
           "flags": [
             "LabelRegistry"
@@ -611,7 +623,7 @@
           "prefix": "1763727970746869782f76302f6161642f6c6f672d6b6579"
         },
         {
-          "tcId": 47,
+          "tcId": 48,
           "comment": "crypthix/v0/sig/config",
           "flags": [
             "LabelRegistry"
@@ -623,7 +635,7 @@
           "prefix": "1663727970746869782f76302f7369672f636f6e666967"
         },
         {
-          "tcId": 48,
+          "tcId": 49,
           "comment": "crypthix/v0/sig/device-cert",
           "flags": [
             "LabelRegistry"
@@ -635,7 +647,7 @@
           "prefix": "1b63727970746869782f76302f7369672f6465766963652d63657274"
         },
         {
-          "tcId": 49,
+          "tcId": 50,
           "comment": "crypthix/v0/sig/device-pop",
           "flags": [
             "LabelRegistry"
@@ -647,7 +659,7 @@
           "prefix": "1a63727970746869782f76302f7369672f6465766963652d706f70"
         },
         {
-          "tcId": 50,
+          "tcId": 51,
           "comment": "crypthix/v0/sig/device-set",
           "flags": [
             "LabelRegistry"
@@ -659,7 +671,7 @@
           "prefix": "1a63727970746869782f76302f7369672f6465766963652d736574"
         },
         {
-          "tcId": 51,
+          "tcId": 52,
           "comment": "crypthix/v0/sig/root",
           "flags": [
             "LabelRegistry"
@@ -671,7 +683,7 @@
           "prefix": "1463727970746869782f76302f7369672f726f6f74"
         },
         {
-          "tcId": 52,
+          "tcId": 53,
           "comment": "crypthix/v0/sig/manifest",
           "flags": [
             "LabelRegistry"
@@ -683,7 +695,7 @@
           "prefix": "1863727970746869782f76302f7369672f6d616e6966657374"
         },
         {
-          "tcId": 53,
+          "tcId": 54,
           "comment": "crypthix/v0/sig/log-entry",
           "flags": [
             "LabelRegistry"
@@ -695,7 +707,7 @@
           "prefix": "1963727970746869782f76302f7369672f6c6f672d656e747279"
         },
         {
-          "tcId": 54,
+          "tcId": 55,
           "comment": "crypthix/v0/sig/snapshot",
           "flags": [
             "LabelRegistry"
@@ -707,7 +719,7 @@
           "prefix": "1863727970746869782f76302f7369672f736e617073686f74"
         },
         {
-          "tcId": 55,
+          "tcId": 56,
           "comment": "crypthix/v0/sig/epoch-device-wrap",
           "flags": [
             "LabelRegistry"
@@ -719,7 +731,7 @@
           "prefix": "2163727970746869782f76302f7369672f65706f63682d6465766963652d77726170"
         },
         {
-          "tcId": 56,
+          "tcId": 57,
           "comment": "crypthix/v0/hash/vault-id",
           "flags": [
             "LabelRegistry"
@@ -731,7 +743,7 @@
           "prefix": "1963727970746869782f76302f686173682f7661756c742d6964"
         },
         {
-          "tcId": 57,
+          "tcId": 58,
           "comment": "crypthix/v0/hash/key-id",
           "flags": [
             "LabelRegistry"
@@ -743,7 +755,7 @@
           "prefix": "1763727970746869782f76302f686173682f6b65792d6964"
         },
         {
-          "tcId": 58,
+          "tcId": 59,
           "comment": "crypthix/v0/hash/shard-id",
           "flags": [
             "LabelRegistry"
@@ -755,7 +767,7 @@
           "prefix": "1963727970746869782f76302f686173682f73686172642d6964"
         },
         {
-          "tcId": 59,
+          "tcId": 60,
           "comment": "crypthix/v0/hash/blob",
           "flags": [
             "LabelRegistry"
@@ -767,7 +779,7 @@
           "prefix": "1563727970746869782f76302f686173682f626c6f62"
         },
         {
-          "tcId": 60,
+          "tcId": 61,
           "comment": "crypthix/v0/hash/pack",
           "flags": [
             "LabelRegistry"
@@ -779,7 +791,7 @@
           "prefix": "1563727970746869782f76302f686173682f7061636b"
         },
         {
-          "tcId": 61,
+          "tcId": 62,
           "comment": "crypthix/v0/hash/file",
           "flags": [
             "LabelRegistry"
@@ -791,7 +803,7 @@
           "prefix": "1563727970746869782f76302f686173682f66696c65"
         },
         {
-          "tcId": 62,
+          "tcId": 63,
           "comment": "crypthix/v0/hash/aad-part",
           "flags": [
             "LabelRegistry"
@@ -803,7 +815,7 @@
           "prefix": "1963727970746869782f76302f686173682f6161642d70617274"
         },
         {
-          "tcId": 63,
+          "tcId": 64,
           "comment": "crypthix/v0/hash/cx-aad",
           "flags": [
             "LabelRegistry"
@@ -815,7 +827,7 @@
           "prefix": "1763727970746869782f76302f686173682f63782d616164"
         },
         {
-          "tcId": 64,
+          "tcId": 65,
           "comment": "crypthix/v0/hash/merkle-manifest",
           "flags": [
             "LabelRegistry"
@@ -827,7 +839,7 @@
           "prefix": "2063727970746869782f76302f686173682f6d65726b6c652d6d616e6966657374"
         },
         {
-          "tcId": 65,
+          "tcId": 66,
           "comment": "crypthix/v0/hash/root-chain",
           "flags": [
             "LabelRegistry"
@@ -839,7 +851,7 @@
           "prefix": "1b63727970746869782f76302f686173682f726f6f742d636861696e"
         },
         {
-          "tcId": 66,
+          "tcId": 67,
           "comment": "crypthix/v0/hash/log-chain",
           "flags": [
             "LabelRegistry"
@@ -851,7 +863,7 @@
           "prefix": "1a63727970746869782f76302f686173682f6c6f672d636861696e"
         },
         {
-          "tcId": 67,
+          "tcId": 68,
           "comment": "crypthix/v0/hash/recovery-check",
           "flags": [
             "LabelRegistry"
@@ -868,7 +880,7 @@
       "type": "Hash",
       "tests": [
         {
-          "tcId": 68,
+          "tcId": 69,
           "comment": "H over the empty input",
           "flags": [
             "DomainHash"
@@ -881,7 +893,7 @@
           "hash": "ea3acd22436a3b630114929f8dffbe4eb3972b404018efbca8040b580bbc1c2f"
         },
         {
-          "tcId": 69,
+          "tcId": 70,
           "comment": "H over three bytes",
           "flags": [
             "DomainHash"
@@ -894,7 +906,7 @@
           "hash": "2eb1b39afdfaad31a4ca585c01157706e75b012b69138c7dac99ee32991e3c0c"
         },
         {
-          "tcId": 70,
+          "tcId": 71,
           "comment": "H over 1,000 bytes",
           "flags": [
             "DomainHash"
@@ -907,7 +919,7 @@
           "hash": "2244106d48ecf972b14d2a5b54eb91a130c5d35381181aef68fd3d4deba15f49"
         },
         {
-          "tcId": 71,
+          "tcId": 72,
           "comment": "the CX-AEAD AAD digest",
           "flags": [
             "DomainHash"
@@ -920,7 +932,7 @@
           "hash": "5b52bbee4ee3f6a068ffa721788b24c7abae1e451e1c50597bf34fed90d3c2f1"
         },
         {
-          "tcId": 72,
+          "tcId": 73,
           "comment": "the empty Merkle tree",
           "flags": [
             "DomainHash"
@@ -938,7 +950,7 @@
       "type": "DerivedKey",
       "tests": [
         {
-          "tcId": 73,
+          "tcId": 74,
           "comment": "RK from the root secret",
           "flags": [
             "DerivedKey"
@@ -953,7 +965,7 @@
           "key": "78cdfd0bb332906317c943ac47c77e811fcff5dba1079184d2da032d7dc3a277"
         },
         {
-          "tcId": 74,
+          "tcId": 75,
           "comment": "root_commit",
           "flags": [
             "DerivedKey"
@@ -968,7 +980,7 @@
           "key": "f835df7927051e3d55a0c09020d1f6b0d98b4ef4a178a83a84e7d27dd64ff26b"
         },
         {
-          "tcId": 75,
+          "tcId": 76,
           "comment": "K_keyring_g",
           "flags": [
             "DerivedKey"
@@ -983,7 +995,7 @@
           "key": "f53049fb37da2a78f35e68ccc84d3b6534a5897dc04aa4fffedb670755fdd6f0"
         },
         {
-          "tcId": 76,
+          "tcId": 77,
           "comment": "K_vsign",
           "flags": [
             "DerivedKey"
@@ -998,7 +1010,7 @@
           "key": "bf9057bb0e871e417b249b83fd565eebb8bc30adbf1169e1fc9039e74b9d6aba"
         },
         {
-          "tcId": 77,
+          "tcId": 78,
           "comment": "K_devwrap",
           "flags": [
             "DerivedKey"
@@ -1013,7 +1025,7 @@
           "key": "ecf8b8cc283af458614fb5e5d7a5fac3d899d492e40e9f9469711b8f5d7f0faf"
         },
         {
-          "tcId": 78,
+          "tcId": 79,
           "comment": "K_state",
           "flags": [
             "DerivedKey"
@@ -1028,7 +1040,7 @@
           "key": "b718710b0fef7ae1454c94cb60680154de153f2682031bc6a16997d5122bafc1"
         },
         {
-          "tcId": 79,
+          "tcId": 80,
           "comment": "K_queue",
           "flags": [
             "DerivedKey"
@@ -1043,7 +1055,7 @@
           "key": "a8d9fb6919e60c3b0128912a6ca0b03b599dfbe98b372c04f173b083b427ead5"
         },
         {
-          "tcId": 80,
+          "tcId": 81,
           "comment": "K_cfg",
           "flags": [
             "DerivedKey"
@@ -1058,7 +1070,22 @@
           "key": "8ca56ca80a90557a74e3a82794fac58d06b071b820d014c90f94d42ca657105c"
         },
         {
-          "tcId": 81,
+          "tcId": 82,
+          "comment": "K_webhook",
+          "flags": [
+            "DerivedKey"
+          ],
+          "inputs": {
+            "ikm": "78cdfd0bb332906317c943ac47c77e811fcff5dba1079184d2da032d7dc3a277",
+            "label": "crypthix/v0/kdf/webhook-secret",
+            "context": "c6c1b9ef2d3f86ed0210a48eacae07446897a8911f6983fef1881e488336a6ac",
+            "keyType": "MacKey"
+          },
+          "expect": "Ok",
+          "key": "c7b5f8ea1b080f4e45b388f8960347d2e922a70b919da6ce949d6850e5ceefe7"
+        },
+        {
+          "tcId": 83,
           "comment": "K_canary",
           "flags": [
             "DerivedKey"
@@ -1073,7 +1100,7 @@
           "key": "ff1ba103de3f819d34988d57ae2556cf5dba600c701f1fd6489549fe48f5ceca"
         },
         {
-          "tcId": 82,
+          "tcId": 84,
           "comment": "K_tpmsign",
           "flags": [
             "DerivedKey"
@@ -1088,7 +1115,7 @@
           "key": "bed67e40e4a8968cec5e7dab632bdcd85c0f8472a53668922e0e722dcb730ac7"
         },
         {
-          "tcId": 83,
+          "tcId": 85,
           "comment": "K_logkey",
           "flags": [
             "DerivedKey"
@@ -1103,7 +1130,7 @@
           "key": "bcfdea4bfad27dbdd21e59cbfa0f03aca89a814db55f36f7caac0a71f584053a"
         },
         {
-          "tcId": 84,
+          "tcId": 86,
           "comment": "K_gear from the chunker seed",
           "flags": [
             "DerivedKey"
@@ -1118,7 +1145,7 @@
           "key": "8fc1dbf40e8e7995a4fce3be51c59de58972b8e961c74ebe6412805037178fc6"
         },
         {
-          "tcId": 85,
+          "tcId": 87,
           "comment": "K_dekwrap_e",
           "flags": [
             "DerivedKey"
@@ -1133,7 +1160,7 @@
           "key": "ed68da90132c21d571a332c3ee612ff146da2019f08ea95293d998a4d7a41885"
         },
         {
-          "tcId": 86,
+          "tcId": 88,
           "comment": "K_pkwrap_e",
           "flags": [
             "DerivedKey"
@@ -1148,7 +1175,7 @@
           "key": "457b365584fb5f707ac81b9d1cb339c8c95b4bf69e04e86b925d40f4f729a8ee"
         },
         {
-          "tcId": 87,
+          "tcId": 89,
           "comment": "K_idx_e",
           "flags": [
             "DerivedKey"
@@ -1163,7 +1190,7 @@
           "key": "70a2943288f0250e0ad3c0b3bac83f85b477f671f6a65e5db881edd0a1cfa706"
         },
         {
-          "tcId": 88,
+          "tcId": 90,
           "comment": "K_kt_e",
           "flags": [
             "DerivedKey"
@@ -1178,7 +1205,7 @@
           "key": "b6d62282bf626e818320238faba57d62f5c81234133fccf6ace2f2a8aae90de8"
         },
         {
-          "tcId": 89,
+          "tcId": 91,
           "comment": "K_loc_e",
           "flags": [
             "DerivedKey"
@@ -1193,7 +1220,7 @@
           "key": "15172cbbb980b711865dfdd6aa0153d57ad4d7a46020a17f83605b2e52faf360"
         },
         {
-          "tcId": 90,
+          "tcId": 92,
           "comment": "K_pt_e",
           "flags": [
             "DerivedKey"
@@ -1208,7 +1235,7 @@
           "key": "fa4c6888e7bdb231695b496f2c37b475265817b4c2a97f06102a41a5d9c31e43"
         },
         {
-          "tcId": 91,
+          "tcId": 93,
           "comment": "K_split_e of the path index (kind 0x03)",
           "flags": [
             "DerivedKey"
@@ -1223,7 +1250,7 @@
           "key": "22f3b068f3d738635effaba36e5f646ba57dfeb70e5ad12e78e0c83cd44d2bcd"
         },
         {
-          "tcId": 92,
+          "tcId": 94,
           "comment": "K_split_e of the key table (kind 0x04)",
           "flags": [
             "DerivedKey"
@@ -1238,7 +1265,7 @@
           "key": "df75038e2dba5f6e803c0c5b8fc8e5bd0032da95971071e32008c7198fba6d9b"
         },
         {
-          "tcId": 93,
+          "tcId": 95,
           "comment": "K_split_e of the location tree (kind 0x05)",
           "flags": [
             "DerivedKey"
@@ -1253,7 +1280,7 @@
           "key": "d29fbe622d5b069555bd3471bb787c418c2eea2c464b9b72783f9ff71b3caafa"
         },
         {
-          "tcId": 94,
+          "tcId": 96,
           "comment": "K_split_e of the pack table (kind 0x06)",
           "flags": [
             "DerivedKey"
@@ -1268,7 +1295,7 @@
           "key": "83bc315d3d9a082aecb326b6c30b390e4466accae50f690678e9f6c8c01a51ba"
         },
         {
-          "tcId": 95,
+          "tcId": 97,
           "comment": "K_split_e of the GC-candidate tree (kind 0x08)",
           "flags": [
             "DerivedKey"
@@ -1283,7 +1310,7 @@
           "key": "362fe9c337f477d69b70615085500f7b8aa12588a8296d6ecf3b6db3a6e061be"
         },
         {
-          "tcId": 96,
+          "tcId": 98,
           "comment": "K_root_s",
           "flags": [
             "DerivedKey"
@@ -1298,7 +1325,7 @@
           "key": "08db19ecb0b0ba895e93c020053363c2c4c1431daa30fab094fe01fab7b27e05"
         },
         {
-          "tcId": 97,
+          "tcId": 99,
           "comment": "K_man, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1314,7 +1341,7 @@
           "key": "c0b0eb9ad21a00af098300202cffb7a5d2248caf0c2fb74df163ac329a4787d9"
         },
         {
-          "tcId": 98,
+          "tcId": 100,
           "comment": "K_chunk, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1330,7 +1357,7 @@
           "key": "dbb88dd89acffee229cd5ad170f4cd8dc218460be52e1a4954c7107ef50a163e"
         },
         {
-          "tcId": 99,
+          "tcId": 101,
           "comment": "K_blobid, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1346,7 +1373,7 @@
           "key": "2a3f081493a2fc04a95cf23ab5352f02494b5a5efd34e892c5b2d2421e516481"
         },
         {
-          "tcId": 100,
+          "tcId": 102,
           "comment": "K_ptmac, salted with dek_salt",
           "flags": [
             "DerivedKey"
@@ -1362,7 +1389,7 @@
           "key": "7c2624d5ef15fceeadfedb345522a91753b0a3bcf96ad60ab03701004a96b65d"
         },
         {
-          "tcId": 101,
+          "tcId": 103,
           "comment": "K_ph",
           "flags": [
             "DerivedKey"
@@ -1377,7 +1404,7 @@
           "key": "8af6b1dd0bb7017e4b0477644dfac13ac1a40923ba77800e020aeaeeee5a0cd6"
         },
         {
-          "tcId": 102,
+          "tcId": 104,
           "comment": "K_sh",
           "flags": [
             "DerivedKey"
@@ -1392,7 +1419,7 @@
           "key": "738c3e2afffd530fada4a1a5218367a305e631cc4dc714f3005c7da87b68d2d0"
         },
         {
-          "tcId": 103,
+          "tcId": 105,
           "comment": "K_shn",
           "flags": [
             "DerivedKey"
@@ -1412,7 +1439,7 @@
       "type": "Mac",
       "tests": [
         {
-          "tcId": 104,
+          "tcId": 106,
           "comment": "MAC over the empty input",
           "flags": [
             "Mac"
@@ -1425,7 +1452,7 @@
           "mac": "ae43372cfc6b658a82387045424e092945855f12b4d89c98c9683b6e01a680e3"
         },
         {
-          "tcId": 105,
+          "tcId": 107,
           "comment": "MAC over a chunk",
           "flags": [
             "Mac"
@@ -1438,7 +1465,7 @@
           "mac": "1cdb5eed7261f380c9f94d9accec91e0d3f052ae7959ed2a8a148d12f7e4898a"
         },
         {
-          "tcId": 106,
+          "tcId": 108,
           "comment": "the 2,048-byte gear table",
           "flags": [
             "GearTable"
@@ -1455,7 +1482,7 @@
       "type": "ZeroValue",
       "tests": [
         {
-          "tcId": 107,
+          "tcId": 109,
           "comment": "an all-zero key",
           "flags": [
             "ZeroValue"
@@ -1467,7 +1494,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 108,
+          "tcId": 110,
           "comment": "a key with one non-zero byte",
           "flags": [
             "ZeroValue"
@@ -1479,7 +1506,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 109,
+          "tcId": 111,
           "comment": "an all-zero object ID",
           "flags": [
             "ZeroValue"
@@ -1491,7 +1518,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 110,
+          "tcId": 112,
           "comment": "an all-zero hash",
           "flags": [
             "ZeroValue"
@@ -1503,7 +1530,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 111,
+          "tcId": 113,
           "comment": "epoch 0",
           "flags": [
             "ZeroValue"
@@ -1515,7 +1542,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 112,
+          "tcId": 114,
           "comment": "root_seq 0",
           "flags": [
             "ZeroValue"
@@ -1527,7 +1554,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 113,
+          "tcId": 115,
           "comment": "epoch 1, the first",
           "flags": [
             "ZeroValue"
@@ -1541,5 +1568,5 @@
       ]
     }
   ],
-  "numberOfTests": 113
+  "numberOfTests": 115
 }

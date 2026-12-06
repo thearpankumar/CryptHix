@@ -2,7 +2,7 @@
 //! `crypthix-crypto`, so TV-04 checks that crate's registry.
 
 /// `kdf/` purposes.
-pub(crate) const KDF: [&str; 30] = [
+pub(crate) const KDF: [&str; 31] = [
     "root",
     "root-commit",
     "keyring-wrap",
@@ -14,6 +14,7 @@ pub(crate) const KDF: [&str; 30] = [
     "gear",
     "log-key-wrap",
     "queue-mac",
+    "webhook-secret",
     "dek-wrap",
     "pack-key-wrap",
     "index-key",

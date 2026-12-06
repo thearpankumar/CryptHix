@@ -15,7 +15,7 @@ derive_labels! {
 
 derive_labels! {
     /// The labels that derive a [`MacKey`].
-    MacKeyLabel => MacKey { DeviceState, QueueMac, BlobIdKey, PlaintextMacKey, TreeSplitKey, }
+    MacKeyLabel => MacKey { DeviceState, QueueMac, WebhookSecret, BlobIdKey, PlaintextMacKey, TreeSplitKey, }
 }
 
 derive_labels! {

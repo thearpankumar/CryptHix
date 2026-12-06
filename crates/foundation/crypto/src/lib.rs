@@ -58,6 +58,7 @@ pub mod canary;
 pub mod config_seal;
 pub mod cx_aead;
 pub mod hash;
+pub mod hmac;
 pub mod kdf;
 pub mod key;
 pub mod key_provider;
