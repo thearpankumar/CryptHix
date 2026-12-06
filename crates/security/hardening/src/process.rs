@@ -91,6 +91,36 @@ pub fn holds_any_capability() -> Result<bool, String> {
     Ok(!sets.effective.is_empty() || !sets.permitted.is_empty() || !sets.inheritable.is_empty())
 }
 
+/// Makes `command`'s child start with a real-time timer that sends it `SIGALRM` after `limit`: it
+/// is set before the program runs and `exec` keeps it, so a program that hangs ends itself and
+/// its parent needs no call that signals another process.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "`pre_exec` has no safe form")]
+pub fn end_child_after(command: &mut std::process::Command, limit: std::time::Duration) {
+    use std::os::unix::process::CommandExt;
+    let timer = libc::itimerval {
+        it_interval: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+        it_value: libc::timeval {
+            tv_sec: libc::time_t::try_from(limit.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_usec: libc::suseconds_t::from(limit.subsec_micros()),
+        },
+    };
+    // SAFETY: the closure runs between `fork` and `exec`, makes one system call and allocates
+    // nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setitimer(libc::ITIMER_REAL, &raw const timer, std::ptr::null_mut()) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

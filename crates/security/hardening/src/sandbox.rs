@@ -20,10 +20,11 @@ pub enum Extra {
     /// after the sandbox is on (O4). The guard is loaded before the filter; this is only for
     /// the map calls that follow.
     Bpf,
-    /// `execve`, `wait4`, `waitid` and `pidfd_send_signal`, and `clone` of a process in no new
-    /// namespace: the decider, which runs `pkcheck` and stops a hung one through its pidfd
-    /// (never by `kill`, so it can signal no other process). Landlock still decides which file
-    /// may be run.
+    /// `execve`, `wait4`, `waitid` and `setitimer`, and `clone` of a process in no new
+    /// namespace: the decider, which runs `pkcheck` with a timer of its own that ends it when it
+    /// hangs. No call that signals another process is allowed (not `kill`, not
+    /// `pidfd_send_signal`, which a `pidfd_open` of any process of the user would make a `kill`).
+    /// Landlock still decides which file may be run.
     StartProgram,
     /// `sendmmsg` and `recvmmsg`: the resolver's parallel queries. With
     /// [`Profile::internet_sockets`], the one process that has the network (the webhook sender).
@@ -42,7 +43,7 @@ impl Extra {
                 libc::SYS_execve,
                 libc::SYS_wait4,
                 libc::SYS_waitid,
-                libc::SYS_pidfd_send_signal,
+                libc::SYS_setitimer,
             ],
         }
     }

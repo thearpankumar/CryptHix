@@ -67,40 +67,35 @@ pub fn command(program: &std::path::Path) -> std::io::Result<Command> {
     Ok(command)
 }
 
+/// How long after the limit the child's own timer fires.
+const TIMER_GRACE: Duration = Duration::from_secs(1);
+
+/// How long after the timer the decider keeps looking for the child's end.
+const REAP_GRACE: Duration = Duration::from_secs(1);
+
 impl PolkitCheck for Pkcheck {
     fn check(&self, subject: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
-        let Ok(mut child) =
-            command(&self.program).and_then(|mut c| c.args(pkcheck_args(subject)).spawn())
-        else {
+        let Ok(mut child) = command(&self.program).and_then(|mut c| {
+            c.args(pkcheck_args(subject));
+            crypthix_hardening::process::end_child_after(&mut c, self.wait + TIMER_GRACE);
+            c.spawn()
+        }) else {
             return PolkitAnswer::Unavailable;
         };
-        // A handle on the child itself: the decider's filter has no `kill`, and a signal through
-        // the pidfd can reach this child and no other process. The child is ours and not yet
-        // waited for, so its number cannot name another process here.
-        let Ok(pidfd) = i32::try_from(child.id())
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-            .ok_or(rustix::io::Errno::INVAL)
-            .and_then(|pid| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
-        else {
-            // shortcut: with no pidfd (no descriptors left) a hung child is left to end on its
-            // own; the unit's limits bound how many there can be.
-            let _ = child.try_wait();
-            return PolkitAnswer::Unavailable;
-        };
+        // The child ends itself: its timer (set before the program runs, kept by `exec`) sends it
+        // SIGALRM a second after our limit. The decider holds no call that signals another
+        // process, so nothing here can stop a child or any other process from outside.
         let started = Instant::now();
+        let reap_until = self.wait + TIMER_GRACE + REAP_GRACE;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return pkcheck_answer(status.code()),
-                Ok(None) if started.elapsed() < self.wait => {
+                Ok(None) if started.elapsed() < reap_until => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                _ => {
-                    let _ =
-                        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
-                    let _ = child.wait();
-                    return PolkitAnswer::Unavailable;
-                }
+                // shortcut: a child that outlives its timer (SIGALRM ignored) is left to end on
+                // its own; the unit's limits bound how many there can be.
+                _ => return PolkitAnswer::Unavailable,
             }
         }
     }
@@ -252,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hung_pkcheck_is_killed_at_the_limit_and_is_not_a_presence() {
+    fn a_hung_pkcheck_ends_itself_at_the_limit_and_is_not_a_presence() {
         // F-117: a dialog that nobody answers ends in `Unavailable`, which shows no presence.
         let hung = script("hung", "exec sleep 30");
         let started = Instant::now();
@@ -262,7 +257,7 @@ mod tests {
         assert_eq!(answer, PolkitAnswer::Unavailable);
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "killed, not waited for"
+            "ended by its timer, not waited for"
         );
         let _ = fs::remove_file(hung);
     }
