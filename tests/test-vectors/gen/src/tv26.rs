@@ -51,20 +51,31 @@ struct Blob {
     policy_ref: Vec<u8>,
     pcrs: Vec<u64>,
     pin: bool,
+    /// The bytes written for the PIN flag instead of a boolean, to break its type.
+    pin_raw: Option<Vec<u8>>,
     signed: usize,
     extra: Vec<(i64, Vec<u8>)>,
     drop: Option<i64>,
 }
 
 impl Blob {
+    /// The map of a device protector: its `policyRef` is the device ID.
+    fn device() -> Self {
+        Blob {
+            policy_ref: DEVICE_ID.to_vec(),
+            ..Blob::good()
+        }
+    }
+
     fn good() -> Self {
         Blob {
             public: (0..58).collect(),
             private: (100..200).collect(),
             signer: point(POINT_1).to_vec(),
-            policy_ref: vec![0x42; 16],
+            policy_ref: SLOT_ID.to_vec(),
             pcrs: vec![4, 7],
             pin: false,
+            pin_raw: None,
             signed: 1,
             extra: Vec::new(),
             drop: None,
@@ -87,7 +98,12 @@ impl Blob {
                 -5,
                 array(&self.pcrs.iter().map(|p| uint(*p)).collect::<Vec<_>>()),
             ),
-            (-6, if self.pin { true_() } else { false_() }),
+            (
+                -6,
+                self.pin_raw
+                    .clone()
+                    .unwrap_or_else(|| if self.pin { true_() } else { false_() }),
+            ),
             (-7, array(&signed)),
         ];
         entries.retain(|(key, _)| Some(*key) != self.drop);
@@ -98,6 +114,8 @@ impl Blob {
 
 const SLOT_ID: [u8; 16] = [0x11; 16];
 const SET_ID: [u8; 16] = [0x22; 16];
+/// The device ID of the device key files below; a protector's `policyRef` is this (9.6).
+const DEVICE_ID: [u8; 16] = [0x33; 16];
 
 /// A share slot file: its clear fields and the `tpm` map, then optional extras.
 #[derive(Clone)]
@@ -297,6 +315,42 @@ fn slot_tests() -> Vec<TestCase> {
             blob(&|b| b.policy_ref = vec![0; 16]).file(),
         ),
         slot_case(
+            "a reference that is not the slot's ID",
+            "Binding",
+            "Binding",
+            blob(&|b| b.policy_ref = vec![0x42; 16]).file(),
+        ),
+        slot_case(
+            "a zero reference at -4 and nine signed policies at -7: the first in byte order",
+            "Order",
+            "ZeroValue",
+            blob(&|b| {
+                b.policy_ref = vec![0; 16];
+                b.signed = 9;
+            })
+            .file(),
+        ),
+        slot_case(
+            "a zero signer at -3 and a PIN flag that is a number at -6: the first in byte order",
+            "Order",
+            "ZeroValue",
+            blob(&|b| {
+                b.signer = vec![0; 64];
+                b.pin_raw = Some(uint(1));
+            })
+            .file(),
+        ),
+        slot_case(
+            "an empty object at -1 and a zero signer at -3: the first in byte order",
+            "Order",
+            "Schema",
+            blob(&|b| {
+                b.public = vec![];
+                b.signer = vec![0; 64];
+            })
+            .file(),
+        ),
+        slot_case(
             "a signer of 63 bytes",
             "Shape",
             "Schema",
@@ -361,24 +415,30 @@ fn slot_tests() -> Vec<TestCase> {
 
 /// A device key file with the protectors given, each as `(kind, wrap length, tpm map)`.
 fn device_file(public_key: &[u8; 32], protectors: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    device_file_with(public_key, protectors, &[])
+}
+
+/// As [`device_file`], with `extra` entries added to every protector's map.
+fn device_file_with(
+    public_key: &[u8; 32],
+    protectors: &[(u64, Vec<u8>)],
+    extra: &[(i64, Vec<u8>)],
+) -> Vec<u8> {
     let list: Vec<Vec<u8>> = protectors
         .iter()
         .map(|(kind, blob)| {
-            if *kind == 1 {
-                map(&[(-1, uint(1)), (-2, bstr(&[0x55; 104]))])
-            } else {
-                map(&[
-                    (-1, uint(*kind)),
-                    (-2, bstr(&[0x55; 104])),
-                    (-3, blob.clone()),
-                ])
+            let mut entries = vec![(-1, uint(*kind)), (-2, bstr(&[0x55; 104]))];
+            if *kind != 1 {
+                entries.push((-3, blob.clone()));
             }
+            entries.extend(extra.iter().cloned());
+            map(&entries)
         })
         .collect();
     file(
         0x07,
         &map(&[
-            (-1, bstr(&[0x33; 16])),
+            (-1, bstr(&DEVICE_ID)),
             (-2, bstr(public_key)),
             (-3, array(&list)),
         ]),
@@ -405,14 +465,17 @@ fn protector_case(
 
 fn protector_tests() -> Vec<TestCase> {
     let key = crate::keyfiles::public_key(&[9; 32]);
-    let plain = Blob::good().map();
-    let mut pin = Blob::good();
+    let plain = Blob::device().map();
+    let mut pin = Blob::device();
     pin.pin = true;
     let pin = pin.map();
-    let mut critical = Blob::good();
+    let mut critical = Blob::device();
     critical.extra = vec![(-8, uint(1))];
     let critical = critical.map();
-    let mut zero = Blob::good();
+    let mut other_ref = Blob::device();
+    other_ref.policy_ref = vec![0x42; 16];
+    let other_ref = other_ref.map();
+    let mut zero = Blob::device();
     zero.signer = vec![0; 64];
     let zero = zero.map();
     let ok = |comment, kind: u64, blob: &Vec<u8>, pin: i64| {
@@ -461,10 +524,22 @@ fn protector_tests() -> Vec<TestCase> {
             device_file(&key, &[(2, pin.clone())]),
         ),
         protector_case(
+            "a reference that is not the device ID",
+            "Binding",
+            "Binding",
+            device_file(&key, &[(2, other_ref)]),
+        ),
+        protector_case(
             "an unknown critical key in the tpm map",
             "Critical",
             "UnknownCritical",
             device_file(&key, &[(2, critical)]),
+        ),
+        protector_case(
+            "a key in the protector's map that no AAD covers",
+            "Critical",
+            "Schema",
+            device_file_with(&key, &[(2, plain.clone())], &[(7, bstr(&[0xaa]))]),
         ),
         protector_case(
             "a signer of zeros",
@@ -646,6 +721,98 @@ fn authorize_tests() -> Vec<TestCase> {
     ]
 }
 
+/// One PIN: the 32-byte `authValue` the TPM sees is `SHA-256("crypthix/v0/tpm-pin" ‖ vault_id ‖
+/// NFKC(pin))` (FS-99), with the NFKC form written here by hand from the Unicode data, never by
+/// the code under test. A PIN of fewer than 6 characters of that form is not accepted (`accepted` 0).
+fn pin_case(
+    comment: &'static str,
+    vault: u8,
+    typed: &str,
+    normalized: &str,
+    accepted: bool,
+) -> TestCase {
+    let vault_id = [vault; 16];
+    let case = TestCase::new(
+        comment,
+        &["PinAuth"],
+        "Ok",
+        vec![
+            ("vaultId", Input::bytes(&vault_id)),
+            ("pin", Input::text(typed)),
+        ],
+    )
+    .with_extra_output("normalized", Input::text(normalized))
+    .with_extra_output("accepted", Input::Int(i64::from(accepted)));
+    if accepted {
+        case.with_extra_output(
+            "pinDigest",
+            Input::bytes(&sha256(&[
+                b"crypthix/v0/tpm-pin",
+                &vault_id,
+                normalized.as_bytes(),
+            ])),
+        )
+    } else {
+        case
+    }
+}
+
+fn pin_tests() -> Vec<TestCase> {
+    vec![
+        pin_case("an ASCII PIN", 0x66, "123456", "123456", true),
+        pin_case(
+            "the same PIN in another vault",
+            0x67,
+            "123456",
+            "123456",
+            true,
+        ),
+        pin_case(
+            "full-width digits are the ASCII PIN (NFKC)",
+            0x66,
+            "\u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}\u{ff16}",
+            "123456",
+            true,
+        ),
+        pin_case(
+            "six letters with a combining accent are the composed letters",
+            0x66,
+            "e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}",
+            "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+            true,
+        ),
+        pin_case(
+            "a ligature expands (NFKC): seven characters",
+            0x66,
+            "\u{fb01}nger1",
+            "finger1",
+            true,
+        ),
+        pin_case(
+            "a 7-character PIN with a multi-byte letter",
+            0x66,
+            "p\u{e4}ssw0r",
+            "p\u{e4}ssw0r",
+            true,
+        ),
+        pin_case("five characters", 0x66, "12345", "12345", false),
+        pin_case(
+            "six code points that normalize to three characters",
+            0x66,
+            "e\u{301}e\u{301}e\u{301}",
+            "\u{e9}\u{e9}\u{e9}",
+            false,
+        ),
+        pin_case(
+            "five code points that expand to six characters: the length counts the NFKC form",
+            0x66,
+            "\u{fb01}1234",
+            "fi1234",
+            true,
+        ),
+    ]
+}
+
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-26-tpm-sealing.json",
@@ -718,6 +885,21 @@ pub(crate) fn set() -> VectorSet {
                 "The PolicyPCR digest: H(0^32 ‖ CC_PolicyPCR ‖ TPML_PCR_SELECTION ‖ H(values in PCR order)).",
             ),
             (
+                "Binding",
+                &["FS-93", "M-19"],
+                "The policy reference is the slot's own ID, or the device's for a protector.",
+            ),
+            (
+                "Order",
+                &["FS-93", "M-19"],
+                "Two faults in one map: the first item in byte order decides.",
+            ),
+            (
+                "PinAuth",
+                &["FS-99", "M-19"],
+                "The PIN's authValue, SHA-256 of the label, the vault ID and the NFKC form of the PIN, and the length rule counted on that form.",
+            ),
+            (
                 "Authorize",
                 &["FS-38", "M-19", "T-29"],
                 "The signer's Name, the policy digest of the sealed object (PolicyAuthorize with the reference, then PolicyAuthValue for a PIN) and the hash the signer signs.",
@@ -728,6 +910,7 @@ pub(crate) fn set() -> VectorSet {
             ("TpmProtector", protector_tests()),
             ("PcrDigest", digest_tests()),
             ("Authorize", authorize_tests()),
+            ("PinAuth", pin_tests()),
         ],
     }
 }

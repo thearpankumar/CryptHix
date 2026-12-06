@@ -130,6 +130,15 @@ pub fn pin_auth_value(pin: &Passphrase, vault_id: &VaultId) -> Result<SealKey, K
     SealKey::from_unsealed(digest.as_slice())
 }
 
+impl Passphrase {
+    /// The number of Unicode characters of the (normalized) text, so a length rule can be checked
+    /// on the form that is hashed. Text that is not valid UTF-8 counts as 0.
+    #[must_use]
+    pub fn char_count(&self) -> usize {
+        std::str::from_utf8(self.as_bytes()).map_or(0, |text| text.chars().count())
+    }
+}
+
 /// Whether `signature` (`r ‖ s`) is a valid ECDSA signature of `digest` under the public point
 /// `x ‖ y`: what a TPM's `VerifySignature` does, so a signer can check what it signed.
 #[must_use]

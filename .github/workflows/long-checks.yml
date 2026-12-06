@@ -171,6 +171,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: release
+          tpm-libs: "true"
       # Release builds turn overflow checks off, so this also catches code that only works
       # because a debug build would panic first.
       - name: Property tests at 4096 cases, release profile
@@ -291,6 +292,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: platform
+          tpm-libs: "true"
       # xtask is deliberately cross-platform: the pre-commit hook runs it on every OS.
       - run: cargo test --workspace --all-features --locked
       # secure_mem's cfg branches differ per OS, so lint the crate where they are compiled, and
@@ -351,6 +353,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: coverage
+          tpm-libs: "true"
           tools: cargo-llvm-cov@0.9.1
       - name: Install llvm-tools
         run: rustup component add llvm-tools
@@ -388,6 +391,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: mutants
+          tpm-libs: "true"
           tools: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - name: Mutate
         env:

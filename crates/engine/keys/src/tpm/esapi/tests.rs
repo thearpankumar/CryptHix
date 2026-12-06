@@ -14,8 +14,9 @@ use std::time::Duration;
 use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::recovery::{self, RecoveryMeta};
 use crypthix_crypto::root_secret::RootSecret;
+use crypthix_crypto::sign::SigningKey;
 use crypthix_crypto::tpm_bridge::PolicySigner;
-use crypthix_types::id::{ShareSetId, ShareSetVersion, VaultId};
+use crypthix_types::id::{DeviceId, ShareSetId, ShareSetVersion, VaultId};
 use tss_esapi::handles::PcrHandle;
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
 use tss_esapi::structures::{Digest as TpmDigest, DigestValues};
@@ -23,12 +24,10 @@ use tss_esapi::tcti_ldr::NetworkTPMConfig;
 
 use super::*;
 use crate::tpm::{
-    Pin, RecoveryProof, TpmSlotParams, authorized_policy_digest, open_tpm_slot, parse_tpm_slot,
-    pcr_policy_digest, reseal_tpm_slot, seal_tpm_slot,
+    Pin, RecoveryProof, TpmSlotParams, authorized_policy_digest, open_device_key_file_tpm,
+    open_tpm_slot, parse_tpm_slot, pcr_policy_digest, reseal_device_key_file_tpm, reseal_tpm_slot,
+    seal_device_key_file_tpm, seal_tpm_slot,
 };
-
-const IGNORE: &str = "slow: run at phase end; needs swtpm";
-const _: &str = IGNORE;
 
 /// swtpm and the folder of its state, removed on drop.
 struct Swtpm {
@@ -331,6 +330,101 @@ fn a_pin_is_checked_by_the_chip_which_locks_out_guessing() {
         Err(TpmError::LockedOut),
         "the right PIN is refused too while locked out"
     );
+}
+
+#[test]
+fn the_chips_name_of_the_signer_must_be_the_one_the_policy_was_sealed_to() {
+    let offline = [7u8; 34];
+    assert_eq!(same_name(&offline, &offline), Ok(()));
+    let mut other = offline;
+    other[33] ^= 1;
+    assert_eq!(same_name(&other, &offline), Err(TpmError::PolicyFailed));
+    assert_eq!(
+        same_name(&offline[..33], &offline),
+        Err(TpmError::PolicyFailed)
+    );
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs swtpm"]
+fn device_key_protectors_2_and_3_seal_open_and_follow_a_reseal_on_the_chip() {
+    let swtpm = start("dev");
+    let mut tpm = open(&swtpm);
+    let world = world();
+    let device_id = DeviceId::try_from_bytes([8; 16]).expect("id");
+    let device = SigningKey::random().expect("key");
+    let sha = crypthix_crypto::tpm_bridge::sha256;
+    // Kind 2: no PIN.
+    let file = seal_device_key_file_tpm(
+        &mut tpm,
+        &world.root_key,
+        &world.vault,
+        &device_id,
+        &device,
+        &pcrs(),
+        None,
+    )
+    .expect("seals kind 2");
+    let (id, opened) =
+        open_device_key_file_tpm(&mut tpm, &file, &world.vault, None).expect("opens kind 2");
+    assert_eq!(id, device_id);
+    assert_eq!(opened.verifying_key(), device.verifying_key());
+    let old = tpm.read_pcrs(&pcrs()).expect("pcrs")[0];
+    let after = vec![sha(&[&old, &sha(&[b"update"])])];
+    let resealed = reseal_device_key_file_tpm(
+        &mut tpm,
+        &file,
+        &world.vault,
+        &world.root_key,
+        None,
+        &[after],
+    )
+    .expect("reseals kind 2");
+    extend(&mut tpm, b"update");
+    let (_, opened) = open_device_key_file_tpm(&mut tpm, &resealed, &world.vault, None)
+        .expect("opens on the new boot");
+    assert_eq!(opened.verifying_key(), device.verifying_key());
+    assert_eq!(
+        open_device_key_file_tpm(&mut tpm, &file, &world.vault, None).map(|_| ()),
+        Err(TpmError::NoSignedPolicy),
+        "the old file does not know the new state"
+    );
+    // Kind 3: a PIN, counted by the chip, kept across a reseal.
+    let right = Pin::new("271828".to_owned(), &world.vault).expect("pin");
+    let wrong = Pin::new("314159".to_owned(), &world.vault).expect("pin");
+    let file = seal_device_key_file_tpm(
+        &mut tpm,
+        &world.root_key,
+        &world.vault,
+        &device_id,
+        &device,
+        &pcrs(),
+        Some(&right),
+    )
+    .expect("seals kind 3");
+    assert_eq!(
+        open_device_key_file_tpm(&mut tpm, &file, &world.vault, Some(&wrong)).map(|_| ()),
+        Err(TpmError::PinWrong)
+    );
+    assert_eq!(
+        open_device_key_file_tpm(&mut tpm, &file, &world.vault, None).map(|_| ()),
+        Err(TpmError::PinMismatch)
+    );
+    let now = tpm.read_pcrs(&pcrs()).expect("pcrs")[0];
+    let after = vec![sha(&[&now, &sha(&[b"again"])])];
+    let resealed = reseal_device_key_file_tpm(
+        &mut tpm,
+        &file,
+        &world.vault,
+        &world.root_key,
+        Some(&right),
+        &[after],
+    )
+    .expect("reseals kind 3");
+    extend(&mut tpm, b"again");
+    let (_, opened) = open_device_key_file_tpm(&mut tpm, &resealed, &world.vault, Some(&right))
+        .expect("opens kind 3 on the new boot");
+    assert_eq!(opened.verifying_key(), device.verifying_key());
 }
 
 /// A relay on two adjacent ports that keeps every byte in both directions.

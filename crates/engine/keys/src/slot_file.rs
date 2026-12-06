@@ -109,6 +109,16 @@ pub fn parse_slot(file: &[u8]) -> Result<(SlotInfo, [u8; 106]), FormatError> {
 /// outside the tests of this crate, which may use parameters below the floor to run fast.
 pub(crate) type ParamCheck = fn(u32, u32, u8) -> Result<KdfParams, FormatError>;
 
+/// The `slot_kind` of a slot file if its first two entries read, else `None`, so that a caller
+/// can tell another kind's file from a damaged one without a full parse (a TPM slot, kind 3, has
+/// a `tpm` map this parser does not read).
+pub(crate) fn peek_slot_kind(file: &[u8]) -> Option<u64> {
+    let document = document(unframe(file, FileType::ShareSlot).ok()?).ok()?;
+    let mut map = document.root().map().ok()?;
+    map.required(-1).ok()?;
+    map.required(-2).ok()?.uint().ok()
+}
+
 pub(crate) fn parse_slot_with(
     file: &[u8],
     check: ParamCheck,

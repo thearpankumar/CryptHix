@@ -6,7 +6,6 @@
 //! (T-27). A device on the bus that swaps the salt key is the interposer of R-4, which a TPM
 //! cannot stop. No nonce is passed in: the library draws it from the OS.
 
-use std::convert::TryFrom;
 use std::error::Error as _;
 
 use crypthix_crypto::key::SealKey;
@@ -18,13 +17,17 @@ use tss_esapi::interface_types::ecc::EccCurve;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
 use tss_esapi::structures::EccParameter;
+#[cfg(test)]
+use tss_esapi::structures::VerifiedTicket;
 use tss_esapi::structures::{
-    Auth, Digest, EccPoint, EccScheme, EccSignature, HashScheme, KeyedHashScheme, Nonce,
+    Auth, Digest, EccPoint, EccScheme, EccSignature, HashScheme, KeyedHashScheme, Name, Nonce,
     PcrSelectionList, PcrSelectionListBuilder, PcrSlot, Private, Public, PublicBuilder,
     PublicEccParametersBuilder, PublicKeyedHashParameters, SensitiveData, Signature,
     SymmetricDefinition, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::{Marshall, UnMarshall};
+#[cfg(test)]
+use tss_esapi::tss2_esys::{TPM2B_DIGEST, TPMT_TK_VERIFIED};
 use tss_esapi::{Context, Error as EsapiError, TctiNameConf};
 
 use crate::tpm::error::classify_response_code;
@@ -39,6 +42,15 @@ pub struct EsapiTpm {
     /// Tests turn parameter encryption off to show that the wire check can see a key in clear.
     #[cfg(test)]
     pub(crate) wire_protection: bool,
+}
+
+/// The name the chip computed for the loaded signer must be the one the policy was sealed to.
+fn same_name(chip: &[u8], offline: &[u8]) -> Result<(), TpmError> {
+    if chip == offline {
+        Ok(())
+    } else {
+        Err(TpmError::PolicyFailed)
+    }
 }
 
 fn device(error: EsapiError) -> TpmError {
@@ -239,20 +251,18 @@ impl EsapiTpm {
             .value()
             .try_into()
             .map_err(|_| TpmError::Device(u32::MAX))?;
-        let ticket = tss_esapi::structures::VerifiedTicket::try_from(
-            tss_esapi::tss2_esys::TPMT_TK_VERIFIED {
-                tag: tss_esapi::constants::tss::TPM2_ST_VERIFIED,
-                hierarchy: tss_esapi::constants::tss::TPM2_RH_NULL,
-                digest: tss_esapi::tss2_esys::TPM2B_DIGEST::default(),
-            },
-        )
+        let ticket = VerifiedTicket::try_from(TPMT_TK_VERIFIED {
+            tag: tss_esapi::constants::tss::TPM2_ST_VERIFIED,
+            hierarchy: tss_esapi::constants::tss::TPM2_RH_NULL,
+            digest: TPM2B_DIGEST::default(),
+        })
         .map_err(device)?;
         self.context
             .policy_authorize(
                 policy,
                 pcr_digest,
                 Nonce::try_from(policy_ref.to_vec()).map_err(device)?,
-                &tss_esapi::structures::Name::try_from(name.to_vec()).map_err(device)?,
+                &Name::try_from(name.to_vec()).map_err(device)?,
                 ticket,
             )
             .map_err(device)?;
@@ -325,14 +335,14 @@ impl EsapiTpm {
             .map_err(device)?;
         let auth = match request.pin {
             Some(pin) => Some(
-                pin.with_auth(|bytes| Auth::try_from(bytes.to_vec()))
+                pin.with_auth(|bytes| Auth::try_from(bytes.as_slice()))
                     .map_err(device)?,
             ),
             None => None,
         };
         let data = request
             .key
-            .with_bytes_for_tpm(|bytes| SensitiveData::try_from(bytes.to_vec()))
+            .with_bytes_for_tpm(|bytes| SensitiveData::try_from(bytes.as_slice()))
             .map_err(device)?;
         // `decrypt`: the key and the PIN in `inSensitive` travel encrypted.
         let session = self.session(primary, SessionType::Hmac, true, false)?;
@@ -385,9 +395,7 @@ impl EsapiTpm {
     ) -> Result<SealKey, TpmError> {
         // The name the chip computes for the signer is the one the policy was sealed to.
         let name = self.context.tr_get_name(signer.into()).map_err(device)?;
-        if name.value() != signer_name(request.signer) {
-            return Err(TpmError::PolicyFailed);
-        }
+        same_name(name.value(), &signer_name(request.signer))?;
         let policy_ref = Nonce::try_from(request.policy_ref.to_vec()).map_err(device)?;
         // `encrypt`: the key in `Unseal`'s answer travels encrypted.
         let session = self.session(primary, SessionType::Policy, false, true)?;
@@ -401,7 +409,7 @@ impl EsapiTpm {
         session: AuthSession,
         object: KeyHandle,
         signer: KeyHandle,
-        name: &tss_esapi::structures::Name,
+        name: &Name,
         policy_ref: Nonce,
         request: &UnsealRequest<'_>,
     ) -> Result<SealKey, TpmError> {
@@ -444,7 +452,7 @@ impl EsapiTpm {
                 .execute_without_session(|context| context.policy_auth_value(policy))
                 .map_err(device)?;
             let auth = pin
-                .with_auth(|bytes| Auth::try_from(bytes.to_vec()))
+                .with_auth(|bytes| Auth::try_from(bytes.as_slice()))
                 .map_err(device)?;
             self.context
                 .tr_set_auth(object.into(), auth)

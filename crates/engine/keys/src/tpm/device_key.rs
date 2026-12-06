@@ -147,7 +147,8 @@ pub struct TpmProtectorInfo {
 /// # Errors
 ///
 /// In the order of FS-93: the preamble and CBOR errors, `Schema`, `MissingKey` for a file with no
-/// TPM protector, `Schema` for two, `Binding` for a kind that disagrees with the map's PIN flag.
+/// TPM protector, `Schema` for two, `Binding` for a kind that disagrees with the map's PIN flag or a `policyRef` that is not the
+/// `device_id`.
 pub fn parse_tpm_protector(file: &[u8]) -> Result<TpmProtectorInfo, KeysError> {
     let document = document(unframe(file, FileType::DeviceKey)?)?;
     let mut map = document.root().map()?;
@@ -163,7 +164,8 @@ pub fn parse_tpm_protector(file: &[u8]) -> Result<TpmProtectorInfo, KeysError> {
         let wrap: [u8; 104] = protector.required(-2)?.bytes_exact()?;
         let item = protector.required(-3)?;
         let blob = TpmBlob::read(&item)?;
-        protector.finish()?;
+        // No AAD covers a key beside these three, so one is refused (the rule of the key files).
+        only_known(&protector.finish()?, &[])?;
         let kind = u8::try_from(kind).map_err(|_| FormatError::Schema)?;
         if found
             .replace((kind, wrap, blob, item.raw().as_bytes().to_vec()))
@@ -177,6 +179,11 @@ pub fn parse_tpm_protector(file: &[u8]) -> Result<TpmProtectorInfo, KeysError> {
     let (kind, wrap, blob, tpm_map) = found.ok_or(FormatError::MissingKey)?;
     // The kind says whether a PIN is part of the policy: it cannot differ from the map's.
     if (kind == PROTECTOR_TPM_PIN) != blob.pin {
+        return Err(FormatError::Binding.into());
+    }
+    // The policy reference is the device ID (9.6): a signature for one device is no good for
+    // another.
+    if blob.policy_ref != *device_id.as_bytes() {
         return Err(FormatError::Binding.into());
     }
     Ok(TpmProtectorInfo {
@@ -223,7 +230,10 @@ fn open_inner(
 ///
 /// # Errors
 ///
-/// As [`open_device_key_file_tpm`].
+/// As [`open_device_key_file_tpm`], `Binding` for another root key than the one the signer was
+/// derived from, and `Limit` when the current boot state and the new states in `next` are more
+/// than [`MAX_SIGNED_POLICIES`](crate::tpm::MAX_SIGNED_POLICIES). The file is opened once on this
+/// boot before it is returned.
 pub fn reseal_device_key_file_tpm(
     tpm: &mut impl TpmDevice,
     file: &[u8],
@@ -234,13 +244,16 @@ pub fn reseal_device_key_file_tpm(
 ) -> Result<Vec<u8>, TpmError> {
     let mut opened = open_inner(tpm, file, vault_id, pin)?;
     resign_object(tpm, &mut opened.blob, root_key, vault_id, next)?;
-    write_file(
+    let file = write_file(
         vault_id,
         &opened.device_id,
         &opened.device,
         &opened.key,
         &opened.blob,
-    )
+    )?;
+    // As at enrolment, a file that does not open on this boot is never returned (T-51).
+    open_inner(tpm, &file, vault_id, pin)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -373,9 +386,112 @@ mod tests {
             open_device_key_file_tpm(&mut tpm, &again, &vault, None).expect("new boot");
         assert_eq!(opened.verifying_key(), device.verifying_key());
         let other_root = KdfKey::random().expect("key");
-        assert!(
-            reseal_device_key_file_tpm(&mut tpm, &again, &vault, &other_root, None, &next).is_err(),
+        assert_eq!(
+            reseal_device_key_file_tpm(&mut tpm, &again, &vault, &other_root, None, &next)
+                .map(|_| ()),
+            Err(TpmError::Keys(KeysError::Format(FormatError::Binding))),
             "only the vault's root key signs for the device"
         );
+    }
+
+    #[test]
+    fn a_reseal_keeps_up_to_eight_states_and_refuses_more() {
+        let (vault, device_id) = ids();
+        let root = KdfKey::random().expect("key");
+        let device = SigningKey::random().expect("key");
+        let mut tpm = FakeTpm::new();
+        let file =
+            seal_device_key_file_tpm(&mut tpm, &root, &vault, &device_id, &device, &pcrs(), None)
+                .expect("seals");
+        let states =
+            |n: u8| -> Vec<Vec<[u8; 32]>> { (1..=n).map(|i| vec![[i; 32], [i; 32]]).collect() };
+        let seven = reseal_device_key_file_tpm(&mut tpm, &file, &vault, &root, None, &states(7))
+            .expect("8 states, the most");
+        assert_eq!(
+            parse_tpm_protector(&seven)
+                .expect("parses")
+                .blob
+                .signed
+                .len(),
+            8
+        );
+        assert_eq!(
+            reseal_device_key_file_tpm(&mut tpm, &file, &vault, &root, None, &states(8))
+                .map(|_| ()),
+            Err(TpmError::Keys(KeysError::Format(FormatError::Limit)))
+        );
+        let six = reseal_device_key_file_tpm(&mut tpm, &file, &vault, &root, None, &states(6))
+            .expect("7 states");
+        assert_eq!(
+            parse_tpm_protector(&six).expect("parses").blob.signed.len(),
+            7
+        );
+    }
+
+    #[test]
+    fn a_protector_with_another_reference_or_an_extra_key_is_refused() {
+        let (vault, device_id) = ids();
+        let root = KdfKey::random().expect("key");
+        let device = SigningKey::random().expect("key");
+        let mut tpm = FakeTpm::new();
+        let file =
+            seal_device_key_file_tpm(&mut tpm, &root, &vault, &device_id, &device, &pcrs(), None)
+                .expect("seals");
+        let info = parse_tpm_protector(&file).expect("parses");
+        assert_eq!(info.blob.policy_ref, *device_id.as_bytes());
+        // A reference that is another ID (every other check passes).
+        let mut moved = info.blob.clone();
+        moved.policy_ref = [0x55; 16];
+        let key = SealKey::random().expect("key");
+        let forged = write_file(&vault, &device_id, &device, &key, &moved).expect("writes");
+        assert_eq!(
+            parse_tpm_protector(&forged).map(|_| ()),
+            Err(KeysError::Format(FormatError::Binding))
+        );
+        // A key beside -1, -2 and -3 that no AAD covers.
+        let extra = with_protector_entry(&file, 7);
+        assert_eq!(
+            parse_tpm_protector(&extra).map(|_| ()),
+            Err(KeysError::Format(FormatError::Schema))
+        );
+    }
+
+    /// `file` with `key: h'aa'` added to its first protector's map.
+    fn with_protector_entry(file: &[u8], key: i32) -> Vec<u8> {
+        use crypthix_types::cbor::Document;
+        let body = crate::frame::unframe(file, FileType::DeviceKey).expect("a key file");
+        let document = Document::parse(body, &Limits::FORMAT_0).expect("document");
+        let map = document.root().map().expect("map");
+        let mut encoder = Encoder::new();
+        encoder
+            .map(|out| {
+                for (existing, value) in map.iter() {
+                    if existing == -3 {
+                        out.entry(-3, |e| {
+                            e.array(|list| {
+                                for protector in value.array().expect("array") {
+                                    let protector = protector.expect("item").map().expect("map");
+                                    list.map(|inner| {
+                                        for (k, v) in protector.iter() {
+                                            inner.raw_entry(k, v.raw());
+                                        }
+                                        inner.entry(key, |e| {
+                                            e.bytes(&[0xaa]);
+                                            Ok(())
+                                        })
+                                    })?;
+                                }
+                                Ok(())
+                            })
+                        })?;
+                    } else {
+                        out.raw_entry(existing, value.raw());
+                    }
+                }
+                Ok(())
+            })
+            .expect("encodes");
+        let body = encoder.finish(&Limits::FORMAT_0).expect("body");
+        frame(FileType::DeviceKey, &body).expect("frames")
     }
 }

@@ -17,21 +17,36 @@ use crate::tpm::{
 pub(crate) fn signer_error(error: PolicySignerError) -> TpmError {
     match error {
         PolicySignerError::Memory(memory) => memory.into(),
-        _ => FormatError::Schema.into(),
+        _ => TpmError::SignerInvalid,
     }
 }
 
+/// How many IDs are tried before a slot gives up on finding a valid signer.
+const ID_TRIES: usize = 4;
+
 /// A fresh 16-byte ID whose derived signer is a valid scalar (all but one in 2^32).
 pub(crate) fn fresh_id(root_key: &KdfKey, vault_id: &VaultId) -> Result<[u8; 16], TpmError> {
-    for _ in 0..4 {
-        let id = random::bytes::<16>().map_err(KeysError::from)?;
-        match PolicySigner::derive(root_key, vault_id, &id) {
-            Ok(_) => return Ok(id),
+    fresh_id_with(
+        || Ok(random::bytes::<16>().map_err(KeysError::from)?),
+        |id| PolicySigner::derive(root_key, vault_id, id).map(|_| ()),
+    )
+}
+
+/// [`fresh_id`] with the draw and the check as parameters, so a test can force the one value in
+/// 2^32 that the check refuses.
+fn fresh_id_with(
+    mut draw: impl FnMut() -> Result<[u8; 16], TpmError>,
+    mut check: impl FnMut(&[u8; 16]) -> Result<(), PolicySignerError>,
+) -> Result<[u8; 16], TpmError> {
+    for _ in 0..ID_TRIES {
+        let id = draw()?;
+        match check(&id) {
+            Ok(()) => return Ok(id),
             Err(PolicySignerError::OutOfRange) => {}
             Err(other) => return Err(signer_error(other)),
         }
     }
-    Err(FormatError::Schema.into())
+    Err(TpmError::SignerInvalid)
 }
 
 fn sign_boot_state(
@@ -40,11 +55,25 @@ fn sign_boot_state(
     values: &[[u8; 32]],
     policy_ref: &[u8; 16],
 ) -> Result<SignedPolicy, TpmError> {
+    let point = signer.public_point().map_err(signer_error)?;
+    sign_policy(pcrs, values, policy_ref, &point, |hash| {
+        signer.sign_digest(hash)
+    })
+}
+
+/// Signs the policy of `values` with `sign` and checks the signature under `point`, as the TPM's
+/// `VerifySignature` will, so a signature the chip would refuse is never written.
+fn sign_policy(
+    pcrs: &PcrSelection,
+    values: &[[u8; 32]],
+    policy_ref: &[u8; 16],
+    point: &[u8; 64],
+    sign: impl FnOnce(&[u8; 32]) -> Result<[u8; 64], PolicySignerError>,
+) -> Result<SignedPolicy, TpmError> {
     let pcr_digest = pcr_policy_digest(pcrs, values)?;
     let hash = signing_hash(&pcr_digest, policy_ref);
-    let signature = signer.sign_digest(&hash).map_err(signer_error)?;
-    let point = signer.public_point().map_err(signer_error)?;
-    if !verify_digest(&point, &hash, &signature) {
+    let signature = sign(&hash).map_err(signer_error)?;
+    if !verify_digest(point, &hash, &signature) {
         return Err(FormatError::Signature.into());
     }
     Ok(SignedPolicy {
@@ -114,8 +143,15 @@ pub(crate) fn unseal_object(
 }
 
 /// Replaces the signed policies of `blob` by the one for the boot state the TPM is in and those
-/// for `next` (the PCR values an update is about to give): the signature of every earlier boot
-/// state is dropped (T-29). Only the signer the object was sealed to may sign.
+/// for `next` (the PCR values an update is about to give): every earlier boot state is left out of
+/// the new map (T-29). This is not a revocation: the object and its policy never change, so an
+/// older copy of the file still carries a signature the TPM accepts whenever that boot state
+/// comes back (R-135). Only the signer the object was sealed to may sign.
+///
+/// # Errors
+///
+/// `Limit` if the states to keep, the current one and those in `next` that are new, are more
+/// than [`MAX_SIGNED_POLICIES`]: none is dropped silently.
 pub(crate) fn resign_object(
     tpm: &mut impl TpmDevice,
     blob: &mut TpmBlob,
@@ -145,7 +181,87 @@ pub(crate) fn resign_object(
             policies.push(policy);
         }
     }
-    policies.truncate(MAX_SIGNED_POLICIES);
+    if policies.len() > MAX_SIGNED_POLICIES {
+        return Err(FormatError::Limit.into());
+    }
     blob.signed = policies;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tpm::policy::DEFAULT_PCRS;
+
+    #[test]
+    fn a_signature_that_does_not_verify_under_the_point_is_never_returned() {
+        let root = KdfKey::random().expect("key");
+        let vault = VaultId::try_from_bytes([7; 16]).expect("id");
+        let id = [9u8; 16];
+        let signer = PolicySigner::derive(&root, &vault, &id).expect("signer");
+        let point = signer.public_point().expect("point");
+        let pcrs = PcrSelection::new(&DEFAULT_PCRS).expect("pcrs");
+        let values = [[1u8; 32], [2u8; 32]];
+        let good = sign_policy(&pcrs, &values, &id, &point, |hash| signer.sign_digest(hash));
+        assert!(good.is_ok());
+        let flipped = sign_policy(&pcrs, &values, &id, &point, |hash| {
+            let mut signature = signer.sign_digest(hash)?;
+            signature[40] ^= 1;
+            Ok(signature)
+        });
+        assert_eq!(flipped, Err(FormatError::Signature.into()));
+        let other = PolicySigner::derive(&root, &vault, &[8; 16]).expect("signer");
+        let wrong_key = sign_policy(&pcrs, &values, &id, &point, |hash| other.sign_digest(hash));
+        assert_eq!(wrong_key, Err(FormatError::Signature.into()));
+        let failed = sign_policy(&pcrs, &values, &id, &point, |_| {
+            Err(PolicySignerError::OutOfRange)
+        });
+        assert_eq!(failed, Err(TpmError::SignerInvalid));
+    }
+
+    #[test]
+    fn an_id_whose_signer_is_not_a_scalar_is_drawn_again_up_to_four_times() {
+        let mut draws = 0usize;
+        let found = fresh_id_with(
+            || {
+                draws += 1;
+                Ok([u8::try_from(draws).expect("small"); 16])
+            },
+            |id| {
+                if id[0] < 4 {
+                    Err(PolicySignerError::OutOfRange)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(found, Ok([4; 16]), "the fourth draw is the last one tried");
+        assert_eq!(draws, 4);
+        let mut draws = 0usize;
+        let none = fresh_id_with(
+            || {
+                draws += 1;
+                Ok([1; 16])
+            },
+            |_| Err(PolicySignerError::OutOfRange),
+        );
+        assert_eq!(none, Err(TpmError::SignerInvalid));
+        assert_eq!(draws, ID_TRIES);
+        assert_eq!(
+            signer_error(PolicySignerError::OutOfRange),
+            TpmError::SignerInvalid
+        );
+        let memory = fresh_id_with(
+            || Ok([1; 16]),
+            |_| {
+                Err(PolicySignerError::Memory(
+                    crypthix_crypto::secure_mem::MemError::PoolExhausted,
+                ))
+            },
+        );
+        assert!(
+            matches!(memory, Err(TpmError::Keys(_))),
+            "memory is not retried"
+        );
+    }
 }

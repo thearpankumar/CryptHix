@@ -12,10 +12,10 @@ mod blob;
 mod device;
 mod device_key;
 mod error;
-#[cfg(feature = "tpm-device")]
+#[cfg(all(feature = "tpm-device", target_os = "linux"))]
 mod esapi;
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 pub(crate) mod object;
 mod pin;
 mod policy;
@@ -29,7 +29,7 @@ pub use device_key::{
     parse_tpm_protector, reseal_device_key_file_tpm, seal_device_key_file_tpm,
 };
 pub use error::{TpmError, classify_response_code};
-#[cfg(feature = "tpm-device")]
+#[cfg(all(feature = "tpm-device", target_os = "linux"))]
 pub use esapi::EsapiTpm;
 pub use pin::Pin;
 pub use policy::{
@@ -41,5 +41,5 @@ pub use slot::{
     SLOT_KIND_TPM, TpmSlotInfo, TpmSlotParams, open_tpm_slot, parse_tpm_slot, reseal_tpm_slot,
     seal_tpm_slot,
 };
-#[cfg(feature = "tpm-device")]
+#[cfg(all(feature = "tpm-device", target_os = "linux"))]
 pub use tss_esapi::TctiNameConf;

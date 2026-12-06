@@ -9,11 +9,14 @@ mod common;
 
 use crypthix_keys::KeysError;
 use crypthix_keys::tpm::{
-    PcrSelection, authorized_policy_digest, parse_tpm_protector, parse_tpm_slot, pcr_policy_digest,
-    signer_name, signing_hash,
+    PcrSelection, Pin, TpmError, authorized_policy_digest, parse_tpm_protector, parse_tpm_slot,
+    pcr_policy_digest, signer_name, signing_hash,
 };
+use crypthix_types::id::VaultId;
 
-use common::{VectorSet, comment, expect, input, input_array, input_ints, int, keys_name, output};
+use common::{
+    VectorSet, comment, expect, input, input_array, input_ints, input_text, int, keys_name, output,
+};
 
 /// An integer the generator wrote beside `expect`.
 fn out_int(test: &serde_json::Value, key: &str) -> u64 {
@@ -23,11 +26,12 @@ fn out_int(test: &serde_json::Value, key: &str) -> u64 {
 const FILE: &str = "crypthix/v0/tv-26-tpm-sealing.json";
 
 /// The groups of TV-26 and their sizes.
-const GROUPS: [(&str, usize); 4] = [
-    ("TpmSlot", 31),
-    ("TpmProtector", 11),
+const GROUPS: [(&str, usize); 5] = [
+    ("TpmSlot", 35),
+    ("TpmProtector", 13),
     ("PcrDigest", 10),
     ("Authorize", 5),
+    ("PinAuth", 9),
 ];
 
 #[test]
@@ -103,6 +107,25 @@ fn the_policy_digests_follow_the_tpm_specification() {
         assert_eq!(digest.to_vec(), output(test, "digest"), "{}", comment(test));
         let hash = signing_hash(&approved, &policy_ref);
         assert_eq!(hash.to_vec(), output(test, "hash"), "{}", comment(test));
+    }
+}
+
+#[test]
+fn a_pin_is_one_auth_value_for_one_vault_by_its_nfkc_form() {
+    let set = VectorSet::load_exact(FILE, &GROUPS);
+    for test in set.group("PinAuth") {
+        let vault = VaultId::try_from_bytes(input_array(test, "vaultId")).expect("vault id");
+        match Pin::new(input_text(test, "pin").to_owned(), &vault) {
+            Ok(pin) => {
+                assert_eq!(out_int(test, "accepted"), 1, "{}", comment(test));
+                let auth = pin.with_auth(|bytes| bytes.to_vec());
+                assert_eq!(auth, output(test, "pinDigest"), "{}", comment(test));
+            }
+            Err(error) => {
+                assert_eq!(error, TpmError::PinTooShort, "{}", comment(test));
+                assert_eq!(out_int(test, "accepted"), 0, "{}", comment(test));
+            }
+        }
     }
 }
 

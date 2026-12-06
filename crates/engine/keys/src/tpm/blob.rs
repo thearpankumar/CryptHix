@@ -117,14 +117,29 @@ impl TpmBlob {
     /// In byte order (FS-93): the CBOR errors, `Schema`, `UnknownCritical`, `Limit`, `ZeroValue`.
     pub(crate) fn read(item: &Decoder<'_>) -> Result<Self, FormatError> {
         let mut map = item.map()?;
+        // Each item is checked as it is read, so the first one in byte order that breaks a rule
+        // decides (FS-93), not the last check of the function.
         let public = bounded(map.required(-1)?.bytes()?, MAX_PUBLIC)?.to_vec();
+        if public.is_empty() {
+            return Err(FormatError::Schema);
+        }
         let private = bounded(map.required(-2)?.bytes()?, MAX_PRIVATE)?.to_vec();
+        if private.is_empty() {
+            return Err(FormatError::Schema);
+        }
         let signer: [u8; 64] = map.required(-3)?.bytes_exact()?;
+        if signer == [0; 64] {
+            return Err(FormatError::ZeroValue);
+        }
         let policy_ref: [u8; 16] = map.required(-4)?.bytes_exact()?;
+        if policy_ref == [0; 16] {
+            return Err(FormatError::ZeroValue);
+        }
         let mut pcrs = Vec::new();
         for pcr in map.required(-5)?.array()? {
             pcrs.push(u8::try_from(pcr?.uint()?).map_err(|_| FormatError::Schema)?);
         }
+        let pcrs = PcrSelection::new(&pcrs)?;
         let pin = map.required(-6)?.bool()?;
         let mut policies = Vec::new();
         for entry in map.required(-7)?.array()? {
@@ -141,18 +156,12 @@ impl TpmBlob {
             });
         }
         map.finish()?;
-        if public.is_empty() || private.is_empty() {
-            return Err(FormatError::Schema);
-        }
-        if signer == [0; 64] || policy_ref == [0; 16] {
-            return Err(FormatError::ZeroValue);
-        }
         Ok(Self {
             public,
             private,
             signer,
             policy_ref,
-            pcrs: PcrSelection::new(&pcrs)?,
+            pcrs,
             pin,
             signed: policies,
         })
@@ -371,6 +380,52 @@ mod tests {
             .expect("array");
         };
         assert_eq!(read(&with(-5, Some(&unsorted))), Err(FormatError::Schema));
+    }
+
+    #[test]
+    fn the_first_item_in_byte_order_that_breaks_a_rule_decides() {
+        // A zero reference at -4 comes before nine signed policies at -7.
+        let nine = |e: &mut Encoder| {
+            e.array(|a| {
+                for i in 0..=MAX_SIGNED_POLICIES {
+                    a.map(|m| {
+                        m.entry(-1, |e| {
+                            e.bytes(&[u8::try_from(i).expect("small"); 32]);
+                            Ok(())
+                        })?;
+                        m.entry(-2, |e| {
+                            e.bytes(&[9; 64]);
+                            Ok(())
+                        })
+                    })?;
+                }
+                Ok(())
+            })
+            .expect("array");
+        };
+        let mut entries = good_entries();
+        entries.retain(|(key, _)| *key != -4 && *key != -7);
+        entries.push((-4, Box::new(|e: &mut Encoder| e.bytes(&[0; 16]))));
+        entries.push((-7, Box::new(nine)));
+        entries.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+        let refs: Vec<Part<'_>> = entries.iter().map(|(k, f)| (*k, f.as_ref())).collect();
+        assert_eq!(read(&raw(&refs)), Err(FormatError::ZeroValue));
+        // A zero signer at -3 comes before a mistyped PIN flag at -6.
+        let mut entries = good_entries();
+        entries.retain(|(key, _)| *key != -3 && *key != -6);
+        entries.push((-3, Box::new(|e: &mut Encoder| e.bytes(&[0; 64]))));
+        entries.push((-6, Box::new(|e: &mut Encoder| e.uint(1))));
+        entries.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+        let refs: Vec<Part<'_>> = entries.iter().map(|(k, f)| (*k, f.as_ref())).collect();
+        assert_eq!(read(&raw(&refs)), Err(FormatError::ZeroValue));
+        // An empty object at -1 comes before a zero signer at -3.
+        let mut entries = good_entries();
+        entries.retain(|(key, _)| *key != -1 && *key != -3);
+        entries.push((-1, Box::new(|e: &mut Encoder| e.bytes(&[]))));
+        entries.push((-3, Box::new(|e: &mut Encoder| e.bytes(&[0; 64]))));
+        entries.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+        let refs: Vec<Part<'_>> = entries.iter().map(|(k, f)| (*k, f.as_ref())).collect();
+        assert_eq!(read(&raw(&refs)), Err(FormatError::Schema));
     }
 
     #[test]

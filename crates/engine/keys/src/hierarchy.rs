@@ -36,7 +36,8 @@ use crypthix_types::id::{Epoch, KeyringGen, ShareSetId, ShareSetVersion, SlotId,
 use crypthix_types::store_key::{StoreKey, StorePrefix};
 
 use crate::slot_file::{
-    NewSlot, ParamCheck, SHARE_COUNT, SlotInfo, open_slot_with, parse_slot_with, seal_slot,
+    NewSlot, ParamCheck, SHARE_COUNT, SLOT_KIND_PASSPHRASE, SlotInfo, open_slot_with,
+    parse_slot_with, peek_slot_kind, seal_slot,
 };
 use crate::{
     KeysError, VaultKeys, open_keyring_file, open_log_key_file, open_vault_sign_file,
@@ -418,6 +419,13 @@ pub(crate) fn unlock_with(
             for slot_id in &files.slots {
                 let key = StoreKey::Slot(*slot_id);
                 let file = read(backend, &key)?;
+                // A slot of another kind (a TPM slot, which a passphrase does not open) is no
+                // attempt: it neither opens nor replaces the error of the passphrase slots
+                // (M-154).
+                if peek_slot_kind(&file).is_some_and(|kind| kind != u64::from(SLOT_KIND_PASSPHRASE))
+                {
+                    continue;
+                }
                 let attempt =
                     slot_attempt(&file, &key, vault_id, passphrase, hints.opened_slots, check);
                 match attempt {

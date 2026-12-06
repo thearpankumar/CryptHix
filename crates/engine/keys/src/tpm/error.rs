@@ -30,6 +30,10 @@ pub enum TpmError {
     PinTooShort,
     /// The recovery text does not give this vault's root secret (M-16).
     RecoveryMismatch,
+    /// The policy signer derived for this slot or device is not a valid P-256 scalar (one value
+    /// in 2^32): a slot is made again with a new ID, and a device cannot be sealed under that
+    /// device ID.
+    SignerInvalid,
     /// No TPM could be reached.
     Unavailable,
     /// A TPM response code that none of the above names.
@@ -47,6 +51,7 @@ impl fmt::Display for TpmError {
             TpmError::PinMismatch => "a PIN was given or missing against the slot's policy",
             TpmError::PinTooShort => "the PIN is too short",
             TpmError::RecoveryMismatch => "the recovery text is not this vault's",
+            TpmError::SignerInvalid => "the policy signer derived for this ID is not a valid key",
             TpmError::Unavailable => "no TPM could be reached",
             TpmError::Device(_) => "the TPM returned an error",
         })

@@ -23,10 +23,11 @@ impl Pin {
     ///
     /// [`TpmError::PinTooShort`] below [`Self::MIN_CHARS`] characters; memory errors.
     pub fn new(text: String, vault_id: &VaultId) -> Result<Self, TpmError> {
-        if text.chars().count() < Self::MIN_CHARS {
+        // Normalize first (FS-99 counts the NFKC form), which also wipes `text` on every path.
+        let pin = Passphrase::new_normalized(text)?;
+        if pin.char_count() < Self::MIN_CHARS {
             return Err(TpmError::PinTooShort);
         }
-        let pin = Passphrase::new_normalized(text)?;
         Ok(Self(pin_auth_value(&pin, vault_id)?))
     }
 
@@ -39,5 +40,38 @@ impl Pin {
 impl std::fmt::Debug for Pin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Pin(..)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault() -> VaultId {
+        VaultId::try_from_bytes([7; 16]).expect("id")
+    }
+
+    #[test]
+    fn the_length_rule_counts_characters_of_the_nfkc_form_at_its_value_and_one_below() {
+        assert!(
+            Pin::new("12345".to_owned(), &vault()).is_err(),
+            "5 is short"
+        );
+        assert!(
+            Pin::new("123456".to_owned(), &vault()).is_ok(),
+            "6 is enough"
+        );
+        // Six code points that compose to three characters (e + combining acute, three times).
+        let combining = "e\u{301}".repeat(3);
+        assert_eq!(combining.chars().count(), 6);
+        assert_eq!(
+            Pin::new(combining, &vault()).err(),
+            Some(TpmError::PinTooShort),
+            "FS-99 counts the normalized form"
+        );
+        assert!(
+            Pin::new("\u{e9}".repeat(6), &vault()).is_ok(),
+            "six composed letters"
+        );
     }
 }

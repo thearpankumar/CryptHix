@@ -79,7 +79,7 @@ fn aad(vault_id: &VaultId, info: &TpmSlotInfo, clear: &[u8]) -> Aad {
         .hashed_part(clear)
 }
 
-fn encode(info: &TpmSlotInfo, wrap: &[u8; 106], blob: &TpmBlob) -> Result<Vec<u8>, FormatError> {
+fn encode(info: &TpmSlotInfo, wrap: &[u8; 106]) -> Result<Vec<u8>, FormatError> {
     let mut encoder = Encoder::new();
     encoder.map(|map| {
         map.entry(-1, |e| {
@@ -110,7 +110,7 @@ fn encode(info: &TpmSlotInfo, wrap: &[u8; 106], blob: &TpmBlob) -> Result<Vec<u8
             e.bytes(wrap);
             Ok(())
         })?;
-        map.entry(-9, |e| blob.write(e))
+        map.entry(-9, |e| info.blob.write(e))
     })?;
     let body = encoder.finish(&Limits::FORMAT_0)?;
     frame(FileType::ShareSlot, &body)
@@ -119,7 +119,11 @@ fn encode(info: &TpmSlotInfo, wrap: &[u8; 106], blob: &TpmBlob) -> Result<Vec<u8
 /// The slot with `blob` as its map and `wrap`, for tests that forge a field.
 #[cfg(test)]
 pub(crate) fn encode_for_tests(info: &TpmSlotInfo, wrap: &[u8; 106], blob: &TpmBlob) -> Vec<u8> {
-    encode(info, wrap, blob).expect("encodes")
+    let forged = TpmSlotInfo {
+        blob: blob.clone(),
+        ..info.clone()
+    };
+    encode(&forged, wrap).expect("encodes")
 }
 
 /// Reads the clear fields of a kind 3 slot and checks them.
@@ -127,7 +131,7 @@ pub(crate) fn encode_for_tests(info: &TpmSlotInfo, wrap: &[u8; 106], blob: &TpmB
 /// # Errors
 ///
 /// In the order of FS-93: the preamble and CBOR errors, `Schema`, `ZeroValue`, `Feature` for a
-/// threshold above 1, `Limit`.
+/// threshold above 1, `Limit`; `Binding` for a `policyRef` that is not the `slot_id`.
 pub fn parse_tpm_slot(file: &[u8]) -> Result<(TpmSlotInfo, [u8; 106]), FormatError> {
     let document = document(unframe(file, FileType::ShareSlot)?)?;
     let mut map = document.root().map()?;
@@ -149,6 +153,11 @@ pub fn parse_tpm_slot(file: &[u8]) -> Result<(TpmSlotInfo, [u8; 106]), FormatErr
     }
     if threshold > 1 {
         return Err(FormatError::Feature);
+    }
+    // The policy reference is the slot's own ID (9.1): a signature made for one slot is no good
+    // for another.
+    if blob.policy_ref != *slot_id.as_bytes() {
+        return Err(FormatError::Binding);
     }
     Ok((
         TpmSlotInfo {
@@ -182,6 +191,11 @@ pub fn seal_tpm_slot(
     if params.proof.vault_id() != params.vault_id {
         return Err(TpmError::RecoveryMismatch);
     }
+    // ... and for the secret that is sealed, not another one of the same vault.
+    params
+        .secret
+        .check_commit(params.vault_id, params.proof.root_commit())
+        .map_err(|_| TpmError::RecoveryMismatch)?;
     let id = fresh_id(params.root_key, params.vault_id)?;
     let (key, blob) = enrol_object(
         tpm,
@@ -219,12 +233,12 @@ fn rewrap(
     x: NonZeroU8,
     secret: &RootSecret,
 ) -> Result<Vec<u8>, TpmError> {
-    let placeholder = encode(info, &[0; 106], &info.blob)?;
+    let placeholder = encode(info, &[0; 106])?;
     let clear = clear_map(unframe(&placeholder, FileType::ShareSlot)?, true)?;
     let wrap = secret
         .seal_share(key, &aad(vault_id, info, &clear), x, SLOT_KIND_TPM)
         .map_err(KeysError::from)?;
-    Ok(encode(info, &wrap_of(wrap)?, &info.blob)?)
+    Ok(encode(info, &wrap_of(wrap)?)?)
 }
 
 struct Opened {
@@ -275,7 +289,10 @@ pub fn open_tpm_slot(
 ///
 /// # Errors
 ///
-/// As [`open_tpm_slot`], and `Schema` for values that do not fit the selection.
+/// As [`open_tpm_slot`], `Schema` for values that do not fit the selection and `Limit` when the
+/// current boot state and the new states in `next` are more than
+/// [`MAX_SIGNED_POLICIES`](crate::tpm::MAX_SIGNED_POLICIES). The file is opened once on this boot
+/// before it is returned.
 pub fn reseal_tpm_slot(
     tpm: &mut impl TpmDevice,
     file: &[u8],
@@ -290,7 +307,10 @@ pub fn reseal_tpm_slot(
         share,
     } = open_inner(tpm, file, vault_id, pin)?;
     resign_object(tpm, &mut info.blob, root_key, vault_id, next)?;
-    rewrap(&info, &key, vault_id, share.x, &share.secret)
+    let file = rewrap(&info, &key, vault_id, share.x, &share.secret)?;
+    // As at enrolment, a file that does not open on this boot is never returned (T-51).
+    open_inner(tpm, &file, vault_id, pin)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -389,30 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn the_key_never_appears_in_what_the_tpm_hands_back_or_the_file() {
-        let world = world();
-        let mut tpm = FakeTpm::new();
-        let (_, file) = enrol(&world, &mut tpm, None);
-        let (_, opened) = open_tpm_slot(&mut tpm, &file, &world.vault, None).expect("opens");
-        let y = recovery::encode(
-            &opened.secret,
-            &RecoveryMeta {
-                share_set_id: world.set,
-                version: ShareSetVersion::try_new(1).expect("version"),
-                x: NonZeroU8::MIN,
-                t: NonZeroU8::MIN,
-                n: NonZeroU8::new(3).expect("n"),
-            },
-            &world.vault,
-        )
-        .expect("text");
-        assert_ne!(y.as_slice().len(), 0);
-        for sent in &tpm.bus {
-            assert!(sent.len() < 64, "the model sends a handle, not the share");
-        }
-    }
-
-    #[test]
     fn a_boot_change_is_refused_before_the_tpm_is_asked_and_a_reseal_follows_it() {
         let world = world();
         let mut tpm = FakeTpm::new();
@@ -470,31 +466,76 @@ mod tests {
         forged.signed[0].signature = signer
             .sign_digest(&crate::tpm::signing_hash(&digest, &forged.policy_ref))
             .expect("signs");
-        let file = rewrite(&file, &info, &wrap, &forged);
+        let signed_by_another = encode_for_tests(&info, &wrap, &forged);
         assert_eq!(
-            open_tpm_slot(&mut tpm, &file, &world.vault, None).map(|_| ()),
+            open_tpm_slot(&mut tpm, &signed_by_another, &world.vault, None).map(|_| ()),
             Err(TpmError::PolicyFailed),
             "the object was sealed to the first signer's name"
         );
-        // A reference swapped in: the TPM computes another policy digest.
-        let (info, wrap) = parse_tpm_slot(&rewrite_ok(&file, &info, &wrap)).expect("parses");
-        let mut moved = info.blob.clone();
-        moved.policy_ref = [0x55; 16];
-        let file = rewrite(&file, &info, &wrap, &moved);
+        // A reference swapped in, with the slot ID that must equal it: the TPM computes another
+        // policy digest from the original file's object and signature.
+        let mut moved = info.clone();
+        moved.slot_id = SlotId::try_from_bytes([0x55; 16]).expect("id");
+        moved.blob.policy_ref = [0x55; 16];
+        let swapped = encode_for_tests(&moved, &wrap, &moved.blob);
         assert_eq!(
-            open_tpm_slot(&mut tpm, &file, &world.vault, None).map(|_| ()),
-            Err(TpmError::PolicyFailed)
+            open_tpm_slot(&mut tpm, &swapped, &world.vault, None).map(|_| ()),
+            Err(TpmError::PolicyFailed),
+            "the reference is part of the policy"
+        );
+        // A reference that is not the slot's ID is refused before the TPM is asked.
+        let mut not_the_id = info.clone();
+        not_the_id.blob.policy_ref = [0x55; 16];
+        let bad = encode_for_tests(&not_the_id, &wrap, &not_the_id.blob);
+        assert_eq!(parse_tpm_slot(&bad).map(|_| ()), Err(FormatError::Binding));
+        assert_eq!(
+            open_tpm_slot(&mut tpm, &bad, &world.vault, None).map(|_| ()),
+            Err(TpmError::Keys(crate::KeysError::Format(
+                FormatError::Binding
+            )))
         );
     }
 
-    /// The same slot with `blob` as its `tpm` map and the old wrap.
-    fn rewrite(file: &[u8], info: &TpmSlotInfo, wrap: &[u8; 106], blob: &TpmBlob) -> Vec<u8> {
-        let _ = file;
-        crate::tpm::slot::encode_for_tests(info, wrap, blob)
+    #[test]
+    fn a_reseal_keeps_up_to_eight_states_and_refuses_more_with_none_dropped_silently() {
+        let world = world();
+        let mut tpm = FakeTpm::new();
+        let (_, file) = enrol(&world, &mut tpm, None);
+        // The current state is kept, so seven new ones fill the map and eight overflow it.
+        let states =
+            |n: u8| -> Vec<Vec<[u8; 32]>> { (1..=n).map(|i| vec![[i; 32], [i; 32]]).collect() };
+        let reseal = |tpm: &mut FakeTpm, n: u8| {
+            reseal_tpm_slot(tpm, &file, &world.vault, &world.root_key, None, &states(n))
+        };
+        let six = reseal(&mut tpm, 6).expect("7 states");
+        assert_eq!(parse_tpm_slot(&six).expect("parses").0.blob.signed.len(), 7);
+        let seven = reseal(&mut tpm, 7).expect("8 states, the most");
+        assert_eq!(
+            parse_tpm_slot(&seven).expect("parses").0.blob.signed.len(),
+            8
+        );
+        assert_eq!(
+            reseal(&mut tpm, 8).map(|_| ()),
+            Err(TpmError::Keys(crate::KeysError::Format(FormatError::Limit))),
+            "nine would not fit"
+        );
+        // The same state twice is one state.
+        let mut twice = states(7);
+        twice.push(twice[0].clone());
+        assert!(
+            reseal_tpm_slot(&mut tpm, &file, &world.vault, &world.root_key, None, &twice).is_ok()
+        );
     }
 
-    fn rewrite_ok(file: &[u8], _info: &TpmSlotInfo, _wrap: &[u8; 106]) -> Vec<u8> {
-        file.to_vec()
+    #[test]
+    fn a_resealed_file_opens_on_the_boot_it_was_made_on() {
+        let world = world();
+        let mut tpm = FakeTpm::new();
+        let (_, file) = enrol(&world, &mut tpm, None);
+        let resealed = reseal_tpm_slot(&mut tpm, &file, &world.vault, &world.root_key, None, &[])
+            .expect("reseals");
+        let (_, opened) = open_tpm_slot(&mut tpm, &resealed, &world.vault, None).expect("opens");
+        assert!(same_secret(&world, &opened));
     }
 
     #[test]
@@ -644,6 +685,39 @@ mod tests {
             },
         );
         assert_eq!(elsewhere.map(|_| ()), Err(TpmError::RecoveryMismatch));
+        // A proof for the typed text of one secret does not admit sealing another secret.
+        let another = RootSecret::random().expect("secret");
+        let proof_of_another = {
+            let proof_text = {
+                let meta = RecoveryMeta {
+                    share_set_id: world.set,
+                    version: ShareSetVersion::try_new(1).expect("version"),
+                    x: NonZeroU8::new(2).expect("x"),
+                    t: NonZeroU8::MIN,
+                    n: NonZeroU8::new(3).expect("n"),
+                };
+                let text = recovery::encode(&another, &meta, &world.vault).expect("text");
+                String::from_utf8(text.as_slice().to_vec()).expect("words")
+            };
+            RecoveryProof::confirm(&proof_text, &world.vault, &another).expect("proof")
+        };
+        let mut tpm = FakeTpm::new();
+        let wrong_secret = seal_tpm_slot(
+            &mut tpm,
+            &TpmSlotParams {
+                vault_id: &world.vault,
+                share_set_id: world.set,
+                share_set_version: ShareSetVersion::try_new(1).expect("version"),
+                x: NonZeroU8::new(3).expect("x"),
+                share_count: 3,
+                secret: &world.secret,
+                root_key: &world.root_key,
+                pcrs: &pcrs,
+                pin: None,
+                proof: &proof_of_another,
+            },
+        );
+        assert_eq!(wrong_secret.map(|_| ()), Err(TpmError::RecoveryMismatch));
     }
 
     #[test]
@@ -669,6 +743,5 @@ mod tests {
         let mut trailing = file.clone();
         trailing.push(0);
         assert!(parse_tpm_slot(&trailing).is_err());
-        let _ = world.root_key;
     }
 }

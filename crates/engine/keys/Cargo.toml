@@ -13,14 +13,17 @@ publish.workspace = true
 # formats, the policy digests and the signer, over a `TpmDevice` trait. Off by default.
 tpm = ["crypthix-crypto/tpm"]
 # The real chip behind that trait, through the ESAPI of libtss2 (tpm2-tss), which a default build
-# and the parsers need not link.
+# and the parsers need not link. Linux only: `--all-features` on another system builds without it.
 tpm-device = ["tpm", "dep:tss-esapi"]
 
 [dependencies]
 crypthix-crypto.workspace = true
 crypthix-types.workspace = true
+
 # No default features: `abstraction` would bring in RustCrypto crates that only crypthix-crypto
-# may use. The session, policy and seal calls come from the ESAPI wrapper alone.
+# may use. The session, policy and seal calls come from the ESAPI wrapper alone. libtss2 is a
+# Linux library, and tss-esapi-sys cannot build on Windows or on Arm macOS.
+[target.'cfg(target_os = "linux")'.dependencies]
 tss-esapi = { version = "7.7.0", default-features = false, optional = true }
 
 [dev-dependencies]

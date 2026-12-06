@@ -1,5 +1,6 @@
 //! The proof that the user holds the recovery text, which enrolment needs (M-16, T-51).
 
+use crypthix_crypto::hash::Hash32;
 use crypthix_crypto::recovery;
 use crypthix_crypto::root_secret::RootSecret;
 use crypthix_types::id::VaultId;
@@ -15,6 +16,7 @@ use crate::tpm::TpmError;
 #[derive(Debug)]
 pub struct RecoveryProof {
     vault_id: VaultId,
+    root_commit: Hash32,
 }
 
 impl RecoveryProof {
@@ -34,7 +36,14 @@ impl RecoveryProof {
         }
         Ok(Self {
             vault_id: *vault_id,
+            root_commit: wanted,
         })
+    }
+
+    /// The root commitment of the secret the typed text gave, which the secret to seal must match.
+    #[must_use]
+    pub(crate) fn root_commit(&self) -> &Hash32 {
+        &self.root_commit
     }
 
     /// The vault the proof is for.

@@ -122,7 +122,8 @@ pub fn open_device_key_file(
             continue;
         }
         let bytes: [u8; 104] = protector.required(-2)?.bytes_exact()?;
-        protector.finish()?;
+        // No AAD covers a key beside -1 and -2, so one is refused (the rule of the key files).
+        only_known(&protector.finish()?, &[])?;
         if wrap.replace(bytes).is_some() {
             return Err(FormatError::Schema.into());
         }
