@@ -48,6 +48,7 @@ fn goes_through_daemon(command: &Command) -> bool {
             | Command::Init { .. }
             | Command::SecretsImport { .. }
             | Command::AgentRun { .. }
+            | Command::DoctorLeaks
     )
 }
 
@@ -74,6 +75,7 @@ pub fn run(
         Command::AgentRun { agent, args } => {
             crate::agent_run::run(agent, args, err).map_err(CliError::Failed)
         }
+        Command::DoctorLeaks => crate::doctor::leaks(out),
         Command::Init { generate } => init(global, /* generated */ *generate, out, err),
         Command::SecretsImport { root, files } => {
             secrets_import(global, root.as_deref(), files, out, err)

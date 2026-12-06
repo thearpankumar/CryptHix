@@ -213,6 +213,10 @@ pub enum Command {
         /// The files, as absolute paths.
         files: Vec<PathBuf>,
     },
+    /// Look for the places copies of protected files can reach outside the vault, and say how to
+    /// close each (A9, M-27). Runs here and reads the machine; it never goes through the daemon
+    /// and opens no protected path.
+    DoctorLeaks,
     /// The usage text.
     Help,
 }
@@ -256,6 +260,9 @@ commands:\n\
   agent feed [<agent>]               what an agent tree asked for, or which agents have asked\n\
   agent add [--polkit] <file>        propose the [[agent]] tables in a file for your policy; shows\n\
                                      them, then asks for presence (passphrase or --polkit)\n\
+  doctor leaks                       where copies of protected files can reach the disk outside the\n\
+                                     vault (swap, editor and agent folders, caches, /tmp), each with\n\
+                                     a fix; reads this machine only, never the daemon or the vault\n\
   review [--polkit]                  say you reviewed what agents changed; secret reads there are\n\
                                      asked about until then (presence: passphrase or --polkit)\n\
   guard learning                     the guard's learning mode: alert-only for 7 days from the first\n\
@@ -319,6 +326,14 @@ fn approve_command(id: &str, answer: &str, polkit: bool) -> Result<Command, CliE
         decision,
         polkit,
     })
+}
+
+/// `doctor leaks`.
+fn doctor_command(rest: &[String]) -> Result<Command, CliError> {
+    match rest {
+        [leaks] if leaks == "leaks" => Ok(Command::DoctorLeaks),
+        _ => Err(usage("doctor takes leaks")),
+    }
 }
 
 /// `agent run <agent> [args...]` and `agent feed [<agent>]`. A run passes every word after the
@@ -620,6 +635,10 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             other => break other.to_owned(),
         }
     };
+    if command == "doctor" {
+        let rest: Vec<String> = iter.cloned().collect();
+        return Ok((global, doctor_command(&rest)?));
+    }
     if command == "agent" {
         let rest: Vec<String> = iter.cloned().collect();
         return Ok((global, agent_command(&rest)?));
@@ -717,7 +736,8 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
 }
 
 /// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
-const COMMANDS: [&str; 19] = [
+const COMMANDS: [&str; 20] = [
+    "doctor",
     "init",
     "put",
     "get",
@@ -844,6 +864,22 @@ mod tests {
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn doctor_leaks_parses_and_nothing_else_does() {
+        assert_eq!(
+            parsed(&["doctor", "leaks"]).expect("p").1,
+            Command::DoctorLeaks
+        );
+        for bad in [
+            &["doctor"][..],
+            &["doctor", "swap"],
+            &["doctor", "leaks", "x"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+        assert!(USAGE.contains("doctor leaks"));
     }
 
     #[test]

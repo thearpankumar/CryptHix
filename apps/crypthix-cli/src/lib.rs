@@ -15,6 +15,7 @@ pub mod args;
 pub mod commands;
 #[cfg(target_os = "linux")]
 pub mod daemon;
+pub mod doctor;
 #[cfg(target_os = "linux")]
 pub use crypthix_vault::epoch;
 #[cfg(target_os = "linux")]

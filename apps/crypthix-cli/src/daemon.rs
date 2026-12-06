@@ -134,6 +134,9 @@ pub fn run(
         Command::Review { polkit } => review(client, *polkit, out),
         Command::Revoke { rule } => revoke(client, *rule, out),
         Command::Guard { canaries } => guard(client, *canaries, out),
+        Command::DoctorLeaks => Err(CliError::Failed(
+            "doctor leaks reads this machine and does not go through the daemon".to_owned(),
+        )),
         Command::AgentRun { .. } => Err(CliError::Failed(
             "agent run starts a program here and does not go through the daemon".to_owned(),
         )),
