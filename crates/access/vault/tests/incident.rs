@@ -103,6 +103,11 @@ fn texts(vault: &HeldVault) -> Vec<String> {
 /// A vault with a clean snapshot (1), clean edits by another identity, an attack by the offender
 /// and the first alert about it. Returns the vault.
 fn attacked(name: &str) -> HeldVault {
+    attacked_in(name).0
+}
+
+/// As [`attacked`], with the folder and the vault's number, to open the vault again.
+fn attacked_in(name: &str) -> (HeldVault, PathBuf, VaultId) {
     let (path, id) = make(name);
     let mut vault = held(&path, &id);
     commit(
@@ -154,7 +159,7 @@ fn attacked(name: &str) -> HeldVault {
             }],
         )
         .expect("freeze");
-    vault
+    (vault, path, id)
 }
 
 fn alert(vault: &mut HeldVault, now: u64, offender: [u8; 32], operation: u8) {
@@ -322,17 +327,46 @@ fn closing_needs_presence_writes_the_report_and_frees_the_holds() {
     assert_eq!((vault.summary(), texts(&vault)), again);
 }
 
+/// The summary an emergency rotation or a rotation of an incident's own action writes.
+fn rotation_of(vault: &mut HeldVault, now: u64, program: [u8; 32]) {
+    vault
+        .apply_responses(
+            now,
+            &[Response {
+                operation: crypthix_log::OP_RESPONSE_ROTATE,
+                program,
+                path: [0; 32],
+                tree: Vec::new(),
+            }],
+        )
+        .expect("rotates");
+}
+
 #[test]
 fn the_report_names_the_actions_the_log_shows_after_the_incident_opened() {
     let mut vault = attacked("actions");
     let id = vault.incident_open_due(NOW + 3_200).unwrap()[0];
-    assert_eq!(vault.incident_detail(id).unwrap().actions, 0);
+    assert_eq!(vault.incident_detail(id, NOW + 5_000).unwrap().actions, 0);
     let rolled = vault
         .rollback(NOW + 4_000, &request(Scope::Affected))
         .expect("rolls back");
     assert!(rolled.root_seq.is_some());
-    vault.rotate(NOW + 4_100).expect("rotates");
-    let detail = vault.incident_detail(id).unwrap();
+    // A rotation that is nobody's response to the incident (the schedule, a caller) says nothing
+    // of it, and another program's rollback is no action of this incident.
+    vault.rotate(NOW + 4_050).expect("rotates");
+    freeze(&mut vault, NOW + 4_055, [0x42; 32]);
+    let mut other = request(Scope::Vault);
+    other.offender = [0x42; 32];
+    vault
+        .rollback(NOW + 4_060, &other)
+        .expect("another program's rollback is made");
+    assert_eq!(
+        vault.incident_detail(id, NOW + 5_000).unwrap().actions,
+        ACTION_ROLLBACK,
+        "a plain rotation and another program's rollback are no actions of the incident"
+    );
+    rotation_of(&mut vault, NOW + 4_100, OFFENDER);
+    let detail = vault.incident_detail(id, NOW + 5_000).unwrap();
     assert_eq!(detail.actions, ACTION_ROLLBACK | ACTION_ROTATE);
     assert_eq!(detail.action_seqs.len(), 2);
     assert!(detail.action_seqs.iter().all(|seq| *seq > id));
@@ -341,20 +375,14 @@ fn the_report_names_the_actions_the_log_shows_after_the_incident_opened() {
         .unwrap();
     assert_eq!(closed.report.actions, ACTION_ROLLBACK | ACTION_ROTATE);
     assert_eq!(closed.report.action_seqs, detail.action_seqs);
-    // Another program's rollback is no action of this incident.
-    let mut other = request(Scope::Affected);
-    other.offender = [0x42; 32];
-    let _ = other;
 }
 
 #[test]
 fn the_timeline_lists_entries_by_number_and_the_tree_by_hash_and_never_a_path() {
     let mut vault = attacked("timeline");
-    let (path, id) = make("timeline-unused");
-    let _ = (path, id);
     alert(&mut vault, NOW + 3_150, OFFENDER, 14);
     let id = vault.incident_open_due(NOW + 3_200).unwrap()[0];
-    let detail = vault.incident_detail(id).unwrap();
+    let detail = vault.incident_detail(id, NOW + 5_000).unwrap();
     assert_ne!(detail.timeline.len(), 0);
     assert!(detail.timeline.windows(2).all(|w| w[0].seq < w[1].seq));
     assert!(

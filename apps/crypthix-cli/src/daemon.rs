@@ -423,7 +423,7 @@ fn incident(
                 &format!(
                     "incident {id} closed: the log holds its report (entry {}), actions taken: {}\n",
                     number(&a, "entry"),
-                    crate::commands::action_words(number(&a, "actions")),
+                    crypthix_log::action_words(u8::try_from(number(&a, "actions")).unwrap_or(0)),
                 ),
             )
         }

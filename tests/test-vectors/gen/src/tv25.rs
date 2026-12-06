@@ -692,6 +692,30 @@ fn incident_tests() -> Vec<TestCase> {
             incident_open(&[(-6, uint(0))], &[]),
         ),
         case(
+            "no alert counted",
+            "Shape",
+            "Schema",
+            incident_open(&[(-5, uint(0))], &[]),
+        ),
+        case(
+            "a pinned snapshot of 0",
+            "Shape",
+            "Schema",
+            incident_open(&[(-7, uint(0))], &[]),
+        ),
+        case(
+            "no first anomaly",
+            "Shape",
+            "Schema",
+            incident_open(&[], &[-4]),
+        ),
+        case(
+            "no alert count",
+            "Shape",
+            "Schema",
+            incident_open(&[], &[-5]),
+        ),
+        case(
             "an offender of 31 bytes",
             "Shape",
             "Schema",
@@ -747,7 +771,7 @@ pub(crate) fn set() -> VectorSet {
         seed: None,
         extra: vec![(
             "limits",
-            "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1), and of a kind 11 entry (an incident opened: a trigger 1 or 2, the offender, a first anomaly and alerts from 1, a clean snapshot and a pin from 1 when named; or closed: the incident, presence 1 or 2, at most 15 as the set of actions, at most 16 entries strictly increasing and after the incident) and of a kind 12 entry (a rollback: the snapshot from 1, the scope 1 or 2, presence 1 or 2, the counts, at most 32 flagged path hashes no more than the count, the offender and the pinned snapshot)",
+            "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1), and of a kind 11 entry (an incident opened: a trigger 1 or 2, the offender, a first anomaly and a count of alerts, both from 1, a clean snapshot and a pin from 1 when named; or closed: the incident, presence 1 or 2, at most 15 as the set of actions, at most 16 entries strictly increasing and after the incident) and of a kind 12 entry (a rollback: the snapshot from 1, the scope 1 or 2, presence 1 or 2, the counts, at most 32 flagged path hashes no more than the count, the offender and the pinned snapshot)",
         )],
         notes: vec![
             (

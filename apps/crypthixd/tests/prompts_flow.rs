@@ -995,9 +995,9 @@ fn the_flush_opens_an_incident_for_a_freeze_the_log_shows_and_for_nothing_else()
         !open_incidents(&shared, 1_700_001_200),
         "and a second look opens none"
     );
-    let guard = shared.lock().expect("lock");
+    let mut guard = shared.lock().expect("lock");
     let list = guard
-        .as_ref()
+        .as_mut()
         .expect("vault")
         .incidents(1_700_001_300)
         .expect("lists");
@@ -1040,7 +1040,7 @@ fn a_close_asks_the_log_first_then_presence_and_writes_only_with_it() {
     let incident = shared
         .lock()
         .expect("lock")
-        .as_ref()
+        .as_mut()
         .expect("vault")
         .incidents(1_700_001_200)
         .expect("lists")[0]
@@ -1087,8 +1087,8 @@ fn a_close_asks_the_log_first_then_presence_and_writes_only_with_it() {
     assert!(reply.ok, "{reply:?}");
     assert_eq!(asked, 1);
     {
-        let guard = shared.lock().expect("lock");
-        let vault = guard.as_ref().expect("vault");
+        let mut guard = shared.lock().expect("lock");
+        let vault = guard.as_mut().expect("vault");
         let closed = vault.incidents(1_700_002_300).expect("lists")[0]
             .closed
             .clone()

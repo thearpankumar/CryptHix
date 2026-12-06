@@ -12,9 +12,7 @@ use crypthix_api::internal::{HolderReply, MAX_TEXT};
 use crypthix_api::presence::PolkitSubject;
 use crypthix_api::request::{ErrorCode, Field, hash_hex};
 use crypthix_guard::incident::MAX_TIMELINE;
-use crypthix_log::{
-    ACTION_REVOKE, ACTION_ROLLBACK, ACTION_ROTATE, ACTION_UNFREEZE, KIND_GUARD_ALERT, Trigger,
-};
+use crypthix_log::{KIND_GUARD_ALERT, Trigger, action_words};
 use crypthix_vault::held::Summary;
 use crypthix_vault::incident::{IncidentDetail, IncidentInfo};
 
@@ -53,26 +51,6 @@ fn trigger_word(trigger: Trigger) -> &'static str {
     match trigger {
         Trigger::Freeze => "a freeze",
         Trigger::Alerts => "alerts",
-    }
-}
-
-/// The names of the actions in a report's bits.
-pub(crate) fn action_words(actions: u8) -> String {
-    let all = [
-        (ACTION_ROLLBACK, "rollback"),
-        (ACTION_ROTATE, "rotate"),
-        (ACTION_REVOKE, "revoke"),
-        (ACTION_UNFREEZE, "unfreeze"),
-    ];
-    let words: Vec<&str> = all
-        .iter()
-        .filter(|(bit, _)| actions & bit != 0)
-        .map(|(_, word)| *word)
-        .collect();
-    if words.is_empty() {
-        "none".to_owned()
-    } else {
-        words.join(", ")
     }
 }
 
@@ -156,6 +134,7 @@ fn show_reply(detail: &IncidentDetail) -> HolderReply {
         field("clean", Field::Int(open.clean.unwrap_or(0))),
         field("pinned", Field::Int(open.pinned.unwrap_or(0))),
         field("actions", Field::Int(u64::from(detail.actions))),
+        field("vault_frozen", Field::Bool(detail.vault_frozen)),
         field("text", Field::Str(detail_text(detail))),
     ])
 }
@@ -169,16 +148,21 @@ pub(crate) fn serve_incident(
 ) -> bool {
     match cmd {
         IncidentCmd::List(reply) => {
-            let Some((result, behind)) = with_vault(vault, |v| (v.incidents(now()), v.is_behind()))
-            else {
+            let Some((result, behind)) = with_vault(vault, |v| {
+                (
+                    v.incidents(now()).map(|l| (l, v.incidents_withheld())),
+                    v.is_behind(),
+                )
+            }) else {
                 let _ = reply.send(unusable());
                 return false;
             };
             let _ = reply.send(result.map_or_else(
                 |error| from_vault_error(&error),
-                |list| {
+                |(list, withheld)| {
                     success(vec![
                         field("count", Field::Int(list.len() as u64)),
+                        field("withheld", Field::Int(withheld as u64)),
                         field("lines", Field::Str(list_text(&list))),
                     ])
                 },
@@ -186,9 +170,9 @@ pub(crate) fn serve_incident(
             !behind
         }
         IncidentCmd::Show { incident, reply } => {
-            let Some((result, behind)) =
-                with_vault(vault, |v| (v.incident_detail(incident), v.is_behind()))
-            else {
+            let Some((result, behind)) = with_vault(vault, |v| {
+                (v.incident_detail(incident, now()), v.is_behind())
+            }) else {
                 let _ = reply.send(unusable());
                 return false;
             };
@@ -248,9 +232,9 @@ pub fn close_incident(
     at: u64,
     present: &mut dyn FnMut() -> Result<crypthix_log::Presence, String>,
 ) -> Option<(HolderReply, bool)> {
-    match with_vault(vault, |v| v.incident_detail(incident))? {
+    match with_vault(vault, |v| v.incident_info(incident, at))? {
         Err(error) => return Some((from_vault_error(&error), false)),
-        Ok(detail) if detail.info.closed.is_some() => {
+        Ok(info) if info.closed.is_some() => {
             return Some((
                 fail(
                     ErrorCode::Refused,
@@ -320,19 +304,6 @@ mod tests {
         let text = list_text(&many);
         assert!(text.len() <= MAX_TEXT, "{}", text.len());
         assert!(text.contains(" more not listed"), "{text}");
-    }
-
-    #[test]
-    fn the_words_of_the_actions_follow_the_bits() {
-        assert_eq!(action_words(0), "none");
-        assert_eq!(
-            action_words(ACTION_ROLLBACK | ACTION_UNFREEZE),
-            "rollback, unfreeze"
-        );
-        assert_eq!(
-            action_words(ACTION_ROLLBACK | ACTION_ROTATE | ACTION_REVOKE | ACTION_UNFREEZE),
-            "rollback, rotate, revoke, unfreeze"
-        );
     }
 
     #[test]

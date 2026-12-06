@@ -54,6 +54,28 @@ pub const ACTION_UNFREEZE: u8 = 8;
 /// Every bit an `actions` field may hold.
 pub const ACTIONS_ALL: u8 = 15;
 
+/// The names of the actions in a report's bits, in the order of the bits: `none` for no bit.
+/// One list for the key holder, the command line and the editor's view, so they cannot drift.
+#[must_use]
+pub fn action_words(actions: u8) -> String {
+    let all = [
+        (ACTION_ROLLBACK, "rollback"),
+        (ACTION_ROTATE, "rotate"),
+        (ACTION_REVOKE, "revoke"),
+        (ACTION_UNFREEZE, "unfreeze"),
+    ];
+    let words: Vec<&str> = all
+        .iter()
+        .filter(|(bit, _)| actions & bit != 0)
+        .map(|(_, word)| *word)
+        .collect();
+    if words.is_empty() {
+        "none".to_owned()
+    } else {
+        words.join(", ")
+    }
+}
+
 /// An incident that was opened.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IncidentOpen {
@@ -63,7 +85,7 @@ pub struct IncidentOpen {
     pub offender: [u8; 32],
     /// When the incident's first anomaly began, Unix seconds (from 1).
     pub first_anomaly: u64,
-    /// How many anomalies of the guard the incident held when it was opened.
+    /// How many anomalies of the guard the incident held when it was opened, from 1.
     pub alerts: u64,
     /// The suggested clean snapshot (U3), when one was known.
     pub clean: Option<u64>,
@@ -146,7 +168,11 @@ impl IncidentRecord {
     fn check(&self) -> Result<(), FormatError> {
         match self {
             Self::Open(open) => {
-                if open.first_anomaly == 0 || open.clean == Some(0) || open.pinned == Some(0) {
+                if open.first_anomaly == 0
+                    || open.alerts == 0
+                    || open.clean == Some(0)
+                    || open.pinned == Some(0)
+                {
                     return Err(FormatError::Schema);
                 }
             }
@@ -268,6 +294,51 @@ mod tests {
             let bytes = record.encode().expect("encodes");
             assert_eq!(IncidentRecord::decode(&bytes).expect("decodes"), record);
         }
+    }
+
+    #[test]
+    fn an_open_record_needs_an_alert_a_first_anomaly_and_snapshots_from_one() {
+        let IncidentRecord::Open(base) = open() else {
+            unreachable!()
+        };
+        for broken in [
+            IncidentOpen {
+                alerts: 0,
+                ..base.clone()
+            },
+            IncidentOpen {
+                first_anomaly: 0,
+                ..base.clone()
+            },
+            IncidentOpen {
+                clean: Some(0),
+                ..base.clone()
+            },
+            IncidentOpen {
+                pinned: Some(0),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                IncidentRecord::Open(broken).encode(),
+                Err(FormatError::Schema)
+            );
+        }
+        let one = IncidentOpen { alerts: 1, ..base };
+        assert!(IncidentRecord::Open(one).encode().is_ok());
+    }
+
+    #[test]
+    fn the_action_words_follow_the_bits() {
+        assert_eq!(action_words(0), "none");
+        assert_eq!(
+            action_words(ACTION_ROLLBACK | ACTION_UNFREEZE),
+            "rollback, unfreeze"
+        );
+        assert_eq!(
+            action_words(ACTIONS_ALL),
+            "rollback, rotate, revoke, unfreeze"
+        );
     }
 
     #[test]

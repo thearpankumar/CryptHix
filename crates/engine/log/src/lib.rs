@@ -45,7 +45,7 @@ pub use error::{Cause, LogError};
 pub use guard_state::{GuardState, MAX_EXCEPTIONS};
 pub use incident_record::{
     ACTION_REVOKE, ACTION_ROLLBACK, ACTION_ROTATE, ACTION_UNFREEZE, ACTIONS_ALL, IncidentClose,
-    IncidentOpen, IncidentRecord, MAX_ACTION_SEQS, Trigger,
+    IncidentOpen, IncidentRecord, MAX_ACTION_SEQS, Trigger, action_words,
 };
 pub use kind::{
     Class, KIND_APPROVAL, KIND_COMMIT, KIND_GUARD_ALERT, KIND_INCIDENT, KIND_POLICY_CHANGE,

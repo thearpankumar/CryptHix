@@ -6,11 +6,13 @@ use std::ops::ControlFlow;
 
 use crypthix_core::table::SnapshotEntry;
 use crypthix_core::write::Change;
-use crypthix_guard::incident::{MAX_TIMELINE, RETENTION_SECS, Why, hold_reference, opens};
+use crypthix_guard::incident::{
+    MAX_SCAN_EVENTS, MAX_TALLIES, MAX_TIMELINE, RETENTION_SECS, Why, hold_reference, is_due, opens,
+};
 use crypthix_log::{
     ACTION_REVOKE, ACTION_ROLLBACK, ACTION_ROTATE, ACTION_UNFREEZE, AdminRecord, DenySummary,
     Draft, Entry, IncidentClose, IncidentOpen, IncidentRecord, KIND_APPROVAL, KIND_GUARD_ALERT,
-    KIND_INCIDENT, KIND_RESTORE, KIND_ROTATE, MAX_ACTION_SEQS, OP_RESPONSE_FREEZE_TREE,
+    KIND_INCIDENT, KIND_RESTORE, MAX_ACTION_SEQS, OP_RESPONSE_FREEZE_TREE,
     OP_RESPONSE_FREEZE_VAULT, OP_RESPONSE_REVOKE, OP_RESPONSE_ROTATE, Presence, ProtectedAction,
     RestoreRecord, Trigger,
 };
@@ -80,6 +82,9 @@ pub struct IncidentDetail {
     pub actions: u8,
     /// The log entries that made them, oldest first, at most 16.
     pub action_seqs: Vec<u64>,
+    /// Whether the log shows the offender's freeze reaching the whole vault (operation 23) with
+    /// no lifting of the vault's freeze after it: the unfreeze that matters is the vault's.
+    pub vault_frozen: bool,
 }
 
 /// How far before an incident's first anomaly an entry may lie and still belong to its timeline
@@ -149,13 +154,6 @@ fn event_of(entry: &Entry) -> Option<Event> {
 }
 
 impl Index {
-    fn open_now(&self) -> usize {
-        self.incidents
-            .values()
-            .filter(|info| info.closed.is_none())
-            .count()
-    }
-
     fn covers(&self, summary: &DenySummary) -> bool {
         self.incidents.values().any(|info| {
             info.closed.is_none()
@@ -217,8 +215,9 @@ impl Index {
         }
     }
 
-    /// Drops closed incidents past the window and all but the newest [`MAX_CLOSED`] (M-49). An
-    /// open incident is never dropped: it holds snapshots.
+    /// Drops closed incidents past the window and all but the newest [`MAX_CLOSED`] (M-49), and
+    /// the anomalies that no one has added to for as long as the window and all but the newest
+    /// [`MAX_TALLIES`] offenders. An open incident is never dropped: it holds snapshots.
     fn prune(&mut self, now: u64) {
         let cutoff = now.saturating_sub(RETENTION_SECS);
         self.incidents
@@ -232,10 +231,25 @@ impl Index {
         for id in closed.iter().take(closed.len().saturating_sub(MAX_CLOSED)) {
             self.incidents.remove(id);
         }
+        self.tally.retain(|_, tally| tally.last_until >= cutoff);
+        if self.tally.len() > MAX_TALLIES {
+            let mut seen: Vec<(u64, [u8; 32])> = self
+                .tally
+                .iter()
+                .map(|(key, tally)| (tally.last_until, *key))
+                .collect();
+            seen.sort_unstable();
+            for (_, key) in seen.iter().take(seen.len() - MAX_TALLIES) {
+                self.tally.remove(key);
+            }
+        }
     }
 
-    /// Reads the log newest first back to what was scanned (or, for a new index, back to the
-    /// retention window) and applies what it finds oldest first.
+    /// Reads the log newest first back to what was scanned and applies what it finds oldest
+    /// first. A new index reads the whole chain: an open incident is found whatever its age, since
+    /// it holds snapshots, and the walk never stops on an entry's time, which is its writer's
+    /// clock (AS-8). What it keeps is bounded: every incident entry, and the newest
+    /// [`MAX_SCAN_EVENTS`] anomalies inside the window.
     fn refresh(
         &mut self,
         backend: &dyn Backend,
@@ -244,21 +258,26 @@ impl Index {
     ) -> Result<(), VaultError> {
         let head = head_seq(opened);
         if head == self.scanned {
+            self.prune(now);
             return Ok(());
         }
-        let cutoff = if self.scanned == 0 {
-            now.saturating_sub(RETENTION_SECS)
-        } else {
-            0
-        };
+        let cutoff = now.saturating_sub(RETENTION_SECS);
         let scanned = self.scanned;
         let mut found: Vec<Event> = Vec::new();
+        let mut anomalies = 0_usize;
         walk_chain_until(backend, opened, &mut |entry| {
-            if entry.seq.get() <= scanned || entry.time < cutoff {
+            if entry.seq.get() <= scanned {
                 return ControlFlow::Break(());
             }
-            if let Some(event) = event_of(entry) {
-                found.push(event);
+            match event_of(entry) {
+                Some(Event::Anomaly(_)) if entry.time < cutoff || anomalies >= MAX_SCAN_EVENTS => {}
+                Some(event) => {
+                    if matches!(event, Event::Anomaly(_)) {
+                        anomalies += 1;
+                    }
+                    found.push(event);
+                }
+                None => {}
             }
             ControlFlow::Continue(())
         })?;
@@ -268,6 +287,34 @@ impl Index {
         self.scanned = head;
         self.prune(now);
         Ok(())
+    }
+
+    /// The incident `id` as the index has it, whatever its state.
+    fn info(&self, id: u64) -> Result<&IncidentInfo, VaultError> {
+        self.incidents
+            .get(&id)
+            .ok_or_else(|| VaultError::NotFound(format!("no incident {id} in the log")))
+    }
+
+    /// How many incidents are open and how many of those alerts alone opened.
+    fn open_counts(&self) -> (usize, usize) {
+        let open = self.incidents.values().filter(|i| i.closed.is_none());
+        let alerts = open
+            .clone()
+            .filter(|info| info.open.trigger == Trigger::Alerts)
+            .count();
+        (open.count(), alerts)
+    }
+
+    /// How many offenders have what an incident needs and have none, because of the limits.
+    fn withheld(&self) -> usize {
+        let (open, alerts) = self.open_counts();
+        self.tally
+            .values()
+            .filter(|t| {
+                is_due(t.froze, t.anomalies) && opens(t.froze, t.anomalies, open, alerts).is_none()
+            })
+            .count()
     }
 }
 
@@ -340,31 +387,38 @@ fn open_due(
 ) -> Result<Vec<u64>, VaultError> {
     need_snapshots(&opened.ctx)?;
     index.refresh(backend, opened, now)?;
-    let mut ordered: Vec<([u8; 32], u64, Why)> = Vec::new();
-    let mut open_now = index.open_now();
-    let mut tallies: Vec<(&[u8; 32], &Tally)> = index.tally.iter().collect();
-    tallies.sort_by_key(|(key, tally)| (tally.first, **key));
-    for (key, tally) in tallies {
-        if let Some(why) = opens(tally.froze, tally.anomalies, open_now) {
-            ordered.push((*key, tally.first, why));
-            open_now += 1;
-        }
-    }
+    let mut ordered: Vec<[u8; 32]> = index
+        .tally
+        .iter()
+        .filter(|(_, tally)| is_due(tally.froze, tally.anomalies))
+        .map(|(key, _)| *key)
+        .collect();
+    ordered.sort_by_key(|key| (index.tally.get(key).map_or(0, |t| t.first), *key));
     let mut ids = Vec::new();
-    for (key, first, why) in ordered {
+    for key in ordered {
         let Some(tally) = index.tally.get(&key) else {
             continue;
         };
-        let clean = crate::rollback::clean_point(backend, opened, &key)
-            .ok()
-            .map(|point| point.snapshot.seq);
+        let (open_now, open_alerts) = index.open_counts();
+        let Some(why) = opens(tally.froze, tally.anomalies, open_now, open_alerts) else {
+            continue;
+        };
+        // Only a snapshot that is not there (nothing before the first anomaly, or a record that
+        // does not verify, which no rollback could use either) leaves the suggestion out: any
+        // other error is returned, so the next flush looks again, since the entry cannot be
+        // changed once it is written.
+        let clean = match crate::rollback::clean_point(backend, opened, &key) {
+            Ok(point) => Some(point.snapshot.seq),
+            Err(VaultError::NotFound(_) | VaultError::Damage(_)) => None,
+            Err(error) => return Err(error),
+        };
         let record = IncidentOpen {
             trigger: match why {
                 Why::Freeze => Trigger::Freeze,
                 Why::Alerts => Trigger::Alerts,
             },
             offender: key,
-            first_anomaly: first.max(1),
+            first_anomaly: tally.first.max(1),
             alerts: tally.anomalies,
             clean,
             pinned: tally.pinned,
@@ -401,11 +455,16 @@ fn open_due(
 
 /// What one entry is to an incident: its operation and count when it is an alert, and the action
 /// it shows when it is one. `None` for an entry that has nothing to do with the incident.
+///
+/// A rotation is credited only when the log says one was made as a response: an emergency
+/// rotation of the playbook or the rotation of the incident's own action, both kind 8 summaries
+/// of operation 24 (a scheduled or a called rotation says nothing of the incident). A revocation
+/// is credited for a summary of operation 25 that names the offender.
 fn classify(
     entry: &Entry,
     id: u64,
     offender: &[u8; 32],
-    closed: Option<&Closed>,
+    closed: Option<u64>,
     tree: &mut BTreeSet<[u8; 32]>,
 ) -> Option<(u8, u64, u8)> {
     let seq = entry.seq.get();
@@ -413,23 +472,28 @@ fn classify(
     match entry.kind {
         KIND_GUARD_ALERT => {
             let summary = DenySummary::decode(&entry.details).ok()?;
-            if !is_anomaly_of(offender, &summary.program, &summary.tree, summary.operation) {
+            let of_offender =
+                is_anomaly_of(offender, &summary.program, &summary.tree, summary.operation);
+            if seq > id && summary.operation == OP_RESPONSE_ROTATE {
+                action = ACTION_ROTATE;
+            } else if !of_offender {
                 return None;
             }
             operation = summary.operation;
             count = summary.count;
-            tree.insert(summary.program);
-            tree.extend(summary.tree.iter().copied());
-            if seq > id {
-                action = match summary.operation {
-                    OP_RESPONSE_ROTATE => ACTION_ROTATE,
-                    OP_RESPONSE_REVOKE => ACTION_REVOKE,
-                    _ => 0,
-                };
+            if of_offender {
+                tree.insert(summary.program);
+                tree.extend(summary.tree.iter().copied());
+                if seq > id && summary.operation == OP_RESPONSE_REVOKE {
+                    action = ACTION_REVOKE;
+                }
+                while tree.len() > MAX_TREE {
+                    tree.pop_last();
+                }
             }
         }
         KIND_INCIDENT => {
-            if seq != id && closed.is_none_or(|c| c.seq != seq) {
+            if seq != id && closed != Some(seq) {
                 return None;
             }
         }
@@ -440,7 +504,6 @@ fn classify(
             }
             action = ACTION_ROLLBACK;
         }
-        KIND_ROTATE if seq > id => action = ACTION_ROTATE,
         KIND_APPROVAL if seq > id => {
             let approval = AdminRecord::decode(&entry.details).ok()?;
             if approval.action != ProtectedAction::Unfreeze
@@ -455,88 +518,80 @@ fn classify(
     Some((operation, count, action))
 }
 
+/// The programs of an incident's tree a view lists, the smallest hashes.
+const MAX_TREE: usize = 32;
+
+/// One incident's timeline, tree and actions, in one walk of the log from the head back to just
+/// before the incident's first anomaly. Each entry is classified as it is read and only what
+/// belongs to the incident is kept, bounded by the timeline limit, so the memory of a view does
+/// not follow the log (M-49). The walk stops at an entry before the incident's own whose time
+/// lies more than [`SLACK_SECS`] before the first anomaly; an entry's time is its writer's clock
+/// (AS-8), so that cut only shortens the part of the timeline that came before the incident and
+/// never an action, which is always after it.
 fn detail_of(
     backend: &dyn Backend,
     opened: &Opened,
-    id: u64,
+    info: &IncidentInfo,
 ) -> Result<IncidentDetail, VaultError> {
-    let mut found: Vec<Entry> = Vec::new();
-    let mut open: Option<(u64, IncidentOpen)> = None;
-    let mut closed: Option<Closed> = None;
-    walk_chain_until(backend, opened, &mut |entry| {
-        let seq = entry.seq.get();
-        if let Some((_, record)) = &open {
-            if entry.time + SLACK_SECS < record.first_anomaly {
-                return ControlFlow::Break(());
-            }
-        } else if seq < id {
-            return ControlFlow::Break(());
-        }
-        if entry.kind == KIND_INCIDENT {
-            match IncidentRecord::decode(&entry.details) {
-                Ok(IncidentRecord::Open(record)) if seq == id => open = Some((entry.time, record)),
-                Ok(IncidentRecord::Close(report)) if report.incident == id => {
-                    closed = Some(Closed {
-                        seq,
-                        time: entry.time,
-                        report,
-                    });
-                }
-                _ => {}
-            }
-        }
-        found.push(entry.clone());
-        ControlFlow::Continue(())
-    })?;
-    let Some((time, record)) = open else {
-        return Err(VaultError::NotFound(format!("no incident {id} in the log")));
-    };
-    found.reverse();
-    let offender = record.offender;
-    let mut timeline = Vec::new();
+    let id = info.id;
+    let offender = info.open.offender;
+    let closed_at = info.closed.as_ref().map(|c| c.seq);
+    let mut newest_first: Vec<TimelineEntry> = Vec::new();
     let mut tree: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut actions = 0_u8;
     let mut action_seqs: Vec<u64> = Vec::new();
-    for entry in &found {
+    let mut lifted = false;
+    let mut vault_frozen: Option<bool> = None;
+    walk_chain_until(backend, opened, &mut |entry| {
         let seq = entry.seq.get();
-        let Some((operation, count, action)) =
-            classify(entry, id, &offender, closed.as_ref(), &mut tree)
+        if seq < id && entry.time.saturating_add(SLACK_SECS) < info.open.first_anomaly {
+            return ControlFlow::Break(());
+        }
+        let Some((operation, count, action)) = classify(entry, id, &offender, closed_at, &mut tree)
         else {
-            continue;
+            return ControlFlow::Continue(());
         };
+        if action == ACTION_UNFREEZE
+            && AdminRecord::decode(&entry.details).is_ok_and(|a| a.subject_program.is_none())
+        {
+            lifted = true;
+        }
+        if operation == OP_RESPONSE_FREEZE_VAULT && vault_frozen.is_none() {
+            vault_frozen = Some(!lifted);
+        }
         if action != 0 {
             actions |= action;
-            if action_seqs.len() < MAX_ACTION_SEQS {
-                action_seqs.push(seq);
-            }
+            // The oldest sixteen: this walk is newest first.
+            let at = action_seqs.partition_point(|n| *n < seq);
+            action_seqs.insert(at, seq);
+            action_seqs.truncate(MAX_ACTION_SEQS);
         }
-        timeline.push(TimelineEntry {
-            seq,
-            time: entry.time,
-            kind: entry.kind,
-            operation,
-            count,
-        });
-    }
-    if timeline.len() > MAX_TIMELINE {
-        timeline.drain(..timeline.len() - MAX_TIMELINE);
-    }
+        if newest_first.len() < MAX_TIMELINE {
+            newest_first.push(TimelineEntry {
+                seq,
+                time: entry.time,
+                kind: entry.kind,
+                operation,
+                count,
+            });
+        }
+        ControlFlow::Continue(())
+    })?;
+    newest_first.reverse();
     Ok(IncidentDetail {
-        info: IncidentInfo {
-            id,
-            time,
-            open: record,
-            closed,
-        },
-        timeline,
-        tree: tree.into_iter().take(32).collect(),
+        info: info.clone(),
+        timeline: newest_first,
+        tree: tree.into_iter().collect(),
         actions,
         action_seqs,
+        vault_frozen: vault_frozen.unwrap_or(false),
     })
 }
 
+#[allow(clippy::too_many_arguments, reason = "one commit's parts")]
 fn close(
     opened: &mut Opened,
+    index: &mut Index,
     lock: &WriterLock,
     backend: &dyn Backend,
     fs: &dyn Fs,
@@ -550,14 +605,14 @@ fn close(
         ));
     }
     need_snapshots(&opened.ctx)?;
-    let detail = detail_of(backend, opened, id)?;
-    if detail.info.closed.is_some() {
+    index.refresh(backend, opened, now)?;
+    let info = index.info(id)?.clone();
+    if info.closed.is_some() {
         return Err(VaultError::Refused(format!(
             "incident {id} is already closed"
         )));
     }
-    let mut index = Index::default();
-    index.refresh(backend, opened, now)?;
+    let detail = detail_of(backend, opened, &info)?;
     let report = IncidentClose {
         incident: id,
         presence,
@@ -573,11 +628,11 @@ fn close(
             continue;
         }
         // Another open incident that needs the snapshot takes the hold over.
-        let heir = index.incidents.values().find(|info| {
-            info.closed.is_none()
-                && info.id != id
-                && (info.open.clean == Some(hold.seq.get())
-                    || info.open.pinned == Some(hold.seq.get()))
+        let heir = index.incidents.values().find(|other| {
+            other.closed.is_none()
+                && other.id != id
+                && (other.open.clean == Some(hold.seq.get())
+                    || other.open.pinned == Some(hold.seq.get()))
         });
         if let Some(heir) = heir {
             kept.push(SnapshotHold {
@@ -597,19 +652,28 @@ fn close(
         draft_of(&IncidentRecord::Close(report.clone()))?,
         &new_lock,
     )?;
-    Ok(Closed {
+    let closed = Closed {
         seq,
         time: now,
         report,
-    })
+    };
+    index.apply(Event::Close {
+        seq,
+        time: now,
+        report: closed.report.clone(),
+    });
+    Ok(closed)
 }
 
 impl crate::held::HeldVault {
     /// Opens the incidents the log's guard entries call for: a freeze, or at least
     /// [`ALERT_THRESHOLD`](crypthix_guard::incident::ALERT_THRESHOLD) anomalies of one program or
-    /// tree that no open incident covers, with at most [`MAX_OPEN`](crypthix_guard::incident::MAX_OPEN) open at once. Each opens in
-    /// one commit with its entry and the holds on its clean snapshot and its pin. Returns the
-    /// numbers opened. Only the signed log decides: nothing a caller says takes part.
+    /// tree that no open incident covers, with at most
+    /// [`MAX_OPEN`](crypthix_guard::incident::MAX_OPEN) open at once and at most
+    /// [`MAX_OPEN_ALERTS`](crypthix_guard::incident::MAX_OPEN_ALERTS) of those opened by alerts
+    /// alone. Each opens in one commit with its entry and the holds on its clean snapshot and its
+    /// pin. Returns the numbers opened. Only the signed log decides: nothing a caller says takes
+    /// part.
     ///
     /// # Errors
     ///
@@ -630,16 +694,46 @@ impl crate::held::HeldVault {
         result
     }
 
-    /// The incidents of the retention window (90 days), newest first.
+    /// The incidents of the retention window (90 days), newest first. Open ones are listed
+    /// whatever their age. The index is kept between calls, so a call reads only the entries
+    /// written since the one before; the first reads the whole log.
     ///
     /// # Errors
     ///
     /// [`VaultError`] as for a walk of the log.
-    pub fn incidents(&self, now: u64) -> Result<Vec<IncidentInfo>, VaultError> {
+    pub fn incidents(&mut self, now: u64) -> Result<Vec<IncidentInfo>, VaultError> {
         self.check_current()?;
-        let mut index = Index::default();
-        index.refresh(&self.backend, &self.opened, now)?;
-        Ok(index.incidents.into_values().rev().collect())
+        self.incident_index
+            .refresh(&self.backend, &self.opened, now)?;
+        Ok(self
+            .incident_index
+            .incidents
+            .values()
+            .rev()
+            .cloned()
+            .collect())
+    }
+
+    /// How many offenders have an incident's due (a freeze, or enough anomalies) and none was
+    /// opened because the limits of open incidents are reached (T-75, M-49): what the owner is
+    /// told, since the incident that would show them is not there.
+    #[must_use]
+    pub fn incidents_withheld(&self) -> usize {
+        self.incident_index.withheld()
+    }
+
+    /// One incident as the index shows it, with no walk of the log: what a request to act on an
+    /// incident checks before it asks for presence.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]; `NotFound` for a number that opened no incident, as far as the retention
+    /// window shows.
+    pub fn incident_info(&mut self, id: u64, now: u64) -> Result<IncidentInfo, VaultError> {
+        self.check_current()?;
+        self.incident_index
+            .refresh(&self.backend, &self.opened, now)?;
+        self.incident_index.info(id).cloned()
     }
 
     /// One incident with its timeline.
@@ -647,9 +741,12 @@ impl crate::held::HeldVault {
     /// # Errors
     ///
     /// [`VaultError`]; `NotFound` for a number that opened no incident.
-    pub fn incident_detail(&self, id: u64) -> Result<IncidentDetail, VaultError> {
+    pub fn incident_detail(&mut self, id: u64, now: u64) -> Result<IncidentDetail, VaultError> {
         self.check_current()?;
-        detail_of(&self.backend, &self.opened, id)
+        self.incident_index
+            .refresh(&self.backend, &self.opened, now)?;
+        let info = self.incident_index.info(id)?.clone();
+        detail_of(&self.backend, &self.opened, &info)
     }
 
     /// Closes an incident with presence, writing its report (the actions the log shows) and
@@ -668,6 +765,7 @@ impl crate::held::HeldVault {
         self.check_current()?;
         let result = close(
             &mut self.opened,
+            &mut self.incident_index,
             &self.lock,
             &self.backend,
             &self.fs,
@@ -693,3 +791,7 @@ impl crate::held::HeldVault {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "incident_crash_tests.rs"]
+mod crash_tests;

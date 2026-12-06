@@ -189,6 +189,7 @@ fn check_incident(incident: &IncidentRecord, data: &[u8]) {
     match incident {
         IncidentRecord::Open(open) => {
             assert!(open.first_anomaly >= 1, "a first anomaly of 0");
+            assert!(open.alerts >= 1, "an incident that no alert opened");
             assert!(
                 open.clean != Some(0) && open.pinned != Some(0),
                 "snapshot 0"

@@ -14,7 +14,7 @@ const PINNED_STATE: usize = 20;
 /// The cases of the `RestoreRecord` group.
 const PINNED_RESTORE: usize = 24;
 /// The cases of the `IncidentRecord` group.
-const PINNED_INCIDENT: usize = 27;
+const PINNED_INCIDENT: usize = 31;
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())

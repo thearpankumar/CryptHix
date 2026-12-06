@@ -1193,26 +1193,6 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The names of an incident report's actions, from its bits (A15): 1 rollback, 2 rotate, 4 revoke
-/// and 8 unfreeze.
-pub(crate) fn action_words(bits: u64) -> String {
-    let words: Vec<&str> = [
-        (1, "rollback"),
-        (2, "rotate"),
-        (4, "revoke"),
-        (8, "unfreeze"),
-    ]
-    .iter()
-    .filter(|(bit, _)| bits & bit != 0)
-    .map(|(_, word)| *word)
-    .collect();
-    if words.is_empty() {
-        "none".to_owned()
-    } else {
-        words.join(", ")
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -1402,12 +1382,5 @@ mod tests {
         ] {
             assert_eq!(civil(unix), date, "{unix}");
         }
-    }
-
-    #[test]
-    fn the_words_of_an_incident_report_follow_its_bits() {
-        assert_eq!(action_words(0), "none");
-        assert_eq!(action_words(1 | 8), "rollback, unfreeze");
-        assert_eq!(action_words(15), "rollback, rotate, revoke, unfreeze");
     }
 }

@@ -412,6 +412,7 @@ dependencies = [
  "crypthix-fs",
  "crypthix-hardening",
  "crypthix-keys",
+ "crypthix-log",
  "crypthix-policy",
  "crypthix-store",
  "crypthix-testkit",

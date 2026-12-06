@@ -4,7 +4,7 @@
   "formatVersion": 0,
   "suiteId": 1,
   "generator": "hand-written (crypthix-vector-gen reproduces it)",
-  "limits": "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1), and of a kind 11 entry (an incident opened: a trigger 1 or 2, the offender, a first anomaly and alerts from 1, a clean snapshot and a pin from 1 when named; or closed: the incident, presence 1 or 2, at most 15 as the set of actions, at most 16 entries strictly increasing and after the incident) and of a kind 12 entry (a rollback: the snapshot from 1, the scope 1 or 2, presence 1 or 2, the counts, at most 32 flagged path hashes no more than the count, the offender and the pinned snapshot)",
+  "limits": "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1), and of a kind 11 entry (an incident opened: a trigger 1 or 2, the offender, a first anomaly and a count of alerts, both from 1, a clean snapshot and a pin from 1 when named; or closed: the incident, presence 1 or 2, at most 15 as the set of actions, at most 16 entries strictly increasing and after the incident) and of a kind 12 entry (a rollback: the snapshot from 1, the scope 1 or 2, presence 1 or 2, the counts, at most 32 flagged path hashes no more than the count, the offender and the pinned snapshot)",
   "notes": {
     "Valid": {
       "cites": [
@@ -1049,6 +1049,50 @@
         },
         {
           "tcId": 86,
+          "comment": "no alert counted",
+          "flags": [
+            "Shape"
+          ],
+          "inputs": {
+            "details": "a7200121012258200909090909090909090909090909090909090909090909090909090909090909231a6553f100240025032605"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 87,
+          "comment": "a pinned snapshot of 0",
+          "flags": [
+            "Shape"
+          ],
+          "inputs": {
+            "details": "a7200121012258200909090909090909090909090909090909090909090909090909090909090909231a6553f100240425032600"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 88,
+          "comment": "no first anomaly",
+          "flags": [
+            "Shape"
+          ],
+          "inputs": {
+            "details": "a6200121012258200909090909090909090909090909090909090909090909090909090909090909240425032605"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 89,
+          "comment": "no alert count",
+          "flags": [
+            "Shape"
+          ],
+          "inputs": {
+            "details": "a6200121012258200909090909090909090909090909090909090909090909090909090909090909231a6553f10025032605"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 90,
           "comment": "an offender of 31 bytes",
           "flags": [
             "Shape"
@@ -1059,7 +1103,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 87,
+          "tcId": 91,
           "comment": "no offender",
           "flags": [
             "Shape"
@@ -1070,7 +1114,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 88,
+          "tcId": 92,
           "comment": "an unknown critical key",
           "flags": [
             "Canonical"
@@ -1081,7 +1125,7 @@
           "expect": "UnknownCritical"
         },
         {
-          "tcId": 89,
+          "tcId": 93,
           "comment": "an unknown ordinary key is ignored",
           "flags": [
             "Canonical"
@@ -1094,7 +1138,7 @@
           "number": 40
         },
         {
-          "tcId": 90,
+          "tcId": 94,
           "comment": "keys out of order",
           "flags": [
             "Canonical"
@@ -1105,7 +1149,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 91,
+          "tcId": 95,
           "comment": "presence in two bytes",
           "flags": [
             "Canonical"
@@ -1116,7 +1160,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 92,
+          "tcId": 96,
           "comment": "a list of indefinite length",
           "flags": [
             "Canonical"
@@ -1127,7 +1171,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 93,
+          "tcId": 97,
           "comment": "a byte after the map",
           "flags": [
             "Canonical"
@@ -1140,5 +1184,5 @@
       ]
     }
   ],
-  "numberOfTests": 93
+  "numberOfTests": 97
 }
