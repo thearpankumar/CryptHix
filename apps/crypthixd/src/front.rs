@@ -458,12 +458,15 @@ fn front_status_fields(front: &Front, process_gap: String) -> Vec<(String, Field
         mode_why,
         ("bpf_lsm".to_owned(), Field::Bool(bpf)),
         ("served_by".to_owned(), Field::Str("daemon".to_owned())),
-        // This process makes no key and no plaintext buffer: these show it.
+        // This process makes no key and no plaintext buffer: this shows it, as one field of
+        // `key=value` words, since an unlocked answer with the sleep wipe and notices is at 32.
         (
-            "front_key_slots".to_owned(),
-            Field::Int(memory.key_slots_used as u64),
+            "front_memory".to_owned(),
+            Field::Str(format!(
+                "key_slots={} pool={}",
+                memory.key_slots_used, memory.initialised
+            )),
         ),
-        ("front_pool".to_owned(), Field::Bool(memory.initialised)),
         (
             "front_core_dumps".to_owned(),
             Field::Bool(

@@ -41,14 +41,7 @@ fn status_before_unlock_shows_mode_memory_and_that_it_is_locked() {
         crypthix_api::json::Value::Bool(false)
     );
     // The front process holds no key and no protected memory, and is non-dumpable too.
-    assert_eq!(
-        answer.fields["front_key_slots"],
-        crypthix_api::json::Value::Int(0)
-    );
-    assert_eq!(
-        answer.fields["front_pool"],
-        crypthix_api::json::Value::Bool(false)
-    );
+    assert_eq!(text("front_memory"), "key_slots=0 pool=false");
     assert_eq!(
         answer.fields["front_core_dumps"],
         crypthix_api::json::Value::Bool(false)
