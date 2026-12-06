@@ -18,6 +18,7 @@ mod entry;
 mod error;
 mod guard_state;
 mod kind;
+mod restore_record;
 mod segment;
 mod used;
 
@@ -42,10 +43,11 @@ pub use entry::{Draft, Entry, EntrySigner, LogKeys, MAX_DETAILS_LEN, MAX_ENTRY_L
 pub use error::{Cause, LogError};
 pub use guard_state::{GuardState, MAX_EXCEPTIONS};
 pub use kind::{
-    Class, KIND_APPROVAL, KIND_COMMIT, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, KIND_PUT, KIND_ROTATE,
-    KIND_SNAPSHOT,
+    Class, KIND_APPROVAL, KIND_COMMIT, KIND_GUARD_ALERT, KIND_POLICY_CHANGE, KIND_PUT,
+    KIND_RESTORE, KIND_ROTATE, KIND_SNAPSHOT,
 };
 pub use kind::{class_of, is_grease, name};
+pub use restore_record::{MAX_FLAGGED, RestoreRecord};
 pub use segment::MAX_SEGMENT_ENTRIES;
 pub use used::{ORDINARY_QUOTA, PROTECTED_QUOTA, Used};
 

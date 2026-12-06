@@ -276,14 +276,32 @@ pub fn describe(kind: u64, details: &[u8]) -> String {
     if label == "unknown" {
         return format!("unknown kind {kind}");
     }
-    let said = Document::parse(details, &Limits::FORMAT_0)
-        .ok()
-        .and_then(|document| said(kind, document.root()));
+    let said = if kind == crate::KIND_RESTORE {
+        said_restore(details)
+    } else {
+        Document::parse(details, &Limits::FORMAT_0)
+            .ok()
+            .and_then(|document| said(kind, document.root()))
+    };
     match (kind, said) {
         (_, Some(text)) => text,
         (KIND_PUT | KIND_ROTATE | KIND_COMMIT, None) => format!("{label} (details not understood)"),
         _ => label.to_owned(),
     }
+}
+
+fn said_restore(details: &[u8]) -> Option<String> {
+    let record = crate::RestoreRecord::decode(details).ok()?;
+    let what = if record.scope == 2 {
+        "the vault"
+    } else {
+        "the affected files"
+    };
+    Some(format!(
+        "Rollback of {what} to snapshot {}: {} changes, {} collisions kept as they are, {} clean \
+         edits kept, {} flagged for review",
+        record.snapshot, record.changes, record.collisions, record.kept, record.flagged
+    ))
 }
 
 fn said(kind: u64, details: Decoder<'_>) -> Option<String> {
@@ -398,6 +416,29 @@ mod tests {
         assert_eq!(describe(KIND_APPROVAL, &[0xa0]), "Approval");
         assert_eq!(describe(KIND_PUT, &commit), "Put (details not understood)");
         assert_eq!(describe(KIND_PUT, &[0xff]), "Put (details not understood)");
+    }
+
+    #[test]
+    fn a_restore_entry_says_what_was_put_back_and_never_names_a_path() {
+        let record = crate::RestoreRecord {
+            snapshot: 7,
+            scope: 1,
+            presence: crate::Presence::Polkit,
+            changes: 500,
+            collisions: 2,
+            kept: 40,
+            flagged: 3,
+            flagged_paths: vec![[1; 32]],
+            offender: None,
+            pinned: None,
+        };
+        let text = describe(crate::KIND_RESTORE, &record.encode().expect("encodes"));
+        assert_eq!(
+            text,
+            "Rollback of the affected files to snapshot 7: 500 changes, 2 collisions kept as they are, \
+             40 clean edits kept, 3 flagged for review"
+        );
+        assert_eq!(describe(crate::KIND_RESTORE, &[0xa0]), "Restore");
     }
 
     #[test]
