@@ -13,6 +13,7 @@ pub mod heartbeat;
 pub mod layout;
 pub mod policy;
 pub mod status;
+pub mod telemetry;
 
 #[cfg(feature = "bpf-lsm")]
 pub mod loader;
