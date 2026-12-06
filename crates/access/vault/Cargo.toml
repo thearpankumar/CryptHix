@@ -31,5 +31,9 @@ harness = false
 name = "canary_timing"
 harness = false
 
+[[bench]]
+name = "rollback"
+harness = false
+
 [lints]
 workspace = true
