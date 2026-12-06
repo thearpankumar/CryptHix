@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 45] = [
+const MIN_SEEDS: [(&str, usize); 46] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -96,6 +96,9 @@ const MIN_SEEDS: [(&str, usize); 45] = [
     ("verity_text", 0),
     // The guard's status line and mount table have no vector files either: `tests/guard_replay.rs`.
     ("guard_text", 0),
+    // The helper's answers about its guard and the telemetry's records have no vector files
+    // either: `tests/guard_replay.rs`.
+    ("guard_answer", 0),
     // Scripts of the kernel's requests (the limits of a name, a size and an offset, the foreign
     // caller, the life of a file) and the root helper's requests and mount table.
     ("fuse_request", 17),

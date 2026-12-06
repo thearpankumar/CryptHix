@@ -327,6 +327,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "guard_answer"
+path = "fuzz_targets/guard_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "helper_request"
 path = "fuzz_targets/helper_request.rs"
 test = false
