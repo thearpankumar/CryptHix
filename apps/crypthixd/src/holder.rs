@@ -383,6 +383,12 @@ impl Shared {
             started: Instant::now(),
             peers: Vec::new(),
             guard_look: Mutex::new(None),
+            tpm: None,
+            sleep_wipe: Mutex::new("off"),
+            key_wipes: std::sync::atomic::AtomicU64::new(0),
+            lock_unresolved: std::sync::atomic::AtomicU64::new(0),
+            arenas_kept: std::sync::atomic::AtomicU64::new(0),
+            asleep: std::sync::atomic::AtomicBool::new(false),
             notify: crate::notify::Notify::new(),
         })
     }
