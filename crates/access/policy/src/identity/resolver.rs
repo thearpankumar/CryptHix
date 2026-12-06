@@ -774,7 +774,7 @@ impl Resolver {
             exe_path,
             exe_protected,
             integrity,
-            launch,
+            mut launch,
             placement,
             evidence,
             exec_record,
@@ -782,7 +782,21 @@ impl Resolver {
         } = inspected;
         let (stat, uids) = (first.stat, first.status.uids);
         let mut held = vec![first];
-        let (ancestors, ancestry) = self.walk_ancestors(&mut held)?;
+        let (ancestors, mut ancestry) = self.walk_ancestors(&mut held)?;
+        // An ancestor whose environment or command line could not be read may carry what steers
+        // the caller (a loader variable, an agent's marker): it is unknown, as an ancestor that
+        // could not be held is, and the caller's launch is untrusted as when its own cannot be
+        // read. No ancestor is let off: a process that exited is already an unreadable chain and
+        // a kernel thread's empty environment reads without error.
+        if ancestors
+            .iter()
+            .any(|a| a.launch.contains(LaunchFlag::EnvironmentUnreadable))
+        {
+            launch.insert(LaunchFlag::EnvironmentUnreadable);
+            if ancestry == Ancestry::Complete {
+                ancestry = Ancestry::Unreadable;
+            }
+        }
 
         #[cfg(test)]
         hook::run();
@@ -1584,6 +1598,29 @@ mod tests {
         assert_eq!(identity.program.hash, independent_hash(&sleep_path()));
         assert!(identity.exe_path.ends_with(b"sleep"));
         assert!(!identity.launch.contains(LaunchFlag::EnvironmentUnreadable));
+    }
+
+    #[test]
+    fn an_ancestor_whose_environment_cannot_be_read_makes_the_launch_untrusted() {
+        let child = sleeper();
+        settle(child.0.id());
+        // The test process is the sleeper's parent.
+        let identity = resolver_with(Chosen {
+            blind_to: Some(std::process::id()),
+        })
+        .resolve(child.0.id())
+        .expect("resolves");
+        assert_eq!(identity.ancestors[0].pid, std::process::id());
+        assert!(
+            identity.launch.contains(LaunchFlag::EnvironmentUnreadable),
+            "the caller's launch is read as clean: {:?}",
+            identity.launch
+        );
+        assert_eq!(
+            identity.ancestry,
+            Ancestry::Unreadable,
+            "the chain is read as complete"
+        );
     }
 
     fn children_of(pid: u32) -> Vec<u32> {
