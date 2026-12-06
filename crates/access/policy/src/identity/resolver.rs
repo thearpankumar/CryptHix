@@ -158,7 +158,7 @@ impl SearchCache {
 }
 
 /// Opens the `/proc` files of a process that the kernel guards with the ptrace check
-/// ([`ProcFile`]): the program file, the environment, the namespaces and the input's place.
+/// (`ProcFile`): the program file, the environment, the namespaces and the input's place.
 ///
 /// The resolver reads everything else through the process's directory itself. A process that
 /// Landlock confines cannot pass the check for another process's files, whatever its
@@ -589,7 +589,7 @@ impl Resolver {
 
     /// A resolver for the running process that has the files the ptrace check guards opened by
     /// `opener` (the daemon's decider, which Landlock confines), and `own` as this process's
-    /// namespaces, read before the confinement by [`own_namespaces`]: a confined process cannot
+    /// namespaces, read before the confinement by `own_namespaces`: a confined process cannot
     /// open its own namespace files either.
     #[must_use]
     pub fn with_opener(opener: Arc<dyn ProcOpener>, own: NamespaceIds) -> Self {

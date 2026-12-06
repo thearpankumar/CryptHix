@@ -8,13 +8,13 @@
 //! drops its own capabilities, with no Landlock and an allowlist of its own
 //! ([`crypthix_hardening::seccomp::inspector_program`]); the front then starts the decider and
 //! hands it the inspector's only channel, so no other process reaches the inspector. For each
-//! request (a process ID and one file of the closed list [`ProcFile`], never a path) it opens
+//! request (a process ID and one file of the closed list `ProcFile`, never a path) it opens
 //! that file read-only and sends the descriptor back; it reads nothing, writes nothing and
 //! starts nothing.
 //!
-//! [`InspectorOpener`] is the decider's side: the [`ProcOpener`] its resolvers use, which asks
+//! `InspectorOpener` is the decider's side: the `ProcOpener` its resolvers use, which asks
 //! over the channel and closes it for good on an answer that breaks the protocol or does not
-//! come in [`ASK_WAIT`]. A channel that failed cannot be used again: a request and its answer
+//! come in `ASK_WAIT`. A channel that failed cannot be used again: a request and its answer
 //! carry no number, so a late answer would be read as the next one's, which would hand a
 //! caller's file to the wrong question. So the decider ends itself (`end_decider`) and the front,
 //! which watches it, stops the daemon for the unit to start anew, instead of leaving a daemon
@@ -85,14 +85,14 @@ fn null_stderr() -> io::Result<()> {
     Ok(())
 }
 
-/// The decider's end of the inspector's channel: a [`ProcOpener`].
+/// The decider's end of the inspector's channel: a `ProcOpener`.
 pub struct InspectorOpener {
     channel: Mutex<Option<UnixStream>>,
     on_failure: Box<dyn Fn() + Send + Sync>,
 }
 
 impl InspectorOpener {
-    /// Asks over `channel`; a question is not waited for longer than [`ASK_WAIT`].
+    /// Asks over `channel`; a question is not waited for longer than `ASK_WAIT`.
     ///
     /// # Errors
     ///
@@ -147,7 +147,7 @@ impl ProcOpener for InspectorOpener {
 static OPENER: OnceLock<(Arc<InspectorOpener>, NamespaceIds)> = OnceLock::new();
 
 /// Makes `channel` the opener every resolver of this process uses (the decider, once), with
-/// `own` as its namespaces ([`own_namespaces`]).
+/// `own` as its namespaces (`own_namespaces`).
 ///
 /// # Errors
 ///
