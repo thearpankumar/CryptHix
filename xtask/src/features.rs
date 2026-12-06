@@ -571,7 +571,7 @@ mod tests {
         ]);
         assert_eq!(
             guarded_features(&features, GUARDED[0].1),
-            set(&["bench", "deep", "test-rng", "vectors"])
+            set(&["bench", "deep", "test-rng", "test-tls", "vectors"])
         );
     }
 
