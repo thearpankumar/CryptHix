@@ -9,11 +9,13 @@
 //! feature, [`loader`] loads, attaches and pins the programs with `aya`; only the root helper
 //! calls it. [`status`] is the file the helper writes the verdict to and the daemon reads.
 
+pub mod exec_check;
 pub mod heartbeat;
 pub mod layout;
 pub mod policy;
 pub mod status;
 pub mod telemetry;
+pub mod watch;
 
 #[cfg(feature = "bpf-lsm")]
 pub mod loader;
