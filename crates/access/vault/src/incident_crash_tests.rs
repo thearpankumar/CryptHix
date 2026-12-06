@@ -209,3 +209,71 @@ fn the_tally_keeps_at_most_the_newest_offenders_and_none_older_than_the_window()
     edge.prune(now);
     assert!(edge.tally.contains_key(&[1; 32]) && !edge.tally.contains_key(&[2; 32]));
 }
+
+fn closed_info(id: u64, closed_at: u64) -> IncidentInfo {
+    IncidentInfo {
+        id,
+        time: 1,
+        open: IncidentOpen {
+            trigger: Trigger::Freeze,
+            offender: [u8::try_from(id % 200).unwrap(); 32],
+            first_anomaly: 1,
+            alerts: 1,
+            clean: None,
+            pinned: None,
+        },
+        closed: Some(Closed {
+            seq: id + 1,
+            time: closed_at,
+            report: IncidentClose {
+                incident: id,
+                presence: Presence::Passphrase,
+                actions: 0,
+                action_seqs: Vec::new(),
+            },
+        }),
+    }
+}
+
+#[test]
+fn closed_incidents_leave_at_the_window_and_after_the_most_closed() {
+    let now = NOW + 2 * RETENTION_SECS;
+    // A close at exactly the window stays and one second older goes; its open entry's age does not matter.
+    let mut index = Index::default();
+    index
+        .incidents
+        .insert(10, closed_info(10, now - RETENTION_SECS));
+    index
+        .incidents
+        .insert(20, closed_info(20, now - RETENTION_SECS - 1));
+    index.prune(now);
+    assert_eq!(
+        index.incidents.keys().copied().collect::<Vec<_>>(),
+        vec![10]
+    );
+    // 64 closed stay and the 65th takes the oldest out.
+    for count in [MAX_CLOSED, MAX_CLOSED + 1] {
+        let mut index = Index::default();
+        for n in 1..=count as u64 {
+            index.incidents.insert(n * 2, closed_info(n * 2, now));
+        }
+        index.prune(now);
+        assert_eq!(index.incidents.len(), MAX_CLOSED, "{count} closed");
+        assert!(
+            index.incidents.contains_key(&(count as u64 * 2)),
+            "the newest stays"
+        );
+        assert_eq!(
+            index.incidents.contains_key(&2),
+            count == MAX_CLOSED,
+            "{count}: the oldest"
+        );
+    }
+    // An open incident is never dropped, whatever its age.
+    let mut open = closed_info(5, 1);
+    open.closed = None;
+    let mut index = Index::default();
+    index.incidents.insert(5, open);
+    index.prune(now);
+    assert_eq!(index.incidents.len(), 1);
+}

@@ -35,5 +35,9 @@ harness = false
 name = "rollback"
 harness = false
 
+[[bench]]
+name = "incident_list"
+harness = false
+
 [lints]
 workspace = true

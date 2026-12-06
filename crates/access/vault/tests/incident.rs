@@ -16,7 +16,8 @@ use crypthix_guard::incident::{
 use crypthix_guard::path_hash;
 use crypthix_keys::Credential;
 use crypthix_log::{
-    ACTION_ROLLBACK, ACTION_ROTATE, DenySummary, Draft, KIND_GUARD_ALERT, Presence, Trigger,
+    ACTION_ROLLBACK, ACTION_ROTATE, DenySummary, Draft, KIND_GUARD_ALERT, MAX_ACTION_SEQS,
+    Presence, Trigger,
 };
 use crypthix_snapshot::{Attribution, Scope};
 use crypthix_store::{LocalBackend, RealFs};
@@ -618,4 +619,69 @@ fn only_a_revocation_with_presence_is_credited_and_a_forged_number_costs_nothing
         assert!(vault.incident_detail(forged, NOW + 3_500).is_err());
     }
     assert_eq!((vault.summary(), texts(&vault)), before);
+}
+
+/// Appends `count` guard alerts of the offender in one commit.
+fn many_alerts(vault: &mut HeldVault, now: u64, count: usize) {
+    let drafts = (0..count)
+        .map(|n| Draft {
+            kind: KIND_GUARD_ALERT,
+            details: DenySummary {
+                program: OFFENDER,
+                path: [2; 32],
+                operation: 14,
+                count: 1,
+                since: now + n as u64,
+                until: now + n as u64,
+                tree: Vec::new(),
+            }
+            .encode()
+            .unwrap(),
+        })
+        .collect();
+    vault.append_log(drafts, now).unwrap();
+}
+
+#[test]
+fn the_timeline_keeps_the_newest_entries_at_exactly_the_limit_and_one_above() {
+    for (extra, name) in [(MAX_TIMELINE, "at"), (MAX_TIMELINE + 1, "above")] {
+        let mut vault = attacked(&format!("timeline-{name}"));
+        let id = vault.incident_open_due(NOW + 3_200).unwrap()[0];
+        many_alerts(&mut vault, NOW + 3_300, extra);
+        let detail = vault.incident_detail(id, NOW + 9_000).unwrap();
+        assert_eq!(detail.timeline.len(), MAX_TIMELINE, "{name}");
+        assert!(detail.timeline.windows(2).all(|w| w[0].seq < w[1].seq));
+        // The newest are kept: the last entry is the newest alert.
+        let (lines, _) = vault.log(10_000).unwrap();
+        let newest = lines.iter().map(|l| l.seq).max().unwrap();
+        assert_eq!(
+            detail.timeline.last().map(|t| t.seq),
+            Some(newest),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_report_names_at_most_sixteen_entries_at_exactly_the_limit_and_one_above() {
+    for (revocations, name) in [(MAX_ACTION_SEQS, "at"), (MAX_ACTION_SEQS + 1, "above")] {
+        let mut vault = attacked(&format!("actions-{name}"));
+        let id = vault.incident_open_due(NOW + 3_200).unwrap()[0];
+        for n in 0..revocations {
+            revocation(&mut vault, NOW + 3_300 + n as u64, Presence::Passphrase);
+        }
+        let detail = vault.incident_detail(id, NOW + 9_000).unwrap();
+        assert_eq!(detail.action_seqs.len(), MAX_ACTION_SEQS, "{name}");
+        assert!(detail.action_seqs.windows(2).all(|w| w[0] < w[1]));
+        // The oldest sixteen: the first revocation is always among them.
+        assert_eq!(
+            detail.action_seqs[0],
+            id + 1,
+            "{name}: the oldest comes first"
+        );
+        let closed = vault
+            .incident_close(id, NOW + 9_100, Presence::Passphrase)
+            .expect("closes with the cap");
+        assert_eq!(closed.report.action_seqs, detail.action_seqs, "{name}");
+    }
 }
