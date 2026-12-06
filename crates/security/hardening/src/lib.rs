@@ -5,7 +5,8 @@
 //! calls that reach into another process's memory and an allowlist filter ([`seccomp`]), a
 //! Landlock ruleset ([`landlock`]), the three together as a profile per process ([`sandbox`]),
 //! the fs-verity digest and the IMA attribute of a file read through a descriptor ([`verity`]),
-//! and the check of a daemon's own executables ([`integrity`]).
+//! the check of a daemon's own executables ([`integrity`]), and the protocol of the process that
+//! opens another process's guarded `/proc` files for the decider ([`proc_inspect`]).
 
 #[cfg(target_os = "linux")]
 pub mod bpf;
@@ -19,6 +20,8 @@ pub mod landlock;
 pub mod logind;
 #[cfg(target_os = "linux")]
 pub mod peer;
+#[cfg(target_os = "linux")]
+pub mod proc_inspect;
 #[cfg(target_os = "linux")]
 pub mod process;
 #[cfg(target_os = "linux")]

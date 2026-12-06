@@ -427,6 +427,101 @@ enum Target {
     To(Exit, u8),
 }
 
+/// The only calls the inspector (a process that opens `/proc` files of other processes and
+/// passes the descriptors on) makes once its filter is on: a request in and a reply out on its
+/// channel, `close`, the allocator's memory calls and leaving. It reads and writes no file,
+/// makes no socket, starts no program and signals nobody.
+const INSPECTOR_CALLS: &[libc::c_long] = &[
+    libc::SYS_recvmsg,
+    libc::SYS_sendmsg,
+    libc::SYS_close,
+    libc::SYS_munmap,
+    libc::SYS_mremap,
+    libc::SYS_mprotect,
+    libc::SYS_madvise,
+    libc::SYS_brk,
+    libc::SYS_futex,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
+];
+
+/// Offset of the third argument's low word in `struct seccomp_data`: the flags of `openat`.
+const ARG2_LOW: u32 = 32;
+/// Offset of the fourth argument's low word: the flags of `mmap`.
+const ARG3_LOW: u32 = 40;
+
+/// The classic BPF program of the inspector's filter: [`INSPECTOR_CALLS`], `openat` only with
+/// exactly `O_RDONLY | O_CLOEXEC` or `O_PATH | O_CLOEXEC`, so no open can write, create, truncate
+/// or follow a link it was not asked to, and `mmap` only for anonymous memory, so no file it
+/// opens can be mapped and read. Another call fails with `EPERM`; another architecture or an x32
+/// number ends the process.
+///
+/// # Errors
+///
+/// A jump that does not fit.
+pub fn inspector_program() -> Result<Vec<libc::sock_filter>, String> {
+    let read_only = (libc::O_RDONLY | libc::O_CLOEXEC).cast_unsigned();
+    let path_only = (libc::O_PATH | libc::O_CLOEXEC).cast_unsigned();
+    let mut code: Vec<(u16, u32, Target)> = vec![
+        (LD_W_ABS, ARCH_AT, Target::Next),
+        (JEQ_K, ARCH, Target::Skip(1, 0)),
+        (RET_K, libc::SECCOMP_RET_KILL_PROCESS, Target::Next),
+        (LD_W_ABS, NR, Target::Next),
+        (JGE_K, X32_BIT, Target::To(Exit::Kill, 0)),
+    ];
+    for call in INSPECTOR_CALLS {
+        code.push((JEQ_K, nr(*call), Target::To(Exit::Allow, 0)));
+    }
+    code.push((JEQ_K, nr(libc::SYS_mmap), Target::Skip(0, 2)));
+    code.push((LD_W_ABS, ARG3_LOW, Target::Next));
+    code.push((
+        JSET_K,
+        libc::MAP_ANONYMOUS.cast_unsigned(),
+        Target::To(Exit::Allow, 1),
+    ));
+    code.push((JEQ_K, nr(libc::SYS_openat), Target::Skip(0, 3)));
+    code.push((LD_W_ABS, ARG2_LOW, Target::Next));
+    code.push((JEQ_K, read_only, Target::To(Exit::Allow, 0)));
+    code.push((JEQ_K, path_only, Target::To(Exit::Allow, 1)));
+    let deny_at = code.len();
+    let exits = [Exit::Deny, Exit::Allow, Exit::Kill];
+    let at = |exit: Exit| deny_at + exits.iter().position(|e| *e == exit).unwrap_or(0);
+    let mut program = Vec::with_capacity(code.len() + exits.len());
+    for (index, (opcode, k, target)) in code.iter().enumerate() {
+        let relative = |to: usize| {
+            u8::try_from(to - index - 1).map_err(|_| "the filter is too long to jump".to_owned())
+        };
+        let (jt, jf) = match *target {
+            Target::Next => (0, 0),
+            Target::Skip(jt, jf) => (jt, jf),
+            Target::To(exit, 0) => (relative(at(exit))?, 0),
+            Target::To(exit, _) => (relative(at(exit))?, relative(deny_at)?),
+        };
+        program.push(op(*opcode, jt, jf, *k));
+    }
+    let deny = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32 & libc::SECCOMP_RET_DATA);
+    program.push(op(RET_K, 0, 0, deny));
+    program.push(op(RET_K, 0, 0, libc::SECCOMP_RET_ALLOW));
+    program.push(op(RET_K, 0, 0, libc::SECCOMP_RET_KILL_PROCESS));
+    Ok(program)
+}
+
+/// Sets [`inspector_program`] on the calling thread, for it and everything it starts after, and
+/// `no_new_privs` with it.
+///
+/// # Errors
+///
+/// The system's error text, or an architecture the filter is not written for.
+pub fn allow_inspector_only() -> Result<(), String> {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return Err("no allowlist is written for this architecture".to_owned());
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        install(&inspector_program()?)
+    }
+}
+
 /// Sets the allowlist on the calling thread, for it and everything it starts after: [`BASE`],
 /// `extra`, and, if `unix_sockets`, `socket` for `AF_UNIX` only. Everything else fails with
 /// `EPERM`; `clone` is allowed for threads only (and for a process in no new namespace where
@@ -490,12 +585,22 @@ mod tests {
 
     /// Runs a classic BPF program over a `seccomp_data` the way the kernel does.
     fn run(program: &[libc::sock_filter], nr: u32, arch: u32, arg0: u64) -> u32 {
+        run_args(program, nr, arch, [arg0, 0, 0])
+    }
+
+    /// As [`run`], with the first three arguments.
+    fn run_args(program: &[libc::sock_filter], nr: u32, arch: u32, args: [u64; 3]) -> u32 {
+        run_args4(program, nr, arch, [args[0], args[1], args[2], 0])
+    }
+
+    /// As [`run`], with the first four arguments.
+    fn run_args4(program: &[libc::sock_filter], nr: u32, arch: u32, args: [u64; 4]) -> u32 {
         let load = |offset: u32| -> u32 {
             match offset {
                 0 => nr,
                 4 => arch,
-                16 => (arg0 & 0xffff_ffff) as u32,
-                20 => (arg0 >> 32) as u32,
+                16 | 24 | 32 | 40 => (args[(offset as usize - 16) / 8] & 0xffff_ffff) as u32,
+                20 | 28 | 36 | 44 => (args[(offset as usize - 20) / 8] >> 32) as u32,
                 _ => 0,
             }
         };
@@ -515,6 +620,129 @@ mod tests {
     }
 
     const EPERM_RET: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+
+    /// The flags the inspector's `openat` is run with, in the filter's own terms.
+    const READ_ONLY: u64 = (libc::O_RDONLY | libc::O_CLOEXEC) as u64;
+
+    #[test]
+    fn the_inspector_filter_opens_only_read_only_and_path_only() {
+        let program = inspector_program().expect("builds");
+        let open = |flags: u64| {
+            run_args(
+                &program,
+                nr(libc::SYS_openat),
+                ARCH,
+                [u64::from(libc::AT_FDCWD.cast_unsigned()), 0, flags],
+            )
+        };
+        assert_eq!(open(READ_ONLY), libc::SECCOMP_RET_ALLOW);
+        assert_eq!(
+            open((libc::O_PATH | libc::O_CLOEXEC) as u64),
+            libc::SECCOMP_RET_ALLOW
+        );
+        for flags in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_RDONLY | libc::O_CREAT,
+            libc::O_RDONLY | libc::O_TRUNC,
+            libc::O_RDONLY | libc::O_TMPFILE,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_CREAT,
+            libc::O_WRONLY | libc::O_CLOEXEC,
+            libc::O_RDWR | libc::O_CLOEXEC,
+            libc::O_CLOEXEC | libc::O_APPEND,
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_CREAT,
+            // Without the close-on-exec flag, and with a flag the inspector never sets.
+            libc::O_RDONLY,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        ] {
+            assert_eq!(
+                open(u64::from(flags.cast_unsigned())),
+                EPERM_RET,
+                "flags {flags:#x}"
+            );
+        }
+        // The flags are an `int`: what is above the low word is not read as a flag, and the file
+        // is still opened read-only, so a stray high half neither opens nor refuses anything else.
+        assert_eq!(open(READ_ONLY | (1 << 32)), libc::SECCOMP_RET_ALLOW);
+    }
+
+    #[test]
+    fn the_inspector_filter_maps_anonymous_memory_only() {
+        let program = inspector_program().expect("builds");
+        let map = |flags: i32| {
+            let mut args = [0_u64; 4];
+            args[3] = u64::from(flags.cast_unsigned());
+            run_args4(&program, nr(libc::SYS_mmap), ARCH, args)
+        };
+        assert_eq!(
+            map(libc::MAP_PRIVATE | libc::MAP_ANONYMOUS),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            map(libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(map(libc::MAP_PRIVATE), EPERM_RET, "a file mapping");
+        assert_eq!(map(libc::MAP_SHARED), EPERM_RET, "a shared file mapping");
+    }
+
+    #[test]
+    fn the_inspector_filter_refuses_every_call_that_writes_starts_or_signals() {
+        let program = inspector_program().expect("builds");
+        for call in [
+            libc::SYS_execve,
+            libc::SYS_execveat,
+            libc::SYS_socket,
+            libc::SYS_connect,
+            libc::SYS_write,
+            libc::SYS_writev,
+            libc::SYS_pwrite64,
+            libc::SYS_read,
+            libc::SYS_unlinkat,
+            libc::SYS_mkdirat,
+            libc::SYS_renameat2,
+            libc::SYS_ftruncate,
+            libc::SYS_fchmod,
+            libc::SYS_openat2,
+            libc::SYS_kill,
+            libc::SYS_tgkill,
+            libc::SYS_tkill,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_pidfd_open,
+            libc::SYS_clone,
+            libc::SYS_clone3,
+            libc::SYS_fork,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_mount,
+            libc::SYS_prctl,
+            libc::SYS_setuid,
+            libc::SYS_capset,
+        ] {
+            assert_eq!(run(&program, nr(call), ARCH, 0), EPERM_RET, "call {call}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        for call in [libc::SYS_open, libc::SYS_creat] {
+            assert_eq!(run(&program, nr(call), ARCH, 0), EPERM_RET, "call {call}");
+        }
+        for call in [libc::SYS_recvmsg, libc::SYS_sendmsg, libc::SYS_close] {
+            assert_eq!(
+                run(&program, nr(call), ARCH, 0),
+                libc::SECCOMP_RET_ALLOW,
+                "call {call}"
+            );
+        }
+        assert_eq!(
+            run(&program, X32_BIT | nr(libc::SYS_close), ARCH, 0),
+            libc::SECCOMP_RET_KILL_PROCESS,
+            "an x32 number"
+        );
+        assert_eq!(
+            run(&program, nr(libc::SYS_close), 0x4000_0003, 0),
+            libc::SECCOMP_RET_KILL_PROCESS,
+            "another architecture"
+        );
+    }
 
     #[test]
     fn the_allowlist_allows_listed_calls_and_refuses_the_rest() {

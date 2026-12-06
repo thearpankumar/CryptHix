@@ -80,6 +80,30 @@ pub fn drop_all_capabilities() -> Result<(), String> {
     Ok(())
 }
 
+/// Clears the ambient and the inheritable capability sets and keeps the effective and permitted
+/// ones: nothing the process starts after is given a capability (after `exec` a child's
+/// capabilities come from its inheritable and ambient sets and its file's, and a filter with
+/// `no_new_privs` ignores the file's). The inspector calls it at start.
+///
+/// # Errors
+///
+/// The system's error text.
+pub fn drop_inherited_capabilities() -> Result<(), String> {
+    use rustix::thread::{CapabilitySets, capabilities, clear_ambient_capability_set};
+    clear_ambient_capability_set()
+        .map_err(|error| format!("cannot clear the ambient capabilities: {error}"))?;
+    let held = capabilities(None).map_err(|error| format!("cannot read capabilities: {error}"))?;
+    rustix::thread::set_capabilities(
+        None,
+        CapabilitySets {
+            effective: held.effective,
+            permitted: held.permitted,
+            inheritable: rustix::thread::CapabilitySet::empty(),
+        },
+    )
+    .map_err(|error| format!("cannot clear the inheritable capabilities: {error}"))
+}
+
 /// Whether the process holds any capability in its effective, permitted or inheritable set.
 ///
 /// # Errors
@@ -131,6 +155,19 @@ mod tests {
         let state = dump_state().expect("reads");
         assert!(!state.dumpable, "still dumpable");
         assert_eq!(state.core_limit, Some(0));
+    }
+
+    #[test]
+    fn clearing_the_inherited_capabilities_keeps_what_is_held_and_leaves_no_inheritable_one() {
+        // Whatever this thread held, it holds the same effective and permitted sets after, and
+        // nothing inheritable or ambient (an unprivileged test holds nothing at all).
+        let before = rustix::thread::capabilities(None).expect("reads");
+        drop_inherited_capabilities().expect("clears");
+        let after = rustix::thread::capabilities(None).expect("reads");
+        assert_eq!(after.effective, before.effective);
+        assert_eq!(after.permitted, before.permitted);
+        assert!(after.inheritable.is_empty());
+        drop_inherited_capabilities().expect("clears again");
     }
 
     #[test]

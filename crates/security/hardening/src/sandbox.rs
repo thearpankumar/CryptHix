@@ -140,6 +140,23 @@ pub fn apply(profile: &Profile) -> Result<Applied, String> {
     })
 }
 
+/// Sets the inspector's sandbox on the calling thread, for it and everything it starts after: no
+/// new privileges and its own seccomp allowlist ([`crate::seccomp::inspector_program`]), with no
+/// Landlock. Landlock refuses the ptrace check from a process in a domain to any process outside
+/// it, whatever its capabilities, and that check is the inspector's whole purpose.
+///
+/// # Errors
+///
+/// The system's error text.
+pub fn apply_inspector() -> Result<Applied, String> {
+    crate::seccomp::allow_inspector_only().map_err(|e| format!("the inspector: {e}"))?;
+    Ok(Applied {
+        landlock: Enforcement::NotUsed,
+        no_new_privs: true,
+        seccomp: true,
+    })
+}
+
 /// Reads the sandbox state of the calling thread from `/proc/thread-self/status`.
 ///
 /// # Errors
