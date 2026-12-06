@@ -439,6 +439,33 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_secret_still_lets_its_editor_make_the_swap_and_backup_it_needs() {
+        let policy = policy(
+            "version = 1\n[[rule]]\npath = \"**/*.pem\"\nallow = [\"/usr/bin/vim\"]\neditor_secrets = true\nread_only = true\n[[rule]]\npath = \"p/**\"\nallow = [\"/usr/bin/vim\"]\n",
+        );
+        let vim = identity("/usr/bin/vim", 2);
+        let original = policy.decide(&vim, &path("p/a.pem"), Operation::Write);
+        assert_eq!(
+            original.verdict,
+            Verdict::Deny,
+            "the file itself is read-only"
+        );
+        for copy in ["p/.a.pem.swp", "p/a.pem~"] {
+            for op in [Operation::Write, Operation::Read] {
+                let seen = policy.decide(&vim, &path(copy), op);
+                assert_eq!(seen.verdict, Verdict::Allow, "{copy} {op:?}");
+            }
+        }
+        let python = identity("/usr/bin/python3", 3);
+        assert_eq!(
+            policy
+                .decide(&python, &path("p/.a.pem.swp"), Operation::Write)
+                .verdict,
+            Verdict::Deny
+        );
+    }
+
+    #[test]
     fn a_policy_extends_the_list_and_only_tightens_by_it() {
         let text = "version = 1\nshadow = [\".{}.mine\"]\n";
         let policy = policy(text);
