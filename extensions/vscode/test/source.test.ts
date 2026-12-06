@@ -53,7 +53,7 @@ test("every command in package.json is registered and every registered command i
 });
 
 test("every command that types into a terminal or writes a profile is off in an untrusted workspace", () => {
-  const typing = ["crypthix.approveOnce", "crypthix.approveAlways", "crypthix.revoke", "crypthix.takeBack", "crypthix.editProfile"];
+  const typing = ["crypthix.approveOnce", "crypthix.approveAlways", "crypthix.revoke", "crypthix.takeBack", "crypthix.editProfile", "crypthix.rollbackPreview", "crypthix.rollback"];
   for (const command of manifest.contributes.commands.filter((c) => typing.includes(c.command))) {
     assert.equal(command.enablement, "isWorkspaceTrusted", command.command);
   }
@@ -76,5 +76,13 @@ test("a prompt answer and a revoke are typed only through the checked command bu
   assert.match(extension, /typeIntoTerminal\(approveCommand\(id, answer\)\)/);
   assert.match(extension, /typeIntoTerminal\(revokeCommand\(index\)\)/);
   assert.match(extension, /typeIntoTerminal\(agentAddCommand\(file\)\)/);
-  assert.equal([...extension.matchAll(/typeIntoTerminal\(/g)].length, 4, "the definition and the three uses");
+  assert.match(extension, /typeIntoTerminal\(rollbackCommand\(dryRun\)\)/);
+  assert.equal([...extension.matchAll(/typeIntoTerminal\(/g)].length, 5, "the definition and the four uses");
+});
+
+test("the rollback buttons only type: the dry run first, and the real one is the command line asking for presence", () => {
+  const extension = read("extension.ts");
+  assert.match(extension, /registerCommand\("crypthix\.rollbackPreview", \(\) => rollback\(true\)\)/);
+  assert.match(extension, /registerCommand\("crypthix\.rollback", \(\) => rollback\(false\)\)/);
+  assert.ok(!/call\(socketPath\(\), "rollback"/.test(extension), "no rollback request from the extension");
 });

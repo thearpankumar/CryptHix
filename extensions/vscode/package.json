@@ -89,6 +89,16 @@
       {
         "command": "crypthix.rotateNow",
         "title": "CryptHix: Rotate now"
+      },
+      {
+        "command": "crypthix.rollbackPreview",
+        "title": "CryptHix: After an attack, list what a rollback would put back (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.rollback",
+        "title": "CryptHix: After an attack, roll back (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
       }
     ],
     "menus": {
@@ -128,6 +138,16 @@
         {
           "command": "crypthix.rotateNow",
           "when": "view == crypthix.status",
+          "group": "1_actions"
+        },
+        {
+          "command": "crypthix.rollbackPreview",
+          "when": "view == crypthix.status && isWorkspaceTrusted",
+          "group": "1_actions"
+        },
+        {
+          "command": "crypthix.rollback",
+          "when": "view == crypthix.status && isWorkspaceTrusted",
           "group": "1_actions"
         }
       ],

@@ -9,6 +9,7 @@ export type Answer = "once" | "always" | "deny";
 const ANSWERS: readonly string[] = ["once", "always", "deny"];
 const CONTROL = new RegExp(`[${HIDING_CLASS}]`, "u");
 const PROMPT_ID = /^[0-9]{1,18}$/;
+const PROGRAM_HASH = /^[0-9a-fA-F]{64}$/;
 const AGENT_NAME = /^[a-z0-9_][a-z0-9_-]{0,63}$/;
 /** What one API message can carry as a path or section text. */
 const MAX_TEXT = 4096;
@@ -30,6 +31,16 @@ export function approveCommand(id: string, answer: Answer): string {
 export function revokeCommand(index: string): string {
   if (!PROMPT_ID.test(index)) throw new Error("not an approval number");
   return `crypthix revoke ${index}`;
+}
+
+/**
+ * `crypthix rollback [--dry-run] [<program hash>]`: the dry run lists what a rollback would put back
+ * and asks for nothing; the real one is the command line asking the user for presence itself.
+ * The hash is 64 hex digits, so no option or shell text can ride along.
+ */
+export function rollbackCommand(dryRun: boolean, program?: string): string {
+  if (program !== undefined && !PROGRAM_HASH.test(program)) throw new Error("not a program hash");
+  return `crypthix rollback${dryRun ? " --dry-run" : ""}${program === undefined ? "" : ` ${program}`}`;
 }
 
 /** `crypthix agent add '<file>'` for an absolute path that needs no escaping inside single quotes. */

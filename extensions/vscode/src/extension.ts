@@ -6,7 +6,7 @@
  */
 import * as vscode from "vscode";
 
-import { type Answer, agentAddCommand, approveCommand, buildAgentSection, revokeCommand, sendToTerminal } from "./commands";
+import { type Answer, agentAddCommand, approveCommand, buildAgentSection, revokeCommand, rollbackCommand, sendToTerminal } from "./commands";
 import { ProposalFiles, ROTATE_TIMEOUT_MS, Refresher, rotateOutcome } from "./controller";
 import { type Answer as ApiAnswer, ProtocolError, call } from "./protocol";
 import { sanitize } from "./text";
@@ -76,6 +76,11 @@ function takeBack(item: vscode.TreeItem | undefined): void {
   } catch {
     void vscode.window.showErrorMessage("That entry is not a standing approval that can be taken back.");
   }
+}
+
+/** The rollback after an attack: the dry run, or the real command that asks the user for presence in the terminal. */
+function rollback(dryRun: boolean): void {
+  typeIntoTerminal(rollbackCommand(dryRun));
 }
 
 async function editProfile(proposals: ProposalFiles): Promise<void> {
@@ -204,6 +209,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crypthix.takeBack", (item?: vscode.TreeItem) => takeBack(item)),
     vscode.commands.registerCommand("crypthix.editProfile", () => editProfile(proposals)),
     vscode.commands.registerCommand("crypthix.rotateNow", () => rotateNow()),
+    vscode.commands.registerCommand("crypthix.rollbackPreview", () => rollback(true)),
+    vscode.commands.registerCommand("crypthix.rollback", () => rollback(false)),
     {
       dispose: () => {
         disposed = true;
