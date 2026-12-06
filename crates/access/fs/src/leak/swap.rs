@@ -7,10 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Category, Finding};
+use super::{Category, Finding, read_text};
 
 /// What `/proc/swaps` says a swap area is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum AreaKind {
     /// A block device.
     Partition,
@@ -31,6 +32,7 @@ pub struct SwapArea {
 
 /// Whether the pages in a swap area can be read from the disk.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Protection {
     /// Under a `dm-crypt` device.
     Encrypted,
@@ -45,12 +47,14 @@ pub enum Protection {
 /// The finding for each swap area that is not encrypted, read from `proc/swaps` under `root`.
 #[must_use]
 pub fn findings(root: &Path) -> Vec<Finding> {
-    let Ok(text) = std::fs::read_to_string(root.join("proc/swaps")) else {
+    let Some(text) = read_text(&root.join("proc/swaps")) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     for area in parse_swaps(&text) {
-        let device = std::fs::metadata(&area.path).ok().map(|meta| {
+        // A swap file is looked at under `root`, as the swap table and `sys` are.
+        let on_disk = root.join(area.path.strip_prefix("/").unwrap_or(&area.path));
+        let device = std::fs::metadata(on_disk).ok().map(|meta| {
             use std::os::unix::fs::MetadataExt;
             (rustix::fs::major(meta.dev()), rustix::fs::minor(meta.dev()))
         });
@@ -78,7 +82,10 @@ pub fn findings(root: &Path) -> Vec<Finding> {
 /// The deepest stack of devices the walk follows.
 const MAX_DEPTH: usize = 8;
 
-/// The lines of `/proc/swaps` that parse.
+/// The most swap areas read: the kernel has fewer than 32.
+pub const MAX_SWAP_AREAS: usize = 32;
+
+/// The lines of `/proc/swaps` that parse, the first [`MAX_SWAP_AREAS`] of them.
 #[must_use]
 pub fn parse_swaps(text: &str) -> Vec<SwapArea> {
     text.lines()
@@ -97,6 +104,7 @@ pub fn parse_swaps(text: &str) -> Vec<SwapArea> {
                 size_kib,
             })
         })
+        .take(MAX_SWAP_AREAS)
         .collect()
 }
 
@@ -181,6 +189,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::leak::test_tree::Tree;
 
     const SWAPS: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
         /dev/dm-1                               partition\t8388604\t\t0\t\t-2\n\
@@ -199,36 +208,33 @@ mod tests {
             format!("{SWAPS}garbage\n/dev/x oops 1 0 0\n/dev/y partition notanumber 0 0\n");
         assert_eq!(parse_swaps(&broken).len(), 3);
         assert_eq!(parse_swaps("").len(), 0);
+        // Exactly the most areas are read, and one more is left out.
+        let line = "/dev/sdb1 partition 1 0 -2\n";
+        assert_eq!(
+            parse_swaps(&line.repeat(MAX_SWAP_AREAS)).len(),
+            MAX_SWAP_AREAS
+        );
+        assert_eq!(
+            parse_swaps(&line.repeat(MAX_SWAP_AREAS + 1)).len(),
+            MAX_SWAP_AREAS
+        );
     }
 
-    struct Tree(PathBuf);
-
-    impl Tree {
-        fn new(name: &str) -> Self {
-            let base = std::env::var_os("CARGO_TARGET_TMPDIR")
-                .map_or_else(std::env::temp_dir, PathBuf::from);
-            let dir = base.join(format!("leak-swap-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("dir");
-            Self(dir)
-        }
-        fn dm(&self, name: &str, uuid: Option<&str>, slaves: &[&str]) {
-            let dm = self.0.join("sys/block").join(name);
-            fs::create_dir_all(dm.join("dm")).expect("dm");
-            fs::create_dir_all(dm.join("slaves")).expect("slaves");
-            if let Some(uuid) = uuid {
-                fs::write(dm.join("dm/uuid"), format!("{uuid}\n")).expect("uuid");
-            }
-            for slave in slaves {
-                fs::create_dir_all(dm.join("slaves").join(slave)).expect("slave");
-            }
-        }
-    }
-
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn a_swap_file_is_looked_at_under_the_root_and_not_on_this_machine() {
+        let tree = Tree::new("swapfile");
+        tree.text(
+            "proc/swaps",
+            "Filename Type Size Used Priority\n/swapfile file 5 0 -2\n",
+        );
+        // The file is not under the fake root, so its device is unknown, whatever this machine has.
+        let found = findings(&tree.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].detail.contains("could not tell"),
+            "{}",
+            found[0].detail
+        );
     }
 
     fn partition(path: &str) -> SwapArea {

@@ -21,7 +21,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::Steered;
+use common::{Real, Steered};
 use crypthix_crypto::argon2id::KdfParams;
 use crypthix_crypto::key::Passphrase;
 use crypthix_fs::fuse::{FuseFs, session};
@@ -169,7 +169,10 @@ fn the_copies_an_editor_and_python_make_next_to_a_file_are_in_the_vault_and_encr
     let device = reply.device.expect("the descriptor");
     let core = FsCore::new(
         VaultBackend::new(vault.clone(), clock),
-        Steered(common::Policy::new()),
+        Real::new(
+            Steered(common::Policy::new()),
+            crypthix_policy::rules::Policy::default(),
+        ),
         FsConfig {
             owner_uid: USER,
             owner_gid: USER,
@@ -223,6 +226,19 @@ fn the_copies_an_editor_and_python_make_next_to_a_file_are_in_the_vault_and_encr
         b"PEMMARKER-ONE\n",
         "the backup is in the vault"
     );
+    // The copies of a key file are stored as secrets, as the key file is (M-137): the stored
+    // class is what the real policy gives the name, not a guess of the test.
+    for name in ["secret.pem", "secret.pem~", ".secret.pem.un~"] {
+        let stat = vault
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .fs_stat(name.as_bytes())
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} is in the vault"));
+        assert!(stat.secret, "{name} is stored as a secret");
+    }
 
     // Python writes its bytecode next to the source.
     let (ok, _, err) = as_user(&point, &home, "printf 'K = \"PYCMARKER-THREE\"\\n' > m.py");
@@ -245,6 +261,15 @@ fn the_copies_an_editor_and_python_make_next_to_a_file_are_in_the_vault_and_encr
         .fs_read(format!("__pycache__/{name}").as_bytes(), 0, 4)
         .unwrap();
     assert_eq!(magic.as_slice().len(), 4, "the bytecode is in the vault");
+    let pyc = vault
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fs_stat(format!("__pycache__/{name}").as_bytes())
+        .unwrap()
+        .expect("the bytecode");
+    assert!(!pyc.secret, "bytecode of an ordinary source is ordinary");
 
     // The store holds none of it in clear.
     let mut stored = Vec::new();

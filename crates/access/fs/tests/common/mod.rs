@@ -606,3 +606,30 @@ impl Rig {
         self.fs.getattr(&owner(), self.ino(path)).expect("getattr")
     }
 }
+
+/// The test policy's verdicts and the real policy's classes, mapped as the daemon maps them: for
+/// the tests that look at what a copy of a secret is made as (A9).
+pub(crate) struct Real {
+    verdicts: Steered,
+    policy: crypthix_policy::rules::Policy,
+}
+
+impl Real {
+    pub(crate) fn new(verdicts: Steered, policy: crypthix_policy::rules::Policy) -> Self {
+        Self { verdicts, policy }
+    }
+}
+
+impl Decision for Real {
+    fn decide(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        self.verdicts.decide(caller, path, operation)
+    }
+
+    fn class_of(&self, path: &[u8]) -> PathClass {
+        use crypthix_policy::rules::{NormalPath, PathClass as Class};
+        match NormalPath::parse(path).map(|p| self.policy.class_of(&p)) {
+            Ok(Class::Ordinary | Class::Uncompressed) => PathClass::Ordinary,
+            _ => PathClass::Secret,
+        }
+    }
+}

@@ -19,7 +19,7 @@ pub mod attr;
 pub mod backend;
 pub mod decision;
 pub mod errno;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "server"))]
 pub mod fuse;
 pub mod handlers;
 #[cfg(target_os = "linux")]

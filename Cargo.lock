@@ -470,6 +470,7 @@ dependencies = [
  "crypthix-crypto",
  "crypthix-hardening",
  "crypthix-keys",
+ "crypthix-policy",
  "crypthix-store",
  "crypthix-types",
  "crypthix-vault",

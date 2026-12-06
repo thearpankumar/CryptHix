@@ -16,7 +16,7 @@ crypthix-keys.workspace = true
 crypthix-vault.workspace = true
 crypthix-hardening.workspace = true
 crypthix-api.workspace = true
-crypthix-fs.workspace = true
+crypthix-fs = { workspace = true, features = ["server"] }
 crypthix-log.workspace = true
 crypthix-policy.workspace = true
 crypthix-guard.workspace = true

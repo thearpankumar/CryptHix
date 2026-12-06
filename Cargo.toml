@@ -27,7 +27,7 @@ crypthix-snapshot = { path = "crates/engine/snapshot" }
 crypthix-vault = { path = "crates/access/vault" }
 crypthix-hardening = { path = "crates/security/hardening" }
 crypthix-api = { path = "crates/access/api" }
-crypthix-fs = { path = "crates/access/fs" }
+crypthix-fs = { path = "crates/access/fs", default-features = false }
 crypthix-policy = { path = "crates/access/policy" }
 crypthix-guard = { path = "crates/security/guard" }
 
