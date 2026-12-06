@@ -489,6 +489,7 @@ impl Admin {
     /// # Panics
     ///
     /// If a thread panicked while it held this process's state, which is a bug.
+    #[expect(clippy::too_many_lines, reason = "one arm for each question")]
     pub fn handle(&self, ask: &AdminAsk) -> AdminReply {
         match *ask {
             AdminAsk::List { uid } => self.list(uid),
@@ -585,6 +586,11 @@ impl Admin {
             AdminAsk::PrepareWithdraw { uid, program } => self.prepare_withdraw(uid, &program),
             AdminAsk::PlaybookStatus { uid } => self.playbook_status(uid),
             AdminAsk::LeakCheck { uid } => self.leak_check(uid),
+            AdminAsk::Touched {
+                uid,
+                offender,
+                page,
+            } => self.touched(uid, &offender, page),
             AdminAsk::Summaries { uid } => self.summaries(uid),
         }
     }
@@ -832,6 +838,36 @@ impl Admin {
         line.extend_from_slice(&status.suppressed.to_be_bytes());
         line.extend_from_slice(&u64::from(status.programs).to_be_bytes());
         AdminReply::Summaries(vec![line])
+    }
+
+    /// What the guard saw `offender` and every other identity change, one page (see
+    /// [`AdminAsk::Touched`]): hashes only.
+    fn touched(&self, uid: u32, offender: &[u8; 32], page: u32) -> AdminReply {
+        use crypthix_api::admin_channel::{TOUCHED_ENTRIES, TOUCHED_PAGES, TOUCHED_PER_ENTRY};
+        let (own, others, mut dropped) = self.user(uid).prompts.guard_touched(offender);
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        for (tag, hashes) in [(0_u8, &own), (1, &others)] {
+            for chunk in hashes.chunks(TOUCHED_PER_ENTRY) {
+                let mut entry = vec![tag];
+                for hash in chunk {
+                    entry.extend_from_slice(hash);
+                }
+                entries.push(entry);
+            }
+        }
+        let first = usize::try_from(page)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(TOUCHED_ENTRIES);
+        let rest = entries.len().saturating_sub(first);
+        let mut more = rest > TOUCHED_ENTRIES;
+        if more && page + 1 >= TOUCHED_PAGES {
+            // The last page a rollback reads: what is beyond it is dropped, and said so.
+            more = false;
+            dropped = true;
+        }
+        let mut list = vec![vec![u8::from(more), u8::from(dropped)]];
+        list.extend(entries.into_iter().skip(first).take(TOUCHED_ENTRIES));
+        AdminReply::Summaries(list)
     }
 
     /// What the playbook holds of the user's scopes, one line each (see
@@ -3035,6 +3071,83 @@ mod tests {
             }),
             AdminReply::Refused(_)
         ));
+    }
+
+    fn touch_as(rig: &Rig, program: u8, path: &[u8], touch: crypthix_guard::Touch) {
+        let subject = GuardSubject {
+            program: [program; 32],
+            device: 1,
+            inode: 1,
+            start_ticks: 1,
+            tree: None,
+        };
+        rig.admin.user(rig.uid).prompts.guard_touch(
+            subject,
+            &crypthix_guard::path_hash(path),
+            touch,
+        );
+    }
+
+    fn pages(rig: &Rig, offender: u8) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
+        let (mut own, mut others, mut dropped) = (Vec::new(), Vec::new(), false);
+        for page in 0..crypthix_api::admin_channel::TOUCHED_PAGES {
+            let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
+                uid: rig.uid,
+                offender: [offender; 32],
+                page,
+            }) else {
+                panic!("a list");
+            };
+            let (head, entries) = list.split_first().expect("a header");
+            dropped |= head[1] == 1;
+            for entry in entries {
+                let into = if entry[0] == 0 { &mut own } else { &mut others };
+                for hash in entry[1..].chunks(32) {
+                    into.push(<[u8; 32]>::try_from(hash).unwrap());
+                }
+            }
+            if head[0] == 0 {
+                break;
+            }
+        }
+        (own, others, dropped)
+    }
+
+    #[test]
+    fn the_ledger_answers_with_hashes_the_offender_changed_and_the_others_changed() {
+        use crypthix_guard::{Touch, path_hash};
+        let rig = rig("touched", Ok([5; 32]));
+        touch_as(&rig, 1, b"p/a", Touch::Write);
+        touch_as(&rig, 1, b"p/read", Touch::Read);
+        touch_as(&rig, 2, b"p/b", Touch::Create);
+        let (own, others, dropped) = pages(&rig, 1);
+        assert_eq!(own, vec![path_hash(b"p/a")]);
+        assert_eq!(others, vec![path_hash(b"p/b")]);
+        assert!(!dropped);
+    }
+
+    #[test]
+    fn a_long_ledger_comes_in_pages_of_bounded_entries() {
+        use crypthix_guard::Touch;
+        let rig = rig("touched-pages", Ok([5; 32]));
+        for n in 0..5_000_u32 {
+            touch_as(&rig, 1, format!("p/{n}").as_bytes(), Touch::Write);
+        }
+        let (own, others, _) = pages(&rig, 1);
+        assert_eq!(own.len(), 5_000);
+        assert_eq!(others, Vec::<[u8; 32]>::new());
+        let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
+            uid: rig.uid,
+            offender: [1; 32],
+            page: 0,
+        }) else {
+            panic!("a list");
+        };
+        assert!(list.len() <= 1 + crypthix_api::admin_channel::TOUCHED_ENTRIES);
+        assert!(
+            list.iter()
+                .all(|e| e.len() <= crypthix_api::admin_channel::MAX_SUMMARY)
+        );
     }
 
     #[test]

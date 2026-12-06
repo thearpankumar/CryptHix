@@ -449,3 +449,11 @@ fn a_decoy_the_offender_changed_is_put_back_and_never_listed() {
         "but it is put back"
     );
 }
+
+#[test]
+fn the_newest_offender_of_the_log_is_the_default_target() {
+    let vault = attacked("latest");
+    assert_eq!(vault.latest_offender().unwrap(), Some(OFFENDER));
+    let (path, id) = make("latest-none");
+    assert_eq!(held(&path, &id).latest_offender().unwrap(), None);
+}

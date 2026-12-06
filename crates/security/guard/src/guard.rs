@@ -5,6 +5,7 @@ use crate::alert::{Alert, AlertLimiter};
 use crate::behaviour::{Behaviour, Identity, Observation};
 use crate::canary::CanaryKind;
 use crate::entropy::BlockStats;
+use crate::ledger::Ledger;
 use crate::registry::{CanaryRegistry, path_hash};
 use crate::score::{Scoreboard, Subject};
 use crate::signal::Signal;
@@ -65,6 +66,7 @@ pub struct Guard {
     learning_started: Option<u64>,
     exceptions: Vec<[u8; 32]>,
     pruned: u64,
+    ledger: Ledger,
 }
 
 impl Guard {
@@ -130,6 +132,12 @@ impl Guard {
         touch: Touch,
         now: u64,
     ) -> Option<Alert> {
+        if matches!(
+            touch,
+            Touch::Write | Touch::Create | Touch::Remove | Touch::Rename
+        ) {
+            self.ledger.record(subject.program, subject.tree, hash, now);
+        }
         let hit = self.registry.contains_hash(hash);
         let canary = match (hit, touch) {
             (true, Touch::Read) => Some(Signal::CanaryRead),
@@ -228,6 +236,13 @@ impl Guard {
         admitted
     }
 
+    /// The path hashes `who` (a program or a tree) changed and the ones all others changed, with
+    /// whether the ledger dropped any at its bounds (U3).
+    #[must_use]
+    pub fn touched(&self, who: &[u8; 32]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
+        self.ledger.split(who)
+    }
+
     /// What the guard counts.
     #[must_use]
     pub fn status(&self) -> Status {
@@ -273,6 +288,20 @@ mod tests {
             assert!(alert.crossing.immediate);
             assert_eq!(guard.status().alerts, 1);
         }
+    }
+
+    #[test]
+    fn only_changes_enter_the_ledger_and_the_tree_is_credited() {
+        let (mut guard, _) = watching();
+        let mut subject = who(1);
+        subject.tree = Some([9; 32]);
+        let edited = Guard::hash_of(b"proj/a.txt");
+        let read = Guard::hash_of(b"proj/b.txt");
+        guard.touch(subject, &edited, Touch::Write, 100);
+        guard.touch(subject, &read, Touch::Read, 100);
+        guard.touch(subject, &read, Touch::Look, 100);
+        assert_eq!(guard.touched(&[1; 32]).0, vec![edited]);
+        assert_eq!(guard.touched(&[9; 32]).0, vec![edited]);
     }
 
     #[test]

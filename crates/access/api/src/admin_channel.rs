@@ -32,6 +32,12 @@ pub const MAX_SUMMARIES: usize = 128;
 pub const MAX_SUMMARY: usize = 1024;
 /// The most path hashes a guard set carries.
 pub const MAX_GUARD_HASHES: usize = 32;
+/// The most path hashes in one entry of a [`AdminAsk::Touched`] answer.
+pub const TOUCHED_PER_ENTRY: usize = 31;
+/// The most entries after the header in one page of a [`AdminAsk::Touched`] answer.
+pub const TOUCHED_ENTRIES: usize = 120;
+/// The most pages of an [`AdminAsk::Touched`] answer a rollback reads.
+pub const TOUCHED_PAGES: u32 = 16;
 
 /// What the user answered: the one type of the request, the key holder and the decider.
 pub use crate::request::Decision as Answer;
@@ -301,6 +307,20 @@ pub enum AdminAsk {
         /// The user.
         uid: u32,
     },
+    /// The path hashes the guard of `uid` saw `offender` change (a program or an agent tree) and
+    /// the ones every other identity changed, `page` by page (U3): the answer is
+    /// [`AdminReply::Summaries`], a header of two flag bytes first (more pages follow, the ledger
+    /// dropped paths at its bounds), then entries of a tag byte (0 the offender's, 1
+    /// the others') and up to [`TOUCHED_PER_ENTRY`] hashes. Hashes only, never a path; memory
+    /// only in the decider.
+    Touched {
+        /// The user.
+        uid: u32,
+        /// The program or tree, by hash.
+        offender: [u8; 32],
+        /// The page, from 0.
+        page: u32,
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -563,7 +583,8 @@ fn put_guard_api(
     out.push(touch.code());
 }
 
-/// The asks of the response playbook (A8) and the leak check (A9), codes 21 to 26.
+/// The asks of the response playbook (A8), the leak check (A9) and the touched paths (U3),
+/// codes 21 to 27.
 fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError> {
     Ok(match code {
         21 => AdminAsk::Unfreeze {
@@ -587,6 +608,11 @@ fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError
         },
         25 => AdminAsk::PlaybookStatus { uid: r.u32()? },
         26 => AdminAsk::LeakCheck { uid: r.u32()? },
+        27 => AdminAsk::Touched {
+            uid: r.u32()?,
+            offender: array(r)?,
+            page: r.u32()?,
+        },
         _ => return Err(InternalError),
     })
 }
@@ -691,6 +717,15 @@ impl AdminAsk {
             }
             AdminAsk::PlaybookStatus { uid } => put_uid(&mut out, 25, *uid),
             AdminAsk::LeakCheck { uid } => put_uid(&mut out, 26, *uid),
+            AdminAsk::Touched {
+                uid,
+                offender,
+                page,
+            } => {
+                put_uid(&mut out, 27, *uid);
+                out.extend_from_slice(offender);
+                out.extend_from_slice(&page.to_be_bytes());
+            }
             AdminAsk::GuardApi {
                 uid,
                 pid,
@@ -864,7 +899,7 @@ impl AdminAsk {
             }
             19 => AdminAsk::GuardLearning { uid: r.u32()? },
             20 => read_guard_api(&mut r)?,
-            code @ 21..=26 => read_playbook(code, &mut r)?,
+            code @ 21..=27 => read_playbook(code, &mut r)?,
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -1144,6 +1179,11 @@ mod tests {
             },
             AdminAsk::PlaybookStatus { uid: 3 },
             AdminAsk::LeakCheck { uid: 3 },
+            AdminAsk::Touched {
+                uid: 3,
+                offender: [4; 32],
+                page: TOUCHED_PAGES,
+            },
         ]
     }
 

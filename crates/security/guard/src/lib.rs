@@ -13,6 +13,7 @@ pub mod behaviour;
 pub mod canary;
 pub mod entropy;
 pub mod guard;
+pub mod ledger;
 pub mod playbook;
 pub mod registry;
 pub mod score;

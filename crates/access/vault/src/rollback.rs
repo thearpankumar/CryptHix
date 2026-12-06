@@ -522,6 +522,30 @@ impl crate::held::HeldVault {
         result
     }
 
+    /// The program or agent tree of the newest anomaly the log holds, or none: the default
+    /// target of a rollback.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] as for a walk of the log.
+    pub fn latest_offender(&self) -> Result<Option<[u8; 32]>, VaultError> {
+        self.check_current()?;
+        let mut newest = None;
+        walk_chain(&self.backend, &self.opened, &mut |entry| {
+            if newest.is_some() || entry.kind != KIND_GUARD_ALERT {
+                return;
+            }
+            if let Ok(summary) = DenySummary::decode(&entry.details)
+                && (crypthix_snapshot::FIRST_ANOMALY_OPERATION
+                    ..=crypthix_snapshot::LAST_ANOMALY_OPERATION)
+                    .contains(&summary.operation)
+            {
+                newest = Some(summary.tree.first().copied().unwrap_or(summary.program));
+            }
+        })?;
+        Ok(newest)
+    }
+
     /// The Restore entries of the log, newest first, as `(sequence number, record)`.
     ///
     /// # Errors

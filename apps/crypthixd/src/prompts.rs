@@ -420,6 +420,13 @@ impl PromptState {
         guard.set_exceptions(exceptions);
     }
 
+    /// The path hashes `who` changed, the ones the others changed, and whether the ledger
+    /// dropped any at a bound (U3).
+    #[must_use]
+    pub fn guard_touched(&self, who: &[u8; 32]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
+        self.guard().touched(who)
+    }
+
     /// The learning state: when it began (0 if never told), whether it runs now, the second it
     /// ends and the number of exceptions.
     #[must_use]
