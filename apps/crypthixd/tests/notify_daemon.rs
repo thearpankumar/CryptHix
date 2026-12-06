@@ -1,1 +1,184 @@
-//! placeholder
+//! The notices through the real daemon: the front starts the notifier, the key holder hands it
+//! the key of each destination at an unlock and queues a notice for an event, and the notifier
+//! delivers it, signed, to a TLS server on loopback that the test started (M4, M-164). The
+//! destinations come from a list the test writes in the vault's `config` folder.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::DirBuilderExt;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use common::tls_server::serve;
+use common::{Env, PASSPHRASE, connect, make_store, me, spawn_with, unlock};
+use crypthix_api::json::Value;
+use crypthix_api::request::Request;
+use crypthix_bus::webhooks::key::webhook_key;
+use crypthix_bus::webhooks::sign::{SignedHeaders, Window, verify};
+use crypthix_crypto::key::{MacKey, Passphrase};
+use crypthix_keys::Credential;
+use crypthix_types::id::VaultId;
+use crypthix_vault::held::HeldVault;
+use crypthix_vault::session::parse_hex16;
+
+const DEST: &str = "0123456789abcdef0123456789abcdef";
+
+/// Writes the destinations of the vault: one, at `port`.
+fn write_list(env: &Env, port: u16) {
+    let config = env.vault.join("config");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config)
+        .expect("config folder");
+    fs::write(
+        config.join("notify.list"),
+        format!("{DEST} generic https://127.0.0.1:{port}/in\n"),
+    )
+    .expect("list");
+}
+
+/// The key the receiver of the destination holds: the vault is opened here, before the daemon
+/// has it, and only for this.
+fn receiver_key(env: &Env) -> MacKey {
+    let name = env.vault.file_name().expect("name").to_string_lossy();
+    let id = VaultId::try_from_bytes(parse_hex16(&name).expect("hex")).expect("id");
+    let held = HeldVault::open(
+        &env.vault,
+        &id,
+        &Credential::Passphrase(&Passphrase::new_normalized(PASSPHRASE.to_owned()).expect("pass")),
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let dest = parse_hex16(DEST).expect("hex");
+    held.with_root_key(|root, vault| webhook_key(root, vault, &dest).expect("key"))
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+fn text(fields: &std::collections::BTreeMap<String, Value>, name: &str) -> Option<String> {
+    match fields.get(name) {
+        Some(Value::Str(text)) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_rotation_reaches_the_destination_signed_with_its_own_key_and_status_counts_it() {
+    if !common::can_run(
+        "a_rotation_reaches_the_destination_signed_with_its_own_key_and_status_counts_it",
+    ) {
+        return;
+    }
+    let server = serve();
+    let env = make_store("notify-e2e", me());
+    write_list(&env, server.port);
+    let key = receiver_key(&env);
+    let ca = env.root.parent().expect("base").join("ca.der");
+    fs::write(&ca, &server.ca).expect("ca");
+    let daemon = spawn_with(&env, &["--test-ca", ca.to_str().expect("utf8")]);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let rotated = client.call(&Request::Rotate, &[]).expect("answers");
+    assert!(rotated.ok, "{}", rotated.message);
+
+    let hit = server.next(20).expect("the notice arrives");
+    assert!(hit.head.starts_with("POST /in "), "{}", hit.head);
+    let headers = SignedHeaders::from_wire(
+        &hit.header("x-crypthix-id"),
+        &hit.header("x-crypthix-timestamp"),
+        &hit.header("x-crypthix-signature"),
+    )
+    .expect("headers");
+    verify(
+        &key,
+        &headers,
+        hit.body.as_bytes(),
+        Window {
+            now: now(),
+            tolerance_secs: 300,
+        },
+    )
+    .expect("the receiver's own key accepts what the notifier signed with the key it was handed");
+    for secret in [
+        PASSPHRASE,
+        env.root.to_str().expect("utf8"),
+        env.vault.to_str().expect("utf8"),
+    ] {
+        assert!(!hit.body.contains(secret), "{}", hit.body);
+    }
+
+    // `status` says what was delivered; the count is the notifier's, so it follows the send.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let line = loop {
+        let status = client.call(&Request::Status, &[]).expect("answers");
+        let line = text(&status.fields, "notify").expect("a user with a destination has the line");
+        if line.contains("1 delivered") || Instant::now() > deadline {
+            assert!(
+                line.contains("0 dropped (full 0, tries 0, unreadable 0, waiting 0)"),
+                "{line}"
+            );
+            break line;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        line.starts_with("1 destination, ") && line.contains("1 delivered"),
+        "{line}"
+    );
+    // Locking makes the notifier forget the user: the line is gone from the next unlock's status
+    // until a list is read again.
+    assert!(client.call(&Request::Lock, &[]).expect("answers").ok);
+}
+
+#[test]
+fn a_user_with_no_list_has_no_notice_line_and_a_notifier_that_is_stuck_never_holds_the_vault() {
+    if !common::can_run(
+        "a_user_with_no_list_has_no_notice_line_and_a_notifier_that_is_stuck_never_holds_the_vault",
+    ) {
+        return;
+    }
+    // No list: nothing is said of notices and nothing is sent.
+    let env = make_store("notify-nolist", me());
+    let daemon = spawn_with(&env, &[]);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    assert!(client.call(&Request::Rotate, &[]).expect("answers").ok);
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    assert!(!status.fields.contains_key("notify"), "{status:?}");
+    drop(daemon);
+
+    // A destination that takes the connection and never answers: the TLS handshake stalls. The
+    // vault still rotates, reads and logs at once, which is the whole of M-31's promise here.
+    let stuck = TcpListener::bind("127.0.0.1:0").expect("binds");
+    let env = make_store("notify-stuck", me());
+    write_list(&env, stuck.local_addr().expect("address").port());
+    let server = serve();
+    let ca = env.root.parent().expect("base").join("ca.der");
+    fs::write(&ca, &server.ca).expect("ca");
+    let daemon = spawn_with(&env, &["--test-ca", ca.to_str().expect("utf8")]);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let started = Instant::now();
+    for _ in 0..10 {
+        let rotated = client.call(&Request::Rotate, &[]).expect("answers");
+        assert!(rotated.ok, "{}", rotated.message);
+    }
+    assert!(client.call(&Request::Log, &[]).expect("answers").ok);
+    assert!(client.call(&Request::Verify, &[]).expect("answers").ok);
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "a stuck destination must not slow the vault"
+    );
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    assert!(text(&status.fields, "notify").is_some(), "{status:?}");
+    drop(stuck);
+}
