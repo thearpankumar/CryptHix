@@ -343,6 +343,18 @@ impl HeldVault {
         crate::log::latest_guard_settings(&self.backend, &self.opened)
     }
 
+    /// The hash of the list of notice destinations the newest approval of action 20 names (M-163):
+    /// `Some(Some(hash))` for a list, `Some(None)` when the newest says there is none, `None`
+    /// when the log never named one.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]: damage naming the entry, or a vault with no log.
+    pub fn latest_notify_settings(&self) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+        self.check_current()?;
+        crate::log::latest_notify_settings(&self.backend, &self.opened)
+    }
+
     /// The tainted projects the log names (M-24), after a check of the whole chain.
     ///
     /// # Errors

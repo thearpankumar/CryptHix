@@ -690,3 +690,85 @@ fn the_newest_guard_settings_approval_names_the_text_and_a_policy_change_is_neve
         Some(None)
     );
 }
+
+#[test]
+fn the_newest_notify_approval_names_the_list_and_no_other_action_is_read_for_it() {
+    use crypthix_log::{AdminRecord, Draft, KIND_APPROVAL, Presence, ProtectedAction};
+    let (path, id) = make("notifysettings");
+    let mut vault = held(&path, &id);
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "a log that never named a list says none"
+    );
+    let entry = |action, hash: Option<u8>| {
+        let record = AdminRecord {
+            action,
+            answer: None,
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: hash.map(|h| [h; 32]),
+            previous_policy: None,
+            taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
+        };
+        Draft {
+            kind: KIND_APPROVAL,
+            details: record.encode().expect("encodes"),
+        }
+    };
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, Some(1))], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The guard's settings and another protected action name hashes too; neither is the list.
+    vault
+        .append_log(
+            vec![
+                entry(ProtectedAction::GuardSettings, Some(7)),
+                entry(ProtectedAction::Unfreeze, Some(8)),
+            ],
+            NOW + 2,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([1; 32]))
+    );
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([7; 32])),
+        "the guard's own reading is not moved by a list"
+    );
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, Some(2))], NOW + 3)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([2; 32])),
+        "the newest wins"
+    );
+    // Removing the last destination names no list: no destination, never the older list.
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, None)], NOW + 4)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(None)
+    );
+}

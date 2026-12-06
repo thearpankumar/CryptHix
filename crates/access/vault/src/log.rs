@@ -488,14 +488,43 @@ pub fn latest_guard_settings(
     backend: &dyn Backend,
     opened: &Opened,
 ) -> Result<Option<Option<[u8; 32]>>, VaultError> {
-    use crypthix_log::ProtectedAction;
+    latest_settings_hash(
+        backend,
+        opened,
+        crypthix_log::ProtectedAction::GuardSettings,
+    )
+}
+
+/// The hash the newest approval of the notice destinations names (M4, M-163), as
+/// [`latest_guard_settings`] reads the guard's: `Some(None)` is a list removed whole, and no
+/// other action is ever read for it.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_notify_settings(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+    latest_settings_hash(backend, opened, crypthix_log::ProtectedAction::NotifyConfig)
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the same three answers as the public readers: never named, named none, a hash"
+)]
+fn latest_settings_hash(
+    backend: &dyn Backend,
+    opened: &Opened,
+    action: crypthix_log::ProtectedAction,
+) -> Result<Option<Option<[u8; 32]>>, VaultError> {
     let mut newest: Option<Option<[u8; 32]>> = None;
     walk_chain(backend, opened, &mut |entry| {
         if newest.is_some() || entry.kind != crypthix_log::KIND_APPROVAL {
             return;
         }
         if let Ok(record) = crypthix_log::AdminRecord::decode(&entry.details)
-            && record.action == ProtectedAction::GuardSettings
+            && record.action == action
         {
             newest = Some(record.policy);
         }

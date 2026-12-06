@@ -118,11 +118,16 @@ pub enum ProtectedAction {
     /// The TPM slot was signed for a new boot state (a re-sign after a boot change). Presence
     /// needed, since it decides which boot states open the vault.
     TpmReseal,
+    /// The list of notice destinations changed (M4, M-163): a destination added would carry the
+    /// alerts away, and one removed would silence them, so both need presence. Key -9 is the hash
+    /// of the new list's text, key -10 the hash of the one before (absent for no list); the
+    /// text, which may hold a secret URL, is never in the log.
+    NotifyConfig,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -142,6 +147,7 @@ impl ProtectedAction {
         Self::TpmEnrol,
         Self::TpmRemove,
         Self::TpmReseal,
+        Self::NotifyConfig,
     ];
 
     /// The code in a log entry and on the API.
@@ -167,6 +173,7 @@ impl ProtectedAction {
             Self::TpmEnrol => 17,
             Self::TpmRemove => 18,
             Self::TpmReseal => 19,
+            Self::NotifyConfig => 20,
         }
     }
 
@@ -209,6 +216,7 @@ impl ProtectedAction {
             Self::TpmEnrol => "tpm-enrol",
             Self::TpmRemove => "tpm-remove",
             Self::TpmReseal => "tpm-reseal",
+            Self::NotifyConfig => "notify-config",
         }
     }
 }
@@ -830,9 +838,9 @@ mod tests {
         let mut bad = record();
         bad.approver_uid = 1;
         let mut bytes = bad.encode().expect("encodes");
-        // Key -1 holds the action code at bytes[2]; 0x0f is no action.
+        // Key -1 holds the action code at bytes[2]; 0x15 is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 20;
+        bytes[2] = 21;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
@@ -854,7 +862,11 @@ mod tests {
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(20), None);
+        assert_eq!(ProtectedAction::from_code(21), None);
+        assert_eq!(
+            ProtectedAction::from_code(20),
+            Some(ProtectedAction::NotifyConfig)
+        );
         assert_eq!(
             ProtectedAction::from_code(17),
             Some(ProtectedAction::TpmEnrol)
@@ -874,7 +886,7 @@ mod tests {
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 19);
+        assert_eq!(codes.len(), 20);
     }
 
     fn taint_record(action: ProtectedAction, taint: TaintSet) -> AdminRecord {
@@ -1221,6 +1233,22 @@ mod tests {
             let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
             assert!(line.starts_with(&format!("Approval {name}")), "{line}");
         }
+    }
+
+    #[test]
+    fn a_change_of_the_notice_destinations_needs_presence_and_names_the_list_by_its_hash() {
+        // M4, M-163: adding a destination exfiltrates alerts and removing one silences them.
+        assert!(ProtectedAction::NotifyConfig.requires_presence());
+        assert_eq!(ProtectedAction::NotifyConfig.code(), 20);
+        assert_eq!(ProtectedAction::NotifyConfig.name(), "notify-config");
+        let mut r = record();
+        r.action = ProtectedAction::NotifyConfig;
+        r.policy = Some([6; 32]);
+        r.previous_policy = Some([5; 32]);
+        let bytes = r.encode().expect("encodes");
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
+        let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
+        assert!(line.starts_with("Approval notify-config"), "{line}");
     }
 
     #[test]
