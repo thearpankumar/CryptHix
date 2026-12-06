@@ -118,6 +118,17 @@ impl Sender {
             .count()
     }
 
+    /// Redacts `event` and queues the notice at the destination named `id` alone (`crypthix
+    /// notify test`); returns 1, or 0 for no such destination or a full outbox.
+    pub fn notify_to(&self, id: &[u8; 16], event: &RawEvent) -> usize {
+        let notice = redact(event);
+        self.destinations
+            .iter()
+            .filter(|destination| destination.config.id == *id)
+            .filter(|destination| destination.outbox.enqueue(&notice).is_ok())
+            .count()
+    }
+
     /// Tries the due notices of every destination at `now`. Each try is signed afresh with
     /// `now`, so a retry is never refused as stale.
     #[must_use]

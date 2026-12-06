@@ -143,8 +143,22 @@ impl Notifier {
                 users.sort_by_key(|user| user.uid);
                 FromNotifier::Status(users)
             }
-            // A notice for one destination only is for `crypthix notify test`, which a later
-            // part brings; until then it and anything unknown is refused.
+            // A notice for one destination only is `crypthix notify test`'s: sent to that one
+            // destination of that user, or refused when the user or the destination is not there.
+            ToNotifier::Notice {
+                uid,
+                only: Some(destination),
+                notice,
+            } => {
+                let sender = self.users().get(&uid).map(|slot| Arc::clone(&slot.sender));
+                match sender.map(|sender| sender.notify_to(&destination, &raw_of(&notice))) {
+                    Some(took @ 1..) => FromNotifier::Done {
+                        took: u8::try_from(took).unwrap_or(u8::MAX),
+                    },
+                    _ => FromNotifier::Refused,
+                }
+            }
+            // Anything unknown is refused.
             _ => FromNotifier::Refused,
         }
     }

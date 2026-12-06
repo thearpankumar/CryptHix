@@ -427,3 +427,47 @@ fn each_destination_can_be_ticked_alone_and_a_stalled_one_delays_no_other() {
         TickReport::default()
     );
 }
+
+#[test]
+fn a_test_notice_for_one_destination_reaches_that_destination_alone_and_signed_with_its_key() {
+    let (a, b) = (serve(vec!["200 OK"]), serve(vec!["200 OK"]));
+    let (key_a, key_b) = (key_of(1), key_of(2));
+    let sender = Sender::new(
+        vec![
+            destination(1, &a, Format::Generic),
+            destination(2, &b, Format::Generic),
+        ],
+        limits(),
+    );
+    let raw = RawEvent::new(NoticeKind::Test, 1_700_000_000);
+    assert_eq!(sender.notify_to(&[2; 16], &raw), 1);
+    assert_eq!(sender.notify_to(&[9; 16], &raw), 0, "no such destination");
+    let report = sender.tick(1_700_000_005);
+    assert_eq!(report.delivered, 1);
+    assert!(a.hits.lock().expect("lock").is_empty());
+    let hits = b.hits.lock().expect("lock");
+    assert!(
+        hits[0].body.contains("\"event\":\"test\""),
+        "{}",
+        hits[0].body
+    );
+    let headers = signed(&hits[0]);
+    assert_eq!(
+        verify(
+            &key_b,
+            &headers,
+            hits[0].body.as_bytes(),
+            window(1_700_000_006)
+        ),
+        Ok(())
+    );
+    assert!(
+        verify(
+            &key_a,
+            &headers,
+            hits[0].body.as_bytes(),
+            window(1_700_000_006)
+        )
+        .is_err()
+    );
+}

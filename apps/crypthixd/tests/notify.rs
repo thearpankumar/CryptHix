@@ -230,24 +230,45 @@ fn the_counters_say_what_was_queued_delivered_and_dropped() {
 }
 
 #[test]
-fn a_notice_for_one_destination_only_is_not_taken_until_a_test_can_ask() {
-    // `only` is for `crypthix notify test`, which a later part brings: until then it is refused
-    // and nothing is sent to anyone.
-    let server = serve();
-    let notifier = notifier("only", &server, AddrPolicy::WithLoopback);
+fn a_notice_for_one_destination_only_reaches_that_one_and_an_unknown_one_is_refused() {
+    // `crypthix notify test` names one destination: only it is sent to, signed with its key.
+    // One server, two paths: the notifier trusts one CA.
+    let one = serve();
+    let notifier = notifier("only", &one, AddrPolicy::WithLoopback);
     assert_eq!(
-        notifier.handle(destinations(1000, vec![handout(1, &server, "/")])),
-        done(1)
+        notifier.handle(destinations(
+            1000,
+            vec![handout(1, &one, "/one"), handout(2, &one, "/two")]
+        )),
+        done(2)
     );
     let ToNotifier::Notice { uid, notice, .. } = notice(1000) else {
         unreachable!()
     };
-    let message = ToNotifier::Notice {
+    let to = |only: [u8; 16]| ToNotifier::Notice {
         uid,
-        only: Some([1; 16]),
-        notice,
+        only: Some(only),
+        notice: notice.clone(),
     };
-    assert_eq!(notifier.handle(message), FromNotifier::Refused);
+    assert_eq!(notifier.handle(to([2; 16])), done(1));
+    assert_eq!(notifier.handle(to([9; 16])), FromNotifier::Refused);
+    // Another user's notice names no destination of the user it is for.
+    let ToNotifier::Notice { notice: again, .. } = self::notice(1000) else {
+        unreachable!()
+    };
+    assert_eq!(
+        notifier.handle(ToNotifier::Notice {
+            uid: 4242,
+            only: Some([2; 16]),
+            notice: again
+        }),
+        FromNotifier::Refused
+    );
+    let report = notifier.tick(NOW + 5);
+    assert_eq!(report.delivered, 1);
+    let hit = one.next(5).expect("the second destination got it");
+    assert!(hit.head.starts_with("POST /two "), "{}", hit.head);
+    assert!(one.next(1).is_none(), "the first got nothing");
 }
 
 #[test]
