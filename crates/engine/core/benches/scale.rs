@@ -1,5 +1,7 @@
 //! What reads and commits cost as a vault grows, with the caches off and on, cold and warm:
-//! `cargo bench -p crypthix-core --bench scale --features vectors`.
+//! `cargo bench -p crypthix-core --bench scale --features vectors`. Measured 2026-12-06 at 50,000
+//! files, removal of all but 20: node cache off 350 s (123,771 reads), with candidates 39 s, node
+//! cache on 21 s and 10 s; no target. The hole scan of the overlay is no longer quadratic.
 //!
 //! Environment: `CRYPTHIX_SCALE=quick` (vaults of 100 and 400 files, a 2 MiB file, 3 repeats:
 //! a few seconds, for CI to build and for a quick try), `full` (100, 2,000, 8,000 and 50,000

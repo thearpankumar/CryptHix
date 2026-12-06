@@ -1,6 +1,8 @@
 //! Measurement (E12 target 1): signing and writing one genome log entry adds at most 5 % to a
 //! commit of one 4 KiB file. Run with `cargo bench -p crypthix-vault --bench log_append` (release
-//! build); prints the measurement and exits non-zero when the target is missed.
+//! build); prints the measurement and exits non-zero when the target is missed. Measured
+//! 2026-12-06: 11.97 % in a quiet run (11.8 to 12.7 % over runs), MISSED: the segment's check,
+//! its two syncs and its read-back (FS-87, FS-88) are what the entry costs, and none is dropped.
 //!
 //! The entry's append is timed alone, on the real local backend with its syncs, as the same
 //! `Log::append` the commit calls (the orphan segments it leaves are harmless, FS-87), and the

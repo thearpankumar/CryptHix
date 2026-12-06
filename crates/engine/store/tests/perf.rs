@@ -1,7 +1,8 @@
 //! Measurements of the local backend (slow, so ignored; run them in a release build with
 //! `cargo test --release -p crypthix-store --test perf -- --ignored --nocapture --test-threads=1`,
 //! with `CRYPTHIX_PERF_DIR` on the disk to measure). Each prints what it measured and asserts the
-//! target of the backlog item.
+//! target of the backlog item. Measured 2026-12-06 (quiet): a small commit median 62 ms and p99
+//! 82 ms with 8 to 11 fsyncs against 20 and 60 ms, MISSED (the same as in Phase 1).
 #![cfg(target_os = "linux")]
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
 #![allow(

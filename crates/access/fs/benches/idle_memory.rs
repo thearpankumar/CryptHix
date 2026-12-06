@@ -1,7 +1,8 @@
 //! Measurement: a mounted, idle vault of 100,000 files adds at most 64 MiB resident (A1 target 5).
 //! The handlers' own part is measured here, over a vault built through the engine in commits of
-//! 5,000 files; the kernel session's part is measured in the virtual machine at phase end
-//! (`cargo bench -p crypthix-fs --bench mount_io` with a mount). Run with
+//! 5,000 files; the kernel session's part is read in the virtual machine (measured
+//! 2026-12-06: the handlers add 54 MiB for 100,000 files, target 64 MiB, met;
+//! `cargo bench -p crypthix-fs --bench mount_io` with a mount). Run with
 //! `cargo bench -p crypthix-fs --bench idle_memory` (release build); prints the measurement and
 //! exits non-zero when the target is missed.
 #![cfg(target_os = "linux")]
