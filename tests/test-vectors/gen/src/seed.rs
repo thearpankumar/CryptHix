@@ -297,7 +297,7 @@ const CLI_ARGS: [(&str, &str); 45] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 102] = [
+const API_MESSAGES: [(&str, &str); 112] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -458,6 +458,40 @@ const API_MESSAGES: [(&str, &str); 102] = [
     (
         "tpm-reseal-short-hash",
         r#"{"id":51,"method":"tpm_reseal","states":"abab"}"#,
+    ),
+    ("notify-list", r#"{"id":52,"method":"notify_list"}"#),
+    (
+        "notify-add",
+        r#"{"id":52,"method":"notify_add","format":"slack","url":"https://hooks.example.org/in"}"#,
+    ),
+    (
+        "notify-add-polkit",
+        r#"{"id":52,"method":"notify_add","format":"siem","url":"https://siem.example.org:6514/in","polkit":true}"#,
+    ),
+    (
+        "notify-add-no-url",
+        r#"{"id":52,"method":"notify_add","format":"slack"}"#,
+    ),
+    (
+        "notify-remove",
+        r#"{"id":52,"method":"notify_remove","destination":"0123456789abcdef0123456789abcdef"}"#,
+    ),
+    (
+        "notify-remove-upper-case",
+        r#"{"id":52,"method":"notify_remove","destination":"0123456789ABCDEF0123456789ABCDEF"}"#,
+    ),
+    (
+        "notify-remove-zeros",
+        r#"{"id":52,"method":"notify_remove","destination":"00000000000000000000000000000000"}"#,
+    ),
+    ("notify-test-all", r#"{"id":52,"method":"notify_test"}"#),
+    (
+        "notify-test-one",
+        r#"{"id":52,"method":"notify_test","destination":"0123456789abcdef0123456789abcdef"}"#,
+    ),
+    (
+        "notify-test-extra-key",
+        r#"{"id":52,"method":"notify_test","polkit":true}"#,
     ),
     ("unlock-tpm", r#"{"id":51,"method":"unlock_tpm"}"#),
     (

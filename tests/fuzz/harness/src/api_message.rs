@@ -264,6 +264,12 @@ fn check_meaning(
         | Request::TpmRemove { .. }
         | Request::TpmReseal { .. }
         | Request::UnlockTpm { .. } => check_tpm(object, method, request),
+        Request::NotifyList
+        | Request::NotifyAdd { .. }
+        | Request::NotifyRemove { .. }
+        | Request::NotifyTest { .. } => {
+            check_notify(object, method, request);
+        }
         _ => panic!("a request the harness does not know"),
     }
 }
@@ -354,6 +360,55 @@ fn check_tpm(object: &serde_json::Map<String, serde_json::Value>, method: &str, 
             assert_eq!(*pin, flag("pin"));
         }
         _ => unreachable!("only the TPM requests come here"),
+    }
+}
+
+/// The meaning of an accepted notice request (M4): the destination is 32 lower-case hex digits
+/// that are not all zeros, and the text of an add is what the oracle read.
+fn check_notify(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    request: &Request,
+) {
+    let text = |key: &str| object.get(key).and_then(serde_json::Value::as_str);
+    let hex = crypthix_api::request::id16_hex;
+    match request {
+        Request::NotifyList => assert_eq!(method, "notify_list"),
+        Request::NotifyAdd {
+            format,
+            url,
+            polkit,
+        } => {
+            assert_eq!(method, "notify_add");
+            assert_eq!(
+                (text("format"), text("url")),
+                (Some(format.as_str()), Some(url.as_str()))
+            );
+            assert_eq!(
+                object
+                    .get("polkit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                *polkit
+            );
+        }
+        Request::NotifyRemove { id, polkit } => {
+            assert_eq!(method, "notify_remove");
+            assert_eq!(text("destination"), Some(hex(id).as_str()));
+            assert_ne!(*id, [0; 16]);
+            assert_eq!(
+                object
+                    .get("polkit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                *polkit
+            );
+        }
+        Request::NotifyTest { id } => {
+            assert_eq!(method, "notify_test");
+            assert_eq!(text("destination"), id.as_ref().map(hex).as_deref());
+        }
+        _ => unreachable!("only the notice requests come here"),
     }
 }
 
@@ -502,6 +557,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::SnapshotList
         | Request::IncidentList
         | Request::TpmStatus
+        | Request::NotifyList
         | Request::SnapshotCreate => (&[], &[]),
         Request::SnapshotRestore { at, .. } => match at {
             SnapshotAt::Seq(_) => (&["path", "seq"], &["path", "seq"]),
@@ -533,6 +589,9 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::TpmEnrol { .. } => (&["pcrs", "pin", "consent", "polkit"], &[]),
         Request::TpmReseal { .. } => (&["states", "pin", "polkit"], &[]),
         Request::UnlockTpm { .. } => (&["pin"], &[]),
+        Request::NotifyAdd { .. } => (&["format", "url", "polkit"], &["format", "url"]),
+        Request::NotifyRemove { .. } => (&["destination", "polkit"], &["destination"]),
+        Request::NotifyTest { .. } => (&["destination"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {
             (&["path"], &["path"])

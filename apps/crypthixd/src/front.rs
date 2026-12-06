@@ -612,6 +612,8 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
                 | Request::TpmEnrol { polkit: true, .. }
                 | Request::TpmRemove { polkit: true }
                 | Request::TpmReseal { polkit: true, .. }
+                | Request::NotifyAdd { polkit: true, .. }
+                | Request::NotifyRemove { polkit: true, .. }
                 | Request::IncidentClose { polkit: true, .. }
                 | Request::IncidentRotate { polkit: true, .. }
                 | Request::IncidentRevoke { polkit: true, .. }
