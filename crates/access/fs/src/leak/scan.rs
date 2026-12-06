@@ -81,8 +81,8 @@ mod tests {
         assert_eq!(of(&found, Category::TempCopies).len(), 1);
         for finding in &found {
             let text = format!("{} {} {}", finding.subject, finding.detail, finding.fix);
-            for secret in ["secret-name", "passwords", "mnt/vault"] {
-                assert!(!text.contains(secret), "{text}");
+            for marker in ["secret-name", "passwords", "mnt/vault"] {
+                assert!(!text.contains(marker), "{text}");
             }
         }
     }
