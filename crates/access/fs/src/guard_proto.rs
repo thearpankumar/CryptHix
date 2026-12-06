@@ -223,7 +223,8 @@ mod tests {
             &[1],
             &[2, 3],
             &[1, 2],
-            &[1, 6],
+            &[1, 7],
+            &[1, 6, 0],
             &[1, 3, 0],
             &[1, 5, 0],
             &good[..13],
@@ -232,6 +233,10 @@ mod tests {
         ] {
             assert_eq!(Query::decode(bad), Err(BadRequest), "{bad:?}");
         }
+        assert_eq!(
+            Query::decode(&Query::RegisterHolder.encode()),
+            Ok(Query::RegisterHolder)
+        );
         // The mount's operations are not questions.
         assert!(!Query::is_query(&[1, 1, 0, 0]));
         assert!(!Query::is_query(&[1, 2, 0, 0]));
