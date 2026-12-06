@@ -813,3 +813,139 @@ fn a_restarted_decider_takes_the_guard_toml_only_while_it_matches_the_hash_the_l
         default_score
     );
 }
+
+/// A rollback through the real parts (U3): the decider's ledger fed by the changes the policy
+/// let through, the key holder's reading of it page by page, the vault's clean point from the log,
+/// the plan with a collision and a clean edit kept, the real rollback with its Restore entry,
+/// and a program that was only denied credited with nothing.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one story through the real parts")]
+fn a_rollback_uses_the_ledger_the_decider_kept_keeps_clean_edits_and_logs_the_restore() {
+    use crypthix_log::Presence;
+    use crypthix_types::registry::SnapshotOrigin;
+    use crypthix_vault::fs::FsChange;
+    use crypthix_vault::rollback::{RollbackRequest, Scope};
+    use crypthix_vault::snapshot::Response;
+    use crypthixd::holder_rollback::fetch_attribution;
+
+    let (path, id) = make_vault("rollback-flow");
+    let mut vault = HeldVault::open(
+        &path,
+        &id,
+        &Credential::Passphrase(&pass()),
+        Duration::from_secs(1),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let rig = Admin::new(Box::new(Cli));
+    let uid = 1000;
+    let subject = |program: u8| crypthix_guard::Subject {
+        program: [program; 32],
+        device: 1,
+        inode: 1,
+        start_ticks: 1,
+        tree: None,
+    };
+    let prompts = &rig.user(uid).prompts;
+    let put = |vault: &mut HeldVault, now: u64, program: u8, files: &[(&str, &[u8])]| {
+        let changes = files
+            .iter()
+            .map(|(name, bytes)| FsChange::Put {
+                path: name.as_bytes().to_vec(),
+                secret: false,
+                mode: 0o644,
+                mtime_ns: 5,
+                source: Box::new(std::io::Cursor::new(bytes.to_vec())),
+            })
+            .collect();
+        vault.fs_commit(changes, now).expect("commit");
+        for (name, _) in files {
+            prompts.guard_changed(
+                subject(program),
+                &crypthix_guard::path_hash(name.as_bytes()),
+            );
+        }
+    };
+    // The ledger stamps with the real clock; the vault's records take the times given. The user's
+    // first write is before the clean snapshot and so is no change since it.
+    let wall = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs()
+    };
+    let now = wall();
+    put(
+        &mut vault,
+        now,
+        9,
+        &[("a", b"alpha"), ("b", b"bravo"), ("c", b"charlie")],
+    );
+    std::thread::sleep(Duration::from_millis(2_200));
+    vault
+        .snapshot_create(wall() - 1, SnapshotOrigin::Timer)
+        .expect("clean snapshot");
+    // The user's program (2) edits c and b; the offender (1) encrypts a and b; a program that
+    // was denied (3) is scored by the guard but changed nothing, so it shields nothing.
+    put(
+        &mut vault,
+        now + 100,
+        2,
+        &[("b", b"bravo, edited"), ("c", b"charlie, edited")],
+    );
+    put(
+        &mut vault,
+        now + 200,
+        1,
+        &[("a", b"\x13\x37"), ("b", b"\x13\x37")],
+    );
+    prompts.guard_touch(
+        subject(3),
+        &crypthix_guard::path_hash(b"a"),
+        crypthix_guard::Touch::Write,
+    );
+    vault
+        .apply_responses(
+            now + 1_000,
+            &[Response {
+                operation: crypthix_log::OP_RESPONSE_FREEZE_TREE,
+                program: [1; 32],
+                path: [1; 32],
+                tree: Vec::new(),
+            }],
+        )
+        .expect("the guard's alert");
+    assert_eq!(vault.latest_offender().expect("log"), Some([1; 32]));
+
+    let point = vault.rollback_clean_point(&[1; 32]).expect("a clean point");
+    assert_eq!(point.snapshot.seq, 1);
+    let touched = fetch_attribution(&Direct(&rig), uid, &[1; 32], point.snapshot.created_at);
+    let request = |scope| RollbackRequest {
+        offender: [1; 32],
+        scope,
+        attribution: touched.attribution.clone(),
+        presence: Presence::Passphrase,
+        expect_snapshot: None,
+    };
+    let plan = vault
+        .rollback_plan(&request(Scope::Affected))
+        .expect("plans");
+    assert_eq!(
+        touched.coverage(plan.snapshot.created_at),
+        crypthix_api::request::Coverage::Complete
+    );
+    let listed: Vec<&[u8]> = plan.paths.iter().map(|p| p.path.as_slice()).collect();
+    assert_eq!(listed, [&b"a"[..]], "only the offender's file is put back");
+    assert_eq!(plan.collisions, vec![b"b".to_vec()], "both changed b");
+    assert_eq!(plan.kept_clean, 1, "c is the user's");
+    let done = vault
+        .rollback(now + 2_000, &request(Scope::Affected))
+        .expect("rolls back");
+    assert!(done.root_seq.is_some());
+    let read = |name: &str| vault.fs_read(name.as_bytes(), 0, 100).expect("read");
+    assert_eq!(read("a").as_slice(), b"alpha");
+    assert_eq!(read("b").as_slice(), b"\x13\x37");
+    assert_eq!(read("c").as_slice(), b"charlie, edited");
+    let records = vault.restore_records().expect("records");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1.collisions, 1);
+}

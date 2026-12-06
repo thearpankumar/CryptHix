@@ -5,7 +5,9 @@
 //! exact: a length that does not match, an unknown operation or flag, or more than the limits
 //! is refused.
 
-use crate::request::{Decision, ErrorCode, Field, MAX_PATH, Offer, Request, SnapshotAt};
+use crate::request::{
+    Decision, ErrorCode, Field, MAX_PATH, Offer, Request, RollbackMode, RollbackScope, SnapshotAt,
+};
 
 /// The most fields of one reply.
 pub const MAX_FIELDS: usize = 32;
@@ -96,9 +98,10 @@ impl HolderRequest {
     /// does not match its body.
     #[expect(clippy::too_many_lines, reason = "a flat match over every request")]
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let offender_text: String;
         // A revocation names the policy it is for as hex in the text field, and its rule in the
         // number field.
-        let mut revoke_text = match &self.request {
+        let revoke_text = match &self.request {
             Request::Revoke { policy: hash, .. } | Request::GuardExcept { program: hash, .. } => {
                 crate::request::hash_hex(hash)
             }
@@ -130,19 +133,20 @@ impl HolderRequest {
             },
             Request::Rollback {
                 offender,
-                whole,
-                dry_run,
-                polkit,
+                scope,
+                mode,
+                snapshot,
             } => {
-                revoke_text = offender
+                offender_text = offender
                     .as_ref()
                     .map_or_else(String::new, crate::request::hash_hex);
                 (
                     33,
-                    *polkit,
-                    revoke_text.as_str(),
-                    u8::from(*whole) | u8::from(*dry_run) << 1,
-                    0,
+                    *mode == RollbackMode::Polkit,
+                    offender_text.as_str(),
+                    u8::from(*scope == RollbackScope::Vault)
+                        | u8::from(*mode == RollbackMode::DryRun) << 1,
+                    snapshot.unwrap_or(0),
                 )
             }
             Request::SnapshotDelete { seq, polkit } => (23, *polkit, "", 0, *seq),
@@ -238,7 +242,7 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if !matches!(op, 13 | 18 | 21 | 22 | 23 | 24 | 26)
+        if !matches!(op, 13 | 18 | 21 | 22 | 23 | 24 | 26 | 33)
             && (id != 0 || (decision != 0 && !matches!(op, 27 | 33)))
         {
             return Err(InternalError);
@@ -277,9 +281,17 @@ impl HolderRequest {
                     } else {
                         Some(crate::request::hash_from_hex(&path).ok_or(InternalError)?)
                     },
-                    whole: decision & 1 != 0,
-                    dry_run,
-                    polkit,
+                    scope: if decision & 1 != 0 {
+                        RollbackScope::Vault
+                    } else {
+                        RollbackScope::Affected
+                    },
+                    mode: match (dry_run, polkit) {
+                        (true, _) => RollbackMode::DryRun,
+                        (false, true) => RollbackMode::Polkit,
+                        (false, false) => RollbackMode::Passphrase,
+                    },
+                    snapshot: Some(id).filter(|seq| *seq != 0),
                 }
             }
             (23..=27, ..) => lock_request(op, flag, &path, decision, id)?,
@@ -565,15 +577,21 @@ mod tests {
         vec![
             Request::Rollback {
                 offender: Some([7; 32]),
-                whole: true,
-                dry_run: false,
-                polkit: false,
+                scope: RollbackScope::Vault,
+                mode: RollbackMode::Passphrase,
+                snapshot: Some(4),
             },
             Request::Rollback {
                 offender: None,
-                whole: false,
-                dry_run: true,
-                polkit: false,
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::DryRun,
+                snapshot: None,
+            },
+            Request::Rollback {
+                offender: Some([8; 32]),
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::Polkit,
+                snapshot: None,
             },
         ]
     }

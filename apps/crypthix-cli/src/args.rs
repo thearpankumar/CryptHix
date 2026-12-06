@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crypthix_api::request::Decision;
+use crypthix_api::request::{Decision, RollbackMode, RollbackScope};
 use crypthix_vault::snapshot::At;
 
 use crate::error::CliError;
@@ -213,12 +213,11 @@ pub enum Command {
         /// The program (hash or path of its executable) or agent tree (hash); none means the
         /// newest anomaly of the log.
         program: Option<[u8; 32]>,
-        /// Every file that differs from the clean snapshot, not only the offender's.
-        whole: bool,
-        /// Only list what would change; asks for no presence.
-        dry_run: bool,
-        /// Show presence through polkit instead of the passphrase.
-        polkit: bool,
+        /// Only the offender's files, or every file that differs from the clean snapshot.
+        scope: RollbackScope,
+        /// Only list what would change (no presence), or roll back with presence from the
+        /// passphrase or polkit.
+        mode: RollbackMode,
     },
     /// Move secret files into the vault and remove them from the disk (direct mode only).
     SecretsImport {
@@ -582,17 +581,24 @@ fn rollback_command(
     positional: &[&String],
     has: &dyn Fn(&str) -> bool,
 ) -> Result<Command, CliError> {
-    let (dry_run, polkit) = (has("--dry-run"), has("--polkit"));
-    if dry_run && polkit {
-        return Err(usage(
-            "a dry run asks for no presence: leave out --polkit, or leave out --dry-run",
-        ));
-    }
+    let mode = match (has("--dry-run"), has("--polkit")) {
+        (false, false) => RollbackMode::Passphrase,
+        (false, true) => RollbackMode::Polkit,
+        (true, false) => RollbackMode::DryRun,
+        (true, true) => {
+            return Err(usage(
+                "a dry run asks for no presence: leave out --polkit, or leave out --dry-run",
+            ));
+        }
+    };
     Ok(Command::Rollback {
         program: positional.first().map(|p| program_hash(p)).transpose()?,
-        whole: has("--whole"),
-        dry_run,
-        polkit,
+        scope: if has("--whole") {
+            RollbackScope::Vault
+        } else {
+            RollbackScope::Affected
+        },
+        mode,
     })
 }
 
@@ -1386,23 +1392,26 @@ mod tests {
     #[test]
     fn rollback_parses_with_an_optional_program_and_its_options() {
         let hash = "ab".repeat(32);
-        let roll = |program, whole, dry_run, polkit| Command::Rollback {
+        let roll = |program, scope, mode| Command::Rollback {
             program,
-            whole,
-            dry_run,
-            polkit,
+            scope,
+            mode,
         };
         assert_eq!(
             parsed(&["rollback"]).expect("p").1,
-            roll(None, false, false, false)
+            roll(None, RollbackScope::Affected, RollbackMode::Passphrase)
         );
         assert_eq!(
             parsed(&["rollback", "--dry-run", "--whole"]).expect("p").1,
-            roll(None, true, true, false)
+            roll(None, RollbackScope::Vault, RollbackMode::DryRun)
         );
         assert_eq!(
             parsed(&["rollback", "--polkit", &hash]).expect("p").1,
-            roll(Some([0xab; 32]), false, false, true)
+            roll(
+                Some([0xab; 32]),
+                RollbackScope::Affected,
+                RollbackMode::Polkit
+            )
         );
         for bad in [
             &["rollback", "--dry-run", "--polkit"][..],

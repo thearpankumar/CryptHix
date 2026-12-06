@@ -11,7 +11,7 @@ by default) and shows:
   summaries of the log (read when the view is opened or refreshed, since the log walks the whole chain);
 - an editor for agent profiles;
 - "Rotate now";
-- two rollback buttons for after an attack (U3): "list what a rollback would put back" types `crypthix rollback --dry-run`, and "roll back" types `crypthix rollback`.
+- two rollback buttons for after an attack (U3): "list what a rollback would put back" types `crypthix rollback --dry-run`, and "roll back" types `crypthix rollback`, which shows the list, asks you to type y and then asks for presence.
 
 ## What it never does (M-26)
 
@@ -25,7 +25,7 @@ policy, the log and the policy hash. The API client names only `status`, `log`, 
 `agent_feed`, `mount_status`, `rules` and `rotate`; every other method cannot be sent from this code. `rotate`
 is sent after a confirmation, as any process of the same user can send it.
 The rollback buttons only type: the extension sends no `rollback` request, the dry run changes nothing, and the real
-command is the command line asking the user for presence (the passphrase or polkit) before it changes anything.
+command is the command line showing the list, asking the user to type y and then asking for presence (the passphrase or polkit) for that rollback before it changes anything.
 
 `crypthix` is looked up on the terminal's PATH. What the extension cannot stop: every extension in the editor shares one process and one user. Another
 extension can call the same API socket and can type into a terminal. Answers still need what the

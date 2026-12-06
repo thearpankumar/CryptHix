@@ -123,15 +123,15 @@ pub fn admin_details(data: &[u8]) {
 }
 
 /// What a restore entry's details that read must be (kind 12, FS-84, M-47): a snapshot, a scope
-/// of 1 or 2 and presence that is not none, flagged hashes strictly increasing, at most 32 and no
-/// more than the count says, and a write that reads back as the same record and never grows.
+/// the log names (the type holds only those) and presence that is not none, flagged hashes
+/// strictly increasing, at most 32 and no more than the count says, and a write that reads back
+/// as the same record and never grows.
 fn check_restore(restore: &RestoreRecord, data: &[u8]) {
     assert!(
         accepts(data, &OracleLimits::FS_11),
         "a restore read from a document the oracle refuses"
     );
     assert!(restore.snapshot >= 1, "a snapshot of 0");
-    assert!(matches!(restore.scope, 1 | 2), "a scope that is not named");
     assert!(
         restore.flagged_paths.len() <= MAX_FLAGGED,
         "too many hashes"

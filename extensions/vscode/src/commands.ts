@@ -9,7 +9,6 @@ export type Answer = "once" | "always" | "deny";
 const ANSWERS: readonly string[] = ["once", "always", "deny"];
 const CONTROL = new RegExp(`[${HIDING_CLASS}]`, "u");
 const PROMPT_ID = /^[0-9]{1,18}$/;
-const PROGRAM_HASH = /^[0-9a-fA-F]{64}$/;
 const AGENT_NAME = /^[a-z0-9_][a-z0-9_-]{0,63}$/;
 /** What one API message can carry as a path or section text. */
 const MAX_TEXT = 4096;
@@ -34,13 +33,13 @@ export function revokeCommand(index: string): string {
 }
 
 /**
- * `crypthix rollback [--dry-run] [<program hash>]`: the dry run lists what a rollback would put back
- * and asks for nothing; the real one is the command line asking the user for presence itself.
- * The hash is 64 hex digits, so no option or shell text can ride along.
+ * `crypthix rollback [--dry-run]`: the dry run lists what a rollback would put back and asks for
+ * nothing; the real one is the command line, which shows that list, asks the user to type y and
+ * then asks for presence itself. The default program is the newest anomaly of the log, so no
+ * text of the extension rides along.
  */
-export function rollbackCommand(dryRun: boolean, program?: string): string {
-  if (program !== undefined && !PROGRAM_HASH.test(program)) throw new Error("not a program hash");
-  return `crypthix rollback${dryRun ? " --dry-run" : ""}${program === undefined ? "" : ` ${program}`}`;
+export function rollbackCommand(dryRun: boolean): string {
+  return `crypthix rollback${dryRun ? " --dry-run" : ""}`;
 }
 
 /** `crypthix agent add '<file>'` for an absolute path that needs no escaping inside single quotes. */

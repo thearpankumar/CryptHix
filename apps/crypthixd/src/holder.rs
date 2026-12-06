@@ -25,7 +25,7 @@ use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME, MAX_TEXT};
 use crypthix_api::presence::{Attempt, PolkitSubject, PresenceGate, run_attempt};
-use crypthix_api::request::{ErrorCode, Field, Request, SnapshotAt};
+use crypthix_api::request::{ErrorCode, Field, Request, RollbackMode, RollbackScope, SnapshotAt};
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_crypto::hash;
@@ -50,6 +50,7 @@ use crypthix_api::request::Offer as ApiOffer;
 
 use crate::approve::{self, Decider, Offer, Who};
 use crate::holder_admin::{self, AdminLink, VaultLedger};
+use crate::holder_rollback;
 use crate::mount::{self, Mounted, Mounter};
 use crate::startup;
 
@@ -107,7 +108,7 @@ enum Cmd {
     // A restore of the whole vault, which needs presence (E11, A14).
     RestoreAll(RestoreAllCmd),
     // A rollback after an attack: a dry run needs no presence, the real one does (U3, A14).
-    Rollback(rollback_serve::RollbackCmd),
+    Rollback(holder_rollback::RollbackCmd),
     // A delete, an unpin or a retention change (E17): presence when it is a protected action.
     Protected(ProtectedCmd),
     Lock(Sender<HolderReply>),
@@ -154,19 +155,20 @@ struct ProtectedCmd {
     reply: Sender<HolderReply>,
 }
 
+/// A hash of `bytes` under a tag: the tag, a zero byte, the bytes. The key holder reaches no
+/// policy code, so the tagged hash is made here, with the same shape as the others.
+pub(crate) fn tagged_hash(tag: &str, bytes: &[u8]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(tag.len() + 1 + bytes.len());
+    input.extend_from_slice(tag.as_bytes());
+    input.push(0);
+    input.extend_from_slice(bytes);
+    *hash::hash(HashLabel::File, &input).as_bytes()
+}
+
 /// The action hash of a protected change of the snapshot lock: the kind and the target (the
 /// snapshot number or the three windows), so a verdict of polkit holds for that one change and
 /// not for another of its kind (M-74, M-5: the approval names what it approves).
 fn lock_action(change: LockChange) -> [u8; 32] {
-    // The key holder reaches no policy code, so the tagged hash is made here, with the same shape
-    // as the others (the tag, a zero byte, the bytes).
-    let tagged_hash = |tag: &str, bytes: &[u8]| -> [u8; 32] {
-        let mut input = Vec::with_capacity(tag.len() + 1 + bytes.len());
-        input.extend_from_slice(tag.as_bytes());
-        input.push(0);
-        input.extend_from_slice(bytes);
-        *hash::hash(HashLabel::File, &input).as_bytes()
-    };
     match change {
         LockChange::Delete(seq) => tagged_hash("lock-delete", &seq.to_be_bytes()),
         LockChange::Unpin(seq) => tagged_hash("lock-unpin", &seq.to_be_bytes()),
@@ -260,24 +262,39 @@ const RESTORE_ALL_ACTION: [u8; 32] = *b"crypthix/snapshot/restore-all\0\0\0";
 /// timer fills the hourly, daily and weekly buckets, and a caller must not flood the set).
 const HAND_GAP: Duration = Duration::from_secs(60);
 
-/// Spaces the snapshots a caller makes by hand.
-#[derive(Default)]
-struct HandLimit {
+/// The least time between two plans of a rollback: each reads both trees of the vault (U3).
+const PLAN_GAP: Duration = Duration::from_secs(10);
+
+/// Spaces what a caller may ask for again and again: the snapshots made by hand, the loosening
+/// changes of the lock, the plans of a rollback.
+pub(crate) struct HandLimit {
     last: Option<Instant>,
+    gap: Duration,
+}
+
+impl Default for HandLimit {
+    fn default() -> Self {
+        Self::every(HAND_GAP)
+    }
 }
 
 impl HandLimit {
+    /// A limit that lets one through each `gap`.
+    pub(crate) fn every(gap: Duration) -> Self {
+        Self { last: None, gap }
+    }
+
     /// Whether a create is allowed at `now`; the seconds to wait when it is not.
-    fn check(&self, now: Instant) -> Result<(), u64> {
+    pub(crate) fn check(&self, now: Instant) -> Result<(), u64> {
         let since = self.last.map(|last| now.saturating_duration_since(last));
         match since {
-            Some(since) if since < HAND_GAP => Err(HAND_GAP.saturating_sub(since).as_secs() + 1),
+            Some(since) if since < self.gap => Err(self.gap.saturating_sub(since).as_secs() + 1),
             _ => Ok(()),
         }
     }
 
     /// Counts a create that landed.
-    fn made(&mut self, now: Instant) {
+    pub(crate) fn made(&mut self, now: Instant) {
         self.last = Some(now);
     }
 }
@@ -298,7 +315,7 @@ enum Slot {
     Open(Handle),
 }
 
-struct Shared {
+pub(crate) struct Shared {
     root: StoreRoot,
     vaults: Mutex<HashMap<u32, Slot>>,
     guesses: Mutex<Backoff>,
@@ -308,8 +325,8 @@ struct Shared {
     helper: PathBuf,
     mounts: Mutex<HashMap<u32, MountSlot>>,
     // The decider's channel for prompts and protected changes, and the check of presence (A14).
-    admin: AdminLink,
-    presence: Mutex<PresenceGate>,
+    pub(crate) admin: AdminLink,
+    pub(crate) presence: Mutex<PresenceGate>,
     started: Instant,
 }
 
@@ -408,11 +425,11 @@ impl Backoff {
     }
 }
 
-fn fail(code: ErrorCode, message: impl AsRef<str>) -> HolderReply {
+pub(crate) fn fail(code: ErrorCode, message: impl AsRef<str>) -> HolderReply {
     HolderReply::failure(code, message.as_ref())
 }
 
-fn success(fields: Vec<(String, Field)>) -> HolderReply {
+pub(crate) fn success(fields: Vec<(String, Field)>) -> HolderReply {
     HolderReply {
         ok: true,
         code: None,
@@ -433,11 +450,11 @@ fn send_reply(stream: &UnixStream, reply: &HolderReply) -> std::io::Result<()> {
     }
 }
 
-fn field(name: &str, value: Field) -> (String, Field) {
+pub(crate) fn field(name: &str, value: Field) -> (String, Field) {
     (name.to_owned(), value)
 }
 
-fn from_vault_error(error: &VaultError) -> HolderReply {
+pub(crate) fn from_vault_error(error: &VaultError) -> HolderReply {
     let code = match error {
         VaultError::Usage(_) => ErrorCode::Usage,
         VaultError::Damage(_) => ErrorCode::Damage,
@@ -452,7 +469,7 @@ fn eprintln_note(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -513,6 +530,7 @@ fn owner_thread(
     let mut snapshot_at = Instant::now();
     let mut hand = HandLimit::default();
     let mut tighten = HandLimit::default();
+    let mut plans = HandLimit::every(PLAN_GAP);
     let mut ticks = TickClock::new();
     loop {
         flushes.when_due(duty, &vault, summary);
@@ -617,7 +635,7 @@ fn owner_thread(
                 }
             }
             Cmd::Rollback(given) => {
-                if !rollback_serve::serve_rollback(duty, &vault, summary, given) {
+                if !holder_rollback::serve_rollback(duty, &vault, summary, &mut plans, given) {
                     return give_up(summary, &vault);
                 }
             }
@@ -925,7 +943,7 @@ fn serve_restore_all(
 
 /// Shows presence through the same gate and limiter as an approval: the passphrase from the
 /// caller's pipe or polkit. No lock of the vault is held while polkit waits for the user.
-fn show_presence(
+pub(crate) fn show_presence(
     duty: &Duty,
     vault: &SharedVault,
     uid: u32,
@@ -1486,9 +1504,9 @@ fn serve_revoke(
 
 /// What an owner thread needs to know about its place: whose vault it holds and the process's
 /// shared state.
-struct Duty {
-    shared: Arc<Shared>,
-    uid: u32,
+pub(crate) struct Duty {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) uid: u32,
 }
 
 /// The check of a passphrase against the vault, run only when the user may try.
@@ -1537,7 +1555,7 @@ fn approve_answer(
 /// Runs `f` on the vault; `None` when it was given up already or a panic of another thread (the
 /// one that serves a mount) poisoned its lock. Poison is a bug and is never reached into: the
 /// caller gives the vault up.
-fn with_vault<T>(vault: &SharedVault, f: impl FnOnce(&mut HeldVault) -> T) -> Option<T> {
+pub(crate) fn with_vault<T>(vault: &SharedVault, f: impl FnOnce(&mut HeldVault) -> T) -> Option<T> {
     let mut guard = vault.lock().ok()?;
     guard.as_mut().map(f)
 }
@@ -1584,7 +1602,7 @@ fn rotate_reply(result: &Result<Rotated, VaultError>) -> HolderReply {
     }
 }
 
-fn unusable() -> HolderReply {
+pub(crate) fn unusable() -> HolderReply {
     fail(
         ErrorCode::Locked,
         "the vault was locked because it can no longer be trusted: unlock it again",
@@ -1634,19 +1652,19 @@ fn collect_group(
     group
 }
 
-fn set_summary(slot: &Arc<Mutex<Option<Summary>>>, value: Option<Summary>) {
+pub(crate) fn set_summary(slot: &Arc<Mutex<Option<Summary>>>, value: Option<Summary>) {
     // A poisoned lock is a bug, as the style guide says.
     *slot.lock().expect("the summary lock is never poisoned") = value;
 }
 
 /// What opens the vault.
-enum Secret {
+pub(crate) enum Secret {
     Passphrase(Passphrase),
     Recovery(String),
 }
 
 impl Secret {
-    fn credential(&self) -> Credential<'_> {
+    pub(crate) fn credential(&self) -> Credential<'_> {
         match self {
             Secret::Passphrase(p) => Credential::Passphrase(p),
             Secret::Recovery(text) => Credential::Recovery(text),
@@ -2299,13 +2317,13 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         }
         Request::Rollback {
             offender,
-            whole,
-            dry_run,
-            polkit,
+            scope,
+            mode,
+            snapshot,
         } => rollback_request(
             shared,
             &request,
-            (offender, whole, dry_run, polkit),
+            (offender, scope, mode, snapshot),
             fds.pop(),
         ),
         Request::Mount { path } => mount_vault(shared, uid, request.gid, &path),
@@ -2457,33 +2475,14 @@ fn protected_parts(
     (id, answer, polkit): (u64, Answer, bool),
     fd: Option<OwnedFd>,
 ) -> Result<(Who, Option<PolkitSubject>, Option<Secret>), HolderReply> {
-    let credential = match fd {
-        Some(fd) => {
-            if !is_pipe(&fd) {
-                return Err(fail(
-                    ErrorCode::Usage,
-                    "the credential descriptor is not a pipe",
-                ));
-            }
-            match read_credential(fd, false) {
-                Ok(secret) => Some(secret),
-                Err(message) => return Err(fail(ErrorCode::Usage, message)),
-            }
-        }
-        None => None,
-    };
+    let (polkit, credential) = credential_and_polkit(request, fd, polkit)?;
     let who = Who {
         uid: request.uid,
         pid: request.pid,
         id,
         answer,
-        now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        now_ms: gate_ms(shared),
     };
-    let polkit = polkit.then_some(PolkitSubject {
-        pid: request.pid,
-        start_ticks: request.start_ticks,
-        uid: request.uid,
-    });
     Ok((who, polkit, credential))
 }
 
@@ -2527,23 +2526,25 @@ fn snapshot_request(shared: &Arc<Shared>, uid: u32, request: Request) -> HolderR
     ask(shared, uid, |reply| Cmd::Snapshot(job, reply))
 }
 
-/// A whole-vault restore of a caller the front admitted: its presence is the passphrase from a
-/// pipe, read here in the holder, or polkit for the calling process (A14).
-fn restore_all_request(
-    shared: &Arc<Shared>,
+/// The credential of a protected request and who polkit would judge: the passphrase is read
+/// from the pipe the caller filled, here in the holder; polkit is for the calling process, whose
+/// start time the front checked (a caller with none is never authorised, CVE-2013-4288).
+fn credential_and_polkit(
     request: &HolderRequest,
-    at: SnapshotAt,
-    polkit: bool,
     fd: Option<OwnedFd>,
-) -> HolderReply {
+    polkit: bool,
+) -> Result<(Option<PolkitSubject>, Option<Secret>), HolderReply> {
     let credential = match fd {
         Some(fd) => {
             if !is_pipe(&fd) {
-                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+                return Err(fail(
+                    ErrorCode::Usage,
+                    "the credential descriptor is not a pipe",
+                ));
             }
             match read_credential(fd, false) {
                 Ok(secret) => Some(secret),
-                Err(message) => return fail(ErrorCode::Usage, message),
+                Err(message) => return Err(fail(ErrorCode::Usage, message)),
             }
         }
         None => None,
@@ -2553,7 +2554,28 @@ fn restore_all_request(
         start_ticks: request.start_ticks,
         uid: request.uid,
     });
-    let now_ms = u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok((polkit, credential))
+}
+
+/// Milliseconds since the daemon started: the clock of the presence gate.
+fn gate_ms(shared: &Shared) -> u64 {
+    u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A whole-vault restore of a caller the front admitted: its presence is the passphrase from a
+/// pipe, read here in the holder, or polkit for the calling process (A14).
+fn restore_all_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    at: SnapshotAt,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let (polkit, credential) = match credential_and_polkit(request, fd, polkit) {
+        Ok(parts) => parts,
+        Err(refusal) => return refusal,
+    };
+    let now_ms = gate_ms(shared);
     ask(shared, request.uid, |reply| {
         Cmd::RestoreAll(RestoreAllCmd {
             uid: request.uid,
@@ -2571,34 +2593,23 @@ fn restore_all_request(
 fn rollback_request(
     shared: &Arc<Shared>,
     request: &HolderRequest,
-    (offender, whole, dry_run, polkit): (Option<[u8; 32]>, bool, bool, bool),
+    (offender, scope, mode, snapshot): (Option<[u8; 32]>, RollbackScope, RollbackMode, Option<u64>),
     fd: Option<OwnedFd>,
 ) -> HolderReply {
-    let credential = match fd {
-        Some(fd) => {
-            if !is_pipe(&fd) {
-                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
-            }
-            match read_credential(fd, false) {
-                Ok(secret) => Some(secret),
-                Err(message) => return fail(ErrorCode::Usage, message),
-            }
-        }
-        None => None,
-    };
-    let polkit = polkit.then_some(PolkitSubject {
-        pid: request.pid,
-        start_ticks: request.start_ticks,
-        uid: request.uid,
-    });
-    let now_ms = u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (polkit, credential) =
+        match credential_and_polkit(request, fd, mode == RollbackMode::Polkit) {
+            Ok(parts) => parts,
+            Err(refusal) => return refusal,
+        };
+    let now_ms = gate_ms(shared);
     ask(shared, request.uid, |reply| {
-        Cmd::Rollback(rollback_serve::RollbackCmd {
+        Cmd::Rollback(holder_rollback::RollbackCmd {
             uid: request.uid,
             now_ms,
             offender,
-            whole,
-            dry_run,
+            scope,
+            mode,
+            snapshot,
             polkit,
             credential,
             reply,
@@ -2615,24 +2626,11 @@ fn protected_request(
     offer: ApiOffer,
     fd: Option<OwnedFd>,
 ) -> HolderReply {
-    let credential = match fd {
-        Some(fd) => {
-            if !is_pipe(&fd) {
-                return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
-            }
-            match read_credential(fd, false) {
-                Ok(secret) => Some(secret),
-                Err(message) => return fail(ErrorCode::Usage, message),
-            }
-        }
-        None => None,
+    let (polkit, credential) = match credential_and_polkit(request, fd, offer == ApiOffer::Polkit) {
+        Ok(parts) => parts,
+        Err(refusal) => return refusal,
     };
-    let polkit = (offer == ApiOffer::Polkit).then_some(PolkitSubject {
-        pid: request.pid,
-        start_ticks: request.start_ticks,
-        uid: request.uid,
-    });
-    let now_ms = u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now_ms = gate_ms(shared);
     ask(shared, request.uid, |reply| {
         Cmd::Protected(ProtectedCmd {
             uid: request.uid,
@@ -2834,9 +2832,6 @@ pub fn run_with(
         }
     }
 }
-
-#[path = "holder_rollback.rs"]
-mod rollback_serve;
 
 #[cfg(test)]
 mod tests {

@@ -265,6 +265,18 @@ pub struct UserState {
     guard_accepted: Mutex<Option<[u8; 32]>>,
     /// The programs that answered as approvers: never withdrawn in an emergency.
     answered: Mutex<std::collections::HashSet<[u8; 32]>>,
+    /// The ledger's answer of the rollback now reading it page by page: the ledger is split once,
+    /// at its first page, and the guard's lock is not taken again for the rest (U3).
+    touched: Mutex<Option<TouchedCache>>,
+}
+
+/// The pages of one rollback's [`AdminAsk::Touched`] answer.
+struct TouchedCache {
+    /// The offender and the time the ledger was asked from.
+    asked: ([u8; 32], u64),
+    entries: Vec<Vec<u8>>,
+    dropped: bool,
+    lost_until: u64,
 }
 
 impl UserState {
@@ -278,6 +290,7 @@ impl UserState {
             guard_pending: Mutex::new(None),
             guard_accepted: Mutex::new(None),
             answered: Mutex::new(std::collections::HashSet::new()),
+            touched: Mutex::new(None),
         }
     }
 
@@ -471,6 +484,10 @@ impl Admin {
             },
         };
         state.prompts.guard_touch(subject, path, touch);
+        if touch != Touch::Read {
+            // The API's put or restore is made when it is asked for: the caller changed the path.
+            state.prompts.guard_changed(subject, path);
+        }
     }
 
     /// The learning state of `uid`'s guard, as four big-endian numbers.
@@ -589,8 +606,9 @@ impl Admin {
             AdminAsk::Touched {
                 uid,
                 offender,
+                since,
                 page,
-            } => self.touched(uid, &offender, page),
+            } => self.touched(uid, &offender, since, page),
             AdminAsk::Summaries { uid } => self.summaries(uid),
         }
     }
@@ -841,32 +859,64 @@ impl Admin {
     }
 
     /// What the guard saw `offender` and every other identity change, one page (see
-    /// [`AdminAsk::Touched`]): hashes only.
-    fn touched(&self, uid: u32, offender: &[u8; 32], page: u32) -> AdminReply {
+    /// [`AdminAsk::Touched`]): hashes only. The ledger is split at the first page and the rest
+    /// are cut from that copy, so a rollback takes the guard's lock once and not once for each
+    /// page, and every page is of the same moment.
+    fn touched(&self, uid: u32, offender: &[u8; 32], since: u64, page: u32) -> AdminReply {
         use crypthix_api::admin_channel::{TOUCHED_ENTRIES, TOUCHED_PAGES, TOUCHED_PER_ENTRY};
-        let (own, others, mut dropped) = self.user(uid).prompts.guard_touched(offender);
-        let mut entries: Vec<Vec<u8>> = Vec::new();
-        for (tag, hashes) in [(0_u8, &own), (1, &others)] {
-            for chunk in hashes.chunks(TOUCHED_PER_ENTRY) {
-                let mut entry = vec![tag];
-                for hash in chunk {
-                    entry.extend_from_slice(hash);
+        let user = self.user(uid);
+        let mut cache = user.touched.lock().expect("touched is not poisoned");
+        if page == 0
+            || cache
+                .as_ref()
+                .is_none_or(|held| held.asked != (*offender, since))
+        {
+            let split = user.prompts.guard_touched(offender, since);
+            let mut entries: Vec<Vec<u8>> = Vec::new();
+            for (tag, hashes) in [(0_u8, &split.own), (1, &split.others)] {
+                for chunk in hashes.chunks(TOUCHED_PER_ENTRY) {
+                    let mut entry = vec![tag];
+                    for hash in chunk {
+                        entry.extend_from_slice(hash);
+                    }
+                    entries.push(entry);
                 }
-                entries.push(entry);
             }
+            *cache = Some(TouchedCache {
+                asked: (*offender, since),
+                entries,
+                dropped: split.dropped,
+                lost_until: split.lost_until,
+            });
         }
+        let Some(held) = cache.as_ref() else {
+            return AdminReply::Summaries(Vec::new());
+        };
         let first = usize::try_from(page)
             .unwrap_or(usize::MAX)
             .saturating_mul(TOUCHED_ENTRIES);
-        let rest = entries.len().saturating_sub(first);
+        let rest = held.entries.len().saturating_sub(first);
         let mut more = rest > TOUCHED_ENTRIES;
+        let mut dropped = held.dropped;
         if more && page + 1 >= TOUCHED_PAGES {
             // The last page a rollback reads: what is beyond it is dropped, and said so.
             more = false;
             dropped = true;
         }
-        let mut list = vec![vec![u8::from(more), u8::from(dropped)]];
-        list.extend(entries.into_iter().skip(first).take(TOUCHED_ENTRIES));
+        let mut header = vec![u8::from(more), u8::from(dropped)];
+        header.extend_from_slice(&held.lost_until.to_be_bytes());
+        let mut list = vec![header];
+        list.extend(
+            held.entries
+                .iter()
+                .skip(first)
+                .take(TOUCHED_ENTRIES)
+                .cloned(),
+        );
+        if !more {
+            // The rollback has what it came for: the copy is not kept.
+            *cache = None;
+        }
         AdminReply::Summaries(list)
     }
 
@@ -3073,33 +3123,53 @@ mod tests {
         ));
     }
 
-    fn touch_as(rig: &Rig, program: u8, path: &[u8], touch: crypthix_guard::Touch) {
-        let subject = GuardSubject {
+    fn subject_of(program: u8) -> GuardSubject {
+        GuardSubject {
             program: [program; 32],
             device: 1,
             inode: 1,
             start_ticks: 1,
             tree: None,
-        };
+        }
+    }
+
+    /// A touch the policy scored: the guard sees it.
+    fn scored_as(rig: &Rig, program: u8, path: &[u8], touch: crypthix_guard::Touch) {
         rig.admin.user(rig.uid).prompts.guard_touch(
-            subject,
+            subject_of(program),
             &crypthix_guard::path_hash(path),
             touch,
         );
     }
 
-    fn pages(rig: &Rig, offender: u8) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
-        let (mut own, mut others, mut dropped) = (Vec::new(), Vec::new(), false);
+    /// A touch the policy scored and allowed: a change that was made also enters the ledger.
+    fn touch_as(rig: &Rig, program: u8, path: &[u8], touch: crypthix_guard::Touch) {
+        scored_as(rig, program, path, touch);
+        if touch != crypthix_guard::Touch::Read {
+            rig.admin
+                .user(rig.uid)
+                .prompts
+                .guard_changed(subject_of(program), &crypthix_guard::path_hash(path));
+        }
+    }
+
+    /// The paths of one offender and the others, whether a bound dropped some, and when the
+    /// ledger forgot an identity (the header of the first page).
+    fn pages_with_lost(rig: &Rig, offender: u8) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool, u64) {
+        let (mut own, mut others, mut dropped, mut forgotten) = (Vec::new(), Vec::new(), false, 0);
         for page in 0..crypthix_api::admin_channel::TOUCHED_PAGES {
             let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
                 uid: rig.uid,
                 offender: [offender; 32],
+                since: 0,
                 page,
             }) else {
                 panic!("a list");
             };
             let (head, entries) = list.split_first().expect("a header");
+            assert_eq!(head.len(), 10, "more, dropped and the time lost");
             dropped |= head[1] == 1;
+            forgotten = forgotten.max(u64::from_be_bytes(head[2..].try_into().unwrap()));
             for entry in entries {
                 let into = if entry[0] == 0 { &mut own } else { &mut others };
                 for hash in entry[1..].chunks(32) {
@@ -3110,7 +3180,65 @@ mod tests {
                 break;
             }
         }
+        (own, others, dropped, forgotten)
+    }
+
+    fn pages(rig: &Rig, offender: u8) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
+        let (own, others, dropped, _) = pages_with_lost(rig, offender);
         (own, others, dropped)
+    }
+
+    #[test]
+    fn the_ledger_is_cut_at_the_time_asked_from_and_a_new_time_is_a_new_copy() {
+        use crypthix_guard::Touch;
+        let rig = rig("touched-since", Ok([5; 32]));
+        touch_as(&rig, 1, b"p/a", Touch::Write);
+        let ask = |since: u64, page: u32| {
+            let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
+                uid: rig.uid,
+                offender: [1; 32],
+                since,
+                page,
+            }) else {
+                panic!("a list");
+            };
+            list.len() - 1
+        };
+        assert_eq!(ask(0, 0), 1, "changed after time 0");
+        assert_eq!(
+            ask(u64::MAX, 0),
+            0,
+            "nothing is changed after the end of time"
+        );
+        // A page of another time than the copy held is cut afresh, not from the old copy.
+        assert_eq!(ask(0, 0), 1);
+        assert_eq!(ask(u64::MAX, 1), 0);
+    }
+
+    #[test]
+    fn a_touch_the_policy_denied_is_scored_but_never_credited_to_the_ledger() {
+        use crypthix_guard::{Touch, path_hash};
+        let rig = rig("touched-denied", Ok([5; 32]));
+        touch_as(&rig, 2, b"p/other", Touch::Write);
+        // The offender is denied the shield paths: the guard scores them, nothing changed.
+        scored_as(&rig, 1, b"p/other", Touch::Write);
+        scored_as(&rig, 1, b"p/shielded", Touch::Remove);
+        touch_as(&rig, 1, b"p/real", Touch::Write);
+        let (own, others, _) = pages(&rig, 1);
+        assert_eq!(own, vec![path_hash(b"p/real")]);
+        assert_eq!(others, vec![path_hash(b"p/other")]);
+    }
+
+    #[test]
+    fn what_the_ledger_forgot_is_told_in_the_header_with_the_time_of_the_last_change() {
+        use crypthix_guard::Touch;
+        let rig = rig("touched-lost", Ok([5; 32]));
+        for program in 1..=64_u8 {
+            touch_as(&rig, program, b"p/x", Touch::Write);
+        }
+        assert_eq!(pages_with_lost(&rig, 1).3, 0, "exactly at the bound");
+        touch_as(&rig, 65, b"p/y", Touch::Write);
+        assert_ne!(pages_with_lost(&rig, 65).3, 0, "one above the bound");
     }
 
     #[test]
@@ -3139,6 +3267,7 @@ mod tests {
         let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
             uid: rig.uid,
             offender: [1; 32],
+            since: 0,
             page: 0,
         }) else {
             panic!("a list");

@@ -5,33 +5,41 @@
 //! Runs in the key holder, which holds the vault; the presence that makes it a protected change
 //! is shown by the caller through the gate of A14 and passed in as [`Presence`].
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
-use crypthix_core::index::EntryKind;
+use crypthix_core::index::{EntryKind, IndexEntry};
 use crypthix_core::read::{TreeRoots, VaultReader};
 use crypthix_core::table::PackCache;
 use crypthix_core::write::WriterLimits;
 use crypthix_guard::path_hash;
 use crypthix_log::{
     DenySummary, Draft, KIND_GUARD_ALERT, KIND_RESTORE, MAX_FLAGGED, Presence, RestoreRecord,
+    RestoreScope,
 };
 use crypthix_policy::rules::{NormalPath, Policy};
 pub use crypthix_snapshot::{Attribution, Scope};
-use crypthix_snapshot::{Decision, Point, anomaly_since, last_clean, needs_review};
+use crypthix_snapshot::{Decision, Episode, Point, is_anomaly_of, last_clean, needs_review};
 use crypthix_store::{Fs, WriterLock};
 use crypthix_types::backend::{Backend, ReadMode};
 use crypthix_types::registry::SnapshotOrigin;
 
 use crate::error::VaultError;
-use crate::log::walk_chain;
+use crate::log::{walk_chain, walk_chain_until};
 use crate::session::Opened;
 use crate::snapshot::{
-    Entries, Op, SnapshotInfo, commit_ops, draft_of, entries_in, info_of, list, pick, read_set,
-    same_file, snapshot_root, verified, write_record,
+    Op, SnapshotInfo, commit_ops, draft_of, info_of, list, pick, read_set, same_file,
+    snapshot_root, verified, write_record,
 };
 
 /// The bytes of verified packs one rollback keeps.
 const CACHE_BYTES: usize = 64 << 20;
+
+/// The most entries a rollback reads from the clean snapshot's tree and from the current one
+/// (2^20 each): both listings are held in memory in the key holder, so a vault with more is
+/// refused with this number named, and a folder is restored with `restore <path>` instead.
+pub const MAX_ENTRIES: u64 = 1 << 20;
 
 /// What a rollback is asked to do.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -44,6 +52,10 @@ pub struct RollbackRequest {
     pub attribution: Attribution,
     /// How the user showed presence; never none for a rollback.
     pub presence: Presence,
+    /// The snapshot the user was shown (a dry run) or that the presence was asked for. When it is
+    /// set and the log now points at another snapshot (a new anomaly came meanwhile), the
+    /// rollback is refused and writes nothing, so presence is never spent on a different plan.
+    pub expect_snapshot: Option<u64>,
 }
 
 /// What a rollback does to one path.
@@ -97,44 +109,44 @@ pub struct RolledBack {
     pub pinned: Option<u64>,
 }
 
-/// What the log tells a rollback: when the offender first looked anomalous, and the decoys.
+/// What the log tells a rollback: when the offender's incident began, and the decoys.
 struct Facts {
     first_anomaly: Option<u64>,
     canaries: BTreeSet<[u8; 32]>,
 }
 
+/// Walks the log newest first and stops as soon as the offender's incident is over and the
+/// canary set in force is found, so the cost follows the incident and not the length of the log.
 fn read_facts(
     backend: &dyn Backend,
     opened: &Opened,
     offender: &[u8; 32],
 ) -> Result<Facts, VaultError> {
-    let mut facts = Facts {
-        first_anomaly: None,
-        canaries: BTreeSet::new(),
-    };
-    let mut have_canaries = false;
-    walk_chain(backend, opened, &mut |entry| {
-        if entry.kind != KIND_GUARD_ALERT {
-            return;
-        }
-        if let Ok(summary) = DenySummary::decode(&entry.details) {
-            let since = anomaly_since(
-                offender,
-                &summary.program,
-                &summary.tree,
-                summary.operation,
-                summary.since,
-            );
-            if let Some(since) = since {
-                facts.first_anomaly = Some(facts.first_anomaly.map_or(since, |s| s.min(since)));
+    let mut episode = Episode::default();
+    let mut canaries: Option<BTreeSet<[u8; 32]>> = None;
+    walk_chain_until(backend, opened, &mut |entry| {
+        if entry.kind == KIND_GUARD_ALERT {
+            if let Ok(summary) = DenySummary::decode(&entry.details) {
+                if is_anomaly_of(offender, &summary.program, &summary.tree, summary.operation) {
+                    episode.add(summary.since, summary.until);
+                }
+            } else if canaries.is_none()
+                && let Ok(set) = crypthix_log::CanarySet::decode(&entry.details)
+            {
+                // Newest first: the first set met is the one in force.
+                canaries = Some(set.hashes.into_iter().collect());
             }
-        } else if !have_canaries && let Ok(set) = crypthix_log::CanarySet::decode(&entry.details) {
-            // Newest first: the first set met is the one in force.
-            have_canaries = true;
-            facts.canaries = set.hashes.into_iter().collect();
+        }
+        if episode.is_over() && canaries.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     })?;
-    Ok(facts)
+    Ok(Facts {
+        first_anomaly: episode.start(),
+        canaries: canaries.unwrap_or_default(),
+    })
 }
 
 /// The clean snapshot, opened.
@@ -157,8 +169,11 @@ fn choose(
             "NotFound: the log holds no anomaly of that program or tree".to_owned(),
         )
     })?;
+    // A snapshot made by hand is one any caller of the API can make a minute at a time, so it is
+    // never taken for a clean point (T-181): the timer's snapshots and the pins are.
     let points: Vec<Point> = list(backend, opened)?
         .iter()
+        .filter(|s| s.origin != SnapshotOrigin::Hand)
         .map(|s| Point {
             seq: s.seq,
             created_at: s.created_at,
@@ -166,8 +181,8 @@ fn choose(
         .collect();
     let clean = last_clean(&points, first_anomaly).ok_or_else(|| {
         VaultError::NotFound(
-            "NotFound: no snapshot was taken before the first anomaly (list them with \
-             `snapshot list`)"
+            "NotFound: no snapshot of the timer or a pin was taken before the first anomaly (list \
+             them with `snapshot list`)"
                 .to_owned(),
         )
     })?;
@@ -195,6 +210,62 @@ struct Worked {
     flagged: Vec<[u8; 32]>,
 }
 
+/// One path that differs between the snapshot's tree and the current one: the path, what the
+/// snapshot has there and what the vault has now.
+type Difference<'a> = (&'a [u8], Option<&'a EntryKind>, Option<&'a EntryKind>);
+
+/// The paths where two listings in path order differ, found in one pass over both (a path that
+/// only one of them has is a difference too).
+fn differences<'a>(then: &'a [IndexEntry], is: &'a [IndexEntry]) -> Vec<Difference<'a>> {
+    let mut out: Vec<Difference<'a>> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    loop {
+        match (then.get(i), is.get(j)) {
+            (None, None) => break,
+            (Some(before), None) => {
+                out.push((before.path().as_bytes(), Some(before.kind()), None));
+                i += 1;
+            }
+            (None, Some(now)) => {
+                out.push((now.path().as_bytes(), None, Some(now.kind())));
+                j += 1;
+            }
+            (Some(before), Some(now)) => {
+                let (left, right) = (before.path().as_bytes(), now.path().as_bytes());
+                match left.cmp(right) {
+                    Ordering::Less => {
+                        out.push((left, Some(before.kind()), None));
+                        i += 1;
+                    }
+                    Ordering::Greater => {
+                        out.push((right, None, Some(now.kind())));
+                        j += 1;
+                    }
+                    Ordering::Equal => {
+                        if before.kind() != now.kind() {
+                            out.push((left, Some(before.kind()), Some(now.kind())));
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Refuses a tree with more entries than a rollback reads (see [`MAX_ENTRIES`]).
+fn check_size(what: &str, entries: u64) -> Result<(), VaultError> {
+    if entries > MAX_ENTRIES {
+        return Err(VaultError::Refused(format!(
+            "{what} holds {entries} entries and a rollback reads at most {MAX_ENTRIES} of each \
+             tree; restore a folder with `restore <path> --at <snapshot>` instead"
+        )));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one pass that decides every changed path"
@@ -206,6 +277,8 @@ fn work(
     chosen: &Chosen,
     request: &RollbackRequest,
 ) -> Result<Worked, VaultError> {
+    check_size("the clean snapshot", chosen.root.index().leaf_count)?;
+    check_size("the vault", opened.root.index().leaf_count)?;
     let cache = PackCache::new(CACHE_BYTES);
     let current = VaultReader::open(
         backend,
@@ -215,8 +288,9 @@ fn work(
         Some(&cache),
     )
     .map_err(|e| VaultError::damage("opening the trees", &e))?;
-    let then: Entries = entries_in(old, b"")?;
-    let is: Entries = entries_in(&current, b"")?;
+    let read = |e: crypthix_core::error::ReadError| VaultError::damage("index", &e);
+    let then: Vec<IndexEntry> = old.below(b"").map_err(read)?;
+    let is: Vec<IndexEntry> = current.below(b"").map_err(read)?;
     let signers = crate::read::signers_of(opened)?;
     let steering = Policy::default();
     let mut plan = RollbackPlan {
@@ -231,12 +305,7 @@ fn work(
     let mut removals: Vec<Vec<u8>> = Vec::new();
     let mut puts: Vec<Op> = Vec::new();
     let mut flagged: Vec<[u8; 32]> = Vec::new();
-    let paths: BTreeSet<&Vec<u8>> = then.keys().chain(is.keys()).collect();
-    for path in paths {
-        let (before, now) = (then.get(path), is.get(path));
-        if before == now {
-            continue;
-        }
+    for (path, before, now) in differences(&then, &is) {
         // Only files and links are judged: a folder follows the files below it, and a folder
         // made or removed with nothing in it is not work to undo.
         let judged = before.is_some_and(is_file_like) || now.is_some_and(is_file_like);
@@ -260,7 +329,7 @@ fn work(
                 if decoy {
                     plan.canaries += 1;
                 } else {
-                    plan.collisions.push(path.clone());
+                    plan.collisions.push(path.to_vec());
                 }
                 continue;
             }
@@ -272,13 +341,13 @@ fn work(
             if decoy {
                 plan.canaries += 1;
             } else {
-                plan.collisions.push(path.clone());
+                plan.collisions.push(path.to_vec());
             }
             continue;
         }
         let (action, flag) = match (before, now) {
             (None, _) => {
-                removals.push(path.clone());
+                removals.push(path.to_vec());
                 (Action::Remove, false)
             }
             (Some(EntryKind::File(file)), now) => {
@@ -290,7 +359,7 @@ fn work(
                 if now.is_some()
                     && !matches!(now, Some(EntryKind::File(f)) if f.class == file.class)
                 {
-                    removals.push(path.clone());
+                    removals.push(path.to_vec());
                 }
                 let attrs = old
                     .open_file(file, &signers)
@@ -300,28 +369,35 @@ fn work(
                 let steers =
                     NormalPath::parse(path).is_ok_and(|normal| steering.is_steering(&normal));
                 let flag = needs_review(attrs.map(|a| u32::from(a.mode())), steers);
-                puts.push(Op::File(path.clone(), *file, attrs));
+                puts.push(Op::File(path.to_vec(), *file, attrs));
                 (Action::Put, flag)
             }
             (Some(EntryKind::Symlink(target)), now) => {
                 if now.is_some() {
-                    removals.push(path.clone());
+                    removals.push(path.to_vec());
                 }
                 let steers =
                     NormalPath::parse(path).is_ok_and(|normal| steering.is_steering(&normal));
-                puts.push(Op::Link(path.clone(), target.as_bytes().to_vec()));
+                puts.push(Op::Link(path.to_vec(), target.as_bytes().to_vec()));
                 (Action::Put, needs_review(None, steers))
+            }
+            (Some(EntryKind::Directory), _) => {
+                // The offender put a file or a link where the snapshot has a folder: the file
+                // goes, and what the snapshot has below the folder comes back as the files
+                // below it are judged (a folder with nothing in it is not restored).
+                removals.push(path.to_vec());
+                (Action::Remove, false)
             }
             (Some(_), _) => continue,
         };
-        if flag {
-            flagged.push(hash);
-        }
         if decoy {
             plan.canaries += 1;
         } else {
+            if flag {
+                flagged.push(hash);
+            }
             plan.paths.push(PlannedPath {
-                path: path.clone(),
+                path: path.to_vec(),
                 action,
                 flagged: flag,
             });
@@ -361,6 +437,34 @@ fn open_old<'a>(
     .map_err(|e| VaultError::damage("opening the snapshot's trees", &e))
 }
 
+/// Where a rollback of an offender would restore from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CleanPoint {
+    /// The clean snapshot.
+    pub snapshot: SnapshotInfo,
+    /// When the guard first logged the offender's incident, Unix seconds.
+    pub first_anomaly: u64,
+}
+
+/// The clean point of `offender`, as [`plan`] and [`rollback`] choose it, without reading the
+/// trees: the key holder asks the guard's ledger for what changed since its time.
+///
+/// # Errors
+///
+/// As [`plan`].
+pub fn clean_point(
+    backend: &dyn Backend,
+    opened: &Opened,
+    offender: &[u8; 32],
+) -> Result<CleanPoint, VaultError> {
+    crate::snapshot::need_snapshots(&opened.ctx)?;
+    let chosen = choose(backend, opened, offender)?;
+    Ok(CleanPoint {
+        snapshot: chosen.info,
+        first_anomaly: chosen.first_anomaly,
+    })
+}
+
 /// What a rollback of `request` would change, with nothing written.
 ///
 /// # Errors
@@ -396,6 +500,33 @@ pub fn rollback(
     now: u64,
     request: &RollbackRequest,
 ) -> Result<RolledBack, VaultError> {
+    rollback_within(
+        opened,
+        lock,
+        backend,
+        fs,
+        now,
+        request,
+        WriterLimits::DEFAULT.max_changes,
+    )
+}
+
+/// As [`rollback`], but with at most `most` changes (a commit takes
+/// `WriterLimits::DEFAULT.max_changes`; a lower number is for a caller that wants a smaller job,
+/// and for the tests of the limit itself).
+///
+/// # Errors
+///
+/// As [`rollback`]; `Refused` for more than `most` changes, before anything is written.
+pub fn rollback_within(
+    opened: &mut Opened,
+    lock: &WriterLock,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    now: u64,
+    request: &RollbackRequest,
+    most: usize,
+) -> Result<RolledBack, VaultError> {
     if request.presence == Presence::None {
         return Err(VaultError::Usage(
             "a rollback is a protected change and needs presence".to_owned(),
@@ -403,6 +534,15 @@ pub fn rollback(
     }
     crate::snapshot::need_snapshots(&opened.ctx)?;
     let chosen = choose(backend, opened, &request.offender)?;
+    if let Some(wanted) = request.expect_snapshot
+        && wanted != chosen.info.seq
+    {
+        return Err(VaultError::Refused(format!(
+            "the log now points at snapshot {}, not the snapshot {wanted} that was shown: run \
+             the dry run again",
+            chosen.info.seq
+        )));
+    }
     let cache = PackCache::new(CACHE_BYTES);
     let old = open_old(backend, &chosen, &cache)?;
     let worked = work(backend, opened, &old, &chosen, request)?;
@@ -414,7 +554,6 @@ pub fn rollback(
             pinned: None,
         });
     }
-    let most = WriterLimits::DEFAULT.max_changes;
     if ops.len() > most {
         return Err(VaultError::Refused(format!(
             "the rollback would make {} changes and one commit takes at most {most}; roll back \
@@ -440,7 +579,10 @@ pub fn rollback(
     }
     let record = RestoreRecord {
         snapshot: plan.snapshot.seq,
-        scope: if request.scope == Scope::Vault { 2 } else { 1 },
+        scope: match request.scope {
+            Scope::Vault => RestoreScope::Vault,
+            Scope::Affected => RestoreScope::Affected,
+        },
         presence: request.presence,
         changes: ops.len() as u64,
         collisions: plan.collisions.len() as u64,
@@ -486,6 +628,16 @@ impl RollbackPlan {
 }
 
 impl crate::held::HeldVault {
+    /// Where a rollback of `offender` would restore from, see [`clean_point`].
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`], see [`plan`].
+    pub fn rollback_clean_point(&self, offender: &[u8; 32]) -> Result<CleanPoint, VaultError> {
+        self.check_current()?;
+        clean_point(&self.backend, &self.opened, offender)
+    }
+
     /// What a rollback of `request` would change, with nothing written (a dry run).
     ///
     /// # Errors
@@ -521,8 +673,35 @@ impl crate::held::HeldVault {
         result
     }
 
+    /// As [`HeldVault::rollback`], with at most `most` changes (see [`rollback_within`]).
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]; the vault stays as it was when it fails.
+    pub fn rollback_limited(
+        &mut self,
+        now: u64,
+        request: &RollbackRequest,
+        most: usize,
+    ) -> Result<RolledBack, VaultError> {
+        self.check_current()?;
+        let result = rollback_within(
+            &mut self.opened,
+            &self.lock,
+            &self.backend,
+            &self.fs,
+            now,
+            request,
+            most,
+        );
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        result
+    }
+
     /// The program or agent tree of the newest anomaly the log holds, or none: the default
-    /// target of a rollback.
+    /// target of a rollback. The walk stops at that entry, so it costs the entries above it.
     ///
     /// # Errors
     ///
@@ -530,17 +709,17 @@ impl crate::held::HeldVault {
     pub fn latest_offender(&self) -> Result<Option<[u8; 32]>, VaultError> {
         self.check_current()?;
         let mut newest = None;
-        walk_chain(&self.backend, &self.opened, &mut |entry| {
-            if newest.is_some() || entry.kind != KIND_GUARD_ALERT {
-                return;
-            }
-            if let Ok(summary) = DenySummary::decode(&entry.details)
+        walk_chain_until(&self.backend, &self.opened, &mut |entry| {
+            if entry.kind == KIND_GUARD_ALERT
+                && let Ok(summary) = DenySummary::decode(&entry.details)
                 && (crypthix_snapshot::FIRST_ANOMALY_OPERATION
                     ..=crypthix_snapshot::LAST_ANOMALY_OPERATION)
                     .contains(&summary.operation)
             {
                 newest = Some(summary.tree.first().copied().unwrap_or(summary.program));
+                return ControlFlow::Break(());
             }
+            ControlFlow::Continue(())
         })?;
         Ok(newest)
     }
@@ -561,5 +740,20 @@ impl crate::held::HeldVault {
             }
         })?;
         Ok(found.into_iter().rev().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_of_exactly_the_most_entries_is_read_and_one_more_is_refused_with_the_number() {
+        assert!(check_size("the vault", MAX_ENTRIES).is_ok());
+        let error = check_size("the vault", MAX_ENTRIES + 1).unwrap_err();
+        assert!(matches!(error, VaultError::Refused(_)));
+        let text = error.to_string();
+        assert!(text.contains(&MAX_ENTRIES.to_string()), "{text}");
+        assert!(text.contains("restore <path>"), "{text}");
     }
 }

@@ -10,8 +10,8 @@ use crypthix_api::admin_channel::{AdminAsk, AdminReply};
 use crypthix_api::frame::{FrameError, read_frame};
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::request::{
-    ErrorCode, Field, Request, RequestError, SnapshotAt, error_response, ok_response, parse_answer,
-    parse_request,
+    ErrorCode, Field, Request, RequestError, RollbackMode, RollbackScope, SnapshotAt,
+    error_response, ok_response, parse_answer, parse_request,
 };
 use crypthix_api::vault_channel::{self, Answer, Ask, Question, Ruling};
 
@@ -71,9 +71,9 @@ fn check_rollback(
     use std::fmt::Write;
     let Request::Rollback {
         offender,
-        whole,
-        dry_run,
-        polkit,
+        scope,
+        mode,
+        snapshot,
     } = request
     else {
         unreachable!("called for a rollback");
@@ -86,8 +86,20 @@ fn check_rollback(
             .unwrap_or(false)
     };
     assert_eq!(
-        (*whole, *dry_run, *polkit),
+        (
+            *scope == RollbackScope::Vault,
+            *mode == RollbackMode::DryRun,
+            *mode == RollbackMode::Polkit
+        ),
         (on("whole"), on("dry_run"), on("polkit"))
+    );
+    assert_eq!(
+        *snapshot,
+        object.get("snapshot").and_then(serde_json::Value::as_u64)
+    );
+    assert!(
+        matches!(snapshot, None | Some(1..)),
+        "a snapshot is a number from 1"
     );
     let named = object.get("program").and_then(serde_json::Value::as_str);
     let written = offender.map(|h| {
@@ -97,7 +109,10 @@ fn check_rollback(
         })
     });
     assert_eq!(written, named.map(str::to_ascii_lowercase));
-    assert!(!(*dry_run && *polkit), "a dry run offers no presence");
+    assert!(
+        !(on("dry_run") && on("polkit")),
+        "a dry run offers no presence"
+    );
 }
 
 /// What an accepted request means, read from the oracle's object: its method and each value.
@@ -355,7 +370,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
             SnapshotAt::Seq(_) => (&["seq", "polkit"], &["seq"]),
             SnapshotAt::Time(_) => (&["time", "polkit"], &["time"]),
         },
-        Request::Rollback { .. } => (&["program", "whole", "dry_run", "polkit"], &[]),
+        Request::Rollback { .. } => (&["program", "whole", "dry_run", "polkit", "snapshot"], &[]),
         Request::SnapshotCancel { .. } => (&["pending"], &["pending"]),
         Request::SnapshotDelete { .. } | Request::SnapshotUnpin { .. } => {
             (&["seq", "polkit"], &["seq"])
@@ -645,9 +660,9 @@ mod tests {
             },
             Request::Rollback {
                 offender: Some([3; 32]),
-                whole: true,
-                dry_run: false,
-                polkit: true,
+                scope: RollbackScope::Vault,
+                mode: RollbackMode::Polkit,
+                snapshot: Some(2),
             },
             Request::SnapshotRestore {
                 path: "a/b".into(),

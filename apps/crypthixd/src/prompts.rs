@@ -5,6 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::Mutex;
 
+use crypthix_guard::ledger::Split;
 use crypthix_guard::playbook::{Action, Config as PlaybookConfig, Gate, Op, Playbook};
 use crypthix_guard::{Guard, Status as GuardStatus, Subject, Touch};
 use crypthix_log::{
@@ -222,6 +223,13 @@ impl PromptState {
         self.record_alert(alert, hash, now);
     }
 
+    /// A change that was allowed and made: the path's hash is credited to the program and to its
+    /// tree, for a rollback to tell who changed what (U3). A refused touch is never passed here.
+    pub fn guard_changed(&self, subject: Subject, hash: &[u8; 32]) {
+        let now = (self.wall)();
+        self.guard().changed(subject, hash, now);
+    }
+
     /// What the mount saw in a write of a program: blocks that look encrypted and a format
     /// that was replaced, for the guard's baselines (A7).
     pub fn guard_data(
@@ -423,8 +431,8 @@ impl PromptState {
     /// The path hashes `who` changed, the ones the others changed, and whether the ledger
     /// dropped any at a bound (U3).
     #[must_use]
-    pub fn guard_touched(&self, who: &[u8; 32]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
-        self.guard().touched(who)
+    pub fn guard_touched(&self, who: &[u8; 32], since: u64) -> Split {
+        self.guard().touched(who, since)
     }
 
     /// The learning state: when it began (0 if never told), whether it runs now, the second it

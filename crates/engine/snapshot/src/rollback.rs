@@ -7,12 +7,13 @@
 
 use std::collections::BTreeSet;
 
-/// The lowest `operation` of a kind 8 summary that is an anomaly of the guard and not a denial:
-/// the steering, lockfile and manifest writes of an agent tree (7 to 9), the signals of the
+/// The lowest `operation` of a kind 8 summary that is an anomaly of the guard: the signals of the
 /// canaries and the honey key (10 to 12), the behaviour alerts (13 to 20) and the responses of
 /// the playbook (21 to 25). Operations 1 to 6 are denials of a read or a write, which a person
-/// can cause by mistake.
-pub const FIRST_ANOMALY_OPERATION: u8 = 7;
+/// can cause by mistake, and 7 to 9 count the writes of an agent tree to a lockfile, a manifest
+/// or a steering file, which an agent makes in normal work (M-6): they feed the score and are
+/// no alert, so neither the clean point nor the default target is taken from them.
+pub const FIRST_ANOMALY_OPERATION: u8 = 10;
 /// The highest operation of a response of the playbook.
 pub const LAST_ANOMALY_OPERATION: u8 = 25;
 
@@ -21,6 +22,11 @@ pub const LAST_ANOMALY_OPERATION: u8 = 25;
 /// logged after its aggregation window, so the attack began before the first entry. A snapshot a
 /// little older costs nothing: clean edits are kept whatever snapshot is restored from.
 pub const DETECTION_MARGIN_SECS: u64 = 300;
+
+/// The longest quiet time inside one incident (seconds): anomalies of one program or tree that
+/// are further apart than this belong to different incidents, so a false alert of a month ago
+/// does not move the clean point back by a month (T-181).
+pub const EPISODE_GAP_SECS: u64 = 24 * 3600;
 
 /// One snapshot, as the choice of a clean point needs it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,19 +56,54 @@ pub fn last_clean(points: &[Point], first_anomaly: u64) -> Option<Point> {
     clean_point(points, first_anomaly.saturating_sub(DETECTION_MARGIN_SECS))
 }
 
-/// When `subject` first looked anomalous in one summary of the log: the summary's `since` if its
-/// operation is an anomaly of the guard and it names `offender` as its program or among the
-/// programs of its tree, else `None`.
+/// Whether one summary of the log is an anomaly of `offender`: its operation is an anomaly of
+/// the guard and it names `offender` as its program or among the programs of its tree.
 #[must_use]
-pub fn anomaly_since(
+pub fn is_anomaly_of(
     offender: &[u8; 32],
     program: &[u8; 32],
     tree: &[[u8; 32]],
     operation: u8,
-    since: u64,
-) -> Option<u64> {
-    let anomaly = (FIRST_ANOMALY_OPERATION..=LAST_ANOMALY_OPERATION).contains(&operation);
-    (anomaly && (program == offender || tree.contains(offender))).then_some(since)
+) -> bool {
+    (FIRST_ANOMALY_OPERATION..=LAST_ANOMALY_OPERATION).contains(&operation)
+        && (program == offender || tree.contains(offender))
+}
+
+/// The incident an offender's anomalies make, found from the newest one back: each older anomaly
+/// joins it while it ended no more than [`EPISODE_GAP_SECS`] before the incident began, and the
+/// first one that is further back ends it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Episode {
+    start: Option<u64>,
+    over: bool,
+}
+
+impl Episode {
+    /// Adds the next older anomaly, a summary that began at `since` and ended at `until` (Unix
+    /// seconds). Once the incident is over nothing is added.
+    pub fn add(&mut self, since: u64, until: u64) {
+        if self.over {
+            return;
+        }
+        match self.start {
+            Some(start) if start.saturating_sub(until) > EPISODE_GAP_SECS => self.over = true,
+            Some(start) => self.start = Some(start.min(since)),
+            None => self.start = Some(since),
+        }
+    }
+
+    /// When the incident's first anomaly began, if any anomaly was added.
+    #[must_use]
+    pub fn start(&self) -> Option<u64> {
+        self.start
+    }
+
+    /// Whether an older anomaly was found that is not part of the incident, so no older entry
+    /// can move its start.
+    #[must_use]
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
 }
 
 /// How far a rollback reaches.
@@ -169,15 +210,48 @@ mod tests {
     #[test]
     fn a_summary_is_an_anomaly_of_the_offender_by_program_or_by_tree_only() {
         let (a, b, c) = ([1; 32], [2; 32], [3; 32]);
-        assert_eq!(anomaly_since(&a, &a, &[], 14, 50), Some(50));
-        assert_eq!(anomaly_since(&a, &b, &[c, a], 22, 60), Some(60));
-        assert_eq!(anomaly_since(&a, &b, &[c], 14, 50), None, "another program");
-        // A denial is not an anomaly; the first and last anomaly codes are.
-        assert_eq!(anomaly_since(&a, &a, &[], 6, 50), None);
-        assert_eq!(anomaly_since(&a, &a, &[], 7, 50), Some(50));
-        assert_eq!(anomaly_since(&a, &a, &[], 25, 50), Some(50));
-        assert_eq!(anomaly_since(&a, &a, &[], 26, 50), None);
-        assert_eq!(anomaly_since(&a, &a, &[], 0, 50), None);
+        assert!(is_anomaly_of(&a, &a, &[], 14));
+        assert!(is_anomaly_of(&a, &b, &[c, a], 22));
+        assert!(!is_anomaly_of(&a, &b, &[c], 14), "another program");
+        // A denial and the signals of an agent's routine writes are no anomaly; the first and
+        // last anomaly codes are.
+        assert!(!is_anomaly_of(&a, &a, &[], 6));
+        for routine in 7..=9 {
+            assert!(!is_anomaly_of(&a, &a, &[], routine), "{routine}");
+        }
+        assert!(is_anomaly_of(&a, &a, &[], 10));
+        assert!(is_anomaly_of(&a, &a, &[], 25));
+        assert!(!is_anomaly_of(&a, &a, &[], 26));
+        assert!(!is_anomaly_of(&a, &a, &[], 0));
+    }
+
+    #[test]
+    fn an_incident_stops_at_the_first_gap_longer_than_a_day() {
+        let day = EPISODE_GAP_SECS;
+        let mut episode = Episode::default();
+        assert_eq!(episode.start(), None);
+        // Newest first: the attack, a response, a first alert three hours before.
+        episode.add(10 * day, 10 * day + 60);
+        episode.add(10 * day - 100, 10 * day);
+        episode.add(10 * day - 10_800, 10 * day - 10_700);
+        assert_eq!(episode.start(), Some(10 * day - 10_800));
+        assert!(!episode.is_over());
+        // An alert that ended exactly one gap before still joins; one second more does not.
+        let begun = 10 * day - 10_800;
+        let mut joined = episode;
+        joined.add(begun - day - 50, begun - day);
+        assert_eq!(joined.start(), Some(begun - day - 50));
+        let mut apart = episode;
+        apart.add(begun - day - 51, begun - day - 1);
+        assert_eq!(
+            apart.start(),
+            Some(begun),
+            "a false alert of long ago is not the start"
+        );
+        assert!(apart.is_over());
+        // Nothing older can move it once it is over.
+        apart.add(1, 2);
+        assert_eq!(apart.start(), Some(begun));
     }
 
     fn set(hashes: &[u8]) -> BTreeSet<[u8; 32]> {

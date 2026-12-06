@@ -2,6 +2,10 @@
 //! v0.59, A6, A16): the canaries a vault holds, subtype 2, `{-1 2, -2 [path hashes]}`, and the
 //! guard's state, subtype 3, `{-1 3, -2 learning started, -3 [exception hashes]}`.
 //!
+//! The third group is the details of a kind 12 (`Restore`) entry (v0.63, U3): `{-1 snapshot,
+//! -2 scope, -3 presence, -4 changes, -5 collisions, -6 kept, -7 flagged, -8 [flagged path
+//! hashes], [-9 offender], [-10 pinned]}`.
+//!
 //! Written from the spec with this crate's own CBOR writer, never the code of `crypthix-log`.
 //! A `CanarySet` test is the details' CBOR and what a read answers: `Ok` with the number of
 //! hashes, or the first error of the rules in the order of FS-93.
@@ -315,6 +319,190 @@ fn state_tests() -> Vec<TestCase> {
     ]
 }
 
+/// A kind 12 record from the spec: the values of keys -1 to -10, any of which a case replaces
+/// or leaves out.
+fn restore(replace: &[(i64, Vec<u8>)], leave_out: &[i64]) -> Vec<u8> {
+    let mut fields: Vec<(i64, Vec<u8>)> = vec![
+        (-1, uint(7)),
+        (-2, uint(1)),
+        (-3, uint(1)),
+        (-4, uint(500)),
+        (-5, uint(2)),
+        (-6, uint(40)),
+        (-7, uint(2)),
+        (-8, hashes(&[1, 2])),
+        (-9, hash(9)),
+    ];
+    for (key, value) in replace {
+        match fields.iter_mut().find(|(k, _)| k == key) {
+            Some(field) => field.1.clone_from(value),
+            None => fields.push((*key, value.clone())),
+        }
+    }
+    fields.retain(|(k, _)| !leave_out.contains(k));
+    map(&fields)
+}
+
+fn restore_reads(comment: &'static str, details: Vec<u8>, hashes_named: i64) -> TestCase {
+    case(comment, "Valid", "Ok", details)
+        .with_extra_output("hashes", Input::Int(hashes_named))
+        .with_extra_output("snapshot", Input::Int(7))
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn restore_tests() -> Vec<TestCase> {
+    let many: Vec<u8> = (1..=33).collect();
+    let thirty_two: Vec<u8> = (1..=32).collect();
+    let mut non_minimal = restore(&[], &[]);
+    // The snapshot 7 written as 0x18 0x07 instead of 0x07.
+    let at = non_minimal
+        .windows(2)
+        .position(|w| w == [0x20, 0x07])
+        .map_or(0, |i| i + 1);
+    non_minimal.splice(at..=at, [0x18, 0x07]);
+    let mut critical = restore(&[], &[]);
+    critical[0] += 1;
+    critical.extend_from_slice(&[0x2a, 0x01]);
+    let mut ordinary = restore(&[], &[]);
+    ordinary[0] += 1;
+    ordinary.splice(1..1, [0x05, 0x01]);
+    let mut indefinite = restore(&[], &[-8, -9]);
+    indefinite[0] += 1;
+    indefinite.extend_from_slice(&[0x37, 0x9f]);
+    indefinite.extend(hash(1));
+    indefinite.push(0xff);
+    vec![
+        restore_reads(
+            "the affected files, no list, no offender, no pin",
+            restore(&[(-7, uint(0)), (-8, hashes(&[]))], &[-9]),
+            0,
+        ),
+        restore_reads("two flagged hashes and an offender", restore(&[], &[]), 2),
+        restore_reads(
+            "the whole vault with polkit, an offender and the pin",
+            restore(&[(-2, uint(2)), (-3, uint(2)), (-10, uint(12))], &[]),
+            2,
+        ),
+        restore_reads(
+            "32 flagged hashes, the most a record names, of a count of 5000",
+            restore(&[(-7, uint(5_000)), (-8, hashes(&thirty_two))], &[]),
+            32,
+        ),
+        case(
+            "33 hashes: refused at the 33rd",
+            "Cap",
+            "Limit",
+            restore(&[(-7, uint(33)), (-8, hashes(&many))], &[]),
+        ),
+        case(
+            "hashes out of order",
+            "Order",
+            "Schema",
+            restore(&[(-8, hashes(&[2, 1]))], &[]),
+        ),
+        case(
+            "the same hash twice",
+            "Order",
+            "Schema",
+            restore(&[(-8, hashes(&[1, 1]))], &[]),
+        ),
+        case(
+            "more hashes listed than the count says",
+            "Count",
+            "Schema",
+            restore(&[(-7, uint(1))], &[]),
+        ),
+        case(
+            "a snapshot of 0",
+            "Shape",
+            "Schema",
+            restore(&[(-1, uint(0))], &[]),
+        ),
+        case(
+            "a scope of 0",
+            "Shape",
+            "Schema",
+            restore(&[(-2, uint(0))], &[]),
+        ),
+        case(
+            "a scope of 3",
+            "Shape",
+            "Schema",
+            restore(&[(-2, uint(3))], &[]),
+        ),
+        case(
+            "no presence (0)",
+            "Shape",
+            "Schema",
+            restore(&[(-3, uint(0))], &[]),
+        ),
+        case(
+            "presence 3",
+            "Shape",
+            "Schema",
+            restore(&[(-3, uint(3))], &[]),
+        ),
+        case(
+            "a pinned snapshot of 0",
+            "Shape",
+            "Schema",
+            restore(&[(-10, uint(0))], &[]),
+        ),
+        case(
+            "a hash of 31 bytes",
+            "Shape",
+            "Schema",
+            restore(&[(-8, array(&[bstr(&[1; 31])]))], &[]),
+        ),
+        case(
+            "an offender of 33 bytes",
+            "Shape",
+            "Schema",
+            restore(&[(-9, bstr(&[9; 33]))], &[]),
+        ),
+        case("no list of hashes", "Shape", "Schema", restore(&[], &[-8])),
+        case("no snapshot", "Shape", "Schema", restore(&[], &[-1])),
+        case(
+            "an unknown critical key",
+            "Canonical",
+            "UnknownCritical",
+            critical,
+        ),
+        case(
+            "an unknown ordinary key is ignored",
+            "Canonical",
+            "Ok",
+            ordinary,
+        )
+        .with_extra_output("hashes", Input::Int(2))
+        .with_extra_output("snapshot", Input::Int(7)),
+        case(
+            "keys out of order",
+            "Canonical",
+            "NonCanonical",
+            map_in_order(&[(-2, uint(1)), (-1, uint(7))]),
+        ),
+        case(
+            "a snapshot in two bytes",
+            "Canonical",
+            "NonCanonical",
+            non_minimal,
+        ),
+        case(
+            "a list of indefinite length",
+            "Canonical",
+            "NonCanonical",
+            indefinite,
+        ),
+        case(
+            "a byte after the map",
+            "Canonical",
+            "TrailingBytes",
+            [restore(&[], &[]), vec![0]].concat(),
+        ),
+    ]
+}
+
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-25-canary-set.json",
@@ -323,7 +511,7 @@ pub(crate) fn set() -> VectorSet {
         seed: None,
         extra: vec![(
             "limits",
-            "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1)",
+            "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1), and of a kind 12 entry (a rollback: the snapshot from 1, the scope 1 or 2, presence 1 or 2, the counts, at most 32 flagged path hashes no more than the count, the offender and the pinned snapshot)",
         )],
         notes: vec![
             (
@@ -347,11 +535,20 @@ pub(crate) fn set() -> VectorSet {
                 "Subtype 2 and a list of byte strings of 32 bytes; both keys are required.",
             ),
             (
+                "Count",
+                &["FS-84", "M-47"],
+                "The list names at most as many paths as the count says were flagged.",
+            ),
+            (
                 "Canonical",
                 &["FS-08", "FS-20", "M-110"],
                 "Shortest heads, sorted keys, definite lengths, an unknown negative key refused and an unknown positive one ignored.",
             ),
         ],
-        groups: vec![("CanarySet", tests()), ("GuardState", state_tests())],
+        groups: vec![
+            ("CanarySet", tests()),
+            ("GuardState", state_tests()),
+            ("RestoreRecord", restore_tests()),
+        ],
     }
 }

@@ -5,7 +5,7 @@ use crate::alert::{Alert, AlertLimiter};
 use crate::behaviour::{Behaviour, Identity, Observation};
 use crate::canary::CanaryKind;
 use crate::entropy::BlockStats;
-use crate::ledger::Ledger;
+use crate::ledger::{Ledger, Split};
 use crate::registry::{CanaryRegistry, path_hash};
 use crate::score::{Scoreboard, Subject};
 use crate::signal::Signal;
@@ -132,12 +132,6 @@ impl Guard {
         touch: Touch,
         now: u64,
     ) -> Option<Alert> {
-        if matches!(
-            touch,
-            Touch::Write | Touch::Create | Touch::Remove | Touch::Rename
-        ) {
-            self.ledger.record(subject.program, subject.tree, hash, now);
-        }
         let hit = self.registry.contains_hash(hash);
         let canary = match (hit, touch) {
             (true, Touch::Read) => Some(Signal::CanaryRead),
@@ -236,11 +230,18 @@ impl Guard {
         admitted
     }
 
-    /// The path hashes `who` (a program or a tree) changed and the ones all others changed, with
-    /// whether the ledger dropped any at its bounds (U3).
+    /// Records that `subject` changed the path with hash `hash`: the change was allowed and is
+    /// made, so a rollback knows who to credit it to (U3, M-49). A touch the policy refused is
+    /// not a change and is never recorded here.
+    pub fn changed(&mut self, subject: Subject, hash: &[u8; 32], now: u64) {
+        self.ledger.record(subject.program, subject.tree, hash, now);
+    }
+
+    /// The path hashes `who` (a program or a tree) changed and the ones all others changed, at or
+    /// after `since` (Unix seconds), with what the ledger's bounds dropped (U3).
     #[must_use]
-    pub fn touched(&self, who: &[u8; 32]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
-        self.ledger.split(who)
+    pub fn touched(&self, who: &[u8; 32], since: u64) -> Split {
+        self.ledger.split(who, since)
     }
 
     /// What the guard counts.
@@ -291,17 +292,20 @@ mod tests {
     }
 
     #[test]
-    fn only_changes_enter_the_ledger_and_the_tree_is_credited() {
+    fn a_change_that_was_made_enters_the_ledger_and_the_tree_is_credited() {
         let (mut guard, _) = watching();
         let mut subject = who(1);
         subject.tree = Some([9; 32]);
         let edited = Guard::hash_of(b"proj/a.txt");
         let read = Guard::hash_of(b"proj/b.txt");
+        // A touch alone, a read and a look are no change, whatever the kind of the touch.
         guard.touch(subject, &edited, Touch::Write, 100);
         guard.touch(subject, &read, Touch::Read, 100);
-        guard.touch(subject, &read, Touch::Look, 100);
-        assert_eq!(guard.touched(&[1; 32]).0, vec![edited]);
-        assert_eq!(guard.touched(&[9; 32]).0, vec![edited]);
+        assert_eq!(guard.touched(&[1; 32], 0).own, Vec::<[u8; 32]>::new());
+        guard.changed(subject, &edited, 100);
+        assert_eq!(guard.touched(&[1; 32], 0).own, vec![edited]);
+        assert_eq!(guard.touched(&[9; 32], 0).own, vec![edited]);
+        assert_eq!(guard.touched(&[2; 32], 0).others, vec![edited]);
     }
 
     #[test]

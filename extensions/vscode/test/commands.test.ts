@@ -23,18 +23,10 @@ test("a prompt number that is not digits, or an answer that is not listed, makes
   assert.throws(() => approveCommand("1", "yes" as never), /answer/);
 });
 
-test("a rollback is typed as a dry run first or as the real command, with an optional program hash", () => {
+test("a rollback is typed as a dry run first or as the real command and nothing else rides along", () => {
   assert.equal(rollbackCommand(true), "crypthix rollback --dry-run");
   assert.equal(rollbackCommand(false), "crypthix rollback");
-  const hash = "ab".repeat(32);
-  assert.equal(rollbackCommand(true, hash), `crypthix rollback --dry-run ${hash}`);
-  assert.equal(rollbackCommand(false, hash.toUpperCase()), `crypthix rollback ${hash.toUpperCase()}`);
-});
-
-test("a program that is not 64 hex digits makes no rollback command and no option can ride along", () => {
-  for (const program of ["", "abab", "x".repeat(64), `${"ab".repeat(32)} --whole`, `${"ab".repeat(32)};id`, `${"ab".repeat(31)}a\n`, "$(id)"]) {
-    assert.throws(() => rollbackCommand(false, program), /program/, JSON.stringify(program));
-  }
+  assert.equal(rollbackCommand.length, 1, "the command takes no program or option");
 });
 
 test("the terminal gets the text and is never told to run it", () => {

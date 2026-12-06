@@ -13,13 +13,43 @@ use crate::admin_details::{Presence, put_uint};
 /// The most flagged path hashes one record names; the count says how many there were.
 pub const MAX_FLAGGED: usize = 32;
 
+/// How far a rollback reached, as the log keeps it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RestoreScope {
+    /// Only the files the offender touched, code 1.
+    Affected,
+    /// The whole vault, code 2.
+    Vault,
+}
+
+impl RestoreScope {
+    /// The code written in the details.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Affected => 1,
+            Self::Vault => 2,
+        }
+    }
+
+    /// The scope a code names, or none for any other number.
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Affected),
+            2 => Some(Self::Vault),
+            _ => None,
+        }
+    }
+}
+
 /// What a rollback did, as the log keeps it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RestoreRecord {
     /// The clean snapshot restored from (from 1).
     pub snapshot: u64,
-    /// 1: only the files the offender touched; 2: the whole vault.
-    pub scope: u8,
+    /// How far the rollback reached.
+    pub scope: RestoreScope,
     /// How the user showed presence: never none.
     pub presence: Presence,
     /// The changes the commit made.
@@ -55,7 +85,7 @@ impl RestoreRecord {
         let mut encoder = Encoder::new();
         encoder.map(|map| {
             put_uint(map, -1, self.snapshot)?;
-            put_uint(map, -2, u64::from(self.scope))?;
+            put_uint(map, -2, u64::from(self.scope.code()))?;
             put_uint(map, -3, u64::from(self.presence.code()))?;
             put_uint(map, -4, self.changes)?;
             put_uint(map, -5, self.collisions)?;
@@ -87,7 +117,6 @@ impl RestoreRecord {
     fn check(&self) -> Result<(), FormatError> {
         let listed = self.flagged_paths.len() as u64;
         if self.snapshot == 0
-            || !matches!(self.scope, 1 | 2)
             || self.presence == Presence::None
             || self.flagged < listed
             || self.pinned == Some(0)
@@ -107,7 +136,8 @@ impl RestoreRecord {
         let document = Document::parse(details, &Limits::FORMAT_0)?;
         let mut map = document.root().map()?;
         let snapshot = map.required(-1)?.uint()?;
-        let scope = u8::try_from(map.required(-2)?.uint()?).map_err(|_| FormatError::Schema)?;
+        let scope =
+            RestoreScope::from_code(map.required(-2)?.uint()?).ok_or(FormatError::Schema)?;
         let presence = u8::try_from(map.required(-3)?.uint()?)
             .ok()
             .and_then(Presence::from_code)
@@ -156,7 +186,7 @@ mod tests {
     fn record(n: u8) -> RestoreRecord {
         RestoreRecord {
             snapshot: 7,
-            scope: 1,
+            scope: RestoreScope::Affected,
             presence: Presence::Passphrase,
             changes: 500,
             collisions: 2,
@@ -175,7 +205,7 @@ mod tests {
             assert_eq!(RestoreRecord::decode(&bytes).expect("decodes"), record(n));
         }
         let mut whole = record(2);
-        whole.scope = 2;
+        whole.scope = RestoreScope::Vault;
         whole.offender = None;
         whole.pinned = Some(12);
         let bytes = whole.encode().expect("encodes");
@@ -208,11 +238,17 @@ mod tests {
         let mut none = record(1);
         none.presence = Presence::None;
         assert_eq!(none.encode(), Err(FormatError::Schema));
-        for scope in [0, 3] {
-            let mut bad = record(1);
-            bad.scope = scope;
-            assert_eq!(bad.encode(), Err(FormatError::Schema));
+        for scope in [0_u8, 3] {
+            // The reader refuses a scope the writer cannot make.
+            let mut bad = record(1).encode().expect("encodes");
+            let at = bad.iter().position(|b| *b == 0x21).expect("key -2") + 1;
+            assert_eq!(bad[at], 1, "scope 1");
+            bad[at] = scope;
+            assert_eq!(RestoreRecord::decode(&bad), Err(FormatError::Schema));
         }
+        assert_eq!(RestoreScope::from_code(1), Some(RestoreScope::Affected));
+        assert_eq!(RestoreScope::from_code(2), Some(RestoreScope::Vault));
+        assert_eq!(RestoreScope::from_code(3), None);
         let mut zero = record(1);
         zero.snapshot = 0;
         assert_eq!(zero.encode(), Err(FormatError::Schema));

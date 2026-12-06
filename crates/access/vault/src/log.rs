@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::fmt::Write;
+use std::ops::ControlFlow;
 
 use crypthix_core::root::{DeviceSetEntry, DeviceStatus, VerifiedCertificate, VerifiedDeviceSet};
 use crypthix_core::write::{CommitFacts, CommitLog};
@@ -334,6 +335,19 @@ pub(crate) fn walk_chain(
     opened: &Opened,
     visit: &mut dyn FnMut(&crypthix_log::Entry),
 ) -> Result<(crypthix_log::ChainReport, LogHead), VaultError> {
+    walk_chain_until(backend, opened, &mut |entry| {
+        visit(entry);
+        ControlFlow::Continue(())
+    })
+}
+
+/// As [`walk_chain`], but the walk stops when `visit` breaks: the entries from the head to the
+/// one it broke at are verified and linked to the signed head, and nothing below is read.
+pub(crate) fn walk_chain_until(
+    backend: &dyn Backend,
+    opened: &Opened,
+    visit: &mut dyn FnMut(&crypthix_log::Entry) -> ControlFlow<()>,
+) -> Result<(crypthix_log::ChainReport, LogHead), VaultError> {
     if opened.log_tail.is_none() {
         return Err(VaultError::Failed(
             "this vault has no genome log: it was made before the log existed (config feature \
@@ -360,7 +374,7 @@ pub(crate) fn walk_chain(
     );
     let seen = opened.state.as_ref().and_then(|state| state.last_log);
     let report = log
-        .verify_chain(head, seen, visit)
+        .verify_chain_until(head, seen, visit)
         .map_err(|error| VaultError::Damage(format!("genome log: {error}")))?;
     Ok((report, head))
 }

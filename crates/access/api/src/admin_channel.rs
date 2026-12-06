@@ -309,15 +309,18 @@ pub enum AdminAsk {
     },
     /// The path hashes the guard of `uid` saw `offender` change (a program or an agent tree) and
     /// the ones every other identity changed, `page` by page (U3): the answer is
-    /// [`AdminReply::Summaries`], a header of two flag bytes first (more pages follow, the ledger
-    /// dropped paths at its bounds), then entries of a tag byte (0 the offender's, 1
-    /// the others') and up to [`TOUCHED_PER_ENTRY`] hashes. Hashes only, never a path; memory
-    /// only in the decider.
+    /// [`AdminReply::Summaries`], a header first (a flag byte for more pages to follow, one for
+    /// paths the ledger dropped at its bound, and the latest change of an identity it forgot, a
+    /// big-endian u64, 0 for none), then entries of a tag byte (0 the offender's, 1 the others')
+    /// and up to [`TOUCHED_PER_ENTRY`] hashes. The ledger is split at page 0 and the other pages
+    /// are cut from that copy. Hashes only, never a path; memory only in the decider.
     Touched {
         /// The user.
         uid: u32,
         /// The program or tree, by hash.
         offender: [u8; 32],
+        /// Only the changes made at or after this time, Unix seconds: the clean snapshot's.
+        since: u64,
         /// The page, from 0.
         page: u32,
     },
@@ -611,6 +614,7 @@ fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError
         27 => AdminAsk::Touched {
             uid: r.u32()?,
             offender: array(r)?,
+            since: r.u64()?,
             page: r.u32()?,
         },
         _ => return Err(InternalError),
@@ -720,10 +724,12 @@ impl AdminAsk {
             AdminAsk::Touched {
                 uid,
                 offender,
+                since,
                 page,
             } => {
                 put_uid(&mut out, 27, *uid);
                 out.extend_from_slice(offender);
+                out.extend_from_slice(&since.to_be_bytes());
                 out.extend_from_slice(&page.to_be_bytes());
             }
             AdminAsk::GuardApi {
@@ -1182,6 +1188,7 @@ mod tests {
             AdminAsk::Touched {
                 uid: 3,
                 offender: [4; 32],
+                since: 1_700_000_000,
                 page: TOUCHED_PAGES,
             },
         ]

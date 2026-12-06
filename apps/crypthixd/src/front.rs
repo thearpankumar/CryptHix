@@ -557,7 +557,10 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
                 | Request::GuardUnfreeze { polkit: true, .. }
                 | Request::GuardConfig { polkit: true, .. }
                 | Request::SnapshotRestoreAll { polkit: true, .. }
-                | Request::Rollback { polkit: true, .. }
+                | Request::Rollback {
+                    mode: crypthix_api::request::RollbackMode::Polkit,
+                    ..
+                }
                 | Request::SnapshotDelete { polkit: true, .. }
                 | Request::SnapshotUnpin { polkit: true, .. }
                 | Request::RetentionSet {

@@ -47,7 +47,7 @@ pub use kind::{
     KIND_RESTORE, KIND_ROTATE, KIND_SNAPSHOT,
 };
 pub use kind::{class_of, is_grease, name};
-pub use restore_record::{MAX_FLAGGED, RestoreRecord};
+pub use restore_record::{MAX_FLAGGED, RestoreRecord, RestoreScope};
 pub use segment::MAX_SEGMENT_ENTRIES;
 pub use used::{ORDINARY_QUOTA, PROTECTED_QUOTA, Used};
 

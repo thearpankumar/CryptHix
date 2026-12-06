@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 use crypthix_api::client::Client;
 use crypthix_api::json::Value;
-use crypthix_api::request::{Answer, Decision, ErrorCode, Offer, Request, SnapshotAt};
+use crypthix_api::request::{
+    Answer, Coverage, Decision, ErrorCode, Offer, Request, RollbackMode, RollbackScope, SnapshotAt,
+};
 use crypthix_crypto::wipe::wipe_string;
 
 use crate::args::{Command, Global};
@@ -174,10 +176,14 @@ pub fn run(
         Command::Restore { path: None, at } => snapshot_restore_all(client, *at, out),
         Command::Rollback {
             program,
-            whole,
-            dry_run,
-            polkit,
-        } => rollback(client, (*program, *whole, *dry_run, *polkit), out),
+            scope,
+            mode,
+        } => rollback(
+            client,
+            &mut std::io::stdin().lock(),
+            (*program, *scope, *mode),
+            out,
+        ),
         Command::SnapshotPending => {
             let a = call(client, &Request::SnapshotPending, &[])?;
             say(
@@ -369,38 +375,83 @@ fn snapshot_restore_all(client: &mut Client, at: At, out: &mut dyn Write) -> Res
     )
 }
 
-/// A rollback (U3): a dry run lists and asks for no presence; the real one comes with the
-/// passphrase as a pipe, or polkit.
+/// A rollback (U3). A dry run lists what would change and asks for no presence. A real one first
+/// runs that dry run and shows it, asks the user to type y, and only then asks for presence for
+/// the snapshot the list named: the daemon shows presence for that one rollback, and refuses it
+/// if the log has come to point at another snapshot meanwhile.
 fn rollback(
     client: &mut Client,
-    (program, whole, dry_run, polkit): (Option<[u8; 32]>, bool, bool, bool),
+    input: &mut dyn std::io::BufRead,
+    (program, scope, mode): (Option<[u8; 32]>, RollbackScope, RollbackMode),
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let request = Request::Rollback {
+    let planned = |snapshot: Option<u64>, mode: RollbackMode| Request::Rollback {
         offender: program,
-        whole,
-        dry_run,
-        polkit,
+        scope,
+        mode,
+        snapshot,
     };
+    let shown = call(client, &planned(None, RollbackMode::DryRun), &[])?;
+    let plan = rollback_report(&shown)?;
+    say(out, &crate::commands::rollback_text(&plan))?;
+    if mode == RollbackMode::DryRun {
+        return Ok(());
+    }
+    if plan.changes == 0 {
+        // Nothing would be put back: there is no change to ask presence for.
+        return say(
+            out,
+            "nothing to put back: no rollback was made, and none asked for presence\n",
+        );
+    }
+    if !confirm_rollback(input, out, plan.snapshot)? {
+        return say(out, "nothing was changed\n");
+    }
+    let request = planned(Some(plan.snapshot), mode);
     let a = with_presence(client, &request)?;
+    say(out, &crate::commands::rollback_text(&rollback_report(&a)?))
+}
+
+/// Asks whether to roll back to `snapshot`, and reads one line; only `y` or `yes` is a yes.
+fn confirm_rollback(
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn Write,
+    snapshot: u64,
+) -> Result<bool, CliError> {
+    use std::io::{BufRead, Read};
     say(
         out,
-        &crate::commands::rollback_text(&crate::commands::RollbackReport {
-            dry_run: flag(&a, "dry_run"),
-            snapshot: number(&a, "snapshot"),
-            first_anomaly: number(&a, "first_anomaly"),
-            changes: number(&a, "changes"),
-            collisions: number(&a, "collisions"),
-            kept_clean: number(&a, "kept_clean"),
-            unattributed: number(&a, "unattributed"),
-            canaries: number(&a, "canaries"),
-            flagged: number(&a, "flagged"),
-            attribution: text(&a, "attribution").to_owned(),
-            root: number(&a, "root"),
-            pinned: number(&a, "pinned"),
-            lines: text(&a, "text").to_owned(),
-        }),
-    )
+        &format!("roll back to snapshot {snapshot} as listed above? Type y to confirm: "),
+    )?;
+    let mut line = String::new();
+    input
+        .take(16)
+        .read_line(&mut line)
+        .map_err(|e| io_failed("the confirmation", &e))?;
+    Ok(matches!(line.trim(), "y" | "yes"))
+}
+
+/// What a rollback answered. An attribution word this command does not know is an error, not a
+/// guess: the warning about a short record must never be lost to a newer daemon.
+fn rollback_report(a: &Answer) -> Result<crate::commands::RollbackReport, CliError> {
+    let attribution = Coverage::from_word(text(a, "attribution")).ok_or_else(|| {
+        CliError::Failed("the daemon answered a rollback this command does not understand".into())
+    })?;
+    Ok(crate::commands::RollbackReport {
+        dry_run: flag(a, "dry_run"),
+        snapshot: number(a, "snapshot"),
+        first_anomaly: number(a, "first_anomaly"),
+        changes: number(a, "changes"),
+        collisions: number(a, "collisions"),
+        kept_clean: number(a, "kept_clean"),
+        unattributed: number(a, "unattributed"),
+        canaries: number(a, "canaries"),
+        flagged: number(a, "flagged"),
+        attribution,
+        root: number(a, "root"),
+        pinned: number(a, "pinned"),
+        lines: text(a, "text").to_owned(),
+    })
 }
 
 /// Sends a protected request with the presence it needs: the passphrase on a pipe, or none for
@@ -1008,5 +1059,168 @@ mod tests {
             assert!(!asked(no).0, "{no:?}");
         }
         assert!(asked(b"y\n").1.contains("answer always for the line above"));
+    }
+
+    /// A daemon that answers each rollback request with the next scripted answer and keeps the
+    /// requests it was sent.
+    fn fake_daemon(
+        name: &str,
+        attribution: &'static str,
+        changes: u64,
+        calls: usize,
+    ) -> (Client, std::thread::JoinHandle<Vec<Request>>) {
+        use crypthix_api::fds::{recv_frame, send_frame};
+        use crypthix_api::request::{Field, MAX_ANSWER, ok_response, parse_request};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the workspace root")
+            .join(format!("target/tmp-tests/rb-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            for _ in 0..calls {
+                let Ok((body, _)) = recv_frame(&stream, MAX_ANSWER, 1) else {
+                    break;
+                };
+                let (id, request) = parse_request(&body).expect("parses");
+                let dry = matches!(
+                    request,
+                    Request::Rollback {
+                        mode: RollbackMode::DryRun,
+                        ..
+                    }
+                );
+                seen.push(request);
+                let answer = ok_response(
+                    id,
+                    &[
+                        ("dry_run", Field::Bool(dry)),
+                        ("snapshot", Field::Int(7)),
+                        ("first_anomaly", Field::Int(100)),
+                        ("changes", Field::Int(changes)),
+                        ("collisions", Field::Int(0)),
+                        ("kept_clean", Field::Int(0)),
+                        ("unattributed", Field::Int(0)),
+                        ("canaries", Field::Int(0)),
+                        ("flagged", Field::Int(0)),
+                        ("attribution", Field::Str(attribution.to_owned())),
+                        ("root", Field::Int(if dry { 0 } else { 12 })),
+                        ("pinned", Field::Int(0)),
+                        ("text", Field::Str("restore a\n".to_owned())),
+                    ],
+                );
+                send_frame(&stream, &answer, &[]).expect("answer");
+            }
+            seen
+        });
+        (Client::connect(&path).expect("connects"), server)
+    }
+
+    #[test]
+    fn a_real_rollback_shows_the_dry_run_first_and_asks_for_presence_for_that_snapshot_only_after_a_y()
+     {
+        let (mut client, server) = fake_daemon("yes", "complete", 2, 2);
+        let mut out = Vec::new();
+        rollback(
+            &mut client,
+            &mut &b"y\n"[..],
+            (None, RollbackScope::Affected, RollbackMode::Polkit),
+            &mut out,
+        )
+        .expect("rolls back");
+        let seen = server.join().expect("server");
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(
+            seen[0],
+            Request::Rollback {
+                mode: RollbackMode::DryRun,
+                snapshot: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            seen[1],
+            Request::Rollback {
+                mode: RollbackMode::Polkit,
+                snapshot: Some(7),
+                ..
+            }
+        ));
+        let text = String::from_utf8(out).expect("text");
+        assert!(text.contains("dry run, nothing was changed"), "{text}");
+        assert!(text.contains("Type y to confirm"), "{text}");
+        assert!(text.contains("rolled back to snapshot 7"), "{text}");
+    }
+
+    #[test]
+    fn a_real_rollback_without_a_y_asks_for_no_presence_and_changes_nothing() {
+        for input in [&b"n\n"[..], b"", b"yes please\n"] {
+            let (mut client, server) = fake_daemon("no", "complete", 2, 1);
+            let mut out = Vec::new();
+            let mut input = input;
+            rollback(
+                &mut client,
+                &mut input,
+                (None, RollbackScope::Vault, RollbackMode::Polkit),
+                &mut out,
+            )
+            .expect("answers");
+            assert_eq!(server.join().expect("server").len(), 1, "only the dry run");
+            assert!(
+                String::from_utf8(out)
+                    .expect("text")
+                    .ends_with("nothing was changed\n")
+            );
+        }
+    }
+
+    #[test]
+    fn a_dry_run_never_asks_and_a_plan_with_no_change_asks_for_no_presence() {
+        let (mut client, server) = fake_daemon("dry", "complete", 2, 1);
+        let mut out = Vec::new();
+        rollback(
+            &mut client,
+            &mut &b"y\n"[..],
+            (None, RollbackScope::Affected, RollbackMode::DryRun),
+            &mut out,
+        )
+        .expect("lists");
+        assert_eq!(server.join().expect("server").len(), 1);
+        assert!(!String::from_utf8(out).expect("text").contains("Type y"));
+        let (mut client, server) = fake_daemon("idle", "complete", 0, 1);
+        let mut out = Vec::new();
+        rollback(
+            &mut client,
+            &mut &b"y\n"[..],
+            (None, RollbackScope::Affected, RollbackMode::Polkit),
+            &mut out,
+        )
+        .expect("answers");
+        assert_eq!(server.join().expect("server").len(), 1);
+        assert!(
+            String::from_utf8(out)
+                .expect("text")
+                .contains("no rollback was made")
+        );
+    }
+
+    #[test]
+    fn an_attribution_word_this_command_does_not_know_is_an_error_and_not_a_guess() {
+        let (mut client, server) = fake_daemon("word", "mostly", 2, 1);
+        let mut out = Vec::new();
+        let error = rollback(
+            &mut client,
+            &mut &b"y\n"[..],
+            (None, RollbackScope::Affected, RollbackMode::DryRun),
+            &mut out,
+        )
+        .expect_err("refused");
+        assert!(error.to_string().contains("does not understand"), "{error}");
+        server.join().expect("server");
     }
 }

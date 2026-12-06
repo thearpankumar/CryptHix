@@ -1,15 +1,18 @@
 //! Runs TV-25: the records of the guard, the details of a kind 8 entry of subtype 2 (canaries)
-//! and 3 (learning start and exceptions) (format spec 15, v0.59). The vector file is written by the generator from the spec alone.
+//! and 3 (learning start and exceptions) (format spec 15, v0.59), and of a kind 12 entry, a
+//! rollback (v0.63). The vector file is written by the generator from the spec alone.
 
 use std::path::Path;
 
-use crypthix_log::{CanarySet, GuardState};
+use crypthix_log::{CanarySet, GuardState, RestoreRecord};
 use serde_json::Value;
 
 /// Every runner pins how many cases a file holds, so a trimmed file fails here too.
 const PINNED: usize = 22;
 /// The cases of the `GuardState` group.
 const PINNED_STATE: usize = 20;
+/// The cases of the `RestoreRecord` group.
+const PINNED_RESTORE: usize = 24;
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
@@ -26,14 +29,44 @@ fn tv25_canary_set() {
     let file: Value = serde_json::from_str(&text).expect("a vector file");
     assert_eq!(file["set"], "TV-25");
     let groups = file["testGroups"].as_array().expect("groups");
-    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.len(), 3);
     assert_eq!(groups[0]["type"], "CanarySet");
     assert_eq!(groups[1]["type"], "GuardState");
+    assert_eq!(groups[2]["type"], "RestoreRecord");
     let tests = groups[0]["tests"].as_array().expect("tests");
     assert_eq!(tests.len(), PINNED);
     let states = groups[1]["tests"].as_array().expect("tests");
     assert_eq!(states.len(), PINNED_STATE);
-    assert_eq!(file["numberOfTests"], PINNED + PINNED_STATE);
+    let restores = groups[2]["tests"].as_array().expect("tests");
+    assert_eq!(restores.len(), PINNED_RESTORE);
+    assert_eq!(
+        file["numberOfTests"],
+        PINNED + PINNED_STATE + PINNED_RESTORE
+    );
+    for test in restores {
+        let details = hex(test["inputs"]["details"].as_str().expect("details"));
+        let expect = test["expect"].as_str().expect("expect");
+        let got = RestoreRecord::decode(&details);
+        let name = got.as_ref().err().map_or("Ok", |e| e.name());
+        assert_eq!(name, expect, "tcId {}: {}", test["tcId"], test["comment"]);
+        if let Ok(record) = got {
+            assert_eq!(
+                test["hashes"],
+                record.flagged_paths.len(),
+                "{}",
+                test["comment"]
+            );
+            assert_eq!(test["snapshot"], record.snapshot, "{}", test["comment"]);
+            if !test["comment"].as_str().expect("c").contains("ignored") {
+                assert_eq!(
+                    record.encode().expect("encodes"),
+                    details,
+                    "{}",
+                    test["comment"]
+                );
+            }
+        }
+    }
     for test in states {
         let details = hex(test["inputs"]["details"].as_str().expect("details"));
         let expect = test["expect"].as_str().expect("expect");

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{PASSPHRASE, connect, get, make_store, me, put, spawn, unlock};
-use crypthix_api::request::{Decision, Request};
+use crypthix_api::request::{Decision, Request, RollbackMode, RollbackScope};
 
 #[test]
 fn status_before_unlock_shows_mode_memory_and_that_it_is_locked() {
@@ -828,9 +828,9 @@ fn a_rollback_through_the_daemon_needs_the_log_to_name_an_anomaly_and_presence_f
     let mut client = connect(&daemon);
     let dry = Request::Rollback {
         offender: None,
-        whole: false,
-        dry_run: true,
-        polkit: false,
+        scope: RollbackScope::Affected,
+        mode: RollbackMode::DryRun,
+        snapshot: None,
     };
     assert_eq!(client.call(&dry, &[]).expect("answers").code, "locked");
     assert!(unlock(&mut client, PASSPHRASE).ok);
@@ -840,10 +840,21 @@ fn a_rollback_through_the_daemon_needs_the_log_to_name_an_anomaly_and_presence_f
     // The real one: a wrong passphrase is refused before the vault is looked at.
     let real = Request::Rollback {
         offender: Some([7; 32]),
-        whole: true,
-        dry_run: false,
-        polkit: false,
+        scope: RollbackScope::Vault,
+        mode: RollbackMode::Passphrase,
+        snapshot: Some(1),
     };
+    // A real one that names no snapshot is refused before presence is asked for.
+    let unnamed = Request::Rollback {
+        offender: Some([7; 32]),
+        scope: RollbackScope::Vault,
+        mode: RollbackMode::Passphrase,
+        snapshot: None,
+    };
+    let right = common::credential(PASSPHRASE);
+    let refused = client.call(&unnamed, &[right.as_fd()]).expect("answers");
+    assert!(!refused.ok && refused.code == "usage", "{refused:?}");
+    assert!(refused.message.contains("dry run"), "{}", refused.message);
     let wrong = common::credential("not the passphrase");
     let refused = client.call(&real, &[wrong.as_fd()]).expect("answers");
     assert!(!refused.ok && refused.code == "refused", "{refused:?}");

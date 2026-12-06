@@ -292,7 +292,7 @@ pub fn describe(kind: u64, details: &[u8]) -> String {
 
 fn said_restore(details: &[u8]) -> Option<String> {
     let record = crate::RestoreRecord::decode(details).ok()?;
-    let what = if record.scope == 2 {
+    let what = if record.scope == crate::RestoreScope::Vault {
         "the vault"
     } else {
         "the affected files"
@@ -422,7 +422,7 @@ mod tests {
     fn a_restore_entry_says_what_was_put_back_and_never_names_a_path() {
         let record = crate::RestoreRecord {
             snapshot: 7,
-            scope: 1,
+            scope: crate::RestoreScope::Affected,
             presence: crate::Presence::Polkit,
             changes: 500,
             collisions: 2,

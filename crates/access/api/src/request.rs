@@ -164,6 +164,58 @@ pub enum SnapshotAt {
     Time(u64),
 }
 
+/// How far a rollback reaches (U3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RollbackScope {
+    /// Only the files the offender is known to have changed.
+    Affected,
+    /// Every file that differs from the clean snapshot, clean edits kept.
+    Vault,
+}
+
+/// What a rollback does with the answer (U3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RollbackMode {
+    /// Only list what would change: no presence is shown and nothing is written.
+    DryRun,
+    /// Roll back, with presence from the passphrase on a descriptor.
+    Passphrase,
+    /// Roll back, with presence from polkit.
+    Polkit,
+}
+
+/// How much of the guard's record of who changed what a rollback could use, as the daemon says
+/// it in the answer (R-113).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Coverage {
+    /// Every change the guard saw is known.
+    Complete,
+    /// The ledger dropped something at a bound: it may be short.
+    Partial,
+    /// The guard knows nothing of the offender's changes (a restart of the decider loses them).
+    None,
+}
+
+impl Coverage {
+    /// The word the answer carries.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::None => "none",
+        }
+    }
+
+    /// The coverage a word names, or none for any other text.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Complete, Self::Partial, Self::None]
+            .into_iter()
+            .find(|coverage| coverage.word() == word)
+    }
+}
+
 /// One request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -232,13 +284,13 @@ pub enum Request {
     Rollback {
         /// The program or agent tree, by hash; none for the newest anomaly of the log.
         offender: Option<[u8; 32]>,
-        /// Every file that differs from the clean snapshot (clean edits kept), not only the
-        /// files the offender is known to have changed.
-        whole: bool,
-        /// Only list what would change.
-        dry_run: bool,
-        /// Whether presence is shown through polkit instead of the passphrase.
-        polkit: bool,
+        /// How far the rollback reaches.
+        scope: RollbackScope,
+        /// A dry run, or the real one and how presence is shown.
+        mode: RollbackMode,
+        /// The snapshot the dry run showed: a real rollback that finds the log pointing at
+        /// another one is refused and writes nothing.
+        snapshot: Option<u64>,
     },
     /// Asks for the deletion of a snapshot (E17). It is a protected action: it comes with
     /// presence (one descriptor, or `polkit`), is logged, and waits seven days on the vault's
@@ -425,8 +477,7 @@ impl Request {
             | Request::Get { .. }
             | Request::SnapshotRestoreAll { polkit: false, .. }
             | Request::Rollback {
-                dry_run: false,
-                polkit: false,
+                mode: RollbackMode::Passphrase,
                 ..
             }
             | Request::SnapshotDelete { polkit: false, .. }
@@ -454,8 +505,10 @@ impl Request {
             | Request::SnapshotCreate
             | Request::SnapshotRestore { .. }
             | Request::SnapshotRestoreAll { polkit: true, .. }
-            | Request::Rollback { dry_run: true, .. }
-            | Request::Rollback { polkit: true, .. }
+            | Request::Rollback {
+                mode: RollbackMode::DryRun | RollbackMode::Polkit,
+                ..
+            }
             | Request::SnapshotDelete { polkit: true, .. }
             | Request::SnapshotUnpin { polkit: true, .. }
             | Request::RetentionSet { .. }
@@ -564,7 +617,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "get" | "mount" | "unmount" => &["path"],
         "snapshot_restore" => &["path", "seq", "time"],
         "snapshot_restore_all" => &["seq", "time", "polkit"],
-        "rollback" => &["program", "whole", "dry_run", "polkit"],
+        "rollback" => &["program", "whole", "dry_run", "polkit", "snapshot"],
         _ => return None,
     })
 }
@@ -780,16 +833,32 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
                     Some(hash_from_hex(text(&value, "program")?).ok_or(RequestError::Schema)?)
                 }
             };
-            let (dry_run, polkit) = (flag("dry_run")?, flag("polkit")?);
-            // A dry run changes nothing and shows no presence: one that offers it is a mistake.
-            if dry_run && polkit {
-                return Err(RequestError::Schema);
-            }
+            let mode = match (flag("dry_run")?, flag("polkit")?) {
+                (false, false) => RollbackMode::Passphrase,
+                (false, true) => RollbackMode::Polkit,
+                (true, false) => RollbackMode::DryRun,
+                // A dry run changes nothing and shows no presence: one that offers it is a
+                // mistake.
+                (true, true) => return Err(RequestError::Schema),
+            };
+            // A number of 1 or more, as the snapshot of a restore is.
+            let snapshot = match members.get("snapshot") {
+                None => None,
+                Some(Value::Int(n)) => match u64::try_from(*n) {
+                    Ok(n) if n >= 1 => Some(n),
+                    _ => return Err(RequestError::Schema),
+                },
+                Some(_) => return Err(RequestError::Schema),
+            };
             Request::Rollback {
                 offender,
-                whole: flag("whole")?,
-                dry_run,
-                polkit,
+                scope: if flag("whole")? {
+                    RollbackScope::Vault
+                } else {
+                    RollbackScope::Affected
+                },
+                mode,
+                snapshot,
             }
         }
         "snapshot_restore" => {
@@ -873,17 +942,20 @@ fn snapshot_method(request: &Request) -> (&'static str, Vec<(&'static str, Field
         ),
         Request::Rollback {
             offender,
-            whole,
-            dry_run,
-            polkit,
+            scope,
+            mode,
+            snapshot,
         } => {
             let mut fields = vec![
-                ("whole", Field::Bool(*whole)),
-                ("dry_run", Field::Bool(*dry_run)),
-                ("polkit", Field::Bool(*polkit)),
+                ("whole", Field::Bool(*scope == RollbackScope::Vault)),
+                ("dry_run", Field::Bool(*mode == RollbackMode::DryRun)),
+                ("polkit", Field::Bool(*mode == RollbackMode::Polkit)),
             ];
             if let Some(hash) = offender {
                 fields.push(("program", Field::Str(hash_hex(hash))));
+            }
+            if let Some(seq) = snapshot {
+                fields.push(("snapshot", Field::Int((*seq).min(MAX_ID))));
             }
             ("rollback", fields)
         }
@@ -1656,38 +1728,54 @@ mod tests {
 
     #[test]
     fn a_rollback_parses_with_its_offender_scope_and_presence_and_refuses_the_rest() {
+        use RollbackMode::{DryRun, Passphrase, Polkit};
+        use RollbackScope::{Affected, Vault};
         let parse = |text: &str| parse_request(text.as_bytes());
         // A rollback: the offender by hash or the newest anomaly, the whole vault or the affected
         // files, a dry run (no presence) or the real one (passphrase descriptor or polkit).
-        let roll = |offender, whole, dry_run, polkit| Request::Rollback {
+        let roll = |offender, scope, mode| Request::Rollback {
             offender,
-            whole,
-            dry_run,
-            polkit,
+            scope,
+            mode,
+            snapshot: None,
         };
         let hex = "ab".repeat(32);
         assert_eq!(
             parse(&format!(
                 r#"{{"id":3,"method":"rollback","program":"{hex}","whole":true}}"#
             )),
-            Ok((3, roll(Some([0xab; 32]), true, false, false)))
+            Ok((3, roll(Some([0xab; 32]), Vault, Passphrase)))
         );
         assert_eq!(
             parse(r#"{"id":3,"method":"rollback","dry_run":true}"#),
-            Ok((3, roll(None, false, true, false)))
+            Ok((3, roll(None, Affected, DryRun)))
         );
         assert_eq!(
             parse(r#"{"id":3,"method":"rollback","polkit":true}"#),
-            Ok((3, roll(None, false, false, true)))
+            Ok((3, roll(None, Affected, Polkit)))
         );
-        assert_eq!(roll(None, false, false, false).descriptors(), 1);
-        assert_eq!(roll(None, false, false, true).descriptors(), 0);
+        assert_eq!(roll(None, Affected, Passphrase).descriptors(), 1);
+        assert_eq!(roll(None, Affected, Polkit).descriptors(), 0);
         assert_eq!(
-            roll(None, true, true, false).descriptors(),
+            roll(None, Vault, DryRun).descriptors(),
             0,
             "a dry run needs none"
         );
+        assert_eq!(
+            parse(r#"{"id":3,"method":"rollback","snapshot":7}"#),
+            Ok((
+                3,
+                Request::Rollback {
+                    offender: None,
+                    scope: Affected,
+                    mode: Passphrase,
+                    snapshot: Some(7),
+                }
+            ))
+        );
         for bad in [
+            r#"{"id":1,"method":"rollback","snapshot":0}"#,
+            r#"{"id":1,"method":"rollback","snapshot":"7"}"#,
             r#"{"id":1,"method":"rollback","program":"zz"}"#,
             r#"{"id":1,"method":"rollback","dry_run":true,"polkit":true}"#,
             r#"{"id":1,"method":"rollback","whole":1}"#,
@@ -1898,19 +1986,29 @@ mod tests {
     }
 
     #[test]
+    fn every_coverage_word_names_itself_and_no_other_word_is_one() {
+        for coverage in [Coverage::Complete, Coverage::Partial, Coverage::None] {
+            assert_eq!(Coverage::from_word(coverage.word()), Some(coverage));
+        }
+        for bad in ["", "Complete", "partly", "none "] {
+            assert_eq!(Coverage::from_word(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_rendered_rollback_parses_back_to_itself() {
         for request in [
             Request::Rollback {
                 offender: Some([0x5a; 32]),
-                whole: true,
-                dry_run: false,
-                polkit: true,
+                scope: RollbackScope::Vault,
+                mode: RollbackMode::Polkit,
+                snapshot: Some(12),
             },
             Request::Rollback {
                 offender: None,
-                whole: false,
-                dry_run: true,
-                polkit: false,
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::DryRun,
+                snapshot: None,
             },
         ] {
             let bytes = render_request(9, &request);

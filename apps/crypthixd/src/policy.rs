@@ -314,7 +314,24 @@ impl PolicyDecision {
                 return Verdict::Deny;
             }
         }
-        self.judge(&identity, caller, path, &normal, op, register)
+        let verdict = self.judge(&identity, caller, path, &normal, op, register);
+        self.credit(&identity, path, touch, verdict);
+        verdict
+    }
+
+    /// Credits a change to the program that made it, and to its agent tree, in the guard's ledger
+    /// of who changed what (U3). Only a change the policy let through counts: a refused try is
+    /// no change, and counting it would let a program shield a path from a rollback.
+    fn credit(&self, identity: &ProcessIdentity, path: &[u8], touch: Touch, verdict: Verdict) {
+        if verdict == Verdict::Allow
+            && matches!(
+                touch,
+                Touch::Write | Touch::Create | Touch::Remove | Touch::Rename
+            )
+        {
+            self.prompts
+                .guard_changed(self.guard_subject(identity), &Guard::hash_of(path));
+        }
     }
 
     /// The decision for a caller that is resolved: the policy's, with the agent tree's accesses
@@ -1167,6 +1184,31 @@ mod tests {
         prompts.guard_set(&[tagged_hash("path", b"app/.env")]);
         let _ = decision.decide(&me(), b"app/.env", Operation::Read);
         assert_eq!(trap_ops(&prompts), [(OP_SIGNAL_CANARY_READ, 1)]);
+    }
+
+    #[test]
+    fn only_a_change_the_policy_allowed_enters_the_ledger_of_who_changed_what() {
+        let d = agents_on("version = 1\n");
+        let agent = identity("/usr/bin/cat", 1, true);
+        let tree = tagged_hash("agent", b"claude-code");
+        let (ok, secret, read) = (b"app/src/a.rs", b"app/.env", b"app/src/b.rs");
+        for (path, op, touch) in [
+            (&ok[..], Operation::Write, Touch::Write),
+            (&secret[..], Operation::Write, Touch::Write),
+            (&read[..], Operation::Read, Touch::Read),
+        ] {
+            let verdict = judge(&d, &agent, path, op);
+            d.credit(&agent, path, touch, verdict);
+        }
+        // A write the policy let through is credited to the program and to its agent tree; a
+        // write it denied (a secret) and a read are not.
+        let expected = vec![Guard::hash_of(ok)];
+        assert_eq!(d.prompts.guard_touched(&[1; 32], 0).own, expected);
+        assert_eq!(d.prompts.guard_touched(&tree, 0).own, expected);
+        // The same denied write, credited anyway as a verdict of Ask or Deny, is still not.
+        d.credit(&agent, b"app/shield", Touch::Remove, Verdict::Deny);
+        d.credit(&agent, b"app/shield", Touch::Remove, Verdict::Ask);
+        assert_eq!(d.prompts.guard_touched(&[1; 32], 0).own, expected);
     }
 
     #[test]

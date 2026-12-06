@@ -21,6 +21,9 @@ pub mod holder;
 #[cfg(target_os = "linux")]
 pub mod holder_admin;
 #[cfg(target_os = "linux")]
+/// A rollback after an attack, in the key holder (U3).
+pub mod holder_rollback;
+#[cfg(target_os = "linux")]
 pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod leak_notice;
