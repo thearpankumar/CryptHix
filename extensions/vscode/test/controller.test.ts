@@ -24,6 +24,8 @@ function fake(prompts: () => string): { ask: Ask; calls: string[] } {
         return params.agent === undefined
           ? { count: 12, shown: 12, lines: Array.from({ length: 12 }, (_, i) => `a${i}`).join("\n") + "\n" }
           : { count: 1, shown: 1, lines: "1700000000 read denied cat .env\n" };
+      case "incident_list":
+        return { count: 1, lines: "41: open, opened 1 by a freeze, 5 anomalies, clean snapshot 3, program abababababab\n" };
       default:
         return { summary: "s", lines: "2 denials of program x on path y from 1 to 2\n" };
     }
@@ -112,4 +114,19 @@ test("a proposal is a new random file for the owner only, and the last one is re
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a refresh asks the incident list once and a daemon that is not running asks nothing more", async () => {
+  const { ask, calls } = fake(() => "");
+  const snapshot = await new Refresher(ask).refresh(false);
+  assert.equal(calls.filter((c) => c === "incident_list").length, 1);
+  assert.deepEqual(snapshot?.incidents.items.map((i) => [i.id, i.open]), [["41", true]]);
+  const down: string[] = [];
+  const gone: Ask = async (method) => {
+    down.push(method);
+    return new ProtocolError("not-running", "x");
+  };
+  const stopped = await new Refresher(gone).refresh(false);
+  assert.deepEqual(down, ["status"]);
+  assert.deepEqual(stopped?.incidents.items, []);
 });

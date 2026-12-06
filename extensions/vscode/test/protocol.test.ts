@@ -89,6 +89,17 @@ test("only the read methods and rotate can be asked; an answer to a prompt canno
   }
 });
 
+test("an incident can be listed and viewed, but closing one is not a method the extension sends", async () => {
+  await rejects(call("/nonexistent", "incident_close" as never, { incident: "4" } as never, { timeoutMs: 100 }), "refused-locally");
+  await rejects(call("/nonexistent", "incident_show", {}, { timeoutMs: 100 }), "refused-locally");
+  for (const incident of ["", "x", "0", "1 2", "1\n", "-4", "9".repeat(19)]) {
+    await rejects(call("/nonexistent", "incident_show", { incident }, { timeoutMs: 100 }), "refused-locally");
+  }
+  await rejects(call("/nonexistent", "incident_list", { incident: "4" }, { timeoutMs: 100 }), "refused-locally");
+  await rejects(call("/nonexistent", "incident_show", { incident: "4", agent: "x" } as never, { timeoutMs: 100 }), "refused-locally");
+  await rejects(call("/nonexistent/api.sock", "incident_show", { incident: "4" }, { timeoutMs: 500 }), "not-running");
+});
+
 test("an extra field for a method is refused before anything is sent", async () => {
   await rejects(call("/nonexistent", "status", { answer: "once" } as never, { timeoutMs: 100 }), "refused-locally");
   await rejects(call("/nonexistent", "agent_feed", { agent: "x\ny" }, { timeoutMs: 100 }), "refused-locally");

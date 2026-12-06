@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
-import { blockedModel, feedModel, logModel, promptsModel, rulesModel, statusModel } from "../src/models";
+import { blockedModel, feedModel, incidentModel, incidentsModel, logModel, promptsModel, rulesModel, statusModel } from "../src/models";
 import { ProtocolError } from "../src/protocol";
 
 const LOCKED = {
@@ -133,4 +133,42 @@ test("standing approvals are numbered lines, and a line of another shape is not 
     { index: "1", text: "path for hash:cd34 (reads only)" },
   ]);
   assert.deepEqual(rulesModel(new ProtocolError("not-running", "x")).items, []);
+});
+
+test("the incident list is read line by line with its number and whether it is open", () => {
+  const lines =
+    "41: open, opened 1700000100 by a freeze, 5 anomalies, clean snapshot 3, program abababababab\n" +
+    "40: closed at 1700000300, opened 1700000000 by alerts, 6 anomalies, clean snapshot none, program cdcdcdcdcdcd\n" +
+    "not an incident\n" +
+    "x41: open\n" +
+    "2 more not listed\n";
+  const model = incidentsModel({ count: 2, lines });
+  assert.deepEqual(
+    model.items.map((i) => [i.id, i.open]),
+    [
+      ["41", true],
+      ["40", false],
+    ],
+  );
+  assert.match(model.items[0]!.text, /by a freeze/);
+  assert.deepEqual(incidentsModel(new ProtocolError("io", "x")).items, []);
+});
+
+test("an incident line from the daemon is made safe before it is shown", () => {
+  const model = incidentsModel({ lines: "7: open, \u001b[2J\u202egnp.exe by alerts\n" });
+  assert.equal(model.items.length, 1);
+  assert.ok(!/[\u0000-\u001f\u202e]/u.test(model.items[0]!.text), JSON.stringify(model.items[0]!.text));
+});
+
+test("an incident view gives its timeline lines and the program the actions are for", () => {
+  const view = incidentModel({
+    incident: 41,
+    open: true,
+    program: "ab".repeat(32),
+    text: "41: open, opened 1 by a freeze\nprogram " + "ab".repeat(32) + "\nactions taken: none\nentry 40 at 1700000050: guard operation 22 x1\n",
+  });
+  assert.equal(view.open, true);
+  assert.equal(view.lines.length, 4);
+  assert.equal(incidentModel(new ProtocolError("io", "x")).lines.length, 0);
+  assert.equal(incidentModel({ open: "yes", text: 5 }).open, false, "only a real true is open");
 });

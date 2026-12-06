@@ -14,11 +14,14 @@ const MAX_SOCKET_PATH = 107;
 const AGENT = /^[a-z0-9_][a-z0-9_-]{0,63}$/;
 
 /** The only methods the extension sends. */
-export type Method = "status" | "log" | "prompts" | "agent_feed" | "mount_status" | "rules" | "rotate";
-const METHODS: readonly string[] = ["status", "log", "prompts", "agent_feed", "mount_status", "rules", "rotate"];
+export type Method = "status" | "log" | "prompts" | "agent_feed" | "mount_status" | "rules" | "rotate" | "incident_list" | "incident_show";
+const METHODS: readonly string[] = ["status", "log", "prompts", "agent_feed", "mount_status", "rules", "rotate", "incident_list", "incident_show"];
+/** An incident number: digits from 1, short enough to be exact as a JSON number. Closing one is not a method here (it needs presence). */
+const INCIDENT = /^[1-9][0-9]{0,14}$/;
 
 export interface Params {
   agent?: string;
+  incident?: string;
 }
 export type Answer = Record<string, unknown>;
 
@@ -55,10 +58,13 @@ function isObject(value: unknown): value is Record<string, unknown> {
 export function call(socketPath: string, method: Method, params: Params = {}, options: { timeoutMs?: number } = {}): Promise<Answer> {
   const timeoutMs = options.timeoutMs ?? 3000;
   if (!METHODS.includes(method)) return Promise.reject(new ProtocolError("refused-locally", "a method the extension does not send"));
-  const extra = Object.keys(params).filter((key) => !(method === "agent_feed" && key === "agent"));
+  const extra = Object.keys(params).filter((key) => !(method === "agent_feed" && key === "agent") && !(method === "incident_show" && key === "incident"));
   if (extra.length > 0) return Promise.reject(new ProtocolError("refused-locally", "a field this method does not take"));
   if (params.agent !== undefined && !AGENT.test(params.agent)) {
     return Promise.reject(new ProtocolError("refused-locally", "not an agent name"));
+  }
+  if (method === "incident_show" && (params.incident === undefined || !INCIDENT.test(params.incident))) {
+    return Promise.reject(new ProtocolError("refused-locally", "not an incident number"));
   }
   if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH || socketPath.includes("\0")) {
     return Promise.reject(new ProtocolError("refused-locally", "the socket path is too long"));
@@ -66,6 +72,7 @@ export function call(socketPath: string, method: Method, params: Params = {}, op
   const id = nextId++;
   const request: Record<string, unknown> = { id, method };
   if (params.agent !== undefined) request["agent"] = params.agent;
+  if (params.incident !== undefined) request["incident"] = Number(params.incident);
 
   return new Promise<Answer>((resolve, reject) => {
     const socket = net.createConnection(socketPath);

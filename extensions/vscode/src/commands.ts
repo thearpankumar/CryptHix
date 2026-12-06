@@ -42,6 +42,21 @@ export function rollbackCommand(dryRun: boolean): string {
   return `crypthix rollback${dryRun ? " --dry-run" : ""}`;
 }
 
+const INCIDENT_NUMBER = /^[1-9][0-9]{0,14}$/;
+const INCIDENT_ACTIONS: readonly string[] = ["show", "close", "rollback", "rotate", "revoke", "unfreeze"];
+export type IncidentAction = "show" | "close" | "rollback" | "rotate" | "revoke" | "unfreeze";
+
+/**
+ * `crypthix incident <action> <n>` (A15): the one-click actions of the incident view, typed and
+ * never run. The command line shows what it will do and asks the user for presence itself, so
+ * the extension adds no path of its own. `dryRun` is for a rollback only.
+ */
+export function incidentCommand(action: IncidentAction, id: string, options: { dryRun?: boolean } = {}): string {
+  if (!INCIDENT_ACTIONS.includes(action)) throw new Error("not an incident action");
+  if (!INCIDENT_NUMBER.test(id)) throw new Error("not an incident number");
+  return `crypthix incident ${action} ${id}${action === "rollback" && options.dryRun === true ? " --dry-run" : ""}`;
+}
+
 /** `crypthix agent add '<file>'` for an absolute path that needs no escaping inside single quotes. */
 export function agentAddCommand(file: string): string {
   if (!file.startsWith("/") || file.length > MAX_TEXT || file.includes("'") || CONTROL.test(file)) {

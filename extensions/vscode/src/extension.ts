@@ -1,13 +1,15 @@
 /**
  * The CryptHix extension: shows the daemon's state and helps the user type commands. It holds no
  * passphrase and sends no answer to a prompt: Approve, Revoke and a changed agent profile open a
- * terminal and type the `crypthix` command without pressing Enter (M-26). The only thing it
- * sends to the daemon besides reads is `rotate`, after a confirmation.
+ * terminal and type the `crypthix` command without pressing Enter (M-26), and so do the actions
+ * of an incident (A15). The only thing it sends to the daemon besides reads is `rotate`, after a
+ * confirmation.
  */
 import * as vscode from "vscode";
 
-import { type Answer, agentAddCommand, approveCommand, buildAgentSection, revokeCommand, rollbackCommand, sendToTerminal } from "./commands";
+import { type Answer, type IncidentAction, agentAddCommand, approveCommand, buildAgentSection, incidentCommand, revokeCommand, rollbackCommand, sendToTerminal } from "./commands";
 import { ProposalFiles, ROTATE_TIMEOUT_MS, Refresher, rotateOutcome } from "./controller";
+import { incidentModel } from "./models";
 import { type Answer as ApiAnswer, ProtocolError, call } from "./protocol";
 import { sanitize } from "./text";
 
@@ -46,6 +48,40 @@ function plain(label: string, description?: string, tooltip?: string): vscode.Tr
   if (description !== undefined) item.description = sanitize(description);
   item.tooltip = sanitize(tooltip ?? label, 1200);
   return item;
+}
+
+/**
+ * The incidents of the log: each row opens to the lines of its view (programs by hash, the
+ * actions the log shows and the timeline by entry number, never a path), read when it is opened.
+ */
+class Incidents implements vscode.TreeDataProvider<vscode.TreeItem> {
+  private readonly changed = new vscode.EventEmitter<void>();
+  readonly onDidChangeTreeData = this.changed.event;
+  items: vscode.TreeItem[] = [];
+  set(items: vscode.TreeItem[]): void {
+    this.items = items;
+    this.changed.fire();
+  }
+  getTreeItem(item: vscode.TreeItem): vscode.TreeItem {
+    return item;
+  }
+  async getChildren(element?: vscode.TreeItem): Promise<vscode.TreeItem[]> {
+    if (element === undefined) return this.items;
+    const id = typeof element.id === "string" ? element.id : "";
+    if (!/^[1-9][0-9]{0,14}$/.test(id)) return [];
+    const view = incidentModel(await ask("incident_show", { incident: id }));
+    return view.lines.map((line) => plain(line));
+  }
+}
+
+/** One action of an incident: the command is typed into a terminal and the user presses Enter and gives presence there. */
+function incidentAction(item: vscode.TreeItem | undefined, action: IncidentAction, options: { dryRun?: boolean } = {}): void {
+  const id = typeof item?.id === "string" ? item.id : "";
+  try {
+    typeIntoTerminal(incidentCommand(action, id, options));
+  } catch {
+    void vscode.window.showErrorMessage("That entry is not an incident.");
+  }
 }
 
 /** Typing into a terminal is off in an untrusted workspace: its settings and tasks could aim the command elsewhere (T-141). */
@@ -139,6 +175,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const prompts = new Lines();
   const rules = new Lines();
   const blocked = new Lines();
+  const incidents = new Incidents();
   const proposals = new ProposalFiles(context.globalStorageUri.fsPath);
   const refresher = new Refresher(ask);
   let timer: NodeJS.Timeout | undefined;
@@ -154,6 +191,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (state === "not-running" || state === "error") {
       prompts.set([]);
       rules.set([]);
+      incidents.set([]);
       blocked.set([plain(state === "not-running" ? "daemon not running" : "daemon error")]);
       return;
     }
@@ -173,6 +211,15 @@ export function activate(context: vscode.ExtensionContext): void {
         const item = plain(entry.text);
         item.id = entry.index;
         item.contextValue = "rule";
+        return item;
+      }),
+    );
+    incidents.set(
+      snap.incidents.items.map((entry) => {
+        const item = new vscode.TreeItem(sanitize(entry.text), vscode.TreeItemCollapsibleState.Collapsed);
+        item.id = entry.id;
+        item.tooltip = sanitize(entry.text, 1200);
+        item.contextValue = entry.open ? "incident-open" : "incident-closed";
         return item;
       }),
     );
@@ -202,6 +249,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerTreeDataProvider("crypthix.prompts", prompts),
     vscode.window.registerTreeDataProvider("crypthix.rules", rules),
     vscode.window.registerTreeDataProvider("crypthix.blocked", blocked),
+    vscode.window.registerTreeDataProvider("crypthix.incidents", incidents),
     vscode.commands.registerCommand("crypthix.refresh", () => refresh(true)),
     vscode.commands.registerCommand("crypthix.approveOnce", (item?: vscode.TreeItem) => answerPrompt(item, "once")),
     vscode.commands.registerCommand("crypthix.approveAlways", (item?: vscode.TreeItem) => answerPrompt(item, "always")),
@@ -211,6 +259,12 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crypthix.rotateNow", () => rotateNow()),
     vscode.commands.registerCommand("crypthix.rollbackPreview", () => rollback(true)),
     vscode.commands.registerCommand("crypthix.rollback", () => rollback(false)),
+    vscode.commands.registerCommand("crypthix.incidentRollbackPreview", (item?: vscode.TreeItem) => incidentAction(item, "rollback", { dryRun: true })),
+    vscode.commands.registerCommand("crypthix.incidentRollback", (item?: vscode.TreeItem) => incidentAction(item, "rollback")),
+    vscode.commands.registerCommand("crypthix.incidentRotate", (item?: vscode.TreeItem) => incidentAction(item, "rotate")),
+    vscode.commands.registerCommand("crypthix.incidentRevoke", (item?: vscode.TreeItem) => incidentAction(item, "revoke")),
+    vscode.commands.registerCommand("crypthix.incidentUnfreeze", (item?: vscode.TreeItem) => incidentAction(item, "unfreeze")),
+    vscode.commands.registerCommand("crypthix.incidentClose", (item?: vscode.TreeItem) => incidentAction(item, "close")),
     {
       dispose: () => {
         disposed = true;

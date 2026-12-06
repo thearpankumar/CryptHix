@@ -9,12 +9,14 @@ import * as path from "node:path";
 
 import {
   type BlockedEntry,
+  type IncidentsModel,
   type PromptItem,
   type PromptsModel,
   type RulesModel,
   type StatusModel,
   blockedModel,
   feedModel,
+  incidentsModel,
   logModel,
   promptsModel,
   rulesModel,
@@ -34,6 +36,7 @@ export interface Snapshot {
   status: StatusModel;
   prompts: PromptsModel;
   rules: RulesModel;
+  incidents: IncidentsModel;
   blocked: BlockedEntry[];
   denials: string[];
   /** The prompts that were not in the last snapshot: the user is told about these. */
@@ -57,10 +60,11 @@ export class Refresher {
       const down = status.state === "not-running" || status.state === "error";
       if (down) {
         this.seen = new Set();
-        return { status, prompts: { items: [], notice: "" }, rules: { items: [] }, blocked: [], denials: [], fresh: [] };
+        return { status, prompts: { items: [], notice: "" }, rules: { items: [] }, incidents: { items: [] }, blocked: [], denials: [], fresh: [] };
       }
       const prompts = promptsModel(await this.ask("prompts"));
       const rules = rulesModel(await this.ask("rules"));
+      const incidents = incidentsModel(await this.ask("incident_list"));
       const names = feedModel(await this.ask("agent_feed"), true).names.slice(0, MAX_AGENTS);
       const feeds: Array<{ agent: string; answer: Answer | ProtocolError }> = [];
       for (const agent of names) feeds.push({ agent, answer: await this.ask("agent_feed", { agent }) });
@@ -69,7 +73,7 @@ export class Refresher {
       const ids = prompts.items.flatMap((item) => (item.id === undefined ? [] : [item.id]));
       const fresh = prompts.items.filter((item) => item.id !== undefined && !this.seen.has(item.id));
       this.seen = new Set(ids);
-      return { status, prompts, rules, blocked: blockedModel(feeds), denials: this.denials, fresh };
+      return { status, prompts, rules, incidents, blocked: blockedModel(feeds), denials: this.denials, fresh };
     } finally {
       this.busy = false;
     }
