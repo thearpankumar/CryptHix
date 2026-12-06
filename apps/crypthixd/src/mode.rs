@@ -249,3 +249,81 @@ mod tests {
         );
     }
 }
+
+/// A fake helper for the tests of the daemon's other modules.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::os::fd::OwnedFd;
+    use std::path::PathBuf;
+
+    use crypthix_fs::guard_proto::GuardQueries;
+    use crypthix_fs::helper_server::{Helper, HelperConfig};
+    use crypthix_fs::mounts::{MountOps, UnmountError};
+    use crypthix_hardening::bpf::layout::ExecRecord;
+    use crypthix_hardening::bpf::telemetry::Snapshot;
+
+    struct NoMounts;
+
+    impl MountOps for NoMounts {
+        fn mount(&mut self, _: &OwnedFd, _: u32, _: u32) -> std::io::Result<OwnedFd> {
+            Err(std::io::Error::other("no mounts"))
+        }
+
+        fn unmount(&mut self, _: u32, _: &[u8]) -> Result<(), UnmountError> {
+            Err(UnmountError::NotMounted)
+        }
+    }
+
+    struct Says(bool);
+
+    impl GuardQueries for Says {
+        fn guard_status(&mut self) -> (bool, String) {
+            (
+                self.0,
+                if self.0 {
+                    String::new()
+                } else {
+                    "a pin is gone".to_owned()
+                },
+            )
+        }
+
+        fn exec_record(&mut self, _: u32, _: u64) -> Result<Option<ExecRecord>, String> {
+            Ok(None)
+        }
+
+        fn telemetry(&mut self) -> Result<Snapshot, String> {
+            Err("none".to_owned())
+        }
+    }
+
+    /// A helper that answers one guard question for each entry of `says` and then ends. Returns
+    /// its socket and its thread.
+    pub(crate) fn helper_saying(
+        name: &str,
+        says: Vec<bool>,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!("chx-hb-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let uid = rustix::process::getuid().as_raw();
+        let thread = std::thread::spawn(move || {
+            let mut helper = Helper::new(
+                HelperConfig {
+                    store_root: "/nonexistent".into(),
+                    store_uid: 0,
+                    daemon_uid: uid,
+                    daemon_exe: None,
+                },
+                NoMounts,
+            );
+            for whole in says {
+                let (stream, _) = listener.accept().expect("accept");
+                let _ = helper.serve_with(&stream, Some(&mut Says(whole)));
+            }
+        });
+        (socket, thread)
+    }
+}

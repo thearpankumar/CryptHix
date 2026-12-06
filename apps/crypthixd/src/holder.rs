@@ -3066,72 +3066,14 @@ mod tests {
         })
     }
 
-    /// A fake helper that answers one guard question for each entry of `says` and then ends.
-    fn helper_saying(name: &str, says: Vec<bool>) -> (PathBuf, std::thread::JoinHandle<()>) {
-        use crypthix_fs::guard_proto::GuardQueries;
-        use crypthix_fs::helper_server::{Helper, HelperConfig};
-        use crypthix_fs::mounts::{MountOps, UnmountError};
-        use crypthix_hardening::bpf::layout::ExecRecord;
-        use crypthix_hardening::bpf::telemetry::Snapshot;
-        struct NoMounts;
-        impl MountOps for NoMounts {
-            fn mount(&mut self, _: &OwnedFd, _: u32, _: u32) -> std::io::Result<OwnedFd> {
-                Err(std::io::Error::other("no mounts"))
-            }
-            fn unmount(&mut self, _: u32, _: &[u8]) -> Result<(), UnmountError> {
-                Err(UnmountError::NotMounted)
-            }
-        }
-        struct Says(bool);
-        impl GuardQueries for Says {
-            fn guard_status(&mut self) -> (bool, String) {
-                (
-                    self.0,
-                    if self.0 {
-                        String::new()
-                    } else {
-                        "a pin is gone".to_owned()
-                    },
-                )
-            }
-            fn exec_record(&mut self, _: u32, _: u64) -> Result<Option<ExecRecord>, String> {
-                Ok(None)
-            }
-            fn telemetry(&mut self) -> Result<Snapshot, String> {
-                Err("none".to_owned())
-            }
-        }
-        let dir = std::env::temp_dir().join(format!("chx-hb-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let socket = dir.join("helper.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
-        let uid = rustix::process::getuid().as_raw();
-        let thread = std::thread::spawn(move || {
-            let mut helper = Helper::new(
-                HelperConfig {
-                    store_root: "/nonexistent".into(),
-                    store_uid: 0,
-                    daemon_uid: uid,
-                    daemon_exe: None,
-                },
-                NoMounts,
-            );
-            for whole in says {
-                let (stream, _) = listener.accept().expect("accept");
-                let _ = helper.serve_with(&stream, Some(&mut Says(whole)));
-            }
-        });
-        (socket, thread)
-    }
-
     /// The loss of a guard that was whole, seen by the owner thread's look, is one entry for the
     /// log, once, and the look after it tells nothing more (M-28). The vault here is gone, so
     /// the append is refused and the entry stays in the backlog, which is where `crypthix log`'s
     /// entry starts: the append itself is the one every alert takes.
     #[test]
     fn the_owner_threads_look_tells_the_loss_of_a_whole_guard_once() {
-        let (socket, helper) = helper_saying("loss", vec![true, false, false]);
+        let (socket, helper) =
+            crate::mode::testing::helper_saying("loss", vec![true, false, false]);
         let shared = shared_with_helper(false, socket);
         let duty = Duty {
             shared: Arc::clone(&shared),
@@ -3155,7 +3097,7 @@ mod tests {
     /// life, writes its entry at once; one opened on a machine that never had a guard writes none.
     #[test]
     fn a_vault_opened_while_the_guard_is_down_tells_it_only_if_it_was_whole_before() {
-        let (socket, helper) = helper_saying("open", vec![false, false]);
+        let (socket, helper) = crate::mode::testing::helper_saying("open", vec![false, false]);
         let shared = shared_with_helper(false, socket);
         let duty = Duty {
             shared: Arc::clone(&shared),

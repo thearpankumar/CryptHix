@@ -350,7 +350,7 @@ impl Tracker {
             // An exec: the counts are those of the image that ends, which only an earlier row
             // names. With no row, or a row already under the new program (it was seen before
             // its event), the old image's program is unknown: its counts are not credited to
-            // the new one, which loses at most one tick of them and never mis-credits.
+            // the new one, which loses at most one tick of them and never credits the wrong program.
             if let Some(old) = known.filter(|p| p.exe != event.exe) {
                 gains.push(Gain {
                     tgid: event.tgid,
