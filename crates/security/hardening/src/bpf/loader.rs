@@ -284,9 +284,9 @@ impl Guard {
             .map(|(key, _)| key)
     }
 
-    /// [`Self::learn`] for a program the guard is told to protect: the check of
-    /// [`check_program`] is made on the very descriptor that is opened, and every folder above
-    /// the program must be root's and closed to group and others, so no one can put another
+    /// [`Self::learn`] for a program the guard is told to protect: it must be a regular file of
+    /// root's that others cannot write, checked on the very descriptor that is opened, and every
+    /// folder above it must be root's and closed to group and others, so no one can put another
     /// file at that name between a check and the learning (T-128, T-193).
     ///
     /// # Errors
