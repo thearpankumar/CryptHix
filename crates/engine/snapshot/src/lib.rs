@@ -5,6 +5,9 @@
 //! everything below it are immutable shards). The record is a file of type `0x0C` under
 //! `snapshots/<seq, 20 digits>.chx`, signed under `sig/snapshot`; the root's `snapshot_set`
 //! lists the live snapshots with the hash of each record (format spec 14.1, v0.53).
+//!
+//! The rules of a ransomware rollback (U3) are here too, as pure functions: the clean point, what
+//! to do with each file that differs from it, and which restored files need a review (M-47).
 
 mod lock;
 mod policy;
