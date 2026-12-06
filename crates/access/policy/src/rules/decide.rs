@@ -1742,6 +1742,23 @@ allow = [\"/usr/bin/tool{}\"]",
     }
 
     #[test]
+    fn an_agent_tree_is_refused_the_copies_of_a_secret_as_it_is_the_secret_and_not_those_of_code() {
+        let policy = Policy::default();
+        let cat = in_launched_scope(identity("/usr/bin/cat", 1));
+        for copy in ["keys/.a.pem.swp", "keys/a.pem~", "w/.env~", "w/.#.env"] {
+            for op in [Operation::Read, Operation::Write, Operation::Lookup] {
+                let seen = policy.decide(&cat, &path(copy), op);
+                assert_eq!(seen.verdict, Verdict::Deny, "{copy} {op:?}");
+                assert_eq!(seen.class, PathClass::Secret, "{copy} {op:?}");
+            }
+        }
+        assert_eq!(
+            read(&policy, &cat, "src/.main.rs.swp"),
+            (Verdict::Allow, Reason::AgentCode)
+        );
+    }
+
+    #[test]
     fn the_agent_keeps_working_on_code_when_the_launcher_made_its_group() {
         let policy = Policy::default();
         let cat = in_launched_scope(identity("/usr/bin/cat", 1));
