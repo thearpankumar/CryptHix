@@ -814,13 +814,8 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
     // The key holder is told which processes are the daemon's: the front (this one), the decider
     // and the mount process, which the decider checks against the helper's records (M-20).
     let peers = [std::process::id(), decider.child.id(), mounter.child.id()];
-    let mut holder = match start_child(
-        "key-holder",
-        &config.store_root,
-        require,
-        &peers,
-        config.tpm_device.as_deref(),
-    ) {
+    let tpm = config.tpm_device.as_deref();
+    let mut holder = match start_child("key-holder", &config.store_root, require, &peers, tpm) {
         Ok(started) => started,
         Err(reason) => {
             stop_all(&mut [&mut decider.child, &mut mounter.child]);
