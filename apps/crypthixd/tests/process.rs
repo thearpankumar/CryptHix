@@ -574,7 +574,7 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
     let mount_process = code(include_str!("../src/mountproc.rs"));
     assert!(mount_process.contains("crypthix_fs::fuse::{FuseFs, session}"));
     assert!(!mount_process.contains("vault_backend") && !mount_process.contains("crypthix_keys"));
-    // Nor does the decider, which holds `CAP_SYS_PTRACE`: it reaches only the decision's types
+    // Nor does the decider, which holds no capability: it reaches only the decision's types
     // of `crypthix_fs`, and no key.
     let decider = code(include_str!("../src/decider.rs"));
     for word in parser.iter().chain(&[

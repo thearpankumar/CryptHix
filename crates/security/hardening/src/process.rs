@@ -53,8 +53,9 @@ pub fn bpf_lsm_active(lsm_list: &str) -> bool {
 
 /// Drops every capability of the process: the ambient set, then the effective, permitted and
 /// inheritable sets. The key holder calls it first (M-29): it needs none. The front calls it
-/// before it starts a thread, since nothing in it uses the `CAP_SYS_PTRACE` the unit grants
-/// (OQ-7) until the identity item reads callers from /proc.
+/// once the inspector is started and before it starts a thread, since nothing in the front uses
+/// the `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` the unit grants (OQ-7): the inspector alone
+/// holds them.
 ///
 /// # Errors
 ///

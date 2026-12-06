@@ -589,8 +589,8 @@ pub const MAX_RULING: usize = 1 + 2 + MAX_REASON;
 pub const MAX_OP: u8 = 9;
 
 /// What the mount process asks the decider, the one process that reads a caller's identity
-/// from `/proc` (it holds `CAP_SYS_PTRACE` for that in Degraded mode, and parses nothing of the
-/// kernel's protocol). A mount has a channel of its own to the decider, opened with
+/// from `/proc` (it holds no capability, the inspector opens the files that need one, and it
+/// parses nothing of the kernel's protocol). A mount has a channel of its own to the decider, opened with
 /// [`Question::Load`]; the other two questions are asked on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {

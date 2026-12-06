@@ -1423,9 +1423,9 @@ mod tests {
         assert_eq!(d.prompts.agent_feed("claude-code", 10).len(), 3);
     }
 
-    /// A decider without `CAP_DAC_READ_SEARCH` cannot read `environ` of another user's process:
-    /// the resolver then marks the launch unreadable, and no grant of any rule applies to it
-    /// (R-81: the demo's guest gives the capability, the shipped unit does not).
+    /// An inspector without `CAP_DAC_READ_SEARCH` cannot open `environ` of another user's
+    /// process: the resolver then marks the launch unreadable, and no grant of any rule applies
+    /// to it (R-81: the shipped unit grants the capability to the inspector alone).
     #[test]
     fn a_caller_whose_environment_cannot_be_read_is_never_granted_by_a_rule() {
         use crypthix_policy::identity::LaunchFlag;
