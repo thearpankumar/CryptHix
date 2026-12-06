@@ -23,6 +23,7 @@ use rustix::process::{self, Pid, PidfdFlags};
 
 use crypthix_crypto::hash::Hasher;
 use crypthix_crypto::label::HashLabel;
+use crypthix_hardening::bpf::exec_check::{ExecRecords, RecordVerdict};
 
 use crate::identity::{
     AgentEvidence, Ancestor, Ancestry, BinaryIntegrity, ExeHash, ExeStat, FileId, HardeningMode,
@@ -65,6 +66,18 @@ pub struct Resolver {
     /// What one resolution may hash, and what is left of it in the one that runs.
     allowance: u64,
     remaining: u64,
+    /// Where the root helper's exec-time records are read (M-20), if there is a helper.
+    records: Option<Records>,
+}
+
+/// The source of exec-time records, in a type that can be printed.
+#[derive(Clone)]
+struct Records(std::sync::Arc<dyn ExecRecords + Send + Sync>);
+
+impl std::fmt::Debug for Records {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Records")
+    }
 }
 
 /// The home directories of users in `/etc/passwd`, read again when the file changes, so a lookup
@@ -159,6 +172,7 @@ struct Inspected {
     placement: Placement,
     evidence: AgentEvidence,
     cached: bool,
+    exec_record: RecordVerdict,
 }
 
 impl Target {
@@ -448,7 +462,21 @@ impl Resolver {
             ima: crypthix_hardening::verity::system_ima(),
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
             remaining: MAX_HASH_BYTES_PER_RESOLVE,
+            records: None,
         })
+    }
+
+    /// Reads the root helper's exec-time record of each caller from `source` (M-20): an identity
+    /// is [`HardeningMode::Full`] only when the record of the process, made after it started,
+    /// names the file its pinned executable is. A source that cannot be asked, a missing record,
+    /// a stale one and one for another file all leave the identity `Degraded`.
+    #[must_use]
+    pub fn with_exec_records(
+        mut self,
+        source: std::sync::Arc<dyn ExecRecords + Send + Sync>,
+    ) -> Self {
+        self.records = Some(Records(source));
+        self
     }
 
     /// What the resolver has done so far.
@@ -457,12 +485,26 @@ impl Resolver {
         self.stats
     }
 
-    /// The hardening mode of every identity this resolver gives: always
-    /// [`HardeningMode::Degraded`], since the root helper's exec-time record (M-20) is not
-    /// there to read.
+    /// The hardening mode for the verdict on an identity's exec-time record: `Full` only for a
+    /// verified one (M-13, M-20).
     #[must_use]
-    pub const fn mode(&self) -> HardeningMode {
-        HardeningMode::Degraded
+    pub const fn mode_of(verdict: &RecordVerdict) -> HardeningMode {
+        match verdict {
+            RecordVerdict::Verified { .. } => HardeningMode::Full,
+            _ => HardeningMode::Degraded,
+        }
+    }
+
+    /// The verdict of the helper's record for the process `tgid` that started at `start_ticks`
+    /// and runs the file `meta` describes, read through the pinned descriptor and never by path.
+    fn judge_record(&self, tgid: u32, start_ticks: u64, meta: &Metadata) -> RecordVerdict {
+        let Some(Records(source)) = &self.records else {
+            return RecordVerdict::Missing;
+        };
+        // A helper that cannot be asked gives no record: the identity stays degraded, and the
+        // daemon keeps serving.
+        let record = source.record(tgid, start_ticks).unwrap_or(None);
+        crypthix_hardening::bpf::exec_check::judge(record, start_ticks, meta.dev(), meta.ino())
     }
 
     /// Resolves the caller `id`, a PID or the TID of any thread (the FUSE request carries the
@@ -504,7 +546,7 @@ impl Resolver {
         thread: Option<&OwnedFd>,
         target: Target,
     ) -> Result<ProcessIdentity, IdentityError> {
-        let inspected = self.inspect(target)?;
+        let inspected = self.inspect(pid, target)?;
         if inspected.cached {
             self.stats.cache_hits += 1;
         } else {
@@ -524,6 +566,7 @@ impl Resolver {
             launch,
             placement,
             evidence,
+            exec_record,
             ..
         } = inspected;
         let (stat, uids) = (first.stat, first.status.uids);
@@ -553,14 +596,15 @@ impl Resolver {
             launch,
             has_tty: stat.tty_nr != 0,
             placement,
-            mode: self.mode(),
+            mode: Self::mode_of(&exec_record),
+            exec_record,
             evidence,
         })
     }
 
     /// Reads what identifies the process `target` and how it was launched (M-3, M-17): its
     /// program, the launch flags, its namespaces, and what the final check compares.
-    fn inspect(&mut self, target: Target) -> Result<Inspected, IdentityError> {
+    fn inspect(&mut self, pid: u32, target: Target) -> Result<Inspected, IdentityError> {
         let stat = target.stat()?;
         let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
         if stat.state == b'Z' || stat.state == b'X' {
@@ -627,6 +671,7 @@ impl Resolver {
         };
         let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
         let mode_bits = exe_meta.mode();
+        let exec_record = self.judge_record(pid, stat.start_ticks, &exe_meta);
         Ok(Inspected {
             held: Held {
                 target,
@@ -644,6 +689,7 @@ impl Resolver {
             placement,
             evidence,
             cached,
+            exec_record,
         })
     }
 
@@ -692,7 +738,7 @@ impl Resolver {
                 Hop::Cut => return Ok((ancestors, Ancestry::TooDeep)),
                 Hop::Follow => {}
             }
-            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(target)) else {
+            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(ppid, target)) else {
                 return Ok((ancestors, Ancestry::Unreadable));
             };
             ancestors.push(Ancestor {
@@ -747,6 +793,7 @@ mod tests {
 
     use super::*;
     use crate::identity::{Ancestry, FileId, HardeningMode, LaunchFlag, Placement};
+    use crypthix_hardening::bpf::exec_check::{ExecRecords, RecordVerdict};
 
     struct Reaped(Child);
     impl Drop for Reaped {
@@ -838,6 +885,115 @@ mod tests {
     fn independent_hash(path: &std::path::Path) -> ExeHash {
         let bytes = std::fs::read(path).expect("reads the binary");
         ExeHash::from_hash(&hash::hash(HashLabel::File, &bytes))
+    }
+
+    /// A source of records that answers with one chosen reply and counts its questions.
+    struct Source {
+        reply: Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String>,
+        asked: std::sync::Mutex<Vec<(u32, u64)>>,
+    }
+
+    impl ExecRecords for Source {
+        fn record(
+            &self,
+            tgid: u32,
+            start_ticks: u64,
+        ) -> Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String> {
+            self.asked.lock().expect("lock").push((tgid, start_ticks));
+            self.reply.clone()
+        }
+    }
+
+    /// The record the helper would hold for `identity`'s process: its file, `after` ticks past
+    /// its start.
+    fn record_for(
+        identity: &ProcessIdentity,
+        after: i64,
+    ) -> crypthix_hardening::bpf::layout::ExecRecord {
+        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+        let at = identity
+            .start_ticks
+            .checked_add_signed(after)
+            .expect("in range");
+        crypthix_hardening::bpf::layout::ExecRecord {
+            dev: crypthix_hardening::bpf::layout::kernel_dev(identity.program.file.dev)
+                .expect("a device the kernel's numbers hold"),
+            kind: 1,
+            ino: identity.program.file.ino,
+            cgroup: 1,
+            uid: 0,
+            at_ns: at * NS_PER_TICK,
+        }
+    }
+
+    fn mode_with(
+        child: u32,
+        reply: impl FnOnce(
+            &ProcessIdentity,
+        )
+            -> Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String>,
+    ) -> (ProcessIdentity, Vec<(u32, u64)>) {
+        let plain = Resolver::new()
+            .expect("resolver")
+            .resolve(child)
+            .expect("resolves");
+        let source = std::sync::Arc::new(Source {
+            reply: reply(&plain),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut resolver = Resolver::new()
+            .expect("resolver")
+            .with_exec_records(source.clone());
+        let identity = resolver.resolve(child).expect("resolves");
+        let asked = source.asked.lock().expect("lock").clone();
+        (identity, asked)
+    }
+
+    #[test]
+    fn a_record_of_this_file_made_after_the_start_makes_the_identity_full() {
+        let child = sleeper();
+        let (identity, asked) = mode_with(child.0.id(), |p| Ok(Some(record_for(p, 1))));
+        assert_eq!(identity.mode, HardeningMode::Full);
+        assert_eq!(identity.exec_record, RecordVerdict::Verified { kind: 1 });
+        assert!(
+            asked.contains(&(child.0.id(), identity.start_ticks)),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_stale_or_foreign_record_or_a_source_that_fails_leaves_it_degraded() {
+        let child = sleeper();
+        for (name, expected) in [
+            ("missing", RecordVerdict::Missing),
+            ("stale", RecordVerdict::Stale),
+            ("another file", RecordVerdict::Mismatch),
+            ("source down", RecordVerdict::Missing),
+        ] {
+            let (identity, _) = mode_with(child.0.id(), |p| match name {
+                "missing" => Ok(None),
+                "stale" => Ok(Some(record_for(p, -1))),
+                "another file" => {
+                    let mut r = record_for(p, 1);
+                    r.ino += 1;
+                    Ok(Some(r))
+                }
+                _ => Err("the helper is not there".to_owned()),
+            });
+            assert_eq!(identity.mode, HardeningMode::Degraded, "{name}");
+            assert_eq!(identity.exec_record, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn with_no_source_the_mode_is_degraded_and_nothing_is_asked() {
+        let child = sleeper();
+        let identity = Resolver::new()
+            .expect("resolver")
+            .resolve(child.0.id())
+            .expect("resolves");
+        assert_eq!(identity.mode, HardeningMode::Degraded);
+        assert_eq!(identity.exec_record, RecordVerdict::Missing);
     }
 
     #[test]
@@ -1298,7 +1454,7 @@ mod tests {
         let child = sleeper();
         let mut resolver = Resolver::new().expect("resolver");
         let first = resolver
-            .inspect(Target::open(child.0.id()).expect("opens"))
+            .inspect(child.0.id(), Target::open(child.0.id()).expect("opens"))
             .expect("inspects")
             .held;
         let (stat, exe) = (first.stat, first.exe);

@@ -416,6 +416,7 @@ pub(crate) mod test_support {
             has_tty: true,
             placement: Placement::Host,
             mode: HardeningMode::Degraded,
+            exec_record: crypthix_hardening::bpf::exec_check::RecordVerdict::Missing,
             evidence: crate::identity::AgentEvidence::default(),
         }
     }
