@@ -334,6 +334,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "logind_message"
+path = "fuzz_targets/logind_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "helper_request"
 path = "fuzz_targets/helper_request.rs"
 test = false

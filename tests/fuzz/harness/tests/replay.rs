@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 46] = [
+const MIN_SEEDS: [(&str, usize); 47] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -103,6 +103,8 @@ const MIN_SEEDS: [(&str, usize); 46] = [
     // caller, the life of a file) and the root helper's requests and mount table.
     ("fuse_request", 17),
     ("helper_request", 16),
+    // The bus messages have no vector files: `tests/logind_replay.rs` gives them their own inputs.
+    ("logind_message", 0),
     // The details of approvals, refused attempts and deny summaries, each limit at its value and
     // one over, with an unknown critical key and an unknown ordinary one.
     ("admin_details", 59),

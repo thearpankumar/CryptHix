@@ -87,6 +87,7 @@ jobs:
           - proc_text
           - fuse_request
           - helper_request
+          - logind_message
           - admin_details
           - verity_text
           - guard_text
