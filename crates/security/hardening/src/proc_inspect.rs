@@ -572,16 +572,32 @@ mod tests {
             }
             serve(&theirs)
         });
-        let pid = std::process::id();
+        // The files asked for are another process's: a test of this binary makes the binary
+        // itself not dumpable, and then its own `/proc` files belong to root. A child is
+        // dumpable again once its exec is done.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("sleep");
+        let pid = child.id();
+        let started = std::time::Instant::now();
+        while std::fs::read_link(format!("/proc/{pid}/exe")).map_or(true, |exe| {
+            exe.file_name() != Some(std::ffi::OsStr::new("sleep"))
+        }) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "exec"
+            );
+            std::thread::yield_now();
+        }
         for file in ProcFile::ALL {
-            // Standard input may be closed under a test runner: the place is asked for only then.
-            if file == ProcFile::Fd0 && std::fs::metadata("/proc/self/fd/0").is_err() {
-                continue;
-            }
             let fd = ask(&ours, Request { pid, file });
             assert!(fd.is_ok(), "{file:?}: {fd:?}");
         }
         drop(ours);
+        let _ = child.kill();
+        let _ = child.wait();
         assert!(thread.join().expect("ends").is_ok());
     }
 
