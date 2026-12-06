@@ -349,6 +349,9 @@ pub(crate) struct Shared {
     pub(crate) sleep_wipe: Mutex<&'static str>,
     /// How many times the key arenas were released (a lock, a sleep): `status` shows it.
     pub(crate) key_wipes: std::sync::atomic::AtomicU64,
+    /// How many screen locks named a session whose user could not be found out, so that every
+    /// user's vault was given up (fail closed, F-135): `status` shows it.
+    pub(crate) lock_unresolved: std::sync::atomic::AtomicU64,
     /// How many key arenas the latest release had to leave mapped because a key still lives in
     /// them (`status` shows it: above zero, hibernation stays blocked, M-11).
     pub(crate) arenas_kept: std::sync::atomic::AtomicU64,
@@ -2194,10 +2197,13 @@ fn unlock_inner(
 }
 
 /// The wipe state of `status` as `key=value` words: where the listener is (its text comes last,
-/// since it may hold spaces), how many times the key arenas were released and how many a live key
-/// kept at the last release.
-fn sleep_wipe_text(listener: &str, wipes: u64, arenas_kept: u64) -> String {
-    format!("wipes={wipes} arenas_kept={arenas_kept} listener={listener}")
+/// since it may hold spaces), how many times the key arenas were released, how many a live key
+/// kept at the last release and how many screen locks could not be tied to a user (every vault
+/// was given up for them).
+fn sleep_wipe_text(listener: &str, wipes: u64, arenas_kept: u64, unresolved: u64) -> String {
+    format!(
+        "wipes={wipes} arenas_kept={arenas_kept} unresolved_locks={unresolved} listener={listener}"
+    )
 }
 
 fn status(shared: &Shared, uid: u32) -> HolderReply {
@@ -2235,6 +2241,9 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
                 shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed),
                 shared
                     .arenas_kept
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                shared
+                    .lock_unresolved
                     .load(std::sync::atomic::Ordering::Relaxed),
             )),
         ),
@@ -2284,6 +2293,20 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
 /// crosses the sleep. The users are locked side by side: an owner thread busy with a long
 /// commit delays only its own user, and logind waits for the lock only a few seconds (R-144).
 pub(crate) fn wipe_all(shared: &Shared) -> secure_mem::Released {
+    lock_all(shared, true)
+}
+
+/// A screen lock whose user cannot be found out (F-135): every user's vault is given up and the
+/// arenas released, as for a sleep but with no sleep flag, so a user may unlock again at once. It
+/// fails closed: a lock that names no user is more likely a lock of one of them than of nobody.
+pub(crate) fn wipe_every_user(shared: &Shared) -> secure_mem::Released {
+    shared
+        .lock_unresolved
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lock_all(shared, false)
+}
+
+fn lock_all(shared: &Shared, sleeping: bool) -> secure_mem::Released {
     let users: Vec<u32> = {
         // The flag is set with the map held, so an unlock that is about to begin either sees it
         // or has already put its slot in the map.
@@ -2291,9 +2314,11 @@ pub(crate) fn wipe_all(shared: &Shared) -> secure_mem::Released {
             .vaults
             .lock()
             .expect("the map lock is never poisoned");
-        shared
-            .asleep
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if sleeping {
+            shared
+                .asleep
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         map.iter()
             .filter(|(_, slot)| matches!(slot, Slot::Open(_)))
             .map(|(uid, _)| *uid)
@@ -3375,6 +3400,7 @@ pub fn run_with(
         tpm,
         sleep_wipe: Mutex::new("starting"),
         key_wipes: std::sync::atomic::AtomicU64::new(0),
+        lock_unresolved: std::sync::atomic::AtomicU64::new(0),
         arenas_kept: std::sync::atomic::AtomicU64::new(0),
         asleep: std::sync::atomic::AtomicBool::new(false),
     });
@@ -3541,6 +3567,7 @@ mod tests {
             tpm: None,
             sleep_wipe: Mutex::new("off"),
             key_wipes: std::sync::atomic::AtomicU64::new(0),
+            lock_unresolved: std::sync::atomic::AtomicU64::new(0),
             arenas_kept: std::sync::atomic::AtomicU64::new(0),
             asleep: std::sync::atomic::AtomicBool::new(false),
         })
@@ -3902,8 +3929,8 @@ mod tests {
     #[test]
     fn the_wipe_state_of_status_reads_as_key_value_words() {
         assert_eq!(
-            sleep_wipe_text("no system bus: keys are not wiped before sleep", 3, 1),
-            "wipes=3 arenas_kept=1 listener=no system bus: keys are not wiped before sleep"
+            sleep_wipe_text("no system bus: keys are not wiped before sleep", 3, 1, 2),
+            "wipes=3 arenas_kept=1 unresolved_locks=2 listener=no system bus: keys are not wiped before sleep"
         );
     }
 
@@ -3951,6 +3978,36 @@ mod tests {
             "an unknown user, nothing wiped"
         );
         assert_eq!(wipes(), 1, "no release without a vault");
+    }
+
+    /// A screen lock that names no user gives up every user's vault, sets no sleep and is counted
+    /// for `status` (F-135: the wipe fails closed).
+    #[test]
+    fn a_screen_lock_of_an_unknown_user_gives_up_every_vault() {
+        let shared = shared_with(false);
+        let owner = |uid: u32| {
+            let rx = open_slot(&shared, uid, true);
+            std::thread::spawn(
+                move || matches!(rx.recv(), Ok(Cmd::Lock(reply)) if reply.send(success(Vec::new())).is_ok()),
+            )
+        };
+        let owners = [owner(1000), owner(1001)];
+        let _ = wipe_every_user(&shared);
+        for one in owners {
+            assert!(one.join().expect("the owner ends"), "told to lock");
+        }
+        assert!(shared.vaults.lock().expect("lock").is_empty());
+        assert!(
+            !shared.asleep.load(std::sync::atomic::Ordering::SeqCst),
+            "a screen lock is no sleep"
+        );
+        assert_eq!(
+            shared
+                .lock_unresolved
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "status shows it"
+        );
     }
 
     /// A store tree with one vault folder for the user, as `unlock_by` finds it.
@@ -4350,6 +4407,7 @@ mod tests {
             tpm: None,
             sleep_wipe: Mutex::new("off"),
             key_wipes: std::sync::atomic::AtomicU64::new(0),
+            lock_unresolved: std::sync::atomic::AtomicU64::new(0),
             arenas_kept: std::sync::atomic::AtomicU64::new(0),
             asleep: std::sync::atomic::AtomicBool::new(false),
         });
@@ -4763,6 +4821,7 @@ mod tests {
             tpm: None,
             sleep_wipe: Mutex::new("off"),
             key_wipes: std::sync::atomic::AtomicU64::new(0),
+            lock_unresolved: std::sync::atomic::AtomicU64::new(0),
             arenas_kept: std::sync::atomic::AtomicU64::new(0),
             asleep: std::sync::atomic::AtomicBool::new(false),
         });

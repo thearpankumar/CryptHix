@@ -22,7 +22,7 @@
 //! not understand, so a fuzz target runs [`parse`] on arbitrary bytes. No new privilege: it makes
 //! one Unix connection, which the process that calls it may already make.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
@@ -50,7 +50,7 @@ const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
 const LOGIN1_SESSION: &str = "org.freedesktop.login1.Session";
 const SESSION_PREFIX: &str = "/org/freedesktop/login1/session/";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-/// The most sessions of one `ListSessions` answer this client reads.
+/// The most sessions whose user this client remembers (a session's user never changes).
 const MAX_SESSIONS: usize = 1024;
 /// The longest object path of a session this client accepts.
 const MAX_SESSION_PATH: usize = 128;
@@ -122,6 +122,9 @@ pub enum Event {
     /// The screen of a session was locked: the object path of the session, from its `Lock`
     /// signal or a `LockedHint` that became true.
     Locked(String),
+    /// Some session was locked and which one is not known any more (too many were pending): the
+    /// reader must treat it as a lock of every user.
+    LockedAny,
     /// Anything else.
     Other,
 }
@@ -486,9 +489,8 @@ fn session_list(message: &Message) -> Option<Vec<(u32, String)>> {
         cursor.string().ok()?;
         cursor.string().ok()?;
         let path = cursor.string().ok()?;
-        if sessions.len() == MAX_SESSIONS {
-            return None;
-        }
+        // No count limit here: the answer is at most `MAX_MESSAGE` bytes, and a list that is cut
+        // or refused would leave a locked session's user unknown (the lock would be missed).
         sessions.push((uid, path));
     }
     (cursor.pos == end && end == message.body.len()).then_some(sessions)
@@ -685,16 +687,26 @@ pub struct Bus {
     pending: Vec<u8>,
     /// The unique name that owns [`LOGIN1`] now; no sleep signal counts without it.
     owner: Option<String>,
-    /// Events that came while a reply was awaited, in order, so none is lost (a sleep announced
-    /// during the `Inhibit` call is still a sleep).
-    events: VecDeque<Event>,
+    /// Sleep signals that came while a reply was awaited, in order. Never evicted: a lost sleep
+    /// is a sleep with the keys in memory (a sleep announced during the `Inhibit` call counts).
+    sleeps: VecDeque<bool>,
+    /// Sessions whose lock came while a reply was awaited, each once, oldest first.
+    locks: Vec<String>,
+    /// More sessions than [`MAX_EVENTS`] were pending: which ones is lost, so every user counts.
+    lock_overflow: bool,
+    /// The user of each session already looked up, so a flood of lock signals of one session
+    /// asks logind once.
+    sessions: HashMap<String, u32>,
     /// How long a call waits for its reply. A reply that does not come ends the connection.
     reply_timeout: Duration,
 }
 
-/// The most events kept while a reply is awaited; the bus sends few, and a flood beyond this
-/// drops the oldest.
+/// The most distinct locked sessions kept while a reply is awaited; beyond this the next event is
+/// [`Event::LockedAny`]. Sleep signals have no such limit (see `Bus::sleeps`).
 const MAX_EVENTS: usize = 16;
+/// How long a lookup of a session's user waits: well under logind's delay for sleep (5 seconds by
+/// default), so a slow answer cannot hold a sleep signal back past it.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a call to the bus or logind waits for its answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -742,7 +754,10 @@ impl Bus {
             fds: VecDeque::new(),
             pending: Vec::new(),
             owner: None,
-            events: VecDeque::new(),
+            sleeps: VecDeque::new(),
+            locks: Vec::new(),
+            lock_overflow: false,
+            sessions: HashMap::new(),
             reply_timeout: REPLY_TIMEOUT,
         }
     }
@@ -800,8 +815,16 @@ impl Bus {
     ///
     /// The system's error (a closed bus is `UnexpectedEof`), or `InvalidData`.
     pub fn next_event(&mut self) -> io::Result<Event> {
-        if let Some(event) = self.events.pop_front() {
-            return Ok(event);
+        // A sleep always comes before a lock: the lookup of a lock's user takes time.
+        if let Some(value) = self.sleeps.pop_front() {
+            return Ok(Event::Sleep(value));
+        }
+        if std::mem::take(&mut self.lock_overflow) {
+            self.locks.clear();
+            return Ok(Event::LockedAny);
+        }
+        if !self.locks.is_empty() {
+            return Ok(Event::Locked(self.locks.remove(0)));
         }
         self.stream.set_read_timeout(None)?;
         let message = self.read_message()?;
@@ -829,23 +852,63 @@ impl Bus {
         }
     }
 
-    /// The user of a session of logind, from `ListSessions`: `None` for a session that is gone.
+    /// The user of a session of logind, from `ListSessions` (asked once for each session, then
+    /// remembered): `None` for a session that is not listed.
     ///
     /// # Errors
     ///
-    /// The system's error, or `InvalidData` for an error reply or an answer that is not a list.
+    /// The system's error (a late answer is `WouldBlock` or `TimedOut`), or `InvalidData` for an
+    /// error reply or an answer that is not a list.
     pub fn session_user(&mut self, session: &str) -> io::Result<Option<u32>> {
+        if let Some(uid) = self.sessions.get(session) {
+            return Ok(Some(*uid));
+        }
         let serial = self.next_serial();
         self.stream.write_all(&list_sessions(serial))?;
-        let reply = self.wait_for_reply(serial)?;
+        let reply = self.wait_for_reply_within(serial, self.reply_timeout.min(LOOKUP_TIMEOUT))?;
         let list = session_list(&reply).ok_or_else(|| bad("not a list of sessions"))?;
-        Ok(list
+        let uid = list
             .into_iter()
-            .find_map(|(uid, path)| (path == session).then_some(uid)))
+            .find_map(|(uid, path)| (path == session).then_some(uid));
+        if let Some(uid) = uid {
+            if self.sessions.len() >= MAX_SESSIONS {
+                self.sessions.clear();
+            }
+            self.sessions.insert(session.to_owned(), uid);
+        }
+        Ok(uid)
+    }
+
+    /// Keeps an event that came while a reply was awaited: a sleep is never dropped (the same
+    /// value twice in a row is one), a session's lock is kept once, and a flood of sessions past
+    /// [`MAX_EVENTS`] is one `LockedAny`.
+    fn keep(&mut self, event: Event) {
+        match event {
+            Event::Sleep(value) => {
+                if self.sleeps.back() != Some(&value) {
+                    self.sleeps.push_back(value);
+                }
+            }
+            Event::Locked(session) => {
+                if !self.locks.contains(&session) {
+                    if self.locks.len() >= MAX_EVENTS {
+                        self.lock_overflow = true;
+                    } else {
+                        self.locks.push(session);
+                    }
+                }
+            }
+            Event::LockedAny => self.lock_overflow = true,
+            Event::Other => {}
+        }
     }
 
     fn wait_for_reply(&mut self, serial: u32) -> io::Result<Message> {
-        self.stream.set_read_timeout(Some(self.reply_timeout))?;
+        self.wait_for_reply_within(serial, self.reply_timeout)
+    }
+
+    fn wait_for_reply_within(&mut self, serial: u32, timeout: Duration) -> io::Result<Message> {
+        self.stream.set_read_timeout(Some(timeout))?;
         loop {
             let message = self.read_message()?;
             if message.reply_serial == Some(serial) {
@@ -856,12 +919,7 @@ impl Bus {
             }
             // Not the reply: a signal that matters waits for `next_event`.
             let event = self.event_of(&message);
-            if event != Event::Other {
-                if self.events.len() == MAX_EVENTS {
-                    self.events.pop_front();
-                }
-                self.events.push_back(event);
-            }
+            self.keep(event);
         }
     }
 
@@ -926,8 +984,10 @@ fn line(stream: &mut UnixStream) -> io::Result<String> {
 /// Holds the sleep lock and calls `wipe` when the machine is about to sleep, until the bus
 /// closes. On `PrepareForSleep(true)` the order is: `wipe`, then the lock is released (so logind
 /// sleeps only after the keys are gone); on `false` `resumed` is called and the lock is taken
-/// again. When a session's screen is locked `locked` is called with the session's user (a
-/// session that logind no longer lists, or an answer it refuses, is ignored: no user is guessed).
+/// again. When a session's screen is locked `locked` is called with the session's user; when
+/// the user cannot be found out (the session is not listed, the answer is refused or late, or
+/// too many locks were pending) it is called with `None`, which means every user: the wipe fails
+/// closed. A sleep signal is never held behind more than one lookup of at most one second.
 ///
 /// # Errors
 ///
@@ -936,7 +996,7 @@ pub fn watch(
     bus: &mut Bus,
     mut wipe: impl FnMut(),
     mut resumed: impl FnMut(),
-    mut locked: impl FnMut(u32),
+    mut locked: impl FnMut(Option<u32>),
 ) -> io::Error {
     let mut lock: Option<OwnedFd> = match bus.take_sleep_lock() {
         Ok(fd) => Some(fd),
@@ -957,15 +1017,13 @@ pub fn watch(
                     }
                 }
             }
+            // A user that cannot be found out is every user: the wipe fails closed. A broken bus
+            // ends the loop at the next read.
             Ok(Event::Locked(session)) => match bus.session_user(&session) {
-                Ok(Some(uid)) => locked(uid),
-                Ok(None) => {}
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
-                Err(error) => {
-                    drop(lock);
-                    return error;
-                }
+                Ok(Some(uid)) => locked(Some(uid)),
+                Ok(None) | Err(_) => locked(None),
             },
+            Ok(Event::LockedAny) => locked(None),
             Ok(Event::Other) => {}
             Err(error) => {
                 drop(lock);
@@ -1405,7 +1463,7 @@ mod tests {
         bus.watch_events().expect("match");
         let lock = bus.take_sleep_lock().expect("the lock");
         assert_eq!(bus.next_event().expect("queued"), Event::Sleep(true));
-        assert_eq!(bus.events.len(), 0, "the stranger's was not kept");
+        assert!(bus.sleeps.is_empty(), "the stranger's was not kept");
         drop(lock);
         drop(bus_thread.join().expect("the bus thread"));
     }
@@ -1627,8 +1685,8 @@ mod tests {
     }
 
     /// A screen lock wipes the user of that session and nobody else, and only when logind's own
-    /// connection says so: a lock from another sender, a hint that is false and a session that
-    /// logind no longer lists call nothing (M-11, M-158).
+    /// connection says so: a lock from another sender and a hint that is false call nothing, and
+    /// a session that logind does not list wipes every user (M-11, M-158).
     #[test]
     fn a_screen_lock_wipes_the_user_of_that_session_only() {
         let (client, server) = UnixStream::pair().expect("pair");
@@ -1684,9 +1742,176 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "the bus closed");
         assert_eq!(
             *locked.borrow(),
-            [1000, 1001],
-            "each user of a locked session, once"
+            [Some(1000), Some(1001), None],
+            "each user of a locked session, and every user for a session logind does not list"
         );
+        bus_thread.join().expect("the bus thread");
+    }
+
+    /// F-134: a flood of locks of many sessions, and of one session many times, evicts no sleep
+    /// that is pending, and the sleep comes out before any lock.
+    #[test]
+    fn a_flood_of_lock_signals_never_loses_a_pending_sleep() {
+        let (client, server) = UnixStream::pair().expect("pair");
+        let bus_thread = thread::spawn(move || {
+            let mut server = server;
+            greet(&mut server, Some(":1.5"));
+            let inhibit = next_call(&mut server);
+            server
+                .write_all(&signal_from(1, Some(":1.5")))
+                .expect("sleep");
+            for n in 0..200 {
+                let path = format!("/org/freedesktop/login1/session/_{n}");
+                server.write_all(&lock_signal(&path, ":1.5")).expect("lock");
+            }
+            for _ in 0..200 {
+                server
+                    .write_all(&lock_signal(SESSION_1, ":1.5"))
+                    .expect("same");
+            }
+            let (_read_end, held) = UnixStream::pair().expect("pair");
+            let write_end = OwnedFd::from(held);
+            reply(&mut server, inhibit.serial, Some(&write_end));
+            server
+        });
+        let mut bus = Bus::over(client, 1000).expect("handshake");
+        bus.watch_events().expect("match");
+        let lock = bus.take_sleep_lock().expect("the lock");
+        assert_eq!(bus.next_event().expect("queued"), Event::Sleep(true));
+        assert!(bus.locks.len() <= MAX_EVENTS, "the lock queue is bounded");
+        assert_eq!(
+            bus.next_event().expect("queued"),
+            Event::LockedAny,
+            "the sessions past the bound are one wipe of all"
+        );
+        assert!(bus.sleeps.is_empty() && bus.locks.is_empty());
+        drop(lock);
+        drop(bus_thread.join().expect("the bus thread"));
+    }
+
+    /// F-134: many locks of one session ask logind once, and a sleep that comes meanwhile is
+    /// called before the next lock is looked at.
+    #[test]
+    fn a_flood_of_locks_of_one_session_asks_logind_once() {
+        let (client, server) = UnixStream::pair().expect("pair");
+        let bus_thread = thread::spawn(move || {
+            let mut server = server;
+            greet(&mut server, Some(":1.5"));
+            let inhibit = next_call(&mut server);
+            let (_read_end, held) = UnixStream::pair().expect("pair");
+            let write_end = OwnedFd::from(held);
+            reply(&mut server, inhibit.serial, Some(&write_end));
+            for _ in 0..50 {
+                server
+                    .write_all(&lock_signal(SESSION_1, ":1.5"))
+                    .expect("lock");
+            }
+            let mut asked = 0;
+            let ask = next_call(&mut server);
+            assert_eq!(ask.member.as_deref(), Some("ListSessions"));
+            asked += 1;
+            reply_body(
+                &mut server,
+                ask.serial,
+                "a(susso)",
+                &sessions_body(&[(1000, SESSION_1)]),
+            );
+            for _ in 0..50 {
+                server
+                    .write_all(&lock_signal(SESSION_1, ":1.5"))
+                    .expect("lock");
+            }
+            drop(write_end);
+            asked
+        });
+        let mut bus = Bus::over(client, 1000).expect("handshake");
+        bus.watch_events().expect("matches");
+        let locked = std::cell::RefCell::new(Vec::new());
+        let error = watch(&mut bus, || {}, || {}, |uid| locked.borrow_mut().push(uid));
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            bus_thread.join().expect("the bus thread"),
+            1,
+            "one question for a hundred locks"
+        );
+        assert!(locked.borrow().iter().all(|uid| *uid == Some(1000)));
+        assert!(!locked.borrow().is_empty());
+    }
+
+    /// F-135: a session in an answer of more than `MAX_SESSIONS` entries is still found.
+    #[test]
+    fn a_session_past_the_thousandth_entry_is_found() {
+        // Short strings, so that more than `MAX_SESSIONS` entries fit one message.
+        let mut w = Writer(Vec::new());
+        w.u32(0);
+        w.align(8);
+        let start = w.0.len();
+        for n in 0..1100_u32 {
+            w.align(8);
+            w.string("");
+            w.u32(2000 + n);
+            w.string("");
+            w.string("");
+            w.string("/x");
+        }
+        w.align(8);
+        w.string("");
+        w.u32(1000);
+        w.string("");
+        w.string("");
+        w.string(SESSION_1);
+        let len = u32::try_from(w.0.len() - start).expect("small");
+        w.0[0..4].copy_from_slice(&len.to_le_bytes());
+        let body = w.0;
+        assert!(body.len() < MAX_MESSAGE, "the answer fits one message");
+        let message = Message {
+            kind: Kind::MethodReturn,
+            serial: 1,
+            path: None,
+            interface: None,
+            member: None,
+            sender: None,
+            reply_serial: Some(1),
+            signature: "a(susso)".to_owned(),
+            unix_fds: 0,
+            body,
+            little: true,
+        };
+        let read = session_list(&message).expect("the whole list reads");
+        assert_eq!(read.len(), 1101);
+        assert_eq!(read.last().map(|(u, _)| *u), Some(1000));
+    }
+
+    /// F-135: an answer that is an error, one that is not a list and one that never comes each
+    /// wipe every user, and the session is not remembered.
+    #[test]
+    fn a_lookup_that_fails_wipes_every_user() {
+        let (client, server) = UnixStream::pair().expect("pair");
+        let bus_thread = thread::spawn(move || {
+            let mut server = server;
+            greet(&mut server, Some(":1.5"));
+            let inhibit = next_call(&mut server);
+            let (_read_end, held) = UnixStream::pair().expect("pair");
+            let write_end = OwnedFd::from(held);
+            reply(&mut server, inhibit.serial, Some(&write_end));
+            server
+                .write_all(&lock_signal(SESSION_1, ":1.5"))
+                .expect("lock");
+            let ask = next_call(&mut server);
+            reply_error(&mut server, ask.serial);
+            server
+                .write_all(&lock_signal(SESSION_2, ":1.5"))
+                .expect("lock");
+            let ask = next_call(&mut server);
+            reply_body(&mut server, ask.serial, "s", &[1, 0, 0, 0, b'x', 0, 0, 0]);
+            drop(write_end);
+        });
+        let mut bus = Bus::over(client, 1000).expect("handshake");
+        bus.watch_events().expect("matches");
+        let locked = std::cell::RefCell::new(Vec::new());
+        let error = watch(&mut bus, || {}, || {}, |uid| locked.borrow_mut().push(uid));
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(*locked.borrow(), [None, None], "no user guessed, all wiped");
         bus_thread.join().expect("the bus thread");
     }
 

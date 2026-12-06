@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use crypthix_hardening::logind::{Bus, SYSTEM_BUS, watch};
 
-use crate::holder::{Shared, eprintln_note, resume, wipe_all, wipe_user};
+use crate::holder::{Shared, eprintln_note, resume, wipe_all, wipe_every_user, wipe_user};
 
 /// Where the listener is, as `status` shows it.
 pub(crate) const LISTENING: &str = "listening";
@@ -43,9 +43,17 @@ pub(crate) fn serve_bus(shared: &Shared, bus: &mut Bus) -> std::io::Error {
         },
         || resume(shared),
         |uid| {
-            if let Some(released) = wipe_user(shared, uid) {
+            if let Some(uid) = uid {
+                if let Some(released) = wipe_user(shared, uid) {
+                    eprintln_note(&format!(
+                        "crypthixd: keys wiped on a screen lock of user {uid} ({} arenas released, {} kept)",
+                        released.arenas, released.kept
+                    ));
+                }
+            } else {
+                let released = wipe_every_user(shared);
                 eprintln_note(&format!(
-                    "crypthixd: keys wiped on a screen lock of user {uid} ({} arenas released, {} kept)",
+                    "crypthixd: a screen lock of an unknown user: every vault given up ({} arenas released, {} kept)",
                     released.arenas, released.kept
                 ));
             }
