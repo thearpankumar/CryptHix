@@ -1018,8 +1018,12 @@ mod tests {
             ..me()
         };
         let programs = prompts.guard_status().programs;
-        decision.observe_content(&other, b"docs/b.txt", 10, 10, true);
+        let summaries = trap_ops(&prompts).len();
+        for _ in 0..8 {
+            decision.observe_content(&other, b"docs/b.txt", 4096, 4096, true);
+        }
         assert_eq!(prompts.guard_status().programs, programs);
+        assert_eq!(trap_ops(&prompts).len(), summaries);
     }
 
     #[test]

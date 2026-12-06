@@ -740,8 +740,9 @@ fn learning_starts_at_unlock_and_an_exception_needs_presence_and_survives_a_relo
     assert_eq!(int(&again, "exceptions"), 1);
 }
 
-/// A put and a get still work with the guard told of each, and it does not take a program for
-/// one that scores before it has done anything that counts (A6, A7).
+/// A put and a get still work with the guard told of each, and a few touches score nothing
+/// (A6, A7). That the touch reaches the guard is shown at the decider's side by an admin message
+/// of its own; no counter of the daemon moves for one touch, so this side has no observer.
 #[test]
 fn a_put_and_a_get_through_the_api_work_with_the_guard_watching() {
     use crypthix_api::json::Value;

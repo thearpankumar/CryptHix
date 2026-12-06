@@ -125,6 +125,39 @@ mod tests {
     }
 
     #[test]
+    fn hashes_read_out_of_order_or_twice_are_refused() {
+        let by_hand = |fills: &[u8]| {
+            let mut bytes = vec![
+                0xa3,
+                0x20,
+                0x03,
+                0x21,
+                0x1a,
+                0x6b,
+                0x49,
+                0xd2,
+                0x00,
+                0x22,
+                0x80 | u8::try_from(fills.len()).expect("small"),
+            ];
+            for fill in fills {
+                bytes.extend_from_slice(&[0x58, 32]);
+                bytes.extend_from_slice(&[*fill; 32]);
+            }
+            bytes
+        };
+        assert!(GuardState::decode(&by_hand(&[1, 2])).is_ok());
+        assert_eq!(
+            GuardState::decode(&by_hand(&[2, 1])),
+            Err(FormatError::Schema)
+        );
+        assert_eq!(
+            GuardState::decode(&by_hand(&[1, 1])),
+            Err(FormatError::Schema)
+        );
+    }
+
+    #[test]
     fn unsorted_repeated_or_zero_is_refused_both_ways() {
         let mut unsorted = state(2);
         unsorted.exceptions.reverse();
