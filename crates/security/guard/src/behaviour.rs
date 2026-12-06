@@ -60,6 +60,16 @@ pub enum Observation {
     Rename,
     /// A removal.
     Remove,
+    /// What the kernel's telemetry counted for a program and its tree in an interval (O6,
+    /// M-148): opens, renames and removals anywhere on the machine, not only in the vault.
+    Process {
+        /// Files opened.
+        opens: u32,
+        /// Renames.
+        renames: u32,
+        /// Removals.
+        removals: u32,
+    },
 }
 
 /// A metric that has a limit.
@@ -77,17 +87,27 @@ pub enum Metric {
     HighBlocks,
     /// Files whose format changed.
     FormatChanges,
+    /// Files opened by a program and its tree anywhere on the machine, as the kernel's telemetry
+    /// counts them (O6, M-148): context for the guard, with floors far above the vault's own.
+    ProcOpens,
+    /// Renames by a program and its tree anywhere on the machine (O6).
+    ProcRenames,
+    /// Removals by a program and its tree anywhere on the machine (O6).
+    ProcRemovals,
 }
 
 impl Metric {
     /// Every metric.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Reads,
         Self::Writes,
         Self::Renames,
         Self::Removals,
         Self::HighBlocks,
         Self::FormatChanges,
+        Self::ProcOpens,
+        Self::ProcRenames,
+        Self::ProcRemovals,
     ];
 
     /// The limit a window may reach with no baseline, the multiple of a settled baseline that is
@@ -100,6 +120,8 @@ impl Metric {
             Self::Renames | Self::Removals => (30, MULTIPLE, 300),
             Self::HighBlocks => (64, MULTIPLE, 2048),
             Self::FormatChanges => (3, 0, 50),
+            Self::ProcOpens => (30_000, MULTIPLE, 600_000),
+            Self::ProcRenames | Self::ProcRemovals => (3_000, MULTIPLE, 30_000),
         }
     }
 
@@ -107,10 +129,10 @@ impl Metric {
     #[must_use]
     pub const fn signal(self) -> Signal {
         match self {
-            Self::Reads => Signal::MassReads,
+            Self::Reads | Self::ProcOpens => Signal::MassReads,
             Self::Writes => Signal::MassWrites,
-            Self::Renames => Signal::MassRenames,
-            Self::Removals => Signal::MassDeletes,
+            Self::Renames | Self::ProcRenames => Signal::MassRenames,
+            Self::Removals | Self::ProcRemovals => Signal::MassDeletes,
             Self::HighBlocks => Signal::EntropyRewrite,
             Self::FormatChanges => Signal::MagicChange,
         }
@@ -133,11 +155,11 @@ pub struct Raised {
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     window: u64,
-    current: [u32; 6],
-    base: [u32; 6],
+    current: [u32; 9],
+    base: [u32; 9],
     settled: u32,
-    raised: u8,
-    hard: u8,
+    raised: u16,
+    hard: u16,
     last_seen: u64,
 }
 
@@ -145,8 +167,8 @@ impl Entry {
     fn new(window: u64, now: u64) -> Self {
         Self {
             window,
-            current: [0; 6],
-            base: [0; 6],
+            current: [0; 9],
+            base: [0; 9],
             settled: 0,
             raised: 0,
             hard: 0,
@@ -179,7 +201,7 @@ impl Entry {
         if active {
             self.settled = self.settled.saturating_add(1);
         }
-        self.current = [0; 6];
+        self.current = [0; 9];
         self.raised = 0;
         self.hard = 0;
         self.window = window;
@@ -195,7 +217,7 @@ impl Entry {
             0
         };
         let limit = floor.max(learned).min(hard);
-        let bit = 1_u8 << i;
+        let bit = 1_u16 << i;
         let mut out = Vec::new();
         if self.current[i] > limit && self.raised & bit == 0 {
             self.raised |= bit;
@@ -240,25 +262,24 @@ impl Behaviour {
             .or_insert_with(|| Entry::new(now / WINDOW_SECONDS, now));
         entry.roll(now / WINDOW_SECONDS);
         entry.last_seen = entry.last_seen.max(now);
-        let (reads, writes, high, magic, renames, removals) = match what {
-            Observation::Read => (1, 0, 0, 0, 0, 0),
-            Observation::Write => (0, 1, 0, 0, 0, 0),
+        // The count each metric gains, in the order of `Metric::ALL`.
+        let adds: [u32; 9] = match what {
+            Observation::Read => [1, 0, 0, 0, 0, 0, 0, 0, 0],
+            Observation::Write => [0, 1, 0, 0, 0, 0, 0, 0, 0],
             Observation::Data {
                 high,
                 magic_changed,
-            } => (0, 0, high, u32::from(magic_changed), 0, 0),
-            Observation::Rename => (0, 0, 0, 0, 1, 0),
-            Observation::Remove => (0, 0, 0, 0, 0, 1),
+            } => [0, 0, 0, 0, high, u32::from(magic_changed), 0, 0, 0],
+            Observation::Rename => [0, 0, 1, 0, 0, 0, 0, 0, 0],
+            Observation::Remove => [0, 0, 0, 1, 0, 0, 0, 0, 0],
+            Observation::Process {
+                opens,
+                renames,
+                removals,
+            } => [0, 0, 0, 0, 0, 0, opens, renames, removals],
         };
         let mut out = Vec::new();
-        for (metric, add) in [
-            (Metric::Reads, reads),
-            (Metric::Writes, writes),
-            (Metric::HighBlocks, high),
-            (Metric::FormatChanges, magic),
-            (Metric::Renames, renames),
-            (Metric::Removals, removals),
-        ] {
+        for (metric, add) in Metric::ALL.into_iter().zip(adds) {
             if add > 0 {
                 out.extend(entry.add(metric, add));
             }
@@ -571,5 +592,76 @@ mod tests {
             reads(&mut b, id(1), 10, 5).is_empty(),
             "same window, already raised"
         );
+    }
+
+    fn none() -> Vec<Raised> {
+        Vec::new()
+    }
+
+    fn proc(opens: u32, renames: u32, removals: u32) -> Observation {
+        Observation::Process {
+            opens,
+            renames,
+            removals,
+        }
+    }
+
+    /// What the machine's telemetry counts has floors far above the vault's own: a build that
+    /// opens thousands of files a minute raises nothing, and a program past the floor raises the
+    /// signal of its kind once for the window (O6, M-148).
+    #[test]
+    fn process_counts_raise_their_signal_once_past_a_high_floor() {
+        let mut b = Behaviour::new();
+        let (floor, _, hard) = Metric::ProcOpens.limits();
+        assert!(floor >= 10_000, "a build opens thousands of files: {floor}");
+        assert_eq!(
+            b.observe(id(1), proc(floor, 0, 0), 100),
+            none(),
+            "at the floor"
+        );
+        let raised = b.observe(id(1), proc(1, 0, 0), 100);
+        assert_eq!(
+            raised,
+            [Raised {
+                signal: Signal::MassReads,
+                hard: false
+            }]
+        );
+        assert_eq!(
+            b.observe(id(1), proc(1, 0, 0), 101),
+            none(),
+            "once for a window"
+        );
+        let hard_raise = b.observe(id(1), proc(hard, 0, 0), 102);
+        assert!(
+            hard_raise.iter().any(|r| r.hard),
+            "the ceiling raises again"
+        );
+    }
+
+    #[test]
+    fn renames_and_removals_of_the_telemetry_are_metrics_of_their_own() {
+        let mut b = Behaviour::new();
+        let (floor, _, _) = Metric::ProcRenames.limits();
+        let raised = b.observe(id(2), proc(0, floor + 1, floor + 1), 100);
+        let signals: Vec<Signal> = raised.iter().map(|r| r.signal).collect();
+        assert!(signals.contains(&Signal::MassRenames) && signals.contains(&Signal::MassDeletes));
+        // The vault's own count of renames is not the machine's: 31 renames through the mount
+        // raise at the vault's floor of 30, and the telemetry's floor is not touched by them.
+        let mut vault = Behaviour::new();
+        for _ in 0..31 {
+            vault.observe(id(3), Observation::Rename, 100);
+        }
+        assert_eq!(vault.observe(id(3), proc(0, 1, 0), 100), none());
+    }
+
+    #[test]
+    fn a_program_is_still_its_file_for_the_telemetry_and_not_a_name() {
+        let mut b = Behaviour::new();
+        let (floor, _, _) = Metric::ProcOpens.limits();
+        b.observe(id(4), proc(floor, 0, 0), 100);
+        // The same count by another program (another hash) starts its own window.
+        assert_eq!(b.observe(id(5), proc(floor, 0, 0), 100), none());
+        assert_eq!(b.len(), 2);
     }
 }

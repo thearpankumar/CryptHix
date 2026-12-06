@@ -21,7 +21,7 @@ pub mod score;
 pub mod signal;
 
 pub use alert::{Alert, AlertLimiter};
-pub use guard::{Guard, LEARNING_SECONDS, Status, Touch};
+pub use guard::{Guard, LEARNING_SECONDS, ProcessCounts, Status, Touch};
 pub use registry::{CanaryRegistry, path_hash};
 pub use score::{Crossing, Scoreboard, Subject};
 pub use signal::Signal;

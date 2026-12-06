@@ -54,6 +54,17 @@ pub struct Status {
     pub programs: u32,
 }
 
+/// Opens, renames and removals the telemetry counted for one program's tree in an interval.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct ProcessCounts {
+    /// Files opened.
+    pub opens: u32,
+    /// Renames.
+    pub renames: u32,
+    /// Removals.
+    pub removals: u32,
+}
+
 /// The guard of one vault.
 #[derive(Default, Debug)]
 pub struct Guard {
@@ -166,6 +177,27 @@ impl Guard {
             magic_changed,
         };
         self.behave(subject, what, now)
+    }
+
+    /// What the kernel's telemetry counted for the program and its tree in an interval (O6,
+    /// M-148): opens, renames and removals anywhere on the machine. It joins the program's
+    /// behaviour like a count of the mount's, by the same identity, with floors of its own far
+    /// above the vault's, and nothing here ever changes a verdict.
+    pub fn telemetry(
+        &mut self,
+        subject: Subject,
+        counts: ProcessCounts,
+        now: u64,
+    ) -> Option<Alert> {
+        self.behave(
+            subject,
+            Observation::Process {
+                opens: counts.opens,
+                renames: counts.renames,
+                removals: counts.removals,
+            },
+            now,
+        )
     }
 
     /// A signal that something else raised for `subject` (an agent tree's write to a steering
@@ -603,5 +635,47 @@ mod tests {
                 .signal(who(n), Signal::LockfileWrite, 100 * 86_400)
                 .is_none()
         }));
+    }
+
+    #[test]
+    fn telemetry_under_the_floors_scores_nothing_and_a_flood_alerts_by_program_identity() {
+        let mut guard = Guard::new();
+        let quiet = ProcessCounts {
+            opens: 20_000,
+            renames: 100,
+            removals: 100,
+        };
+        assert!(guard.telemetry(who(1), quiet, 100).is_none());
+        assert_eq!(
+            guard.status().programs,
+            0,
+            "a build's counts leave no score"
+        );
+        let flood = ProcessCounts {
+            opens: 700_000,
+            renames: 40_000,
+            removals: 40_000,
+        };
+        let alert = guard.telemetry(who(2), flood, 100).expect("a flood alerts");
+        assert_eq!(alert.crossing.subject, who(2));
+        assert!(
+            !alert.crossing.immediate,
+            "telemetry is context, not level 3"
+        );
+        // Another program with the same counts is another score: the identity is the file.
+        assert!(guard.telemetry(who(3), flood, 101).is_some());
+    }
+
+    #[test]
+    fn telemetry_in_learning_mode_is_marked() {
+        let mut guard = Guard::new();
+        guard.set_learning(Some(50));
+        let flood = ProcessCounts {
+            opens: 700_000,
+            renames: 40_000,
+            removals: 40_000,
+        };
+        let alert = guard.telemetry(who(2), flood, 100).expect("alert");
+        assert!(alert.learning && !alert.escalates());
     }
 }

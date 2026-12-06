@@ -191,6 +191,19 @@ fn tick_guard(running: &mut Running) {
 #[cfg(not(feature = "bpf-lsm"))]
 fn tick_guard(_running: &mut Running) {}
 
+/// The guard as the questions of the daemon see it: none for a helper started without one.
+#[cfg(feature = "bpf-lsm")]
+fn queries(running: &mut Running) -> Option<&mut dyn crypthix_fs::guard_proto::GuardQueries> {
+    running
+        .as_mut()
+        .map(|g| g as &mut dyn crypthix_fs::guard_proto::GuardQueries)
+}
+
+#[cfg(not(feature = "bpf-lsm"))]
+fn queries(_running: &mut Running) -> Option<&mut dyn crypthix_fs::guard_proto::GuardQueries> {
+    None
+}
+
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let args = parse(args)?;
     crypthix_hardening::process::harden()?;
@@ -235,7 +248,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     continue;
                 }
                 // Nothing about the request is logged: not the path, not the user.
-                if let Err(error) = helper.serve(&stream) {
+                if let Err(error) = helper.serve_with(&stream, queries(&mut running)) {
                     let _ = writeln!(
                         std::io::stderr(),
                         "crypthix-helper: a connection ended: {error}"
