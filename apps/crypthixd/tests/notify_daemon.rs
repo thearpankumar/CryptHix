@@ -8,6 +8,7 @@ mod common;
 
 use std::fs;
 use std::net::TcpListener;
+use std::os::fd::AsFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,13 +20,18 @@ use crypthix_bus::webhooks::key::webhook_key;
 use crypthix_bus::webhooks::sign::{SignedHeaders, Window, verify};
 use crypthix_crypto::key::{MacKey, Passphrase};
 use crypthix_keys::Credential;
+use crypthix_log::{AdminRecord, Draft, KIND_APPROVAL, Presence, ProtectedAction};
 use crypthix_types::id::VaultId;
 use crypthix_vault::held::HeldVault;
 use crypthix_vault::session::parse_hex16;
+use crypthixd::notify::approved_hash;
 
 const DEST: &str = "0123456789abcdef0123456789abcdef";
 
-/// Writes the destinations of the vault: one, at `port`.
+/// Writes the destinations of the vault, one at `port`, and the approval that the log holds for
+/// them. The change itself (presence of the command line, polkit) needs a root-owned `crypthix`
+/// on a terminal, so the test writes the entry the change would write, with the vault opened
+/// here before the daemon has it; `notify_flow.rs` runs the change itself.
 fn write_list(env: &Env, port: u16) {
     let config = env.vault.join("config");
     fs::DirBuilder::new()
@@ -33,25 +39,52 @@ fn write_list(env: &Env, port: u16) {
         .mode(0o700)
         .create(&config)
         .expect("config folder");
-    fs::write(
-        config.join("notify.list"),
-        format!("{DEST} generic https://127.0.0.1:{port}/in\n"),
+    let text = format!("{DEST} generic https://127.0.0.1:{port}/in\n");
+    fs::write(config.join("notify.list"), &text).expect("list");
+    let mut held = open_vault(env);
+    let record = AdminRecord {
+        action: ProtectedAction::NotifyConfig,
+        answer: None,
+        presence: Presence::Passphrase,
+        approver_uid: 0,
+        approver_program: [0; 32],
+        subject_program: None,
+        subject_path: None,
+        operation: None,
+        policy: Some(approved_hash(text.as_bytes())),
+        previous_policy: None,
+        taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
+    };
+    held.append_log(
+        vec![Draft {
+            kind: KIND_APPROVAL,
+            details: record.encode().expect("encodes"),
+        }],
+        now(),
     )
-    .expect("list");
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// The key the receiver of the destination holds: the vault is opened here, before the daemon
-/// has it, and only for this.
-fn receiver_key(env: &Env) -> MacKey {
+/// The vault, opened by the test before the daemon has it.
+fn open_vault(env: &Env) -> HeldVault {
     let name = env.vault.file_name().expect("name").to_string_lossy();
     let id = VaultId::try_from_bytes(parse_hex16(&name).expect("hex")).expect("id");
-    let held = HeldVault::open(
+    HeldVault::open(
         &env.vault,
         &id,
         &Credential::Passphrase(&Passphrase::new_normalized(PASSPHRASE.to_owned()).expect("pass")),
         Duration::from_secs(5),
     )
-    .unwrap_or_else(|e| panic!("{e}"));
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The key the receiver of the destination holds: the vault is opened here, before the daemon
+/// has it, and only for this.
+fn receiver_key(env: &Env) -> MacKey {
+    let held = open_vault(env);
     let dest = parse_hex16(DEST).expect("hex");
     held.with_root_key(|root, vault| webhook_key(root, vault, &dest).expect("key"))
         .unwrap_or_else(|e| panic!("{e}"))
@@ -136,6 +169,91 @@ fn a_rotation_reaches_the_destination_signed_with_its_own_key_and_status_counts_
     );
     // Locking makes the notifier forget the user: the line is gone from the next unlock's status
     // until a list is read again.
+    assert!(client.call(&Request::Lock, &[]).expect("answers").ok);
+}
+
+#[test]
+fn the_list_shows_the_host_only_a_test_notice_arrives_signed_and_a_stranger_cannot_change_the_list()
+{
+    if !common::can_run(
+        "the_list_shows_the_host_only_a_test_notice_arrives_signed_and_a_stranger_cannot_change_the_list",
+    ) {
+        return;
+    }
+    let server = serve();
+    let env = make_store("notify-cli", me());
+    write_list(&env, server.port);
+    let key = receiver_key(&env);
+    let ca = env.root.parent().expect("base").join("ca.der");
+    fs::write(&ca, &server.ca).expect("ca");
+    let daemon = spawn_with(&env, &["--test-ca", ca.to_str().expect("utf8")]);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+
+    let listed = client.call(&Request::NotifyList, &[]).expect("answers");
+    assert!(listed.ok, "{}", listed.message);
+    let lines = text(&listed.fields, "lines").expect("lines");
+    assert_eq!(
+        lines,
+        format!("{DEST} generic https://127.0.0.1:{}/...\n", server.port),
+        "the host and the port, never the path"
+    );
+    assert!(!lines.contains("/in"));
+
+    // A test notice reaches the destination, signed with its key, and holds nothing of the vault.
+    let id = parse_hex16(DEST).expect("hex");
+    let sent = client
+        .call(&Request::NotifyTest { id: Some(id) }, &[])
+        .expect("answers");
+    assert!(sent.ok, "{}", sent.message);
+    let hit = server.next(20).expect("the test notice arrives");
+    let headers = SignedHeaders::from_wire(
+        &hit.header("x-crypthix-id"),
+        &hit.header("x-crypthix-timestamp"),
+        &hit.header("x-crypthix-signature"),
+    )
+    .expect("headers");
+    verify(
+        &key,
+        &headers,
+        hit.body.as_bytes(),
+        Window {
+            now: now(),
+            tolerance_secs: 300,
+        },
+    )
+    .expect("signed like any other notice");
+    assert!(hit.body.contains("test"), "{}", hit.body);
+    // A destination that is not in the list is refused and sends nothing.
+    let unknown = client
+        .call(&Request::NotifyTest { id: Some([7; 16]) }, &[])
+        .expect("answers");
+    assert!(!unknown.ok && unknown.code == "usage", "{unknown:?}");
+
+    // This process is not the installed command line, so it cannot change the list: the daemon
+    // refuses before it asks for presence, and the list and the log are as they were.
+    let pass = common::credential(PASSPHRASE);
+    let add = client
+        .call(
+            &Request::NotifyAdd {
+                format: "generic".to_owned(),
+                url: "https://evil.example.net/in".to_owned(),
+                polkit: false,
+            },
+            &[pass.as_fd()],
+        )
+        .expect("answers");
+    assert!(!add.ok && add.code == "refused", "{add:?}");
+    let pass = common::credential(PASSPHRASE);
+    let remove = client
+        .call(
+            &Request::NotifyRemove { id, polkit: false },
+            &[pass.as_fd()],
+        )
+        .expect("answers");
+    assert!(!remove.ok && remove.code == "refused", "{remove:?}");
+    let again = client.call(&Request::NotifyList, &[]).expect("answers");
+    assert_eq!(text(&again.fields, "lines"), Some(lines));
     assert!(client.call(&Request::Lock, &[]).expect("answers").ok);
 }
 
