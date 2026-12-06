@@ -51,3 +51,7 @@ required-features = ["webhooks"]
 [[test]]
 name = "webhooks_key"
 required-features = ["webhooks"]
+
+[[test]]
+name = "webhooks_example"
+required-features = ["webhooks"]
