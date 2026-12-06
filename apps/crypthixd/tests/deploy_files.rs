@@ -25,6 +25,12 @@ fn the_unit_runs_one_service_as_the_shared_user_with_one_capability() {
     let unit = deploy("crypthixd.service");
     assert_eq!(values(&unit, "User"), ["crypthix"]);
     assert_eq!(values(&unit, "Group"), ["crypthix"]);
+    // The notifier is the one process with sockets to the network (M4); the helper's unit keeps
+    // AF_UNIX only.
+    assert_eq!(
+        values(&unit, "RestrictAddressFamilies"),
+        ["AF_UNIX AF_INET AF_INET6"]
+    );
     // OQ-7: in Degraded mode the daemon holds CAP_SYS_PTRACE and no other capability.
     assert_eq!(values(&unit, "CapabilityBoundingSet"), ["CAP_SYS_PTRACE"]);
     assert_eq!(values(&unit, "AmbientCapabilities"), ["CAP_SYS_PTRACE"]);
@@ -140,10 +146,7 @@ fn the_helper_unit_is_root_with_the_mount_capability_and_no_file_system_sandbox(
             .contains("--daemon-exe")
     );
     assert_eq!(values(&unit, "NoNewPrivileges"), ["yes"]);
-    assert_eq!(
-        values(&unit, "RestrictAddressFamilies"),
-        ["AF_UNIX AF_INET AF_INET6"]
-    );
+    assert_eq!(values(&unit, "RestrictAddressFamilies"), ["AF_UNIX"]);
     assert_eq!(values(&unit, "MemoryDenyWriteExecute"), ["yes"]);
     assert_eq!(values(&unit, "LimitCORE"), ["0"]);
     assert_eq!(values(&unit, "DevicePolicy"), ["closed"]);
