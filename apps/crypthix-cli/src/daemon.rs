@@ -211,21 +211,7 @@ pub fn run(
             protected(client, &request, out)
         }
         Command::GuardLearning => guard_learning(client, out),
-        Command::GuardUnfreeze { scope, polkit } => {
-            let request = Request::GuardUnfreeze {
-                scope: *scope,
-                polkit: *polkit,
-            };
-            say(
-                out,
-                &format!(
-                    "lifting the freeze of {}: the playbook will not freeze it again for a while\n",
-                    crypthix_api::request::scope_text(scope.as_ref())
-                ),
-            )?;
-            with_presence(client, &request)?;
-            say(out, "unfrozen: the log holds the entry\n")
-        }
+        Command::GuardUnfreeze { scope, polkit } => unfreeze(client, *scope, *polkit, out),
         Command::GuardConfig { file, polkit } => {
             let text = crate::agent_add::read_proposal(file)?;
             say(
@@ -301,17 +287,9 @@ pub fn run(
             if *root {
                 return Err(CliError::Usage(read::ROOT_ROTATION_REFUSAL.to_owned()));
             }
-            let answer = call(client, &Request::Rotate, &[])?;
-            say(
-                out,
-                &format!(
-                    "rotated to epoch {} (root {}): {} nodes\n",
-                    number(&answer, "epoch"),
-                    number(&answer, "root"),
-                    number(&answer, "nodes")
-                ),
-            )
+            rotate(client, out)
         }
+        Command::Incident(sub) => incident(client, *sub, out),
         Command::Init { .. } | Command::SecretsImport { .. } | Command::Help => Err(
             CliError::Failed("this command does not go through the daemon".to_owned()),
         ),
@@ -373,6 +351,141 @@ fn snapshot_restore_all(client: &mut Client, at: At, out: &mut dyn Write) -> Res
         out,
         &restored_text(None, at, root, number(&a, "changes"), kept, 0),
     )
+}
+
+/// Lifts the freeze of `scope` with presence (A8, W29).
+fn unfreeze(
+    client: &mut Client,
+    scope: Option<[u8; 32]>,
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let request = Request::GuardUnfreeze { scope, polkit };
+    say(
+        out,
+        &format!(
+            "lifting the freeze of {}: the playbook will not freeze it again for a while\n",
+            crypthix_api::request::scope_text(scope.as_ref())
+        ),
+    )?;
+    with_presence(client, &request)?;
+    say(out, "unfrozen: the log holds the entry\n")
+}
+
+/// Rotates the vault key.
+fn rotate(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let answer = call(client, &Request::Rotate, &[])?;
+    say(
+        out,
+        &format!(
+            "rotated to epoch {} (root {}): {} nodes\n",
+            number(&answer, "epoch"),
+            number(&answer, "root"),
+            number(&answer, "nodes")
+        ),
+    )
+}
+
+/// The incident workflow (A15). The list and the view are reads of the signed log. Closing is a
+/// protected request of its own. The four actions are the commands that exist already, run for
+/// the program the log's incident names and refused for an incident the log does not show open,
+/// so each keeps the presence its own request asks for and none is a new privileged path.
+fn incident(
+    client: &mut Client,
+    sub: crate::args::IncidentCommand,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    use crate::args::IncidentCommand as I;
+    match sub {
+        I::List => {
+            let a = call(client, &Request::IncidentList, &[])?;
+            if number(&a, "count") == 0 {
+                return say(out, "no incident in the log\n");
+            }
+            say(out, text(&a, "lines"))
+        }
+        I::Show { id } => {
+            let a = call(client, &Request::IncidentShow { incident: id }, &[])?;
+            say(out, text(&a, "text"))
+        }
+        I::Close { id, polkit } => {
+            let shown = call(client, &Request::IncidentShow { incident: id }, &[])?;
+            say(out, text(&shown, "text"))?;
+            let a = with_presence(
+                client,
+                &Request::IncidentClose {
+                    incident: id,
+                    polkit,
+                },
+            )?;
+            say(
+                out,
+                &format!(
+                    "incident {id} closed: the log holds its report (entry {}), actions taken: {}\n",
+                    number(&a, "entry"),
+                    crate::commands::action_words(number(&a, "actions")),
+                ),
+            )
+        }
+        action => {
+            let (id, program, clean) = open_incident_of(client, action)?;
+            match action {
+                I::Rollback { scope, mode, .. } => {
+                    say(
+                        out,
+                        &format!("incident {id}: the suggested clean snapshot is {clean}\n"),
+                    )?;
+                    rollback(
+                        client,
+                        &mut std::io::stdin().lock(),
+                        (Some(program), scope, mode),
+                        out,
+                    )
+                }
+                I::Rotate { .. } => rotate(client, out),
+                I::Revoke { rule, .. } => {
+                    say(
+                        out,
+                        &format!(
+                            "incident {id}: the program is {}\n",
+                            crypthix_api::request::hash_hex(&program)
+                        ),
+                    )?;
+                    revoke(client, rule, out)
+                }
+                I::Unfreeze { polkit, .. } => unfreeze(client, Some(program), polkit, out),
+                I::List | I::Show { .. } | I::Close { .. } => unreachable!("handled above"),
+            }
+        }
+    }
+}
+
+/// The number, program and clean snapshot of the incident an action names, from the log. An
+/// incident the log does not show, or shows closed, is refused before anything is asked.
+fn open_incident_of(
+    client: &mut Client,
+    action: crate::args::IncidentCommand,
+) -> Result<(u64, [u8; 32], u64), CliError> {
+    use crate::args::IncidentCommand as I;
+    let id = match action {
+        I::Rollback { id, .. }
+        | I::Rotate { id }
+        | I::Revoke { id, .. }
+        | I::Unfreeze { id, .. } => id,
+        I::List | I::Show { .. } | I::Close { .. } => {
+            return Err(CliError::Usage("this is not an action".to_owned()));
+        }
+    };
+    let a = call(client, &Request::IncidentShow { incident: id }, &[])?;
+    if !flag(&a, "open") {
+        return Err(CliError::Failed(format!(
+            "incident {id} is closed: an action is for an open incident"
+        )));
+    }
+    let program = crypthix_api::request::hash_from_hex(text(&a, "program")).ok_or_else(|| {
+        CliError::Failed("the daemon sent no program for the incident".to_owned())
+    })?;
+    Ok((id, program, number(&a, "clean")))
 }
 
 /// A rollback (U3). A dry run lists what would change and asks for no presence. A real one first
@@ -1222,5 +1335,137 @@ mod tests {
         .expect_err("refused");
         assert!(error.to_string().contains("does not understand"), "{error}");
         server.join().expect("server");
+    }
+
+    /// A daemon that answers an incident view with `open` or closed and any other request with a
+    /// rollback plan, and keeps what it was sent.
+    fn incident_daemon(
+        name: &str,
+        open: bool,
+        calls: usize,
+    ) -> (Client, std::thread::JoinHandle<Vec<Request>>) {
+        use crypthix_api::fds::{recv_frame, send_frame};
+        use crypthix_api::request::{Field, MAX_ANSWER, ok_response, parse_request};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the workspace root")
+            .join(format!("target/tmp-tests/in-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            for _ in 0..calls {
+                let Ok((body, _)) = recv_frame(&stream, MAX_ANSWER, 1) else {
+                    break;
+                };
+                let (id, request) = parse_request(&body).expect("parses");
+                let answer = if matches!(request, Request::IncidentShow { .. }) {
+                    ok_response(
+                        id,
+                        &[
+                            ("incident", Field::Int(40)),
+                            ("open", Field::Bool(open)),
+                            ("program", Field::Str("ab".repeat(32))),
+                            ("clean", Field::Int(7)),
+                            ("pinned", Field::Int(0)),
+                            ("actions", Field::Int(0)),
+                            ("text", Field::Str("40: open\n".to_owned())),
+                        ],
+                    )
+                } else {
+                    ok_response(
+                        id,
+                        &[
+                            ("dry_run", Field::Bool(true)),
+                            ("snapshot", Field::Int(7)),
+                            ("first_anomaly", Field::Int(100)),
+                            ("changes", Field::Int(1)),
+                            ("collisions", Field::Int(0)),
+                            ("kept_clean", Field::Int(0)),
+                            ("unattributed", Field::Int(0)),
+                            ("canaries", Field::Int(0)),
+                            ("flagged", Field::Int(0)),
+                            ("attribution", Field::Str("complete".to_owned())),
+                            ("root", Field::Int(0)),
+                            ("pinned", Field::Int(0)),
+                            ("text", Field::Str("restore a\n".to_owned())),
+                        ],
+                    )
+                };
+                seen.push(request);
+                send_frame(&stream, &answer, &[]).expect("answer");
+            }
+            seen
+        });
+        (Client::connect(&path).expect("connects"), server)
+    }
+
+    #[test]
+    fn an_incident_rollback_names_the_incidents_program_and_asks_nothing_for_a_dry_run() {
+        use crate::args::IncidentCommand;
+        let (mut client, server) = incident_daemon("dry", true, 2);
+        let mut out = Vec::new();
+        incident(
+            &mut client,
+            IncidentCommand::Rollback {
+                id: 40,
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::DryRun,
+            },
+            &mut out,
+        )
+        .expect("plans");
+        let seen = server.join().expect("server");
+        assert_eq!(seen[0], Request::IncidentShow { incident: 40 });
+        assert_eq!(
+            seen[1],
+            Request::Rollback {
+                offender: Some([0xab; 32]),
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::DryRun,
+                snapshot: None,
+            }
+        );
+        assert!(
+            String::from_utf8(out)
+                .expect("text")
+                .contains("clean snapshot is 7")
+        );
+    }
+
+    #[test]
+    fn an_action_for_a_closed_incident_is_refused_before_any_request_that_asks_for_presence() {
+        use crate::args::IncidentCommand as I;
+        for action in [
+            I::Rollback {
+                id: 40,
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::Polkit,
+            },
+            I::Rotate { id: 40 },
+            I::Revoke {
+                id: 40,
+                rule: Some(1),
+            },
+            I::Unfreeze {
+                id: 40,
+                polkit: true,
+            },
+        ] {
+            let (mut client, server) = incident_daemon("closed", false, 1);
+            let mut out = Vec::new();
+            let error = incident(&mut client, action, &mut out).expect_err("refused");
+            assert!(error.to_string().contains("is closed"), "{error}");
+            let seen = server.join().expect("server");
+            assert_eq!(
+                seen,
+                vec![Request::IncidentShow { incident: 40 }],
+                "{action:?}: only the view was asked"
+            );
+        }
     }
 }

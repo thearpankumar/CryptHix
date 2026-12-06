@@ -336,6 +336,19 @@ pub fn flush_denials(
     changed
 }
 
+/// Opens the incidents the log's guard entries call for (A15): a freeze, or enough anomalies of
+/// one program, that no open incident covers. Only the signed log decides, so nothing the
+/// decider or a caller says can open one, and opening one takes nothing from the response
+/// budget. A vault that keeps no snapshots, or a failure, opens nothing and says nothing: the
+/// next flush looks again. Returns whether an incident was opened.
+pub fn open_incidents(vault: &SharedVault, now: u64) -> bool {
+    vault
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|v| v.incident_open_due(now)))
+        .is_some_and(|result| result.is_ok_and(|opened| !opened.is_empty()))
+}
+
 /// Withdraws the approvals of the program an emergency named, through the policy path: the log
 /// gets the tightening and the revocation in one commit and only then does the decider change
 /// the file. A failure is told on standard error without any program or path, and never kept as

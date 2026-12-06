@@ -215,7 +215,7 @@ const GUARD_TOMLS: [(&str, &str); 14] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 30] = [
+const CLI_ARGS: [(&str, &str); 35] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -261,10 +261,21 @@ const CLI_ARGS: [(&str, &str); 30] = [
         "rollback-dry-run-polkit",
         "rollback\x00--dry-run\x00--polkit",
     ),
+    ("incident-list", "incident\x00list"),
+    ("incident-show", "incident\x00show\x0040"),
+    (
+        "incident-close-polkit",
+        "incident\x00close\x00--polkit\x0040",
+    ),
+    (
+        "incident-rollback-whole-dry-run",
+        "incident\x00rollback\x00--whole\x00--dry-run\x0040",
+    ),
+    ("incident-show-zero", "incident\x00show\x000"),
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 80] = [
+const API_MESSAGES: [(&str, &str); 85] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -494,6 +505,23 @@ const API_MESSAGES: [(&str, &str); 80] = [
     (
         "rollback-short-program",
         r#"{"id":43,"method":"rollback","program":"abab"}"#,
+    ),
+    ("incident-list", r#"{"id":44,"method":"incident_list"}"#),
+    (
+        "incident-show",
+        r#"{"id":45,"method":"incident_show","incident":40}"#,
+    ),
+    (
+        "incident-close-polkit",
+        r#"{"id":46,"method":"incident_close","incident":41,"polkit":true}"#,
+    ),
+    (
+        "incident-show-zero",
+        r#"{"id":47,"method":"incident_show","incident":0}"#,
+    ),
+    (
+        "incident-close-text-number",
+        r#"{"id":48,"method":"incident_close","incident":"4"}"#,
     ),
     (
         "snapshot-restore-all-bad",
@@ -1452,6 +1480,13 @@ fn internal_seeds(out: &mut Vec<Seed>) {
         b[at + 1..at + 9].copy_from_slice(&id.to_be_bytes());
         b
     };
+    // An incident request: its number rides in the same eight bytes as a prompt's.
+    let incident = |op: u8, flag: u8, number: u64| {
+        let mut b = request(op, flag, "");
+        let at = b.len() - 2 - 8;
+        b[at..at + 8].copy_from_slice(&number.to_be_bytes());
+        b
+    };
     let mut success = vec![1_u8];
     text(&mut success, "");
     text(&mut success, "");
@@ -1466,6 +1501,11 @@ fn internal_seeds(out: &mut Vec<Seed>) {
     text(&mut failure, "a check failed");
     failure.push(0);
     for (name, bytes) in [
+        ("internal-incident-list", request(34, 0, "")),
+        ("internal-incident-list-flag", request(34, 1, "")),
+        ("internal-incident-show", incident(35, 0, 40)),
+        ("internal-incident-show-zero", incident(35, 0, 0)),
+        ("internal-incident-close-polkit", incident(36, 1, 41)),
         ("internal-put", request(4, 1, "a/b")),
         ("internal-status", request(1, 0, "")),
         ("internal-approve-always", approve(2, 7)),

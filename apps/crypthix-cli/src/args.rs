@@ -219,6 +219,9 @@ pub enum Command {
         /// passphrase or polkit.
         mode: RollbackMode,
     },
+    /// The incident workflow (A15, daemon only): the list and the view read the signed log; the
+    /// actions are the commands that already exist, run for the program the incident names.
+    Incident(IncidentCommand),
     /// Move secret files into the vault and remove them from the disk (direct mode only).
     SecretsImport {
         /// The folder the vault paths are taken below; none means the working directory.
@@ -291,6 +294,12 @@ commands:\n\
                                      --whole also puts back files nobody is known to have changed (the tree it\n\
                                      replaces is kept as a pinned snapshot); --dry-run lists and changes nothing;\n\
                                      asks for presence (passphrase or --polkit) (daemon)\n\
+  incident list                      the incidents of the log, open and recently closed (daemon)\n\
+  incident show <n>                  one incident: its timeline by entry number, the programs of its\n\
+                                     tree by hash and the actions the log shows (daemon)\n\
+  incident close [--polkit] <n>      write the incident's report to the log; asks for presence (daemon)\n\
+  incident rollback|rotate|revoke|unfreeze <n>  the command of that name for the program the\n\
+                                     incident names, with its own options and its own presence (daemon)\n\
   guard except [--polkit] <hash|path>  propose an exception for a program, by the hash of its\n\
                                      executable or the path of it: its behaviour signals weigh less, a canary touch\n\
                                      is never excused; asks for presence (passphrase or --polkit)\n\
@@ -602,6 +611,125 @@ fn rollback_command(
     })
 }
 
+/// What `incident` does (A15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncidentCommand {
+    /// The incidents of the log, open and recently closed.
+    List,
+    /// One incident: its timeline, process tree and the actions the log shows.
+    Show {
+        /// The incident's number.
+        id: u64,
+    },
+    /// Close the incident with presence and write its report to the log.
+    Close {
+        /// The incident's number.
+        id: u64,
+        /// Presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Roll back for the program the incident names (U3), as `rollback` does.
+    Rollback {
+        /// The incident's number.
+        id: u64,
+        /// Only the offender's files, or every file that differs.
+        scope: RollbackScope,
+        /// A dry run, or the real one and how presence is shown.
+        mode: RollbackMode,
+    },
+    /// Rotate the vault key, as `rotate` does.
+    Rotate {
+        /// The incident's number.
+        id: u64,
+    },
+    /// Take back a standing approval, as `revoke` does; none lists them, with the program the
+    /// incident names.
+    Revoke {
+        /// The incident's number.
+        id: u64,
+        /// The rule's number.
+        rule: Option<u32>,
+    },
+    /// Lift the freeze of the program the incident names, as `guard unfreeze` does.
+    Unfreeze {
+        /// The incident's number.
+        id: u64,
+        /// Presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+}
+
+/// `incident list | show <n> | close <n> | rollback <n> | rotate <n> | revoke <n> [<rule>] |
+/// unfreeze <n>`, each with the options of the command it stands for.
+fn incident_command(positional: &[&String], flags: &[&String]) -> Result<Command, CliError> {
+    let has = |name: &str| flags.iter().any(|f| f.as_str() == name);
+    let only = |allowed: &[&str]| {
+        flags
+            .iter()
+            .find(|f| !allowed.contains(&f.as_str()))
+            .map_or(Ok(()), |f| {
+                Err(usage(&format!(
+                    "{f} is not an option of this incident command"
+                )))
+            })
+    };
+    let number = |text: &String| counted(text, "the incident");
+    let sub = match positional {
+        [sub] if sub.as_str() == "list" => {
+            only(&[])?;
+            IncidentCommand::List
+        }
+        [sub, id] => {
+            let id = number(id)?;
+            match sub.as_str() {
+                "show" => {
+                    only(&[])?;
+                    IncidentCommand::Show { id }
+                }
+                "close" | "unfreeze" => {
+                    only(&["--polkit"])?;
+                    let polkit = has("--polkit");
+                    if sub.as_str() == "close" {
+                        IncidentCommand::Close { id, polkit }
+                    } else {
+                        IncidentCommand::Unfreeze { id, polkit }
+                    }
+                }
+                "rollback" => {
+                    only(&["--whole", "--dry-run", "--polkit"])?;
+                    let Command::Rollback { scope, mode, .. } = rollback_command(&[], &has)? else {
+                        return Err(usage("wrong arguments for incident"));
+                    };
+                    IncidentCommand::Rollback { id, scope, mode }
+                }
+                "rotate" => {
+                    only(&[])?;
+                    IncidentCommand::Rotate { id }
+                }
+                "revoke" => {
+                    only(&[])?;
+                    IncidentCommand::Revoke { id, rule: None }
+                }
+                _ => return Err(usage("unknown incident command: see `crypthix --help`")),
+            }
+        }
+        [sub, id, rule] if sub.as_str() == "revoke" => {
+            only(&[])?;
+            let rule = rule
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| usage("the approval is a number: see `crypthix incident revoke`"))?;
+            IncidentCommand::Revoke {
+                id: number(id)?,
+                rule: Some(rule),
+            }
+        }
+        _ => return Err(usage("wrong arguments for incident")),
+    };
+    Ok(Command::Incident(sub))
+}
+
 /// The program an exception names: 64 hex digits, or a path (it has a `/`) to the executable,
 /// hashed as the daemon hashes a program, so what the user points at is what the guard scores.
 fn program_hash(text: &str) -> Result<[u8; 32], CliError> {
@@ -702,6 +830,9 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
     {
         return Err(usage("--polkit is for snapshot delete and snapshot unpin"));
     }
+    if command == "incident" {
+        return Ok((global, incident_command(&positional, &flags)?));
+    }
     let command = match (command.as_str(), positional.as_slice()) {
         ("init", []) => Command::Init {
             generate: has("--generate-passphrase"),
@@ -782,7 +913,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
 }
 
 /// The commands this parser knows, to tell a command with wrong arguments from an unknown one.
-const COMMANDS: [&str; 20] = [
+const COMMANDS: [&str; 21] = [
     "doctor",
     "init",
     "put",
@@ -803,6 +934,7 @@ const COMMANDS: [&str; 20] = [
     "guard",
     "snapshot",
     "retention",
+    "incident",
 ];
 
 /// What follows the command: options, positional words and the value of `--at`.
@@ -848,7 +980,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "log" => &["--verify", "--all"],
         "approve" | "review" | "retention" | "snapshot" | "guard" => &["--polkit"],
         "restore" => &["--all"],
-        "rollback" => &["--whole", "--dry-run", "--polkit"],
+        "rollback" | "incident" => &["--whole", "--dry-run", "--polkit"],
         _ => &[],
     }
 }
@@ -1419,6 +1551,88 @@ mod tests {
             &["rollback", &hash, &hash],
             &["rollback", "--all"],
             &["rollback", "--at", "3"],
+        ] {
+            let error = parsed(bad).expect_err("refused");
+            assert_eq!(error.exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_incident_commands_parse_with_a_number_and_their_options() {
+        use IncidentCommand as I;
+        let incident = |sub: I| Command::Incident(sub);
+        assert_eq!(
+            parsed(&["incident", "list"]).expect("p").1,
+            incident(I::List)
+        );
+        assert_eq!(
+            parsed(&["incident", "show", "40"]).expect("p").1,
+            incident(I::Show { id: 40 })
+        );
+        assert_eq!(
+            parsed(&["incident", "close", "40", "--polkit"])
+                .expect("p")
+                .1,
+            incident(I::Close {
+                id: 40,
+                polkit: true
+            })
+        );
+        assert_eq!(
+            parsed(&["incident", "rollback", "40", "--whole", "--dry-run"])
+                .expect("p")
+                .1,
+            incident(I::Rollback {
+                id: 40,
+                scope: RollbackScope::Vault,
+                mode: RollbackMode::DryRun
+            })
+        );
+        assert_eq!(
+            parsed(&["incident", "rollback", "40"]).expect("p").1,
+            incident(I::Rollback {
+                id: 40,
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::Passphrase
+            })
+        );
+        assert_eq!(
+            parsed(&["incident", "rotate", "40"]).expect("p").1,
+            incident(I::Rotate { id: 40 })
+        );
+        assert_eq!(
+            parsed(&["incident", "revoke", "40"]).expect("p").1,
+            incident(I::Revoke { id: 40, rule: None })
+        );
+        assert_eq!(
+            parsed(&["incident", "revoke", "40", "3"]).expect("p").1,
+            incident(I::Revoke {
+                id: 40,
+                rule: Some(3)
+            })
+        );
+        assert_eq!(
+            parsed(&["incident", "unfreeze", "40", "--polkit"])
+                .expect("p")
+                .1,
+            incident(I::Unfreeze {
+                id: 40,
+                polkit: true
+            })
+        );
+        for bad in [
+            &["incident"][..],
+            &["incident", "list", "1"],
+            &["incident", "show"],
+            &["incident", "show", "0"],
+            &["incident", "show", "x"],
+            &["incident", "show", "-1"],
+            &["incident", "show", "40", "41"],
+            &["incident", "close", "40", "--whole"],
+            &["incident", "rollback", "40", "--dry-run", "--polkit"],
+            &["incident", "rotate", "40", "--polkit"],
+            &["incident", "revoke", "40", "0"],
+            &["incident", "explode", "40"],
         ] {
             let error = parsed(bad).expect_err("refused");
             assert_eq!(error.exit_code(), 2, "{bad:?}");

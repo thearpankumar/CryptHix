@@ -21,6 +21,9 @@ pub mod holder;
 #[cfg(target_os = "linux")]
 pub mod holder_admin;
 #[cfg(target_os = "linux")]
+/// The incident workflow, in the key holder (A15).
+pub mod holder_incident;
+#[cfg(target_os = "linux")]
 /// A rollback after an attack, in the key holder (U3).
 pub mod holder_rollback;
 #[cfg(target_os = "linux")]

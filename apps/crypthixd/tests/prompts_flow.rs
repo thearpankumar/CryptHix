@@ -949,3 +949,58 @@ fn a_rollback_uses_the_ledger_the_decider_kept_keeps_clean_edits_and_logs_the_re
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].1.collisions, 1);
 }
+
+/// An incident opens from what the log shows and only from it (A15): a freeze the playbook
+/// applied opens one with its holds, a second look opens nothing more, and nothing a caller or
+/// the decider says opens one that the log does not show.
+#[test]
+fn the_flush_opens_an_incident_for_a_freeze_the_log_shows_and_for_nothing_else() {
+    use crypthix_types::registry::SnapshotOrigin;
+    use crypthix_vault::snapshot::Response;
+    use crypthixd::holder_admin::open_incidents;
+
+    let (path, id) = make_vault("incident-flush");
+    let shared = open_shared(&path, &id);
+    {
+        let mut guard = shared.lock().expect("lock");
+        let vault = guard.as_mut().expect("vault");
+        vault
+            .snapshot_create(1_700_000_000, SnapshotOrigin::Timer)
+            .expect("a snapshot");
+    }
+    assert!(
+        !open_incidents(&shared, 1_700_000_100),
+        "nothing in the log, nothing opens"
+    );
+    {
+        let mut guard = shared.lock().expect("lock");
+        let vault = guard.as_mut().expect("vault");
+        vault
+            .apply_responses(
+                1_700_001_000,
+                &[Response {
+                    operation: crypthix_log::OP_RESPONSE_FREEZE_TREE,
+                    program: [1; 32],
+                    path: [1; 32],
+                    tree: Vec::new(),
+                }],
+            )
+            .expect("a freeze");
+    }
+    assert!(
+        open_incidents(&shared, 1_700_001_100),
+        "the freeze opens one"
+    );
+    assert!(
+        !open_incidents(&shared, 1_700_001_200),
+        "and a second look opens none"
+    );
+    let guard = shared.lock().expect("lock");
+    let list = guard
+        .as_ref()
+        .expect("vault")
+        .incidents(1_700_001_300)
+        .expect("lists");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].open.offender, [1; 32]);
+}

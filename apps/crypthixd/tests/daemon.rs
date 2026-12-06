@@ -870,6 +870,59 @@ fn a_rollback_through_the_daemon_needs_the_log_to_name_an_anomaly_and_presence_f
     assert!(!lines.contains("Rollback"), "{lines}");
 }
 
+/// The incident requests through the real daemon (A15): locked it answers nothing, a vault with
+/// no incident lists none, and an incident number the log does not show (a made-up one, the
+/// first entry of the log, a huge one) is refused for a view and for a close, and a close is
+/// refused before any presence is asked: with the right passphrase and with a wrong one the
+/// answer is the same and nothing is written.
+#[test]
+fn a_made_up_incident_is_refused_without_a_prompt_and_nothing_is_written() {
+    use crypthix_api::json::Value;
+    use rustix::fd::AsFd;
+
+    if !common::can_run("a_made_up_incident_is_refused_without_a_prompt_and_nothing_is_written") {
+        return;
+    }
+    let env = make_store("incident", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert_eq!(
+        client
+            .call(&Request::IncidentList, &[])
+            .expect("answers")
+            .code,
+        "locked"
+    );
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let list = client.call(&Request::IncidentList, &[]).expect("answers");
+    assert!(list.ok, "{list:?}");
+    assert_eq!(list.fields["count"], Value::Int(0));
+    for incident in [1, 7, 4_000_000] {
+        let shown = client
+            .call(&Request::IncidentShow { incident }, &[])
+            .expect("answers");
+        assert!(!shown.ok, "{shown:?}");
+        let close = Request::IncidentClose {
+            incident,
+            polkit: false,
+        };
+        for secret in [PASSPHRASE, "not the passphrase"] {
+            let given = common::credential(secret);
+            let refused = client.call(&close, &[given.as_fd()]).expect("answers");
+            assert!(!refused.ok, "{refused:?}");
+            assert_ne!(
+                refused.code, "refused",
+                "the log is asked first, so presence is never asked for a made-up incident: {refused:?}"
+            );
+        }
+    }
+    let log = client.call(&Request::Log, &[]).expect("answers");
+    let Value::Str(lines) = &log.fields["lines"] else {
+        panic!("{log:?}");
+    };
+    assert!(!lines.contains("Incident"), "{lines}");
+}
+
 /// With enough real files the daemon places canaries and tells the decider's guard where they
 /// are, and a put and a get of real files through the API score nothing (A6, A7). That a touch of
 /// a canary alerts is shown at the decider's side (the admin tests): the paths of the canaries

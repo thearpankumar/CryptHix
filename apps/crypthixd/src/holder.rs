@@ -50,6 +50,7 @@ use crypthix_api::request::Offer as ApiOffer;
 
 use crate::approve::{self, Decider, Offer, Who};
 use crate::holder_admin::{self, AdminLink, VaultLedger};
+use crate::holder_incident;
 use crate::holder_rollback;
 use crate::mount::{self, Mounted, Mounter};
 use crate::startup;
@@ -109,6 +110,8 @@ enum Cmd {
     RestoreAll(RestoreAllCmd),
     // A rollback after an attack: a dry run needs no presence, the real one does (U3, A14).
     Rollback(holder_rollback::RollbackCmd),
+    // The incident list, one incident, or a close with presence (A15).
+    Incident(holder_incident::IncidentCmd),
     // A delete, an unpin or a retention change (E17): presence when it is a protected action.
     Protected(ProtectedCmd),
     Lock(Sender<HolderReply>),
@@ -639,6 +642,11 @@ fn owner_thread(
                     return give_up(summary, &vault);
                 }
             }
+            Cmd::Incident(given) => {
+                if !holder_incident::serve_incident(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+            }
             Cmd::Protected(given) => {
                 if !serve_protected(duty, &vault, summary, &mut tighten, given) {
                     return give_up(summary, &vault);
@@ -1158,7 +1166,10 @@ fn flush_denials(
     summary: &Arc<Mutex<Option<Summary>>>,
     backlog: &mut Vec<Vec<u8>>,
 ) {
-    if !holder_admin::flush_denials(&duty.shared.admin, duty.uid, vault, now(), backlog) {
+    let written = holder_admin::flush_denials(&duty.shared.admin, duty.uid, vault, now(), backlog);
+    // An incident opens from what the log shows now, a freeze applied just before included.
+    let opened = holder_admin::open_incidents(vault, now());
+    if !written && !opened {
         return;
     }
     if let Some(summed) = with_vault(vault, |v| v.summary()) {
@@ -2389,6 +2400,15 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             Err(why) => fail(ErrorCode::Failed, why),
         },
         Request::Revoke { rule, policy } => revoke_request(shared, &request, rule, policy),
+        Request::IncidentList => ask(shared, uid, |reply| {
+            Cmd::Incident(holder_incident::IncidentCmd::List(reply))
+        }),
+        Request::IncidentShow { incident } => ask(shared, uid, |reply| {
+            Cmd::Incident(holder_incident::IncidentCmd::Show { incident, reply })
+        }),
+        Request::IncidentClose { incident, polkit } => {
+            incident_close_request(shared, &request, incident, polkit, fds.pop())
+        }
         _ => fail(ErrorCode::Usage, "unknown request"),
     }
 }
@@ -2614,6 +2634,34 @@ fn rollback_request(
             credential,
             reply,
         })
+    })
+}
+
+/// A close of an incident from a caller the front admitted: its presence is the passphrase from
+/// a pipe, read here in the holder, or polkit for the calling process (A15, A14).
+fn incident_close_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    incident: u64,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let (polkit, credential) = match credential_and_polkit(request, fd, polkit) {
+        Ok(parts) => parts,
+        Err(refusal) => return refusal,
+    };
+    let now_ms = gate_ms(shared);
+    ask(shared, request.uid, |reply| {
+        Cmd::Incident(holder_incident::IncidentCmd::Close(
+            holder_incident::CloseCmd {
+                uid: request.uid,
+                now_ms,
+                incident,
+                polkit,
+                credential,
+                reply,
+            },
+        ))
     })
 }
 

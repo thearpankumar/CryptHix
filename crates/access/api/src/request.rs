@@ -425,6 +425,26 @@ pub enum Request {
         /// The hash of the policy text the number is for.
         policy: [u8; 32],
     },
+    /// Lists the incidents of the log, open and recently closed (A15). A read of the signed log,
+    /// with no presence and no new privileged path.
+    IncidentList,
+    /// One incident with its timeline, process tree and the actions the log shows (A15). The
+    /// number is the sequence number of the log entry that opened it; one that opened nothing
+    /// is refused.
+    IncidentShow {
+        /// The incident's number.
+        incident: u64,
+    },
+    /// Closes an incident and writes its report to the log (A15). A protected action like
+    /// [`Request::GuardUnfreeze`]: it comes with presence, one descriptor (the read end of a pipe
+    /// that holds the vault passphrase) or `polkit`. An incident the log does not show open is
+    /// refused before presence is asked.
+    IncidentClose {
+        /// The incident's number.
+        incident: u64,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
 }
 
 /// A hash as 64 lowercase hex digits.
@@ -495,6 +515,7 @@ impl Request {
             | Request::GuardExcept { polkit: false, .. }
             | Request::GuardUnfreeze { polkit: false, .. }
             | Request::GuardConfig { polkit: false, .. }
+            | Request::IncidentClose { polkit: false, .. }
             | Request::AgentAdd { polkit: false, .. } => 1,
             Request::Status
             | Request::Lock
@@ -525,6 +546,9 @@ impl Request {
             | Request::GuardUnfreeze { polkit: true, .. }
             | Request::GuardConfig { polkit: true, .. }
             | Request::Revoke { .. }
+            | Request::IncidentList
+            | Request::IncidentShow { .. }
+            | Request::IncidentClose { polkit: true, .. }
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
             | Request::AgentAdd { polkit: true, .. }
@@ -600,7 +624,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
     Some(match method {
         "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
         | "snapshot_list" | "snapshot_create" | "snapshot_pending" | "guard_status"
-        | "guard_learning" => &[],
+        | "guard_learning" | "incident_list" => &[],
         "guard_except" => &["program", "polkit"],
         "guard_unfreeze" => &["scope", "polkit"],
         "guard_config" => &["text", "polkit"],
@@ -618,6 +642,8 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "snapshot_restore" => &["path", "seq", "time"],
         "snapshot_restore_all" => &["seq", "time", "polkit"],
         "rollback" => &["program", "whole", "dry_run", "polkit", "snapshot"],
+        "incident_show" => &["incident"],
+        "incident_close" => &["incident", "polkit"],
         _ => return None,
     })
 }
@@ -818,6 +844,25 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
             section: text(&value, "section")?.to_owned(),
             polkit: flag("polkit")?,
         },
+        "incident_list" => Request::IncidentList,
+        "incident_show" | "incident_close" => {
+            // A number of 1 or more: the log's first entry is no incident.
+            let incident = match members.get("incident") {
+                Some(Value::Int(n)) => match u64::try_from(*n) {
+                    Ok(n) if n >= 1 => n,
+                    _ => return Err(RequestError::Schema),
+                },
+                _ => return Err(RequestError::Schema),
+            };
+            if method == "incident_show" {
+                Request::IncidentShow { incident }
+            } else {
+                Request::IncidentClose {
+                    incident,
+                    polkit: flag("polkit")?,
+                }
+            }
+        }
         "snapshot_list" => Request::SnapshotList,
         "snapshot_create" => Request::SnapshotCreate,
         "snapshot_pending" | "snapshot_cancel" | "snapshot_delete" | "snapshot_unpin"
@@ -963,6 +1008,24 @@ fn snapshot_method(request: &Request) -> (&'static str, Vec<(&'static str, Field
     }
 }
 
+/// The method and the keys of an incident request (A15); `render_request` sends the rest.
+fn incident_method(request: &Request) -> (&'static str, Vec<(&'static str, Field)>) {
+    match request {
+        Request::IncidentShow { incident } => (
+            "incident_show",
+            vec![("incident", Field::Int((*incident).min(MAX_ID)))],
+        ),
+        Request::IncidentClose { incident, polkit } => (
+            "incident_close",
+            vec![
+                ("incident", Field::Int((*incident).min(MAX_ID))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        _ => ("incident_list", vec![]),
+    }
+}
+
 /// Renders a request as a caller sends it. An `id` above [`MAX_ID`] is sent as [`MAX_ID`], the
 /// largest the parser reads.
 #[must_use]
@@ -1022,6 +1085,9 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
                 ("polkit", Field::Bool(*polkit)),
             ],
         ),
+        Request::IncidentList | Request::IncidentShow { .. } | Request::IncidentClose { .. } => {
+            incident_method(request)
+        }
         Request::Revoke { rule, policy } => (
             "revoke",
             vec![
@@ -1782,6 +1848,61 @@ mod tests {
             r#"{"id":1,"method":"rollback","seq":1}"#,
         ] {
             assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_incident_methods_parse_and_refuse_every_other_shape() {
+        let parse = |text: &str| parse_request(text.as_bytes());
+        assert_eq!(
+            parse(r#"{"id":1,"method":"incident_list"}"#),
+            Ok((1, Request::IncidentList))
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"incident_show","incident":40}"#),
+            Ok((2, Request::IncidentShow { incident: 40 }))
+        );
+        let close = |polkit| Request::IncidentClose {
+            incident: 40,
+            polkit,
+        };
+        assert_eq!(
+            parse(r#"{"id":3,"method":"incident_close","incident":40}"#),
+            Ok((3, close(false)))
+        );
+        assert_eq!(
+            parse(r#"{"id":3,"method":"incident_close","incident":40,"polkit":true}"#),
+            Ok((3, close(true)))
+        );
+        assert_eq!(
+            close(false).descriptors(),
+            1,
+            "the passphrase comes on a descriptor"
+        );
+        assert_eq!(close(true).descriptors(), 0);
+        assert_eq!(Request::IncidentList.descriptors(), 0);
+        for bad in [
+            r#"{"id":1,"method":"incident_list","incident":1}"#,
+            r#"{"id":1,"method":"incident_show"}"#,
+            r#"{"id":1,"method":"incident_show","incident":0}"#,
+            r#"{"id":1,"method":"incident_show","incident":"4"}"#,
+            r#"{"id":1,"method":"incident_show","incident":-4}"#,
+            r#"{"id":1,"method":"incident_close","incident":0}"#,
+            r#"{"id":1,"method":"incident_close","incident":4,"polkit":1}"#,
+            r#"{"id":1,"method":"incident_close","incident":4,"seq":1}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+        for request in [
+            Request::IncidentList,
+            Request::IncidentShow { incident: 7 },
+            close(true),
+        ] {
+            assert_eq!(
+                parse(std::str::from_utf8(&render_request(5, &request)).unwrap()),
+                Ok((5, request.clone())),
+                "{request:?}"
+            );
         }
     }
 

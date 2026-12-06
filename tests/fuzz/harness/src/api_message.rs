@@ -115,6 +115,36 @@ fn check_rollback(
     );
 }
 
+/// An incident request (A15): its number from 1, as the oracle reads it, and its presence flag.
+fn check_incident(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    request: &Request,
+) {
+    let number = object.get("incident").and_then(serde_json::Value::as_u64);
+    match request {
+        Request::IncidentList => assert_eq!(method, "incident_list"),
+        Request::IncidentShow { incident } => {
+            assert_eq!(method, "incident_show");
+            assert_eq!(Some(*incident), number);
+            assert!(*incident >= 1, "an incident is a number from 1");
+        }
+        Request::IncidentClose { incident, polkit } => {
+            assert_eq!(method, "incident_close");
+            assert_eq!(Some(*incident), number);
+            assert!(*incident >= 1, "an incident is a number from 1");
+            assert_eq!(
+                object
+                    .get("polkit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                *polkit
+            );
+        }
+        _ => unreachable!("called for an incident request"),
+    }
+}
+
 /// What an accepted request means, read from the oracle's object: its method and each value.
 fn check_meaning(
     object: &serde_json::Map<String, serde_json::Value>,
@@ -212,6 +242,9 @@ fn check_meaning(
                     .unwrap_or(false),
                 *polkit
             );
+        }
+        Request::IncidentList | Request::IncidentShow { .. } | Request::IncidentClose { .. } => {
+            check_incident(object, method, request);
         }
         _ => panic!("a request the harness does not know"),
     }
@@ -360,6 +393,7 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         | Request::SnapshotPending
         | Request::MountStatus
         | Request::SnapshotList
+        | Request::IncidentList
         | Request::SnapshotCreate => (&[], &[]),
         Request::SnapshotRestore { at, .. } => match at {
             SnapshotAt::Seq(_) => (&["path", "seq"], &["path", "seq"]),
@@ -383,6 +417,8 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::GuardExcept { .. } => (&["program", "polkit"], &["program"]),
         Request::GuardUnfreeze { .. } => (&["scope", "polkit"], &["scope"]),
         Request::GuardConfig { .. } => (&["text", "polkit"], &["text"]),
+        Request::IncidentShow { .. } => (&["incident"], &["incident"]),
+        Request::IncidentClose { .. } => (&["incident", "polkit"], &["incident"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {

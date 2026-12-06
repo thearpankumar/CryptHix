@@ -34,7 +34,7 @@ const MIN_SEEDS: [(&str, usize); 44] = [
     ("store_key", 64),
     ("config_toml", 5),
     ("id_text", 30),
-    ("cli_args", 30),
+    ("cli_args", 35),
     ("cx_open", 105),
     ("verifying_key", 3),
     ("inner_plaintext", 19),
@@ -86,7 +86,7 @@ const MIN_SEEDS: [(&str, usize); 44] = [
     ("snapshot_lock", 46),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
-    ("api_message", 159),
+    ("api_message", 169),
     // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
     // their own inputs, at their limits and one over.
     ("policy_toml", 0),

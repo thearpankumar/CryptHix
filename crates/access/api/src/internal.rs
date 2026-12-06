@@ -188,6 +188,9 @@ impl HolderRequest {
             }
             Request::GuardConfig { text, polkit } => (32, *polkit, text.as_str(), 0, 0),
             Request::Revoke { rule, .. } => (18, false, revoke_text.as_str(), 0, u64::from(*rule)),
+            Request::IncidentList => (34, false, "", 0, 0),
+            Request::IncidentShow { incident } => (35, false, "", 0, *incident),
+            Request::IncidentClose { incident, polkit } => (36, *polkit, "", 0, *incident),
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -242,7 +245,7 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if !matches!(op, 13 | 18 | 21 | 22 | 23 | 24 | 26 | 33)
+        if !matches!(op, 13 | 18 | 21 | 22 | 23 | 24 | 26 | 33 | 35 | 36)
             && (id != 0 || (decision != 0 && !matches!(op, 27 | 33)))
         {
             return Err(InternalError);
@@ -324,6 +327,16 @@ impl HolderRequest {
                 polkit,
             },
             (32, polkit, _) => Request::GuardConfig { text: path, polkit },
+            (34, false, true) => Request::IncidentList,
+            (35, false, true) if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) => {
+                Request::IncidentShow { incident: id }
+            }
+            (36, polkit, true) if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) => {
+                Request::IncidentClose {
+                    incident: id,
+                    polkit,
+                }
+            }
             (18, false, false) => Request::Revoke {
                 rule: u32::try_from(id).map_err(|_| InternalError)?,
                 policy: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
@@ -596,6 +609,59 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn an_incident_request_with_a_stray_byte_or_a_number_out_of_range_is_not_one() {
+        let message = |request| HolderRequest {
+            uid: 1,
+            gid: 1,
+            pid: 5,
+            start_ticks: 6,
+            request,
+        };
+        let good = message(Request::IncidentShow { incident: 40 })
+            .encode()
+            .expect("encodes");
+        assert!(HolderRequest::decode(&good).is_ok());
+        // The answer byte (index 20 of the header) is zero in an incident request.
+        let mut stray = good.clone();
+        stray[good.len() - 2 - 8 - 1] = 1;
+        assert!(
+            HolderRequest::decode(&stray).is_err(),
+            "a stray answer byte"
+        );
+        let mut zero = good.clone();
+        let at = good.len() - 2 - 8;
+        zero[at..at + 8].copy_from_slice(&0_u64.to_be_bytes());
+        assert!(HolderRequest::decode(&zero).is_err(), "number zero");
+        zero[at..at + 8].copy_from_slice(&(crate::request::MAX_ID + 1).to_be_bytes());
+        assert!(
+            HolderRequest::decode(&zero).is_err(),
+            "a number past the range"
+        );
+        let list = message(Request::IncidentList).encode().expect("encodes");
+        let mut flagged = list.clone();
+        flagged[list.len() - 2 - 8 - 2] = 1;
+        assert!(
+            HolderRequest::decode(&flagged).is_err(),
+            "a list takes no flag"
+        );
+    }
+
+    fn incident_requests() -> Vec<Request> {
+        vec![
+            Request::IncidentList,
+            Request::IncidentShow { incident: 40 },
+            Request::IncidentClose {
+                incident: 41,
+                polkit: false,
+            },
+            Request::IncidentClose {
+                incident: crate::request::MAX_ID,
+                polkit: true,
+            },
+        ]
+    }
+
     fn requests() -> Vec<Request> {
         vec![
             Request::SnapshotList,
@@ -703,6 +769,7 @@ mod tests {
             .into_iter()
             .chain(guard_requests())
             .chain(rollback_requests())
+            .chain(incident_requests())
         {
             let message = HolderRequest {
                 uid: 1234,
