@@ -234,6 +234,42 @@ pub fn unlock_tpm(
     Err(last)
 }
 
+/// Opens the TPM slot and returns the root secret as the recovery text that decodes to it, for a
+/// caller that opens the vault with [`Credential::Recovery`](crate::Credential::Recovery) and so
+/// takes every check of the unlock path (the root commitment, the key files) as they are. The text
+/// is a [`SecretBuf`]; it is the one the owner holds already, so no key crosses as bytes (R-4).
+///
+/// # Errors
+///
+/// As [`unlock_tpm`]: `NotEnrolled` with no slot, the TPM's errors otherwise.
+pub fn tpm_credential(
+    backend: &dyn Backend,
+    vault_id: &VaultId,
+    tpm: &mut impl TpmDevice,
+    pin: Option<&Pin>,
+) -> Result<SecretBuf, TpmError> {
+    let found = slots(backend)?;
+    let (set, version, n) = found.set.ok_or(TpmError::NotEnrolled)?;
+    let mut last = TpmError::NotEnrolled;
+    for (_, file) in &found.tpm {
+        match open_tpm_slot(tpm, file, vault_id, pin) {
+            Ok((_, share)) => {
+                let meta = RecoveryMeta {
+                    share_set_id: set,
+                    version,
+                    x: RECOVERY_X,
+                    t: NonZeroU8::MIN,
+                    n: NonZeroU8::new(n).ok_or(FormatError::Schema)?,
+                };
+                return Ok(recovery::encode(&share.secret, &meta, vault_id)
+                    .map_err(crate::KeysError::from)?);
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -315,6 +351,48 @@ mod tests {
             .root
             .root_commit(&unlocked.vault_id)
             .expect("commit")
+    }
+
+    #[test]
+    fn the_tpm_gives_the_text_that_opens_the_vault_and_a_failure_leaves_the_other_ways() {
+        let backend = MemoryBackend::new();
+        let (vault, pass) = made(&backend);
+        let mut tpm = FakeTpm::new();
+        let pin = Pin::new("1234 five".to_owned(), &vault.unlocked.vault_id).expect("pin");
+        enrol(&backend, &vault.unlocked, &mut tpm, Some(&pin)).expect("enrols");
+        let text = tpm_credential(&backend, &vault.unlocked.vault_id, &mut tpm, Some(&pin))
+            .expect("the TPM gives the root");
+        let text = String::from_utf8(text.as_slice().to_vec()).expect("words");
+        let opened = unlock_with(
+            &backend,
+            &vault.unlocked.vault_id,
+            &vault.root_commit,
+            &Credential::Recovery(&text),
+            &UnlockHints::default(),
+            |m, t, p| Ok(KdfParams::new_for_tests(m, t, p)),
+        )
+        .expect("the text opens it");
+        assert_eq!(commit(&opened), commit(&vault.unlocked));
+        let wrong = Pin::new("not the pin".to_owned(), &vault.unlocked.vault_id).expect("pin");
+        assert!(matches!(
+            tpm_credential(&backend, &vault.unlocked.vault_id, &mut tpm, Some(&wrong)),
+            Err(TpmError::PinWrong)
+        ));
+        assert!(matches!(
+            tpm_credential(&backend, &vault.unlocked.vault_id, &mut tpm, None),
+            Err(TpmError::PinMismatch)
+        ));
+        let mut cleared = tpm.cleared();
+        assert!(
+            tpm_credential(&backend, &vault.unlocked.vault_id, &mut cleared, Some(&pin)).is_err()
+        );
+        by_passphrase(&backend, &vault, &pass);
+        let none = MemoryBackend::new();
+        let (other, _) = made(&none);
+        assert!(matches!(
+            tpm_credential(&none, &other.unlocked.vault_id, &mut tpm, None),
+            Err(TpmError::NotEnrolled)
+        ));
     }
 
     #[test]

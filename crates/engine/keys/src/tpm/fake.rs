@@ -1,6 +1,7 @@
 //! A model of a TPM for the tests: it enforces the policy the way the chip does (the policy
 //! digest of the object, the PCRs against the signed digest, the signature, the PIN with a
-//! dictionary-attack counter), so the logic around it is tested without a chip.
+//! dictionary-attack counter), so the logic around it is tested without a chip. Public only with
+//! the `test-support` feature, for the tests of the daemon, which must never ship it.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +14,7 @@ use crate::tpm::{
 };
 
 /// Wrong PINs before the lockout.
-pub(crate) const MAX_TRIES: u32 = 3;
+pub const MAX_TRIES: u32 = 3;
 
 struct Object {
     key: [u8; 32],
@@ -22,16 +23,25 @@ struct Object {
 }
 
 /// The model.
-pub(crate) struct FakeTpm {
-    pub(crate) pcrs: BTreeMap<u8, [u8; 32]>,
+pub struct FakeTpm {
+    /// The PCR values, by index.
+    pub pcrs: BTreeMap<u8, [u8; 32]>,
     objects: Vec<Object>,
     failures: u32,
     /// Every `(public, private)` the model handed out, to look for the key in clear.
-    pub(crate) bus: Vec<Vec<u8>>,
+    pub bus: Vec<Vec<u8>>,
+}
+
+impl Default for FakeTpm {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FakeTpm {
-    pub(crate) fn new() -> Self {
+    /// A chip with 24 distinct PCR values and no object.
+    #[must_use]
+    pub fn new() -> Self {
         let pcrs = (0..24u8).map(|i| (i, [i + 1; 32])).collect();
         Self {
             pcrs,
@@ -42,14 +52,16 @@ impl FakeTpm {
     }
 
     /// A TPM that was cleared: no object survives, the PCRs are as they were.
-    pub(crate) fn cleared(&self) -> Self {
+    #[must_use]
+    pub fn cleared(&self) -> Self {
         let mut fresh = Self::new();
         fresh.pcrs = self.pcrs.clone();
         fresh
     }
 
     /// The same chip in the same state with its objects, for a second boot's view.
-    pub(crate) fn cleared_keep_objects(&self) -> Self {
+    #[must_use]
+    pub fn cleared_keep_objects(&self) -> Self {
         Self {
             pcrs: self.pcrs.clone(),
             objects: self
@@ -66,7 +78,12 @@ impl FakeTpm {
         }
     }
 
-    pub(crate) fn extend(&mut self, pcr: u8) {
+    /// Extends a PCR, as a changed boot would.
+    ///
+    /// # Panics
+    ///
+    /// For a PCR above 23.
+    pub fn extend(&mut self, pcr: u8) {
         let value = self.pcrs.get_mut(&pcr).expect("pcr");
         *value = sha256(&[&value[..], b"extend"]);
     }

@@ -14,8 +14,8 @@ mod device_key;
 mod error;
 #[cfg(all(feature = "tpm-device", target_os = "linux"))]
 mod esapi;
-#[cfg(test)]
-pub(crate) mod fake;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 pub(crate) mod object;
 mod pin;
 mod policy;
@@ -43,7 +43,8 @@ pub use slot::{
     reseal_tpm_slot, seal_tpm_slot,
 };
 pub use store::{
-    EnrolParams, enrol_tpm, recovery_text, remove_tpm, reseal_tpm, tpm_slots, unlock_tpm,
+    EnrolParams, enrol_tpm, recovery_text, remove_tpm, reseal_tpm, tpm_credential, tpm_slots,
+    unlock_tpm,
 };
 #[cfg(all(feature = "tpm-device", target_os = "linux"))]
 pub use tss_esapi::TctiNameConf;
