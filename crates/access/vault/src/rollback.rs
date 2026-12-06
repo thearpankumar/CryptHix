@@ -673,7 +673,7 @@ impl crate::held::HeldVault {
         result
     }
 
-    /// As [`HeldVault::rollback`], with at most `most` changes (see [`rollback_within`]).
+    /// As [`rollback`], with at most `most` changes (see [`rollback_within`]).
     ///
     /// # Errors
     ///
