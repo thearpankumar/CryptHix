@@ -308,6 +308,9 @@ impl Target {
         Ok(bytes)
     }
 
+    /// The program file as a place only (`O_PATH`): it can be measured and its link read, and no
+    /// `open` of its file system has run, which a file system that a user serves can hold for as
+    /// long as it likes. [`readable`] gives the file to read from it.
     fn open_exe(&self) -> Result<File, IdentityError> {
         self.open_file(ProcFile::Exe).map(File::from)
     }
@@ -339,6 +342,25 @@ impl Target {
         self.open_file(ProcFile::Fd0)
             .and_then(|fd| path_of(fd.as_fd()))
             .is_ok_and(|link| link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty"))
+    }
+}
+
+/// The file a place (`O_PATH`) stands for, opened for reading by this process, through the link of
+/// its own descriptor. The open runs on this thread: where the file's file system stalls, only the
+/// request that asked for it waits. It is the same file, or an error.
+fn readable(place: &File) -> Result<File, IdentityError> {
+    let file = File::from(
+        fs::open(
+            format!("/proc/self/fd/{}", place.as_raw_fd()),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io_error(e.raw_os_error()))?,
+    );
+    if file_id(&file.metadata()?) == file_id(&place.metadata()?) {
+        Ok(file)
+    } else {
+        Err(IdentityError::Changed)
     }
 }
 
@@ -814,7 +836,7 @@ impl Resolver {
         // Through the descriptor the hash is read from, and only where the kernel keeps the file
         // system itself: a FUSE or network file system answers any `ioctl` (O5, R-34 (12)).
         let integrity = if trusted_fs {
-            BinaryIntegrity::read(exe_file.as_fd(), &self.ima)
+            BinaryIntegrity::read(readable(&exe_file)?.as_fd(), &self.ima)
         } else {
             BinaryIntegrity::NONE
         };
@@ -823,7 +845,7 @@ impl Resolver {
         // whatever file system it lives on (the file-system rule below is for another file).
         let (hash, cached) = match self.live.known_hash(target.pid, &stat, &exe_stat) {
             Some(hash) => (hash, true),
-            None => self.exe_hash(exe_file, exe_stat, trusted_fs)?,
+            None => self.exe_hash(&exe_file, exe_stat, trusted_fs)?,
         };
 
         let mut launch = LaunchFlags::none();
@@ -906,7 +928,7 @@ impl Resolver {
     /// cached.
     fn exe_hash(
         &mut self,
-        file: File,
+        place: &File,
         stat: ExeStat,
         trusted_fs: bool,
     ) -> Result<(ExeHash, bool), IdentityError> {
@@ -916,7 +938,7 @@ impl Resolver {
         if stat.size > self.remaining {
             return Err(IdentityError::Limit);
         }
-        let hash = hash_file(file, &stat)?;
+        let hash = hash_file(readable(place)?, &stat)?;
         self.remaining -= stat.size;
         if !trusted_fs {
             return Ok((hash, false));
@@ -1527,6 +1549,43 @@ mod tests {
         assert_eq!(identity.ancestors[1].pid, child.0.id());
     }
 
+    /// An opener that gives the program file as a place only, as the inspector does, and that
+    /// refuses the environment of the process `blind_to`, as a reader without
+    /// `CAP_DAC_READ_SEARCH` is refused.
+    struct Chosen {
+        blind_to: Option<u32>,
+    }
+
+    impl ProcOpener for Chosen {
+        fn open(&self, dir: BorrowedFd<'_>, pid: u32, file: ProcFile) -> std::io::Result<OwnedFd> {
+            if file == ProcFile::Environ && self.blind_to == Some(pid) {
+                return Err(std::io::Error::from_raw_os_error(13));
+            }
+            let flags = if file == ProcFile::Exe {
+                OFlags::PATH | OFlags::CLOEXEC
+            } else {
+                file.flags()
+            };
+            Ok(fs::openat(dir, file.name(), flags, Mode::empty())?)
+        }
+    }
+
+    fn resolver_with(opener: Chosen) -> Resolver {
+        Resolver::with_opener(Arc::new(opener), own_namespaces().expect("namespaces"))
+    }
+
+    #[test]
+    fn a_program_file_that_is_a_place_only_is_read_by_the_resolver_itself() {
+        let child = sleeper();
+        settle(child.0.id());
+        let identity = resolver_with(Chosen { blind_to: None })
+            .resolve(child.0.id())
+            .expect("resolves through a place");
+        assert_eq!(identity.program.hash, independent_hash(&sleep_path()));
+        assert!(identity.exe_path.ends_with(b"sleep"));
+        assert!(!identity.launch.contains(LaunchFlag::EnvironmentUnreadable));
+    }
+
     fn children_of(pid: u32) -> Vec<u32> {
         let text =
             std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
@@ -1800,13 +1859,13 @@ mod tests {
         let file = || File::open(&path).expect("open");
         let stat = stat_of(&file()).expect("fstat");
         for _ in 0..2 {
-            let (hash, cached) = resolver.exe_hash(file(), stat, false).expect("hashes");
+            let (hash, cached) = resolver.exe_hash(&file(), stat, false).expect("hashes");
             assert_eq!(hash, independent_hash(&path));
             assert!(!cached);
         }
         assert!(resolver.cache.get(&stat).is_none());
-        resolver.exe_hash(file(), stat, true).expect("hashes");
-        assert!(resolver.exe_hash(file(), stat, true).expect("hashes").1);
+        resolver.exe_hash(&file(), stat, true).expect("hashes");
+        assert!(resolver.exe_hash(&file(), stat, true).expect("hashes").1);
     }
 
     #[test]

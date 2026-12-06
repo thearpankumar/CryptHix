@@ -27,7 +27,10 @@ pub const REQUEST_LEN: usize = 5;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ProcFile {
-    /// `exe`: the program file.
+    /// `exe`: the program file, opened for its place only (`O_PATH`): an open for reading would
+    /// call the `open` of its file system, which one that a user serves can hold for as long as
+    /// it likes, and the inspector answers one request at a time. The asker opens the file for
+    /// reading itself through the descriptor, where a stall waits one request.
     Exe,
     /// `environ`: the environment at the start.
     Environ,
@@ -82,11 +85,12 @@ impl ProcFile {
         }
     }
 
-    /// The only flags the file is ever opened with: read-only, or for its place alone.
+    /// The only flags the file is ever opened with: read-only, or for its place alone (the program
+    /// file and the input).
     #[must_use]
     pub const fn flags(self) -> OFlags {
         match self {
-            ProcFile::Fd0 => OFlags::PATH.union(OFlags::CLOEXEC),
+            ProcFile::Exe | ProcFile::Fd0 => OFlags::PATH.union(OFlags::CLOEXEC),
             _ => OFlags::RDONLY.union(OFlags::CLOEXEC),
         }
     }
@@ -192,7 +196,7 @@ impl Status {
 /// else. The pid is digits only, so the path cannot leave the process's folder.
 ///
 /// The open is the C library's, which passes exactly `O_RDONLY | O_CLOEXEC` (and `O_PATH` for the
-/// input's place): the inspector's filter allows no other flags, and `rustix` would add
+/// program file's and the input's place): the inspector's filter allows no other flags, and `rustix` would add
 /// `O_LARGEFILE` to them.
 ///
 /// # Errors
@@ -401,8 +405,34 @@ mod tests {
             assert!(flags.contains(OFlags::CLOEXEC));
             assert!(!flags.intersects(OFlags::from_bits_retain(libc::O_ACCMODE.cast_unsigned())));
             assert!(!flags.intersects(OFlags::CREATE | OFlags::TRUNC));
-            assert_eq!(flags.contains(OFlags::PATH), file == ProcFile::Fd0);
+            assert_eq!(
+                flags.contains(OFlags::PATH),
+                matches!(file, ProcFile::Exe | ProcFile::Fd0)
+            );
         }
+    }
+
+    /// The program file is asked for as a place: an open for reading calls the file system's own
+    /// `open`, which a FUSE or network file system that a user controls can hold for as long as
+    /// it likes, and the inspector answers one request at a time.
+    #[test]
+    fn the_program_file_is_opened_as_a_place_and_calls_no_open_of_its_file_system() {
+        let exe = open_proc(Request {
+            pid: std::process::id(),
+            file: ProcFile::Exe,
+        })
+        .expect("opens");
+        assert!(
+            rustix::fs::fcntl_getfl(&exe)
+                .expect("flags")
+                .contains(OFlags::PATH)
+        );
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            rustix::io::read(&exe, &mut byte),
+            Err(rustix::io::Errno::BADF),
+            "a place cannot be read"
+        );
     }
 
     /// An inspector thread that opens `/dev/null` for any request, and the asker's end.
