@@ -740,6 +740,75 @@ fn learning_starts_at_unlock_and_an_exception_needs_presence_and_survives_a_relo
     assert_eq!(int(&again, "exceptions"), 1);
 }
 
+/// The playbook's user-facing requests through the real daemon: the status shows no frozen scope
+/// at the start, and an unfreeze and a `guard.toml` change are refused from a sender that is not
+/// the installed command line on a terminal, with a wrong or a right passphrase (A8, W29). The
+/// accepting paths run against the real decider, presence gate and log in `prompts_flow.rs`.
+#[test]
+fn guard_status_unfreeze_and_config_through_the_daemon_are_refused_from_a_test_sender() {
+    use crypthix_api::json::Value;
+    use rustix::fd::AsFd;
+
+    if !common::can_run(
+        "guard_status_unfreeze_and_config_through_the_daemon_are_refused_from_a_test_sender",
+    ) {
+        return;
+    }
+    let env = make_store("playbook", me());
+    let daemon = spawn(&env);
+    let mut client = connect(&daemon);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let status = client.call(&Request::GuardStatus, &[]).expect("answers");
+    assert!(status.ok, "{status:?}");
+    if let Some(Value::Str(scopes)) = status.fields.get("scopes") {
+        assert!(!scopes.contains("freeze"), "nothing is frozen: {scopes}");
+    }
+    let wrong = || common::credential("not the passphrase");
+    let right = || common::credential(PASSPHRASE);
+    let unfreeze = Request::GuardUnfreeze {
+        scope: None,
+        polkit: false,
+    };
+    let refused = client.call(&unfreeze, &[wrong().as_fd()]).expect("answers");
+    assert!(!refused.ok && refused.code == "refused", "{refused:?}");
+    let config = |text: &str| Request::GuardConfig {
+        text: text.to_owned(),
+        polkit: false,
+    };
+    let refused = client
+        .call(
+            &config("[playbook]\nfreeze_score = 260\n"),
+            &[wrong().as_fd()],
+        )
+        .expect("answers");
+    assert!(!refused.ok && refused.code == "refused", "{refused:?}");
+    let bad = client
+        .call(
+            &config("[playbook]\nfreeze_score = 0\n"),
+            &[right().as_fd()],
+        )
+        .expect("answers");
+    assert!(!bad.ok, "a text that does not read is refused: {bad:?}");
+    // The right passphrase from a test is still not the installed command line on a terminal:
+    // the sender check comes first, so nothing is logged and nothing is lifted.
+    let done = client
+        .call(
+            &config("[playbook]\nfreeze_score = 260\n"),
+            &[right().as_fd()],
+        )
+        .expect("answers");
+    assert!(!done.ok && done.code == "refused", "{done:?}");
+    let log = client.call(&Request::Log, &[]).expect("answers");
+    let Value::Str(lines) = &log.fields["lines"] else {
+        panic!("{log:?}");
+    };
+    assert!(!lines.contains("guard-settings"), "{lines}");
+    assert!(client.call(&Request::Lock, &[]).expect("answers").ok);
+    assert!(unlock(&mut client, PASSPHRASE).ok);
+    let status = client.call(&Request::GuardStatus, &[]).expect("answers");
+    assert!(status.ok, "{status:?}");
+}
+
 /// With enough real files the daemon places canaries and tells the decider's guard where they
 /// are, and a put and a get of real files through the API score nothing (A6, A7). That a touch of
 /// a canary alerts is shown at the decider's side (the admin tests): the paths of the canaries
