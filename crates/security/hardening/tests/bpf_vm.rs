@@ -377,9 +377,17 @@ fn sleeper(scene: &Scene, exe: &Path, uid: u32, extra: &str) -> Sleeper {
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file = scene.dir.join(format!("run/sleeper{n}"));
     let spec = format!("sleep {} {extra}", file.display());
-    let child = actor_command(exe, spec.trim_end(), Some(uid), None)
-        .spawn()
-        .expect("starts");
+    // The daemon starts as its user, as the daemon's service does, and not as root that drops
+    // to it afterwards: the exec record names the user the exec was made by, which is what
+    // tells the daemon's own records from the rest. The others drop to their user after the exec.
+    let mut command = if uid == DAEMON_UID {
+        let mut command = actor_command(exe, spec.trim_end(), None, None);
+        std::os::unix::process::CommandExt::uid(&mut command, uid);
+        command
+    } else {
+        actor_command(exe, spec.trim_end(), Some(uid), None)
+    };
+    let child = command.spawn().expect("starts");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(text) = fs::read_to_string(&file) {
@@ -677,6 +685,34 @@ fn vm_guard_refuses_shard_opens_and_injection_and_lets_the_daemon_work() {
         guard.exec_record(1, 1).expect("reads").is_none(),
         "no record for a process that is not protected"
     );
+
+    // The daemon's own record is in a map of its own, which a loop of execs by another user
+    // cannot evict (M-20, R-133): more execs than the table of other records holds (the oldest of those go, as a bounded table must).
+    println!("daemon records");
+    let daemon_pid = u32::try_from(daemon.pid).expect("pid");
+    let stat = fs::read_to_string(format!("/proc/{daemon_pid}/stat")).expect("stat");
+    let daemon_ticks: u64 = stat
+        .rsplit_once(") ")
+        .expect("stat shape")
+        .1
+        .split(' ')
+        .nth(19)
+        .and_then(|t| t.parse().ok())
+        .expect("start time");
+    let before = guard
+        .exec_record(daemon_pid, daemon_ticks)
+        .expect("reads")
+        .expect("the daemon's exec left a record");
+    assert_eq!(before.kind, u32::from(KIND_DAEMON));
+    assert_eq!(before.uid, DAEMON_UID, "made by the daemon's user");
+    for _ in 0..4_300 {
+        run(&scene.allowed_exe, "open /nonexistent", Some(HUMAN));
+    }
+    let after = guard
+        .exec_record(daemon_pid, daemon_ticks)
+        .expect("reads")
+        .expect("the daemon's record is still there after a flood of execs by another user");
+    assert_eq!(after, before);
 
     // The heartbeat sees a whole guard, then a missing pin.
     println!("heartbeat");
