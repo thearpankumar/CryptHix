@@ -11,9 +11,12 @@ use std::path::PathBuf;
 use common::{TestClock, open, publish_one};
 use crypthix_bus::{Bus, BusError, QueueFs, RealQueueFs};
 
-/// A fresh empty folder under the target directory (on disk, not in RAM).
+/// A fresh empty folder under the target directory (on disk, not in RAM). The process number is
+/// in the name, so two runs of this file at once (two `cargo test` commands on one target
+/// directory) never remove each other's folders.
 fn folder(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("queue-{name}"));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("queue-{name}-{}", std::process::id()));
     drop(fs::remove_dir_all(&dir));
     fs::create_dir_all(&dir).expect("makes the folder");
     dir

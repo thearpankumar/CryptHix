@@ -3,7 +3,7 @@
 //! There is no plain `http` in this module and none anywhere in the sender: a notice is signed,
 //! not secret-free, so the transport must be TLS with the certificate checked (M4, T-59).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// The longest URL accepted.
 pub const MAX_URL_LEN: usize = 2_048;
@@ -50,32 +50,69 @@ pub enum AddrPolicy {
     WithLoopback,
 }
 
-/// Whether the sender may connect to `ip`. An IPv4 address inside an IPv6 one is judged as the
-/// IPv4 address.
+/// Whether the sender may connect to `ip`. An IPv4 address carried inside an IPv6 one (mapped,
+/// compatible, NAT64 `64:ff9b::/96` or 6to4 `2002::/16`) is judged as that IPv4 address too, so
+/// no wrapping reaches what the plain address cannot (T-212).
 #[must_use]
 pub fn addr_allowed(ip: IpAddr, policy: AddrPolicy) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let loopback_ok = policy == AddrPolicy::WithLoopback && v4.is_loopback();
-            let link_local = v4.octets()[..2] == [169, 254];
-            loopback_ok
-                || !(v4.is_loopback()
-                    || link_local
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-                    || v4.is_broadcast())
-        }
+        IpAddr::V4(v4) => v4_allowed(v4, policy),
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return addr_allowed(IpAddr::V4(v4), policy);
+            if embedded_v4(v6).is_some_and(|v4| !v4_allowed(v4, policy)) {
+                return false;
             }
             let loopback_ok = policy == AddrPolicy::WithLoopback && v6.is_loopback();
-            // fe80::/10 is link-local.
-            let link_local = v6.segments()[0] & 0xffc0 == 0xfe80;
+            let segments = v6.segments();
+            // fe80::/10 is link-local; 64:ff9b:1::/48 is NAT64 local use, whose embedded address
+            // sits where it depends on the prefix; fd00:ec2::/32 is AWS's metadata range.
+            let link_local = segments[0] & 0xffc0 == 0xfe80;
+            let nat64_local = segments[..3] == [0x64, 0xff9b, 1];
+            let aws_metadata = segments[..2] == [0xfd00, 0x0ec2];
             loopback_ok
-                || !(v6.is_loopback() || link_local || v6.is_unspecified() || v6.is_multicast())
+                || !(v6.is_loopback()
+                    || link_local
+                    || nat64_local
+                    || aws_metadata
+                    || v6.is_unspecified()
+                    || v6.is_multicast())
         }
     }
+}
+
+fn v4_allowed(v4: Ipv4Addr, policy: AddrPolicy) -> bool {
+    let loopback_ok = policy == AddrPolicy::WithLoopback && v4.is_loopback();
+    let octets = v4.octets();
+    // 169.254.0.0/16 is link-local (the cloud metadata address); 0.0.0.0/8 is "this network";
+    // the two others are the metadata addresses of Alibaba Cloud and the Azure wire server.
+    let link_local = octets[..2] == [169, 254];
+    let metadata = octets == [100, 100, 100, 200] || octets == [168, 63, 129, 16];
+    loopback_ok
+        || !(v4.is_loopback()
+            || link_local
+            || octets[0] == 0
+            || metadata
+            || v4.is_multicast()
+            || v4.is_broadcast())
+}
+
+/// The IPv4 address an IPv6 one carries, if it is one of the forms that carry one.
+fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    if v6.is_loopback() || v6.is_unspecified() {
+        return None;
+    }
+    let s = v6.segments();
+    let low = |a: u16, b: u16| {
+        let [a1, a2] = a.to_be_bytes();
+        let [b1, b2] = b.to_be_bytes();
+        Ipv4Addr::new(a1, a2, b1, b2)
+    };
+    if s[..6] == [0; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(low(s[6], s[7]));
+    }
+    (s[0] == 0x2002).then(|| low(s[1], s[2]))
 }
 
 fn host_is_a_name(host: &str) -> bool {
@@ -232,6 +269,15 @@ mod tests {
             "https://255.255.255.255/",
             "https://[::ffff:127.0.0.1]/",
             "https://[::ffff:169.254.169.254]/",
+            "https://[64:ff9b::a9fe:a9fe]/",
+            "https://[64:ff9b::7f00:1]/",
+            "https://[64:ff9b:1::1]/",
+            "https://[2002:a9fe:a9fe::1]/",
+            "https://[::a9fe:a9fe]/",
+            "https://[fd00:ec2::254]/",
+            "https://100.100.100.200/",
+            "https://168.63.129.16/",
+            "https://0.1.2.3/",
         ] {
             assert_eq!(parse_https_url(url, NET), Err(UrlError::Address), "{url}");
         }
@@ -273,5 +319,17 @@ mod tests {
             ip("::ffff:169.254.169.254"),
             AddrPolicy::WithLoopback
         ));
+        // A wrapped address is judged as the address inside, and a wrapped public one is fine.
+        assert!(addr_allowed(ip("64:ff9b::5db8:d822"), NET), "93.184.216.34");
+        assert!(addr_allowed(ip("2002:5db8:d822::1"), NET), "93.184.216.34");
+        assert!(
+            addr_allowed(ip("100.64.0.1"), NET),
+            "tailnet addresses are allowed"
+        );
+        assert!(!addr_allowed(ip("64:ff9b::7f00:1"), AddrPolicy::Internet));
+        assert!(
+            !addr_allowed(ip("64:ff9b::a9fe:a9fe"), AddrPolicy::WithLoopback),
+            "link-local stays refused where loopback is allowed"
+        );
     }
 }

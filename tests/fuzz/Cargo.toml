@@ -353,3 +353,17 @@ path = "fuzz_targets/admin_details.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "notice_decode"
+path = "fuzz_targets/notice_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webhook_text"
+path = "fuzz_targets/webhook_text.rs"
+test = false
+doc = false
+bench = false

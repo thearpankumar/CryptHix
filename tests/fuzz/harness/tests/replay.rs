@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 47] = [
+const MIN_SEEDS: [(&str, usize); 49] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -111,6 +111,10 @@ const MIN_SEEDS: [(&str, usize); 47] = [
     // `guard.toml`: every key, each bound at its value and one over, the mistakes, and the file
     // at its size limit and one byte over.
     ("guard_toml", 16),
+    // The webhook sender's stored notice, URL, status line and signature headers have no vector
+    // files: `tests/webhook_replay.rs` gives them their own inputs, at their limits and one over.
+    ("notice_decode", 0),
+    ("webhook_text", 0),
 ];
 
 #[test]

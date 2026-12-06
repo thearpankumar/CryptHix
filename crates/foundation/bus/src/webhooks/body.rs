@@ -73,15 +73,13 @@ mod tests {
     use super::*;
 
     fn notice() -> Notice {
-        let mut notice = Notice {
+        Notice {
             kind: NoticeKind::IncidentOpened,
             time: 1_700_000_000,
             count: 5,
             programs: vec![[0xab; 32]],
             incident: Some(42),
-        };
-        notice.count = 5;
-        notice
+        }
     }
 
     #[test]

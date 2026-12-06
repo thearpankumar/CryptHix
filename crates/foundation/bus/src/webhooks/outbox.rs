@@ -103,10 +103,21 @@ pub enum Outcome {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NotQueued;
 
+/// Who publishes to whom, and at which epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Route {
+    /// The publisher.
+    pub sender: SenderId,
+    /// The one who takes the notices off the queue.
+    pub recipient: SenderId,
+    /// The epoch the jobs are published at.
+    pub epoch: Epoch,
+}
+
 /// The outbox of one destination.
 pub struct Outbox {
     bus: Box<dyn Bus>,
-    route: (SenderId, SenderId, Epoch),
+    route: Route,
     policy: RetryPolicy,
     state: Mutex<State>,
 }
@@ -128,14 +139,10 @@ struct Head {
 impl Outbox {
     /// An outbox over `bus`, publishing from `sender` to `recipient` at `epoch`.
     #[must_use]
-    pub fn new(
-        bus: Box<dyn Bus>,
-        (sender, recipient, epoch): (SenderId, SenderId, Epoch),
-        policy: RetryPolicy,
-    ) -> Self {
+    pub fn new(bus: Box<dyn Bus>, route: Route, policy: RetryPolicy) -> Self {
         Self {
             bus,
-            route: (sender, recipient, epoch),
+            route,
             policy,
             state: Mutex::new(State::default()),
         }
@@ -154,24 +161,40 @@ impl Outbox {
     ///
     /// [`NotQueued`] when the outbox is full or failed; the drop is counted.
     pub fn enqueue(&self, notice: &Notice) -> Result<(), NotQueued> {
-        let (sender, recipient, epoch) = self.route;
-        let payload = encode_notice(notice);
+        let result = self.publish(notice);
+        if result.is_err() {
+            // Full, or a queue that stopped after an I/O error: either way the notice is gone.
+            self.state().stats.dropped.full += 1;
+        }
+        result
+    }
+
+    /// Queues the notice about drops. A refusal is not counted as a drop, so telling the owner
+    /// of drops never makes more of them.
+    ///
+    /// # Errors
+    ///
+    /// [`NotQueued`] when the outbox is full or failed.
+    pub fn enqueue_report(&self, notice: &Notice) -> Result<(), NotQueued> {
+        self.publish(notice)
+    }
+
+    fn publish(&self, notice: &Notice) -> Result<(), NotQueued> {
+        let Route {
+            sender,
+            recipient,
+            epoch,
+        } = self.route;
+        let payload = encode_notice(notice).map_err(|_| NotQueued)?;
         let request = Publish::new(
             (sender, recipient),
             (JobKind::Alert, epoch),
             TTL_SECS,
             payload,
         );
-        let result = self.bus.publish(&[request]);
-        let mut state = self.state();
-        if result.is_ok() {
-            state.stats.queued += 1;
-            Ok(())
-        } else {
-            // Full, or a queue that stopped after an I/O error: either way the notice is gone.
-            state.stats.dropped.full += 1;
-            Err(NotQueued)
-        }
+        self.bus.publish(&[request]).map_err(|_| NotQueued)?;
+        self.state().stats.queued += 1;
+        Ok(())
     }
 
     /// The head, if it is due at `now`.
@@ -263,7 +286,7 @@ impl Outbox {
         self.state().stats
     }
 
-    /// The drops since the last call, once: the producer of the notice that tells the owner.
+    /// The drops since the last call, once: what the `outbox_drops` notice carries.
     #[must_use]
     pub fn take_drop_report(&self) -> u64 {
         let mut state = self.state();
@@ -273,26 +296,25 @@ impl Outbox {
         new
     }
 
-    /// The notice that tells the owner what was dropped since the last report, or `None`.
-    #[must_use]
-    pub fn drop_notice(&self, now: u64) -> Option<Notice> {
-        let count = self.take_drop_report();
-        (count > 0).then(|| {
-            let mut raw = RawEvent::new(NoticeKind::OutboxDrops, now);
-            raw.count = count;
-            redact(&raw)
-        })
+    /// Gives back `count` drops that [`take_drop_report`](Self::take_drop_report) handed out and
+    /// that no notice carried, so the next report tells them.
+    pub fn restore_drop_report(&self, count: u64) {
+        let mut state = self.state();
+        state.reported = state.reported.saturating_sub(count);
     }
 }
 
 /// The payload of a stored notice: a map `{1: kind, 2: time, 3: count, 4: [program hashes],
 /// 5: incident}`.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Never for a notice from [`redact`]: its program list is within the encoder's limits.
-#[must_use]
-pub fn encode_notice(notice: &Notice) -> Vec<u8> {
+/// A [`FormatError`] for a notice the encoder's limits do not hold, which a notice from
+/// [`redact`] never is: the outbox counts such a notice as dropped.
+pub fn encode_notice(notice: &Notice) -> Result<Vec<u8>, FormatError> {
+    if notice.programs.len() > MAX_PROGRAMS {
+        return Err(FormatError::Limit);
+    }
     let mut encoder = Encoder::new();
     let written = encoder.map(|map| {
         map.entry(1, |e| {
@@ -323,9 +345,7 @@ pub fn encode_notice(notice: &Notice) -> Vec<u8> {
         }
         Ok(())
     });
-    written
-        .and_then(|()| encoder.finish(&Limits::FORMAT_0))
-        .unwrap_or_default()
+    written.and_then(|()| encoder.finish(&Limits::FORMAT_0))
 }
 
 /// The notice of a stored payload.

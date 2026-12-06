@@ -1,0 +1,146 @@
+//! Inputs for the `notice_decode` and `webhook_text` fuzz targets at the edges the parsers care
+//! about: a notice with eight and nine programs, a URL at its length bound and one over, the
+//! hosts of the cloud metadata addresses in every wrapping, a status line at 8,192 and 8,193
+//! bytes and headers that verify (M4, M-161, T-212).
+
+use crypthix_bus::webhooks::body::hex;
+use crypthix_bus::webhooks::notice::{NoticeKind, RawEvent, redact};
+use crypthix_bus::webhooks::outbox::encode_notice;
+use crypthix_bus::webhooks::sign::sign;
+use crypthix_bus::webhooks::target::MAX_URL_LEN;
+use crypthix_bus::webhooks::transport::MAX_REPLY_LINE;
+use crypthix_crypto::key::MacKey;
+use crypthix_fuzz_harness::{notice_decode, notice_decode_accepts, webhook_text};
+
+fn text(selector: u8, body: &[u8]) -> Vec<u8> {
+    [&[selector][..], body].concat()
+}
+
+#[test]
+fn stored_notices_of_every_kind_and_at_the_program_bound() {
+    for code in 1..=12u64 {
+        let kind = NoticeKind::from_code(code).expect("a kind");
+        let mut raw = RawEvent::new(kind, 1_700_000_000);
+        raw.count = code * 1_000_000;
+        raw.incident = (code % 2 == 0).then_some(code);
+        let bytes = encode_notice(&redact(&raw)).expect("encodes");
+        assert!(notice_decode_accepts(&bytes));
+        notice_decode(&bytes);
+        for bit in 0..bytes.len() * 8 {
+            let mut flipped = bytes.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            notice_decode(&flipped);
+        }
+    }
+    // Eight programs decode, nine are over the bound; both go through the target.
+    let with = |count: usize| {
+        let mut payload = vec![0xa4, 0x01, 0x01, 0x02, 0x00, 0x03, 0x00, 0x04];
+        payload.push(0x80 + u8::try_from(count).expect("small"));
+        for _ in 0..count {
+            payload.extend_from_slice(&[0x58, 0x20]);
+            payload.extend_from_slice(&[1; 32]);
+        }
+        payload
+    };
+    assert!(notice_decode_accepts(&with(8)));
+    assert!(!notice_decode_accepts(&with(9)));
+    notice_decode(&with(8));
+    notice_decode(&with(9));
+    for junk in [&[][..], &[0xff; 40], &[0xa0], &[0x01]] {
+        notice_decode(junk);
+    }
+}
+
+#[test]
+fn urls_at_their_bound_and_the_hidden_forms_of_forbidden_addresses() {
+    let exact = format!("https://example.org/{}", "a".repeat(MAX_URL_LEN - 20));
+    assert_eq!(exact.len(), MAX_URL_LEN);
+    for url in [
+        exact.clone(),
+        format!("{exact}a"),
+        "https://example.org".into(),
+        "https://example.org:8443/a?b=c".into(),
+        "https://[2001:db8::1]:6514/".into(),
+        "https://10.1.2.3/".into(),
+        "https://127.0.0.1/".into(),
+        "https://169.254.169.254/".into(),
+        "https://[::ffff:169.254.169.254]/".into(),
+        "https://[64:ff9b::a9fe:a9fe]/".into(),
+        "https://[64:ff9b:1::1]/".into(),
+        "https://[2002:a9fe:a9fe::1]/".into(),
+        "https://[::a9fe:a9fe]/".into(),
+        "https://100.100.100.200/".into(),
+        "https://127.1/".into(),
+        "https://example.org/a b".into(),
+        "https://u:p@example.org/".into(),
+        "http://example.org/".into(),
+    ] {
+        webhook_text(&text(0, url.as_bytes()));
+    }
+    webhook_text(&text(0, &[0xff, 0xfe]));
+    webhook_text(&[0]);
+}
+
+#[test]
+fn status_lines_at_the_bound_and_one_over() {
+    let line = |length: usize| {
+        let mut bytes = b"HTTP/1.1 200 ".to_vec();
+        bytes.resize(length, b'a');
+        bytes.push(b'\n');
+        bytes
+    };
+    for body in [
+        line(MAX_REPLY_LINE - 1),
+        line(MAX_REPLY_LINE),
+        line(MAX_REPLY_LINE + 1),
+        vec![b'a'; MAX_REPLY_LINE * 2],
+        b"HTTP/1.1 204 No Content\r\nX: y\r\n\r\n".to_vec(),
+        b"HTTP/1.0 302 Found\n".to_vec(),
+        b"HTTP/1.1 099 x\n".to_vec(),
+        b"HTTP/1.1 200".to_vec(),
+        b"HTTP/2 200 OK\n".to_vec(),
+        Vec::new(),
+    ] {
+        webhook_text(&text(1, &body));
+    }
+}
+
+#[test]
+fn headers_that_verify_and_headers_that_nearly_do() {
+    let key = MacKey::from_bytes([0x44; 32]).expect("a key");
+    let id = [0x22; 16];
+    let body = b"{\"v\":1}";
+    let signed = sign(&key, &id, 1_700_000_000, body);
+    let wire = |id: &str, timestamp: &str, signature: &str, payload: &[u8]| {
+        let mut bytes = format!("{id}\n{timestamp}\n{signature}\n").into_bytes();
+        bytes.extend_from_slice(payload);
+        text(2, &bytes)
+    };
+    let good = wire(
+        &signed.id,
+        &signed.timestamp.to_string(),
+        &signed.signature,
+        body,
+    );
+    webhook_text(&good);
+    for bit in 0..good.len() * 8 {
+        let mut flipped = good.clone();
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        webhook_text(&flipped);
+    }
+    webhook_text(&wire(
+        &hex(&[0x23; 16]),
+        "1700000000",
+        &signed.signature,
+        body,
+    ));
+    webhook_text(&wire(&signed.id, "-1", &signed.signature, body));
+    webhook_text(&wire(
+        &signed.id,
+        "18446744073709551616",
+        &signed.signature,
+        body,
+    ));
+    webhook_text(&wire(&signed.id, "1700000000", "v1=", body));
+    webhook_text(&[2]);
+}

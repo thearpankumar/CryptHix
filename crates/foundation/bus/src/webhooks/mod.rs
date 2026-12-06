@@ -6,6 +6,7 @@
 //! [`body`] and signed by [`sign`] with the HMAC key of its destination.
 
 pub mod body;
+pub mod key;
 pub mod notice;
 pub mod outbox;
 pub mod sender;

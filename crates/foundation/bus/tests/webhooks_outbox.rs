@@ -4,10 +4,12 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{Shared, SimFs, TestClock, id, identity, open_with, recipient};
+use common::{Shared, SimFs, TestClock, id, open_with, recipient};
 use crypthix_bus::QueueLimits;
 use crypthix_bus::webhooks::notice::{Notice, NoticeKind, RawEvent, redact};
-use crypthix_bus::webhooks::outbox::{Outbox, Outcome, RetryPolicy, decode_notice, encode_notice};
+use crypthix_bus::webhooks::outbox::{
+    Outbox, Outcome, RetryPolicy, Route, decode_notice, encode_notice,
+};
 use crypthix_types::id::Epoch;
 
 fn notice(n: u64) -> Notice {
@@ -20,10 +22,13 @@ fn notice(n: u64) -> Notice {
 
 fn outbox(fs: &Arc<SimFs>, clock: &TestClock, limits: QueueLimits, policy: RetryPolicy) -> Outbox {
     let (queue, _) = open_with(Shared(fs.clone()), clock, limits).expect("opens");
-    let _ = identity();
     Outbox::new(
         Box::new(queue),
-        (id(0x51), recipient(), Epoch::try_new(1).expect("epoch")),
+        Route {
+            sender: id(0x51),
+            recipient: recipient(),
+            epoch: Epoch::try_new(1).expect("epoch"),
+        },
         policy,
     )
 }
@@ -39,9 +44,15 @@ fn policy() -> RetryPolicy {
 #[test]
 fn a_payload_round_trips_and_a_bad_one_is_refused_without_a_panic() {
     let n = notice(3);
-    assert_eq!(decode_notice(&encode_notice(&n)).expect("decodes"), n);
+    assert_eq!(
+        decode_notice(&encode_notice(&n).expect("encodes")).expect("decodes"),
+        n
+    );
     let bare = redact(&RawEvent::new(NoticeKind::Test, 9));
-    assert_eq!(decode_notice(&encode_notice(&bare)).expect("decodes"), bare);
+    assert_eq!(
+        decode_notice(&encode_notice(&bare).expect("encodes")).expect("decodes"),
+        bare
+    );
     // A kind outside the list, a short hash, nine hashes and a non-map are all refused.
     for bad in [
         vec![0xa1, 0x01, 0x18, 0x63],
@@ -75,6 +86,32 @@ fn a_payload_round_trips_and_a_bad_one_is_refused_without_a_panic() {
     };
     assert_eq!(decode_notice(&with(8)).expect("eight").programs.len(), 8);
     assert!(decode_notice(&with(9)).is_err());
+}
+
+#[test]
+fn a_notice_the_format_cannot_hold_is_refused_at_the_door_and_counted() {
+    // A notice with nine programs cannot come from `redact`, but a producer inside the crate
+    // could build one: it must not be queued as an empty payload that later reads as corrupt.
+    let mut big = notice(1);
+    big.programs = vec![[1; 32]; 9];
+    assert_eq!(
+        encode_notice(&big),
+        Err(crypthix_types::format_error::FormatError::Limit)
+    );
+    big.programs.truncate(8);
+    assert!(encode_notice(&big).is_ok());
+    let fs = Arc::new(SimFs::new());
+    let clock = TestClock::at(5_000);
+    let outbox = outbox(&fs, &clock, QueueLimits::new(16, 1 << 20, 4), policy());
+    let mut nine = notice(1);
+    nine.programs = vec![[1; 32]; 9];
+    assert!(outbox.enqueue(&nine).is_err());
+    let stats = outbox.stats();
+    assert_eq!(
+        (stats.queued, stats.dropped.full, stats.dropped.corrupt),
+        (0, 1, 0)
+    );
+    assert!(outbox.next(5_000).expect("reads").is_none());
 }
 
 #[test]
@@ -175,16 +212,39 @@ fn a_flood_fills_a_fixed_outbox_and_every_refusal_is_counted() {
     assert_eq!(first.notice.count, 0);
 }
 
-#[test]
-fn the_byte_bound_holds_too() {
+/// How many of the notices of [`notice`] (all of one size for a count under 24) an outbox
+/// holds with `max_bytes` of room.
+fn held_with(max_bytes: u64) -> u64 {
     let fs = Arc::new(SimFs::new());
     let clock = TestClock::at(5_000);
-    let outbox = outbox(&fs, &clock, QueueLimits::new(1_000, 3_000, 4), policy());
-    for n in 0..100 {
+    let outbox = outbox(&fs, &clock, QueueLimits::new(1_000, max_bytes, 4), policy());
+    for n in 0..20 {
         let _ = outbox.enqueue(&notice(n));
     }
     let stats = outbox.stats();
-    assert!(stats.queued < 100 && stats.dropped.full == 100 - stats.queued);
+    assert_eq!(
+        stats.queued + stats.dropped.full,
+        20,
+        "every notice is counted"
+    );
+    stats.queued
+}
+
+#[test]
+fn the_byte_bound_holds_at_exactly_its_value_and_one_below() {
+    // The size of one job, found by asking for the least room that holds one.
+    let one = (1..2_000)
+        .find(|room| held_with(*room) == 1)
+        .expect("a size");
+    assert_eq!(held_with(one - 1), 0);
+    for jobs in [2, 5, 19] {
+        assert_eq!(held_with(jobs * one), jobs, "room for exactly {jobs}");
+        assert_eq!(
+            held_with(jobs * one - 1),
+            jobs - 1,
+            "one byte short of {jobs}"
+        );
+    }
 }
 
 #[test]
@@ -209,22 +269,22 @@ fn outbox_again(fs: &Arc<SimFs>, clock: &TestClock) -> Outbox {
 }
 
 #[test]
-fn drops_become_one_notice_that_carries_only_the_count() {
+fn drops_are_counted_by_cause_and_reported_once() {
     let fs = Arc::new(SimFs::new());
     let clock = TestClock::at(5_000);
     let outbox = outbox(&fs, &clock, QueueLimits::new(2, 1 << 20, 4), policy());
-    assert!(
-        outbox.drop_notice(5_000).is_none(),
+    assert_eq!(
+        outbox.take_drop_report(),
+        0,
         "nothing dropped, nothing said"
     );
     for n in 0..5 {
         let _ = outbox.enqueue(&notice(n));
     }
-    let said = outbox.drop_notice(5_001).expect("three were dropped");
-    assert_eq!(
-        (said.kind, said.count, said.time),
-        (NoticeKind::OutboxDrops, 3, 5_001)
-    );
-    assert!(said.programs.is_empty() && said.incident.is_none());
-    assert!(outbox.drop_notice(5_002).is_none(), "said once");
+    assert_eq!(outbox.take_drop_report(), 3);
+    assert_eq!(outbox.take_drop_report(), 0, "said once");
+    // A report that no notice carried is given back and told with the next drops.
+    let _ = outbox.enqueue(&notice(9));
+    outbox.restore_drop_report(3);
+    assert_eq!(outbox.take_drop_report(), 4);
 }

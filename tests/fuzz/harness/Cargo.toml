@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 arbitrary = "1.5.0"
 crypthix-api = { version = "0.0.0", path = "../../../crates/access/api" }
-crypthix-bus = { version = "0.0.0", path = "../../../crates/foundation/bus" }
+crypthix-bus = { version = "0.0.0", path = "../../../crates/foundation/bus", features = ["webhooks"] }
 crypthix-cli = { version = "0.0.0", path = "../../../apps/crypthix-cli" }
 crypthix-core = { version = "0.0.0", path = "../../../crates/engine/core", features = ["vectors"] }
 crypthix-crypto = { path = "../../../crates/foundation/crypto", features = ["vectors"] }

@@ -1,57 +1,37 @@
 //! The sender against a TLS server started on loopback by the test. Nothing leaves the machine.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crypthix_bus::webhooks::body::{Format, render};
 use crypthix_bus::webhooks::notice::{NoticeKind, RawEvent, redact};
-use crypthix_bus::webhooks::sign::{sign, verify};
+use crypthix_bus::webhooks::sign::{Window, sign, verify};
 use crypthix_bus::webhooks::target::{AddrPolicy, Target, parse_https_url};
-use crypthix_bus::webhooks::transport::{Request, SendError, Timeouts, TlsTrust, send};
+use crypthix_bus::webhooks::transport::{
+    Limits, MAX_REPLY_LINE, Request, SendError, Timeouts, TlsTrust, send,
+};
 use crypthix_crypto::key::MacKey;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use crypthix_crypto::tls::test_support::TestPki;
 
-struct Pki {
-    ca: CertificateDer<'static>,
-    leaf: CertificateDer<'static>,
-    leaf_key: Vec<u8>,
+fn pki(names: &[&str], with_ip: bool) -> TestPki {
+    TestPki::new(names, with_ip)
 }
 
-fn pki(names: &[&str], with_ip: bool) -> Pki {
-    let ca_key = KeyPair::generate().expect("key");
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("params");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "test ca");
-    let ca = ca_params.self_signed(&ca_key).expect("ca");
-    let issuer = rcgen::Issuer::new(ca_params, ca_key);
-    let leaf_key = KeyPair::generate().expect("key");
-    let mut params =
-        CertificateParams::new(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>())
-            .expect("params");
-    if with_ip {
-        params
-            .subject_alt_names
-            .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    }
-    let leaf = params.signed_by(&leaf_key, &issuer).expect("leaf");
-    Pki {
-        ca: ca.der().clone(),
-        leaf: leaf.der().clone(),
-        leaf_key: leaf_key.serialize_der(),
-    }
+fn roots(pki: &TestPki) -> TlsTrust {
+    TlsTrust::with_roots(&[pki.ca()]).expect("roots")
 }
 
 #[derive(Clone, Copy)]
 enum Reply {
     Status(&'static str),
+    /// A status line of exactly this many bytes before its newline.
+    Line(usize),
+    /// One byte of a line that never ends, every 100 ms, for ten seconds.
+    Drip,
     NoNewline,
     Silent,
     PlainText,
@@ -63,21 +43,10 @@ struct Server {
     connections: Arc<AtomicUsize>,
 }
 
-#[expect(deprecated, reason = "the ring provider, as the sender uses")]
-fn serve(pki: &Pki, reply: Reply) -> Server {
+fn serve(pki: &TestPki, reply: Reply) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
     let port = listener.local_addr().expect("addr").port();
-    let config = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![pki.leaf.clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.leaf_key.clone())),
-            )
-            .expect("cert"),
-    );
+    let pki = pki.clone();
     let (tx, seen) = mpsc::channel();
     let connections = Arc::new(AtomicUsize::new(0));
     let counter = connections.clone();
@@ -90,10 +59,9 @@ fn serve(pki: &Pki, reply: Reply) -> Server {
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
                 continue;
             }
-            let Ok(connection) = ServerConnection::new(config.clone()) else {
+            let Ok(mut tls) = pki.accept(stream) else {
                 continue;
             };
-            let mut tls = StreamOwned::new(connection, stream);
             let mut request = Vec::new();
             let mut chunk = [0u8; 4096];
             while !complete(&request) {
@@ -111,6 +79,20 @@ fn serve(pki: &Pki, reply: Reply) -> Server {
                     let _ = tls.write_all(
                         format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
                     );
+                }
+                Reply::Line(length) => {
+                    let mut line = b"HTTP/1.1 200 ".to_vec();
+                    line.resize(length, b'a');
+                    line.push(b'\n');
+                    let _ = tls.write_all(&line);
+                }
+                Reply::Drip => {
+                    for _ in 0..100 {
+                        if tls.write_all(b"a").and_then(|()| tls.flush()).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
                 Reply::NoNewline => {
                     let junk = vec![b'a'; 1 << 20];
@@ -148,14 +130,15 @@ fn notice_body() -> Vec<u8> {
     render(&redact(&raw), &[5; 16], Format::Generic)
 }
 
-fn fast() -> (AddrPolicy, Timeouts) {
-    (
-        AddrPolicy::WithLoopback,
-        Timeouts {
+fn fast() -> Limits {
+    Limits {
+        policy: AddrPolicy::WithLoopback,
+        timeouts: Timeouts {
             connect: Duration::from_secs(2),
             io: Duration::from_millis(300),
+            total: Duration::from_secs(5),
         },
-    )
+    }
 }
 
 fn post(port: u16, trust: &TlsTrust, key: &MacKey) -> Result<u16, SendError> {
@@ -171,7 +154,7 @@ fn post_to(
     target: &Target,
     trust: &TlsTrust,
     key: &MacKey,
-    limits: (AddrPolicy, Timeouts),
+    limits: Limits,
 ) -> Result<u16, SendError> {
     let body = notice_body();
     let headers = sign(key, &[5; 16], 1_700_000_000, &body);
@@ -191,7 +174,7 @@ fn a_signed_notice_arrives_whole_over_a_checked_tls_connection() {
     let pki = pki(&["localhost"], true);
     let server = serve(&pki, Reply::Status("204 No Content"));
     let key = MacKey::random().expect("key");
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     assert_eq!(post(server.port, &trust, &key), Ok(204));
     let request = String::from_utf8(
         server
@@ -224,7 +207,15 @@ fn a_signed_notice_arrives_whole_over_a_checked_tls_connection() {
     )
     .expect("headers parse");
     assert_eq!(
-        verify(&key, &received, body.as_bytes(), (1_700_000_010, 300)),
+        verify(
+            &key,
+            &received,
+            body.as_bytes(),
+            Window {
+                now: 1_700_000_010,
+                tolerance_secs: 300
+            }
+        ),
         Ok(())
     );
     assert!(!body.contains('/'), "no path in a body");
@@ -235,7 +226,7 @@ fn a_certificate_from_another_authority_is_refused_before_any_request() {
     let server_pki = pki(&["localhost"], true);
     let other = pki(&["localhost"], true);
     let server = serve(&server_pki, Reply::Status("200 OK"));
-    let trust = TlsTrust::with_roots(vec![other.ca.clone()]).expect("roots");
+    let trust = roots(&other);
     let key = MacKey::random().expect("key");
     assert_eq!(post(server.port, &trust, &key), Err(SendError::Tls));
     assert!(
@@ -262,7 +253,7 @@ fn the_web_pki_roots_do_not_trust_a_private_authority() {
 fn a_certificate_for_another_name_is_refused() {
     let pki = pki(&["other.example.org"], false);
     let server = serve(&pki, Reply::Status("200 OK"));
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     let key = MacKey::random().expect("key");
     assert_eq!(post(server.port, &trust, &key), Err(SendError::Tls));
 }
@@ -271,7 +262,7 @@ fn a_certificate_for_another_name_is_refused() {
 fn plain_text_where_tls_was_expected_is_a_tls_error() {
     let pki = pki(&["localhost"], true);
     let server = serve(&pki, Reply::PlainText);
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     let key = MacKey::random().expect("key");
     assert_eq!(post(server.port, &trust, &key), Err(SendError::Tls));
 }
@@ -283,7 +274,7 @@ fn a_redirect_is_a_failure_and_is_not_followed() {
         &pki,
         Reply::Status("302 Found\r\nLocation: https://127.0.0.1:1/"),
     );
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     let key = MacKey::random().expect("key");
     assert_eq!(post(server.port, &trust, &key), Err(SendError::Status(302)));
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
@@ -293,7 +284,7 @@ fn a_redirect_is_a_failure_and_is_not_followed() {
 fn a_server_error_is_its_status_and_nothing_else() {
     let pki = pki(&["localhost"], true);
     let server = serve(&pki, Reply::Status("500 Internal Server Error"));
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     let key = MacKey::random().expect("key");
     assert_eq!(post(server.port, &trust, &key), Err(SendError::Status(500)));
 }
@@ -302,7 +293,7 @@ fn a_server_error_is_its_status_and_nothing_else() {
 fn a_reply_that_never_ends_its_first_line_is_cut_at_the_bound() {
     let pki = pki(&["localhost"], true);
     let server = serve(&pki, Reply::NoNewline);
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     let key = MacKey::random().expect("key");
     assert_eq!(post(server.port, &trust, &key), Err(SendError::Reply));
 }
@@ -311,7 +302,7 @@ fn a_reply_that_never_ends_its_first_line_is_cut_at_the_bound() {
 fn a_server_that_stays_silent_ends_at_the_io_limit() {
     let pki = pki(&["localhost"], true);
     let server = serve(&pki, Reply::Silent);
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     let key = MacKey::random().expect("key");
     assert_eq!(post(server.port, &trust, &key), Err(SendError::Io));
 }
@@ -320,7 +311,7 @@ fn a_server_that_stays_silent_ends_at_the_io_limit() {
 fn the_internet_policy_never_dials_loopback_even_when_the_url_got_through() {
     let pki = pki(&["localhost"], true);
     let server = serve(&pki, Reply::Status("200 OK"));
-    let trust = TlsTrust::with_roots(vec![pki.ca.clone()]).expect("roots");
+    let trust = roots(&pki);
     let key = MacKey::random().expect("key");
     // The URL was accepted under the loopback policy (as a test would), the send is not.
     let target = parse_https_url(
@@ -328,9 +319,12 @@ fn the_internet_policy_never_dials_loopback_even_when_the_url_got_through() {
         AddrPolicy::WithLoopback,
     )
     .expect("url");
-    let (_, timeouts) = fast();
+    let limits = Limits {
+        policy: AddrPolicy::Internet,
+        ..fast()
+    };
     assert_eq!(
-        post_to(&target, &trust, &key, (AddrPolicy::Internet, timeouts)),
+        post_to(&target, &trust, &key, limits),
         Err(SendError::Address)
     );
     assert_eq!(
@@ -345,17 +339,57 @@ fn a_name_that_resolves_to_loopback_is_refused_by_the_internet_policy() {
     // `localhost` resolves to 127.0.0.1 or ::1: every address is refused, so nothing is dialled.
     let target = parse_https_url("https://localhost:9/", AddrPolicy::Internet).expect("a name");
     let key = MacKey::random().expect("key");
-    let (_, timeouts) = fast();
+    let limits = Limits {
+        policy: AddrPolicy::Internet,
+        ..fast()
+    };
     assert_eq!(
-        post_to(
-            &target,
-            &TlsTrust::web_pki(),
-            &key,
-            (AddrPolicy::Internet, timeouts)
-        ),
+        post_to(&target, &TlsTrust::web_pki(), &key, limits),
         Err(SendError::Address)
     );
 }
 
-#[allow(dead_code, reason = "the stream type is named for the server above")]
-fn _unused(_: TcpStream) {}
+#[test]
+fn a_status_line_is_read_at_exactly_the_bound_and_refused_one_byte_above() {
+    for (length, expected) in [
+        (MAX_REPLY_LINE - 1, Ok(200)),
+        (MAX_REPLY_LINE, Ok(200)),
+        (MAX_REPLY_LINE + 1, Err(SendError::Reply)),
+    ] {
+        let pki = pki(&["localhost"], true);
+        let server = serve(&pki, Reply::Line(length));
+        let key = MacKey::random().expect("key");
+        assert_eq!(post(server.port, &roots(&pki), &key), expected, "{length}");
+    }
+}
+
+#[test]
+fn a_server_that_drips_one_byte_at_a_time_ends_at_the_total_limit() {
+    // Each byte arrives inside the 300 ms read limit, so only the limit on the whole send
+    // can end this one (R-151).
+    let pki = pki(&["localhost"], true);
+    let server = serve(&pki, Reply::Drip);
+    let key = MacKey::random().expect("key");
+    let limits = Limits {
+        timeouts: Timeouts {
+            total: Duration::from_millis(1_200),
+            ..fast().timeouts
+        },
+        ..fast()
+    };
+    let target = parse_https_url(
+        &format!("https://127.0.0.1:{}/", server.port),
+        AddrPolicy::WithLoopback,
+    )
+    .expect("url");
+    let started = Instant::now();
+    assert_eq!(
+        post_to(&target, &roots(&pki), &key, limits),
+        Err(SendError::Io)
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(1_000) && took < Duration::from_millis(2_500),
+        "ended at {took:?}"
+    );
+}

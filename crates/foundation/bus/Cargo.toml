@@ -12,27 +12,18 @@ publish.workspace = true
 crypthix-crypto.workspace = true
 crypthix-types.workspace = true
 
-# TLS for the webhook sender (M4), behind the `webhooks` feature. rustls with the `ring`
-# provider and the compiled-in web PKI roots: no system certificate store to read, so the
-# sender's Landlock rules grant no file. Their crypto crates are allowed to this crate's
-# dependencies only (deny.toml).
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-webpki-roots = { version = "1.0.12", optional = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] }
 
 [dev-dependencies]
-crypthix-crypto = { workspace = true, features = ["vectors"] }
+crypthix-crypto = { workspace = true, features = ["vectors", "test-tls"] }
 crypthix-testkit.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# Test certificates for the loopback server of the sender tests.
-rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [features]
 # Outbound notices: redaction, signing and the HTTPS sender (M4). Off in the default build.
-webhooks = ["dep:rustls", "dep:webpki-roots"]
+webhooks = ["crypthix-crypto/tls"]
 
 [lints]
 workspace = true
@@ -51,4 +42,12 @@ required-features = ["webhooks"]
 
 [[test]]
 name = "webhooks_outbox"
+required-features = ["webhooks"]
+
+[[test]]
+name = "webhooks_outbox_crash"
+required-features = ["webhooks"]
+
+[[test]]
+name = "webhooks_key"
 required-features = ["webhooks"]

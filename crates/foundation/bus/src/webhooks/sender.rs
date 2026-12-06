@@ -5,39 +5,41 @@ use crypthix_crypto::hmac::hmac_sha256;
 use crypthix_crypto::key::MacKey;
 
 use super::body::{Format, render};
-use super::notice::{RawEvent, redact};
+use super::notice::{Notice, NoticeKind, RawEvent, redact};
 use super::outbox::{Outbox, OutboxStats};
 use super::sign::sign;
-use super::target::{AddrPolicy, Target};
-use super::transport::{Request, Timeouts, TlsTrust, send};
+use super::target::Target;
+use super::transport::{Limits, Request, TlsTrust, send};
 
 /// The most notices one destination sends in one [`Sender::tick`], so one busy destination
 /// cannot hold up the others.
 pub const MAX_PER_TICK: usize = 64;
 
+/// Where a destination is and how it is written to.
+#[derive(Clone, Debug)]
+pub struct DestinationConfig {
+    /// The destination's ID, which its key is derived from.
+    pub id: [u8; 16],
+    /// Where the notices are posted.
+    pub target: Target,
+    /// The shape of the body.
+    pub format: Format,
+}
+
 /// One configured destination.
 pub struct Destination {
-    id: [u8; 16],
-    target: Target,
-    format: Format,
+    config: DestinationConfig,
     key: MacKey,
     trust: TlsTrust,
     outbox: Outbox,
 }
 
 impl Destination {
-    /// A destination: where, in which format, signed with `key`, trusting `trust`, queued in
-    /// `outbox`.
+    /// A destination: `config`, signed with `key`, trusting `trust`, queued in `outbox`.
     #[must_use]
-    pub fn new(
-        (id, target, format): ([u8; 16], Target, Format),
-        (key, trust): (MacKey, TlsTrust),
-        outbox: Outbox,
-    ) -> Self {
+    pub fn new(config: DestinationConfig, key: MacKey, trust: TlsTrust, outbox: Outbox) -> Self {
         Self {
-            id,
-            target,
-            format,
+            config,
             key,
             trust,
             outbox,
@@ -70,13 +72,13 @@ pub struct DestinationStatus {
 /// All destinations.
 pub struct Sender {
     destinations: Vec<Destination>,
-    limits: (AddrPolicy, Timeouts),
+    limits: Limits,
 }
 
 impl Sender {
     /// A sender for `destinations`, dialling under `limits`.
     #[must_use]
-    pub fn new(destinations: Vec<Destination>, limits: (AddrPolicy, Timeouts)) -> Self {
+    pub fn new(destinations: Vec<Destination>, limits: Limits) -> Self {
         Self {
             destinations,
             limits,
@@ -102,10 +104,40 @@ impl Sender {
     #[must_use]
     pub fn tick(&self, now: u64) -> TickReport {
         let mut report = TickReport::default();
+        self.report_drops(now);
         for destination in &self.destinations {
             self.tick_one(destination, now, &mut report);
         }
         report
+    }
+
+    /// Tells every destination what the outboxes dropped since the last tick, in one
+    /// `outbox_drops` notice with the total (M-162). The notice is queued without counting a
+    /// drop of its own, so a full outbox cannot make a drop of its drop notice forever; when no
+    /// destination takes it, the counts are given back and the next tick tells again.
+    fn report_drops(&self, now: u64) {
+        let counts: Vec<u64> = self
+            .destinations
+            .iter()
+            .map(|destination| destination.outbox.take_drop_report())
+            .collect();
+        let total: u64 = counts.iter().sum();
+        if total == 0 {
+            return;
+        }
+        let mut raw = RawEvent::new(NoticeKind::OutboxDrops, now);
+        raw.count = total;
+        let notice = redact(&raw);
+        let took = self
+            .destinations
+            .iter()
+            .filter(|destination| destination.outbox.enqueue_report(&notice).is_ok())
+            .count();
+        if took == 0 {
+            for (destination, count) in self.destinations.iter().zip(counts) {
+                destination.outbox.restore_drop_report(count);
+            }
+        }
     }
 
     fn tick_one(&self, destination: &Destination, now: u64, report: &mut TickReport) {
@@ -118,11 +150,11 @@ impl Sender {
                     return;
                 }
             };
-            let id = notice_id(&destination.key, pending.sequence());
-            let body = render(&pending.notice, &id, destination.format);
+            let id = notice_id(&destination.key, pending.sequence(), &pending.notice);
+            let body = render(&pending.notice, &id, destination.config.format);
             let headers = sign(&destination.key, &id, now, &body);
             let request = Request {
-                target: &destination.target,
+                target: &destination.config.target,
                 headers: &headers,
                 body: &body,
             };
@@ -149,20 +181,70 @@ impl Sender {
         self.destinations
             .iter()
             .map(|destination| DestinationStatus {
-                id: destination.id,
+                id: destination.config.id,
                 stats: destination.outbox.stats(),
             })
             .collect()
     }
 }
 
-/// The id of a notice: the first 16 bytes of an HMAC of its sequence number under the
-/// destination's key, so it is unique in the outbox, the same at every try and not guessable.
-fn notice_id(key: &MacKey, sequence: u64) -> [u8; 16] {
+/// The id of a notice: the first 16 bytes of an HMAC under the destination's key of the notice's
+/// sequence number and of the notice itself, so it is the same at every try and after a restart,
+/// not guessable, and different for a different notice even where the queue took a sequence
+/// number again after a lost mark (R-31 (4), (8)): a receiver that remembers ids (R-149) never
+/// takes a new alert for the replay of an earlier one.
+fn notice_id(key: &MacKey, sequence: u64, notice: &Notice) -> [u8; 16] {
     let mut text = b"notice-id".to_vec();
     text.extend_from_slice(&sequence.to_be_bytes());
+    text.push(notice.kind.code());
+    text.extend_from_slice(&notice.time.to_be_bytes());
+    text.extend_from_slice(&notice.count.to_be_bytes());
+    for program in &notice.programs {
+        text.extend_from_slice(program);
+    }
+    text.extend_from_slice(&notice.incident.unwrap_or(u64::MAX).to_be_bytes());
     let tag = hmac_sha256(key, &text);
     let mut id = [0u8; 16];
     id.copy_from_slice(&tag.as_bytes()[..16]);
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(kind: NoticeKind, time: u64) -> Notice {
+        redact(&RawEvent::new(kind, time))
+    }
+
+    #[test]
+    fn an_id_is_stable_for_a_notice_and_differs_for_another_at_the_same_sequence() {
+        // The queue can give a sequence number again after a lost replay mark (R-31 (4), (8));
+        // a receiver that remembers ids must not take the new alert for the old one (R-149).
+        let key = MacKey::from_bytes([9; 32]).expect("key");
+        let freeze = notice(NoticeKind::FreezeVault, 1_700_000_000);
+        assert_eq!(notice_id(&key, 7, &freeze), notice_id(&key, 7, &freeze));
+        assert_ne!(
+            notice_id(&key, 7, &freeze),
+            notice_id(
+                &key,
+                7,
+                &notice(NoticeKind::EmergencyRotation, 1_700_000_000)
+            )
+        );
+        assert_ne!(
+            notice_id(&key, 7, &freeze),
+            notice_id(&key, 7, &notice(NoticeKind::FreezeVault, 1_700_000_001))
+        );
+        assert_ne!(notice_id(&key, 7, &freeze), notice_id(&key, 8, &freeze));
+        let mut counted = freeze.clone();
+        counted.count = 1;
+        assert_ne!(notice_id(&key, 7, &freeze), notice_id(&key, 7, &counted));
+        let mut with_incident = freeze.clone();
+        with_incident.incident = Some(1);
+        assert_ne!(
+            notice_id(&key, 7, &freeze),
+            notice_id(&key, 7, &with_incident)
+        );
+    }
 }

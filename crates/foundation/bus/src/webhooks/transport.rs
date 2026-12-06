@@ -6,14 +6,14 @@
 //! (`super::target::addr_allowed`), so a name that resolves to the cloud metadata address is
 //! refused whatever the URL said (T-59, M4).
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use crypthix_crypto::tls::TlsError;
+pub use crypthix_crypto::tls::{BadRoot, TlsTrust};
 
 use super::sign::SignedHeaders;
 use super::target::{AddrPolicy, Target, addr_allowed};
@@ -21,64 +21,17 @@ use super::target::{AddrPolicy, Target, addr_allowed};
 /// The longest status line and header line read from a reply.
 pub const MAX_REPLY_LINE: usize = 8 * 1024;
 
-/// Whom the sender trusts to vouch for a destination's certificate.
-#[derive(Clone)]
-pub struct TlsTrust(Arc<ClientConfig>);
-
-/// A root certificate that did not load.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct BadRoot;
-
-impl TlsTrust {
-    #[expect(
-        deprecated,
-        reason = "the ring provider has no post-quantum groups; the notices are redacted and signed, and R-148 records it"
-    )]
-    fn from_store(roots: RootCertStore) -> Self {
-        // The ring provider supports rustls's default protocol versions (TLS 1.2 and 1.3), and
-        // with no client certificate there is nothing else to fail.
-        let builder =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("the ring provider supports the default versions");
-        Self(Arc::new(
-            builder.with_root_certificates(roots).with_no_client_auth(),
-        ))
-    }
-
-    /// The web PKI roots compiled into the build.
-    #[must_use]
-    pub fn web_pki() -> Self {
-        Self::from_store(RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        })
-    }
-
-    /// Only these roots: a private CA of a SIEM, or the one of a test.
-    ///
-    /// # Errors
-    ///
-    /// [`BadRoot`] if no root is given or one does not load, so a typo never leaves a store that
-    /// trusts less than the owner meant, or nothing.
-    pub fn with_roots(roots: Vec<CertificateDer<'static>>) -> Result<Self, BadRoot> {
-        if roots.is_empty() {
-            return Err(BadRoot);
-        }
-        let mut store = RootCertStore::empty();
-        for root in roots {
-            store.add(root).map_err(|_| BadRoot)?;
-        }
-        Ok(Self::from_store(store))
-    }
-}
-
-/// Time limits of one send.
+/// Time limits of one send. Every wait has a limit of seconds (R-151): the three below are
+/// per step, and `total` is for the whole send, so a server that answers one byte at a time,
+/// a name with many dead addresses or a handshake that drips cannot hold the sender longer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Timeouts {
-    /// To connect to one address.
+    /// To resolve the name and to connect to one address.
     pub connect: Duration,
     /// Each read or write.
     pub io: Duration,
+    /// The whole send, from the name lookup to the end of the status line.
+    pub total: Duration,
 }
 
 impl Default for Timeouts {
@@ -86,8 +39,18 @@ impl Default for Timeouts {
         Self {
             connect: Duration::from_secs(10),
             io: Duration::from_secs(15),
+            total: Duration::from_secs(60),
         }
     }
+}
+
+/// What a send may do: which addresses it may dial and how long it may take.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Limits {
+    /// Which addresses may be dialled.
+    pub policy: AddrPolicy,
+    /// The time limits.
+    pub timeouts: Timeouts,
 }
 
 /// Why a send failed. Nothing here carries what the server said.
@@ -121,24 +84,83 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+/// A socket that stops at the sender's deadline: before every read and write it sets the
+/// socket's timeout to what is left of the whole send, so no wait outlives the deadline.
+struct Deadlined {
+    socket: TcpStream,
+    deadline: Instant,
+    io: Duration,
+}
+
+impl Deadlined {
+    fn arm(&self) -> io::Result<()> {
+        let left = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        let limit = left.min(self.io);
+        self.socket.set_read_timeout(Some(limit))?;
+        self.socket.set_write_timeout(Some(limit))
+    }
+}
+
+impl Read for Deadlined {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.socket.read(buffer)
+    }
+}
+
+impl Write for Deadlined {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.socket.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+/// The addresses of `host`, looked up on a thread of its own so that a resolver that does not
+/// answer cannot hold the sender past `within`.
+// shortcut: a lookup that never returns leaves its thread behind until the resolver gives up;
+// move to a resolver with its own timeout if a daemon ever sees that.
+fn resolve(host: &str, port: u16, within: Duration) -> Result<Vec<SocketAddr>, SendError> {
+    let (tx, rx) = mpsc::channel();
+    let host = host.to_owned();
+    thread::Builder::new()
+        .name("crypthix-resolve".to_owned())
+        .spawn(move || {
+            let found = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(Iterator::collect::<Vec<_>>);
+            let _ = tx.send(found);
+        })
+        .map_err(|_| SendError::Resolve)?;
+    match rx.recv_timeout(within) {
+        Ok(Ok(found)) if !found.is_empty() => Ok(found),
+        _ => Err(SendError::Resolve),
+    }
+}
+
 /// Posts `request` and returns the 2xx status.
 ///
 /// # Errors
 ///
 /// A [`SendError`].
-pub fn send(
-    trust: &TlsTrust,
-    request: &Request<'_>,
-    (policy, timeouts): (AddrPolicy, Timeouts),
-) -> Result<u16, SendError> {
+pub fn send(trust: &TlsTrust, request: &Request<'_>, limits: Limits) -> Result<u16, SendError> {
+    let Limits { policy, timeouts } = limits;
+    let started = Instant::now();
+    let deadline = started + timeouts.total;
+    let left = |at: Instant| deadline.saturating_duration_since(at);
     let target = request.target;
-    let resolved: Vec<_> = (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .map_err(|_| SendError::Resolve)?
-        .collect();
-    if resolved.is_empty() {
-        return Err(SendError::Resolve);
-    }
+    let resolved = resolve(
+        &target.host,
+        target.port,
+        left(started).min(timeouts.connect),
+    )?;
     // The address checked is the address dialled, so a name cannot change under the check.
     let allowed: Vec<_> = resolved
         .into_iter()
@@ -147,36 +169,32 @@ pub fn send(
     if allowed.is_empty() {
         return Err(SendError::Address);
     }
-    let mut socket = allowed
+    let socket = allowed
         .iter()
-        .find_map(|addr| TcpStream::connect_timeout(addr, timeouts.connect).ok())
+        .find_map(|addr| {
+            let remaining = left(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            TcpStream::connect_timeout(addr, remaining.min(timeouts.connect)).ok()
+        })
         .ok_or(SendError::Connect)?;
-    socket
-        .set_read_timeout(Some(timeouts.io))
-        .and_then(|()| socket.set_write_timeout(Some(timeouts.io)))
-        .map_err(|_| SendError::Io)?;
-    let name = match target.host.parse::<IpAddr>() {
-        Ok(ip) => ServerName::IpAddress(ip.into()),
-        Err(_) => ServerName::try_from(target.host.clone()).map_err(|_| SendError::Tls)?,
+    let stream = Deadlined {
+        socket,
+        deadline,
+        io: timeouts.io,
     };
-    let mut connection =
-        ClientConnection::new(trust.0.clone(), name).map_err(|_| SendError::Tls)?;
-    while connection.is_handshaking() {
-        connection
-            .complete_io(&mut socket)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => SendError::Io,
-                _ => SendError::Tls,
-            })?;
-    }
-    let mut tls = StreamOwned::new(connection, socket);
+    let mut tls = trust
+        .connect(&target.host, stream)
+        .map_err(|error| match error {
+            TlsError::Io => SendError::Io,
+            _ => SendError::Tls,
+        })?;
     tls.write_all(&request_bytes(request))
         .and_then(|()| tls.flush())
         .map_err(|_| SendError::Io)?;
     let status = read_status(&mut tls)?;
-    // Best effort: the connection is closed after the reply either way.
-    tls.conn.send_close_notify();
-    let _ = tls.flush();
+    tls.close();
     if (200..300).contains(&status) {
         Ok(status)
     } else {
@@ -213,8 +231,14 @@ fn request_bytes(request: &Request<'_>) -> Vec<u8> {
     bytes
 }
 
-/// Reads the status line, at most [`MAX_REPLY_LINE`] bytes of it, and nothing after it.
-fn read_status(stream: &mut impl Read) -> Result<u16, SendError> {
+/// Reads the status line, at most [`MAX_REPLY_LINE`] bytes of it, and nothing after it. Public
+/// for the fuzz target: it is the one reader of a server's bytes.
+///
+/// # Errors
+///
+/// [`SendError::Reply`] for anything but `HTTP/1.0 ` or `HTTP/1.1 `, three digits of 100 to 599
+/// and a space or the end of the line; [`SendError::Io`] for a read that timed out.
+pub fn read_status(stream: &mut impl Read) -> Result<u16, SendError> {
     let mut line = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {
