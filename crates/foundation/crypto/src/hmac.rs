@@ -2,7 +2,7 @@
 //!
 //! A receiver outside CryptHix has to verify the signature with a tool it already has, so this
 //! is the one place the format uses HMAC with SHA-256 rather than the keyed BLAKE3 of
-//! [`mac`](crate::mac). The key is a [`MacKey`](crate::key::MacKey) and stays in protected memory;
+//! [`mac`](crate::mac). The key is a [`MacKey`] and stays in protected memory;
 //! the pads built from it live on the stack for the length of one call and are wiped.
 
 use sha2::{Digest, Sha256};
