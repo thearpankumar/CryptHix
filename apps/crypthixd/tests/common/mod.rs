@@ -17,6 +17,8 @@ use crypthix_crypto::key::Passphrase;
 use crypthix_store::{RealFs, VaultDir};
 use crypthix_vault::init::{InitParams, init_into};
 
+pub(crate) mod tls_server;
+
 pub(crate) const PASSPHRASE: &str = "violet kettle sparrow mosaic lantern";
 pub(crate) const BIN: &str = env!("CARGO_BIN_EXE_crypthixd");
 

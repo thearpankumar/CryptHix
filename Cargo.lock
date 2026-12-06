@@ -777,6 +777,7 @@ name = "crypthixd"
 version = "0.0.0"
 dependencies = [
  "crypthix-api",
+ "crypthix-bus",
  "crypthix-core",
  "crypthix-crypto",
  "crypthix-fs",
