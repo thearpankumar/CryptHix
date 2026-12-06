@@ -22,6 +22,7 @@ pub struct Observation {
 
 /// Why the guard is not whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// The helper did not answer: it is not running, or not the one that was expected.
     HelperGone,
@@ -82,6 +83,7 @@ fn fresh(now: u64, stamp: u64) -> bool {
 
 /// What changed since the last look.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Change {
     /// Nothing worth a line.
     Same,
@@ -118,7 +120,9 @@ impl Monitor {
         self.reason.as_ref()
     }
 
-    /// Takes the result of one look, `None` for a helper that did not answer.
+    /// Takes the result of one look, `None` for a helper that did not answer. The answer is the
+    /// one-time alert of a loss: dropping it drops the alert.
+    #[must_use]
     pub fn observe(&mut self, seen: Option<&Observation>) -> Change {
         let reason = match seen {
             None => Some(Reason::HelperGone),
@@ -271,8 +275,8 @@ mod tests {
     #[test]
     fn a_stale_guard_after_full_is_lost_with_its_reason() {
         let mut m = Monitor::new();
-        m.observe(Some(&good(T)));
-        m.observe(Some(&good(T)));
+        let _ = m.observe(Some(&good(T)));
+        let _ = m.observe(Some(&good(T)));
         let mut o = good(T);
         o.guard_ns = Some(1);
         assert_eq!(m.observe(Some(&o)), Change::Lost(Reason::GuardStale));

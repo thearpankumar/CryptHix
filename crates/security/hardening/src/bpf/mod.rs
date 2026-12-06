@@ -7,11 +7,12 @@
 //! programs. [`layout`] is the byte layout of keys and values and the names of maps, links and
 //! pins. [`heartbeat`] is the state machine behind Full and Degraded. With the `bpf-lsm`
 //! feature, [`loader`] loads, attaches and pins the programs with `aya`; only the root helper
-//! calls it.
+//! calls it. [`status`] is the file the helper writes the verdict to and the daemon reads.
 
 pub mod heartbeat;
 pub mod layout;
 pub mod policy;
+pub mod status;
 
 #[cfg(feature = "bpf-lsm")]
 pub mod loader;

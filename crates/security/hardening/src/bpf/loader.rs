@@ -12,10 +12,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use aya::maps::{Array, HashMap as BpfHash, Map};
+use rustix::fs::{Mode, OFlags, ResolveFlags};
+
+use aya::maps::{Array, HashMap as BpfHash, Map, MapError};
 use aya::programs::Lsm;
 use aya::programs::links::{FdLink, PinnedLink};
 use aya::{Btf, Ebpf, EbpfLoader};
@@ -82,12 +84,6 @@ fn text<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> String + '_ {
 /// bpffs.
 fn check_pin_dir(dir: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(dir).map_err(text("the pin folder"))?;
-    if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
-        return Err("the pin folder is not a real folder with mode 0700".to_owned());
-    }
-    if meta.uid() != rustix::process::geteuid().as_raw() {
-        return Err("the pin folder belongs to another user".to_owned());
-    }
     let kind = rustix::fs::statfs(dir)
         .map_err(text("the pin folder"))?
         .f_type;
@@ -96,10 +92,35 @@ fn check_pin_dir(dir: &Path) -> Result<(), String> {
         reason = "f_type is 32 bits wide on a 32-bit target"
     )]
     let on_bpffs = i64::from(kind) == BPF_FS_MAGIC;
-    if !on_bpffs {
-        return Err("the pin folder is not on a bpf file system".to_owned());
+    match pin_dir_problem(
+        meta.is_dir(),
+        meta.mode(),
+        meta.uid(),
+        rustix::process::geteuid().as_raw(),
+        on_bpffs,
+    ) {
+        Some(problem) => Err(problem.to_owned()),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// What is wrong with a pin folder, from the facts about it (the first problem found).
+fn pin_dir_problem(
+    is_dir: bool,
+    mode: u32,
+    owner: u32,
+    me: u32,
+    on_bpffs: bool,
+) -> Option<&'static str> {
+    if !is_dir || mode & 0o7777 != 0o700 {
+        Some("the pin folder is not a real folder with mode 0700")
+    } else if owner != me {
+        Some("the pin folder belongs to another user")
+    } else if !on_bpffs {
+        Some("the pin folder is not on a bpf file system")
+    } else {
+        None
+    }
 }
 
 fn now_ns() -> u64 {
@@ -259,6 +280,71 @@ impl Guard {
     ///
     /// The system's reason, or that the program did not run (it is not attached).
     pub fn learn(&mut self, path: &Path) -> Result<FileKey, String> {
+        self.learn_with(|| open_nofollow(path), path)
+            .map(|(key, _)| key)
+    }
+
+    /// [`Self::learn`] for a program the guard is told to protect: the check of
+    /// [`check_program`] is made on the very descriptor that is opened, and every folder above
+    /// the program must be root's and closed to group and others, so no one can put another
+    /// file at that name between a check and the learning (T-128, T-193).
+    ///
+    /// # Errors
+    ///
+    /// The reason the program is not one the guard may protect, or the system's.
+    pub fn learn_program(&mut self, path: &Path) -> Result<FileKey, String> {
+        let (key, file) = self.learn_with(|| open_nofollow(path), path)?;
+        let meta = file.metadata().map_err(text("the program"))?;
+        if let Some(problem) = program_problem(meta.is_file(), meta.uid(), meta.mode()) {
+            return Err(problem.to_owned());
+        }
+        for folder in path.ancestors().skip(1) {
+            let meta = fs::metadata(folder).map_err(text("a folder above the program"))?;
+            if let Some(problem) = parent_problem(meta.uid(), meta.mode()) {
+                return Err(format!("{}: {problem}", folder.display()));
+            }
+        }
+        Ok(key)
+    }
+
+    /// [`Self::learn`] for the `shards` folder at `relative` under `root` (the store): opened
+    /// with no link followed at any step and nothing but a folder owned by `owner`, so a daemon
+    /// that plants a link, a device or a folder of someone else's cannot make the helper
+    /// register it (T-73, M-28).
+    ///
+    /// # Errors
+    ///
+    /// The reason the path is not such a folder, or the system's.
+    pub fn learn_beneath(
+        &mut self,
+        root: &File,
+        relative: &Path,
+        owner: u32,
+    ) -> Result<FileKey, String> {
+        let open = || {
+            rustix::fs::openat2(
+                root,
+                relative,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            )
+            .map(File::from)
+            .map_err(std::io::Error::from)
+        };
+        let (key, file) = self.learn_with(open, relative)?;
+        let meta = file.metadata().map_err(text("the shards folder"))?;
+        if !meta.is_dir() || meta.uid() != owner {
+            return Err("the shards folder is not a folder of the daemon's user".to_owned());
+        }
+        Ok(key)
+    }
+
+    fn learn_with(
+        &mut self,
+        open: impl FnOnce() -> std::io::Result<File>,
+        shown: &Path,
+    ) -> Result<(FileKey, File), String> {
         let armed = {
             let mut bytes = [0_u8; 16];
             bytes[..4].copy_from_slice(&1_u32.to_ne_bytes());
@@ -270,25 +356,25 @@ impl Guard {
             array.set(0, &value, 0).map_err(text("learned"))
         };
         set(self, armed)?;
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path);
+        let opened = open();
         let map = self.map("learned")?;
         let array: Array<_, [u8; 16]> = Array::try_from(map).map_err(text("map"))?;
         let seen = array.get(&0, 0).map_err(text("learned"))?;
         set(self, [0; 16])?;
-        opened.map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let file = opened.map_err(|e| format!("cannot open {}: {e}", shown.display()))?;
         if u32::from_ne_bytes([seen[0], seen[1], seen[2], seen[3]]) != 0 {
             return Err("the file_open program did not see the open".to_owned());
         }
         let dev = u32::from_ne_bytes([seen[4], seen[5], seen[6], seen[7]]);
         let mut ino = [0_u8; 8];
         ino.copy_from_slice(&seen[8..16]);
-        Ok(FileKey {
-            dev,
-            ino: u64::from_ne_bytes(ino),
-        })
+        Ok((
+            FileKey {
+                dev,
+                ino: u64::from_ne_bytes(ino),
+            },
+            file,
+        ))
     }
 
     /// The record the programs made of the newest `exec` of a protected program by the process
@@ -350,16 +436,14 @@ impl Guard {
             let map = self.map("heartbeat")?;
             let array: Array<_, u64> = Array::try_from(map).map_err(text("map"))?;
             let mut out = [0_u64; 5];
-            for (slot, value) in out.iter_mut().enumerate() {
-                *value = array
-                    .get(&u32::try_from(slot).unwrap_or(0), 0)
-                    .map_err(text("heartbeat"))?;
+            for (slot, value) in (0_u32..).zip(out.iter_mut()) {
+                *value = array.get(&slot, 0).map_err(text("heartbeat"))?;
             }
             out
         };
         let oldest = [HB_FILE_OPEN, HB_PTRACE, HB_TASK_ALLOC, HB_TASK_KILL]
             .iter()
-            .filter_map(|slot| stamps[*slot as usize..=*slot as usize].first().copied())
+            .map(|slot| stamps[*slot as usize])
             .min();
         let helper = stamps[HB_HELPER as usize];
         Ok(Observation {
@@ -404,14 +488,22 @@ where
     K: aya::Pod + std::hash::Hash + Eq + Copy,
     V: aya::Pod + PartialEq + Copy,
 {
-    let have: Vec<K> = map.keys().filter_map(Result::ok).collect();
+    let have: Vec<K> = map
+        .keys()
+        .collect::<Result<_, _>>()
+        .map_err(text("cannot list the entries"))?;
     for key in have {
         if !want.contains_key(&key) {
             map.remove(&key).map_err(text("cannot remove an entry"))?;
         }
     }
     for (key, value) in want {
-        if map.get(key, 0).ok() != Some(*value) {
+        let same = match map.get(key, 0) {
+            Ok(have) => have == *value,
+            Err(MapError::KeyNotFound) => false,
+            Err(error) => return Err(format!("cannot read an entry: {error}")),
+        };
+        if !same {
             map.insert(key, value, 0)
                 .map_err(text("cannot insert an entry"))?;
         }
@@ -438,22 +530,28 @@ fn probe() {
     }
 }
 
-/// Whether the file at `path` is one the guard may be told to protect: a regular file that root
-/// owns and no one else can write, found through no link (T-128): a user-owned file would let a
-/// user choose which programs get the mark.
-///
-/// # Errors
-///
-/// The reason it is not.
-pub fn check_program(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(text("the program"))?;
-    if !meta.file_type().is_file() {
-        return Err("the program is not a regular file (or is reached through a link)".to_owned());
+fn open_nofollow(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// What is wrong with a file the guard would protect, from the facts about it.
+fn program_problem(is_file: bool, owner: u32, mode: u32) -> Option<&'static str> {
+    if !is_file {
+        Some("the program is not a regular file (or is reached through a link)")
+    } else if owner != 0 || mode & 0o022 != 0 {
+        Some("the program is not root's, or others can write it")
+    } else {
+        None
     }
-    if meta.uid() != 0 || meta.permissions().mode() & 0o022 != 0 {
-        return Err("the program is not root's, or others can write it".to_owned());
-    }
-    Ok(())
+}
+
+/// What is wrong with a folder above a protected program.
+fn parent_problem(owner: u32, mode: u32) -> Option<&'static str> {
+    (owner != 0 || mode & 0o022 != 0)
+        .then_some("a folder above the program is not root's, or others can write it")
 }
 
 #[cfg(test)]
@@ -469,8 +567,9 @@ mod tests {
         dir
     }
 
-    /// The pin folder is the guard's lock: a folder others can open, or one on an ordinary disk
-    /// (where a pin is only a file anyone with write access could replace), is refused.
+    /// The pin folder is the guard's lock: a folder others can open, one of another user, or one
+    /// on an ordinary disk (where a pin is only a file anyone with write access could replace),
+    /// is refused, and each reason is told as itself.
     #[test]
     fn a_pin_folder_must_be_private_and_on_the_bpf_file_system() {
         let open = folder("open", 0o755);
@@ -480,25 +579,64 @@ mod tests {
         let why = check_pin_dir(&private).expect_err("not bpffs");
         assert!(why.contains("bpf file system"), "{why}");
         let missing = check_pin_dir(&private.join("none")).expect_err("missing");
-        assert_ne!(missing, "");
+        assert!(missing.starts_with("the pin folder: "), "{missing}");
         drop(fs::remove_dir_all(open));
         drop(fs::remove_dir_all(private));
     }
 
-    /// A program is protected only if root owns it and no one else can write it, and a link is
-    /// no program (T-128).
     #[test]
-    fn a_protected_program_must_be_root_owned_and_not_a_link() {
-        let dir = folder("prog", 0o700);
-        let mine = dir.join("mine");
-        fs::write(&mine, b"x").expect("writes");
-        if rustix::process::geteuid().as_raw() != 0 {
-            assert!(check_program(&mine).is_err(), "a user's own file");
+    fn each_fact_that_spoils_a_pin_folder_is_found_in_its_own_order() {
+        assert_eq!(pin_dir_problem(true, 0o40_700, 0, 0, true), None);
+        assert!(pin_dir_problem(false, 0o40_700, 0, 0, true).is_some_and(|p| p.contains("0700")));
+        for mode in [0o40_750, 0o40_707, 0o40_770, 0o40_755, 0o40_600] {
+            assert!(
+                pin_dir_problem(true, mode, 0, 0, true).is_some_and(|p| p.contains("0700")),
+                "{mode:o}"
+            );
         }
+        assert!(
+            pin_dir_problem(true, 0o40_700, 1000, 0, true)
+                .is_some_and(|p| p.contains("another user"))
+        );
+        assert!(
+            pin_dir_problem(true, 0o40_700, 0, 0, false)
+                .is_some_and(|p| p.contains("bpf file system"))
+        );
+    }
+
+    /// A program is protected only if root owns it and no one else can write it, and a link is
+    /// no program (T-128): the decision, from the facts, with the group-writable and
+    /// world-writable root file that a user's own file test would never reach.
+    #[test]
+    fn a_protected_program_must_be_root_owned_and_closed_to_others() {
+        assert_eq!(program_problem(true, 0, 0o100_755), None);
+        assert_eq!(program_problem(true, 0, 0o100_644), None);
+        assert!(program_problem(false, 0, 0o100_755).is_some_and(|p| p.contains("regular")));
+        assert!(program_problem(true, 1000, 0o100_755).is_some_and(|p| p.contains("root's")));
+        for mode in [0o100_775, 0o100_757, 0o100_777, 0o100_664, 0o100_646] {
+            assert!(
+                program_problem(true, 0, mode).is_some_and(|p| p.contains("root's")),
+                "{mode:o}"
+            );
+        }
+        assert!(parent_problem(0, 0o40_755).is_none());
+        assert!(parent_problem(0, 0o40_775).is_some());
+        assert!(parent_problem(0, 0o40_757).is_some());
+        assert!(parent_problem(1000, 0o40_755).is_some());
+    }
+
+    /// The real file system gives the facts the same way: a link and a folder are no program.
+    #[test]
+    fn a_link_and_a_folder_are_no_program_on_the_real_file_system() {
+        let dir = folder("prog", 0o700);
         let link = dir.join("link");
         std::os::unix::fs::symlink("/bin/sh", &link).expect("links");
-        assert!(check_program(&link).is_err(), "a link");
-        assert!(check_program(&dir).is_err(), "a folder");
+        let meta = fs::symlink_metadata(&link).expect("meta");
+        assert!(program_problem(meta.file_type().is_file(), meta.uid(), meta.mode()).is_some());
+        let meta = fs::symlink_metadata(&dir).expect("meta");
+        assert!(program_problem(meta.file_type().is_file(), meta.uid(), meta.mode()).is_some());
+        let opened = open_nofollow(&link).expect_err("a link is not followed");
+        assert_eq!(opened.raw_os_error(), Some(libc::ELOOP));
         drop(fs::remove_dir_all(dir));
     }
 }

@@ -4,6 +4,8 @@
 //! daemon never calls `bpf()`: the helper writes its heartbeat verdict to a status file in its
 //! own root-only folder, and the daemon believes it only if root owns the file and it is fresh.
 
+use crypthix_hardening::bpf::status;
+
 /// The mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -34,48 +36,14 @@ pub enum GuardView {
     Down(String),
 }
 
-/// How old the helper's status line may be before it is not believed: the helper writes each
-/// second, the heartbeat itself allows 5 s.
-pub const STATUS_MAX_AGE_SECS: u64 = 10;
-
-/// Reads a status line (`<unix seconds> full` or `<unix seconds> degraded <why>`).
-#[must_use]
-pub fn parse_status(text: &str, now_secs: u64) -> GuardView {
-    let Some((stamp, rest)) = text.trim_end().split_once(' ') else {
-        return GuardView::Down("the helper's guard status is not understood".to_owned());
-    };
-    let Ok(stamp) = stamp.parse::<u64>() else {
-        return GuardView::Down("the helper's guard status is not understood".to_owned());
-    };
-    if stamp > now_secs.saturating_add(2) || now_secs.saturating_sub(stamp) > STATUS_MAX_AGE_SECS {
-        return GuardView::Down("the helper's guard status is stale".to_owned());
-    }
-    match rest.strip_prefix("degraded ") {
-        _ if rest == "full" => GuardView::Whole,
-        Some(why) => GuardView::Down(format!("the BPF guard is degraded: {why}")),
-        None => GuardView::Down("the helper's guard status is not understood".to_owned()),
-    }
-}
-
-/// Reads the helper's status file. It counts only if it is a regular file (no link) that root
-/// owns and nobody else can write: what the helper, and nothing else, wrote.
+/// Reads the helper's status file (see `crypthix_hardening::bpf::status`: through one descriptor,
+/// root's own, fresh).
 #[must_use]
 pub fn read_status(path: &std::path::Path) -> GuardView {
-    use std::os::unix::fs::MetadataExt;
-    let down = |why: &str| GuardView::Down(why.to_owned());
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return down("no root helper is attached with its BPF guard loaded");
-    };
-    if !meta.file_type().is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-        return down("the helper's guard status file is not root's own");
+    match status::read(path) {
+        Ok(()) => GuardView::Whole,
+        Err(why) => GuardView::Down(why),
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return down("the helper's guard status cannot be read");
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    parse_status(&text, now)
 }
 
 /// What the mode is decided from.
@@ -157,27 +125,6 @@ mod tests {
         ));
         assert_eq!(gap.mode, Mode::Degraded);
         assert!(gap.why.contains("Landlock"), "{}", gap.why);
-    }
-
-    #[test]
-    fn a_status_line_counts_only_when_fresh_and_well_formed() {
-        assert_eq!(parse_status("1000 full\n", 1003), GuardView::Whole);
-        assert!(
-            matches!(parse_status("1000 full", 1011), GuardView::Down(w) if w.contains("stale"))
-        );
-        assert!(
-            matches!(parse_status("2000 full", 1000), GuardView::Down(w) if w.contains("stale"))
-        );
-        assert!(matches!(
-            parse_status("1000 degraded a pin is gone", 1000),
-            GuardView::Down(w) if w.contains("a pin is gone")
-        ));
-        for bad in ["", "full", "x full", "1000 maybe", "1000 degraded"] {
-            assert!(
-                matches!(parse_status(bad, 1000), GuardView::Down(_)),
-                "{bad}"
-            );
-        }
     }
 
     #[test]

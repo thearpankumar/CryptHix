@@ -28,6 +28,7 @@ use crypthix_api::request::{
 use crate::holder::{MOUNT_MARKER, SESSION_MARKER};
 use crate::layout::StoreRoot;
 use crate::mode::{Evidence, determine, read_status};
+use crypthix_hardening::bpf::status::STATUS_FILE;
 
 /// The most bytes of a request.
 pub const MAX_REQUEST: usize = 64 * 1024;
@@ -382,6 +383,18 @@ fn render(id: u64, reply: &HolderReply) -> Vec<u8> {
     answer
 }
 
+/// The `mode` and `mode_why` fields of `status` (M-13).
+fn mode_fields(evidence: &Evidence) -> [(String, Field); 2] {
+    let report = determine(evidence);
+    [
+        (
+            "mode".to_owned(),
+            Field::Str(report.mode.as_str().to_owned()),
+        ),
+        ("mode_why".to_owned(), Field::Str(report.why)),
+    ]
+}
+
 fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
     let memory = crypthix_crypto::secure_mem::status();
     let bpf = read_lsm();
@@ -392,23 +405,20 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
         .filter(|entry| !entry.gap.is_empty())
         .map(|entry| entry.gap.clone())
         .collect();
-    let report = determine(&Evidence {
+    let [mode, mode_why] = mode_fields(&Evidence {
         bpf_lsm_active: bpf,
         guard: read_status(
-            &std::path::Path::new(crate::holder::HELPER_SOCKET).with_file_name("guard.status"),
+            &std::path::Path::new(crate::holder::HELPER_SOCKET).with_file_name(STATUS_FILE),
         ),
         sandbox_gaps: gaps,
     });
     let mut fields = vec![
-        (
-            "mode".to_owned(),
-            Field::Str(report.mode.as_str().to_owned()),
-        ),
+        mode,
         (
             "connections".to_owned(),
             Field::Int(lock(&front.slots).total as u64),
         ),
-        ("mode_why".to_owned(), Field::Str(report.why)),
+        mode_why,
         ("bpf_lsm".to_owned(), Field::Bool(bpf)),
         ("served_by".to_owned(), Field::Str("daemon".to_owned())),
         // This process makes no key and no plaintext buffer: these show it.
@@ -878,6 +888,30 @@ pub fn run(config: &Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::GuardView;
+
+    fn mode_of(bpf: bool, guard: GuardView) -> (Field, Field) {
+        let [(_, mode), (_, why)] = mode_fields(&Evidence {
+            bpf_lsm_active: bpf,
+            guard,
+            sandbox_gaps: Vec::new(),
+        });
+        (mode, why)
+    }
+
+    /// M-13: a whole guard and BPF-LSM show as `full`, and each thing missing as `degraded`
+    /// with its reason.
+    #[test]
+    fn status_says_full_only_with_a_whole_guard_and_bpf_lsm() {
+        assert_eq!(mode_of(true, GuardView::Whole).0, Field::Str("full".into()));
+        let (mode, why) = mode_of(true, GuardView::Down("a pin is gone".into()));
+        assert_eq!(mode, Field::Str("degraded".into()));
+        assert!(matches!(why, Field::Str(w) if w.contains("a pin is gone")));
+        assert_eq!(
+            mode_of(false, GuardView::Whole).0,
+            Field::Str("degraded".into())
+        );
+    }
 
     #[test]
     fn the_whole_pool_serves_exactly_its_limit_and_refuses_the_next() {

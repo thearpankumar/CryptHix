@@ -150,6 +150,11 @@ fn the_helper_serves_only_its_socket_refuses_what_is_not_the_users_and_runs_once
 
 /// Starts the helper and expects it to stop at once, refusing; returns what it said.
 fn refused_start(store: &Path, socket: &Path) -> String {
+    refused_start_with(store, socket, &[])
+}
+
+/// The same, with more arguments.
+fn refused_start_with(store: &Path, socket: &Path, more: &[&str]) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
         .args([
             "--store",
@@ -157,6 +162,7 @@ fn refused_start(store: &Path, socket: &Path) -> String {
             "--socket",
             socket.to_str().unwrap(),
         ])
+        .args(more)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -273,4 +279,36 @@ fn the_helper_runs_under_no_new_privs_and_a_filter_and_still_answers() {
         listen < sandbox && sandbox < accept,
         "the sandbox comes after the setup and before the first request"
     );
+}
+
+/// R-132: the guard flags are never ignored in silence. `--protect` alone, and `--bpf-guard` in a
+/// build without the feature or without what a guard needs, stop the helper with the reason (and
+/// before it listens for a mount).
+#[test]
+fn the_guard_flags_are_refused_when_nothing_would_enforce_them() {
+    let root = scratch("flags");
+    let store = root.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("h.sock");
+    let said = refused_start_with(&store, &socket, &["--protect", "/usr/bin/true"]);
+    assert!(said.contains("--protect needs --bpf-guard"), "{said}");
+    let said = refused_start_with(&store, &socket, &["--bpf-guard"]);
+    let why = if cfg!(feature = "bpf-lsm") {
+        "--bpf-guard needs --daemon-exe"
+    } else {
+        "built without the `bpf-lsm` feature"
+    };
+    assert!(said.contains(why), "{said}");
+    let said = refused_start_with(
+        &store,
+        &socket,
+        &["--bpf-guard", "--daemon-exe", "/usr/bin/true"],
+    );
+    let why = if cfg!(feature = "bpf-lsm") {
+        "at least one --protect"
+    } else {
+        "built without the `bpf-lsm` feature"
+    };
+    assert!(said.contains(why), "{said}");
 }

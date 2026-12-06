@@ -6,18 +6,32 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crypthix_fs::mounts::{parse_mountinfo, vault_devices};
 use crypthix_hardening::bpf::heartbeat::{Change, Monitor};
 use crypthix_hardening::bpf::layout::{FileKey, KIND_ALLOWED, KIND_DAEMON};
-use crypthix_hardening::bpf::loader::{Guard, LoadConfig, PIN_DIR, check_program};
-
-/// The file the status goes in, next to the socket (a folder only root writes).
-pub(crate) const STATUS_FILE: &str = "guard.status";
+use crypthix_hardening::bpf::loader::{Guard, LoadConfig, PIN_DIR};
+use crypthix_hardening::bpf::status::{self, STATUS_FILE};
 
 pub(crate) struct Running {
     guard: Guard,
     monitor: Monitor,
-    store_root: PathBuf,
+    /// The store, opened once at start; every shards folder is found beneath it.
+    store: std::fs::File,
+    daemon_uid: u32,
     status: PathBuf,
+}
+
+/// What a guard needs to be worth loading: the daemon's executable, since no one else may then
+/// open a shard (T-197: without it the guard would refuse the daemon too), and a program to
+/// protect, since a guard with an empty list shows Full and shields nothing.
+pub(crate) fn check_inputs(daemon_exe: Option<&Path>, protect: &[PathBuf]) -> Result<(), String> {
+    if daemon_exe.is_none() {
+        return Err("--bpf-guard needs --daemon-exe: without it the guard would refuse the daemon its own shards".to_owned());
+    }
+    if protect.is_empty() {
+        return Err("--bpf-guard needs at least one --protect program: with none it shows Full and shields nothing".to_owned());
+    }
+    Ok(())
 }
 
 /// Loads the guard and tells it which programs to protect.
@@ -28,6 +42,7 @@ pub(crate) fn start(
     daemon_exe: Option<&Path>,
     protect: &[PathBuf],
 ) -> Result<Running, String> {
+    check_inputs(daemon_exe, protect)?;
     let mut guard = Guard::load(&LoadConfig {
         pin_dir: PIN_DIR.into(),
         daemon_uid,
@@ -35,12 +50,10 @@ pub(crate) fn start(
     })?;
     let mut wanted: HashMap<FileKey, u8> = HashMap::new();
     for program in protect {
-        check_program(program)?;
-        wanted.insert(guard.learn(program)?, KIND_ALLOWED);
+        wanted.insert(guard.learn_program(program)?, KIND_ALLOWED);
     }
     if let Some(exe) = daemon_exe {
-        check_program(exe)?;
-        wanted.insert(guard.learn(exe)?, KIND_DAEMON);
+        wanted.insert(guard.learn_program(exe)?, KIND_DAEMON);
     }
     guard.set_protected(&wanted)?;
     let status = socket
@@ -50,21 +63,39 @@ pub(crate) fn start(
     Ok(Running {
         guard,
         monitor: Monitor::new(),
-        store_root: store_root.to_path_buf(),
+        store: std::fs::File::open(store_root)
+            .map_err(|e| format!("cannot open the store folder: {e}"))?,
+        daemon_uid,
         status,
     })
 }
 
-/// The kernel numbers of the `fuse.crypthix` mounts in a mount table.
-fn vault_devs(mountinfo: &str) -> HashSet<u32> {
-    mountinfo
-        .lines()
-        .filter(|line| line.contains(" - fuse.crypthix "))
-        .filter_map(|line| {
-            let (major, minor) = line.split(' ').nth(2)?.split_once(':')?;
-            let (major, minor): (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
-            (major < 1 << 12 && minor < 1 << 20).then_some(major << 20 | minor)
+/// The names in the store folder.
+fn list(store: &std::fs::File) -> Vec<std::ffi::OsString> {
+    list_beneath(store, Path::new("."))
+}
+
+/// The names in `relative` beneath the store; a link or a file there lists nothing.
+fn list_beneath(store: &std::fs::File, relative: &Path) -> Vec<std::ffi::OsString> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    let Ok(fd) = rustix::fs::openat2(
+        store,
+        relative,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(dir) = rustix::fs::Dir::new(fd) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .map(|entry| {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()).to_owned()
         })
+        .filter(|name| name != "." && name != "..")
         .collect()
 }
 
@@ -72,21 +103,16 @@ impl Running {
     /// One round: the maps follow the disk and the mount table, the heartbeat is read and its
     /// verdict written. Run each second and after each request.
     pub(crate) fn tick(&mut self) -> Result<Option<Change>, String> {
-        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        self.guard.set_vault_devs(&vault_devs(&table))?;
+        let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+        self.guard
+            .set_vault_devs(&vault_devices(&parse_mountinfo(&table)))?;
         let mut shards = HashSet::new();
-        for user in std::fs::read_dir(&self.store_root)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            for vault in std::fs::read_dir(user.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let dir = vault.path().join("store/shards");
-                if let Ok(key) = self.guard.learn(&dir) {
+        // Names are read from the store; each shards folder is then opened beneath the store
+        // with no link followed, so only what the daemon's user really keeps there counts.
+        for user in list(&self.store) {
+            for vault in list_beneath(&self.store, Path::new(&user)) {
+                let dir = Path::new(&user).join(vault).join("store/shards");
+                if let Ok(key) = self.guard.learn_beneath(&self.store, &dir, self.daemon_uid) {
                     shards.insert(key);
                 }
             }
@@ -104,9 +130,9 @@ impl Running {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let line = match self.monitor.reason() {
-            None if self.monitor.is_full() => format!("{now} full\n"),
-            None => format!("{now} degraded the guard has not been seen whole yet\n"),
-            Some(reason) => format!("{now} degraded {}\n", reason.text()),
+            None if self.monitor.is_full() => status::line(now, None),
+            None => status::line(now, Some("the guard has not been seen whole yet")),
+            Some(reason) => status::line(now, Some(&reason.text())),
         };
         let temp = self.status.with_extension("tmp");
         if std::fs::write(&temp, line).is_ok() {
@@ -125,16 +151,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_crypthix_mounts_are_vault_devices() {
-        let table = "36 25 0:32 / /mnt/v rw,nosuid - fuse.crypthix crypthix rw\n\
-                     40 25 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n\
-                     41 25 0:33 / /mnt/f rw - fuse.other other rw\n";
-        assert_eq!(vault_devs(table), HashSet::from([32]));
+    fn a_guard_needs_the_daemons_executable_and_a_program_to_protect() {
+        let exe = Path::new("/usr/lib/crypthix/crypthixd");
+        let program = [PathBuf::from("/usr/bin/code")];
+        assert_eq!(check_inputs(Some(exe), &program), Ok(()));
+        let no_exe = check_inputs(None, &program).expect_err("no daemon");
+        assert!(no_exe.contains("--daemon-exe"), "{no_exe}");
+        let none = check_inputs(Some(exe), &[]).expect_err("no program");
+        assert!(none.contains("--protect"), "{none}");
     }
 
     #[test]
-    fn a_device_the_kernel_cannot_number_is_left_out() {
-        let table = "1 2 4096:1 / /x rw - fuse.crypthix c rw\n";
-        assert!(vault_devs(table).is_empty());
+    fn names_are_listed_beneath_the_store_and_never_through_a_link() {
+        let root = std::env::temp_dir().join(format!("crypthix-list-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(root.join("1000/vault")).expect("folders");
+        std::fs::create_dir_all(root.join("elsewhere/other")).expect("folders");
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("2000")).expect("link");
+        let store = std::fs::File::open(&root).expect("opens");
+        let mut users = list(&store);
+        users.sort();
+        assert_eq!(users, ["1000", "2000", "elsewhere"]);
+        assert_eq!(list_beneath(&store, Path::new("1000")), ["vault"]);
+        assert!(
+            list_beneath(&store, Path::new("2000")).is_empty(),
+            "a link lists nothing"
+        );
+        assert!(
+            list_beneath(&store, Path::new("../x")).is_empty(),
+            "nothing above the store"
+        );
+        drop(std::fs::remove_dir_all(&root));
     }
 }

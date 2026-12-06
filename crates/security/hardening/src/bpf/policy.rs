@@ -6,10 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::layout::{FileKey, KIND_DAEMON, KIND_NONE, PTRACE_MODE_ATTACH};
+use super::layout::{FileKey, KIND_DAEMON, KIND_NONE, MAX_PARENTS, PTRACE_MODE_ATTACH};
 
 /// The answer of a hook.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Verdict {
     /// Let the call go on (the hook returns 0).
     Allow,
@@ -32,7 +33,7 @@ pub struct Task {
     pub mark: u8,
     /// Whether a tracer is attached.
     pub traced: bool,
-    /// The thread groups of its parents, the nearest first, at most 16.
+    /// The thread groups of its parents, the nearest first; only the first [`MAX_PARENTS`] count.
     pub parents: Vec<u32>,
 }
 
@@ -167,7 +168,11 @@ pub fn task_kill(rules: &Rules, sender: &Task, target: &Task, sig: i32) -> Verdi
     if !dumps_core(sig)
         || kind(rules, target) == KIND_NONE
         || sender.tgid == target.tgid
-        || target.parents.contains(&sender.tgid)
+        || target
+            .parents
+            .iter()
+            .take(MAX_PARENTS as usize)
+            .any(|parent| *parent == sender.tgid)
     {
         return Verdict::Allow;
     }
@@ -432,7 +437,7 @@ mod tests {
         target.parents = vec![650, 640, 1];
         assert_eq!(task_kill(&r, &attacker(), &target, 11), Verdict::Deny);
         assert_eq!(task_kill(&r, &attacker(), &target, 6), Verdict::Deny);
-        // The same process, and an ancestor at any depth, may.
+        // The same process, and an ancestor within the first 16, may.
         assert_eq!(
             task_kill(&r, &task(600, HUMAN, NODE_EXE), &target, 6),
             Verdict::Allow
@@ -448,6 +453,18 @@ mod tests {
         assert_eq!(task_kill(&r, &attacker(), &attacker(), 11), Verdict::Allow);
         // The daemon itself is protected the same way.
         assert_eq!(task_kill(&r, &attacker(), &daemon(), 3), Verdict::Deny);
+        // The 16th ancestor is one, the 17th is not: the program's loop ends there.
+        let chain: Vec<u32> = (0..17).map(|n| 700 + n).collect();
+        target.parents = chain.clone();
+        assert_eq!(
+            task_kill(&r, &task(chain[15], HUMAN, NODE_EXE), &target, 11),
+            Verdict::Allow
+        );
+        assert_eq!(
+            task_kill(&r, &task(chain[16], HUMAN, NODE_EXE), &target, 11),
+            Verdict::Deny
+        );
+        target.parents = vec![650, 640, 1];
         // A parent that is not in the recorded chain is not an ancestor.
         assert_eq!(
             task_kill(&r, &task(651, HUMAN, NODE_EXE), &target, 11),

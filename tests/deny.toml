@@ -99,6 +99,10 @@ deny = [
     # The kernel's file-system protocol is served by crypthix-fs alone (A1, M-29); fuser has its own
     # pure-Rust mount code, so no libfuse feature is enabled, and nix comes only through it.
     { crate = "fuser", wrappers = ["crypthix-fs"], reason = "the FUSE server lives in crypthix-fs alone (A1, M-29)" },
+    # The BPF-LSM programs (O4) are loaded by crypthix-hardening alone, run by the root helper; aya
+    # has `unsafe` of its own (T-74), and aya-obj, which reads the object, comes only through it.
+    { crate = "aya", wrappers = ["crypthix-hardening"], reason = "BPF programs are loaded in crypthix-hardening alone, by the root helper (O4, M-28)" },
+    { crate = "aya-obj", wrappers = ["aya"], reason = "reached only through aya" },
     { crate = "nix", wrappers = ["fuser"], reason = "reached only through fuser; the workspace's own system calls use rustix" },
     # Keys and plaintext live in crypthix-crypto::secure_mem (O1, T-31), so no second allocator
     # for secrets: memsec ignores mlock failures, the others lack memfd_secret or are unmaintained.

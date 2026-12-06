@@ -7,7 +7,8 @@
 //! process of the scene (an attacker, the daemon, an allowed program): it joins a control group
 //! and drops to a user if told to, makes one call and exits with 0 for success, 1 for a refusal
 //! (`EPERM` or `EACCES`) and 2 for anything else. Every refusal is first shown to succeed
-//! without the guard, so a refusal can only be the guard's.
+//! without the guard (open, the four injections, `TRACEME`, a traced exec, both crash signals and
+//! the unmount), so a refusal can only be the guard's.
 #![cfg(all(target_os = "linux", feature = "bpf-lsm"))]
 #![expect(unsafe_code, reason = "the calls under test have no safe wrapper")]
 #![expect(
@@ -485,6 +486,30 @@ fn vm_guard_refuses_shard_opens_and_injection_and_lets_the_daemon_work() {
         "control: traced exec"
     );
     drop(target);
+    // Crash signals reach a stranger's process, and root unmounts a mount, with no guard.
+    for sig in [6, 11] {
+        let victim = sleeper(&scene, &scene.allowed_exe, HUMAN, "");
+        assert_eq!(
+            run(a, &format!("kill {} {sig}", victim.pid), Some(HUMAN)),
+            0,
+            "control: signal {sig} to a stranger's process"
+        );
+    }
+    let spare = scene.dir.join("spare-mount");
+    fs::create_dir_all(&spare).expect("folder");
+    rustix::mount::mount(
+        "tmpfs",
+        &spare,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        None,
+    )
+    .expect("mounts a spare tmpfs");
+    assert_eq!(
+        run(a, &format!("umount {}", spare.display()), None),
+        0,
+        "control: root unmounts"
+    );
 
     let mut guard = load_guard(&scene);
 
@@ -659,7 +684,7 @@ fn vm_guard_refuses_shard_opens_and_injection_and_lets_the_daemon_work() {
     for _ in 0..2 {
         let seen = guard.tick().expect("tick");
         assert_eq!(judge(&seen), None, "{seen:?}");
-        monitor.observe(Some(&seen));
+        let _ = monitor.observe(Some(&seen));
     }
     assert!(monitor.is_full());
     fs::remove_file("/sys/fs/bpf/crypthix/guard_sb_umount").expect("removes a pin");

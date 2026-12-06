@@ -134,6 +134,18 @@ fn sandbox_profile(bpf: bool) -> crypthix_hardening::sandbox::Profile {
     }
 }
 
+/// The guard flags that cannot go together or that this build cannot meet. Both builds refuse
+/// the same way: a `--protect` that nothing would enforce is never ignored in silence (R-132).
+fn check_flags(args: &Args, built_with_guard: bool) -> Result<(), String> {
+    if !args.protect.is_empty() && !args.bpf_guard {
+        return Err("--protect needs --bpf-guard".to_owned());
+    }
+    if args.bpf_guard && !built_with_guard {
+        return Err("this helper was built without the `bpf-lsm` feature".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "bpf-lsm")]
 type Running = Option<guard::Running>;
 #[cfg(not(feature = "bpf-lsm"))]
@@ -141,6 +153,7 @@ type Running = Option<std::convert::Infallible>;
 
 #[cfg(feature = "bpf-lsm")]
 fn start_guard(args: &Args, owner: u32) -> Result<Running, String> {
+    check_flags(args, true)?;
     if !args.bpf_guard {
         return Ok(None);
     }
@@ -156,9 +169,7 @@ fn start_guard(args: &Args, owner: u32) -> Result<Running, String> {
 
 #[cfg(not(feature = "bpf-lsm"))]
 fn start_guard(args: &Args, _owner: u32) -> Result<Running, String> {
-    if args.bpf_guard || !args.protect.is_empty() {
-        return Err("this helper was built without the `bpf-lsm` feature".to_owned());
-    }
+    check_flags(args, false)?;
     Ok(None)
 }
 
@@ -209,8 +220,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         },
         KernelMounts,
     );
+    // Only a guard needs the loop to wake each second; without one the accept blocks.
+    let polling = running.is_some();
     listener
-        .set_nonblocking(true)
+        .set_nonblocking(polling)
         .map_err(|e| format!("cannot poll the socket: {e}"))?;
     let mut last_tick = Instant::now();
     loop {
@@ -238,7 +251,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             }
             Err(_) => {}
         }
-        if last_tick.elapsed() >= TICK {
+        if polling && last_tick.elapsed() >= TICK {
             last_tick = Instant::now();
             tick_guard(&mut running);
         }
@@ -273,5 +286,39 @@ mod tests {
         })
         .join()
         .expect("the sandboxed thread");
+    }
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_guard_flags_are_read() {
+        let args = parse(&words(
+            "--store /s --socket /r/h.sock --daemon-exe /d --bpf-guard --protect /a --protect /b",
+        ))
+        .expect("reads");
+        assert!(args.bpf_guard);
+        assert_eq!(args.protect, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(args.daemon_exe, Some(PathBuf::from("/d")));
+        let plain = parse(&words("--store /s --socket /r/h.sock")).expect("reads");
+        assert!(!plain.bpf_guard && plain.protect.is_empty());
+        assert!(parse(&words("--store /s --socket /r --protect")).is_err());
+    }
+
+    #[test]
+    fn a_protect_without_the_guard_and_a_guard_without_its_feature_are_refused() {
+        let args = |line: &str| parse(&words(line)).expect("reads");
+        let base = "--store /s --socket /r/h.sock";
+        for built in [true, false] {
+            let only_protect = args(&format!("{base} --protect /a"));
+            let said = check_flags(&only_protect, built).expect_err("ignored in silence");
+            assert!(said.contains("--protect needs --bpf-guard"), "{said}");
+        }
+        let guard = args(&format!("{base} --bpf-guard --protect /a"));
+        assert_eq!(check_flags(&guard, true), Ok(()));
+        let said = check_flags(&guard, false).expect_err("no feature");
+        assert!(said.contains("`bpf-lsm` feature"), "{said}");
+        assert_eq!(check_flags(&args(base), false), Ok(()));
     }
 }

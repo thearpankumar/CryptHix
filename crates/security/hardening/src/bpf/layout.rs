@@ -98,6 +98,10 @@ pub const HB_TASK_KILL: u32 = 3;
 /// See [`HB_FILE_OPEN`].
 pub const HB_HELPER: u32 = 4;
 
+/// How many ancestors `task_kill` looks at: the program's loop is bounded for the verifier, and
+/// an ancestor further up is a stranger to it (R-130).
+pub const MAX_PARENTS: u32 = 16;
+
 /// Bit `n` set: signal `n` makes the kernel write a core dump.
 pub const CORE_SIGNALS: u32 = 0x8300_09f8;
 
@@ -212,6 +216,7 @@ mod tests {
             ("HB_TASK_ALLOC", HB_TASK_ALLOC),
             ("HB_TASK_KILL", HB_TASK_KILL),
             ("HB_HELPER", HB_HELPER),
+            ("MAX_PARENTS", MAX_PARENTS),
         ] {
             let line = header
                 .lines()
