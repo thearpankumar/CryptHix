@@ -107,7 +107,7 @@ const MIN_SEEDS: [(&str, usize); 47] = [
     ("logind_message", 0),
     // The details of approvals, refused attempts and deny summaries, each limit at its value and
     // one over, with an unknown critical key and an unknown ordinary one.
-    ("admin_details", 59),
+    ("admin_details", 62),
     // `guard.toml`: every key, each bound at its value and one over, the mistakes, and the file
     // at its size limit and one byte over.
     ("guard_toml", 16),

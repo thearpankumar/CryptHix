@@ -104,11 +104,20 @@ pub enum ProtectedAction {
     /// key -10 the hash of the one before (all absent for none). Written as an approval (kind
     /// 18), never as a policy change, so the policy hash of M-7 never reads it.
     GuardSettings,
+    /// A TPM slot was enrolled (O3): the vault now also opens through the machine's TPM and its
+    /// boot state. The recovery text was shown and typed back first (M-16). Presence needed.
+    TpmEnrol,
+    /// The TPM slot was removed: the vault opens through the passphrase and recovery text only.
+    /// Presence needed, since a remove that stays quiet could hide that the TPM way was ever used.
+    TpmRemove,
+    /// The TPM slot was signed for a new boot state (a re-sign after a boot change). Presence
+    /// needed, since it decides which boot states open the vault.
+    TpmReseal,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -125,6 +134,9 @@ impl ProtectedAction {
         Self::BackendRetention,
         Self::GuardException,
         Self::GuardSettings,
+        Self::TpmEnrol,
+        Self::TpmRemove,
+        Self::TpmReseal,
     ];
 
     /// The code in a log entry and on the API.
@@ -147,6 +159,9 @@ impl ProtectedAction {
             Self::BackendRetention => 14,
             Self::GuardException => 15,
             Self::GuardSettings => 16,
+            Self::TpmEnrol => 17,
+            Self::TpmRemove => 18,
+            Self::TpmReseal => 19,
         }
     }
 
@@ -186,6 +201,9 @@ impl ProtectedAction {
             Self::BackendRetention => "backend-retention",
             Self::GuardException => "guard-exception",
             Self::GuardSettings => "guard-settings",
+            Self::TpmEnrol => "tpm-enrol",
+            Self::TpmRemove => "tpm-remove",
+            Self::TpmReseal => "tpm-reseal",
         }
     }
 }
@@ -796,7 +814,7 @@ mod tests {
         let mut bytes = bad.encode().expect("encodes");
         // Key -1 holds the action code at bytes[2]; 0x0f is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 17;
+        bytes[2] = 20;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
@@ -818,7 +836,15 @@ mod tests {
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(17), None);
+        assert_eq!(ProtectedAction::from_code(20), None);
+        assert_eq!(
+            ProtectedAction::from_code(17),
+            Some(ProtectedAction::TpmEnrol)
+        );
+        assert_eq!(
+            ProtectedAction::from_code(19),
+            Some(ProtectedAction::TpmReseal)
+        );
         assert_eq!(
             ProtectedAction::from_code(16),
             Some(ProtectedAction::GuardSettings)
@@ -830,7 +856,7 @@ mod tests {
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 16);
+        assert_eq!(codes.len(), 19);
     }
 
     fn taint_record(action: ProtectedAction, taint: TaintSet) -> AdminRecord {
@@ -1115,6 +1141,23 @@ mod tests {
         assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
         let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
         assert!(line.starts_with("Approval guard-settings"), "{line}");
+    }
+
+    #[test]
+    fn a_change_of_the_tpm_slot_needs_presence_and_names_itself() {
+        for (action, name) in [
+            (ProtectedAction::TpmEnrol, "tpm-enrol"),
+            (ProtectedAction::TpmRemove, "tpm-remove"),
+            (ProtectedAction::TpmReseal, "tpm-reseal"),
+        ] {
+            assert!(action.requires_presence());
+            let mut r = record();
+            r.action = action;
+            let bytes = r.encode().expect("encodes");
+            assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
+            let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
+            assert!(line.starts_with(&format!("Approval {name}")), "{line}");
+        }
     }
 
     #[test]
