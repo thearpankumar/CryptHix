@@ -48,7 +48,11 @@ pub enum Role {
 /// The calls the decider adds: the extended attributes of the executable it holds open (the IMA
 /// signature, O5), and starting and waiting for `pkcheck` (A14), the one program its Landlock
 /// rules let it run.
-const DECIDER_CALLS: &[Extra] = &[Extra::DescriptorAttributes, Extra::StartProgram];
+const DECIDER_CALLS: &[Extra] = &[
+    Extra::DescriptorAttributes,
+    Extra::StartProgram,
+    Extra::OpenWithoutLinks,
+];
 
 /// The most of an executable read to find its program headers.
 const ELF_HEAD: u64 = 1 << 20;
@@ -296,6 +300,7 @@ pub fn gap(process: &str, applied: &Applied) -> Option<String> {
 mod tests {
     use std::fs;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -609,7 +614,17 @@ mod tests {
         }
         let s = scratch("decider");
         let (root, outside) = (s.root.clone(), s.outside.clone());
+        // A policy file is read through no link (`openat2`), as the decider loads it.
+        let policy = root.join("policy");
+        fs::write(&policy, b"p").expect("policy");
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).expect("mode");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("mode");
+        let owner = rustix::process::geteuid().as_raw();
         sandboxed(Role::Decider, &s, move || {
+            assert_eq!(
+                crypthix_policy::rules::read_policy_file(&policy, owner).expect("the policy file"),
+                b"p"
+            );
             assert_eq!(fs::read(root.join("file")).expect("policy files"), b"s");
             assert_eq!(
                 fs::read(outside.join("file")).expect("executables anywhere"),
