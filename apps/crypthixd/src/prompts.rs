@@ -323,7 +323,11 @@ impl PromptState {
     pub fn take_summaries_at(&self, seconds: u64) -> Vec<DenySummary> {
         let mut out = self.alerts.drain(seconds);
         out.extend(self.denials.drain(seconds));
-        let lost = self.denials.take_lost();
+        // Alerts the guard's own aggregator dropped are counted too, so a flood leaves a trace.
+        let lost = self
+            .denials
+            .take_lost()
+            .saturating_add(self.alerts.take_lost());
         if lost > 0 {
             out.push(DenySummary {
                 program: [0; 32],
@@ -415,6 +419,40 @@ mod tests {
         assert!(lost.program == [0; 32] && lost.path == [0; 32] && lost.count > 0);
         assert!(
             state.take_summaries().is_empty(),
+            "the lost count is taken once"
+        );
+    }
+
+    #[test]
+    fn alerts_that_overran_the_alert_aggregator_leave_a_count_in_the_log() {
+        let wall = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000));
+        let clock = std::sync::Arc::clone(&wall);
+        let state = PromptState::with_clocks(
+            Box::new(|| 5),
+            Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        let windows = crypthix_policy::denylog::MAX_READY / 32 + 4;
+        for w in 0..windows {
+            let at = 1_800_001_000 + 60 * u64::try_from(w).expect("small");
+            wall.store(at, std::sync::atomic::Ordering::SeqCst);
+            for k in 0..40_u8 {
+                state.alerts.record(
+                    &Denial {
+                        program: [1; 32],
+                        path: [k; 32],
+                        operation: 13,
+                        tree: &[],
+                    },
+                    at,
+                );
+            }
+        }
+        let out = state.take_summaries_at(1_900_000_000);
+        let lost = out.last().expect("a summary of the lost alerts");
+        assert!(lost.program == [0; 32] && lost.path == [0; 32] && lost.count > 0);
+        assert_eq!(
+            state.take_summaries_at(1_900_000_100).len(),
+            0,
             "the lost count is taken once"
         );
     }
