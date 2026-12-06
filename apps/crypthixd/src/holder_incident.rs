@@ -278,8 +278,8 @@ fn admitted(
     })
 }
 
-/// Closes an incident in three steps (A15): see [`admitted`], then the close is written with the
-/// presence that was shown. Returns the answer and whether the vault fell behind, or none when
+/// Closes an incident in three steps (A15): the log is asked first, then presence, then the close
+/// is written with the presence that was shown. Returns the answer and whether the vault fell behind, or none when
 /// the vault cannot be used.
 pub fn close_incident(
     vault: &SharedVault,
